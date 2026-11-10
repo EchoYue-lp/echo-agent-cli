@@ -8,6 +8,7 @@ import {
   useRef,
   useEffect,
   useCallback,
+  useMemo,
   useState,
   useImperativeHandle,
   type RefObject,
@@ -29,7 +30,13 @@ import { useWorkspaceStore } from '../../stores/workspaceStore';
 import { useConversationStore } from '../../stores/conversationStore';
 import type { SideConversationSource } from '../../stores/conversationStore';
 import { useToastStore } from '../../stores/toastStore';
-import { useSubagentRunStore } from '../../stores/subagentRunStore';
+import { readInputForScope, useSubagentRunStore } from '../../stores/subagentRunStore';
+import {
+  scopeSubagentRuns,
+  summarizeSubagents,
+  type RuntimePresentationScope,
+} from '../../lib/conversationRuntimePresentation';
+import { ConversationRuntimeHeader } from './ConversationRuntimeHeader';
 import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { FailureToast } from './FailureToast';
 import {
@@ -131,6 +138,32 @@ export function ChatPanel() {
     (item) => item.conversation_id === activeConversationId
   );
   const activeSideConversationId = activeSide?.conversation_id;
+  const workspaceSwitching = useWorkspaceStore((state) => state.isLoading);
+  const subagentRuns = useSubagentRunStore((state) => state.runs);
+  const subagentReadBinding = useSubagentRunStore((state) => state.readBinding);
+  const openSubagent = useContextPaneStore((state) => state.openSubagent);
+  // 顶部摘要只认当前会话范围；右栏查看历史 run 不改变这里。
+  const runtimeScope: RuntimePresentationScope = useMemo(() => {
+    const scope = productDataScope(currentWorkspace);
+    return {
+      workspaceId: scope.workspaceId,
+      workspaceGeneration: scope.workspaceGeneration,
+      conversationId: activeConversationId,
+    };
+  }, [currentWorkspace, activeConversationId]);
+  const scopedSubagentRuns = useMemo(
+    () => scopeSubagentRuns(Object.values(subagentRuns), runtimeScope),
+    [subagentRuns, runtimeScope]
+  );
+  const subagentSummary = useMemo(
+    () =>
+      summarizeSubagents(
+        Object.values(subagentRuns),
+        runtimeScope,
+        readInputForScope(subagentReadBinding, runtimeScope)
+      ),
+    [subagentRuns, runtimeScope, subagentReadBinding]
+  );
 
   // ── 按需卡片状态 ──
   const [failureToastDismissed, setFailureToastDismissed] = useState(false);
@@ -580,6 +613,15 @@ export function ChatPanel() {
                     : '新建任务，或选择一个工作空间'}
               </div>
             </div>
+            {!activeSide && (
+              <ConversationRuntimeHeader
+                workspace={currentWorkspace}
+                switching={workspaceSwitching}
+                summary={subagentSummary}
+                runs={scopedSubagentRuns}
+                onOpenSubagent={(runId, subagentRunId) => openSubagent(runId, subagentRunId)}
+              />
+            )}
             <div className="ml-auto flex items-center gap-2 text-xs text-[var(--text-tertiary)]">
               {activeSide && (
                 <label

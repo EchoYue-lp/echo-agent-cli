@@ -216,10 +216,7 @@ export function readInputForScope(
   binding: SubagentReadBinding | null,
   scope: RuntimePresentationScope
 ): { status: RuntimeReadStatus; reasons: string[] } {
-  if (
-    !binding ||
-    readScopeKey(binding) !== readScopeKey(scope)
-  ) {
+  if (!binding || readScopeKey(binding) !== readScopeKey(scope)) {
     return { status: 'loading', reasons: [] };
   }
   return { status: binding.status, reasons: binding.reasons };

@@ -15,13 +15,7 @@
  *   退化成精确 0 或把未见到记录说成从未启动。
  */
 
-import type {
-  PlanRevision,
-  SubagentStatus,
-  TaskRun,
-  TodoItem,
-  TodoStatus,
-} from '../generated';
+import type { PlanRevision, SubagentStatus, TaskRun, TodoItem, TodoStatus } from '../generated';
 
 /** 当前会话的展示范围；conversationId 为 null 表示尚未落在任何会话上。 */
 export interface RuntimePresentationScope {
@@ -49,6 +43,8 @@ export interface SubagentRuntimeRecord {
   conversationId?: string;
   status: SubagentStatus;
   taskId?: string;
+  /** 父侧任务摘要；弹层用它说明这次执行在做什么。 */
+  task?: string;
   agent?: string;
   attempt?: number;
   startedAt: number;
@@ -222,9 +218,7 @@ export interface SubagentReadInput {
 function scopeMatches(record: SubagentRuntimeRecord, scope: RuntimePresentationScope): boolean {
   const conversationId = scope.conversationId;
   if (!conversationId) return false;
-  return (
-    record.workspaceId === scope.workspaceId && record.conversationId === conversationId
-  );
+  return record.workspaceId === scope.workspaceId && record.conversationId === conversationId;
 }
 
 function hasCompleteIdentity(record: SubagentRuntimeRecord): boolean {

@@ -74,3 +74,36 @@ export function getWorkspaceKind(kind: string): WorkspaceKindMeta {
   const normalized = kind === 'data' ? 'data_analysis' : kind;
   return KIND_MAP[normalized] ?? DEFAULT_KIND;
 }
+
+/**
+ * 会话顶部"专业模式"文案。
+ *
+ * 与工作区名称分开：侧栏说的是用户建的"代码项目"，顶部说的是当前运行的专业
+ * 配置。未知 kind 不静默落回标准模式，否则用户会以为专业配置生效了。
+ */
+const PROFESSIONAL_MODE_LABEL: Record<string, string> = {
+  general: '标准模式',
+  code: '代码模式',
+  data_analysis: '数据分析模式',
+  research: '学术研究模式',
+  medical: '医学研究模式',
+};
+
+export interface ProfessionalModePresentation {
+  /** 展示文案：已知类型用确认名称，未知类型给出明确提示。 */
+  label: string;
+  /** 未知类型时沿用通用图标，但不冒用标准模式的语义。 */
+  meta: WorkspaceKindMeta;
+  known: boolean;
+}
+
+export function professionalModeFor(
+  kind: string | null | undefined
+): ProfessionalModePresentation | null {
+  if (!kind) return null;
+  const normalized = kind === 'data' ? 'data_analysis' : kind;
+  const label = PROFESSIONAL_MODE_LABEL[normalized];
+  const meta = KIND_MAP[normalized];
+  if (!label || !meta) return { label: '模式待识别', meta: DEFAULT_KIND, known: false };
+  return { label, meta, known: true };
+}
