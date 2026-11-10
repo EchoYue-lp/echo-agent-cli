@@ -925,7 +925,7 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
     }
 
     // Inject a workspace/project-scoped memory Store (FileStore). This OVERRIDES
-    // the framework's default global `~/.eko/store.json` — dynamic
+    // the application's global `~/.eclip/store.json` — dynamic
     // memories (remember / accepted evidence / L3 promotion / TaskRuntime bridge) are
     // physically isolated per project so they don't leak across projects,
     // mirroring how hot-layer `MEMORY.md` already follows the project root.
@@ -1389,8 +1389,8 @@ fn configure_run_code_capability(agent: &mut ReactAgent, available: bool) {
 /// Register readonly subagents on the given agent.
 ///
 /// Subagent definitions are **hot-loaded from `.md` files** (Sprint 6): project
-/// scope `<root>/.eko/subagents/**/*.md` overrides user scope
-/// `~/.eko/subagents/**/*.md`, which overrides the builtin defaults
+/// scope `<root>/.eclip/subagents/**/*.md` overrides user scope
+/// `~/.eclip/subagents/**/*.md`, which overrides the builtin defaults
 /// compiled into the binary (`src/subagents/coding/*.md`). Editing a `.md`
 /// prompt therefore takes effect on next agent build without recompiling.
 ///

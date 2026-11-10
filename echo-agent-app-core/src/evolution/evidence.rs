@@ -1154,7 +1154,7 @@ mod tests {
     #[test]
     fn deduplicates_by_scope_kind_and_normalized_content() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = EvidenceStore::new(temp.path().join(".eclip"));
         let first = store.upsert(draft("Project uses Rust", "first"))?;
         let second = store.upsert(draft("  project   uses RUST ", "second"))?;
 
@@ -1167,7 +1167,7 @@ mod tests {
     #[test]
     fn candidate_snapshot_round_trips_through_log_record() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = EvidenceStore::new(temp.path().join(".eclip"));
         let candidate = store.upsert(draft("Round trip candidate", "source"))?;
         let encoded = serde_json::to_string(&candidate).map_err(|error| error.to_string())?;
         match decode_log_record(&encoded)? {
@@ -1218,7 +1218,7 @@ mod tests {
     #[test]
     fn rejected_candidate_is_not_resurrected_by_duplicate_evidence() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = EvidenceStore::new(temp.path().join(".eclip"));
         let candidate = store.upsert(draft("Keep JSONL", "first"))?;
         store.reject(&candidate.candidate_id)?;
         let duplicate = store.upsert(draft("keep jsonl", "second"))?;
@@ -1237,7 +1237,7 @@ mod tests {
     #[test]
     fn pending_merge_candidate_refreshes_nonsemantic_proposal_metadata() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = EvidenceStore::new(temp.path().join(".eclip"));
         let proposal = conflict_proposal();
         let first = capture_memory_conflict(&store, &proposal)?;
         let mut refreshed = proposal;
@@ -1265,7 +1265,7 @@ mod tests {
     #[test]
     fn editing_does_not_reuse_fingerprint_derived_candidate_ids() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = EvidenceStore::new(temp.path().join(".eclip"));
         let original = store.upsert(draft("Original project fact", "first"))?;
         let edited = store.edit(&original.candidate_id, "Edited project fact")?;
         let repeated_original = store.upsert(draft("Original project fact", "second"))?;
@@ -1279,15 +1279,15 @@ mod tests {
     #[tokio::test]
     async fn accept_and_undo_are_backed_by_layered_memory() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = EvidenceStore::new(temp.path().join(".eclip"));
         let candidate = store.upsert(draft("Use append-only JSONL", "decision evidence"))?;
         let memory_store = Arc::new(echo_agent::memory::InMemoryStore::new());
         let change_log = echo_agent::evolution::JsonlChangeLog::new(
-            temp.path().join(".eko/evolution/change-log.jsonl"),
+            temp.path().join(".eclip/evolution/change-log.jsonl"),
         )
         .map_err(|error| error.to_string())?;
         let layer_manager = Arc::new(echo_agent::evolution::MemoryLayerManager::new(
-            temp.path().join(".eko"),
+            temp.path().join(".eclip"),
             memory_store,
             Box::new(change_log),
         ));
@@ -1316,14 +1316,14 @@ mod tests {
     #[tokio::test]
     async fn memory_merge_candidate_accepts_and_restores_exact_metadata() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = EvidenceStore::new(temp.path().join(".eclip"));
         let memory_store = Arc::new(echo_agent::memory::InMemoryStore::new());
         let change_log = echo_agent::evolution::JsonlChangeLog::new(
-            temp.path().join(".eko/evolution/change-log.jsonl"),
+            temp.path().join(".eclip/evolution/change-log.jsonl"),
         )
         .map_err(|error| error.to_string())?;
         let layer_manager = Arc::new(echo_agent::evolution::MemoryLayerManager::new(
-            temp.path().join(".eko"),
+            temp.path().join(".eclip"),
             memory_store,
             Box::new(change_log),
         ));
@@ -1365,14 +1365,14 @@ mod tests {
     #[tokio::test]
     async fn stale_memory_merge_candidate_fails_before_mutation() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = EvidenceStore::new(temp.path().join(".eclip"));
         let memory_store = Arc::new(echo_agent::memory::InMemoryStore::new());
         let change_log = echo_agent::evolution::JsonlChangeLog::new(
-            temp.path().join(".eko/evolution/change-log.jsonl"),
+            temp.path().join(".eclip/evolution/change-log.jsonl"),
         )
         .map_err(|error| error.to_string())?;
         let layer_manager = Arc::new(echo_agent::evolution::MemoryLayerManager::new(
-            temp.path().join(".eko"),
+            temp.path().join(".eclip"),
             memory_store,
             Box::new(change_log),
         ));
@@ -1418,7 +1418,7 @@ mod tests {
     #[test]
     fn refreshed_candidate_clears_older_stale_marker() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = EvidenceStore::new(temp.path().join(".eclip"));
         let proposal = conflict_proposal();
         let candidate = capture_memory_conflict(&store, &proposal)?;
         store.record_interaction(

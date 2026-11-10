@@ -4,7 +4,7 @@
 //! The markdown export is a derived recovery view; run events and plan files
 //! remain authoritative.
 //!
-//! The export is written to `.eko/runtime/{run_id}/progress.md` and is also
+//! The export is written to `.eclip/runtime/{run_id}/progress.md` and is also
 //! returned as a string so the GUI / IPC can render it without touching disk.
 
 use std::path::PathBuf;
@@ -119,12 +119,12 @@ pub fn render_progress(store: &TaskRuntimeStore, run_id: &str) -> Result<String,
     Ok(s)
 }
 
-/// Where the export file lives for a run: `{base}/.eko/runtime/{run_id}/progress.md`.
+/// Where the export file lives for a run: `{base}/.eclip/runtime/{run_id}/progress.md`.
 pub fn export_path(run_id: &str, base: Option<&std::path::Path>) -> PathBuf {
     let root = base
         .map(|b| b.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    root.join(".eko/runtime").join(run_id).join("progress.md")
+    root.join(".eclip/runtime").join(run_id).join("progress.md")
 }
 
 /// Export all todos as JSON for debugging/recovery (plan §860).
@@ -134,13 +134,13 @@ pub fn export_todos_json(store: &TaskRuntimeStore, run_id: &str) -> Result<Strin
 }
 
 /// Archive raw subagent output as a trace artifact (plan §1057-1061).
-/// Writes to `{base}/.eko/runtime/{run_id}/artifacts/traces/{task_id}.txt`.
+/// Writes to `{base}/.eclip/runtime/{run_id}/artifacts/traces/{task_id}.txt`.
 pub fn archive_trace(run_id: &str, task_id: &str, output: &str, base: Option<&std::path::Path>) {
     let root = base
         .map(|b| b.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     let dir = root
-        .join(".eko/runtime")
+        .join(".eclip/runtime")
         .join(run_id)
         .join("artifacts/traces");
     if let Err(e) = std::fs::create_dir_all(&dir) {

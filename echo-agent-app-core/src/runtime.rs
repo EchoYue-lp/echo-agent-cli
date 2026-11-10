@@ -1124,7 +1124,7 @@ pub struct AgentRuntime {
     /// Single application-generation owner for blocking product-data work.
     pub product_data_io: crate::product_data_io::ProductDataIoService,
     /// Current linked project root used for repository `AGENTS.md` and
-    /// project-local `.eko/skills/` discovery. This is separate from EKO's
+    /// project-local `.eclip/skills/` discovery. This is separate from EKO's
     /// workspace data root.
     pub project_root: Option<std::path::PathBuf>,
 }
@@ -1705,8 +1705,8 @@ impl AgentRuntime {
             dispatcher
         };
         // ── 6. User hooks ──
-        // Single merged load: eko.yaml inline + ~/.eko/hooks.yaml +
-        // .eko/hooks.yaml are merged into one HooksDefinition by
+        // Single merged load: eko.yaml inline + ~/.eclip/hooks.yaml +
+        // .eclip/hooks.yaml are merged into one HooksDefinition by
         // HookConfigLoader (P0-1), then registered once. The previous code
         // loaded inline and file sources separately, each calling
         // clear_user_hooks(), so the second load wiped the first — a silent

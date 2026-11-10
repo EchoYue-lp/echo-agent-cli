@@ -6,8 +6,8 @@
 //!
 //! ## Resolution order (highest priority first)
 //!
-//! 1. **Project scope**: `<project_root>/.eko/subagents/**/*.md`
-//! 2. **User scope**: `~/.eko/subagents/**/*.md`
+//! 1. **Project scope**: `<project_root>/.eclip/subagents/**/*.md`
+//! 2. **User scope**: `~/.eclip/subagents/**/*.md`
 //! 3. **Builtin defaults**: compiled-in `.md` files via `include_str!`
 //!
 //! On name collisions, the higher-priority scope wins (mirrors the skills
@@ -20,7 +20,7 @@
 //! The framework's `SubagentKind::Custom { path }` is an inert placeholder
 //! (kept as a published capability). Per deep-iteration-plan §六, the loader
 //! lives in the app layer because the `.md` directory layout and EKO's
-//! `.eko/` convention are product-form-specific. The loader emits plain
+//! `.eclip/` convention are product-form-specific. The loader emits plain
 //! `SubagentDefinition` values consumed by `register_default_subagents`.
 
 use std::path::{Path, PathBuf};
@@ -286,15 +286,15 @@ pub fn discover_subagents_with_file_system(
         }
     }
 
-    // 2. User scope (~/.eko/subagents/).
+    // 2. User scope (~/.eclip/subagents/).
     if let Some(home) = user_home {
-        let user_dir = home.join(".eko").join("subagents");
+        let user_dir = home.join(".eclip").join("subagents");
         merge_scope(&mut by_name, "user", &user_dir);
     }
 
-    // 3. Project scope (<root>/.eko/subagents/) — highest priority, last.
+    // 3. Project scope (<root>/.eclip/subagents/) — highest priority, last.
     if let Some(root) = project_root {
-        let project_dir = root.join(".eko").join("subagents");
+        let project_dir = root.join(".eclip").join("subagents");
         merge_scope_with_file_system(&mut by_name, "project", &project_dir, files)?;
     }
 
@@ -911,7 +911,7 @@ team_subagents: [\"explorer\", \"summarizer\"]\n\
     fn project_scope_overrides_builtin() -> TestResult {
         // A project-scoped .md with the same name as a builtin overrides it.
         let dir = tempdir().map_err(|e| e.to_string())?;
-        let sub = dir.path().join(".eko").join("subagents");
+        let sub = dir.path().join(".eclip").join("subagents");
         fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
         fs::write(
             sub.join("explorer.md"),
@@ -934,7 +934,7 @@ team_subagents: [\"explorer\", \"summarizer\"]\n\
     #[test]
     fn user_scope_adds_new_subagent() -> TestResult {
         let home = tempdir().map_err(|e| e.to_string())?;
-        let sub = home.path().join(".eko").join("subagents");
+        let sub = home.path().join(".eclip").join("subagents");
         fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
         fs::write(
             sub.join("custom-subagent.md"),
@@ -957,7 +957,7 @@ team_subagents: [\"explorer\", \"summarizer\"]\n\
     #[test]
     fn project_scope_beats_user_scope() -> TestResult {
         let home = tempdir().map_err(|e| e.to_string())?;
-        let home_sub = home.path().join(".eko").join("subagents");
+        let home_sub = home.path().join(".eclip").join("subagents");
         fs::create_dir_all(&home_sub).map_err(|e| e.to_string())?;
         fs::write(
             home_sub.join("explorer.md"),
@@ -966,7 +966,7 @@ team_subagents: [\"explorer\", \"summarizer\"]\n\
         .map_err(|e| e.to_string())?;
 
         let proj = tempdir().map_err(|e| e.to_string())?;
-        let proj_sub = proj.path().join(".eko").join("subagents");
+        let proj_sub = proj.path().join(".eclip").join("subagents");
         fs::create_dir_all(&proj_sub).map_err(|e| e.to_string())?;
         fs::write(
             proj_sub.join("explorer.md"),

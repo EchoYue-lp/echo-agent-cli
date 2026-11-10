@@ -2,7 +2,7 @@
 //!
 //! 管理工作区的创建、发现、切换和删除。
 //! 支持两种工作区位置：
-//! - 默认：`~/.eko/workspaces/{id}/`
+//! - 默认：`~/.eclip/workspaces/{id}/`
 //! - 自定义：用户指定的任意目录
 //!
 //! 所有工作区通过 `registry.json` 索引文件统一追踪。
@@ -65,7 +65,7 @@ impl RegistryIndex {
 ///
 /// 管理所有工作区的生命周期，支持默认路径和自定义路径。
 pub struct WorkspaceRegistry {
-    /// 工作区基础目录，通常为 `~/.eko/workspaces/`。
+    /// 工作区基础目录，通常为 `~/.eclip/workspaces/`。
     base_dir: PathBuf,
     manifest_failures: std::sync::Mutex<HashMap<PathBuf, String>>,
 }
@@ -308,7 +308,7 @@ impl WorkspaceRegistry {
             self.save_index(&index)
         })();
         if let Err(error) = publish {
-            // A pre-existing .eko may contain user-owned Skills/rules even
+            // A pre-existing .eclip may contain user-owned Skills/rules even
             // without a Workspace manifest. Never adopt its contents as ours.
             let cleanup = if created_state_dir {
                 fs::remove_dir_all(&state_dir)
@@ -607,7 +607,7 @@ impl WorkspaceRegistry {
         None
     }
 
-    /// 通过向上遍历目录查找 `.eko/workspace.json` 来检测工作区。
+    /// 通过向上遍历目录查找 `.eclip/workspace.json` 来检测工作区。
     pub fn detect_from_manifest(cwd: &Path) -> Option<Workspace> {
         let mut current = cwd.to_path_buf();
         loop {
@@ -964,7 +964,7 @@ mod tests {
             workspace.local_project_root(),
             Some(project.canonicalize()?)
         );
-        assert!(!project.join(".eko").exists());
+        assert!(!project.join(".eclip").exists());
         let reopened = registry.inspect(&workspace.id)?;
         assert_eq!(reopened.project_location(), workspace.project_location());
         registry.delete(&workspace.id)?;

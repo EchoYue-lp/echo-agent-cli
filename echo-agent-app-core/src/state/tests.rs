@@ -5943,7 +5943,7 @@ mod workspace_transition_tests {
         }
         std::fs::write(linked_project.join("same.txt"), "same bytes")
             .map_err(|error| error.to_string())?;
-        let linked_skill = linked_project.join(".eko/skills/linked-review");
+        let linked_skill = linked_project.join(".eclip/skills/linked-review");
         std::fs::create_dir_all(&linked_skill).map_err(|error| error.to_string())?;
         std::fs::write(
             linked_project.join("AGENTS.md"),

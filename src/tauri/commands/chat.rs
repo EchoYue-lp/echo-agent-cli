@@ -962,7 +962,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
     // Ensure stable cache_user_id for KVCache isolation (DeepSeek requires this
     // for prompt cache reuse across requests; without it, cache hit rate drops
     // to <1% because every request is treated as from a different user).
-    // Persisted to ~/.eko/cache_user_id — generated once, reused forever.
+    // Persisted to ~/.eclip/cache_user_id — generated once, reused forever.
     {
         let cache_id = echo_agent_app_core::api::infra::load_or_create_cache_user_id();
         agent_handle

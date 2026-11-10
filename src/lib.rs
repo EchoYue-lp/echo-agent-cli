@@ -3,7 +3,7 @@ pub mod task_run_control;
 
 /// Configure Eclip's process-wide data roots before any store is opened.
 /// `EKO_DATA_DIR` is primarily used by subprocess tests and local development;
-/// production keeps the branded `~/.eko` default.
+/// production keeps the branded `~/.eclip` default.
 pub fn configure_data_root() -> anyhow::Result<()> {
     if let Some(root) = std::env::var_os("EKO_DATA_DIR") {
         let root = std::path::PathBuf::from(root);
@@ -22,7 +22,7 @@ pub fn configure_data_root() -> anyhow::Result<()> {
         std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join(".eko"),
+            .join(".eclip"),
     )
     .map_err(|current| {
         anyhow::anyhow!(

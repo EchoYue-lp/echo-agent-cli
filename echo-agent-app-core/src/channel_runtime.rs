@@ -14703,12 +14703,12 @@ mod tests {
             assert!(
                 resource.path.starts_with(
                     workspace
-                        .join(".eko/artifacts/user-input")
+                        .join(".eclip/artifacts/user-input")
                         .join("conversation-a")
                         .join("turn-a")
                 )
             );
-            let uploads = workspace.join(".eko/uploads");
+            let uploads = workspace.join(".eclip/uploads");
             let staging_is_empty = match std::fs::read_dir(&uploads) {
                 Ok(mut entries) => entries.next().is_none(),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -14730,9 +14730,9 @@ mod tests {
             let (staged_b1, scoped_b1) =
                 prepare_scoped_attachment(&workspace_b, "conversation-a", "turn-1")?;
 
-            assert!(staged_a1.starts_with(workspace_a.join(".eko/uploads")));
-            assert!(staged_a2.starts_with(workspace_a.join(".eko/uploads")));
-            assert!(staged_b1.starts_with(workspace_b.join(".eko/uploads")));
+            assert!(staged_a1.starts_with(workspace_a.join(".eclip/uploads")));
+            assert!(staged_a2.starts_with(workspace_a.join(".eclip/uploads")));
+            assert!(staged_b1.starts_with(workspace_b.join(".eclip/uploads")));
             assert!(!staged_a1.exists(), "prepared turn retires staging file");
             assert!(!staged_a2.exists(), "prepared turn retires staging file");
             assert!(!staged_b1.exists(), "prepared turn retires staging file");
@@ -14775,15 +14775,15 @@ mod tests {
             let a1 = prepare(&workspace_a, "conversation-a")?;
             let a2 = prepare(&workspace_a, "conversation-b")?;
             let b1 = prepare(&workspace_b, "conversation-a")?;
-            assert!(
-                a1.starts_with(workspace_a.join(".eko/artifacts/user-input/conversation-a/turn-1"))
-            );
-            assert!(
-                a2.starts_with(workspace_a.join(".eko/artifacts/user-input/conversation-b/turn-1"))
-            );
-            assert!(
-                b1.starts_with(workspace_b.join(".eko/artifacts/user-input/conversation-a/turn-1"))
-            );
+            assert!(a1.starts_with(
+                workspace_a.join(".eclip/artifacts/user-input/conversation-a/turn-1")
+            ));
+            assert!(a2.starts_with(
+                workspace_a.join(".eclip/artifacts/user-input/conversation-b/turn-1")
+            ));
+            assert!(b1.starts_with(
+                workspace_b.join(".eclip/artifacts/user-input/conversation-a/turn-1")
+            ));
             assert_ne!(a1, a2);
             assert_ne!(a1, b1);
             Ok(())

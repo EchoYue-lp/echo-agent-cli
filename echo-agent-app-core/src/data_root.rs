@@ -1,4 +1,4 @@
-//! EKO's process-wide product data root.
+//! Eclip's process-wide product data root.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -15,7 +15,7 @@ fn default_root() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".eko")
+        .join(".eclip")
 }
 
 pub fn configure(root: impl Into<PathBuf>) -> Result<(), PathBuf> {
@@ -46,8 +46,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn product_root_is_eko_owned() {
-        assert!(user_data_dir().ends_with(".eko") || std::env::var_os("EKO_DATA_DIR").is_some());
+    fn product_root_is_eclip_owned() {
+        assert!(user_data_dir().ends_with(".eclip") || std::env::var_os("EKO_DATA_DIR").is_some());
     }
 
     #[test]

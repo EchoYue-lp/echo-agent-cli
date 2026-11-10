@@ -58,7 +58,7 @@ impl TaskRuntimeStore {
 
     /// Create the store at the default location.
     ///
-    /// task/plan data lives under the file shadow root (`~/.eko/tasks/`);
+    /// task/plan data lives under the file shadow root (`~/.eclip/tasks/`);
     /// No database is opened. Root authority, durable directory creation, and
     /// cross-process lease failures are propagated to bootstrap.
     pub fn new() -> anyhow::Result<Self> {
@@ -2804,7 +2804,7 @@ impl TaskRuntimeStore {
         let run = self
             .get_run(run_id)?
             .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-        // 与现有 ProjectExecutionEnvironment::state_dir 和全局 .eko/tasks 布局相同。
+        // 与现有 ProjectExecutionEnvironment::state_dir 和全局 .eclip/tasks 布局相同。
         let task_root = self.shadow.root();
         let state_dir = task_root.parent().ok_or_else(|| {
             StoreError::InvalidPlan("原 TaskRuntime 产品数据根缺少父目录".to_string())

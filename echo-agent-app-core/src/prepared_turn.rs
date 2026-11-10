@@ -19,7 +19,7 @@
 //!
 //! A user paste that exceeds [`SPILL_THRESHOLD_BYTES`] (32 KiB, aligned with
 //! the tool-output artifact threshold in `infra/factory.rs`) is written to
-//! `.eko/artifacts/user-input/{conversation}/{turn}/...` and delivered to the
+//! `.eclip/artifacts/user-input/{conversation}/{turn}/...` and delivered to the
 //! model as a lightweight reference (path + sha256 + preview) instead of the
 //! full text. The model recovers the content on demand via `grep` (once it
 //! can resolve the artifact root) and `read_artifact`. This mirrors how the
@@ -102,10 +102,10 @@ type Result<T> = std::result::Result<T, PreparedTurnError>;
 
 /// Resolve the user-input spill directory for the active workspace.
 ///
-/// Prefers `{workspace_root}/.eko/artifacts/user-input/` (per-workspace
+/// Prefers `{workspace_root}/.eclip/artifacts/user-input/` (per-workspace
 /// isolation, cleaned with the workspace). When no workspace is active
 /// (first-turn, global chats), falls back to the global
-/// `~/.eko/artifacts/user-input/`. Mirrors
+/// `~/.eclip/artifacts/user-input/`. Mirrors
 /// [`resolve_uploads_dir`](crate::attachments::resolve_uploads_dir).
 pub fn resolve_user_input_spill_dir(workspace_root: Option<&Path>) -> PathBuf {
     if let Some(root) = workspace_root {
@@ -267,7 +267,7 @@ pub struct UserTurnInput<'a> {
     pub attachments: &'a [AttachmentRef],
     /// Where to spill long pastes. Resolved from the active workspace via
     /// [`crate::workspace::layout::WorkspaceLayout::user_input_artifacts`]
-    /// (workspace chats) or `~/.eko/artifacts/user-input` (global chats).
+    /// (workspace chats) or `~/.eclip/artifacts/user-input` (global chats).
     pub spill_dir: &'a Path,
     /// Conversation id used to namespace spilled artifacts. When `None`, a
     /// generic `unscoped` bucket is used.
@@ -1216,7 +1216,7 @@ mod tests {
     }
 
     fn flat_staging_path(root: &Path, name: &str) -> anyhow::Result<PathBuf> {
-        let uploads = root.join(".eko/uploads");
+        let uploads = root.join(".eclip/uploads");
         std::fs::create_dir_all(&uploads)?;
         Ok(uploads.join(format!("{}_{}", uuid::Uuid::new_v4(), name)))
     }
@@ -1833,8 +1833,8 @@ mod tests {
     fn reply_fork_resources_remain_readable_after_source_cleanup() -> anyhow::Result<()> {
         use echo_agent::memory::project_message;
         let temporary = tempfile::tempdir()?;
-        let source_root = temporary.path().join("source/.eko/artifacts");
-        let target_root = temporary.path().join("target/.eko/artifacts");
+        let source_root = temporary.path().join("source/.eclip/artifacts");
+        let target_root = temporary.path().join("target/.eclip/artifacts");
         let raw = format!("{}\n完整尾部🙂", "原始输入中文🙂\n".repeat(5000));
         let original = spill_to_artifact(
             &raw,

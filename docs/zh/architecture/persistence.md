@@ -13,7 +13,7 @@
 
 `Store` 是重载名称，不表示这些类型共享同一数据模型。讨论状态时必须带领域限定，例如“memory Store”“conversation Store”“TaskRuntime journal”或“trace RunStore”。
 
-数据根下的 `skills/` 只保存用户安装的独立 Skill；当前项目根下的 `.eko/skills/` 保存项目
+数据根下的 `skills/` 只保存用户安装的独立 Skill；当前项目根下的 `.eclip/skills/` 保存项目
 Skill。`enabled-skills.json` 只保存用户 Skill 的 `{enabled}` 选择。EKO 不在数据根或应用包
 中生成内置 Skill、默认启用集或 baseline。
 
@@ -82,7 +82,7 @@ Scheduler 将框架 `CronTaskStore` 绑定到 EKO 数据根下稳定的 `schedul
 即使 Memory Store 拥有任务定义，同目录 occurrence journal 仍使用该路径身份。GUI、TUI、
 CLI 和 JSONL 启动均不从进程 cwd 推断 Scheduler 持久化位置。
 
-EKO 在 `.eko/evolution/background-review.jsonl` 记录 Review 准入、outcome 和终态。它只拥有
+EKO 在 `.eclip/evolution/background-review.jsonl` 记录 Review 准入、outcome 和终态。它只拥有
 Review 操作生命周期：已提交 Memory 归框架 Memory journal，候选证据归 Review Inbox。
 恢复时可幂等重放已保存 outcome；只有准入而无 outcome 时，核对稳定 Memory key 后标记中断，
 不得编造证据。详见 [ADR 0043](../adr/0043-background-review-owner.md)。
@@ -162,7 +162,7 @@ Trace 写入失败当前不会回滚 TaskRuntime 已提交事件，因此 Trace 
 ## 文件位置
 
 ```text
-<workspace>/.eko/
+<workspace>/.eclip/
   conversations/       FileConversationStore
   memory/store.json    FileStore
   sessions/            FileRuntimeStateStore / session state

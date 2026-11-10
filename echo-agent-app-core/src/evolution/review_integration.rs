@@ -152,7 +152,7 @@ struct ReviewBinding {
     workspace_generation: String,
     echo_agent_dir: PathBuf,
     /// Optional linked repository root. Its `AGENTS.md` chain and
-    /// `.eko/skills/` are project-owned inputs, distinct from EKO state.
+    /// `.eclip/skills/` are project-owned inputs, distinct from EKO state.
     project_root: Option<PathBuf>,
     store: Arc<dyn Store>,
     generation: u64,
@@ -881,7 +881,7 @@ impl ReviewGenerationLease {
         })
     }
 
-    /// Workspace-local `.eko` root pinned by this generation.
+    /// Workspace-local `.eclip` root pinned by this generation.
     pub fn echo_agent_dir(&self) -> &std::path::Path {
         &self.receipt.binding.echo_agent_dir
     }
@@ -1772,7 +1772,7 @@ impl ReviewIntegration {
         EvidenceStore::new(self.current_echo_agent_dir())
     }
 
-    /// Current workspace-local `.eko` root used by evolution artifacts.
+    /// Current workspace-local `.eclip` root used by evolution artifacts.
     pub fn echo_agent_dir(&self) -> PathBuf {
         self.current_echo_agent_dir()
     }
@@ -2174,7 +2174,7 @@ impl echo_agent::skills::external::SkillLoadPolicy for ReviewIntegration {
                 && binding
                     .project_root
                     .as_ref()
-                    .map(|root| normalize_path(&root.join(".eko").join("skills")))
+                    .map(|root| normalize_path(&root.join(".eclip").join("skills")))
                     .is_none_or(|project_root| normalize_path(&skill_root) != project_root)
             {
                 return false;
@@ -2202,12 +2202,12 @@ impl echo_agent::skills::external::SkillLoadPolicy for ReviewIntegration {
 fn workspace_skill_root(path: &std::path::Path) -> Option<PathBuf> {
     path.ancestors().find_map(|ancestor| {
         let is_skills = ancestor.file_name().and_then(|name| name.to_str()) == Some("skills");
-        let parent_is_eko = ancestor
+        let parent_is_eclip = ancestor
             .parent()
             .and_then(|parent| parent.file_name())
             .and_then(|name| name.to_str())
-            == Some(".eko");
-        (is_skills && parent_is_eko).then(|| ancestor.to_path_buf())
+            == Some(".eclip");
+        (is_skills && parent_is_eclip).then(|| ancestor.to_path_buf())
     })
 }
 
@@ -2215,7 +2215,7 @@ fn normalize_path(path: &std::path::Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Construct the authoritative curator for one `.eko`/framework state directory.
+/// Construct the authoritative curator for one `.eclip`/framework state directory.
 pub fn workspace_curator(echo_agent_dir: &std::path::Path) -> Curator {
     Curator::new(
         CuratorConfig::default(),
@@ -2223,10 +2223,10 @@ pub fn workspace_curator(echo_agent_dir: &std::path::Path) -> Curator {
     )
 }
 
-/// Discover the `.eko/` directory for the current project.
+/// Discover the `.eclip/` directory for the current project.
 ///
 /// Walks up from the current working directory to find a directory containing
-/// `.eko/` or `.git/`. Falls back to `$HOME/.eko/` if no project root is found.
+/// `.eclip/` or `.git/`. Falls back to `$HOME/.eclip/` if no project root is found.
 pub fn discover_echo_agent_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     let home_dir = PathBuf::from(&home);
@@ -2235,8 +2235,8 @@ pub fn discover_echo_agent_dir() -> PathBuf {
     if let Ok(cwd) = std::env::current_dir() {
         let mut dir = cwd.as_path();
         loop {
-            if dir.join(".eko").is_dir() || dir.join(".git").is_dir() {
-                return dir.join(".eko");
+            if dir.join(".eclip").is_dir() || dir.join(".git").is_dir() {
+                return dir.join(".eclip");
             }
             dir = match dir.parent() {
                 Some(p) => p,
@@ -2246,7 +2246,7 @@ pub fn discover_echo_agent_dir() -> PathBuf {
     }
 
     // Fallback to global directory
-    home_dir.join(".eko")
+    home_dir.join(".eclip")
 }
 
 /// Format a [`ReviewReport`] for display to the user.
@@ -2340,22 +2340,22 @@ mod tests {
             crate::tasks::task_runtime::project_environment_tests::EnvironmentFixture::new()?;
         fixture
             .files
-            .create_dir_all(&fixture.visible_root.join(".eko"))
+            .create_dir_all(&fixture.visible_root.join(".eclip"))
             .map_err(|error| error.to_string())?;
         fixture
             .files
             .create_dir_all(&fixture.visible_root.join(".git"))
             .map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(fixture.visible_root.join(".eko"))
+        std::fs::create_dir_all(fixture.visible_root.join(".eclip"))
             .map_err(|error| error.to_string())?;
         std::fs::create_dir_all(fixture.visible_root.join(".git"))
             .map_err(|error| error.to_string())?;
-        std::fs::write(fixture.visible_root.join(".eko/project.md"), "LOCAL_RULE")
+        std::fs::write(fixture.visible_root.join(".eclip/project.md"), "LOCAL_RULE")
             .map_err(|error| error.to_string())?;
         fixture
             .files
             .write(
-                &fixture.visible_root.join(".eko/project.md"),
+                &fixture.visible_root.join(".eclip/project.md"),
                 b"TARGET_RULE",
             )
             .map_err(|error| error.to_string())?;
@@ -2379,7 +2379,7 @@ mod tests {
         .map_err(|error| error.to_string())?;
         assert_ne!(first.revision(), local.revision());
         std::fs::write(
-            fixture.visible_root.join(".eko/project.md"),
+            fixture.visible_root.join(".eclip/project.md"),
             "LOCAL_CHANGED",
         )
         .map_err(|error| error.to_string())?;
@@ -2399,7 +2399,7 @@ mod tests {
         );
         fixture
             .files
-            .write(&fixture.visible_root.join(".eko/project.md"), &[0xff])
+            .write(&fixture.visible_root.join(".eclip/project.md"), &[0xff])
             .map_err(|error| error.to_string())?;
         assert!(
             integration
@@ -2475,8 +2475,8 @@ mod tests {
     #[test]
     fn test_discover_echo_agent_dir_returns_path() {
         let dir = discover_echo_agent_dir();
-        // Should return a non-empty path ending in .eko
-        assert!(dir.to_string_lossy().ends_with(".eko"));
+        // Should return a non-empty path ending in .eclip
+        assert!(dir.to_string_lossy().ends_with(".eclip"));
     }
 
     #[test]
@@ -2511,7 +2511,7 @@ mod tests {
     #[tokio::test]
     async fn skill_policy_blocks_drafts_and_foreign_workspaces() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace-a/.eko");
+        let echo_dir = temp.path().join("workspace-a/.eclip");
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = ReviewIntegration::new(ReviewConfig::default(), echo_dir.clone(), store);
         let mut descriptor = echo_agent::skills::external::SkillDocument::parse(
@@ -2533,7 +2533,7 @@ mod tests {
 
         descriptor.location = temp
             .path()
-            .join("workspace-b/.eko/skills/test-skill/SKILL.md");
+            .join("workspace-b/.eclip/skills/test-skill/SKILL.md");
         assert!(
             !echo_agent::skills::external::SkillLoadPolicy::allows(&integration, &descriptor,)
                 .await
@@ -2544,7 +2544,7 @@ mod tests {
     #[tokio::test]
     async fn skill_policy_allows_linked_project_skills() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace/.eko");
+        let echo_dir = temp.path().join("workspace/.eclip");
         let project_root = temp.path().join("project");
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = ReviewIntegration::new_with_project_root(
@@ -2558,7 +2558,7 @@ mod tests {
         )
         .map_err(|error| error.to_string())?
         .into_descriptor();
-        descriptor.location = project_root.join(".eko/skills/project-skill/SKILL.md");
+        descriptor.location = project_root.join(".eclip/skills/project-skill/SKILL.md");
 
         assert!(
             echo_agent::skills::external::SkillLoadPolicy::allows(&integration, &descriptor,).await
@@ -2569,7 +2569,7 @@ mod tests {
     #[tokio::test]
     async fn skill_policy_rejects_unreadable_curator_state() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace/.eko");
+        let echo_dir = temp.path().join("workspace/.eclip");
         let state_path = echo_dir.join("evolution/curator-state.json");
         let state_parent = state_path
             .parent()
@@ -2606,7 +2606,7 @@ mod tests {
 
         let store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let ri = ReviewIntegration::new(ReviewConfig::default(), temp.path().join(".eko"), store);
+        let ri = ReviewIntegration::new(ReviewConfig::default(), temp.path().join(".eclip"), store);
         let layer_manager = ri
             .lease_generation()
             .map_err(|error| error.to_string())?
@@ -2656,7 +2656,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = Arc::new(ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eko"),
+            temp.path().join("workspace/.eclip"),
             Arc::new(echo_agent::memory::InMemoryStore::new()),
         ));
         let primary = projection_test_agent()?;
@@ -2715,7 +2715,7 @@ mod tests {
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = temp.path().join("shared-rule-projection");
-        std::fs::create_dir_all(root.join(".eko")).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(root.join(".eclip")).map_err(|error| error.to_string())?;
         {
             // 真实 Git 准备不能借用夹具父目录中的仓库；在本目录初始化并核对根。
             let directory = root.as_path();
@@ -2770,7 +2770,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active: chrono::Utc::now(),
         };
-        let echo_dir = root.join(".eko");
+        let echo_dir = root.join(".eclip");
         std::fs::write(echo_dir.join("learned-rules.md"), "ORIGINAL_SHARED_RULE")
             .map_err(|error| error.to_string())?;
         let store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
@@ -2856,9 +2856,10 @@ mod tests {
         // A malformed instruction source belonging to another live target is
         // rejected before rule files or the source Memory acquire new effects.
         let broken_project = temp.path().join("broken-explicit-project");
-        std::fs::create_dir_all(broken_project.join(".eko")).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(broken_project.join(".eclip"))
+            .map_err(|error| error.to_string())?;
         std::fs::create_dir(broken_project.join(".git")).map_err(|error| error.to_string())?;
-        std::fs::write(broken_project.join(".eko/project.md"), [0xff])
+        std::fs::write(broken_project.join(".eclip/project.md"), [0xff])
             .map_err(|error| error.to_string())?;
         let broken_primary = projection_test_agent()?;
         integration
@@ -2973,7 +2974,7 @@ mod tests {
     -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = temp.path().join("workspace");
-        let echo_dir = root.join(".eko");
+        let echo_dir = root.join(".eclip");
         std::fs::create_dir_all(root.join(".git")).map_err(|error| error.to_string())?;
         std::fs::create_dir_all(&echo_dir).map_err(|error| error.to_string())?;
         let rules_path = echo_dir.join("learned-rules.md");
@@ -3060,7 +3061,7 @@ mod tests {
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = temp.path().join("workspace");
-        let echo_dir = root.join(".eko");
+        let echo_dir = root.join(".eclip");
         std::fs::create_dir_all(root.join(".git")).map_err(|error| error.to_string())?;
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         TypedMemoryStore::new(store.clone())
@@ -3156,7 +3157,7 @@ mod tests {
         let first_store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
         let ri = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("first/.eko"),
+            temp.path().join("first/.eclip"),
             first_store,
         );
         let writes = Arc::new(AtomicUsize::new(0));
@@ -3200,7 +3201,7 @@ mod tests {
         use echo_agent::memory::{InMemoryStore, MemoryMeta, MemorySource, MemoryType};
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace/.eko");
+        let echo_dir = temp.path().join("workspace/.eclip");
         std::fs::create_dir_all(&echo_dir).map_err(|error| error.to_string())?;
         let integration = Arc::new(ReviewIntegration::new_scoped(
             ReviewConfig::default(),
@@ -3268,7 +3269,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = ReviewIntegration::new_scoped(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eko"),
+            temp.path().join("workspace/.eclip"),
             Arc::new(InMemoryStore::new()),
             "workspace:review".to_string(),
             "generation-review".to_string(),
@@ -3342,7 +3343,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eko"),
+            temp.path().join("workspace/.eclip"),
             Arc::new(InMemoryStore::new()),
         );
         let primary = projection_test_agent()?;
@@ -3384,7 +3385,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eko"),
+            temp.path().join("workspace/.eclip"),
             Arc::new(InMemoryStore::new()),
         );
         let lease = integration
@@ -3441,7 +3442,7 @@ mod tests {
     async fn strict_read_failure_preserves_last_good_and_owned_repair_publishes_next()
     -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace/.eko");
+        let echo_dir = temp.path().join("workspace/.eclip");
         std::fs::create_dir_all(&echo_dir).map_err(|error| error.to_string())?;
         let memory_path = echo_dir.join("MEMORY.md");
         std::fs::write(&memory_path, "last known good").map_err(|error| error.to_string())?;
@@ -3508,7 +3509,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eko"),
+            temp.path().join("workspace/.eclip"),
             Arc::new(InMemoryStore::new()),
         );
         let primary = projection_test_agent()?;
@@ -3550,7 +3551,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eko"),
+            temp.path().join("workspace/.eclip"),
             Arc::new(echo_agent::memory::InMemoryStore::new()),
         );
         let primary = projection_test_agent()?;
@@ -3583,7 +3584,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eko"),
+            temp.path().join("workspace/.eclip"),
             Arc::new(echo_agent::memory::InMemoryStore::new()),
         );
         let primary = projection_test_agent()?;
@@ -3640,7 +3641,7 @@ mod tests {
         let store_a = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = Arc::new(ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace-a/.eko"),
+            temp.path().join("workspace-a/.eclip"),
             store_a,
         ));
         let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
@@ -3668,7 +3669,10 @@ mod tests {
         let next = integration
             .lease_generation()
             .map_err(|error| error.to_string())?;
-        assert_eq!(next.echo_agent_dir(), temp.path().join("workspace-a/.eko"));
+        assert_eq!(
+            next.echo_agent_dir(),
+            temp.path().join("workspace-a/.eclip")
+        );
         Ok(())
     }
 
@@ -3693,7 +3697,7 @@ mod tests {
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = Arc::new(ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace-a/.eko"),
+            temp.path().join("workspace-a/.eclip"),
             store,
         ));
         let (child_started_sender, child_started_receiver) = tokio::sync::oneshot::channel();
@@ -3746,7 +3750,7 @@ mod tests {
     async fn dropped_observer_does_not_cancel_completed_evidence_settlement() -> Result<(), String>
     {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace-a/.eko");
+        let echo_dir = temp.path().join("workspace-a/.eclip");
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = Arc::new(ReviewIntegration::new(
             ReviewConfig::default(),
@@ -3815,7 +3819,7 @@ mod tests {
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = Arc::new(ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace-a/.eko"),
+            temp.path().join("workspace-a/.eclip"),
             store,
         ));
         let completed_child = async {
@@ -3873,7 +3877,7 @@ mod tests {
         fault: ReviewAppendFault,
     ) -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join("workspace/.eko");
+        let root = temp.path().join("workspace/.eclip");
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration =
             ReviewIntegration::new(ReviewConfig::default(), root.clone(), store.clone());
@@ -4003,7 +4007,7 @@ mod tests {
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = Arc::new(ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace-a/.eko"),
+            temp.path().join("workspace-a/.eclip"),
             store,
         ));
         let child =
@@ -4041,7 +4045,7 @@ mod tests {
     #[tokio::test]
     async fn admission_failure_never_polls_the_review() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join("workspace/.eko");
+        let root = temp.path().join("workspace/.eclip");
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
             root.clone(),
@@ -4081,7 +4085,7 @@ mod tests {
     #[tokio::test]
     async fn durable_unsettled_identity_blocks_retry_until_terminal() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join("workspace/.eko");
+        let root = temp.path().join("workspace/.eclip");
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
             root.clone(),
@@ -4175,7 +4179,7 @@ mod tests {
             let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
             let integration = ReviewIntegration::new(
                 ReviewConfig::default(),
-                temp.path().join("workspace/.eko"),
+                temp.path().join("workspace/.eclip"),
                 Arc::new(echo_agent::memory::InMemoryStore::new()),
             );
             let observer = Arc::new(ParkedObserver {
@@ -4262,7 +4266,7 @@ mod tests {
         use echo_agent::evolution::{SkillLifecycle, SkillMeta, SkillMutationKind};
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join("workspace/.eko");
+        let root = temp.path().join("workspace/.eclip");
         let skill_path = root.join("skills/manual/SKILL.md");
         std::fs::create_dir_all(
             skill_path
@@ -4376,7 +4380,7 @@ mod tests {
     #[test]
     fn failed_trigger_flush_stays_owned_and_retries_exactly_once() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace-a/.eko");
+        let echo_dir = temp.path().join("workspace-a/.eclip");
         std::fs::create_dir_all(&echo_dir).map_err(|error| error.to_string())?;
         let blocked_parent = echo_dir.join("evolution");
         std::fs::write(&blocked_parent, b"blocks directory creation")
@@ -4431,7 +4435,7 @@ mod tests {
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace-a/.eko"),
+            temp.path().join("workspace-a/.eclip"),
             store,
         );
         for index in 0..=MAX_PENDING_TRIGGERS {

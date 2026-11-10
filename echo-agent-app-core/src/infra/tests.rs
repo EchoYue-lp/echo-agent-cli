@@ -785,7 +785,7 @@ mod resolve_subagent_model_tests {
         let workspace = tempfile::tempdir()?;
         let config = tool_output_artifact_config(Some(workspace.path()));
 
-        assert_eq!(config.root_dir, workspace.path().join(".eko/artifacts"));
+        assert_eq!(config.root_dir, workspace.path().join(".eclip/artifacts"));
         assert!(config.root_dir.starts_with(workspace.path()));
         assert_eq!(config.threshold_bytes, 32 * 1024);
         assert_eq!(config.max_age_secs, Some(30 * 24 * 60 * 60));

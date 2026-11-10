@@ -22,6 +22,6 @@
 
 正文、窗口标题和安装包产品名使用 **Eclip**。官网产品页、文档首页、桌面欢迎页和品牌介绍同时展示 **/ˈɛk.lɪp/**；紧凑导航只显示产品名，避免挤占空间。
 
-`echo-agent` 继续是独立框架名，`echo-agent-sdk` 继续是独立 SDK 名。仓库、crate、二进制、`EKO_*` 环境变量、`eko.yaml`、`~/.eko`、bundle identifier `com.eko.desktop` 以及官网 `/eko` 路由保留技术身份，避免仅为更名改变已有数据与链接。
+`echo-agent` 继续是独立框架名，`echo-agent-sdk` 继续是独立 SDK 名。仓库、crate、二进制、`EKO_*` 环境变量、`eko.yaml`、bundle identifier `com.eko.desktop` 以及官网 `/eko` 路由保留技术身份。2026-11-10 用户另行要求默认数据根改为 `~/.eclip`、workspace 与项目状态目录改为 `.eclip/`；旧 `.eko` 数据原样保留，不自动迁移或回读。
 
 本次只改产品展示与图标，不改变运行时、公共 API 或示例合同，因此不新增架构 ADR，也不改代码示例。已运行桌面进程需要后续重新构建才能采用原生包名和 Dock 图标；源码更新不代表原生验收或官网部署已经完成。

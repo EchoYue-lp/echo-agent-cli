@@ -29,7 +29,7 @@ pub struct AgentPool {
     conversation_model_overrides: RwLock<HashMap<String, String>>,
     /// Working directory applied to existing and future pooled agents.
     working_dir: RwLock<Option<std::path::PathBuf>>,
-    /// Linked repository root used for project `AGENTS.md` and `.eko/skills/`.
+    /// Linked repository root used for project `AGENTS.md` and `.eclip/skills/`.
     project_root: RwLock<Option<std::path::PathBuf>>,
     permission_mode: RwLock<PermissionMode>,
     /// Workspace-scoped reasoning-depth publication. Mirrors

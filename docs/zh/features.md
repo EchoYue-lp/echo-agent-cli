@@ -148,8 +148,8 @@ watcher retained cell、按 typed cursor drain 到真实终态，再向全部 su
 绝不隐式停止 command 本身。
 
 EKO 不再随应用捆绑 Skill，也不维护默认启用集、方法论 baseline 或内置 catalog。
-SkillsHub 管理用户安装到 `~/.eko/skills/` 的独立 Skill；当前项目
-`<project>/.eko/skills/` 由项目运行时直接发现；Plugin 中的 Skill 由插件 generation 提供。
+SkillsHub 管理用户安装到 `~/.eclip/skills/` 的独立 Skill；当前项目
+`<project>/.eclip/skills/` 由项目运行时直接发现；Plugin 中的 Skill 由插件 generation 提供。
 `enabled-skills.json` 只记录用户 Skill 的启用选择，禁用项不会注册
 progressive activation entry 或 IntentRouter 候选。
 

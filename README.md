@@ -105,10 +105,10 @@ Eclip 按以下优先级查找配置文件：
 1. 命令行参数: `--config <path>`
 2. 环境变量: `EKO_CONFIG`
 3. 当前目录: `./eko.yaml`
-4. 用户目录: `~/.eko/config.yaml`
+4. 用户目录: `~/.eclip/config.yaml`
 
 MCP 配置优先级：`--mcp-config` → YAML `mcp.config_path` →
-`MCP_CONFIG_PATH` → `~/.eko/mcp.json`
+`MCP_CONFIG_PATH` → `~/.eclip/mcp.json`
 
 ---
 
@@ -195,7 +195,7 @@ cargo gui-run
 
 `Cargo.toml` 的 `default-run` 与唯一产品 `[[bin]]` 均为 `echo-agent-tauri`，
 Tauri runner 与 `mainBinaryName` 继续选择同一二进制。独立 `echo-agent-cli` binary 已移除；
-这不修改包名、`com.eko.desktop` identifier 或 `~/.eko`／workspace `.eko` 数据路径。
+包名和 `com.eko.desktop` identifier 保持技术标识；默认用户数据根为 `~/.eclip`，workspace 状态位于 `.eclip/`。
 
 新包须实际构建并核对 `Info.plist` 的 `CFBundleExecutable`、包内二进制和内嵌前端资源。入口配置修正后，仍须对每个实际新包分别完成打包结果和原生运行验收；旧裸 binary 和单独静态页面不作为新包已通过的证据。
 
@@ -396,12 +396,12 @@ ExecutionStatus与原EOF；整个TaskRun／Goal是否完成继续由应用原权
 
 三层记忆架构：
 
-- **User** — 全局用户偏好和指令（`~/.eko/`）
-- **Project** — 项目级上下文和规则（`.eko/`）
+- **User** — 全局用户偏好和指令（`~/.eclip/`）
+- **Project** — 项目级上下文和规则（`.eclip/`）
 - **Local** — 本地开发环境特定配置
 
 项目根到当前工作目录的 `AGENTS.md` / `AGENTS.override.md` 会统一进入项目指令投影；
-项目 `.eko/skills/` 中的 Skill 会在运行时自动发现。相同名称按项目 Skill、Plugin Skill、
+项目 `.eclip/skills/` 中的 Skill 会在运行时自动发现。相同名称按项目 Skill、Plugin Skill、
 用户 Skill 的顺序优先，项目 Skill 不写入全局启停文件。
 
 GUI沿原自动记忆开关与提取入口生成带证据候选，统一进入Review Inbox；按原策略采纳后才写入长期记忆。独立console的`/auto-memory`不再是当前操作入口。
@@ -417,12 +417,12 @@ Framework 的具名物理撤销与 SDK 正式采用分别由各自精确源码�
 
 ## 📁 工作区
 
-工作区存储在 `~/.eko/workspaces/` 下，包含：
+工作区存储在 `~/.eclip/workspaces/` 下，包含：
 
 ```
 workspaces/
 ├── {workspace-id}/
-│   └── .eko/
+│   └── .eclip/
 │       ├── conversations/    # 文件化对话记录与搜索
 │       ├── memory/            # 记忆存储
 │       ├── tasks/             # 任务状态

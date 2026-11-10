@@ -275,11 +275,11 @@ receipt 把 Deferred/Stop 反馈给外层 owner；surface cancel 使用 root id�
 
 ## 文件持久化
 
-EKO 启动时把 framework 用户数据根设置为 `~/.eko`，也可用 `EKO_DATA_DIR` 覆盖。
+EKO 启动时把 framework 用户数据根设置为 `~/.eclip`，也可用 `EKO_DATA_DIR` 覆盖。
 应用不启用 SQLite。
 
 ```text
-~/.eko/
+~/.eclip/
   config.yaml
   mcp.json
   hooks.yaml
@@ -288,7 +288,7 @@ EKO 启动时把 framework 用户数据根设置为 `~/.eko`，也可用 `EKO_DA
   plugins/
   workspaces/
     <workspace-id>/
-      .eko/
+      .eclip/
         workspace.json
         sessions/
         conversations/
@@ -306,7 +306,7 @@ EKO 启动时把 framework 用户数据根设置为 `~/.eko`，也可用 `EKO_DA
 
 所有 path 都应通过 `echo_agent::paths` 或 `WorkspaceLayout` 解析。EKO 不扫描或导入
 `~/.echo-agent`，也不得给应用引入 `SqliteStore`/`SqliteConversationStore`。
-`.eko/workspace.json` 是唯一可读取 workspace manifest。root `.workspace.json` 只在创建时
+`.eclip/workspace.json` 是唯一可读取 workspace manifest。root `.workspace.json` 只在创建时
 用于防止误覆盖目录，不会被解析或迁移。
 
 ## 扩展与专业能力
@@ -316,7 +316,7 @@ EKO 启动时把 framework 用户数据根设置为 `~/.eko`，也可用 `EKO_DA
 - Plugin：framework 从根 `plugin.json` 和固定组件目录生成不可变 prepared generation；EKO
   在 captured workspace target 上补充产品组件，完整验证后才替换 live generation。rollback
   使用 exact apply receipt，不重读旧文件。
-- Skill：用户安装、当前项目 `.eko/skills/` 与 Plugin generation 提供的外部 Skill 都通过
+- Skill：用户安装、当前项目 `.eclip/skills/` 与 Plugin generation 提供的外部 Skill 都通过
   framework loader；SkillsHub 负责用户 artifact 的 discovery/install/sync，不拥有第二份
   live registry。
 - 分析/研究：计划、脚本、数据、source/evidence/review/report 都保存为可检查 artifact。

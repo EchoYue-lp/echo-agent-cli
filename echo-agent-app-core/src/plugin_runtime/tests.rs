@@ -2572,7 +2572,7 @@ mod tests {
     ///
     /// `RegistrySource::Default` scans the process-wide EKO data root, so a real
     /// `AgentRuntime` bootstrap must not see (or write to) the developer's
-    /// `~/.eko`. The child owns a throwaway root and a private parked-receipt
+    /// `~/.eclip`. The child owns a throwaway root and a private parked-receipt
     /// ledger for the whole process lifetime.
     fn isolated_bootstrap_child(name: &str) -> Result<bool, String> {
         if std::env::var_os("EKO_BOOTSTRAP_ISOLATED").is_some() {

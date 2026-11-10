@@ -4451,7 +4451,7 @@ mod tests {
         use echo_agent::memory::{InMemoryStore, Store};
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let pinned_root = temp.path().join("pinned/.eko");
+        let pinned_root = temp.path().join("pinned/.eclip");
         let pinned_integration = crate::evolution::ReviewIntegration::new(
             ReviewConfig::default(),
             pinned_root.clone(),
@@ -4463,7 +4463,7 @@ mod tests {
 
         let live_integration = std::sync::Arc::new(crate::evolution::ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("live/.eko"),
+            temp.path().join("live/.eclip"),
             std::sync::Arc::new(InMemoryStore::new()) as std::sync::Arc<dyn Store>,
         ));
         let resources = crate::chat_resources::ChatResources {
@@ -5786,7 +5786,7 @@ mod tests {
         use std::sync::Arc;
         let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
         let store = Arc::new(
-            TaskRuntimeStore::new_in_memory_with_shadow_root(temporary.path().join(".eko/tasks"))
+            TaskRuntimeStore::new_in_memory_with_shadow_root(temporary.path().join(".eclip/tasks"))
                 .map_err(|error| error.to_string())?,
         );
         let _resources = store.test_resource_scope();
@@ -5809,7 +5809,7 @@ mod tests {
         store
             .record_run_steer(&run_id, "original-steer", &original)
             .map_err(|error| error.to_string())?;
-        let artifacts = temporary.path().join(".eko/artifacts");
+        let artifacts = temporary.path().join(".eclip/artifacts");
         std::fs::write(&artifacts, "阻断原产品数据artifact目录")
             .map_err(|error| error.to_string())?;
         let model =

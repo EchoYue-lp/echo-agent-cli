@@ -14,11 +14,13 @@ mod tests {
             SkillMutationRequest,
         };
 
-        let authority = crate::evolution::review_integration::skill_mutation_authority(
-            echo_agent_dir,
-        )
-        .map_err(|error| error.to_string())?;
-        let before = authority.curator().load_state().map_err(|error| error.to_string())?;
+        let authority =
+            crate::evolution::review_integration::skill_mutation_authority(echo_agent_dir)
+                .map_err(|error| error.to_string())?;
+        let before = authority
+            .curator()
+            .load_state()
+            .map_err(|error| error.to_string())?;
         let mut after = before.clone();
         let now = chrono::Utc::now();
         after.skills.insert(
@@ -48,14 +50,20 @@ mod tests {
             curator_after: after,
             rollback_of: None,
         };
-        let preview = authority.preview(&request).map_err(|error| error.to_string())?;
+        let preview = authority
+            .preview(&request)
+            .map_err(|error| error.to_string())?;
         let approval = SkillApprovalArtifact::new(
             uuid::Uuid::new_v4().to_string(),
             preview.operation_digest,
             "eko:test-fixture",
             now,
         );
-        match authority.apply(request, approval).await.map_err(|error| error.to_string())? {
+        match authority
+            .apply(request, approval)
+            .await
+            .map_err(|error| error.to_string())?
+        {
             SkillMutationOutcome::Applied(_) | SkillMutationOutcome::AlreadyApplied(_) => Ok(()),
             outcome => Err(format!("Draft fixture did not settle: {outcome:?}")),
         }
@@ -335,7 +343,8 @@ mod tests {
     -> Result<(), String> {
         use crate::extension_commands::ExtensionCommandDispatcher;
         let fixture = fanout_fixture(2).await?;
-        let (scope_a, _runtime_a) = hook_test_target(&fixture, 0, "scoped-test-a", "read_file").await?;
+        let (scope_a, _runtime_a) =
+            hook_test_target(&fixture, 0, "scoped-test-a", "read_file").await?;
         let (scope_b, _runtime_b) =
             hook_test_target(&fixture, 1, "scoped-test-b", "read_file|write_file").await?;
         let current = fixture
@@ -372,7 +381,9 @@ mod tests {
                 "hook-test-a".to_string(),
             )
             .await;
-        assert!(checked_hook_test_matches(unmatched, &scope_a, "no-match-a", "write_file")?.is_empty());
+        assert!(
+            checked_hook_test_matches(unmatched, &scope_a, "no-match-a", "write_file")?.is_empty()
+        );
         let decoy_positive = dispatcher
             .dispatch_for_scope(
                 scope_b.clone(),
@@ -390,13 +401,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scoped_hook_test_rejects_foreign_generation_and_unknown_workspace() -> Result<(), String> {
+    async fn scoped_hook_test_rejects_foreign_generation_and_unknown_workspace()
+    -> Result<(), String> {
         use crate::extension_commands::{
             ExtensionCommandDispatcher, ExtensionCommandReceipt, ExtensionCommandStatus,
         };
         let fixture = fanout_fixture(2).await?;
-        let (scope_a, _runtime_a) = hook_test_target(&fixture, 0, "scoped-test-a", "read_file").await?;
-        let (scope_b, _runtime_b) = hook_test_target(&fixture, 1, "scoped-test-b", "read_file").await?;
+        let (scope_a, _runtime_a) =
+            hook_test_target(&fixture, 0, "scoped-test-a", "read_file").await?;
+        let (scope_b, _runtime_b) =
+            hook_test_target(&fixture, 1, "scoped-test-b", "read_file").await?;
         let dispatcher = ExtensionCommandDispatcher::new(fixture.state.clone());
         let mut foreign_generation = scope_a.clone();
         foreign_generation.workspace_generation = scope_b.workspace_generation.clone();
@@ -455,8 +469,10 @@ mod tests {
     async fn scoped_hook_test_keeps_captured_runtime_after_focus_switch() -> Result<(), String> {
         use crate::extension_commands::ExtensionCommandDispatcher;
         let fixture = fanout_fixture(2).await?;
-        let (scope_a, _runtime_a) = hook_test_target(&fixture, 0, "scoped-test-a", "read_file").await?;
-        let (scope_b, runtime_b) = hook_test_target(&fixture, 1, "scoped-test-b", "read_file").await?;
+        let (scope_a, _runtime_a) =
+            hook_test_target(&fixture, 0, "scoped-test-a", "read_file").await?;
+        let (scope_b, runtime_b) =
+            hook_test_target(&fixture, 1, "scoped-test-b", "read_file").await?;
         let next = fixture
             .workspaces
             .first()
@@ -503,7 +519,7 @@ mod tests {
     #[tokio::test]
     async fn curated_skill_artifact_and_lifecycle_commit_are_idempotent() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_agent_dir = temp.path().join(".eko");
+        let echo_agent_dir = temp.path().join(".eclip");
         let draft_path = echo_agent_dir.join("skills/_drafts/curated-fixture/SKILL.md");
         let draft_parent = draft_path
             .parent()
@@ -517,7 +533,8 @@ mod tests {
         seed_curated_draft(&echo_agent_dir, "curated-fixture", &draft_path).await?;
         let curator = crate::evolution::workspace_curator(&echo_agent_dir);
 
-        let committed = promote_curated_skill_artifact(echo_agent_dir.clone(), "curated-fixture").await?;
+        let committed =
+            promote_curated_skill_artifact(echo_agent_dir.clone(), "curated-fixture").await?;
         assert!(!committed.idempotent);
         assert!(committed.active_path.is_file());
         let active = curator
@@ -537,7 +554,7 @@ mod tests {
     #[tokio::test]
     async fn caller_drop_does_not_cancel_curated_skill_promotion() -> Result<(), String> {
         let fixture = fanout_fixture(0).await?;
-        let echo_agent_dir = fixture.temp.path().join("curated-workspace/.eko");
+        let echo_agent_dir = fixture.temp.path().join("curated-workspace/.eclip");
         let draft_path = echo_agent_dir.join("skills/_drafts/curated-drop/SKILL.md");
         let draft_parent = draft_path
             .parent()
@@ -692,8 +709,12 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let retired_host = Arc::downgrade(&old_host);
         drop(old_host);
-        let old_lease = old_review.lease_generation().map_err(|error| error.to_string())?;
-        let old_manager = old_lease.layer_manager().map_err(|error| error.to_string())?;
+        let old_lease = old_review
+            .lease_generation()
+            .map_err(|error| error.to_string())?;
+        let old_manager = old_lease
+            .layer_manager()
+            .map_err(|error| error.to_string())?;
         let retired_memory = Arc::downgrade(&old_manager);
         drop(old_manager);
         drop(old_lease);
@@ -714,10 +735,23 @@ mod tests {
             return Err(format!(
                 "retired workspace memory manager is still retained (strong_count={}, host={}, pool={}, agent={}, review={}, primary_bound={:?}, pool_bound={:?})",
                 Arc::strong_count(&old_manager),
-                retired_host.upgrade().map(|host| Arc::strong_count(&host)).unwrap_or(0),
-                retired_pool.as_ref().and_then(std::sync::Weak::upgrade).map(|pool| Arc::strong_count(&pool)).unwrap_or(0),
-                retired_agent.upgrade().map(|agent| Arc::strong_count(&agent)).unwrap_or(0),
-                retired_review.upgrade().map(|review| Arc::strong_count(&review)).unwrap_or(0),
+                retired_host
+                    .upgrade()
+                    .map(|host| Arc::strong_count(&host))
+                    .unwrap_or(0),
+                retired_pool
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .map(|pool| Arc::strong_count(&pool))
+                    .unwrap_or(0),
+                retired_agent
+                    .upgrade()
+                    .map(|agent| Arc::strong_count(&agent))
+                    .unwrap_or(0),
+                retired_review
+                    .upgrade()
+                    .map(|review| Arc::strong_count(&review))
+                    .unwrap_or(0),
                 projection.as_ref().map(|receipt| receipt.primary_bound),
                 projection.as_ref().map(|receipt| receipt.pool_bound),
             ));
@@ -954,12 +988,12 @@ mod tests {
             .await
             .map_err(|error| error.to_string())?;
         assert!(!receipt.idempotent);
-        assert!(
-            receipt
-                .target_receipts
+        assert!(receipt.target_receipts.iter().any(|target| {
+            target
+                .changed_entries
                 .iter()
-                .any(|target| target.changed_entries.iter().any(|name| name == "fanout-skill"))
-        );
+                .any(|name| name == "fanout-skill")
+        }));
         Ok(())
     }
 
@@ -1112,7 +1146,6 @@ mod tests {
         Ok(())
     }
 
-
     #[tokio::test]
     async fn mutation_permit_serializes_two_surface_commands() -> Result<(), String> {
         let service = Arc::new(ExtensionControlService::default());
@@ -1231,7 +1264,7 @@ mod tests {
             .current_extension_control()
             .await
             .map_err(|error| error.to_string())?;
-        let hook_dir = control.project_root().join(".eko");
+        let hook_dir = control.project_root().join(".eclip");
         std::fs::create_dir_all(&hook_dir).map_err(|error| error.to_string())?;
         std::fs::write(
             hook_dir.join("hooks.yaml"),

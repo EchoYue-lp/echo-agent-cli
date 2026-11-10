@@ -44,7 +44,7 @@
 
 ## 当前 GUI 产品名称：Eclip
 
-用户于 2026-11-06 明确纠正：GUI 产品名称为 **Eclip**。对外界面、弹窗、产品说明、默认助手身份和应用 HTTP User-Agent 均使用 Eclip；后文 EKO 仅为历史产品称呼，既有规则仍约束同一应用。`echo-agent-cli`、`EkoConfig`、`EKO_*` 环境变量、`.eko` 数据目录和既有 bundle identifier 是技术标识，不因品牌修正而另建数据或自动迁移。通用 `echo-agent` 框架不硬编码 Eclip 品牌，产品身份由应用注入。
+用户于 2026-11-06 明确纠正：GUI 产品名称为 **Eclip**。对外界面、弹窗、产品说明、默认助手身份和应用 HTTP User-Agent 均使用 Eclip；后文 EKO 仅为历史产品称呼，既有规则仍约束同一应用。`echo-agent-cli`、`EkoConfig`、`EKO_*` 环境变量和既有 bundle identifier 继续保留技术标识。用户于 2026-11-10 明确要求默认数据目录由 `.eko` 改为 `.eclip`：用户根为 `~/.eclip`，工作区及项目状态根为 `<root>/.eclip`；绝对 `EKO_DATA_DIR` 仍可覆盖用户根。旧 `.eko` 数据原样保留，不自动搬迁、合并、删除或回读。通用 `echo-agent` 框架不硬编码 Eclip 品牌，产品身份由应用注入。
 
 本文件是 AI agent 在本仓库工作时的**最高优先级约束**(优先级高于 agent 默认行为和任何技能),请严格遵守。本仓库可独立检出使用,本文件即完整约束,不依赖外部 superproject。
 

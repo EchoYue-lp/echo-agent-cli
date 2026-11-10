@@ -6,8 +6,8 @@
 //! # 目录结构
 //!
 //! ```text
-//! ~/.eko/workspaces/{id}/
-//! └── .eko/           # 系统数据（默认隐藏）
+//! ~/.eclip/workspaces/{id}/
+//! └── .eclip/           # 系统数据（默认隐藏）
 //!     ├── workspace.json     # 清单文件
 //!     ├── sessions/          # 会话历史
 //!     ├── conversations/     # 对话记录（前端持久化）

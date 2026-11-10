@@ -32,7 +32,7 @@ GUI 用户在“设置 -> 模型 Provider”中：
 3. 为每个模型明确选择 `chat_completions`、`responses` 或 `anthropic`。
 4. 选择输入能力并设为默认模型。
 
-也可在原配置位置准备 `./eko.yaml` 或 `~/.eko/config.yaml`。最小示例：
+也可在原配置位置准备 `./eko.yaml` 或 `~/.eclip/config.yaml`。最小示例：
 
 ```yaml
 model:
@@ -119,7 +119,7 @@ Plugin、Skill、Memory、附件与共享恢复；隐藏窗口不停止这些后
 
 ## MCP 与 Browser
 
-默认 MCP 文件是 `~/.eko/mcp.json`：
+默认 MCP 文件是 `~/.eclip/mcp.json`：
 
 ```json
 {
@@ -134,15 +134,15 @@ Plugin、Skill、Memory、附件与共享恢复；隐藏窗口不停止这些后
 ```
 
 优先级为 `--mcp-config`、YAML `mcp.config_path`、`MCP_CONFIG_PATH`、
-`~/.eko/mcp.json`。
+`~/.eclip/mcp.json`。
 
 浏览器自动化由用户自行配置 MCP 服务提供，应用不会内置或自动启动 Playwright。
 详见[配置指南](./configuration.md)。
 
 ## 数据位置
 
-EKO 默认使用 `~/.eko/`，可通过 `EKO_DATA_DIR` 覆盖。每个 workspace 的会话、任务、
-记忆、artifact 和 trace 位于 workspace 根的 `.eko/` 下。EKO 不使用 SQLite。
+EKO 默认使用 `~/.eclip/`，可通过 `EKO_DATA_DIR` 覆盖。每个 workspace 的会话、任务、
+记忆、artifact 和 trace 位于 workspace 根的 `.eclip/` 下。EKO 不使用 SQLite。
 
 ## 下一步
 

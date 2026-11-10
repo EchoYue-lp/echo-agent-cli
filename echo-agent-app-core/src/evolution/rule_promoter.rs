@@ -1284,7 +1284,7 @@ mod tests {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let outside = dir.path().join("outside-rules.md");
         std::fs::write(&outside, "outside authority").map_err(|error| error.to_string())?;
-        let rules_path = dir.path().join("workspace/.eko/learned-rules.md");
+        let rules_path = dir.path().join("workspace/.eclip/learned-rules.md");
         let rules_parent = rules_path
             .parent()
             .ok_or_else(|| "rules path has no parent".to_string())?;
@@ -1344,8 +1344,8 @@ mod tests {
         let store_b: Arc<dyn Store> = Arc::new(InMemoryStore::new());
         seed_memory(store_a.clone(), "a", "workspace a").await?;
         seed_memory(store_b.clone(), "b", "workspace b").await?;
-        let rules_a = dir.path().join("a/.eko/learned-rules.md");
-        let rules_b = dir.path().join("b/.eko/learned-rules.md");
+        let rules_a = dir.path().join("a/.eclip/learned-rules.md");
+        let rules_b = dir.path().join("b/.eclip/learned-rules.md");
         let promoter_a = test_promoter(store_a.clone(), rules_a.clone());
         let promoter_b = test_promoter(store_b.clone(), rules_b.clone());
         let proposal_a = only_proposal(&promoter_a).await?;
