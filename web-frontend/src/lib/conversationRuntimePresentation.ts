@@ -49,6 +49,8 @@ export interface SubagentRuntimeRecord {
   attempt?: number;
   startedAt: number;
   durationMs?: number;
+  /** 已观测的缺口不能因有界事件列表截断而被遗忘。 */
+  hasStreamGap?: boolean;
   events?: readonly { event: string }[];
 }
 
@@ -266,10 +268,13 @@ export function summarizeSubagents(
 ): SubagentScopeSummary {
   const scoped = scopeSubagentRuns(records, scope);
   const reasons = [...(read.reasons ?? [])];
-  const hasStreamGap = scoped.some((record) =>
-    (record.events ?? []).some((event) => event.event === 'subagent_stream_gap')
+  const hasStreamGap = scoped.some(
+    (record) =>
+      record.hasStreamGap ||
+      (record.events ?? []).some((event) => event.event === 'subagent_stream_gap')
   );
   if (hasStreamGap) reasons.push('子智能体事件流存在缺口');
+  const readStatus = read.status === 'complete' && hasStreamGap ? 'incomplete' : read.status;
   let running = 0;
   let attention = 0;
   let finished = 0;
@@ -279,13 +284,13 @@ export function summarizeSubagents(
     else finished += 1;
   }
   return {
-    readStatus: read.status,
+    readStatus,
     reasons: [...new Set(reasons)],
     total: scoped.length,
     running,
     attention,
     finished,
-    precise: read.status === 'complete' && !hasStreamGap,
+    precise: readStatus === 'complete',
     hasRecords: scoped.length > 0,
     hasStreamGap,
   };
@@ -307,8 +312,8 @@ export function subagentHeaderLabel(summary: SubagentScopeSummary): string | nul
 export type SubagentGroup = 'running' | 'attention' | 'finished' | 'unknown';
 
 /**
- * 弹层分组。running 只有在读取完整时才可以宣称为"运行中"；读取不完整时，
- * 处于 running 的记录仍按运行中展示，但整组会同时带上"状态不完整"说明。
+ * 弹层的结构分组。消费方必须结合 precise，把不完整读取中的 running 记录
+ * 展示为"状态待确认"，不能把缺少终态的旧记录称为当前运行中。
  */
 export function subagentGroupOf(record: SubagentRuntimeRecord): SubagentGroup {
   if (record.status === 'running') return 'running';

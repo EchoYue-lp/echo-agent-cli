@@ -34,12 +34,27 @@ function supplement(
 }
 
 describe('展示读取完整性', () => {
-  it('没有 turn_source 的普通消息不参与评估', () => {
-    const messages = [message()];
+  it('空白会话与无执行来源的普通用户消息不产生缺口', () => {
+    expect(assessPresentationRead([], new Map()).status).toBe('complete');
+    const messages = [message({ role: 'user' })];
     expect(assessPresentationRead(messages, savedPresentationBySource(messages))).toEqual({
       status: 'complete',
       reasons: [],
     });
+  });
+
+  it('历史 assistant 没有可信来源时不能宣称完整零记录', () => {
+    const messages = [message()];
+    expect(assessPresentationRead(messages, savedPresentationBySource(messages)).status).toBe(
+      'incomplete'
+    );
+  });
+
+  it('即使没有 turn_source 也保留后端明确标记的不可用事实', () => {
+    const messages = [message({ role: 'user', presentation_unavailable: true })];
+    expect(assessPresentationRead(messages, savedPresentationBySource(messages)).reasons).toContain(
+      '展示补充不可用'
+    );
   });
 
   it('补充完整时判为 complete', () => {

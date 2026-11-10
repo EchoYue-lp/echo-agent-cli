@@ -1,7 +1,8 @@
 /**
  * Canonical SubagentRun execution-flow store.
  *
- * Consumes the unified `execution://event` channel (kind="subagent"). The
+ * Consumes lifecycle events from the canonical journaled `chat://event`
+ * ingress and persisted replay. `execution://event` carries secondary tool summaries. The
  * legacy `subagent://trace` / `subagent://event` channels and their stores
  * (`subagentTraceStore`, `subagentStore`) were deleted in Phase 4c; this is now
  * the single source of truth for subagent execution-flow events.
@@ -181,6 +182,8 @@ export interface SubagentRunState {
   usageEvents?: ExecutionEvent[];
   /** Bounded lifecycle and usage event log. Tool details live in toolExecutionStore. */
   events: ExecutionEvent[];
+  /** 当前读取批次内已确认的缺口，独立于有界的事件明细。 */
+  hasStreamGap?: boolean;
 }
 
 interface SubagentRunStore {
@@ -190,7 +193,7 @@ interface SubagentRunStore {
    * 事件覆盖不了旧缺口，只有覆盖该缺口的下一批读取才能恢复精确口径。
    */
   readBinding: SubagentReadBinding | null;
-  /** Ingest one `execution://event` payload (kind must be "subagent"). */
+  /** Ingest one normalized lifecycle event (kind must be "subagent"). */
   ingest: (ev: ExecutionEvent) => void;
   /** 与 reducer 同一准入批次提交读取范围，避免旧集合配新完整性。 */
   setReadBinding: (binding: SubagentReadBinding | null) => void;
@@ -752,7 +755,8 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
       const frameworkSequenced = Boolean(
         ev.framework_event || ev.agent_envelope || ev.runtime_replay || ev.native_decode_error
       );
-      if (previousTerminal && !frameworkSequenced) {
+      // gap 由应用投影而没有 framework_event；它补充读取完整性，不改写既有终态。
+      if (previousTerminal && !frameworkSequenced && ev.event !== 'subagent_stream_gap') {
         return s;
       }
       const compatibleTerminal =
@@ -840,6 +844,7 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
         background: typeof ev.background === 'boolean' ? ev.background : run.background,
         outcome,
         usageEvents,
+        hasStreamGap: run.hasStreamGap || ev.event === 'subagent_stream_gap',
         events,
       };
       return { runs: { ...s.runs, [storeKey]: next } };

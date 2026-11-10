@@ -10,7 +10,8 @@ vi.hoisted(() => {
 import { createElement } from 'react';
 import { cleanup, fireEvent, render, screen, within, waitFor } from '@testing-library/react';
 import { useToolExecutionStore } from './toolExecutionStore';
-import { useSubagentRunStore } from './subagentRunStore';
+import { readInputForScope, useSubagentRunStore } from './subagentRunStore';
+import { subagentHeaderLabel, summarizeSubagents } from '../lib/conversationRuntimePresentation';
 import { useToastStore } from './toastStore';
 import { MessageBubble } from '../components/chat/MessageBubble';
 
@@ -168,6 +169,7 @@ beforeEach(() => {
     id: data.id,
   }));
   useChatStore.getState().clearMessages();
+  useSubagentRunStore.getState().clear();
   useConversationStore.setState({
     workspaceId: 'global',
     activeId: null,
@@ -267,6 +269,41 @@ describe('conversation clear identity', () => {
 });
 
 describe('conversation message identity', () => {
+  it('binds the first saved identity before live Subagent events and resets it for a new draft', async () => {
+    await useConversationStore.getState().startNew();
+    const address = await useConversationStore
+      .getState()
+      .saveCurrent([{ id: 'first', role: 'user', content: 'delegate work', timestamp: 1 }]);
+    const scope = {
+      workspaceId: 'global',
+      workspaceGeneration: 'global',
+      conversationId: address?.conversation_id ?? null,
+    };
+    expect(scope.conversationId).toBeTruthy();
+    useSubagentRunStore.getState().ingest({
+      kind: 'subagent',
+      event: 'started',
+      workspace_id: 'global',
+      conversation_id: scope.conversationId ?? '',
+      run_id: 'first-run',
+      subagent_run_id: 'first-child',
+      agent: 'explorer',
+    });
+    const children = useSubagentRunStore.getState();
+    const summary = summarizeSubagents(
+      Object.values(children.runs),
+      scope,
+      readInputForScope(children.readBinding, scope)
+    );
+    expect(subagentHeaderLabel(summary)).toBe('子智能体：1 运行中');
+    await useConversationStore.getState().startNew();
+    expect(useSubagentRunStore.getState().readBinding).toMatchObject({
+      conversationId: null,
+      status: 'complete',
+    });
+    expect(useSubagentRunStore.getState().runs).toEqual({});
+  });
+
   it('returns the original saved address without selecting it after another conversation opens', async () => {
     const created = deferred<{ kind: string; id: string }>();
     mocks.saveConversation.mockReturnValueOnce(created.promise);
@@ -283,6 +320,7 @@ describe('conversation message identity', () => {
     created.resolve({ kind: 'primary', id: requestedId });
     expect(await saving).toEqual({ workspace_id: 'global', conversation_id: requestedId });
     expect(useConversationStore.getState().activeId).toBe('other-conversation');
+    expect(useSubagentRunStore.getState().readBinding?.conversationId).toBe('other-conversation');
     expect(useChatStore.getState().messages.map((message) => message.content)).toEqual([
       'other conversation',
     ]);
@@ -303,6 +341,25 @@ describe('conversation message identity', () => {
       newConversationEpoch: 1,
     });
     expect(useChatStore.getState().messages).toEqual([]);
+    expect(useSubagentRunStore.getState().readBinding).toMatchObject({
+      conversationId: null,
+      status: 'complete',
+    });
+  });
+
+  it('does not adopt or bind an old creation if its identity observer opens a new draft', async () => {
+    const address = await useConversationStore
+      .getState()
+      .saveCurrent(
+        [{ id: 'first', role: 'user', content: 'old draft', timestamp: 1 }],
+        () => void useConversationStore.getState().startNew()
+      );
+    expect(address?.conversation_id).toBeTruthy();
+    expect(useConversationStore.getState().activeId).toBeNull();
+    expect(useSubagentRunStore.getState().readBinding).toMatchObject({
+      conversationId: null,
+      status: 'complete',
+    });
   });
 
   it('selects its own first conversation and returns its confirmed address normally', async () => {

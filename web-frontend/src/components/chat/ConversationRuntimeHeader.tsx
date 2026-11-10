@@ -17,7 +17,7 @@ import { SubagentStatusPopover } from './SubagentStatusPopover';
 
 /** 工作区 kind 是带标签的联合值；历史数据里也可能是裸字符串。 */
 function workspaceKindValue(workspace: Workspace | null): string | null {
-  if (!workspace) return null;
+  if (!workspace) return 'general';
   const kind = workspace.kind as unknown;
   if (typeof kind === 'string') return kind;
   if (kind && typeof kind === 'object' && typeof (kind as { type?: unknown }).type === 'string')

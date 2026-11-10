@@ -66,6 +66,11 @@ function renderHeader(options: {
 afterEach(cleanup);
 
 describe('顶部专业模式', () => {
+  it('全局无工作区时展示标准模式', () => {
+    renderHeader({ kind: null });
+    expect(screen.getByRole('button', { name: '标准模式' })).toBeTruthy();
+  });
+
   it.each([
     ['general', '标准模式'],
     ['code', '代码模式'],
@@ -102,6 +107,15 @@ describe('顶部专业模式', () => {
 });
 
 describe('顶部子智能体摘要', () => {
+  it('完整冷读取后出现事件缺口时不再宣称精确运行数或运行状态', () => {
+    renderHeader({ records: [subagent({ events: [{ event: 'subagent_stream_gap' }] })] });
+    fireEvent.click(screen.getByRole('button', { name: '子智能体状态不完整' }));
+    const dialog = screen.getByRole('dialog', { name: '子智能体运行状态' });
+    expect(within(dialog).getByText(/子智能体事件流存在缺口/)).toBeTruthy();
+    expect(within(dialog).queryByRole('heading', { name: '运行中' })).toBeNull();
+    expect(within(dialog).getByText('运行状态待确认')).toBeTruthy();
+  });
+
   it('完整读取且无记录时隐藏入口', () => {
     renderHeader({ records: [] });
     expect(screen.queryByRole('button', { name: /子智能体/ })).toBeNull();

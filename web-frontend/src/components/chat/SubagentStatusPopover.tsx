@@ -69,7 +69,16 @@ function durationText(record: SubagentRuntimeRecord): string | null {
   return null;
 }
 
-function SubagentRow({ record, onOpen }: { record: SubagentRuntimeRecord; onOpen: () => void }) {
+function SubagentRow({
+  record,
+  precise,
+  onOpen,
+}: {
+  record: SubagentRuntimeRecord;
+  precise: boolean;
+  onOpen: () => void;
+}) {
+  const unconfirmedRunning = record.status === 'running' && !precise;
   return (
     <li>
       <button
@@ -77,7 +86,13 @@ function SubagentRow({ record, onOpen }: { record: SubagentRuntimeRecord; onOpen
         onClick={onOpen}
         className="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
       >
-        <span className="mt-1 shrink-0">{statusIcon(record.status)}</span>
+        <span className="mt-1 shrink-0">
+          {unconfirmedRunning ? (
+            <AlertTriangle size={12} className="text-[var(--color-warning)]" aria-hidden="true" />
+          ) : (
+            statusIcon(record.status)
+          )}
+        </span>
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1.5">
             <span className="truncate text-[12px] text-[var(--text-primary)]">
@@ -89,7 +104,7 @@ function SubagentRow({ record, onOpen }: { record: SubagentRuntimeRecord; onOpen
               </span>
             )}
             <span className="ml-auto shrink-0 text-[10px] text-[var(--text-tertiary)]">
-              {STATUS_TEXT[record.status]}
+              {unconfirmedRunning ? '运行状态待确认' : STATUS_TEXT[record.status]}
             </span>
           </span>
           {record.task && (
@@ -209,13 +224,14 @@ export function SubagentStatusPopover({
               return (
                 <section key={group} className="mb-1">
                   <h3 className="px-2 py-1 text-[10px] font-medium text-[var(--text-tertiary)]">
-                    {GROUP_TITLE[group]}
+                    {group === 'running' && !summary.precise ? '状态待确认' : GROUP_TITLE[group]}
                   </h3>
                   <ul className="space-y-0.5">
                     {rows.map((record) => (
                       <SubagentRow
                         key={`${record.runId}\u0000${record.subagentRunId}`}
                         record={record}
+                        precise={summary.precise}
                         onOpen={() => {
                           setOpen(false);
                           onOpenSubagent(record.runId, record.subagentRunId);

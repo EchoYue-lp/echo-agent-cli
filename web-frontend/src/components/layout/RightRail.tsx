@@ -3,7 +3,7 @@ import { AlertCircle, ListTodo, RefreshCw } from 'lucide-react';
 import { useTaskRuntimeStore, taskRuntimePresentation } from '../../stores/taskRuntimeStore';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
 import { useConversationStore } from '../../stores/conversationStore';
-import { productDataScope } from '../../lib/productDataScope';
+import { productDataScope, sameProductDataScope } from '../../lib/productDataScope';
 import { useContextPaneStore } from '../../stores/contextPaneStore';
 import { TaskRuntimePanel } from '../task/TaskRuntimePanel';
 import { taskTimestamp } from '../task/TaskRuntimeList';
@@ -49,6 +49,15 @@ export function RightRail() {
       void useTaskRuntimeStore.getState().loadByConversation(scope.workspaceId, conversationId);
     }
   }, [scope, conversationId, bindScope, loadRuns]);
+
+  useEffect(() => {
+    if (!taskFocus || !sameProductDataScope(taskFocus, scope)) return;
+    const current = useTaskRuntimeStore.getState();
+    if (taskRuntimePresentation(current).activeRun?.run_id === taskFocus.runId) return;
+    // 定位先经原有精确 run 查询切换右栏；读取完成后，任务列表再消费一次性选择。
+    // loadByRun 自带 generation 防护和失败反馈，不借历史面板的 run 身份。
+    void current.loadByRun(scope, taskFocus.runId);
+  }, [taskFocus, scope]);
 
   return (
     // 让绝对定位的读屏标签也归属内部滚动区域，避免撑出整个三栏布局的滚动范围。

@@ -564,6 +564,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   saveCurrent: async (messages: ChatMessage[], onCreated?: (address: ViewAddress) => void) => {
     const activeId = get().activeId;
     const workspaceId = get().workspaceId;
+    const originalScope = productDataScope(useWorkspaceStore.getState().current);
     const originalLoadGeneration = loadGeneration;
     const originalNewConversationEpoch = get().newConversationEpoch;
     if (messages.length === 0) return null;
@@ -604,12 +605,16 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         savedId = res.id;
         // The save belongs to its original address even when selection moved.
         // Only its original view may adopt the newly created identity.
-        if (
+        const ownsCreation = () =>
           get().workspaceId === workspaceId &&
           get().activeId === activeId &&
           loadGeneration === originalLoadGeneration &&
-          get().newConversationEpoch === originalNewConversationEpoch
-        ) {
+          get().newConversationEpoch === originalNewConversationEpoch &&
+          sameProductDataScope(
+            originalScope,
+            productDataScope(useWorkspaceStore.getState().current)
+          );
+        if (ownsCreation()) {
           // Let the original sender bind its existing admission before the
           // selection effect observes this one legitimate null-to-id change.
           // A view observer failure cannot undo the successful canonical save.
@@ -618,7 +623,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           } catch (error) {
             console.error('[saveCurrent] identity observer FAILED:', error);
           }
-          set({ activeId: savedId });
+          // 新记录在分发首轮前创建且没有历史；身份接纳时同时绑定读取范围。
+          // observer 也可能导航或新建草稿，不能让旧创建回执覆盖它。
+          if (ownsCreation()) {
+            bindSubagentRead(savedId, 'complete');
+            set({ activeId: savedId });
+          }
         }
       }
     } catch (e) {

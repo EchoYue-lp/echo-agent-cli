@@ -19,6 +19,8 @@ import { MessageBubble } from '../chat/MessageBubble';
 import { useChatStore } from '../../stores/chatStore';
 import { useSubagentRunStore } from '../../stores/subagentRunStore';
 import { useToastStore } from '../../stores/toastStore';
+import { useContextPaneStore } from '../../stores/contextPaneStore';
+import { taskRuntimeApi } from '../../api/endpoints';
 import type { PlanRevision, TaskRun, TaskSpec, TodoItem, TaskRetryReceipt } from '../../generated';
 
 const originalActions = useTaskRuntimeStore.getState();
@@ -816,6 +818,79 @@ describe('范围绑定的任务定位', () => {
     runId: run.run_id,
     taskId: 'task-2',
   };
+
+  it('从历史运行切回任务条绑定的当前运行并打开实际任务详情', async () => {
+    const previousWorkspace = useWorkspaceStore.getState().current;
+    const previousConversation = useConversationStore.getState().activeId;
+    const live = useTaskRuntimeStore.getState();
+    const historical = {
+      ...taskRuntimePresentation(live),
+      activeRun: { ...run, run_id: 'historical', goal: '历史目标' },
+      plan: live.plan ? { ...live.plan, run_id: 'historical' } : null,
+      todos: live.todos.map((todo) => ({ ...todo, run_id: 'historical' })),
+    };
+    vi.spyOn(taskRuntimeApi, 'getRun').mockResolvedValue(run);
+    vi.spyOn(taskRuntimeApi, 'getPlan').mockResolvedValue(live.plan);
+    vi.spyOn(taskRuntimeApi, 'listTodos').mockResolvedValue(live.todos);
+    vi.spyOn(taskRuntimeApi, 'listArtifacts').mockResolvedValue([]);
+    vi.spyOn(taskRuntimeApi, 'listRecoveryBlockers').mockResolvedValue([]);
+    vi.spyOn(taskRuntimeApi, 'getContinuation').mockResolvedValue(null);
+    vi.spyOn(taskRuntimeApi, 'listBackgroundCells').mockResolvedValue([]);
+    vi.spyOn(taskRuntimeApi, 'getCompletionGate').mockResolvedValue({
+      run_id: run.run_id,
+      goal_revision: run.goal_revision,
+      plan_revision: live.plan?.revision ?? 0,
+      ready: false,
+      requirements: [],
+      blockers: [],
+    });
+    vi.spyOn(taskRuntimeApi, 'listEvents').mockResolvedValue({
+      events: [],
+      next_after_sequence: '0',
+      has_more: false,
+    });
+    useWorkspaceStore.setState({
+      current: {
+        id: run.workspace_id,
+        name: '工作区',
+        root: '/product',
+        kind: { type: 'general' },
+        metadata: { tags: [], project_location: { kind: 'local', path: '/product' } },
+        product_data_generation: focus.workspaceGeneration,
+        created_at: '',
+        last_active: '',
+      },
+    });
+    useConversationStore.setState({ activeId: run.conversation_id });
+    useTaskRuntimeStore.setState({
+      selectedRunId: 'historical',
+      historySnapshot: historical,
+      bindScope: vi.fn(),
+      loadRuns: vi.fn(async () => {}),
+    });
+    useContextPaneStore.getState().openTasks();
+    try {
+      render(<RightRail />);
+      expect(screen.getByRole('heading', { name: '历史目标' })).toBeTruthy();
+      act(() => useContextPaneStore.getState().openTask(focus));
+      await waitFor(() => {
+        const dialog = screen.getByRole('dialog', { name: '计划任务详情' });
+        expect(within(dialog).getByRole('heading', { name: '任务 2 中文 🧭' })).toBeTruthy();
+      });
+      expect(taskRuntimeApi.getRun).toHaveBeenCalledWith(
+        run.workspace_id,
+        run.run_id,
+        focus.workspaceGeneration
+      );
+      expect(useTaskRuntimeStore.getState().activeRun?.run_id).toBe(run.run_id);
+      expect(useContextPaneStore.getState().target).toEqual({ kind: 'tasks', focus: null });
+    } finally {
+      useTaskRuntimeStore.getState().stopPolling();
+      useContextPaneStore.getState().reset();
+      useWorkspaceStore.setState({ current: previousWorkspace });
+      useConversationStore.setState({ activeId: previousConversation });
+    }
+  });
 
   it('打开指定的已有任务详情并清除一次性请求', () => {
     const onFocusHandled = vi.fn();

@@ -165,11 +165,14 @@ export function assessPresentationRead(
 ): PresentationReadAssessment {
   const reasons = new Set<string>();
   for (const message of messages) {
+    if (message.presentation_unavailable) reasons.add('展示补充不可用');
     const source = message.turn_source;
-    if (!source) continue;
+    if (!source) {
+      if (message.role === 'assistant') reasons.add('历史回复缺少可信执行来源');
+      continue;
+    }
     const key = nativeSourceKey(source);
     const value = sources.get(key);
-    if (message.presentation_unavailable) reasons.add('展示补充不可用');
     if (value === undefined) {
       reasons.add('历史记录缺少展示补充');
       continue;
