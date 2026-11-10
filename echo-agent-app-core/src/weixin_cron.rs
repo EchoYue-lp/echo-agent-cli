@@ -40,6 +40,10 @@ impl WeixinCronBinding {
         }
     }
 
+    pub(crate) fn is_bound(&self) -> bool {
+        self.owners.get().is_some()
+    }
+
     pub(crate) fn bind(
         &self,
         state: &Arc<AppState>,

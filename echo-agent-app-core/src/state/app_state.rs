@@ -1948,6 +1948,14 @@ impl AppState {
             }
         };
         for workspace in workspaces {
+            if !self
+                .workspace
+                .runtimes
+                .can_open_in_background(&workspace)
+                .await
+            {
+                continue;
+            }
             if cancel.is_cancelled() {
                 report.pending.push(
                     "original channel-start recovery cancelled; frozen admissions remain pending"
@@ -1955,39 +1963,56 @@ impl AppState {
                 );
                 break;
             }
-            let workspace_id = workspace.id.to_string();
-            let (host, control_lease) =
-                match self.workspace.runtimes.get_or_open_control(workspace).await {
-                    Ok(binding) => binding,
-                    Err(error) => {
-                        report
-                            .pending
-                            .push(format!("workspace {workspace_id}: {error}"));
-                        continue;
-                    }
-                };
-            let store = match host.task_runtime().await {
-                Ok(store) => store,
+            report.merge(
+                self.recover_weixin_notification_scope(workspace, sender.clone(), cancel)
+                    .await,
+            );
+        }
+        report
+    }
+
+    #[cfg(feature = "channels")]
+    async fn recover_weixin_notification_scope(
+        &self,
+        workspace: crate::workspace::Workspace,
+        sender: Arc<dyn crate::tasks::task_runtime::weixin_delivery::WeixinCronDelivery>,
+        cancel: &CancellationToken,
+    ) -> crate::tasks::task_runtime::weixin_delivery::WeixinNotificationRecoveryReport {
+        let mut report =
+            crate::tasks::task_runtime::weixin_delivery::WeixinNotificationRecoveryReport::default(
+            );
+        let workspace_id = workspace.id.to_string();
+        let (host, control_lease) =
+            match self.workspace.runtimes.get_or_open_control(workspace).await {
+                Ok(binding) => binding,
                 Err(error) => {
                     report
                         .pending
                         .push(format!("workspace {workspace_id}: {error}"));
-                    continue;
+                    return report;
                 }
             };
-            // Hold the same original scoped control lease through physical
-            // send settlement; workspace deletion cannot overtake recovery.
-            report.merge(
-                store
-                    .recover_weixin_notifications_with_workspace(
-                        sender.clone(),
-                        cancel,
-                        Some(control_lease.io_lifetime()),
-                    )
-                    .await,
-            );
-            drop(control_lease);
-        }
+        let store = match host.task_runtime().await {
+            Ok(store) => store,
+            Err(error) => {
+                report
+                    .pending
+                    .push(format!("workspace {workspace_id}: {error}"));
+                return report;
+            }
+        };
+        // Hold the same original scoped control lease through physical
+        // send settlement; workspace deletion cannot overtake recovery.
+        report.merge(
+            store
+                .recover_weixin_notifications_with_workspace(
+                    sender.clone(),
+                    cancel,
+                    Some(control_lease.io_lifetime()),
+                )
+                .await,
+        );
+        drop(control_lease);
         report
     }
 
@@ -2066,7 +2091,7 @@ impl AppState {
                 .push(format!("global conversation deletions: {error}"));
         }
         if let Some(store) = self.tasks.runtime.clone() {
-            self.reconcile_task_run_scope("global", store, &mut report)
+            self.reconcile_task_run_scope("global", store, false, &mut report)
                 .await;
         }
         let registry = Arc::clone(&self.workspace.registry);
@@ -2091,67 +2116,125 @@ impl AppState {
             }
         };
         for workspace in workspaces {
-            let workspace_id = workspace.id.to_string();
-            let (host, control_lease) =
-                match self.workspace.runtimes.get_or_open_control(workspace).await {
-                    Ok(binding) => binding,
-                    Err(error) => {
-                        report
-                            .failed_scopes
-                            .push(format!("workspace {workspace_id}: {error}"));
-                        continue;
-                    }
-                };
-            let workspace_receipt = ScopedWorkspaceIoReceipt {
-                _lifetime: Some(control_lease.io_lifetime()),
-                identity: host.workspace_io_identity(),
-            };
-            let store = match host.task_runtime().await {
-                Ok(store) => store,
+            if !self
+                .workspace
+                .runtimes
+                .can_open_in_background(&workspace)
+                .await
+            {
+                continue;
+            }
+            self.reconcile_workspace_task_scope(workspace, false, &mut report)
+                .await;
+        }
+        report
+    }
+
+    async fn reconcile_workspace_task_scope(
+        &self,
+        workspace: crate::workspace::Workspace,
+        activation: bool,
+        report: &mut TaskRunBootReport,
+    ) {
+        let workspace_id = workspace.id.to_string();
+        let (host, control_lease) =
+            match self.workspace.runtimes.get_or_open_control(workspace).await {
+                Ok(binding) => binding,
                 Err(error) => {
                     report
                         .failed_scopes
                         .push(format!("workspace {workspace_id}: {error}"));
-                    continue;
+                    return;
                 }
             };
-            if let Err(error) = host
-                .resources()
-                .deletion_service()
-                .recover_committed_deletions(
-                    crate::conversation_deletion::ConversationDeletionRecoveryContext {
-                        workspace_id: workspace_id.clone(),
-                        conversation_store: host.resources().conversation_store(),
-                        runtime_state: Some(host.resources().runtime_state_store()),
-                        agent_pool: None,
-                        task_runtime: Some(store.clone()),
-                        tool_executions: self.storage.tool_executions.clone(),
-                        chat_events: self.storage.chat_events.clone(),
-                        foreground_turns: self.session.foreground_turns.clone(),
-                        artifact_config: Some(crate::infra::tool_output_artifact_config(Some(
-                            host.root(),
-                        ))),
-                        workspace_io_receipt: workspace_receipt,
-                        agent_router: Arc::clone(&self.agent_router),
-                        agent_deliveries: Arc::clone(&self.agent_deliveries),
-                    },
-                )
-                .await
-            {
-                report.failed_scopes.push(format!(
-                    "workspace {workspace_id} conversation deletions: {error}"
-                ));
+        let workspace_receipt = ScopedWorkspaceIoReceipt {
+            _lifetime: Some(control_lease.io_lifetime()),
+            identity: host.workspace_io_identity(),
+        };
+        let store = match host.task_runtime().await {
+            Ok(store) => store,
+            Err(error) => {
+                report
+                    .failed_scopes
+                    .push(format!("workspace {workspace_id}: {error}"));
+                return;
             }
-            self.reconcile_task_run_scope(&workspace_id, store, &mut report)
-                .await;
+        };
+        if let Err(error) = host
+            .resources()
+            .deletion_service()
+            .recover_committed_deletions(
+                crate::conversation_deletion::ConversationDeletionRecoveryContext {
+                    workspace_id: workspace_id.clone(),
+                    conversation_store: host.resources().conversation_store(),
+                    runtime_state: Some(host.resources().runtime_state_store()),
+                    agent_pool: None,
+                    task_runtime: Some(store.clone()),
+                    tool_executions: self.storage.tool_executions.clone(),
+                    chat_events: self.storage.chat_events.clone(),
+                    foreground_turns: self.session.foreground_turns.clone(),
+                    artifact_config: Some(crate::infra::tool_output_artifact_config(Some(
+                        host.root(),
+                    ))),
+                    workspace_io_receipt: workspace_receipt,
+                    agent_router: Arc::clone(&self.agent_router),
+                    agent_deliveries: Arc::clone(&self.agent_deliveries),
+                },
+            )
+            .await
+        {
+            report.failed_scopes.push(format!(
+                "workspace {workspace_id} conversation deletions: {error}"
+            ));
         }
-        report
+        self.reconcile_task_run_scope(&workspace_id, store, activation, report)
+            .await;
+    }
+
+    /// Reuse the boot owners once the user has prepared an SSH connection.
+    /// No deferred store, retry loop, or replacement task owner is introduced.
+    async fn reconcile_ssh_workspace_after_activation(
+        self: &Arc<Self>,
+        workspace_id: &crate::workspace::WorkspaceId,
+    ) -> Vec<String> {
+        let workspace = match self.workspace.registry.inspect(workspace_id) {
+            Ok(workspace) => workspace,
+            Err(error) => return vec![format!("workspace {workspace_id}: {error}")],
+        };
+        if !matches!(
+            workspace.project_location(),
+            crate::workspace::ProjectLocation::Ssh { .. }
+        ) {
+            return Vec::new();
+        }
+        let mut report = TaskRunBootReport::default();
+        self.reconcile_workspace_task_scope(workspace.clone(), true, &mut report)
+            .await;
+        #[cfg(feature = "channels")]
+        if self.scheduler.weixin_notifications.is_bound() {
+            let notifications = self
+                .recover_weixin_notification_scope(
+                    workspace.clone(),
+                    self.scheduler.weixin_notifications.clone(),
+                    &self.tasks.cancel_token,
+                )
+                .await;
+            report.failed_scopes.extend(notifications.pending);
+        }
+        let endpoints = self.discover_workspace_agent_endpoints(&workspace).await;
+        if let Err(error) = self.recover_agent_endpoint_deliveries(endpoints).await {
+            report
+                .failed_scopes
+                .push(format!("workspace Agent deliveries: {error}"));
+        }
+        report.failed_scopes
     }
 
     async fn reconcile_task_run_scope(
         &self,
         workspace_id: &str,
         store: Arc<crate::tasks::task_runtime::TaskRuntimeStore>,
+        activation: bool,
         report: &mut TaskRunBootReport,
     ) {
         let reconciler = crate::tasks::task_runtime::TaskRunBootReconciler::for_store(&store);
@@ -2168,7 +2251,7 @@ impl AppState {
                 return;
             }
         }
-        self.record_unsettled_task_runs(workspace_id, &store, report)
+        self.record_unsettled_task_runs(workspace_id, &store, activation, report)
             .await;
         let candidates = match reconciler.paused_candidates().await {
             Ok(candidates) => candidates,
@@ -2319,13 +2402,26 @@ impl AppState {
         &self,
         workspace_id: &str,
         store: &Arc<crate::tasks::task_runtime::TaskRuntimeStore>,
+        activation: bool,
         report: &mut TaskRunBootReport,
     ) {
         let store = store.clone();
         let running = match crate::tasks::task_runtime::TaskRuntimeOperation::new(store)
-            .run_store("list unsettled TaskRuns after boot recovery", |store| {
-                store.list_runs_in(&[crate::tasks::task_runtime::TaskRunStatus::Running])
-            })
+            .run_store(
+                "list unsettled TaskRuns after boot recovery",
+                move |store| {
+                    let live = if activation {
+                        store.healthy_owned_run_ids()?
+                    } else {
+                        std::collections::HashSet::new()
+                    };
+                    Ok(store
+                        .list_runs_in(&[crate::tasks::task_runtime::TaskRunStatus::Running])?
+                        .into_iter()
+                        .filter(|run| !live.contains(&run.run_id))
+                        .collect::<Vec<_>>())
+                },
+            )
             .await
         {
             Ok(runs) => runs,
@@ -3171,34 +3267,15 @@ impl AppState {
             .map_err(|error| AgentMessageSendError::Workspace(error.to_string()))?;
         let mut endpoints = Vec::new();
         for workspace in workspaces {
-            let control = match self
-                .conversation_control_for_scope(workspace.id.as_str())
+            if !self
+                .workspace
+                .runtimes
+                .can_open_in_background(&workspace)
                 .await
             {
-                Ok(control) => control,
-                Err(error) => {
-                    tracing::warn!(workspace = %workspace.id, %error, "Agent endpoint discovery skipped an unavailable workspace");
-                    continue;
-                }
-            };
-            let conversations = match control.store.list_conversations(Default::default()).await {
-                Ok(conversations) => conversations,
-                Err(error) => {
-                    tracing::warn!(workspace = %workspace.id, %error, "Agent endpoint discovery skipped an unreadable conversation store");
-                    continue;
-                }
-            };
-            endpoints.extend(conversations.into_iter().map(|conversation| {
-                crate::agent_router::AgentEndpoint {
-                    address: crate::agent_router::AgentAddress::new(
-                        workspace.id.clone(),
-                        conversation.conversation_id,
-                    ),
-                    workspace_name: workspace.name.clone(),
-                    conversation_title: conversation.title,
-                    updated_at: conversation.updated_at,
-                }
-            }));
+                continue;
+            }
+            endpoints.extend(self.discover_workspace_agent_endpoints(&workspace).await);
         }
         endpoints.sort_by(|left, right| {
             left.workspace_name
@@ -3210,6 +3287,41 @@ impl AppState {
                 })
         });
         Ok(endpoints)
+    }
+
+    async fn discover_workspace_agent_endpoints(
+        &self,
+        workspace: &crate::workspace::Workspace,
+    ) -> Vec<crate::agent_router::AgentEndpoint> {
+        let control = match self
+            .conversation_control_for_scope(workspace.id.as_str())
+            .await
+        {
+            Ok(control) => control,
+            Err(error) => {
+                tracing::warn!(workspace = %workspace.id, %error, "Agent endpoint discovery skipped an unavailable workspace");
+                return Vec::new();
+            }
+        };
+        let conversations = match control.store.list_conversations(Default::default()).await {
+            Ok(conversations) => conversations,
+            Err(error) => {
+                tracing::warn!(workspace = %workspace.id, %error, "Agent endpoint discovery skipped an unreadable conversation store");
+                return Vec::new();
+            }
+        };
+        conversations
+            .into_iter()
+            .map(|conversation| crate::agent_router::AgentEndpoint {
+                address: crate::agent_router::AgentAddress::new(
+                    workspace.id.clone(),
+                    conversation.conversation_id,
+                ),
+                workspace_name: workspace.name.clone(),
+                conversation_title: conversation.title,
+                updated_at: conversation.updated_at,
+            })
+            .collect()
     }
 
     /// Resolve a persisted conversation in the focused workspace into an
@@ -5291,6 +5403,13 @@ impl AppState {
         self: &Arc<Self>,
     ) -> Result<usize, AgentMessageSendError> {
         let endpoints = self.discover_agent_endpoints().await?;
+        self.recover_agent_endpoint_deliveries(endpoints).await
+    }
+
+    async fn recover_agent_endpoint_deliveries(
+        self: &Arc<Self>,
+        endpoints: Vec<crate::agent_router::AgentEndpoint>,
+    ) -> Result<usize, AgentMessageSendError> {
         let mut resumed = 0usize;
         for endpoint in endpoints {
             match self.agent_router.pending(&endpoint.address).await {
@@ -6086,6 +6205,20 @@ impl AppState {
                             expected_generation,
                         )
                         .await?;
+                    let recovery_errors = state
+                        .reconcile_ssh_workspace_after_activation(&workspace_id)
+                        .await;
+                    if !recovery_errors.is_empty() {
+                        receipt.status = WorkspaceTransitionStatus::Degraded;
+                        receipt
+                            .degraded_subsystems
+                            .push(WorkspaceSubsystemTransition {
+                                subsystem: "workspace_recovery".into(),
+                                target_root: receipt.target_root.clone(),
+                                stale_roots: Vec::new(),
+                                error: recovery_errors.join("; "),
+                            });
+                    }
                     if let Some(error) = state
                         .terminal
                         .project_ssh_uncertainty(workspace_id.as_str())
@@ -6119,6 +6252,12 @@ impl AppState {
                             expected_project_connection,
                         )
                         .await?;
+                    for error in state
+                        .reconcile_ssh_workspace_after_activation(&workspace_id)
+                        .await
+                    {
+                        tracing::warn!(%workspace_id, %error, "SSH workspace recovery remains pending after reconnect");
+                    }
                     Ok(WorkspaceSettlementOutcome::ProjectReconnected)
                 }
                 WorkspaceTransitionRequest::Exit => state
