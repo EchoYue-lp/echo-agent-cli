@@ -22,7 +22,6 @@ export type TasksPaneFocus = {
 
 export type ContextPaneTarget =
   | { kind: 'tasks'; focus?: TasksPaneFocus | null }
-  | { kind: 'browser' }
   | { kind: 'files' }
   | SubagentPaneTarget;
 
@@ -35,7 +34,6 @@ interface ContextPaneState {
   openTask: (focus: TasksPaneFocus) => void;
   /** 定位已消费：保留面板与导航，清掉一次性请求。 */
   consumeTaskFocus: () => void;
-  openBrowser: () => void;
   openFiles: () => void;
   openSubagent: (runId: string, subagentRunId: string) => void;
   close: () => void;
@@ -76,7 +74,7 @@ export function contextPaneWidthForViewport(
 
 function contextualToolTarget(
   state: ContextPaneState,
-  target: Extract<ContextPaneTarget, { kind: 'browser' | 'files' }>
+  target: Extract<ContextPaneTarget, { kind: 'files' }>
 ): Partial<ContextPaneState> {
   const returnTarget = state.target?.kind === 'subagent' ? state.target : state.returnTarget;
   return { target, returnTarget };
@@ -94,7 +92,6 @@ export const useContextPaneStore = create<ContextPaneState>((set) => ({
         ? { target: { kind: 'tasks', focus: null } }
         : {}
     ),
-  openBrowser: () => set((state) => contextualToolTarget(state, { kind: 'browser' })),
   openFiles: () => set((state) => contextualToolTarget(state, { kind: 'files' })),
   openSubagent: (runId, subagentRunId) =>
     set({ target: { kind: 'subagent', runId, subagentRunId }, returnTarget: null }),

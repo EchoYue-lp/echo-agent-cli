@@ -34,17 +34,17 @@ max_subagent_depth: 1
 
 ## 配置位置与优先级
 
-Eclip 在 app-core 中拥有 `EkoConfig` 与 `~/.eko` 数据根。runtime bootstrap 只选择
+Eclip 在 app-core 中拥有 `EkoConfig` 与 `~/.eclip` 数据根。runtime bootstrap 只选择
 framework `FrameworkConfig` 所需的 provider-neutral 字段、typed `PermissionMode` 和显式
 路径；framework 不发现 Eclip 配置文件。
-`EKO_DATA_DIR` 可以覆盖整个产品数据根，适合测试或隔离实例。
+绝对 `EKO_DATA_DIR` 可以覆盖整个产品数据根，适合测试或隔离实例。GUI 启动只接受绝对路径，显式相对路径报错。默认用户根为 `~/.eclip`，工作区与项目状态目录为 `.eclip/`；旧 `.eko` 数据原样保留，不自动搬迁、合并、删除或回读。
 
 主配置查找顺序：
 
 1. `--config <path>`
 2. `EKO_CONFIG`
 3. `./eko.yaml`
-4. `~/.eko/config.yaml`
+4. `~/.eclip/config.yaml`
 
 GUI、IM与cron读取同一份 `EkoConfig`；独立console产品不再是配置消费者。GUI 变更通过统一 AppState mutation
 原子保存；包含密钥的配置在 Unix 上写成 `0600`。
@@ -208,7 +208,7 @@ MCP 配置源优先级：
 1. `--mcp-config <path>`
 2. YAML `mcp.config_path`
 3. `MCP_CONFIG_PATH`
-4. `~/.eko/mcp.json`
+4. `~/.eclip/mcp.json`
 
 ```json
 {
@@ -231,36 +231,15 @@ Eclip 对用户配置的 MCP 不做权限级拦截。stdio 命令只做明显输
 真实 reconcile；health 按 captured workspace authority scope 保存，不读取 bootstrap Agent 的
 全局 map。
 
-## Browser 与 Chrome
-
-Browser runtime 默认启动托管 `@playwright/mcp` sidecar。常用环境变量：
-
-```bash
-EKO_BROWSER_ENABLED=true
-EKO_BROWSER_HEADLESS=false
-EKO_BROWSER_NODE=node
-EKO_BROWSER_NPM=npm
-EKO_BROWSER_NPX=npx
-EKO_BROWSER_MCP_PACKAGE=@playwright/mcp@latest
-EKO_BROWSER_PROFILE_DIR=~/.eko/browser/profiles/managed
-EKO_BROWSER_OUTPUT_DIR=~/.eko/browser/output
-EKO_BROWSER_SESSION_DIR=~/.eko/browser/sessions
-EKO_BROWSER_STARTUP_TIMEOUT_SECS=60
-EKO_BROWSER_EXTENSION_ENABLED=true
-EKO_BROWSER_EXTENSION_TOKEN=replace-with-extension-token
-```
-
-`EKO_BROWSER_ALLOWED_DOMAINS` 和 `EKO_BROWSER_BLOCKED_DOMAINS` 接受逗号分隔列表。需要
-现有 Chrome 登录态时安装 Playwright Extension，并把扩展 token 配到
-`EKO_BROWSER_EXTENSION_TOKEN`。托管 Chromium 与 Chrome extension backend 可同时存在。
+浏览器自动化通过用户自行配置的 MCP 服务提供；应用不再内置或自动启动 Playwright MCP。
 
 ## Hooks 与 Webhooks
 
 Hook 合并顺序从低到高：
 
 1. `eko.yaml` 内嵌 `hooks`
-2. `~/.eko/hooks.yaml`
-3. `<project>/.eko/hooks.yaml`
+2. `~/.eclip/hooks.yaml`
+3. `<project>/.eclip/hooks.yaml`
 
 config watcher 监听 create/modify/remove 和原子保存；Hooks 通过 `ExtensionControlService` 热发布。修改 model/MCP/runtime topology 仍应通过
 对应统一 mutation 或重启，不依赖通用文件 watcher 猜测重建。Hook reload 使用 admission
@@ -280,12 +259,12 @@ secret 用于 HMAC-SHA256 签名，不会写入普通事件日志。
 
 ## Plugin 与 Skill
 
-- 用户 Plugin：`~/.eko/plugins/`
+- 用户 Plugin：`~/.eclip/plugins/`
 - Project Plugin：`<project>/.echo-agent/plugins/`
 - Local Plugin：`<project>/.echo-agent/plugins.local/`
-- 用户 Skill：`~/.eko/skills/`
-- 项目 Skill：`<project>/.eko/skills/`
-- Skill 启用状态：`~/.eko/enabled-skills.json`
+- 用户 Skill：`~/.eclip/skills/`
+- 项目 Skill：`<project>/.eclip/skills/`
+- Skill 启用状态：`~/.eclip/enabled-skills.json`
 
 Plugin 使用根 `plugin.json` 和固定组件位置。Skill 安装、启用和上游同步见
 [Skill 同步](./operations/skill-sync.md)。
@@ -313,13 +292,13 @@ Eclip 使用当前项目标准 `AGENTS.md` / `AGENTS.override.md` 的 root-to-cw
 
 常用 Eclip 文件：
 
-- `~/.eko/user.md`：用户级长期偏好
-- `<project>/.eko/learned-rules.md`：无独立 workspace 时的已采纳项目规则；链接 workspace
-  使用 `<workspace>/.eko/learned-rules.md`
-- `<cwd>/.eko/local.md`：本机/目录级说明
+- `~/.eclip/user.md`：用户级长期偏好
+- `<project>/.eclip/learned-rules.md`：无独立 workspace 时的已采纳项目规则；链接 workspace
+  使用 `<workspace>/.eclip/learned-rules.md`
+- `<cwd>/.eclip/local.md`：本机/目录级说明
 
 项目根及其子目录中的 `AGENTS.md` 会进入同一个 instruction projection；链接 workspace 的
-项目根由 `Workspace.project_root` 指定。`.eko/AGENTS.md`
+项目根由 `Workspace.project_root` 指定。`.eclip/AGENTS.md`
 不是产品指令源，也不会被重命名为 `learned-rules.md`。详见
 [ADR 0028](./adr/0028-current-product-schema-authority.md)。
 
@@ -382,7 +361,7 @@ channels:
 
 | 变量                         | 用途                               |
 | ---------------------------- | ---------------------------------- |
-| `EKO_DATA_DIR`               | 覆盖 `~/.eko` 数据根               |
+| `EKO_DATA_DIR`               | 覆盖 `~/.eclip` 数据根               |
 | `EKO_CONFIG`                 | 主配置文件                         |
 | `MODEL_NAME`                 | 桌面`--model`选择覆盖               |
 | `MCP_CONFIG_PATH`            | MCP 配置文件                       |
@@ -425,11 +404,11 @@ style provider 进入绑定，纯 theme 颜色不进入。来源缺失或变化�
 `--channels`参数退出。桌面仅保留model/project/config/MCP override四字段及原优先级。
 旧用户配置和数据文件不随源码删除清理；保存、迁移及错误仍走原配置owner。
 GUI PTY／SSH终端、Agent shell、IM、cron、Task/Subagent、附件、HITL和共享恢复继续保留。
-包仍名`echo-agent-cli`，identifier与`~/.eko`／workspace `.eko`路径不改。
+包仍名 `echo-agent-cli`，identifier 保持 `com.eko.desktop`；默认数据根为 `~/.eclip`，workspace 状态目录为 `.eclip/`。
 
 
 ### Eclip 产品身份与 Provider 请求头
 
-GUI 产品名统一为 **Eclip**；窗口、启动/崩溃弹窗、默认助手身份和包描述均沿用此名称。历史 `EKO_*` 环境变量、`.eko` 数据目录和 `com.eko.desktop` 应用标识继续定位现有实例与用户数据。
+GUI 产品名统一为 **Eclip**；窗口、启动/崩溃弹窗、默认助手身份和包描述均沿用此名称。历史 `EKO_*` 环境变量和 `com.eko.desktop` 应用标识继续保留。默认数据目录使用 `.eclip`。旧 `.eko` 文件原样保留，不自动搬迁、合并、删除或回读；切换后如需使用原数据，可显式设置绝对 `EKO_DATA_DIR` 指向原用户根，其中工作区内部状态仍须采用 `.eclip/` 布局。
 
 Eclip 在共享模型客户端组装路径统一设置 `User-Agent: Eclip/<应用核心包版本>`，当前为 `Eclip/1.0.0`。GUI 连接测试、真实对话、Subagent 与后台模型调用复用该路径，Chat Completions、Responses、Anthropic 的普通和流式请求均携带真实身份。无需改 Key、模型或添加 Provider 配置；对于本次 Ls-ds 的 `abuse_rule_rejected`，缺少该头是已通过真实请求对照确认的触发条件。

@@ -426,7 +426,7 @@ mod tests {
     #[tokio::test]
     async fn recovery_replays_outcome_into_inbox_once() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join(".eko");
+        let root = temp.path().join(".eclip");
         let store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
         let manager = manager(&root, store)?;
         let receipts = ReviewReceiptStore::open(&root)?;
@@ -478,7 +478,7 @@ mod tests {
     #[tokio::test]
     async fn recovery_exposes_persisted_memory_without_inventing_outcome() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join(".eko");
+        let root = temp.path().join(".eclip");
         let store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
         let manager = manager(&root, store)?;
         let receipts = ReviewReceiptStore::open(&root)?;
@@ -535,7 +535,7 @@ mod tests {
     async fn preexisting_run_memory_is_not_attributed_to_interrupted_review() -> Result<(), String>
     {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join(".eko");
+        let root = temp.path().join(".eclip");
         let manager = manager(&root, Arc::new(InMemoryStore::new()))?;
         let identity = ReviewIdentity::for_run("review-repeated");
         manager
@@ -582,7 +582,7 @@ mod tests {
         use echo_agent::memory::TypedMemoryStore;
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join(".eko");
+        let root = temp.path().join(".eclip");
         let store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
         let manager = manager(&root, store.clone())?;
         let identity = ReviewIdentity::for_run("recall-only");
@@ -645,7 +645,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_fingerprint_cannot_confirm_a_new_memory_write() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join(".eko");
+        let root = temp.path().join(".eclip");
         let manager = manager(&root, Arc::new(InMemoryStore::new()))?;
         let identity = ReviewIdentity::for_run("legacy-receipt");
         manager

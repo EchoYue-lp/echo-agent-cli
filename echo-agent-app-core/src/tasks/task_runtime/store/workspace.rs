@@ -402,6 +402,29 @@ struct RunDriverSupervisor {
     shutdown_reporter_errors: Vec<String>,
 }
 
+impl RunDriverSupervisor {
+    fn reap_completed_drivers(&mut self) {
+        while let Some(result) = self.driver_settlements.try_join_next() {
+            match result {
+                Ok((completed_token, Ok(()))) => {
+                    if !self.uncertain_drivers.contains_key(&completed_token) {
+                        self.driver_cancels.remove(&completed_token);
+                    }
+                }
+                Ok((completed_token, Err(error))) => {
+                    if !self.uncertain_drivers.contains_key(&completed_token) {
+                        self.driver_cancels.remove(&completed_token);
+                    }
+                    tracing::warn!(%error, "completed TaskRun driver owner reported an error");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "completed TaskRun driver owner failed");
+                }
+            }
+        }
+    }
+}
+
 struct RunDriverExecutionContext {
     driver_token: u64,
     run_id: String,

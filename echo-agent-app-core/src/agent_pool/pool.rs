@@ -29,7 +29,7 @@ pub struct AgentPool {
     conversation_model_overrides: RwLock<HashMap<String, String>>,
     /// Working directory applied to existing and future pooled agents.
     working_dir: RwLock<Option<std::path::PathBuf>>,
-    /// Linked repository root used for project `AGENTS.md` and `.eko/skills/`.
+    /// Linked repository root used for project `AGENTS.md` and `.eclip/skills/`.
     project_root: RwLock<Option<std::path::PathBuf>>,
     permission_mode: RwLock<PermissionMode>,
     /// Workspace-scoped reasoning-depth publication. Mirrors
@@ -443,7 +443,6 @@ impl AgentPool {
         .await;
         let mut shared = shared;
         shared.subagent_event_bus = runtime.model_consumers.subagent_event_bus();
-        shared.browser_runtime = Some(runtime.browser_runtime.clone());
         shared.task_runtime_store = task_runtime_store;
         shared.command_cell_runtime = Some(runtime.command_cell_runtime.clone());
         shared.product_data_io = Some(runtime.product_data_io.clone());
@@ -581,7 +580,6 @@ impl AgentPool {
             tool_execution_pipeline: self.shared.tool_execution_pipeline.clone(),
             review_integration: Some(review_integration),
             task_runtime_store: Some(task_runtime_store.clone()),
-            browser_runtime: self.shared.browser_runtime.clone(),
             command_cell_runtime: self.shared.command_cell_runtime.clone(),
             product_data_io: self.shared.product_data_io.clone(),
             execution_scope: Some(execution_scope),
@@ -2254,7 +2252,6 @@ impl AgentPool {
             // Formal Subagents created by TaskRuntime still have task_execute
             // disabled by invocation policy; pool conversation agents may drive it.
             task_runtime_store: self.shared.task_runtime_store.clone(),
-            browser_runtime: self.shared.browser_runtime.clone(),
             command_cell_runtime: self.shared.command_cell_runtime.clone(),
             product_data_io: self.shared.product_data_io.clone(),
             execution_scope: self.shared.execution_scope.clone(),

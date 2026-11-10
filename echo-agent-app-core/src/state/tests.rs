@@ -2030,16 +2030,13 @@ mod workspace_transition_tests {
     }
 
     struct ParkedWorkspaceDeleteHook {
-        browser: Arc<crate::browser::BrowserRuntime>,
         entered: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
         release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         calls: tokio::sync::Mutex<Vec<String>>,
     }
 
     impl ParkedWorkspaceDeleteHook {
-        fn new(
-            browser: Arc<crate::browser::BrowserRuntime>,
-        ) -> (
+        fn new() -> (
             Arc<Self>,
             tokio::sync::oneshot::Receiver<()>,
             tokio::sync::oneshot::Sender<()>,
@@ -2048,7 +2045,6 @@ mod workspace_transition_tests {
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             (
                 Arc::new(Self {
-                    browser,
                     entered: tokio::sync::Mutex::new(Some(entered_tx)),
                     release: tokio::sync::Mutex::new(Some(release_rx)),
                     calls: tokio::sync::Mutex::new(Vec::new()),
@@ -2062,7 +2058,6 @@ mod workspace_transition_tests {
     #[async_trait::async_trait]
     impl WorkspaceDeleteHook for ParkedWorkspaceDeleteHook {
         async fn remove_workspace(&self, workspace_id: &str) -> anyhow::Result<()> {
-            self.browser.remove_workspace(workspace_id).await;
             self.calls.lock().await.push(workspace_id.to_string());
             if let Some(entered) = self.entered.lock().await.take() {
                 let _ = entered.send(());
@@ -2098,14 +2093,7 @@ mod workspace_transition_tests {
             WorkspaceRegistry::with_base_dir(temp.path().join("registry"))
                 .map_err(|error| error.to_string())?,
         );
-        let browser = crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig {
-            enabled: false,
-            extension_enabled: false,
-            session_dir: temp.path().join("browser-sessions"),
-            ..Default::default()
-        })
-        .await;
-        let (hook, hook_entered, hook_release) = ParkedWorkspaceDeleteHook::new(browser.clone());
+        let (hook, hook_entered, hook_release) = ParkedWorkspaceDeleteHook::new();
         let mut state = AppState::from_shared(
             primary,
             None,
@@ -2142,30 +2130,6 @@ mod workspace_transition_tests {
             .await
             .map_err(|error| error.to_string())?;
         assert!(created);
-        let old_address = crate::browser::BrowserApprovalAddress::new(
-            old_workspace.id.as_str(),
-            "old-conversation",
-        );
-        let provider: Arc<dyn echo_agent::human_loop::HumanLoopProvider> =
-            Arc::new(crate::hitl::HitlDispatcher::new());
-        let _old_registration = browser
-            .register_approval_provider(
-                old_address.clone(),
-                old_workspace.root.clone(),
-                provider.clone(),
-            )
-            .await;
-        let _old_lease = browser
-            .session_manager()
-            .lease_tab(&old_address, crate::browser::MAIN_TAB_OWNER, None)
-            .await;
-        assert_eq!(
-            browser
-                .workspace_projection_counts_for_test(old_workspace.id.as_str())
-                .await,
-            (1, 1, 1)
-        );
-
         let delete_state = Arc::clone(&state);
         let workspace_id = old_workspace.id.clone();
         let delete =
@@ -2174,12 +2138,6 @@ mod workspace_transition_tests {
             .await
             .map_err(|_| "workspace delete hook was not reached".to_string())?;
         assert!(registry.open(&old_workspace.id).is_ok());
-        assert_eq!(
-            browser
-                .workspace_projection_counts_for_test(old_workspace.id.as_str())
-                .await,
-            (0, 0, 0)
-        );
 
         let create_state = Arc::clone(&state);
         let recreate = tokio::spawn(async move {
@@ -2217,21 +2175,6 @@ mod workspace_transition_tests {
             .switch_workspace_registered(recreated.id.clone())
             .await
             .map_err(|error| error.to_string())?;
-        let new_address =
-            crate::browser::BrowserApprovalAddress::new(recreated.id.as_str(), "new-conversation");
-        let _new_registration = browser
-            .register_approval_provider(new_address.clone(), recreated.root.clone(), provider)
-            .await;
-        let _new_lease = browser
-            .session_manager()
-            .lease_tab(&new_address, crate::browser::MAIN_TAB_OWNER, None)
-            .await;
-        assert_eq!(
-            browser
-                .workspace_projection_counts_for_test(recreated.id.as_str())
-                .await,
-            (1, 1, 1)
-        );
         let current_root = state
             .current_workspace()
             .await
@@ -6000,7 +5943,7 @@ mod workspace_transition_tests {
         }
         std::fs::write(linked_project.join("same.txt"), "same bytes")
             .map_err(|error| error.to_string())?;
-        let linked_skill = linked_project.join(".eko/skills/linked-review");
+        let linked_skill = linked_project.join(".eclip/skills/linked-review");
         std::fs::create_dir_all(&linked_skill).map_err(|error| error.to_string())?;
         std::fs::write(
             linked_project.join("AGENTS.md"),
@@ -6589,6 +6532,207 @@ mod service_bootstrap_tests {
     use echo_agent::memory::{Store, StoreItem};
     use echo_agent::testing::MockLlmClient;
     use futures::future::BoxFuture;
+
+    #[tokio::test]
+    async fn startup_warnings_inactive_ssh_is_deferred_until_explicit_workspace_activation()
+    -> anyhow::Result<()> {
+        use crate::workspace::{ProjectLocation, WorkspaceKind};
+        let temp = tempfile::tempdir()?;
+        let mut state =
+            boot_recovery_state(&temp.path().join("registry")).map_err(anyhow::Error::msg)?;
+        state.storage.chat_events = Arc::new(crate::chat_event_log::ChatEventLog::open(
+            temp.path().join("chat-events"),
+            crate::chat_event_log::ChatEventRetention::default(),
+        )?);
+        let location = ProjectLocation::Ssh {
+            host: "inactive.invalid".into(),
+            user: None,
+            port: None,
+            path: "/project".into(),
+        };
+        let workspace = state.workspace.registry.create_project(
+            "dormant-ssh",
+            WorkspaceKind::General,
+            location.clone(),
+            Some(location),
+        )?;
+        let tasks = crate::workspace::layout::WorkspaceLayout::tasks(&workspace.root);
+        {
+            let store = crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace(
+                &tasks,
+                workspace.id.as_str(),
+            )?;
+            seed_recoverable_attended_run(&store).map_err(anyhow::Error::msg)?;
+        }
+        let state = Arc::new(state);
+        let mut lifecycle =
+            crate::runtime::ApplicationLifecycleOwner::new(CancellationToken::new());
+        lifecycle.bind_app_state(state.clone());
+        let report = state.reconcile_task_runs_at_boot().await;
+        assert!(report.is_settled(), "{:?}", report.failed_scopes);
+        assert!(state.discover_agent_endpoints().await?.is_empty());
+        #[cfg(feature = "channels")]
+        {
+            struct NoDelivery;
+            impl crate::tasks::task_runtime::weixin_delivery::WeixinCronDelivery for NoDelivery {
+                fn freeze_target<'a>(
+                    &'a self,
+                    _invocation: &'a echo_agent::scheduler::SchedulerInvocation,
+                    _workspace_id: &'a str,
+                ) -> BoxFuture<
+                    'a,
+                    Result<
+                        Option<crate::tasks::task_runtime::weixin_delivery::WeixinDeliveryTarget>,
+                        String,
+                    >,
+                > {
+                    Box::pin(async { Err("dormant workspace must not freeze a target".into()) })
+                }
+                fn send<'a>(
+                    &'a self,
+                    _target: &'a crate::tasks::task_runtime::weixin_delivery::WeixinDeliveryTarget,
+                    _message_id: &'a str,
+                    _text: &'a str,
+                ) -> BoxFuture<'a, Result<echo_agent::channels::weixin::WeixinSendOutcome, String>>
+                {
+                    Box::pin(async { Err("dormant workspace must not send".into()) })
+                }
+            }
+            let notifications = state
+                .recover_weixin_notifications_after_channel_start(
+                    Arc::new(NoDelivery),
+                    &CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                notifications.pending.is_empty(),
+                "{:?}",
+                notifications.pending
+            );
+        }
+        assert!(
+            state
+                .workspace
+                .runtimes
+                .loaded_host(&workspace.id)
+                .await
+                .is_none()
+        );
+        // Explicit access still requires the real connection; there is no local fallback.
+        assert!(
+            state
+                .workspace
+                .runtimes
+                .get_or_open(workspace.clone())
+                .await
+                .is_err()
+        );
+
+        // Replace only external SSH verification. Host creation, journal replay,
+        // owned workspace switching and recovery use the production paths.
+        let project = temp.path().join("verified-project");
+        std::fs::create_dir_all(&project)?;
+        let host = state
+            .workspace
+            .runtimes
+            .test_bind_verified_project(
+                workspace.clone(),
+                (
+                    project,
+                    Arc::new(echo_agent::tools::files::LocalFileSystem),
+                    Arc::new(echo_agent::sandbox::SandboxManager::local_sandbox()),
+                ),
+            )
+            .await?;
+        assert!(
+            state
+                .workspace
+                .runtimes
+                .can_open_in_background(&workspace)
+                .await
+        );
+        let unrelated = state
+            .workspace
+            .registry
+            .create("unrelated-corrupt", WorkspaceKind::General)?;
+        let unrelated_tasks = crate::workspace::layout::WorkspaceLayout::tasks(&unrelated.root);
+        std::fs::remove_dir_all(&unrelated_tasks)?;
+        std::fs::write(&unrelated_tasks, "not a directory")?;
+        let backup_tasks = temp.path().join("original-ssh-tasks");
+        std::fs::rename(&tasks, &backup_tasks)?;
+        std::fs::write(&tasks, "task directory temporarily unavailable")?;
+        let failed = state
+            .switch_workspace_registered(workspace.id.clone())
+            .await?;
+        assert_eq!(failed.status, WorkspaceTransitionStatus::Degraded);
+        std::fs::remove_file(&tasks)?;
+        std::fs::rename(&backup_tasks, &tasks)?;
+        let receipt = state
+            .switch_workspace_registered(workspace.id.clone())
+            .await?;
+        assert_eq!(receipt.status, WorkspaceTransitionStatus::Committed);
+        let store = host.task_runtime().await?;
+        assert_eq!(
+            store.get_run("healthy-global-run")?.map(|run| run.status),
+            Some(crate::tasks::task_runtime::TaskRunStatus::Paused),
+        );
+        assert!(Arc::ptr_eq(
+            &host,
+            &state
+                .workspace
+                .runtimes
+                .loaded_host(&workspace.id)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("original SSH host lost"))?,
+        ));
+        seed_running_run(
+            &store,
+            "live-ssh-run",
+            "live-ssh-conversation",
+            crate::tasks::task_runtime::AttendedMode::Attended,
+        )
+        .map_err(anyhow::Error::msg)?;
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let admission =
+            store.reserve_run_driver_admission("live-ssh-run".into(), CancellationToken::new())?;
+        let driver = store.spawn_run_driver(
+            admission,
+            store.lease_active_workspace_generation()?,
+            move |_owner| async move {
+                entered
+                    .send(())
+                    .map_err(|_| "driver observer lost".to_string())?;
+                released
+                    .await
+                    .map_err(|_| "driver release lost".to_string())?;
+                Ok(())
+            },
+        )?;
+        ready.await?;
+        state.exit_workspace().await?;
+        let switched = state
+            .switch_workspace_registered(workspace.id.clone())
+            .await?;
+        assert_eq!(switched.status, WorkspaceTransitionStatus::Committed);
+        assert_eq!(
+            store.get_run("live-ssh-run")?.map(|run| run.status),
+            Some(crate::tasks::task_runtime::TaskRunStatus::Running)
+        );
+        assert!(
+            state
+                .workspace
+                .runtimes
+                .loaded_host(&unrelated.id)
+                .await
+                .is_none()
+        );
+        release
+            .send(())
+            .map_err(|_| anyhow::anyhow!("driver release receiver lost"))?;
+        driver.await?.map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
 
     fn seed_recoverable_attended_run(
         store: &crate::tasks::task_runtime::TaskRuntimeStore,
@@ -7328,6 +7472,20 @@ mod service_bootstrap_tests {
                 .any(|scope| scope.contains("remain unsettled")),
             "the unsettled scope must be observable in the boot report: {:?}",
             report.failed_scopes
+        );
+        let mut activation_report = TaskRunBootReport::default();
+        state
+            .record_unsettled_task_runs("global", &store, true, &mut activation_report)
+            .await;
+        assert!(
+            !activation_report.is_settled(),
+            "activation must preserve original R1 uncertainty"
+        );
+        assert!(
+            store
+                .healthy_owned_run_ids()
+                .map_err(|error| error.to_string())?
+                .is_empty()
         );
         // Fence semantics are preserved: T3 never rewrites the run.
         assert_eq!(

@@ -58,7 +58,7 @@ impl TaskRuntimeStore {
 
     /// Create the store at the default location.
     ///
-    /// task/plan data lives under the file shadow root (`~/.eko/tasks/`);
+    /// task/plan data lives under the file shadow root (`~/.eclip/tasks/`);
     /// No database is opened. Root authority, durable directory creation, and
     /// cross-process lease failures are propagated to bootstrap.
     pub fn new() -> anyhow::Result<Self> {
@@ -556,6 +556,44 @@ impl TaskRuntimeStore {
                 abandoned_settlements,
             })
         }
+    }
+
+    /// Healthy process-owned drivers are a read projection of the existing
+    /// supervisor. Retained uncertainty and terminal debt are never healthy.
+    pub(crate) fn healthy_owned_run_ids(
+        &self,
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        let mut supervisor = self
+            .run_driver_supervisor
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        supervisor.reap_completed_drivers();
+        Ok(supervisor
+            .driver_contexts
+            .values()
+            .filter_map(|context| {
+                let token = context.driver_token;
+                if !supervisor.driver_cancels.contains_key(&token)
+                    || supervisor
+                        .uncertain_drivers
+                        .values()
+                        .any(|pending| pending.intent.run_id == context.run_id)
+                    || supervisor
+                        .settlement_debts
+                        .iter()
+                        .any(|debt| debt.run_id == context.run_id)
+                    || supervisor
+                        .tool_receipts
+                        .values()
+                        .any(|receipt| receipt.intent.run_id == context.run_id)
+                {
+                    return None;
+                }
+                let resources = supervisor.execution_receipts.get(&token)?.upgrade()?;
+                let state = resources.state.lock().ok()?;
+                (!state.released && state.observation.is_none()).then(|| context.run_id.clone())
+            })
+            .collect())
     }
 
     pub(crate) fn active_run_driver_count(&self) -> Result<usize, String> {
@@ -1369,24 +1407,7 @@ impl TaskRuntimeStore {
             StoreError::InvalidPlan("TaskRun driver token capacity exhausted".to_string())
         })?;
         supervisor.next_driver_token = driver_token;
-        while let Some(result) = supervisor.driver_settlements.try_join_next() {
-            match result {
-                Ok((completed_token, Ok(()))) => {
-                    if !supervisor.uncertain_drivers.contains_key(&completed_token) {
-                        supervisor.driver_cancels.remove(&completed_token);
-                    }
-                }
-                Ok((completed_token, Err(error))) => {
-                    if !supervisor.uncertain_drivers.contains_key(&completed_token) {
-                        supervisor.driver_cancels.remove(&completed_token);
-                    }
-                    tracing::warn!(%error, "completed TaskRun driver owner reported an error");
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "completed TaskRun driver owner failed");
-                }
-            }
-        }
+        supervisor.reap_completed_drivers();
         let settlement_store = std::sync::Arc::clone(self);
         let driver_cancel = cancel.clone();
         let execution_context_id = loop {
@@ -2783,7 +2804,7 @@ impl TaskRuntimeStore {
         let run = self
             .get_run(run_id)?
             .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-        // 与现有 ProjectExecutionEnvironment::state_dir 和全局 .eko/tasks 布局相同。
+        // 与现有 ProjectExecutionEnvironment::state_dir 和全局 .eclip/tasks 布局相同。
         let task_root = self.shadow.root();
         let state_dir = task_root.parent().ok_or_else(|| {
             StoreError::InvalidPlan("原 TaskRuntime 产品数据根缺少父目录".to_string())

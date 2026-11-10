@@ -2138,7 +2138,7 @@ mod tests {
         let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
         let original = format!("{}末尾必须保留：禁止推送🚀", "大段背景说明 ".repeat(12_000));
         assert!(HeuristicTokenizer.count_tokens(&original) > 8_000);
-        let root = temporary.path().join(".eko/tasks");
+        let root = temporary.path().join(".eclip/tasks");
         let store = seed_bounded_steer_run(&root, "oversized-context", &original)?;
         drop(store);
         let reopened = Arc::new(
@@ -2373,7 +2373,7 @@ mod tests {
                 "早期仍有效的完整背景 ".repeat(repetitions)
             );
             let store =
-                seed_bounded_steer_run(&temporary.path().join(".eko/tasks"), run_id, &original)?;
+                seed_bounded_steer_run(&temporary.path().join(".eclip/tasks"), run_id, &original)?;
             let original_goal = store
                 .get_run(run_id)
                 .map_err(|error| error.to_string())?
@@ -2406,7 +2406,7 @@ mod tests {
             drop(store);
             let store = Arc::new(
                 TaskRuntimeStore::new_in_memory_with_shadow_root(
-                    temporary.path().join(".eko/tasks"),
+                    temporary.path().join(".eclip/tasks"),
                 )
                 .map_err(|error| error.to_string())?,
             );
@@ -2740,7 +2740,7 @@ mod tests {
             "{}独立尾部约束：禁止发布🚀",
             "实际模型边界背景 ".repeat(12_000)
         );
-        let root = temporary.path().join(".eko/tasks");
+        let root = temporary.path().join(".eclip/tasks");
         let store = seed_bounded_steer_run(&root, "actual-model-context", &original)?;
         let original_state = store
             .get_run_state("actual-model-context")
@@ -2921,7 +2921,7 @@ mod tests {
         use futures::StreamExt;
         for continuation in [false, true] {
             let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-            let root = directory.path().join(".eko/tasks");
+            let root = directory.path().join(".eclip/tasks");
             let run_id = "updated-long-goal-model";
             let store = TaskRuntimeStore::new_in_memory_with_shadow_root(&root)
                 .map_err(|error| error.to_string())?;
@@ -3132,7 +3132,7 @@ mod tests {
             assert_eq!(reference.goal_sha256, user_goal.goal_sha256);
             // macOS 上 tempdir 可能是 /var 而物化路径已解析为 /private/var，
             // 比较 canonical 根而不是原始前缀，避免把真实落点误判成越界。
-            let artifacts_root = std::fs::canonicalize(directory.path().join(".eko/artifacts"))
+            let artifacts_root = std::fs::canonicalize(directory.path().join(".eclip/artifacts"))
                 .map_err(|error| error.to_string())?;
             assert!(
                 reference.artifact.path.starts_with(&artifacts_root),
@@ -3278,7 +3278,7 @@ mod tests {
                     assert!(initial.chars().count() < MAX_GOAL_CONTRACT_CHARS);
                 }
                 let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-                let root = directory.path().join(".eko/tasks");
+                let root = directory.path().join(".eclip/tasks");
                 let store = Arc::new(
                     TaskRuntimeStore::new_in_memory_with_shadow_root(&root)
                         .map_err(|error| error.to_string())?,
@@ -3354,7 +3354,7 @@ mod tests {
                         crate::prepared_turn::UserTurnInput {
                             text: &initial,
                             attachments: &[],
-                            spill_dir: &directory.path().join(".eko/artifacts/user-input"),
+                            spill_dir: &directory.path().join(".eclip/artifacts/user-input"),
                             conversation_id: Some("short-goal-conversation"),
                             turn_id: Some("short-goal-turn"),
                         },
@@ -3459,7 +3459,7 @@ mod tests {
         let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
         let original = format!("{}尾部义务仍在", "缓存缺失恢复 ".repeat(12_000));
         let store = seed_bounded_steer_run(
-            &temporary.path().join(".eko/tasks"),
+            &temporary.path().join(".eclip/tasks"),
             "cache-recovery",
             &original,
         )?;
@@ -3554,12 +3554,15 @@ mod tests {
         let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
         let original = format!("{}尾部仍是必须遵守的限制", "物化失败背景 ".repeat(12_000));
         let store = Arc::new(seed_bounded_steer_run(
-            &temporary.path().join(".eko/tasks"),
+            &temporary.path().join(".eclip/tasks"),
             "blocked-model",
             &original,
         )?);
-        std::fs::write(temporary.path().join(".eko/artifacts"), "阻断原文缓存目录")
-            .map_err(|error| error.to_string())?;
+        std::fs::write(
+            temporary.path().join(".eclip/artifacts"),
+            "阻断原文缓存目录",
+        )
+        .map_err(|error| error.to_string())?;
         let registry = Arc::new(TaskRuntimeProjectionRegistry::new());
         let _registration = registry.register("blocked-model", store.clone());
         let llm = Arc::new(
@@ -3798,7 +3801,7 @@ mod tests {
         );
         let run_id = "primary-context-recovery";
         let store = seed_primary_context_run(
-            &temporary.path().join(".eko/tasks"),
+            &temporary.path().join(".eclip/tasks"),
             run_id,
             &original,
             &["read_artifact", "after_missing_constraint_probe"],
@@ -3807,7 +3810,7 @@ mod tests {
         let registry = Arc::new(TaskRuntimeProjectionRegistry::new());
         let _registration = registry.register(run_id, store.clone());
         let config = crate::infra::tool_output_artifact_config(Some(temporary.path()));
-        let artifact_root = temporary.path().join(".eko/artifacts");
+        let artifact_root = temporary.path().join(".eclip/artifacts");
         std::fs::write(&artifact_root, "阻止本机原文缓存物化")
             .map_err(|error| error.to_string())?;
         let first_model = Arc::new(
@@ -3987,7 +3990,7 @@ mod tests {
         );
         let run_id = "primary-hard-w";
         let store = seed_primary_context_run(
-            &temporary.path().join(".eko/tasks"),
+            &temporary.path().join(".eclip/tasks"),
             run_id,
             &original,
             &["read_file"],

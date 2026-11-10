@@ -267,7 +267,6 @@ pub struct SharedResources {
     /// management tools (task_create/task_update/task_list) registered so
     /// the main agent can autonomously manage its plan during execution.
     pub task_runtime_store: Option<Arc<crate::tasks::task_runtime::TaskRuntimeStore>>,
-    pub browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
     pub command_cell_runtime:
         Option<Arc<crate::tasks::task_runtime::command_cells::CommandCellRuntimeService>>,
     pub product_data_io: Option<crate::product_data_io::ProductDataIoService>,
@@ -334,7 +333,6 @@ impl SharedResources {
                     // (AppState / pool init) injects it separately so pooled
                     // agents can register task-management tools.
                     task_runtime_store: None,
-                    browser_runtime: None,
                     command_cell_runtime: None,
                     product_data_io: None,
                     execution_scope: None,

@@ -162,7 +162,7 @@ pub fn run_base_doctor_for_model_with_connectivity(
             checks.push(format!("✅ 项目指令: {count} 个文件已加载"));
         }
     } else {
-        checks.push("ℹ️  未检测到项目目录 (可在项目根目录创建 .eko/project.md)".to_string());
+        checks.push("ℹ️  未检测到项目目录 (可在项目根目录创建 .eclip/project.md)".to_string());
     }
 
     DoctorResult { issues, checks }
@@ -173,7 +173,7 @@ pub fn run_base_doctor_for_model_with_connectivity(
 ///
 /// 这是 P0-1 修复后的**唯一** user hook 注册入口(bootstrap 路径)。
 /// 它通过 [`crate::hook_config_loader::HookConfigLoader::load_merged`] 把
-/// 三个来源(eko.yaml 内嵌 + ~/.eko/hooks.yaml + .eko/hooks.yaml)
+/// 三个来源(eko.yaml 内嵌 + ~/.eclip/hooks.yaml + .eclip/hooks.yaml)
 /// 按固定顺序合并成单个 `HooksDefinition`,然后**一次性**
 /// `clear_user_hooks()` + `register_user_hooks(merged)`。
 ///

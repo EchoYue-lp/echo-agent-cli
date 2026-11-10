@@ -10,7 +10,7 @@ max_subagent_depth: 1
 
 This does not change concurrency or Framework defaults and does not require a TaskRun for a lightweight agent_tool call. Historical runs without a trustworthy binding cannot obtain new delegation permission from this setting. See [ADR 0052](adr/0052-gui-subagent-depth-policy.md).
 
-EKO owns `EkoConfig` and the `~/.eko` data root in app-core. Runtime bootstrap
+EKO owns `EkoConfig` and the `~/.eclip` data root in app-core. Runtime bootstrap
 selects the provider-neutral fields used by the framework's `FrameworkConfig`,
 typed `PermissionMode`, and explicit paths; the framework does not discover EKO
 configuration files.
@@ -22,7 +22,7 @@ The main configuration is resolved in this order:
 1. `--config <path>`
 2. `EKO_CONFIG`
 3. `./eko.yaml`
-4. `~/.eko/config.yaml`
+4. `~/.eclip/config.yaml`
 
 `EKO_DATA_DIR` overrides the complete product data root. GUI, TUI, CLI/JSONL,
 and channels read the same `EkoConfig`; secret-bearing files use restrictive
@@ -94,19 +94,14 @@ See [ADR 0048](./adr/0048-context-compression-product-policy.md).
 EKO layered workspace memory is file-backed. The application does not enable
 SQLite stores.
 
-## MCP, Browser, Hooks, and Webhooks
+## MCP, Hooks, and Webhooks
 
 MCP configuration priority is `--mcp-config`, YAML `mcp.config_path`,
-`MCP_CONFIG_PATH`, then `~/.eko/mcp.json`. User-configured MCP entries take
+`MCP_CONFIG_PATH`, then `~/.eclip/mcp.json`. User-configured MCP entries take
 precedence over Plugin entries with the same name. Configuration mutations use
 `ExtensionControlService` and `McpConfigRuntime` durable settlement.
 
-Browser runtime can manage Chromium or a Chrome extension backend. Common
-variables include `EKO_BROWSER_ENABLED`, `EKO_BROWSER_HEADLESS`,
-`EKO_BROWSER_PROFILE_DIR`, `EKO_BROWSER_OUTPUT_DIR`, and
-`EKO_BROWSER_EXTENSION_TOKEN`.
-
-Hooks merge from `eko.yaml`, `~/.eko/hooks.yaml`, and the project `.eko` file.
+Hooks merge from `eko.yaml`, `~/.eclip/hooks.yaml`, and the project `.eclip` file.
 Webhook secrets are used for HMAC-SHA256 signatures and are excluded from
 ordinary event logs.
 
@@ -115,21 +110,21 @@ ordinary event logs.
 EKO reads the current project's repository-standard root-to-working-directory chain of
 `AGENTS.md` and `AGENTS.override.md`, then combines its own files:
 
-- `~/.eko/user.md` for user-level preferences;
-- `<project>/.eko/learned-rules.md` for RulePromoter output without a separate
-  linked workspace; linked workspaces use `<workspace>/.eko/learned-rules.md`;
-- `<cwd>/.eko/local.md` for machine/directory-specific instructions.
+- `~/.eclip/user.md` for user-level preferences;
+- `<project>/.eclip/learned-rules.md` for RulePromoter output without a separate
+  linked workspace; linked workspaces use `<workspace>/.eclip/learned-rules.md`;
+- `<cwd>/.eclip/local.md` for machine/directory-specific instructions.
 
 `AGENTS.md` files from the project root through the working directory enter one
 instruction projection. A linked workspace takes its project root from
-`Workspace.project_root`. `.eko/AGENTS.md` is not a product instruction source
+`Workspace.project_root`. `.eclip/AGENTS.md` is not a product instruction source
 and is never renamed into `learned-rules.md`. See [ADR 0028](./adr/0028-current-product-schema-authority.md).
 
 ## Plugins and Skills
 
 Plugins live in user or project plugin roots. User Skills live in
-`~/.eko/skills/`; project Skills live in `<project>/.eko/skills/`; desired enablement is stored in
-`~/.eko/enabled-skills.json`. Install, enable, disable, and upstream sync use
+`~/.eclip/skills/`; project Skills live in `<project>/.eclip/skills/`; desired enablement is stored in
+`~/.eclip/enabled-skills.json`. Install, enable, disable, and upstream sync use
 an atomic version 3 flat policy whose entries contain only `{enabled}`, plus
 immediate typed runtime reconciliation. Obsolete category, baseline,
 generation, identity, and repair-debt fields are ignored while external Skill
@@ -224,7 +219,7 @@ See [ADR 0054](adr/0056-personal-weixin-channel.md).
 
 | Variable | Purpose |
 | --- | --- |
-| `EKO_DATA_DIR` | Override the `~/.eko` data root |
+| `EKO_DATA_DIR` | Override the `~/.eclip` data root |
 | `EKO_CONFIG` | Main configuration file |
 | `MODEL_NAME` | Default value for CLI `--model` |
 | `MCP_CONFIG_PATH` | MCP configuration file |

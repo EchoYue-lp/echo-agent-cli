@@ -1118,6 +1118,20 @@ impl WorkspaceRuntimeRegistry {
     }
 
     /// Return the one loaded host for a workspace, opening it on first use.
+    /// Background scans must leave an inactive SSH project dormant. A loaded
+    /// host still owns its original recovery/settlement debt after disconnect.
+    pub(crate) async fn can_open_in_background(&self, workspace: &Workspace) -> bool {
+        matches!(
+            workspace.project_location(),
+            super::ProjectLocation::Local { .. }
+        ) || self.loaded_host(&workspace.id).await.is_some()
+            || self
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.project_ssh(workspace.id.as_str()).is_ok())
+    }
+
+    /// Return the one loaded host for a workspace, opening it on first use.
     pub(crate) async fn get_or_open(
         &self,
         workspace: Workspace,

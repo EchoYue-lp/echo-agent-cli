@@ -7,7 +7,6 @@ import { useSubagentRunStore } from './subagentRunStore';
 import { useTaskRuntimeStore } from './taskRuntimeStore';
 import { useToastStore } from './toastStore';
 import { useToolExecutionStore } from './toolExecutionStore';
-import { useBrowserStore } from './browserStore';
 import { GLOBAL_WORKSPACE_ID } from '../lib/viewAddress';
 import { productDataScope, sameProductDataScope } from '../lib/productDataScope';
 
@@ -24,7 +23,6 @@ function detachVisibleWorkspace(workspaceId: string): void {
   useTaskRuntimeStore.getState().reset();
   useToolExecutionStore.getState().clear();
   useSubagentRunStore.getState().clear();
-  useBrowserStore.getState().clearWorkspace(workspaceId);
   useConversationStore.getState().detachForWorkspace(workspaceId);
 }
 

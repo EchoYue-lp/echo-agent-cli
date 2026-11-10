@@ -5,7 +5,6 @@ export type GuiSlashTarget =
   | 'tasks'
   | 'analysis'
   | 'research'
-  | 'browser'
   | 'files'
   | 'workflows'
   | 'extract';
@@ -63,13 +62,6 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     description: 'Open research workbench',
     category: 'Workspace',
     target: 'research',
-  },
-  {
-    name: '/browser',
-    aliases: [],
-    description: 'Open browser workspace',
-    category: 'Workspace',
-    target: 'browser',
   },
   {
     name: '/files',

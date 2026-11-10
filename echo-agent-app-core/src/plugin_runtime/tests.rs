@@ -1714,19 +1714,11 @@ mod tests {
             });
         let project = directory.path().join("project");
         std::fs::create_dir_all(&project)?;
-        let browser = crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig {
-            enabled: false,
-            extension_enabled: false,
-            session_dir: directory.path().join("browser"),
-            ..Default::default()
-        })
-        .await;
         let runtime = Arc::new(
             AgentRuntime::bootstrap(
                 &config,
                 crate::infra::AgentCreateParams {
                     working_dir: Some(project),
-                    browser_runtime: Some(browser),
                     ..Default::default()
                 },
                 directory.path().join("missing-mcp.json"),
@@ -2580,7 +2572,7 @@ mod tests {
     ///
     /// `RegistrySource::Default` scans the process-wide EKO data root, so a real
     /// `AgentRuntime` bootstrap must not see (or write to) the developer's
-    /// `~/.eko`. The child owns a throwaway root and a private parked-receipt
+    /// `~/.eclip`. The child owns a throwaway root and a private parked-receipt
     /// ledger for the whole process lifetime.
     fn isolated_bootstrap_child(name: &str) -> Result<bool, String> {
         if std::env::var_os("EKO_BOOTSTRAP_ISOLATED").is_some() {
@@ -2733,18 +2725,10 @@ mod tests {
         temp_root: &Path,
         project: &Path,
     ) -> anyhow::Result<crate::runtime::AgentRuntime> {
-        let browser = crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig {
-            enabled: false,
-            extension_enabled: false,
-            session_dir: temp_root.join("browser"),
-            ..Default::default()
-        })
-        .await;
         crate::runtime::AgentRuntime::bootstrap(
             &bootstrap_test_config(),
             crate::infra::AgentCreateParams {
                 working_dir: Some(project.to_path_buf()),
-                browser_runtime: Some(browser),
                 ..Default::default()
             },
             temp_root.join("missing-mcp.json"),

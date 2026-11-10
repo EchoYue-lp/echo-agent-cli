@@ -18,7 +18,7 @@ cron 后台触发。GUI 内置终端、Agent shell、桌面启动参数和独立
 | 层                           | 职责                                                                                                            |
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `echo-agent`                 | ReAct、模型协议、tools、DAG、Subagent、memory/store trait、MCP/LSP、workflow 通用机制                           |
-| `echo-agent-app-core`        | EKO runtime、workspace、conversation、TaskRuntime 文件投影、AgentPool、HITL、Plugin、Browser、分析/研究产品策略 |
+| `echo-agent-app-core`        | EKO runtime、workspace、conversation、TaskRuntime 文件投影、AgentPool、HITL、Plugin、分析/研究产品策略 |
 | `src/cli` / `src/tui`        | 当前待退役的终端适配；IM 转发到 app-core 原 owner，桌面共享依赖继续保留                                                                 |
 | `src/tauri` / `web-frontend` | typed Tauri IPC、GUI 状态投影和交互                                                                             |
 | `src-tauri`                  | 桌面进程入口、窗口和平台能力                                                                                    |
@@ -81,7 +81,7 @@ GUI / TUI / CLI / JSONL / Channel
 ### 进程级所有者
 
 `AgentRuntime::bootstrap` 建立所有 surface 共享的模型、HITL、prompt、MCP、Plugin、
-Browser 和基础 Agent 资源。GUI 通过 `AppState` 持有这些资源；TUI、CLI 和 channel
+基础 Agent 资源。GUI 通过 `AppState` 持有这些资源；TUI、CLI 和 channel
 使用同一 app-core 类型与 shutdown 顺序。
 
 `ApplicationLifecycleOwner` 在 runtime bootstrap 成功后立即接管进程资源。关闭先同步停止
@@ -103,9 +103,8 @@ Browser 和基础 Agent 资源。GUI 通过 `AppState` 持有这些资源；TUI�
   Subagent/monitor/theme/style policy、target publication 和偏好持久化；portable component
   的解析、apply 与 rollback 只走 framework authority。
 - `McpConfigRuntime`：用户 `mcp.json` 的唯一写入与连接 reconciliation。
-- `BrowserRuntime`：托管 Chromium/Chrome backend 与 browser event projection。
 - `ExtensionControlService`：在当前 workspace generation 上协调 Skills、Hooks、MCP、
-  Plugin 和 Browser，是所有产品 surface 共享的 EKO mutation admission。
+  Plugin，是所有产品 surface 共享的 EKO mutation admission。
 - `WorkflowService` / `StructuredExtractionService`：EKO catalog、显式 runtime address、
   typed outcome 与 surface command adapter；Graph/`extract_json` 执行仍由 framework 拥有。
 
@@ -276,11 +275,11 @@ receipt 把 Deferred/Stop 反馈给外层 owner；surface cancel 使用 root id�
 
 ## 文件持久化
 
-EKO 启动时把 framework 用户数据根设置为 `~/.eko`，也可用 `EKO_DATA_DIR` 覆盖。
+EKO 启动时把 framework 用户数据根设置为 `~/.eclip`，也可用 `EKO_DATA_DIR` 覆盖。
 应用不启用 SQLite。
 
 ```text
-~/.eko/
+~/.eclip/
   config.yaml
   mcp.json
   hooks.yaml
@@ -289,7 +288,7 @@ EKO 启动时把 framework 用户数据根设置为 `~/.eko`，也可用 `EKO_DA
   plugins/
   workspaces/
     <workspace-id>/
-      .eko/
+      .eclip/
         workspace.json
         sessions/
         conversations/
@@ -307,7 +306,7 @@ EKO 启动时把 framework 用户数据根设置为 `~/.eko`，也可用 `EKO_DA
 
 所有 path 都应通过 `echo_agent::paths` 或 `WorkspaceLayout` 解析。EKO 不扫描或导入
 `~/.echo-agent`，也不得给应用引入 `SqliteStore`/`SqliteConversationStore`。
-`.eko/workspace.json` 是唯一可读取 workspace manifest。root `.workspace.json` 只在创建时
+`.eclip/workspace.json` 是唯一可读取 workspace manifest。root `.workspace.json` 只在创建时
 用于防止误覆盖目录，不会被解析或迁移。
 
 ## 扩展与专业能力
@@ -317,7 +316,7 @@ EKO 启动时把 framework 用户数据根设置为 `~/.eko`，也可用 `EKO_DA
 - Plugin：framework 从根 `plugin.json` 和固定组件目录生成不可变 prepared generation；EKO
   在 captured workspace target 上补充产品组件，完整验证后才替换 live generation。rollback
   使用 exact apply receipt，不重读旧文件。
-- Skill：用户安装、当前项目 `.eko/skills/` 与 Plugin generation 提供的外部 Skill 都通过
+- Skill：用户安装、当前项目 `.eclip/skills/` 与 Plugin generation 提供的外部 Skill 都通过
   framework loader；SkillsHub 负责用户 artifact 的 discovery/install/sync，不拥有第二份
   live registry。
 - 分析/研究：计划、脚本、数据、source/evidence/review/report 都保存为可检查 artifact。

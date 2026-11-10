@@ -11,16 +11,14 @@ pub mod path_validator;
 pub mod state;
 pub mod terminal;
 
-use echo_agent_app_core::api::{AppState, browser::BrowserRuntime};
+use echo_agent_app_core::api::AppState;
 use state::{TauriBridgeSupervisor, TauriState};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-use tauri::Emitter;
 
 pub fn build_tauri_app(
     app_state: Arc<AppState>,
     channel_runtime: Arc<echo_agent_app_core::api::channel_runtime::ChannelRuntime>,
-    browser_runtime: Arc<BrowserRuntime>,
     subagent_projection: Arc<
         echo_agent_app_core::api::subagent_event_projection::SubagentEnvelopeProjectionService,
     >,
@@ -36,7 +34,6 @@ pub fn build_tauri_app(
         .manage(TauriState::new(
             app_state,
             channel_runtime,
-            browser_runtime,
             subagent_projection,
             bridge_supervisor,
         ))
@@ -48,8 +45,6 @@ pub fn build_tauri_app(
             ipc::get_system_info,
             ipc::native_open_path,
             commands::extensions::execute_extension_command,
-            commands::browser::chrome_setup_status,
-            commands::browser::chrome_open_extensions_page,
             // File-backed data analysis
             commands::analysis::list_analyses,
             commands::analysis::create_analysis,
@@ -361,35 +356,6 @@ pub fn build_tauri_app(
                 terminal_state.bridge_supervisor.cancellation_token(),
             );
             terminal_reservation.track(terminal_bridge);
-
-            let browser_app_handle = app.handle().clone();
-            let mut browser_events = app.state::<TauriState>().browser_runtime.subscribe();
-            let browser_bridge_cancel = app
-                .state::<TauriState>()
-                .bridge_supervisor
-                .cancellation_token();
-            let browser_reservation = app
-                .state::<TauriState>()
-                .bridge_supervisor
-                .reserve()?;
-            let browser_bridge = tokio::spawn(async move {
-                loop {
-                    let event = tokio::select! {
-                        _ = browser_bridge_cancel.cancelled() => break,
-                        event = browser_events.recv() => event,
-                    };
-                    match event {
-                        Ok(event) => {
-                            let _ = browser_app_handle.emit("browser://event", event);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
-                            tracing::warn!(count, "browser event receiver lagged");
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            });
-            browser_reservation.track(browser_bridge);
 
             let subagent_state = app.state::<TauriState>();
             let subagent_projection = Arc::clone(&subagent_state.subagent_projection);

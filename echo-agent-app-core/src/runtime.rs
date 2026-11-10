@@ -481,7 +481,6 @@ pub struct ApplicationLifecycleOwner {
     plugin_runtime: Option<Arc<crate::plugin_runtime::PluginRuntimeService>>,
     config_watcher: Option<Arc<crate::config_watcher::ConfigWatcherHandle>>,
     mcp_config_runtime: Option<Arc<crate::mcp_config_runtime::McpConfigRuntime>>,
-    browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
     product_data_io: Option<crate::product_data_io::ProductDataIoService>,
     subagent_projection:
         Option<Arc<crate::subagent_event_projection::SubagentEnvelopeProjectionService>>,
@@ -525,7 +524,6 @@ impl ApplicationLifecycleOwner {
             plugin_runtime: None,
             config_watcher: None,
             mcp_config_runtime: None,
-            browser_runtime: None,
             product_data_io: None,
             subagent_projection: None,
             background_tasks: Vec::new(),
@@ -619,10 +617,6 @@ impl ApplicationLifecycleOwner {
         runtime: Arc<crate::mcp_config_runtime::McpConfigRuntime>,
     ) {
         self.mcp_config_runtime = Some(runtime);
-    }
-
-    pub fn bind_browser_runtime(&mut self, runtime: Arc<crate::browser::BrowserRuntime>) {
-        self.browser_runtime = Some(runtime);
     }
 
     pub fn bind_product_data_io(
@@ -956,7 +950,7 @@ impl ApplicationLifecycleOwner {
             receipt.record_retained("product-data I/O", error);
         }
         // Stop the producer that can mutate Agent configuration before asking
-        // the same Agent's close authority to drain. Tool/plugin/MCP/browser
+        // the same Agent's close authority to drain. Tool/plugin/MCP
         // dependencies themselves stay alive until that close actually succeeds.
         if let Some(watcher) = self.config_watcher.take()
             && let Err(error) = watcher.shutdown().await
@@ -1042,9 +1036,6 @@ impl ApplicationLifecycleOwner {
         if let Some(runtime) = self.mcp_config_runtime.as_ref() {
             runtime.shutdown().await;
         }
-        if let Some(runtime) = self.browser_runtime.as_ref() {
-            runtime.shutdown().await;
-        }
         if let Some(service) = self.subagent_projection.as_ref()
             && let Err(error) = service.shutdown_and_join().await
         {
@@ -1121,8 +1112,6 @@ pub struct AgentRuntime {
     /// and garbage collection. Created in bootstrap when a `Store` is available.
     /// Used by `/memory-review` command and session-end review hooks.
     pub review_integration: Option<Arc<ReviewIntegration>>,
-    /// Application-owned Playwright MCP runtime shared by every agent surface.
-    pub browser_runtime: Arc<crate::browser::BrowserRuntime>,
     /// Static EKO prompt-module budget report captured at agent build time.
     pub prompt_assembly: crate::project::prompt::PromptAssembly,
     /// Process-level shared plugin runtime used by every interaction surface.
@@ -1135,7 +1124,7 @@ pub struct AgentRuntime {
     /// Single application-generation owner for blocking product-data work.
     pub product_data_io: crate::product_data_io::ProductDataIoService,
     /// Current linked project root used for repository `AGENTS.md` and
-    /// project-local `.eko/skills/` discovery. This is separate from EKO's
+    /// project-local `.eclip/skills/` discovery. This is separate from EKO's
     /// workspace data root.
     pub project_root: Option<std::path::PathBuf>,
 }
@@ -1257,10 +1246,8 @@ impl ApplicationServices {
             .with_prompt_assembly(runtime.prompt_assembly.clone())
             .with_plugin_runtime(Some(runtime.plugin_runtime.clone()))
             .with_extension_control(runtime.extension_control.clone())
-            .with_browser_runtime(Some(runtime.browser_runtime.clone()))
             .with_config_watcher(Some(config_watcher))
-            .with_command_cell_runtime(runtime.command_cell_runtime.clone())
-            .with_workspace_delete_hook(runtime.browser_runtime.clone());
+            .with_command_cell_runtime(runtime.command_cell_runtime.clone());
         state.webhook.emitter = webhook_emitter;
 
         match state.recover_committed_conversation_deletions().await {
@@ -1538,7 +1525,6 @@ impl AgentRuntime {
         owner.bind_primary_agent(self.agent_handle.clone());
         owner.bind_plugin_runtime(self.plugin_runtime.clone());
         owner.bind_mcp_config_runtime(self.mcp_config_runtime.clone());
-        owner.bind_browser_runtime(self.browser_runtime.clone());
         owner.bind_product_data_io(self.product_data_io.clone());
         owner.bind_command_cell_runtime(self.command_cell_runtime.clone());
         if let Some(integration) = self.review_integration.as_ref() {
@@ -1609,24 +1595,11 @@ impl AgentRuntime {
         let extension_control =
             Arc::new(crate::extension_control::ExtensionControlService::default());
 
-        let browser_runtime_injected = params.browser_runtime.is_some();
         let command_cell_runtime_injected = params.command_cell_runtime.is_some();
-        let browser_runtime = match params.browser_runtime.clone() {
-            Some(runtime) => runtime,
-            None => {
-                crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig::from_env())
-                    .await
-            }
-        };
-        params.browser_runtime = Some(browser_runtime.clone());
-
         let mut bootstrap_lifecycle =
             ApplicationLifecycleOwner::new(tokio_util::sync::CancellationToken::new());
         bootstrap_lifecycle.bind_product_data_io(product_data_io.clone());
         bootstrap_lifecycle.bind_mcp_config_runtime(mcp_config_runtime.clone());
-        if !browser_runtime_injected {
-            bootstrap_lifecycle.bind_browser_runtime(browser_runtime.clone());
-        }
 
         // ── 1. Create Agent ──
         let created = match infra::create_agent_with_diagnostics(&params, app_config).await {
@@ -1731,13 +1704,9 @@ impl AgentRuntime {
             );
             dispatcher
         };
-        browser_runtime
-            .set_default_approval_provider(hitl_dispatcher.clone())
-            .await;
-
         // ── 6. User hooks ──
-        // Single merged load: eko.yaml inline + ~/.eko/hooks.yaml +
-        // .eko/hooks.yaml are merged into one HooksDefinition by
+        // Single merged load: eko.yaml inline + ~/.eclip/hooks.yaml +
+        // .eclip/hooks.yaml are merged into one HooksDefinition by
         // HookConfigLoader (P0-1), then registered once. The previous code
         // loaded inline and file sources separately, each calling
         // clear_user_hooks(), so the second load wiped the first — a silent
@@ -2042,7 +2011,6 @@ impl AgentRuntime {
             keyword_classifier,
             state_store,
             review_integration,
-            browser_runtime,
             prompt_assembly,
             plugin_runtime,
             mcp_config_runtime,
@@ -2223,21 +2191,13 @@ mod tests {
         project: Option<String>,
         fixture_dir: &std::path::Path,
     ) -> anyhow::Result<AgentRuntime> {
-        let browser = crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig {
-            enabled: false,
-            extension_enabled: false,
-            session_dir: fixture_dir.join("browser-sessions"),
-            ..Default::default()
-        })
-        .await;
-        let result = tokio::time::timeout(
+        tokio::time::timeout(
             std::time::Duration::from_secs(15),
             AgentRuntime::bootstrap(
                 &EkoConfig::default(),
                 AgentCreateParams {
                     working_dir: root,
                     project,
-                    browser_runtime: Some(browser.clone()),
                     state_store: Some(Arc::new(echo_agent::state::FileRuntimeStateStore::new(
                         fixture_dir.join("runtime-state"),
                     )?)),
@@ -2247,11 +2207,7 @@ mod tests {
             ),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("bootstrap did not settle within 15 seconds"))?;
-        if result.is_err() {
-            browser.shutdown().await;
-        }
-        result
+        .map_err(|_| anyhow::anyhow!("bootstrap did not settle within 15 seconds"))?
     }
 
     async fn projected_test_instructions(agent: &AgentHandle) -> String {
@@ -3054,18 +3010,10 @@ mod tests {
                 model: "test-model".to_string(),
                 ..Default::default()
             });
-        let browser = crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig {
-            enabled: false,
-            extension_enabled: false,
-            session_dir: temp.path().join("browser"),
-            ..Default::default()
-        })
-        .await;
         let runtime = AgentRuntime::bootstrap(
             &config,
             AgentCreateParams {
                 working_dir: Some(project),
-                browser_runtime: Some(browser),
                 ..Default::default()
             },
             temp.path().join("missing-mcp.json"),

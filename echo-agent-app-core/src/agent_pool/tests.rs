@@ -909,9 +909,9 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let workspace_root = temp.path().join("workspace-data");
         let project_root = temp.path().join("linked-project");
-        let skill_dir = project_root.join(".eko/skills/project-review");
+        let skill_dir = project_root.join(".eclip/skills/project-review");
         let old_project_root = temp.path().join("old-project");
-        let old_skill_dir = old_project_root.join(".eko/skills/project-review");
+        let old_skill_dir = old_project_root.join(".eclip/skills/project-review");
         std::fs::create_dir_all(&workspace_root).map_err(|error| error.to_string())?;
         std::fs::create_dir_all(&old_skill_dir).map_err(|error| error.to_string())?;
         {
@@ -1658,7 +1658,7 @@ mod tests {
             as Arc<dyn echo_agent::memory::Store>;
         let integration = Arc::new(crate::evolution::ReviewIntegration::new_scoped(
             echo_agent::evolution::ReviewConfig::default(),
-            temp.path().join(".eko"),
+            temp.path().join(".eclip"),
             selected.clone(),
             "global".to_string(),
             "global".to_string(),
@@ -1840,7 +1840,7 @@ mod tests {
             as Arc<dyn echo_agent::memory::Store>;
         let integration_a = Arc::new(crate::evolution::ReviewIntegration::new_scoped(
             echo_agent::evolution::ReviewConfig::default(),
-            temp.path().join("workspace-a/.eko"),
+            temp.path().join("workspace-a/.eclip"),
             store_a.clone(),
             "workspace-a".to_string(),
             "generation-a".to_string(),
@@ -1895,7 +1895,7 @@ mod tests {
 
         let integration_b = crate::evolution::ReviewIntegration::new_scoped(
             echo_agent::evolution::ReviewConfig::default(),
-            temp.path().join("workspace-b/.eko"),
+            temp.path().join("workspace-b/.eclip"),
             Arc::new(echo_agent::memory::InMemoryStore::new()),
             "workspace-b".to_string(),
             "generation-b".to_string(),

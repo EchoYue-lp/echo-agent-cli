@@ -1937,19 +1937,11 @@ mod resource_chain_acceptance {
                     context_window: Some(120_000),
                     ..Default::default()
                 });
-            let browser = core::browser::BrowserRuntime::start(core::browser::BrowserConfig {
-                enabled: false,
-                extension_enabled: false,
-                session_dir: root.join("browser"),
-                ..Default::default()
-            })
-            .await;
             let runtime = core::runtime::AgentRuntime::bootstrap(
                 &config,
                 core::infra::AgentCreateParams {
                     working_dir: Some(project.into()),
                     workspace_data_root: Some(root.join("global")),
-                    browser_runtime: Some(browser),
                     ..Default::default()
                 },
                 root.join("empty-mcp.json"),

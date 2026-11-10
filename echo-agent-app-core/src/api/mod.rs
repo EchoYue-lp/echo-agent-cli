@@ -43,9 +43,6 @@ pub mod attachments {
 pub mod auto_memory {
     pub use crate::auto_memory::*;
 }
-pub mod browser {
-    pub use crate::browser::*;
-}
 pub mod chat_driver {
     pub use crate::chat_driver::*;
 }

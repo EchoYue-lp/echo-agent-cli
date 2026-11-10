@@ -35,7 +35,7 @@ struct Args {
     #[arg(long, env = "EKO_SOAK_HOURS")]
     hours: u64,
 
-    /// Durable output directory. Defaults to .eko/soak/m5-{hours}h.
+    /// Durable output directory. Defaults to .eclip/soak/m5-{hours}h.
     #[arg(long, env = "EKO_SOAK_OUTPUT_DIR")]
     output_dir: Option<PathBuf>,
 }
@@ -205,7 +205,7 @@ async fn main() -> Result<()> {
     let commit = git_head(&repo_root)?;
     let output_dir = args
         .output_dir
-        .unwrap_or_else(|| repo_root.join(format!(".eko/soak/m5-{}h", args.hours)));
+        .unwrap_or_else(|| repo_root.join(format!(".eclip/soak/m5-{}h", args.hours)));
     run_soak(args.hours, required_active_millis, &commit, &output_dir).await
 }
 

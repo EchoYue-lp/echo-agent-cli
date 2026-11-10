@@ -1,13 +1,13 @@
 # EKO Persistence Architecture
 
-EKO uses file persistence under `~/.eko` (or `EKO_DATA_DIR`) and does not
+EKO uses file persistence under `~/.eclip` (or `EKO_DATA_DIR`) and does not
 enable SQLite in the application. Framework store implementations remain
 available to other framework consumers.
 
 ## Layout
 
 ```text
-~/.eko/
+~/.eclip/
   config.yaml
   mcp.json
   hooks.yaml
@@ -16,7 +16,7 @@ available to other framework consumers.
   plugins/
   workspaces/
     <workspace-id>/
-      .eko/
+      .eclip/
         workspace.json
         sessions/
         conversations/
@@ -34,12 +34,12 @@ available to other framework consumers.
 All paths are resolved through `echo_agent::paths` or `WorkspaceLayout`. The
 application does not scan or import `~/.echo-agent`, and it does not construct
 `SqliteStore` or `SqliteConversationStore`.
-`.eko/workspace.json` is the only readable workspace manifest. A root
+`.eclip/workspace.json` is the only readable workspace manifest. A root
 `.workspace.json` is checked only to prevent accidental overwrite during
 workspace creation; it is never parsed or migrated.
 
 The data-root `skills/` contains independently installed user Skills; the
-current project root's `.eko/skills/` contains project Skills.
+current project root's `.eclip/skills/` contains project Skills.
 `enabled-skills.json` stores only user Skill `{enabled}` choices. EKO does not
 create built-in Skills, a default active set, or a baseline in either the data
 root or the application package.
@@ -88,7 +88,7 @@ when a Memory Store owns task definitions. GUI, TUI, CLI, and JSONL startup do
 not derive scheduler durability from the process working directory.
 
 EKO records Background Review admission, outcome, and terminal settlement in
-`.eko/evolution/background-review.jsonl`. This journal owns only the review
+`.eclip/evolution/background-review.jsonl`. This journal owns only the review
 operation lifecycle: the framework Memory journal owns committed memory and
 the Review Inbox owns evidence candidates. Recovery replays a saved outcome
 into the Inbox idempotently; an admission without outcome is reconciled against

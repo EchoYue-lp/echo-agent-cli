@@ -7,7 +7,6 @@ import { useConversationStore } from '../../stores/conversationStore';
 import { subagentRunStoreKey, useSubagentRunStore } from '../../stores/subagentRunStore';
 import { RightRail } from './RightRail';
 import { SubagentDetailView } from '../task/SubagentDetailView';
-import { BrowserPanel } from '../browser/BrowserPanel';
 import { FileBrowser } from '../file-browser/FileBrowser';
 import { productDataScope, productDataScopeKey } from '../../lib/productDataScope';
 
@@ -80,9 +79,7 @@ export function ContextPane() {
       ? (selectedSubagent?.agent ?? 'Subagent')
       : target.kind === 'tasks'
         ? '任务运行'
-        : target.kind === 'browser'
-          ? '浏览器'
-          : '文件';
+        : '文件';
 
   return (
     <>
@@ -151,13 +148,7 @@ export function ContextPane() {
               </button>
             </header>
             <div className="min-h-0 flex-1">
-              {target.kind === 'tasks' ? (
-                <RightRail />
-              ) : target.kind === 'browser' ? (
-                <BrowserPanel />
-              ) : (
-                <FileBrowser key={workspaceScope} />
-              )}
+              {target.kind === 'tasks' ? <RightRail /> : <FileBrowser key={workspaceScope} />}
             </div>
           </>
         )}

@@ -314,7 +314,7 @@ mod tests {
         let store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
         let integration = crate::evolution::ReviewIntegration::new_scoped(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eko"),
+            temp.path().join("workspace/.eclip"),
             store,
             "authority-a".to_string(),
             "generation-a".to_string(),

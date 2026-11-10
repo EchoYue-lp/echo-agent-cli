@@ -116,7 +116,7 @@ fn visible_from_groups(groups: &[&[&str]], registered: &[String]) -> HashSet<Str
 }
 
 /// EKO selects an invocation-scoped first-turn surface from the framework's
-/// single registry. Browser, MCP, extended memory, and domain tools remain in
+/// single registry. MCP, extended memory, and domain tools remain in
 /// the catalog and are activated through `tool_search` when needed.
 pub(crate) fn initial_visible_tools(registered: &[String]) -> HashSet<String> {
     if !invocation_rollout().deferred_schemas {

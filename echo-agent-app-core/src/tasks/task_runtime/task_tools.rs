@@ -989,7 +989,7 @@ mod task_create_tests {
     #[test]
     fn complex_run_prompt_includes_project_subagent() -> std::result::Result<(), String> {
         let project = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let directory = project.path().join(".eko").join("subagents");
+        let directory = project.path().join(".eclip").join("subagents");
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         std::fs::write(
             directory.join("domain-expert.md"),

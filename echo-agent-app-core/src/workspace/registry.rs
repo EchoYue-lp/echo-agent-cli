@@ -2,7 +2,7 @@
 //!
 //! 管理工作区的创建、发现、切换和删除。
 //! 支持两种工作区位置：
-//! - 默认：`~/.eko/workspaces/{id}/`
+//! - 默认：`~/.eclip/workspaces/{id}/`
 //! - 自定义：用户指定的任意目录
 //!
 //! 所有工作区通过 `registry.json` 索引文件统一追踪。
@@ -65,8 +65,9 @@ impl RegistryIndex {
 ///
 /// 管理所有工作区的生命周期，支持默认路径和自定义路径。
 pub struct WorkspaceRegistry {
-    /// 工作区基础目录，通常为 `~/.eko/workspaces/`。
+    /// 工作区基础目录，通常为 `~/.eclip/workspaces/`。
     base_dir: PathBuf,
+    manifest_failures: std::sync::Mutex<HashMap<PathBuf, String>>,
 }
 
 impl WorkspaceRegistry {
@@ -74,13 +75,19 @@ impl WorkspaceRegistry {
     pub fn new() -> anyhow::Result<Self> {
         let base_dir = WorkspaceLayout::base_dir();
         fs::create_dir_all(&base_dir)?;
-        Ok(Self { base_dir })
+        Ok(Self {
+            base_dir,
+            manifest_failures: Default::default(),
+        })
     }
 
     /// 创建注册表，使用指定基础目录（测试用）。
     pub fn with_base_dir(base_dir: PathBuf) -> anyhow::Result<Self> {
         fs::create_dir_all(&base_dir)?;
-        Ok(Self { base_dir })
+        Ok(Self {
+            base_dir,
+            manifest_failures: Default::default(),
+        })
     }
 
     /// Construct a registry after directory creation has already failed.
@@ -88,7 +95,30 @@ impl WorkspaceRegistry {
     /// Operations retain their normal `Result`-based I/O errors instead of
     /// making application startup panic.
     pub(crate) fn without_initialization(base_dir: PathBuf) -> Self {
-        Self { base_dir }
+        Self {
+            base_dir,
+            manifest_failures: Default::default(),
+        }
+    }
+
+    /// Listing stays read-only. Repeated UI queries report an unchanged bad
+    /// manifest once, while every query still observes repairs immediately.
+    fn warn_manifest_failure(&self, id: &str, root: &Path, manifest: &Path, error: String) {
+        let changed = match self.manifest_failures.lock() {
+            Ok(mut failures) => {
+                if failures.get(manifest) == Some(&error) {
+                    false
+                } else {
+                    failures.insert(manifest.to_path_buf(), error.clone());
+                    true
+                }
+            }
+            Err(_) => true,
+        };
+        if changed {
+            tracing::warn!(%id, root = %root.display(), manifest = %manifest.display(), %error,
+                "Indexed workspace manifest unavailable, skipping");
+        }
     }
 
     /// 基础目录路径。
@@ -278,7 +308,7 @@ impl WorkspaceRegistry {
             self.save_index(&index)
         })();
         if let Err(error) = publish {
-            // A pre-existing .eko may contain user-owned Skills/rules even
+            // A pre-existing .eclip may contain user-owned Skills/rules even
             // without a Workspace manifest. Never adopt its contents as ours.
             let cleanup = if created_state_dir {
                 fs::remove_dir_all(&state_dir)
@@ -368,21 +398,34 @@ impl WorkspaceRegistry {
         for (id_str, root_str) in &index.entries {
             let root = PathBuf::from(root_str);
             let manifest = WorkspaceLayout::manifest(&root);
-            if manifest.exists()
-                && let Ok(data) = fs::read_to_string(&manifest)
-                && let Ok(mut ws) = serde_json::from_str::<Workspace>(&data)
-            {
-                ws.refresh_product_data_generation();
-                seen_ids.insert(id_str.clone());
-                workspaces.push(ws);
-                continue;
+            let data = match fs::read_to_string(&manifest) {
+                Ok(data) => data,
+                Err(error) => {
+                    self.warn_manifest_failure(
+                        id_str,
+                        &root,
+                        &manifest,
+                        format!("cannot read manifest: {error}"),
+                    );
+                    continue;
+                }
+            };
+            match serde_json::from_str::<Workspace>(&data) {
+                Ok(mut ws) => {
+                    if let Ok(mut failures) = self.manifest_failures.lock() {
+                        failures.remove(&manifest);
+                    }
+                    ws.refresh_product_data_generation();
+                    seen_ids.insert(id_str.clone());
+                    workspaces.push(ws);
+                }
+                Err(error) => self.warn_manifest_failure(
+                    id_str,
+                    &root,
+                    &manifest,
+                    format!("invalid manifest: {error}"),
+                ),
             }
-            // 索引条目无效（目录被手动删除了），忽略
-            tracing::warn!(
-                id = %id_str,
-                root = %root_str,
-                "Indexed workspace root not found, skipping"
-            );
         }
 
         // 2. 扫描基础目录以重建缺失的索引投影。
@@ -564,7 +607,7 @@ impl WorkspaceRegistry {
         None
     }
 
-    /// 通过向上遍历目录查找 `.eko/workspace.json` 来检测工作区。
+    /// 通过向上遍历目录查找 `.eclip/workspace.json` 来检测工作区。
     pub fn detect_from_manifest(cwd: &Path) -> Option<Workspace> {
         let mut current = cwd.to_path_buf();
         loop {
@@ -641,6 +684,74 @@ mod tests {
             workspace.product_data_generation
         );
         assert_eq!(before, after);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_warnings_list_reports_invalid_manifest_once_and_observes_repairs_without_migration()
+    -> anyhow::Result<()> {
+        #[derive(Clone)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .map_err(|_| std::io::Error::other("capture poisoned"))?
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let registry = WorkspaceRegistry::with_base_dir(temp.path().join("registry"))?;
+        let workspace = registry.create_at(
+            "old-manifest",
+            WorkspaceKind::General,
+            temp.path().join("project"),
+        )?;
+        let manifest = WorkspaceLayout::manifest(&workspace.root);
+        let current = fs::read(&manifest)?;
+        let mut old: serde_json::Value = serde_json::from_slice(&current)?;
+        old.get_mut("metadata")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(|| anyhow::anyhow!("fixture metadata missing"))?
+            .remove("project_location");
+        let legacy = serde_json::to_vec(&old)?;
+        fs::write(&manifest, &legacy)?;
+        let output = Capture(Default::default());
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || -> anyhow::Result<()> {
+            assert!(registry.list()?.is_empty());
+            assert!(registry.list()?.is_empty());
+            assert_eq!(fs::read(&manifest)?, legacy);
+            fs::write(&manifest, &current)?;
+            assert_eq!(registry.list()?.len(), 1);
+            fs::write(&manifest, &legacy)?;
+            assert!(registry.list()?.is_empty());
+            Ok(())
+        })?;
+        let captured = String::from_utf8(
+            output
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("capture poisoned"))?
+                .clone(),
+        )?;
+        assert!(captured.contains("missing field `project_location`"));
+        assert!(!captured.contains("root not found"));
+        assert_eq!(
+            captured
+                .matches("Indexed workspace manifest unavailable")
+                .count(),
+            2
+        );
         Ok(())
     }
 
@@ -853,7 +964,7 @@ mod tests {
             workspace.local_project_root(),
             Some(project.canonicalize()?)
         );
-        assert!(!project.join(".eko").exists());
+        assert!(!project.join(".eclip").exists());
         let reopened = registry.inspect(&workspace.id)?;
         assert_eq!(reopened.project_location(), workspace.project_location());
         registry.delete(&workspace.id)?;

@@ -16,6 +16,7 @@ echo-agent.yaml
 # Worktree directories
 .worktrees/
 .eko/
+.eclip/
 
 # 本地 agent 执行痕迹。活跃规格放在 design/specs/，完成后删除。
 .superpowers/

@@ -564,7 +564,6 @@ async fn bootstrap(
         memory_context_suffix: None,
         working_dir: Some(args.project.clone()),
         task_runtime_store: None,
-        browser_runtime: None,
         command_cell_runtime: None,
         product_data_io: None,
         execution_scope: None,

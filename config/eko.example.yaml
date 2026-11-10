@@ -36,7 +36,7 @@ configured_models:
 agent:
   name: "echo-assistant"                              # Agent 名称
   system_prompt: "You are Eclip, the user's local personal AI workbench. Work as a capable, evidence-driven collaborator across software, research, data, documents, and long-running tasks. Move authorized work to a verified result while respecting the user's instructions, workspace, and control over external side effects."  # 稳定身份；详细执行合同由应用层 PromptAssembler 注入
-  memory_path: "~/.eko/store.json"  # 记忆存储路径
+  memory_path: "~/.eclip/store.json"  # 记忆存储路径
   tool_timeout_ms: 120000     # 单次工具调用超时（毫秒）
   max_tool_output_tokens: 8000 # 单个工具结果进入模型上下文的 Token 上限
   token_limit: 0              # 0 = 使用模型上下文窗口或应用默认值
@@ -47,7 +47,7 @@ agent:
 mcp:
   # MCP 配置文件路径（支持 mcp.json）
   # 如果不指定，会按顺序搜索：
-  #   ./mcp.json → ~/.eko/mcp.json
+  #   ./mcp.json → ~/.eclip/mcp.json
   # config_path: "mcp.json"
 
 # ── IM 通道配置 ─────────────────────────────────────────────────────

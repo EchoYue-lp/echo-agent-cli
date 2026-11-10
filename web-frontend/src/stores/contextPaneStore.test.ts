@@ -52,7 +52,7 @@ describe('useContextPaneStore', () => {
   it('clears all contextual selection on reset', () => {
     const store = useContextPaneStore.getState();
     store.openSubagent('run-1', 'subagent-1');
-    store.openBrowser();
+    store.openFiles();
     store.reset();
     expect(useContextPaneStore.getState()).toMatchObject({ target: null, returnTarget: null });
   });

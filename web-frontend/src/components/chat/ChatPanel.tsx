@@ -56,7 +56,6 @@ import {
   FileCode,
   FileJson,
   FlaskConical,
-  Globe2,
   GripVertical,
   MoreHorizontal,
   PanelRightOpen,
@@ -119,7 +118,6 @@ export function ChatPanel() {
   const currentWorkspace = useWorkspaceStore((s) => s.current);
   const contextTarget = useContextPaneStore((state) => state.target);
   const openTasks = useContextPaneStore((state) => state.openTasks);
-  const openBrowser = useContextPaneStore((state) => state.openBrowser);
   const openFiles = useContextPaneStore((state) => state.openFiles);
   const openWorkspaceView = useWorkspaceViewStore((state) => state.open);
   const todoCount = useTaskRuntimeStore((state) => state.todos.length);
@@ -561,7 +559,6 @@ export function ChatPanel() {
           tasks: openTasks,
           analysis: () => openPrimaryWorkbench('analysis'),
           research: () => openPrimaryWorkbench('research'),
-          browser: openBrowser,
           files: openFiles,
           workflows: () => openPrimaryWorkbench('workflow'),
           extract: () => openPrimaryWorkbench('extract'),
@@ -694,7 +691,6 @@ export function ChatPanel() {
                     }}
                     openAnalysis={() => openPrimaryWorkbench('analysis')}
                     openResearch={() => openPrimaryWorkbench('research')}
-                    openBrowser={openBrowser}
                     openFiles={openFiles}
                     openWorkflow={() => openPrimaryWorkbench('workflow')}
                     openExtract={() => openPrimaryWorkbench('extract')}
@@ -1510,7 +1506,6 @@ function WorkspaceMenu({
   onSelect,
   openAnalysis,
   openResearch,
-  openBrowser,
   openFiles,
   openWorkflow,
   openExtract,
@@ -1518,7 +1513,6 @@ function WorkspaceMenu({
   onSelect: (action: () => void) => void;
   openAnalysis: () => void;
   openResearch: () => void;
-  openBrowser: () => void;
   openFiles: () => void;
   openWorkflow: () => void;
   openExtract: () => void;
@@ -1526,7 +1520,6 @@ function WorkspaceMenu({
   const items = [
     { label: '分析', icon: <FlaskConical size={13} />, action: openAnalysis },
     { label: '研究', icon: <BookOpen size={13} />, action: openResearch },
-    { label: '浏览器', icon: <Globe2 size={13} />, action: openBrowser },
     { label: '文件', icon: <FileCode size={13} />, action: openFiles },
     { label: '工作流', icon: <Workflow size={13} />, action: openWorkflow },
     { label: '结构化提取', icon: <FileJson size={13} />, action: openExtract },

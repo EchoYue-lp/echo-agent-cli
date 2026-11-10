@@ -1265,7 +1265,7 @@ pub async fn pause_task_run(
 }
 
 /// Render the human-readable progress ledger derived from canonical run files.
-/// It is also written to `.eko/runtime/{run_id}/progress.md` for compact agent
+/// It is also written to `.eclip/runtime/{run_id}/progress.md` for compact agent
 /// recovery context.
 #[tauri::command]
 pub async fn get_progress_ledger(

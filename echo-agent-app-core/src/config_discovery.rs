@@ -5,18 +5,18 @@
 //!
 //! ## Config file inventory
 //!
-//! 全局用户目录根为 `~/.eko/`(由 `echo_agent::paths` 统一解析,应用启动时设置)。
+//! 全局用户目录根为 `~/.eclip/`(由应用 `data_root` 统一解析)。
 //!
 //! | File | Location | Purpose |
 //! |------|----------|---------|
-//! | `eko.yaml` | Project root or `~/.eko/` | Agent configuration |
-//! | `.mcp.json` | Project root or `~/.eko/` | MCP server configuration |
-//! | `hooks.yaml` | Project `.eko/` or `~/.eko/` | Hook definitions |
-//! | `user.md` | `~/.eko/` | User-level instructions |
-//! | `project.md` | `<project-root>/.eko/` | Project-level instructions |
-//! | `local.md` | `<cwd>/.eko/` | Local directory instructions |
+//! | `eko.yaml` | Project root or `~/.eclip/` | Agent configuration |
+//! | `.mcp.json` | Project root or `~/.eclip/` | MCP server configuration |
+//! | `hooks.yaml` | Project `.eclip/` or `~/.eclip/` | Hook definitions |
+//! | `user.md` | `~/.eclip/` | User-level instructions |
+//! | `project.md` | `<project-root>/.eclip/` | Project-level instructions |
+//! | `local.md` | `<cwd>/.eclip/` | Local directory instructions |
 //! | `plugin.json` | Plugin directories | Agent Plugin manifests |
-//! | `.eko/workspace.json` | Workspace directories | Workspace metadata |
+//! | `.eclip/workspace.json` | Workspace directories | Workspace metadata |
 
 use std::path::{Path, PathBuf};
 
@@ -38,11 +38,11 @@ pub struct ConfigFile {
 /// Scope of a configuration file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigScope {
-    /// Global user configuration (`~/.eko/`).
+    /// Global user configuration (`~/.eclip/`).
     Global,
-    /// Project-level configuration (`.eko/` in project root).
+    /// Project-level configuration (`.eclip/` in project root).
     Project,
-    /// Local directory configuration (`.eko/` in cwd).
+    /// Local directory configuration (`.eclip/` in cwd).
     Local,
     /// Plugin-specific configuration.
     Plugin,
@@ -152,7 +152,7 @@ impl ConfigInventory {
 pub struct ConfigDiscovery {
     /// Project root directory (if detected).
     project_root: Option<PathBuf>,
-    /// Global user-data directory (`~/.eko/`, from `echo_agent::paths`).
+    /// Global user-data directory (`~/.eclip/`, from application `data_root`).
     data_root: PathBuf,
     /// Current working directory.
     cwd: PathBuf,
@@ -175,11 +175,11 @@ impl ConfigDiscovery {
     }
 
     /// Create with explicit paths (for testing). The global scope is placed
-    /// under `home_dir/.eko` to mirror the real [`Self::new`] layout.
+    /// under `home_dir/.eclip` to mirror the real [`Self::new`] layout.
     pub fn with_paths(home_dir: PathBuf, cwd: PathBuf, project_root: Option<PathBuf>) -> Self {
         Self {
             project_root,
-            data_root: home_dir.join(".eko"),
+            data_root: home_dir.join(".eclip"),
             cwd,
         }
     }
@@ -212,7 +212,7 @@ impl ConfigDiscovery {
     // ── Discovery methods ────────────────────────────────────────────
 
     fn discover_agent_configs(&self, inv: &mut ConfigInventory) {
-        // Global: ~/.eko/eko.yaml
+        // Global: ~/.eclip/eko.yaml
         let global = self.data_root.join("eko.yaml");
         inv.agent_configs.push(ConfigFile {
             name: "eko.yaml (global)".into(),
@@ -236,7 +236,7 @@ impl ConfigDiscovery {
     }
 
     fn discover_mcp_configs(&self, inv: &mut ConfigInventory) {
-        // Global: ~/.eko/mcp.json
+        // Global: ~/.eclip/mcp.json
         let global = self.data_root.join("mcp.json");
         inv.mcp_configs.push(ConfigFile {
             name: "mcp.json (global)".into(),
@@ -260,7 +260,7 @@ impl ConfigDiscovery {
     }
 
     fn discover_hooks_configs(&self, inv: &mut ConfigInventory) {
-        // Global: ~/.eko/hooks.yaml
+        // Global: ~/.eclip/hooks.yaml
         let global = self.data_root.join("hooks.yaml");
         inv.hooks_configs.push(ConfigFile {
             name: "hooks.yaml (global)".into(),
@@ -270,9 +270,9 @@ impl ConfigDiscovery {
             accessible: global.exists(),
         });
 
-        // Project: <root>/.eko/hooks.yaml
+        // Project: <root>/.eclip/hooks.yaml
         if let Some(ref root) = self.project_root {
-            let project = root.join(".eko").join("hooks.yaml");
+            let project = root.join(".eclip").join("hooks.yaml");
             inv.hooks_configs.push(ConfigFile {
                 name: "hooks.yaml (project)".into(),
                 path: project.clone(),
@@ -284,7 +284,7 @@ impl ConfigDiscovery {
     }
 
     fn discover_instructions(&self, inv: &mut ConfigInventory) {
-        // User-level: ~/.eko/user.md
+        // User-level: ~/.eclip/user.md
         let user = self.data_root.join("user.md");
         inv.instructions.push(ConfigFile {
             name: "user.md".into(),
@@ -294,9 +294,9 @@ impl ConfigDiscovery {
             accessible: user.exists(),
         });
 
-        // Project-level: <root>/.eko/project.md
+        // Project-level: <root>/.eclip/project.md
         if let Some(ref root) = self.project_root {
-            let project = root.join(".eko").join("project.md");
+            let project = root.join(".eclip").join("project.md");
             inv.instructions.push(ConfigFile {
                 name: "project.md".into(),
                 path: project.clone(),
@@ -306,8 +306,8 @@ impl ConfigDiscovery {
             });
         }
 
-        // Local: <cwd>/.eko/local.md
-        let local = self.cwd.join(".eko").join("local.md");
+        // Local: <cwd>/.eclip/local.md
+        let local = self.cwd.join(".eclip").join("local.md");
         inv.instructions.push(ConfigFile {
             name: "local.md".into(),
             path: local.clone(),
@@ -325,7 +325,7 @@ impl ConfigDiscovery {
                 ConfigScope::Project,
                 self.project_root
                     .as_ref()
-                    .map(|r| r.join(".eko").join("plugins"))
+                    .map(|r| r.join(".eclip").join("plugins"))
                     .unwrap_or_default(),
             ),
         ];

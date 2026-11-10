@@ -7,8 +7,8 @@
 /// built-in hooks that should always be present.
 ///
 /// The hook system uses YAML configuration files:
-/// - `~/.eko/hooks.yaml` (global hooks)
-/// - `.eko/hooks.yaml` (project-specific hooks)
+/// - `~/.eclip/hooks.yaml` (global hooks)
+/// - `.eclip/hooks.yaml` (project-specific hooks)
 ///
 /// Hooks can be defined for various events:
 /// - SessionStart, SessionEnd
@@ -185,11 +185,11 @@ pub fn create_runtime_state_store_in(
     }
 }
 
-/// 动态记忆 store 的全局默认路径：`~/.eko/store.json`。
+/// 动态记忆 store 的全局默认路径：`~/.eclip/store.json`。
 ///
 /// 当无 workspace/project 时使用（CLI 在非项目目录启动、GUI 未进入 workspace）。
 /// 与历史行为一致——框架默认就是这里。返回 (store_path, echo_agent_dir)：
-/// `echo_agent_dir` 是 hot 层 MEMORY.md 的落点（`.eko/`），与 store 同根。
+/// `echo_agent_dir` 是 hot 层 MEMORY.md 的落点（`.eclip/`），与 store 同根。
 pub fn global_memory_paths() -> (std::path::PathBuf, std::path::PathBuf) {
     let echo_agent_dir = crate::data_root::user_data_dir();
     let store_path = echo_agent_dir.join("store.json");
@@ -199,9 +199,9 @@ pub fn global_memory_paths() -> (std::path::PathBuf, std::path::PathBuf) {
 /// 解析当前应当使用的 memory store 路径与 echo_agent_dir。
 ///
 /// 优先级（与 hot 层 MEMORY.md 的 discover 逻辑一致）：
-/// 1. 给定 `workspace_root` → `{root}/.eko/memory/store.json`，echo_agent_dir = `{root}/.eko`
-/// 2. 从 `cwd` 向上发现项目根（含 `.git`/`.eko`）→ `{root}/.eko/memory/store.json`
-/// 3. 回退全局 `~/.eko/store.json`
+/// 1. 给定 `workspace_root` → `{root}/.eclip/memory/store.json`，echo_agent_dir = `{root}/.eclip`
+/// 2. 从 `cwd` 向上发现项目根（含 `.git`/`.eclip`）→ `{root}/.eclip/memory/store.json`
+/// 3. 回退全局 `~/.eclip/store.json`
 ///
 /// `workspace_root` 用于已切换 workspace 的场景；CLI/TUI 启动时传 None 走 cwd discover。
 pub fn resolve_memory_store_paths(
@@ -214,7 +214,7 @@ pub fn resolve_memory_store_paths(
         && root.exists()
     {
         let store_path = WorkspaceLayout::memory_store(root);
-        let echo_agent_dir = WorkspaceLayout::state_dir(root); // {root}/.eko
+        let echo_agent_dir = WorkspaceLayout::state_dir(root); // {root}/.eclip
         return (store_path, echo_agent_dir);
     }
 
@@ -223,7 +223,7 @@ pub fn resolve_memory_store_paths(
         && let Some(root) = crate::utils::find_project_root(&cwd)
     {
         let store_path = WorkspaceLayout::memory_store(&root);
-        let echo_agent_dir = WorkspaceLayout::state_dir(&root); // {root}/.eko
+        let echo_agent_dir = WorkspaceLayout::state_dir(&root); // {root}/.eclip
         return (store_path, echo_agent_dir);
     }
 
@@ -269,7 +269,7 @@ pub fn create_memory_store_at(
 
 /// 为 workspace/project 根创建 memory store（物理隔离）。
 ///
-/// 落点：`{root}/.eko/memory/store.json`。workspace 切换时调用以重载 store。
+/// 落点：`{root}/.eclip/memory/store.json`。workspace 切换时调用以重载 store。
 pub fn create_memory_store_for_workspace(
     workspace_root: &std::path::Path,
 ) -> Option<Arc<dyn echo_agent::memory::Store>> {
@@ -277,7 +277,7 @@ pub fn create_memory_store_for_workspace(
     create_memory_store_at(&store_path)
 }
 
-/// 全局兜底 memory store（`~/.eko/store.json`）。
+/// 全局兜底 memory store（`~/.eclip/store.json`）。
 ///
 /// 用于无 workspace 时的 bootstrap，以及 exit_workspace 后的重置。
 pub fn create_global_memory_store() -> Option<Arc<dyn echo_agent::memory::Store>> {

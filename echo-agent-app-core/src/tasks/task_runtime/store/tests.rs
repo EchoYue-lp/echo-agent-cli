@@ -85,7 +85,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use echo_agent::tools::files::artifact::{ArtifactPageLimit, read_artifact_page};
         let directory = tempfile::tempdir()?;
-        let root = directory.path().join(".eko/tasks");
+        let root = directory.path().join(".eclip/tasks");
         let store = TaskRuntimeStore::new_in_memory_with_shadow_root(&root)?;
         seed_task_query_run(
             &store,
@@ -275,7 +275,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use echo_agent::tools::files::artifact::{ArtifactPageLimit, read_artifact_page};
         let directory = tempfile::tempdir()?;
-        let root = directory.path().join(".eko/tasks");
+        let root = directory.path().join(".eclip/tasks");
         let store = TaskRuntimeStore::new_in_memory_with_shadow_root(&root)?;
         let original = format!("{}初始Goal原文尾部🧭", "完整源背景 ".repeat(300));
         let source = durable_input_source(&store, "initial-source", 1, &original, false)?;
@@ -381,7 +381,7 @@ mod tests {
     fn raw_input_history_snapshots_isolate_runs_generations_and_concurrent_append()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
-        let root = directory.path().join(".eko/tasks");
+        let root = directory.path().join(".eclip/tasks");
         let store = std::sync::Arc::new(TaskRuntimeStore::new_in_memory_with_shadow_root(&root)?);
         for run_id in ["raw-first", "raw-second"] {
             seed_task_query_run(&store, run_id, TaskRunExecutionProfile::conversation_turn())?;
@@ -434,7 +434,7 @@ mod tests {
                 .is_err()
         );
         drop(store);
-        let new_root = directory.path().join("another-workspace/.eko/tasks");
+        let new_root = directory.path().join("another-workspace/.eclip/tasks");
         let replacement = TaskRuntimeStore::new_in_memory_with_shadow_root(&new_root)?;
         seed_task_query_run(
             &replacement,
@@ -484,7 +484,7 @@ mod tests {
     fn raw_input_history_missing_journal_never_reuses_warm_cache()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
-        let root = directory.path().join(".eko/tasks");
+        let root = directory.path().join(".eclip/tasks");
         let store = TaskRuntimeStore::new_in_memory_with_shadow_root(&root)?;
         seed_task_query_run(
             &store,
@@ -511,7 +511,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use echo_agent::tools::files::artifact::{ArtifactPageLimit, read_artifact_page};
         let directory = tempfile::tempdir()?;
-        let root = directory.path().join(".eko/tasks");
+        let root = directory.path().join(".eclip/tasks");
         let store = TaskRuntimeStore::new_in_memory_with_shadow_root(&root)?;
         let initial = format!(
             "{}LEGACY_INITIAL_GOAL_TAIL_3872🧭",
@@ -548,7 +548,7 @@ mod tests {
         let old = descriptor(&first);
         assert!(
             old.path
-                .starts_with(directory.path().join(".eko/artifacts"))
+                .starts_with(directory.path().join(".eclip/artifacts"))
         );
         assert!(read_artifact_page(&config, &old, None, ArtifactPageLimit::Bytes(31)).is_ok());
         let cursor = read_artifact_page(&config, &old, None, ArtifactPageLimit::Bytes(31))?
