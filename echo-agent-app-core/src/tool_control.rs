@@ -77,24 +77,7 @@ pub(crate) fn tool_category(name: &str) -> Option<crate::types::ToolCategory> {
         | "arxiv_search"
         | "semantic_scholar_search"
         | "pubmed_search"
-        | "crossref_search"
-        | "browser_backend"
-        | "browser_navigate"
-        | "browser_snapshot"
-        | "browser_click"
-        | "browser_fill"
-        | "browser_screenshot"
-        | "browser_back"
-        | "browser_reload"
-        | "browser_tabs"
-        | "browser_click_at"
-        | "browser_type_at"
-        | "browser_scroll"
-        | "browser_console"
-        | "browser_network"
-        | "browser_dom_inspect"
-        | "browser_performance_trace"
-        | "browser_developer_mode" => Some(SearchBrowse),
+        | "crossref_search" => Some(SearchBrowse),
         "view_image" | "image_fetch" | "pdf_extract" | "pdf_info" | "excel_read" | "excel_info"
         | "excel_profile" | "excel_to_csv" | "excel_write" | "word_read" | "word_info"
         | "word_structure" | "text_search" | "text_stats" | "text_process" | "text_export"
@@ -341,7 +324,7 @@ mod product_policy_tests {
             Some(crate::types::ToolCategory::CommandsRuntime)
         );
         assert_eq!(
-            tool_category("browser_navigate"),
+            tool_category("web_search"),
             Some(crate::types::ToolCategory::SearchBrowse)
         );
         assert_eq!(

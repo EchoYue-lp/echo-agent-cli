@@ -111,8 +111,8 @@ The process-level services are:
   without owning a mailbox, TaskRun graph, retry loop, or terminal reducer.
 - `PluginRuntimeService` for prepared framework generations, EKO target
   publication, preferences, and product policy.
-- `McpConfigRuntime`, `BrowserRuntime`, and `ExtensionControlService` for
-  product-owned configuration, browser events, and extension mutation policy.
+- `McpConfigRuntime` and `ExtensionControlService` for
+  product-owned configuration and extension mutation policy.
 - `WorkflowService` and `StructuredExtractionService` for EKO catalog and
   surface adapters while framework owns graph and extraction execution.
 - `SubagentEnvelopeProjectionService` for the single shared framework

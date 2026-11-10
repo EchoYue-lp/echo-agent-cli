@@ -136,8 +136,8 @@ Plugin、Skill、Memory、附件与共享恢复；隐藏窗口不停止这些后
 优先级为 `--mcp-config`、YAML `mcp.config_path`、`MCP_CONFIG_PATH`、
 `~/.eko/mcp.json`。
 
-托管 Browser 默认通过 `@playwright/mcp` 启动，需要可用的 Node/npm/npx。需要现有
-Chrome 登录态时启用 Playwright Extension backend；详见[配置指南](./configuration.md)。
+浏览器自动化由用户自行配置 MCP 服务提供，应用不会内置或自动启动 Playwright。
+详见[配置指南](./configuration.md)。
 
 ## 数据位置
 

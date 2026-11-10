@@ -2030,16 +2030,13 @@ mod workspace_transition_tests {
     }
 
     struct ParkedWorkspaceDeleteHook {
-        browser: Arc<crate::browser::BrowserRuntime>,
         entered: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
         release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         calls: tokio::sync::Mutex<Vec<String>>,
     }
 
     impl ParkedWorkspaceDeleteHook {
-        fn new(
-            browser: Arc<crate::browser::BrowserRuntime>,
-        ) -> (
+        fn new() -> (
             Arc<Self>,
             tokio::sync::oneshot::Receiver<()>,
             tokio::sync::oneshot::Sender<()>,
@@ -2048,7 +2045,6 @@ mod workspace_transition_tests {
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             (
                 Arc::new(Self {
-                    browser,
                     entered: tokio::sync::Mutex::new(Some(entered_tx)),
                     release: tokio::sync::Mutex::new(Some(release_rx)),
                     calls: tokio::sync::Mutex::new(Vec::new()),
@@ -2062,7 +2058,6 @@ mod workspace_transition_tests {
     #[async_trait::async_trait]
     impl WorkspaceDeleteHook for ParkedWorkspaceDeleteHook {
         async fn remove_workspace(&self, workspace_id: &str) -> anyhow::Result<()> {
-            self.browser.remove_workspace(workspace_id).await;
             self.calls.lock().await.push(workspace_id.to_string());
             if let Some(entered) = self.entered.lock().await.take() {
                 let _ = entered.send(());
@@ -2098,14 +2093,7 @@ mod workspace_transition_tests {
             WorkspaceRegistry::with_base_dir(temp.path().join("registry"))
                 .map_err(|error| error.to_string())?,
         );
-        let browser = crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig {
-            enabled: false,
-            extension_enabled: false,
-            session_dir: temp.path().join("browser-sessions"),
-            ..Default::default()
-        })
-        .await;
-        let (hook, hook_entered, hook_release) = ParkedWorkspaceDeleteHook::new(browser.clone());
+        let (hook, hook_entered, hook_release) = ParkedWorkspaceDeleteHook::new();
         let mut state = AppState::from_shared(
             primary,
             None,
@@ -2142,30 +2130,6 @@ mod workspace_transition_tests {
             .await
             .map_err(|error| error.to_string())?;
         assert!(created);
-        let old_address = crate::browser::BrowserApprovalAddress::new(
-            old_workspace.id.as_str(),
-            "old-conversation",
-        );
-        let provider: Arc<dyn echo_agent::human_loop::HumanLoopProvider> =
-            Arc::new(crate::hitl::HitlDispatcher::new());
-        let _old_registration = browser
-            .register_approval_provider(
-                old_address.clone(),
-                old_workspace.root.clone(),
-                provider.clone(),
-            )
-            .await;
-        let _old_lease = browser
-            .session_manager()
-            .lease_tab(&old_address, crate::browser::MAIN_TAB_OWNER, None)
-            .await;
-        assert_eq!(
-            browser
-                .workspace_projection_counts_for_test(old_workspace.id.as_str())
-                .await,
-            (1, 1, 1)
-        );
-
         let delete_state = Arc::clone(&state);
         let workspace_id = old_workspace.id.clone();
         let delete =
@@ -2174,12 +2138,6 @@ mod workspace_transition_tests {
             .await
             .map_err(|_| "workspace delete hook was not reached".to_string())?;
         assert!(registry.open(&old_workspace.id).is_ok());
-        assert_eq!(
-            browser
-                .workspace_projection_counts_for_test(old_workspace.id.as_str())
-                .await,
-            (0, 0, 0)
-        );
 
         let create_state = Arc::clone(&state);
         let recreate = tokio::spawn(async move {
@@ -2217,21 +2175,6 @@ mod workspace_transition_tests {
             .switch_workspace_registered(recreated.id.clone())
             .await
             .map_err(|error| error.to_string())?;
-        let new_address =
-            crate::browser::BrowserApprovalAddress::new(recreated.id.as_str(), "new-conversation");
-        let _new_registration = browser
-            .register_approval_provider(new_address.clone(), recreated.root.clone(), provider)
-            .await;
-        let _new_lease = browser
-            .session_manager()
-            .lease_tab(&new_address, crate::browser::MAIN_TAB_OWNER, None)
-            .await;
-        assert_eq!(
-            browser
-                .workspace_projection_counts_for_test(recreated.id.as_str())
-                .await,
-            (1, 1, 1)
-        );
         let current_root = state
             .current_workspace()
             .await

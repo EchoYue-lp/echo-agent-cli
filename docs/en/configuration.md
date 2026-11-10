@@ -94,17 +94,12 @@ See [ADR 0048](./adr/0048-context-compression-product-policy.md).
 EKO layered workspace memory is file-backed. The application does not enable
 SQLite stores.
 
-## MCP, Browser, Hooks, and Webhooks
+## MCP, Hooks, and Webhooks
 
 MCP configuration priority is `--mcp-config`, YAML `mcp.config_path`,
 `MCP_CONFIG_PATH`, then `~/.eko/mcp.json`. User-configured MCP entries take
 precedence over Plugin entries with the same name. Configuration mutations use
 `ExtensionControlService` and `McpConfigRuntime` durable settlement.
-
-Browser runtime can manage Chromium or a Chrome extension backend. Common
-variables include `EKO_BROWSER_ENABLED`, `EKO_BROWSER_HEADLESS`,
-`EKO_BROWSER_PROFILE_DIR`, `EKO_BROWSER_OUTPUT_DIR`, and
-`EKO_BROWSER_EXTENSION_TOKEN`.
 
 Hooks merge from `eko.yaml`, `~/.eko/hooks.yaml`, and the project `.eko` file.
 Webhook secrets are used for HMAC-SHA256 signatures and are excluded from

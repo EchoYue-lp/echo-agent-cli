@@ -168,34 +168,6 @@ function executeSkillCommand(
   });
 }
 
-export type BrowserExtensionDisposition =
-  | { status: 'settled'; message: string }
-  | { status: 'pending'; message: string };
-
-export function browserExtensionDisposition(
-  receipt: ExtensionCommandReceipt
-): BrowserExtensionDisposition {
-  if (receipt.extension !== 'browser') {
-    throw new Error('Unexpected Extension receipt for Browser command');
-  }
-  if (receipt.meta.status === 'failed' || receipt.meta.status === 'degraded') {
-    throw new Error(receipt.meta.error ?? `Browser command ${receipt.meta.status}`);
-  }
-  if (receipt.meta.status === 'committed') {
-    return {
-      status: 'pending',
-      message:
-        receipt.meta.error ??
-        receipt.receipt?.message ??
-        'Browser command committed; runtime settlement is pending',
-    };
-  }
-  if (!receipt.receipt) {
-    throw new Error('Browser command settled without a typed receipt');
-  }
-  return { status: 'settled', message: receipt.receipt.message };
-}
-
 export interface AutoMemoryStatus {
   enabled: boolean;
   observation_count: number;

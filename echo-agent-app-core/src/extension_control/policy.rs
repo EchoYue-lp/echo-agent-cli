@@ -1,105 +1,3 @@
-fn browser_specialist_action(
-    action: &str,
-    args: &[&str],
-) -> anyhow::Result<(
-    crate::browser::BrowserAction,
-    echo_agent::prelude::ToolParameters,
-)> {
-    match action {
-        "managed" | "chrome" => Ok((
-            crate::browser::BrowserAction::Backend,
-            HashMap::from([(
-                "backend".to_string(),
-                serde_json::Value::String(action.to_string()),
-            )]),
-        )),
-        "navigate" => {
-            let url = args
-                .get(1)
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| anyhow::anyhow!("Usage: /browser navigate <url>"))?;
-            Ok((
-                crate::browser::BrowserAction::Navigate,
-                HashMap::from([(
-                    "url".to_string(),
-                    serde_json::Value::String((*url).to_string()),
-                )]),
-            ))
-        }
-        "back" => Ok((crate::browser::BrowserAction::Back, HashMap::new())),
-        "reload" => Ok((crate::browser::BrowserAction::Reload, HashMap::new())),
-        "screenshot" => Ok((crate::browser::BrowserAction::Screenshot, HashMap::new())),
-        "click" => Ok((
-            crate::browser::BrowserAction::ClickAt,
-            HashMap::from([
-                (
-                    "x".to_string(),
-                    serde_json::json!(browser_number(args, 1, "x")?),
-                ),
-                (
-                    "y".to_string(),
-                    serde_json::json!(browser_number(args, 2, "y")?),
-                ),
-                (
-                    "effect".to_string(),
-                    serde_json::Value::String("none".to_string()),
-                ),
-            ]),
-        )),
-        "scroll" => Ok((
-            crate::browser::BrowserAction::Scroll,
-            HashMap::from([
-                (
-                    "deltaX".to_string(),
-                    serde_json::json!(browser_number(args, 1, "delta-x")?),
-                ),
-                (
-                    "deltaY".to_string(),
-                    serde_json::json!(browser_number(args, 2, "delta-y")?),
-                ),
-            ]),
-        )),
-        "tabs" => {
-            let tab_action = args.get(1).copied().unwrap_or("list");
-            let mut parameters = HashMap::from([(
-                "action".to_string(),
-                serde_json::Value::String(tab_action.to_string()),
-            )]);
-            match tab_action {
-                "list" => {}
-                "select" | "close" => {
-                    let index = args
-                        .get(2)
-                        .ok_or_else(|| anyhow::anyhow!("browser tabs {tab_action} requires index"))?
-                        .parse::<u64>()
-                        .map_err(|error| anyhow::anyhow!("invalid browser tab index: {error}"))?;
-                    parameters.insert("index".to_string(), serde_json::Value::Number(index.into()));
-                }
-                "new" => {
-                    if let Some(url) = args.get(2).filter(|value| !value.trim().is_empty()) {
-                        parameters.insert(
-                            "url".to_string(),
-                            serde_json::Value::String((*url).to_string()),
-                        );
-                    }
-                }
-                _ => anyhow::bail!("browser tabs action must be list, select, new, or close"),
-            }
-            Ok((crate::browser::BrowserAction::Tabs, parameters))
-        }
-        _ => anyhow::bail!(
-            "Usage: /browser [status|managed|chrome|navigate <url>|back|reload|screenshot|click <x> <y>|scroll <delta-x> <delta-y>|tabs <action>|stop]"
-        ),
-    }
-}
-
-fn browser_number(args: &[&str], index: usize, name: &str) -> anyhow::Result<f64> {
-    args.get(index)
-        .ok_or_else(|| anyhow::anyhow!("browser {name} is required"))?
-        .parse::<f64>()
-        .map_err(|error| anyhow::anyhow!("invalid browser {name}: {error}"))
-}
-
 async fn plugin_mutation_receipt(
     authority_scope: String,
     authority: &Arc<crate::plugin_runtime::PluginRuntimeService>,
@@ -263,10 +161,8 @@ async fn promote_curated_skill_artifact(
             ));
         }
     };
-    let authority = crate::evolution::review_integration::skill_mutation_authority(
-        &echo_agent_dir,
-    )
-    .map_err(|error| format!("failed to open Skill mutation authority: {error}"))?;
+    let authority = crate::evolution::review_integration::skill_mutation_authority(&echo_agent_dir)
+        .map_err(|error| format!("failed to open Skill mutation authority: {error}"))?;
     let mut after = state.clone();
     let metadata = after
         .skills
@@ -281,12 +177,10 @@ async fn promote_curated_skill_artifact(
     let files = if existing.is_some() {
         Vec::new()
     } else {
-        vec![echo_agent::evolution::SkillFileMutation::new(
-            &active_path,
-            None,
-            Some(draft),
-        )
-        .map_err(|error| format!("failed to prepare Skill artifact: {error}"))?]
+        vec![
+            echo_agent::evolution::SkillFileMutation::new(&active_path, None, Some(draft))
+                .map_err(|error| format!("failed to prepare Skill artifact: {error}"))?,
+        ]
     };
     let request = echo_agent::evolution::SkillMutationRequest {
         request_id: uuid::Uuid::new_v4().to_string(),
@@ -307,18 +201,26 @@ async fn promote_curated_skill_artifact(
         "eko:user-publish-curated-skill",
         chrono::Utc::now(),
     );
-    match authority.apply(request, approval).await.map_err(|error| error.to_string())? {
+    match authority
+        .apply(request, approval)
+        .await
+        .map_err(|error| error.to_string())?
+    {
         echo_agent::evolution::SkillMutationOutcome::Applied(_) => Ok(CuratedSkillArtifactCommit {
             active_path,
             load_root,
             idempotent: false,
         }),
-        echo_agent::evolution::SkillMutationOutcome::AlreadyApplied(_) => Ok(CuratedSkillArtifactCommit {
-            active_path,
-            load_root,
-            idempotent: true,
-        }),
-        outcome => Err(format!("Skill '{name}' promotion did not settle: {outcome:?}")),
+        echo_agent::evolution::SkillMutationOutcome::AlreadyApplied(_) => {
+            Ok(CuratedSkillArtifactCommit {
+                active_path,
+                load_root,
+                idempotent: true,
+            })
+        }
+        outcome => Err(format!(
+            "Skill '{name}' promotion did not settle: {outcome:?}"
+        )),
     }
 }
 

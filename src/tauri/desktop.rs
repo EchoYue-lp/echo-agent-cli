@@ -192,7 +192,6 @@ async fn run_desktop() -> anyhow::Result<()> {
         // (AppState creates it later). Tools are registered post-hoc via
         // `register_task_tools_on_agent` once AppState is built.
         task_runtime_store: None,
-        browser_runtime: None,
         command_cell_runtime: None,
         product_data_io: None,
         execution_scope: None,
@@ -240,7 +239,6 @@ async fn run_desktop() -> anyhow::Result<()> {
     let builder = crate::tauri::build_tauri_app(
         state,
         channel_runtime,
-        runtime.browser_runtime.clone(),
         subagent_projection,
         bridge_supervisor,
         Arc::downgrade(&lifecycle),

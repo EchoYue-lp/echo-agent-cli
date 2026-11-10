@@ -1001,19 +1001,6 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
             })
         })
         .await;
-    let browser_approval_address = echo_agent_app_core::api::browser::BrowserApprovalAddress::new(
-        workspace_id.clone(),
-        active_turn_key.clone(),
-    );
-    let browser_approval_registration = state
-        .browser_runtime
-        .register_approval_provider(
-            browser_approval_address,
-            scoped_runtime.execution_scope().root().to_path_buf(),
-            hitl_handler.clone(),
-        )
-        .await;
-
     // Build the GUI sink + per-turn resources, then drive the whole turn
     // (normal reply AND any complex runs the agent autonomously spins up via
     // create_complex_task) through the single shared `drive_chat` entry. The
@@ -1082,7 +1069,6 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
                 )
                 .await
                 .err();
-            browser_approval_registration.close().await;
             let prepared_cleanup = prepared_turn.cleanup_resources(&spill_dir).err();
             let staged_cleanup = staged_attachment_batch
                 .take()
@@ -1180,7 +1166,6 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
             {
                 failures.push(failure.to_string());
             }
-            browser_approval_registration.close().await;
             if let Err(failure) = prepared_turn.cleanup_resources(&spill_dir) {
                 failures.push(failure.to_string());
             }
@@ -1210,8 +1195,6 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         // (already bound above).
         let held_execution = Arc::new(std::sync::Mutex::new(Some(pool_execution)));
         foreground_lease.retain_execution(held_execution.clone());
-        let held_browser = Arc::new(tokio::sync::Mutex::new(Some(browser_approval_registration)));
-        foreground_lease.retain(held_browser.clone());
         let outcome = echo_agent_app_core::api::chat_driver::with_foreground_pool_execution(
             Arc::downgrade(&held_execution),
             echo_agent_app_core::api::foreground_turn::drive_foreground_chat_with_source_ingress(
@@ -1277,9 +1260,6 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
                 })
             })
             .await;
-        if let Some(registration) = held_browser.lock().await.take() {
-            registration.close().await;
-        }
         held_execution
             .lock()
             .unwrap_or_else(|error| error.into_inner())

@@ -35,7 +35,6 @@ function App() {
   const currentWorkspaceId = useWorkspaceStore((s) => workspaceIdForView(s.current?.id));
   const openWorkspaceView = useWorkspaceViewStore((s) => s.open);
   const openTasks = useContextPaneStore((s) => s.openTasks);
-  const openBrowser = useContextPaneStore((s) => s.openBrowser);
   const openFiles = useContextPaneStore((s) => s.openFiles);
   const openPrimaryWorkbench = useCallback(
     (view: 'analysis' | 'research' | 'workflow' | 'extract') => {
@@ -230,13 +229,6 @@ function App() {
         category: '工作台',
       },
       {
-        id: 'open-browser',
-        label: '浏览器',
-        description: '在右侧打开浏览器上下文',
-        action: openBrowser,
-        category: '工作台',
-      },
-      {
         id: 'open-files',
         label: '文件',
         description: '在右侧打开文件与 Diff',
@@ -259,7 +251,6 @@ function App() {
       },
     ],
     [
-      openBrowser,
       openFiles,
       openSettings,
       openTasks,

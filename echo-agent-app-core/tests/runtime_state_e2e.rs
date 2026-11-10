@@ -78,7 +78,6 @@ async fn create_agent_threads_state_store_and_conversation_id() -> Result<(), St
         memory_context_suffix: None,
         working_dir: None,
         task_runtime_store: None,
-        browser_runtime: None,
         command_cell_runtime: None,
         product_data_io: Some(
             echo_agent_app_core::api::product_data_io::ProductDataIoService::new(),
@@ -116,7 +115,6 @@ async fn create_agent_without_explicit_state_store_uses_product_default() -> Res
         memory_context_suffix: None,
         working_dir: None,
         task_runtime_store: None,
-        browser_runtime: None,
         command_cell_runtime: None,
         product_data_io: Some(
             echo_agent_app_core::api::product_data_io::ProductDataIoService::new(),
@@ -156,7 +154,6 @@ async fn memory_context_suffix_lands_in_system_prompt() -> Result<(), String> {
         memory_context_suffix: Some(suffix.clone()),
         working_dir: None,
         task_runtime_store: None,
-        browser_runtime: None,
         command_cell_runtime: None,
         product_data_io: Some(
             echo_agent_app_core::api::product_data_io::ProductDataIoService::new(),
@@ -191,7 +188,6 @@ async fn create_agent_exposes_prompt_assembly_diagnostics() -> Result<(), String
         memory_context_suffix: Some("## Durable instructions\nKeep evidence.".to_string()),
         working_dir: None,
         task_runtime_store: None,
-        browser_runtime: None,
         command_cell_runtime: None,
         product_data_io: Some(
             echo_agent_app_core::api::product_data_io::ProductDataIoService::new(),

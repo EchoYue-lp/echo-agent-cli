@@ -14,7 +14,6 @@ function handlers() {
     tasks: vi.fn(),
     analysis: vi.fn(),
     research: vi.fn(),
-    browser: vi.fn(),
     files: vi.fn(),
     workflows: vi.fn(),
     extract: vi.fn(),

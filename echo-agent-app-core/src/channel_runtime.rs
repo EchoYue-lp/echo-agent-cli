@@ -6912,13 +6912,9 @@ impl AppChannelMessageHandler {
             // this channel starts observing its output.
             let terminal_events = self.app_state.terminal.subscribe();
             let arg_refs = args.iter().map(String::as_str).collect::<Vec<_>>();
-            let browser_conversation =
-                Self::conversation_id(&msg.channel_id, msg.conversation_id(), &msg.sender_id);
             let registry = crate::developer_commands::DeveloperCommandRegistry::new(
                 self.app_state.terminal.clone(),
-                Some(self.app_state.clone()),
-            )
-            .with_browser_conversation_id(browser_conversation);
+            );
             return match registry.execute(&command, &arg_refs).await {
                 Ok(output) => {
                     // This receipt is the registry's actual registered operation
@@ -9857,7 +9853,6 @@ mod tests {
                 directory,
                 channel_test_agent(std::time::Duration::ZERO).map_err(anyhow::Error::msg)?,
                 false,
-                None,
             )
             .await
         }
@@ -9866,7 +9861,6 @@ mod tests {
             directory: tempfile::TempDir,
             agent: echo_agent::agent::AgentHandle,
             reflection: bool,
-            browser: Option<Arc<crate::browser::BrowserRuntime>>,
         ) -> anyhow::Result<Self> {
             use echo_agent::channels::{
                 ChatType, InboundMessage, MessageHandler, SessionConfig, SessionHandler,
@@ -9895,25 +9889,6 @@ mod tests {
             state.history.workflows = Arc::new(crate::workflow_service::WorkflowService::open(
                 directory.path().join("workflows.json"),
             )?);
-            if browser.is_some() {
-                // 浏览器原 Extension 路径要求同一 global pool 和 plugin runtime；
-                // 只装 BrowserRuntime 会在确认请求前被 scoped_context 拒绝。
-                let agent = state.connection.primary_agent();
-                let pool = Arc::new(
-                    crate::agent_pool::AgentPool::new_for_test(agent.clone(), None, None, 4, false)
-                        .await,
-                );
-                let plugin_runtime = crate::plugin_runtime::PluginRuntimeService::new_for_test(
-                    agent,
-                    state.workspace.global_execution_root.clone(),
-                    directory.path().join("browser-extension-plugins.json"),
-                    directory.path().join("browser-extension-plugin-data"),
-                )
-                .await?;
-                state.set_pool(pool);
-                state = state.with_plugin_runtime(Some(plugin_runtime));
-            }
-            state = state.with_browser_runtime(browser);
             if reflection {
                 state = state.with_review_integration(Some(Arc::new(
                     crate::evolution::ReviewIntegration::new_scoped(
@@ -10106,9 +10081,8 @@ mod tests {
                 .llm_client(llm.clone())
                 .build()?,
         );
-        let fixture = Arc::new(
-            WeixinEffectFixture::with_agent(tempfile::tempdir()?, agent, true, None).await?,
-        );
+        let fixture =
+            Arc::new(WeixinEffectFixture::with_agent(tempfile::tempdir()?, agent, true).await?);
         let mut receipt = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             fixture.admit("/reflect", "owned-reflection"),
@@ -10194,64 +10168,6 @@ mod tests {
             Some(ChannelIngressDisposition::ControlHandled)
         );
         fixture.close().await?;
-        Ok(())
-    }
-
-    #[cfg(feature = "channels")]
-    #[tokio::test]
-    async fn durable_browser_confirmation_releases_admit_and_preserves_native_policy()
-    -> anyhow::Result<()> {
-        use echo_agent::channels::ChannelIngressDisposition;
-        let directory = tempfile::tempdir()?;
-        let browser = crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig {
-            enabled: false,
-            extension_enabled: false,
-            session_dir: directory.path().join("browser-sessions"),
-            ..Default::default()
-        })
-        .await;
-        let approval = Arc::new(crate::hitl::ChannelHumanLoopProvider::new());
-        let mut prompts = approval.subscribe_prompts();
-        browser
-            .set_default_approval_provider(approval.clone())
-            .await;
-        let fixture = WeixinEffectFixture::with_agent(
-            directory,
-            channel_test_agent(std::time::Duration::ZERO).map_err(anyhow::Error::msg)?,
-            false,
-            Some(browser.clone()),
-        )
-        .await?;
-        let command = "/browser click-target {\"target\":\"pay\",\"double_click\":false,\"effect\":\"purchase\"}";
-        let mut receipt = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            fixture.admit(command, "owned-browser-confirmation"),
-        )
-        .await??;
-        tokio::time::timeout(std::time::Duration::from_secs(2), prompts.recv()).await??;
-        assert!(matches!(
-            receipt.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        assert!(
-            fixture
-                .foreground
-                .snapshot_scoped(
-                    fixture.runtime.execution_scope().workspace_id(),
-                    crate::foreground_turn::ForegroundTurnSurface::Channel,
-                    &fixture.conversation
-                )
-                .is_some()
-        );
-        // Decline at the existing approval provider; no browser sidecar/Node or
-        // HTTP action is started. A failed specialist receipt stays conservative.
-        approval.close_now("Test declines the original consequential action");
-        assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), receipt).await??,
-            ChannelIngressDisposition::ControlRecoveryRequired
-        );
-        fixture.close().await?;
-        browser.shutdown().await;
         Ok(())
     }
 
@@ -13479,7 +13395,7 @@ mod tests {
             assert!(super::is_agent_management_command(command));
         }
         assert!(!super::is_agent_management_command(" /skills list "));
-        assert!(!super::is_agent_management_command("/browser status"));
+        assert!(!super::is_agent_management_command("/hooks list"));
         assert!(!super::is_agent_management_command("/stop"));
         assert!(!super::is_agent_management_command("/traceable"));
     }
@@ -13496,13 +13412,7 @@ mod tests {
             .is_err_and(|message| message.contains("retired"))
         );
 
-        for command in [
-            "/skills list",
-            "/plugins list",
-            "/mcp list",
-            "/hooks list",
-            "/browser status",
-        ] {
+        for command in ["/skills list", "/plugins list", "/mcp list", "/hooks list"] {
             let parsed = super::parse_channel_extension_input(command, "request-1", "operation-1")?
                 .ok_or_else(|| format!("{command} was not claimed by the Extension parser"))?;
             if !matches!(parsed, super::ChannelExtensionInput::Request(_)) {
@@ -13510,12 +13420,12 @@ mod tests {
             }
         }
         let invalid =
-            super::parse_channel_extension_input("/browser unknown", "request-2", "operation-2")?
-                .ok_or_else(|| "invalid Browser command was sent to the model".to_string())?;
+            super::parse_channel_extension_input("/hooks unknown", "request-2", "operation-2")?
+                .ok_or_else(|| "invalid Hook command was sent to the model".to_string())?;
         assert!(matches!(
             invalid,
             super::ChannelExtensionInput::ParseFailure {
-                kind: crate::extension_commands::ExtensionKind::Browser,
+                kind: crate::extension_commands::ExtensionKind::Hooks,
                 ..
             }
         ));

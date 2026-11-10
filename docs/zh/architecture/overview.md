@@ -18,7 +18,7 @@ cron 后台触发。GUI 内置终端、Agent shell、桌面启动参数和独立
 | 层                           | 职责                                                                                                            |
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `echo-agent`                 | ReAct、模型协议、tools、DAG、Subagent、memory/store trait、MCP/LSP、workflow 通用机制                           |
-| `echo-agent-app-core`        | EKO runtime、workspace、conversation、TaskRuntime 文件投影、AgentPool、HITL、Plugin、Browser、分析/研究产品策略 |
+| `echo-agent-app-core`        | EKO runtime、workspace、conversation、TaskRuntime 文件投影、AgentPool、HITL、Plugin、分析/研究产品策略 |
 | `src/cli` / `src/tui`        | 当前待退役的终端适配；IM 转发到 app-core 原 owner，桌面共享依赖继续保留                                                                 |
 | `src/tauri` / `web-frontend` | typed Tauri IPC、GUI 状态投影和交互                                                                             |
 | `src-tauri`                  | 桌面进程入口、窗口和平台能力                                                                                    |
@@ -81,7 +81,7 @@ GUI / TUI / CLI / JSONL / Channel
 ### 进程级所有者
 
 `AgentRuntime::bootstrap` 建立所有 surface 共享的模型、HITL、prompt、MCP、Plugin、
-Browser 和基础 Agent 资源。GUI 通过 `AppState` 持有这些资源；TUI、CLI 和 channel
+基础 Agent 资源。GUI 通过 `AppState` 持有这些资源；TUI、CLI 和 channel
 使用同一 app-core 类型与 shutdown 顺序。
 
 `ApplicationLifecycleOwner` 在 runtime bootstrap 成功后立即接管进程资源。关闭先同步停止
@@ -103,9 +103,8 @@ Browser 和基础 Agent 资源。GUI 通过 `AppState` 持有这些资源；TUI�
   Subagent/monitor/theme/style policy、target publication 和偏好持久化；portable component
   的解析、apply 与 rollback 只走 framework authority。
 - `McpConfigRuntime`：用户 `mcp.json` 的唯一写入与连接 reconciliation。
-- `BrowserRuntime`：托管 Chromium/Chrome backend 与 browser event projection。
 - `ExtensionControlService`：在当前 workspace generation 上协调 Skills、Hooks、MCP、
-  Plugin 和 Browser，是所有产品 surface 共享的 EKO mutation admission。
+  Plugin，是所有产品 surface 共享的 EKO mutation admission。
 - `WorkflowService` / `StructuredExtractionService`：EKO catalog、显式 runtime address、
   typed outcome 与 surface command adapter；Graph/`extract_json` 执行仍由 framework 拥有。
 

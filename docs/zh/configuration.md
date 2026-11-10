@@ -231,28 +231,7 @@ Eclip 对用户配置的 MCP 不做权限级拦截。stdio 命令只做明显输
 真实 reconcile；health 按 captured workspace authority scope 保存，不读取 bootstrap Agent 的
 全局 map。
 
-## Browser 与 Chrome
-
-Browser runtime 默认启动托管 `@playwright/mcp` sidecar。常用环境变量：
-
-```bash
-EKO_BROWSER_ENABLED=true
-EKO_BROWSER_HEADLESS=false
-EKO_BROWSER_NODE=node
-EKO_BROWSER_NPM=npm
-EKO_BROWSER_NPX=npx
-EKO_BROWSER_MCP_PACKAGE=@playwright/mcp@latest
-EKO_BROWSER_PROFILE_DIR=~/.eko/browser/profiles/managed
-EKO_BROWSER_OUTPUT_DIR=~/.eko/browser/output
-EKO_BROWSER_SESSION_DIR=~/.eko/browser/sessions
-EKO_BROWSER_STARTUP_TIMEOUT_SECS=60
-EKO_BROWSER_EXTENSION_ENABLED=true
-EKO_BROWSER_EXTENSION_TOKEN=replace-with-extension-token
-```
-
-`EKO_BROWSER_ALLOWED_DOMAINS` 和 `EKO_BROWSER_BLOCKED_DOMAINS` 接受逗号分隔列表。需要
-现有 Chrome 登录态时安装 Playwright Extension，并把扩展 token 配到
-`EKO_BROWSER_EXTENSION_TOKEN`。托管 Chromium 与 Chrome extension backend 可同时存在。
+浏览器自动化通过用户自行配置的 MCP 服务提供；应用不再内置或自动启动 Playwright MCP。
 
 ## Hooks 与 Webhooks
 

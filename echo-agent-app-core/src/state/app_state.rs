@@ -43,8 +43,6 @@ pub struct AppState {
         Option<Arc<crate::tasks::task_runtime::command_cells::CommandCellRuntimeService>>,
     /// Interactive terminal authority shared by GUI, TUI, CLI, and channels.
     pub terminal: Arc<crate::terminal::TerminalService>,
-    /// Shared direct Browser authority for GUI, TUI, CLI and channels.
-    pub browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
     /// Durable cross-workspace conversation inbox authority.
     pub agent_router: Arc<crate::agent_router::AgentRouter>,
     /// Delivery wake callback shared by global and workspace Agent control
@@ -293,7 +291,6 @@ impl AppState {
             config_watcher: None,
             command_cell_runtime: None,
             terminal,
-            browser_runtime: None,
             agent_router: crate::agent_router::AgentRouter::at_default_root(),
             agent_control_wake: Arc::new(std::sync::OnceLock::new()),
             agent_control_ops: Arc::new(std::sync::OnceLock::new()),
@@ -726,14 +723,6 @@ impl AppState {
         plugin_runtime: Option<Arc<crate::plugin_runtime::PluginRuntimeService>>,
     ) -> Self {
         self.plugin_runtime = plugin_runtime;
-        self
-    }
-
-    pub fn with_browser_runtime(
-        mut self,
-        browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
-    ) -> Self {
-        self.browser_runtime = browser_runtime;
         self
     }
 

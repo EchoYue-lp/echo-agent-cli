@@ -7,18 +7,13 @@ export type SubagentPaneTarget = {
   subagentRunId: string;
 };
 
-export type ContextPaneTarget =
-  | { kind: 'tasks' }
-  | { kind: 'browser' }
-  | { kind: 'files' }
-  | SubagentPaneTarget;
+export type ContextPaneTarget = { kind: 'tasks' } | { kind: 'files' } | SubagentPaneTarget;
 
 interface ContextPaneState {
   target: ContextPaneTarget | null;
   returnTarget: SubagentPaneTarget | null;
   width: number;
   openTasks: () => void;
-  openBrowser: () => void;
   openFiles: () => void;
   openSubagent: (runId: string, subagentRunId: string) => void;
   close: () => void;
@@ -59,7 +54,7 @@ export function contextPaneWidthForViewport(
 
 function contextualToolTarget(
   state: ContextPaneState,
-  target: Extract<ContextPaneTarget, { kind: 'browser' | 'files' }>
+  target: Extract<ContextPaneTarget, { kind: 'files' }>
 ): Partial<ContextPaneState> {
   const returnTarget = state.target?.kind === 'subagent' ? state.target : state.returnTarget;
   return { target, returnTarget };
@@ -70,7 +65,6 @@ export const useContextPaneStore = create<ContextPaneState>((set) => ({
   returnTarget: null,
   width: initialWidth(),
   openTasks: () => set({ target: { kind: 'tasks' }, returnTarget: null }),
-  openBrowser: () => set((state) => contextualToolTarget(state, { kind: 'browser' })),
   openFiles: () => set((state) => contextualToolTarget(state, { kind: 'files' })),
   openSubagent: (runId, subagentRunId) =>
     set({ target: { kind: 'subagent', runId, subagentRunId }, returnTarget: null }),

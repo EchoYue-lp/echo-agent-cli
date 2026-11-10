@@ -16,7 +16,6 @@ const mocks = vi.hoisted(() => ({
   loadTree: vi.fn(),
   loadChanges: vi.fn(),
   addToast: vi.fn(),
-  clearBrowserWorkspace: vi.fn(),
 }));
 
 vi.mock('../api/endpoints', () => ({
@@ -57,12 +56,6 @@ vi.mock('./fileStore', () => ({
       loadTree: mocks.loadTree,
       loadChanges: mocks.loadChanges,
     }),
-  },
-}));
-
-vi.mock('./browserStore', () => ({
-  useBrowserStore: {
-    getState: () => ({ clearWorkspace: mocks.clearBrowserWorkspace }),
   },
 }));
 
@@ -391,7 +384,6 @@ describe('workspaceStore file identity integration', () => {
     await useWorkspaceStore.getState().delete('workspace-b');
 
     expect(mocks.deleteWorkspace).toHaveBeenCalledWith('workspace-b');
-    expect(mocks.clearBrowserWorkspace).toHaveBeenCalledWith('workspace-b');
     expect(mocks.detachConversations).toHaveBeenCalledWith('workspace-b');
     expect(mocks.initConversations).toHaveBeenCalledWith('global');
     expect(useWorkspaceStore.getState().current).toBeNull();

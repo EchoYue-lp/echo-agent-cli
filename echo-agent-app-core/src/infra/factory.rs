@@ -523,10 +523,6 @@ pub struct AgentCreateParams {
     /// reachable from this Agent and its tools.
     pub product_data_io: Option<crate::product_data_io::ProductDataIoService>,
     pub execution_scope: Option<crate::workspace::WorkspaceExecutionScope>,
-    /// Shared application-owned managed browser runtime. The same instance is
-    /// installed on the primary agent and all built-in subagents so one
-    /// Playwright MCP sidecar owns the managed browser profile.
-    pub browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
 }
 
 /// Generate a fresh conversation id for the primary (non-pooled) agent.
@@ -1086,19 +1082,6 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
     let cache_user_id = load_or_create_cache_user_id();
     agent.config_mut().set_cache_user_id(&cache_user_id);
 
-    if let Some(browser_runtime) = &params.browser_runtime {
-        browser_runtime
-            .register_workspace_root(
-                execution_scope.workspace_id().to_string(),
-                params
-                    .workspace_data_root
-                    .clone()
-                    .unwrap_or_else(|| execution_scope.root().to_path_buf()),
-            )
-            .await;
-        browser_runtime.install_tools(&mut agent);
-    }
-
     // Inject LlmCritic for self-verification. The critic scores the agent's
     // 原生最终回答候选；低于阈值（7.0）时注入反馈并继续原循环。
     // agent retries (up to verifier_max_retries=2).
@@ -1148,7 +1131,6 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
         &discovered_subagents,
         subagent_prompt_compiler.clone(),
         subagent_registry,
-        params.browser_runtime.clone(),
         sandbox_manager,
         command_cells.clone(),
         script_execution_profile_resolver,
@@ -1427,7 +1409,6 @@ async fn register_default_subagents(
     subagents: &[crate::subagent_loader::SubagentDefinition],
     prompt_compiler: Arc<dyn SubagentPromptCompiler>,
     subagent_registry: Arc<echo_agent::subagent::SubagentRegistry>,
-    browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
     sandbox_manager: Arc<dyn echo_agent::sandbox::SandboxExecutor>,
     command_cells: Arc<dyn echo_agent::tools::cell::CommandCellRegistry>,
     script_execution_profile_resolver: Arc<dyn echo_agent::tools::ScriptExecutionProfileResolver>,
@@ -1502,7 +1483,6 @@ async fn register_default_subagents(
                 subagent_def.can_delegate,
                 prompt_compiler.clone(),
                 subagent_registry.clone(),
-                browser_runtime.clone(),
                 sandbox_manager.clone(),
                 command_cells.clone(),
                 memory_store.clone(),
@@ -1525,7 +1505,6 @@ async fn register_default_subagents(
                 subagent_def.can_delegate,
                 prompt_compiler.clone(),
                 subagent_registry.clone(),
-                browser_runtime.clone(),
                 sandbox_manager.clone(),
                 command_cells.clone(),
                 script_execution_profile_resolver.clone(),
@@ -1650,7 +1629,6 @@ async fn register_default_subagents(
                 let factory_def = subagent_def.clone();
                 let factory_model_binding = model_binding.clone();
                 let factory_cache_user_id = cache_user_id.to_string();
-                let factory_browser_runtime = browser_runtime.clone();
                 let factory_sandbox_manager = sandbox_manager.clone();
                 let factory_command_cells = command_cells.clone();
                 let factory_script_execution_profile_resolver =
@@ -1671,7 +1649,6 @@ async fn register_default_subagents(
                         let subagent_def = factory_def.clone();
                         let model_binding = factory_model_binding.clone();
                         let cache_user_id = factory_cache_user_id.clone();
-                        let browser_runtime = factory_browser_runtime.clone();
                         let sandbox_manager = factory_sandbox_manager.clone();
                         let command_cells = factory_command_cells.clone();
                         let script_execution_profile_resolver =
@@ -1715,7 +1692,6 @@ async fn register_default_subagents(
                                     subagent_def.can_delegate,
                                     prompt_compiler.clone(),
                                     subagent_registry,
-                                    browser_runtime,
                                     sandbox_manager.clone(),
                                     command_cells,
                                     memory_store,
@@ -1738,7 +1714,6 @@ async fn register_default_subagents(
                                     subagent_def.can_delegate,
                                     prompt_compiler.clone(),
                                     subagent_registry,
-                                    browser_runtime,
                                     sandbox_manager.clone(),
                                     command_cells,
                                     script_execution_profile_resolver,
@@ -1921,7 +1896,6 @@ fn build_writer_subagent_agent(
     can_delegate: bool,
     prompt_compiler: Arc<dyn SubagentPromptCompiler>,
     subagent_registry: Arc<echo_agent::subagent::SubagentRegistry>,
-    browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
     sandbox_manager: Arc<dyn echo_agent::sandbox::SandboxExecutor>,
     command_cells: Arc<dyn echo_agent::tools::cell::CommandCellRegistry>,
     script_execution_profile_resolver: Arc<dyn echo_agent::tools::ScriptExecutionProfileResolver>,
@@ -2019,9 +1993,6 @@ fn build_writer_subagent_agent(
     // thinking, applied to every chat request this subagent issues.
     subagent.set_thinking(thinking);
     configure_run_code_capability(&mut subagent, run_code_available);
-    if let Some(browser_runtime) = browser_runtime {
-        browser_runtime.install_subagent_tools(&mut subagent);
-    }
     let has_client = subagent.llm_client().is_some();
     tracing::info!(
         subagent_name = name,
@@ -2092,7 +2063,6 @@ fn build_readonly_subagent_agent(
     can_delegate: bool,
     prompt_compiler: Arc<dyn SubagentPromptCompiler>,
     subagent_registry: Arc<echo_agent::subagent::SubagentRegistry>,
-    browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
     sandbox_manager: Arc<dyn echo_agent::sandbox::SandboxExecutor>,
     command_cells: Arc<dyn echo_agent::tools::cell::CommandCellRegistry>,
     memory_store: Option<Arc<dyn echo_agent::memory::Store>>,
@@ -2177,9 +2147,6 @@ fn build_readonly_subagent_agent(
     // Per-subagent reasoning depth: role spec or inherited parent generation
     // thinking, applied to every chat request this subagent issues.
     subagent.set_thinking(thinking);
-    if let Some(browser_runtime) = browser_runtime {
-        browser_runtime.install_subagent_tools(&mut subagent);
-    }
     let has_client = subagent.llm_client().is_some();
     tracing::info!(
         subagent_name = name,
