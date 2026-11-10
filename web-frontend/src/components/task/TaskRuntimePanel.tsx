@@ -41,12 +41,8 @@ import {
   type ExecutionEvent,
   type SubagentRunState,
 } from '../../stores/subagentRunStore';
-import type {
-  RunContinuationState,
-  RunPauseReason,
-  TaskRunStatus,
-  TodoStatus,
-} from '../../generated';
+import type { RunContinuationState, TaskRunStatus, TodoStatus } from '../../generated';
+import { PAUSE_REASON_LABEL } from '../../lib/taskRunPresentation';
 import { isCanonicalUsageEvent } from '../compress/subagentUsage';
 import { useToastStore } from '../../stores/toastStore';
 
@@ -76,19 +72,6 @@ const REQUIREMENT_LABEL: Record<string, string> = {
   skipped: '已确认跳过',
   stale: '证据已失效',
   failed: '验收失败',
-};
-
-const PAUSE_REASON_LABEL: Record<RunPauseReason, string> = {
-  user: '用户暂停',
-  needs_input: '等待补充信息',
-  approval: '等待确认',
-  boot_recovery: '启动恢复',
-  usage_limit: '用量限制',
-  token_budget: 'Token 预算已耗尽',
-  time_budget: '时间预算已耗尽',
-  repeated_blocker: '连续受阻',
-  indeterminate_side_effect: '副作用状态待确认',
-  provider_unavailable: '模型服务暂不可用',
 };
 
 const SUBAGENT_STATUS_LABEL: Record<SubagentRunState['status'], string> = {

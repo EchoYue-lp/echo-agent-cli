@@ -33,10 +33,16 @@ import { useToastStore } from '../../stores/toastStore';
 import { readInputForScope, useSubagentRunStore } from '../../stores/subagentRunStore';
 import {
   conversationTaskProgress,
+  runningSubagentsForRun,
   scopeSubagentRuns,
   summarizeSubagents,
   type RuntimePresentationScope,
 } from '../../lib/conversationRuntimePresentation';
+import {
+  PAUSE_REASON_LABEL,
+  goalPauseAvailability,
+  goalResumeAvailability,
+} from '../../lib/taskRunPresentation';
 import { ConversationRuntimeHeader } from './ConversationRuntimeHeader';
 import { TaskProgressStrip } from './TaskProgressStrip';
 import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
@@ -1108,6 +1114,20 @@ function GoalBar({
   const mounted = useRef(false);
   const operation = useRef<symbol | null>(null);
   const editInput = useRef<HTMLInputElement>(null);
+  const continuation = useTaskRuntimeStore((state) => state.continuation);
+  const backgroundCells = useTaskRuntimeStore((state) => state.backgroundCells);
+  // 已知仍在结算的执行让"恢复"先等待：提前放行只会换来原 controller 的拒绝。
+  const unsettledSubagents = useSubagentRunStore((state) =>
+    runningSubagentsForRun(
+      Object.values(state.runs),
+      {
+        workspaceId: run.workspace_id,
+        workspaceGeneration: scope.workspaceGeneration,
+        conversationId: run.conversation_id,
+      },
+      run.run_id
+    )
+  );
   useEffect(() => {
     if (editing) editInput.current?.focus();
   }, [editing]);
@@ -1267,6 +1287,62 @@ function GoalBar({
         throw new Error('目标尚未更新，请查看目标栏；草稿已保留');
     },
   }));
+  const pauseGoal = async () => {
+    if (operation.current || !ownsView()) return;
+    const token = Symbol('goal-pause');
+    operation.current = token;
+    setProgress('暂停请求处理中');
+    setNotice(null);
+    try {
+      const receipt = await useTaskRuntimeStore.getState().pause(target);
+      if (!ownsView()) return;
+      if (!receipt?.success || receipt.run_id !== run.run_id)
+        throw new Error(
+          useTaskRuntimeStore.getState().error ?? '暂停请求未被后端接受，请检查运行状态后重试'
+        );
+      const current = await refreshCurrent();
+      if (!ownsView()) return;
+      setNotice({
+        text: current.status === 'paused' ? '目标已暂停' : '暂停请求已接受，等待运行结算',
+        failed: false,
+      });
+    } catch (error) {
+      if (ownsView())
+        setNotice({ text: error instanceof Error ? error.message : String(error), failed: true });
+    } finally {
+      if (mounted.current && operation.current === token) {
+        operation.current = null;
+        setProgress(null);
+      }
+    }
+  };
+  const resumeGoal = async () => {
+    if (operation.current || !ownsView()) return;
+    const token = Symbol('goal-resume');
+    operation.current = token;
+    setProgress('恢复请求处理中');
+    setNotice(null);
+    try {
+      const receipt = await useTaskRuntimeStore.getState().resumeTaskRun(target);
+      if (!ownsView()) return;
+      if (!receipt || receipt.run_id !== run.run_id)
+        throw new Error(useTaskRuntimeStore.getState().error ?? '恢复请求未被后端接受');
+      const current = await refreshCurrent();
+      if (!ownsView()) return;
+      setNotice({
+        text: current.status === 'paused' ? '恢复请求已接受，等待运行继续' : '目标已恢复运行',
+        failed: false,
+      });
+    } catch (error) {
+      if (ownsView())
+        setNotice({ text: error instanceof Error ? error.message : String(error), failed: true });
+    } finally {
+      if (mounted.current && operation.current === token) {
+        operation.current = null;
+        setProgress(null);
+      }
+    }
+  };
   const endGoal = async () => {
     if (operation.current || !ownsView()) return;
     const token = Symbol('goal-end');
@@ -1299,6 +1375,18 @@ function GoalBar({
       }
     }
   };
+  const paused = run.status === 'paused';
+  const pauseState = goalPauseAvailability(run);
+  const resumeState = goalResumeAvailability({
+    status: run.status,
+    unsettledSubagents,
+    activeTurn: !!continuation?.active_turn,
+    runningCells: backgroundCells.filter((cell) =>
+      ['prepared', 'queued', 'running'].includes(cell.phase)
+    ).length,
+  });
+  const pausedReason =
+    paused && continuation?.pause ? PAUSE_REASON_LABEL[continuation.pause.reason] : null;
   return (
     <section
       className={`mb-2 w-full text-xs ${CHAT_GUTTER}`}
@@ -1306,7 +1394,7 @@ function GoalBar({
       aria-busy={!!progress}
     >
       <div className="flex items-center gap-2">
-        <span className="shrink-0 text-[var(--text-tertiary)]">Goal r{run.goal_revision}</span>
+        <span className="shrink-0 text-[var(--text-tertiary)]">目标</span>
         {editing ? (
           <>
             <input
@@ -1346,6 +1434,29 @@ function GoalBar({
             <span className="min-w-0 flex-1 truncate text-[var(--text-secondary)]" title={run.goal}>
               {run.goal}
             </span>
+            {paused ? (
+              <button
+                type="button"
+                onClick={() => void resumeGoal()}
+                disabled={!!progress || !resumeState.enabled}
+                title={resumeState.reason ?? '继续当前目标'}
+                className="shrink-0 text-[var(--accent)] disabled:text-[var(--text-tertiary)]"
+                aria-label="恢复当前目标"
+              >
+                恢复
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void pauseGoal()}
+                disabled={!!progress || !pauseState.enabled}
+                title={pauseState.reason ?? '暂停当前目标'}
+                className="shrink-0 text-[var(--text-tertiary)] hover:text-[var(--accent)] disabled:text-[var(--text-tertiary)]"
+                aria-label="暂停当前目标"
+              >
+                暂停
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -1367,11 +1478,17 @@ function GoalBar({
               className="text-[var(--color-error)]"
               aria-label="结束并删除当前目标"
             >
-              结束目标
+              删除
             </button>
           </>
         )}
       </div>
+      {paused && (
+        <p className="mt-1 text-[var(--text-tertiary)]">
+          已暂停{pausedReason ? ` · ${pausedReason}` : ''}
+          {!resumeState.enabled && resumeState.reason ? ` · ${resumeState.reason}` : ''}
+        </p>
+      )}
       {progress && (
         <p className="mt-1 text-[var(--text-secondary)]" role="status" aria-live="polite">
           {progress}

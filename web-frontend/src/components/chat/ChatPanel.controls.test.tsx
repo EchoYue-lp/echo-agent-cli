@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => {
     update: vi.fn(),
     pause: vi.fn(),
     cancel: vi.fn(),
+    resume: vi.fn(),
     refresh: vi.fn(),
   };
 });
@@ -199,6 +200,7 @@ beforeEach(() => {
     updateGoal: mocks.update,
     pause: mocks.pause,
     cancel: mocks.cancel,
+    resumeTaskRun: mocks.resume,
     refresh: mocks.refresh,
   });
   mocks.refresh.mockResolvedValue(undefined);
@@ -211,6 +213,10 @@ beforeEach(() => {
     return { success: true, run_id: run.run_id };
   });
   mocks.cancel.mockResolvedValue({ success: true, run_id: run.run_id });
+  mocks.resume.mockImplementation(async () => {
+    updateRun({ status: 'running' });
+    return { kind: 'resumed', run_id: run.run_id, turn_id: null };
+  });
   mocks.replace.mockResolvedValue(true);
   mocks.steer.mockResolvedValue(true);
   Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
@@ -229,6 +235,7 @@ afterEach(() => {
     updateGoal: originalActions.updateGoal,
     pause: originalActions.pause,
     cancel: originalActions.cancel,
+    resumeTaskRun: originalActions.resumeTaskRun,
     refresh: originalActions.refresh,
   });
   vi.useRealTimers();
@@ -434,7 +441,9 @@ describe('composer Goal controls', () => {
     );
     expect(mocks.refresh).toHaveBeenCalledWith(workspace.id, run.run_id);
     expect(screen.queryByRole('textbox', { name: '编辑当前目标' })).toBeNull();
-    expect(screen.getByText('Goal r2')).toBeTruthy();
+    // 版本号不再作为默认标题，只在编辑辅助信息里保留。
+    expect(screen.getByText('目标')).toBeTruthy();
+    expect(screen.queryByText('Goal r2')).toBeNull();
     expect(screen.getByText(/旧任务计划与证据已失效/)).toBeTruthy();
     expect(mocks.pause).not.toHaveBeenCalled();
   });
@@ -1039,4 +1048,101 @@ it('等待首条启动回执只显示正在提交，不冒充后端运行状态'
   render(<ChatPanel />);
   expect(screen.getByText('正在提交')).toBeTruthy();
   expect(useChatStore.getState().runStatus).toBe('idle');
+});
+
+describe('composer Goal 暂停与恢复', () => {
+  function seedRunningSubagent() {
+    useSubagentRunStore.setState({
+      runs: {
+        'run-a\u0000run-a:task-1:1:1': {
+          subagentRunId: 'run-a:task-1:1:1',
+          runId: run.run_id,
+          workspaceId: workspace.id,
+          conversationId: run.conversation_id,
+          status: 'running',
+          agent: 'coder',
+          startedAt: 1,
+          events: [],
+        },
+      },
+    });
+  }
+
+  it('暂停按精确目标发出并等待原运行确认后才显示已暂停', async () => {
+    updateRun({ status: 'running' });
+    const pending = deferred<TaskRunControlReceipt>();
+    mocks.pause.mockReturnValue(pending.promise);
+    render(<ChatPanel />);
+    fireEvent.click(screen.getByRole('button', { name: '暂停当前目标' }));
+    expect(mocks.pause).toHaveBeenCalledWith({
+      workspace_id: workspace.id,
+      run_id: run.run_id,
+      workspace_generation: workspace.product_data_generation,
+    });
+    expect(screen.getByText('暂停请求处理中')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '恢复当前目标' })).toBeNull();
+    await act(async () => {
+      // 暂停只改变信号；只有原运行回执 + 刷新后的记录确认进入 paused 才能显示恢复。
+      updateRun({ status: 'paused' });
+      pending.resolve({ success: true, run_id: run.run_id });
+      await pending.promise;
+    });
+    await waitFor(() => expect(screen.getByRole('button', { name: '恢复当前目标' })).toBeTruthy());
+    expect(screen.getByText('目标已暂停')).toBeTruthy();
+  });
+
+  it('暂停被拒绝时保留原错误，不伪装成已暂停', async () => {
+    updateRun({ status: 'running' });
+    mocks.pause.mockResolvedValue({ success: false, run_id: run.run_id });
+    render(<ChatPanel />);
+    fireEvent.click(screen.getByRole('button', { name: '暂停当前目标' }));
+    await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
+    expect(screen.queryByRole('button', { name: '恢复当前目标' })).toBeNull();
+    expect(screen.getByRole('button', { name: '暂停当前目标' })).toBeTruthy();
+  });
+
+  it('原运行已失败时禁用暂停并说明原因', () => {
+    updateRun({ status: 'failed' });
+    render(<ChatPanel />);
+    const pause = screen.getByRole('button', { name: '暂停当前目标' }) as HTMLButtonElement;
+    expect(pause.disabled).toBe(true);
+    expect(pause.title).toBe('原运行已失败，请在任务详情中处理');
+  });
+
+  it('仍有子执行结算时禁用恢复并提示等待', () => {
+    updateRun({ status: 'paused' });
+    seedRunningSubagent();
+    render(<ChatPanel />);
+    const resume = screen.getByRole('button', { name: '恢复当前目标' }) as HTMLButtonElement;
+    expect(resume.disabled).toBe(true);
+    expect(resume.title).toBe('等待 1 个子智能体结算');
+    expect(screen.getByText(/等待 1 个子智能体结算/)).toBeTruthy();
+  });
+
+  it('结算完成后恢复走原 resume 分流并回到运行中', async () => {
+    updateRun({ status: 'paused' });
+    render(<ChatPanel />);
+    const resume = screen.getByRole('button', { name: '恢复当前目标' }) as HTMLButtonElement;
+    expect(resume.disabled).toBe(false);
+    fireEvent.click(resume);
+    await waitFor(() =>
+      expect(mocks.resume).toHaveBeenCalledWith({
+        workspace_id: workspace.id,
+        run_id: run.run_id,
+        workspace_generation: workspace.product_data_generation,
+      })
+    );
+    await waitFor(() => expect(screen.getByText('目标已恢复运行')).toBeTruthy());
+  });
+
+  it('恢复失败时保留目标条与原错误', async () => {
+    updateRun({ status: 'paused' });
+    mocks.resume.mockRejectedValue(new Error('run is not resumable'));
+    render(<ChatPanel />);
+    fireEvent.click(screen.getByRole('button', { name: '恢复当前目标' }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert').textContent).toContain('run is not resumable')
+    );
+    expect(screen.getByRole('region', { name: '当前目标' })).toBeTruthy();
+  });
 });
