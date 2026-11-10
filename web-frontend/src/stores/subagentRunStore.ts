@@ -15,6 +15,11 @@
 import { create } from 'zustand';
 import type { AgentEventEnvelope } from '../types/api';
 import { isCanonicalUsageEvent } from '../components/compress/subagentUsage';
+import {
+  readScopeKey,
+  type RuntimeReadStatus,
+  type RuntimePresentationScope,
+} from '../lib/conversationRuntimePresentation';
 import type {
   ExecEvent as GeneratedExecEvent,
   RuntimeTaskEvent,
@@ -180,9 +185,44 @@ export interface SubagentRunState {
 
 interface SubagentRunStore {
   runs: Record<string, SubagentRunState>;
+  /**
+   * 最近一次冷恢复的读取范围与完整性。实时事件不会清除或改写它：一次后续
+   * 事件覆盖不了旧缺口，只有覆盖该缺口的下一批读取才能恢复精确口径。
+   */
+  readBinding: SubagentReadBinding | null;
   /** Ingest one `execution://event` payload (kind must be "subagent"). */
   ingest: (ev: ExecutionEvent) => void;
+  /** 与 reducer 同一准入批次提交读取范围，避免旧集合配新完整性。 */
+  setReadBinding: (binding: SubagentReadBinding | null) => void;
   clear: () => void;
+}
+
+/**
+ * 会话读取范围绑定的非持久化元信息。
+ *
+ * 只描述"这份集合是怎么读出来的"，不承载运行状态，也不进入 localStorage；
+ * 组件据此在读取不完整时显示"状态不完整"而不是精确计数。
+ */
+export interface SubagentReadBinding {
+  workspaceId: string;
+  workspaceGeneration: string;
+  conversationId: string | null;
+  status: RuntimeReadStatus;
+  reasons: string[];
+}
+
+/** 范围不一致的绑定不得套用到新会话；未读到任何绑定视为仍在加载。 */
+export function readInputForScope(
+  binding: SubagentReadBinding | null,
+  scope: RuntimePresentationScope
+): { status: RuntimeReadStatus; reasons: string[] } {
+  if (
+    !binding ||
+    readScopeKey(binding) !== readScopeKey(scope)
+  ) {
+    return { status: 'loading', reasons: [] };
+  }
+  return { status: binding.status, reasons: binding.reasons };
 }
 
 const MAX_EVENTS_PER_RUN = 300;
@@ -656,6 +696,7 @@ export function latestSubagentRunsByTask(runs: readonly SubagentRunState[]): Sub
 
 export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
   runs: {},
+  readBinding: null,
 
   ingest: (ev) => {
     set((s) => {
@@ -808,7 +849,9 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
     });
   },
 
-  clear: () => set({ runs: {} }),
+  setReadBinding: (binding) => set({ readBinding: binding }),
+
+  clear: () => set({ runs: {}, readBinding: null }),
 }));
 
 /** Shared live/replay ingress for the generated Rust execution contract. */

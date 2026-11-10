@@ -15,7 +15,12 @@ import { useToastStore } from './toastStore';
 import { useToolExecutionStore } from './toolExecutionStore';
 import { ingestSubagentExecEvent, useSubagentRunStore } from './subagentRunStore';
 import { useTaskRuntimeStore } from './taskRuntimeStore';
-import { nativeSourceKey, savedPresentationBySource } from '../lib/nativePresentation';
+import {
+  assessPresentationRead,
+  nativeSourceKey,
+  savedPresentationBySource,
+} from '../lib/nativePresentation';
+import type { RuntimeReadStatus } from '../lib/conversationRuntimePresentation';
 import { transcriptToolExecution } from '../types/api';
 import { GLOBAL_WORKSPACE_ID, viewAddress, type ViewAddress } from '../lib/viewAddress';
 import type {
@@ -31,6 +36,28 @@ import type {
 let listGeneration = 0;
 let loadGeneration = 0;
 let loadingConversationId: string | null = null;
+
+/**
+ * 把当前读取范围与完整性交给子智能体投影。
+ *
+ * 绑定必须与 reducer 的同一批复用同一 scope：范围不一致的旧绑定在
+ * `readInputForScope` 里会退化为 loading，因此这里不需要额外清理时序。
+ * 空白新会话显式绑定为 complete + 0 记录，避免顶部一直显示"同步中"。
+ */
+function bindSubagentRead(
+  conversationId: string | null,
+  status: RuntimeReadStatus,
+  reasons: string[] = []
+): void {
+  const scope = productDataScope(useWorkspaceStore.getState().current);
+  useSubagentRunStore.getState().setReadBinding({
+    workspaceId: scope.workspaceId,
+    workspaceGeneration: scope.workspaceGeneration,
+    conversationId,
+    status,
+    reasons,
+  });
+}
 
 // ── Types ──
 
@@ -520,6 +547,9 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     listGeneration += 1;
     loadGeneration += 1;
     loadingConversationId = null;
+    // 切工作区等于丢弃上一个 generation 的展示集合，避免旧会话记录被新范围统计。
+    useSubagentRunStore.getState().clear();
+    bindSubagentRead(null, 'complete');
     set((state) => ({
       workspaceId,
       conversations: [],
@@ -654,6 +684,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       useTaskRuntimeStore.getState().reset();
       useToolExecutionStore.getState().clear();
       useSubagentRunStore.getState().clear();
+      bindSubagentRead(id, 'loading');
       set({ activeId: null });
       useToolExecutionStore.getState().hydrateConversation(workspaceId, id, tools);
 
@@ -669,6 +700,9 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             });
         }
       }
+      // 完整性只由这份冷读取决定；后续实时事件不覆盖已有缺口。
+      const read = assessPresentationRead(record.messages, presentations);
+      bindSubagentRead(id, read.status, read.reasons);
       // Convert user/assistant messages for display. Tool-role payloads stay in
       // the agent context; the GUI renders tools from lightweight summaries.
       const chatMessages: ChatMessage[] = record.messages
@@ -1110,6 +1144,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       useTaskRuntimeStore.getState().reset();
       useToolExecutionStore.getState().clear();
       useSubagentRunStore.getState().clear();
+      bindSubagentRead(null, 'complete');
     }
   },
 
@@ -1148,6 +1183,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     useTaskRuntimeStore.getState().reset();
     useToolExecutionStore.getState().clear();
     useSubagentRunStore.getState().clear();
+    bindSubagentRead(null, 'complete');
     set((state) => ({
       activeId: null,
       newConversationEpoch: state.newConversationEpoch + 1,
@@ -1190,6 +1226,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     useTaskRuntimeStore.getState().reset();
     useToolExecutionStore.getState().clear();
     useSubagentRunStore.getState().clear();
+    bindSubagentRead(null, 'complete');
     set({ activeId: null, isLoading: false });
   },
 

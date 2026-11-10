@@ -144,6 +144,48 @@ export function uniquePresentationRecords(
   });
 }
 
+/**
+ * 冷恢复后这份记录能支持多精确的展示口径。
+ *
+ * 只复用已解码的补充事实，不重新解析事件：
+ * - `presentation_unavailable`：后端明确说补充不可读；
+ * - 同一 source 的两份补充 `journal_identity` 不一致：`savedPresentationBySource`
+ *   已置为 null，说明无法判断哪一份才是同一条日志；
+ * - `prefix_complete === false`：只看到了一段前缀，缺口之前可能还有记录；
+ * - 有 turn_source 却完全没有补充：老记录或写入失败，不能当作"从未启动子智能体"。
+ */
+export interface PresentationReadAssessment {
+  status: 'complete' | 'incomplete';
+  reasons: string[];
+}
+
+export function assessPresentationRead(
+  messages: readonly SavedMessage[],
+  sources: Map<string, NativePresentationSupplement | null>
+): PresentationReadAssessment {
+  const reasons = new Set<string>();
+  for (const message of messages) {
+    const source = message.turn_source;
+    if (!source) continue;
+    const key = nativeSourceKey(source);
+    const value = sources.get(key);
+    if (message.presentation_unavailable) reasons.add('展示补充不可用');
+    if (value === undefined) {
+      reasons.add('历史记录缺少展示补充');
+      continue;
+    }
+    if (value === null) {
+      reasons.add('同一来源的展示补充存在冲突');
+      continue;
+    }
+    if (!value.prefix_complete) reasons.add('展示补充只包含事件前缀');
+  }
+  return {
+    status: reasons.size === 0 ? 'complete' : 'incomplete',
+    reasons: [...reasons],
+  };
+}
+
 /** 一页只传一份源补充，恢复时共享给同source的所有行，不受可见窗口/页首影响。 */
 export function savedPresentationBySource(
   messages: readonly SavedMessage[]
