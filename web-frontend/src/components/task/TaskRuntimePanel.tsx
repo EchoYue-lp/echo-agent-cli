@@ -48,6 +48,7 @@ import type {
   TodoStatus,
 } from '../../generated';
 import { isCanonicalUsageEvent } from '../compress/subagentUsage';
+import { useToastStore } from '../../stores/toastStore';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '待处理',
@@ -560,7 +561,19 @@ export function todoStatusDescription(
   return `${executionLabel} · 任务${TODO_LABEL[status] ?? status}`;
 }
 
-export function TaskRuntimePanel() {
+export function TaskRuntimePanel({
+  focus,
+  onFocusHandled,
+}: {
+  /** 来自任务条的范围绑定定位请求；只影响选择，不提供第二份任务数据。 */
+  focus?: {
+    workspaceId: string;
+    workspaceGeneration: string;
+    runId: string;
+    taskId: string;
+  } | null;
+  onFocusHandled?: () => void;
+} = {}) {
   const traceRuns = useSubagentRunStore((s) => s.runs);
   const state = useTaskRuntimeStore();
   const {
@@ -940,6 +953,18 @@ export function TaskRuntimePanel() {
 
       <TaskRuntimeList
         controlTarget={controlTarget}
+        focusTaskId={
+          focus &&
+          focus.runId === controlTarget.run_id &&
+          focus.workspaceId === controlTarget.workspace_id &&
+          focus.workspaceGeneration === controlTarget.workspace_generation
+            ? focus.taskId
+            : null
+        }
+        onFocusHandled={onFocusHandled}
+        onFocusMissing={() =>
+          useToastStore.getState().addToast('error', '任务已不存在或计划已更新，请刷新后重试')
+        }
         key={runId}
         run={activeRun}
         plan={plan}

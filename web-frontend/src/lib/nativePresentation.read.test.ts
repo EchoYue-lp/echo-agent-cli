@@ -19,7 +19,9 @@ function message(overrides: Partial<SavedMessage> = {}): SavedMessage {
   } as SavedMessage;
 }
 
-function supplement(overrides: Partial<NativePresentationSupplement> = {}): NativePresentationSupplement {
+function supplement(
+  overrides: Partial<NativePresentationSupplement> = {}
+): NativePresentationSupplement {
   return {
     source,
     journal_identity: { stream_id: 's1', sequence: 1 },

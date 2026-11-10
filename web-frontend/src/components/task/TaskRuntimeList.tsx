@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   ArrowRight,
   Check,
@@ -69,6 +69,12 @@ interface TaskRuntimeListProps {
   onAction: TaskAction;
   describeTodo: (todo: TodoItem) => string;
   renderStatus: (todo: TodoItem) => ReactNode;
+  /** 外部定位请求（来自任务条）；只选择已有任务，不复制详情内容。 */
+  focusTaskId?: string | null;
+  /** 请求处理完毕（无论命中与否），由面板清除一次性定位。 */
+  onFocusHandled?: () => void;
+  /** 请求的任务已不存在时提示，而不是打开另一项。 */
+  onFocusMissing?: (taskId: string) => void;
 }
 
 function matchesFilter(todo: TodoItem, filter: TaskFilter) {
@@ -102,6 +108,9 @@ export function TaskRuntimeList({
   onAction,
   describeTodo,
   renderStatus,
+  focusTaskId = null,
+  onFocusHandled,
+  onFocusMissing,
 }: TaskRuntimeListProps) {
   const [filter, setFilter] = useState<TaskFilter>('all');
   const [query, setQuery] = useState('');
@@ -125,6 +134,16 @@ export function TaskRuntimeList({
   const currentPage = Math.min(page, lastPage);
   const visible = filtered.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
   const selected = todos.find((todo) => todo.task_id === selectedTaskId);
+
+  // 任务条定位：只认当前 todos 里真实存在的任务；不存在时提示后清除请求。
+  useEffect(() => {
+    if (!focusTaskId) return;
+    if (todos.some((todo) => todo.task_id === focusTaskId)) setSelectedTaskId(focusTaskId);
+    else onFocusMissing?.(focusTaskId);
+    onFocusHandled?.();
+    // 只在请求变化时消费一次，避免每次 todos 刷新都重开详情。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusTaskId]);
   const attentionCount = todos.filter((todo) => matchesFilter(todo, 'attention')).length;
 
   const addTask = async () => {

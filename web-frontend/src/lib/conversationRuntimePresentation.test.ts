@@ -163,9 +163,7 @@ describe('子智能体摘要', () => {
   });
 
   it('事件缺口使计数不再精确但仍可见', () => {
-    const records = [
-      subagent({ status: 'completed', events: [{ event: 'subagent_stream_gap' }] }),
-    ];
+    const records = [subagent({ status: 'completed', events: [{ event: 'subagent_stream_gap' }] })];
     const summary = summarizeSubagents(records, scope, { status: 'complete' });
     expect(summary.precise).toBe(false);
     expect(summary.hasStreamGap).toBe(true);
@@ -230,7 +228,13 @@ describe('任务进度', () => {
     ]);
     expect(progress.state).toBe('ready');
     expect(progress.total).toBe(4);
-    expect(progress.counts).toEqual({ ...emptyTodoCounts(), completed: 1, running: 1, blocked: 1, pending: 1 });
+    expect(progress.counts).toEqual({
+      ...emptyTodoCounts(),
+      completed: 1,
+      running: 1,
+      blocked: 1,
+      pending: 1,
+    });
   });
 
   it('已结束的 run 不显示任务条', () => {

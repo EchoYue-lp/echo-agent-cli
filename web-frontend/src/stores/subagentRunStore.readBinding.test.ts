@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { readInputForScope, useSubagentRunStore, type SubagentReadBinding } from './subagentRunStore';
+import {
+  readInputForScope,
+  useSubagentRunStore,
+  type SubagentReadBinding,
+} from './subagentRunStore';
 
 const binding: SubagentReadBinding = {
   workspaceId: 'ws',
@@ -16,8 +20,11 @@ describe('子智能体读取绑定', () => {
 
   it('未读到绑定或范围不一致时退化为加载中', () => {
     expect(
-      readInputForScope(null, { workspaceId: 'ws', workspaceGeneration: 'gen-1', conversationId: 'conv-1' })
-        .status
+      readInputForScope(null, {
+        workspaceId: 'ws',
+        workspaceGeneration: 'gen-1',
+        conversationId: 'conv-1',
+      }).status
     ).toBe('loading');
     expect(
       readInputForScope(binding, {
@@ -27,8 +34,11 @@ describe('子智能体读取绑定', () => {
       }).status
     ).toBe('loading');
     expect(
-      readInputForScope(binding, { workspaceId: 'ws', workspaceGeneration: 'gen-1', conversationId: null })
-        .status
+      readInputForScope(binding, {
+        workspaceId: 'ws',
+        workspaceGeneration: 'gen-1',
+        conversationId: null,
+      }).status
     ).toBe('loading');
   });
 

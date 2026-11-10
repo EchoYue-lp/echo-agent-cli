@@ -4,6 +4,7 @@ import { useTaskRuntimeStore, taskRuntimePresentation } from '../../stores/taskR
 import { useWorkspaceStore } from '../../stores/workspaceStore';
 import { useConversationStore } from '../../stores/conversationStore';
 import { productDataScope } from '../../lib/productDataScope';
+import { useContextPaneStore } from '../../stores/contextPaneStore';
 import { TaskRuntimePanel } from '../task/TaskRuntimePanel';
 import { taskTimestamp } from '../task/TaskRuntimeList';
 import type { TaskRun } from '../../generated';
@@ -23,6 +24,8 @@ export function RightRail() {
   const conversationId = useConversationStore((state) => state.activeId);
   const scope = useMemo(() => productDataScope(workspace), [workspace]);
   const state = useTaskRuntimeStore();
+  const paneTarget = useContextPaneStore((store) => store.target);
+  const taskFocus = paneTarget?.kind === 'tasks' ? (paneTarget.focus ?? null) : null;
   const { activeRun, error } = taskRuntimePresentation(state);
   const {
     selectedRunId,
@@ -147,6 +150,8 @@ export function RightRail() {
       ) : activeRun ? (
         <TaskRuntimePanel
           key={`${scope.workspaceId}:${scope.workspaceGeneration}:${activeRun.run_id}`}
+          focus={taskFocus}
+          onFocusHandled={() => useContextPaneStore.getState().consumeTaskFocus()}
         />
       ) : (
         <div className="flex min-h-40 flex-col items-center justify-center gap-2 px-8 py-8 text-center text-[var(--text-tertiary)]">

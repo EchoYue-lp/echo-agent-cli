@@ -18,6 +18,7 @@ import { FailureToast } from '../chat/FailureToast';
 import { MessageBubble } from '../chat/MessageBubble';
 import { useChatStore } from '../../stores/chatStore';
 import { useSubagentRunStore } from '../../stores/subagentRunStore';
+import { useToastStore } from '../../stores/toastStore';
 import type { PlanRevision, TaskRun, TaskSpec, TodoItem, TaskRetryReceipt } from '../../generated';
 
 const originalActions = useTaskRuntimeStore.getState();
@@ -805,5 +806,56 @@ describe('task runtime list and details', () => {
         name: /查看 Subagent 执行.*current-attempt/,
       })
     ).toBeTruthy();
+  });
+});
+
+describe('范围绑定的任务定位', () => {
+  const focus = {
+    workspaceId: run.workspace_id,
+    workspaceGeneration: 'generation-1',
+    runId: run.run_id,
+    taskId: 'task-2',
+  };
+
+  it('打开指定的已有任务详情并清除一次性请求', () => {
+    const onFocusHandled = vi.fn();
+    useTaskRuntimeStore.setState({
+      taskScope: { workspaceId: run.workspace_id, workspaceGeneration: 'generation-1' },
+    });
+    render(<TaskRuntimePanel focus={focus} onFocusHandled={onFocusHandled} />);
+    const dialog = screen.getByRole('dialog', { name: '计划任务详情' });
+    expect(within(dialog).getByRole('heading', { name: '任务 2 中文 🧭' })).toBeTruthy();
+    expect(onFocusHandled).toHaveBeenCalledTimes(1);
+  });
+
+  it('任务已被删除时只提示，不打开其它任务', () => {
+    useToastStore.setState({ toasts: [] });
+    const onFocusHandled = vi.fn();
+    useTaskRuntimeStore.setState({
+      taskScope: { workspaceId: run.workspace_id, workspaceGeneration: 'generation-1' },
+    });
+    render(
+      <TaskRuntimePanel
+        focus={{ ...focus, taskId: 'task-removed' }}
+        onFocusHandled={onFocusHandled}
+      />
+    );
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(onFocusHandled).toHaveBeenCalledTimes(1);
+    expect(useToastStore.getState().toasts.map((item) => item.message)).toContain(
+      '任务已不存在或计划已更新，请刷新后重试'
+    );
+  });
+
+  it('定位属于另一个 run 时不串到当前计划', () => {
+    const onFocusHandled = vi.fn();
+    useTaskRuntimeStore.setState({
+      taskScope: { workspaceId: run.workspace_id, workspaceGeneration: 'generation-1' },
+    });
+    render(
+      <TaskRuntimePanel focus={{ ...focus, runId: 'other-run' }} onFocusHandled={onFocusHandled} />
+    );
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(onFocusHandled).not.toHaveBeenCalled();
   });
 });

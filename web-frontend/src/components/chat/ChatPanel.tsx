@@ -32,11 +32,13 @@ import type { SideConversationSource } from '../../stores/conversationStore';
 import { useToastStore } from '../../stores/toastStore';
 import { readInputForScope, useSubagentRunStore } from '../../stores/subagentRunStore';
 import {
+  conversationTaskProgress,
   scopeSubagentRuns,
   summarizeSubagents,
   type RuntimePresentationScope,
 } from '../../lib/conversationRuntimePresentation';
 import { ConversationRuntimeHeader } from './ConversationRuntimeHeader';
+import { TaskProgressStrip } from './TaskProgressStrip';
 import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { FailureToast } from './FailureToast';
 import {
@@ -142,6 +144,9 @@ export function ChatPanel() {
   const subagentRuns = useSubagentRunStore((state) => state.runs);
   const subagentReadBinding = useSubagentRunStore((state) => state.readBinding);
   const openSubagent = useContextPaneStore((state) => state.openSubagent);
+  const openTask = useContextPaneStore((state) => state.openTask);
+  const taskPlan = useTaskRuntimeStore((state) => state.plan);
+  const taskTodos = useTaskRuntimeStore((state) => state.todos);
   // 顶部摘要只认当前会话范围；右栏查看历史 run 不改变这里。
   const runtimeScope: RuntimePresentationScope = useMemo(() => {
     const scope = productDataScope(currentWorkspace);
@@ -154,6 +159,22 @@ export function ChatPanel() {
   const scopedSubagentRuns = useMemo(
     () => scopeSubagentRuns(Object.values(subagentRuns), runtimeScope),
     [subagentRuns, runtimeScope]
+  );
+  // 底部任务条只认当前会话自己的 run；右栏历史 run 与它无关。
+  const taskStripRun =
+    activeTaskRun &&
+    taskScope &&
+    sameProductDataScope(taskScope, productDataScope(currentWorkspace)) &&
+    activeTaskRun.conversation_id === activeConversationId
+      ? activeTaskRun
+      : null;
+  const taskStripProgress = useMemo(
+    () => conversationTaskProgress(taskStripRun, taskPlan, taskTodos),
+    [taskStripRun, taskPlan, taskTodos]
+  );
+  const taskStripTodos = useMemo(
+    () => (taskStripRun ? taskTodos.filter((todo) => todo.run_id === taskStripRun.run_id) : []),
+    [taskStripRun, taskTodos]
   );
   const subagentSummary = useMemo(
     () =>
@@ -724,6 +745,22 @@ export function ChatPanel() {
                 onReorder={reorderQueuedMessage}
                 onSteer={steerQueuedMessage}
               />
+            )}
+            {taskStripProgress.state !== 'hidden' && taskStripRun && (
+              <div className={`w-full ${CHAT_GUTTER}`}>
+                <TaskProgressStrip
+                  progress={taskStripProgress}
+                  todos={taskStripTodos}
+                  onLocateTask={(taskId) =>
+                    openTask({
+                      workspaceId: taskStripRun.workspace_id,
+                      workspaceGeneration: productDataScope(currentWorkspace).workspaceGeneration,
+                      runId: taskStripRun.run_id,
+                      taskId,
+                    })
+                  }
+                />
+              </div>
             )}
             {activeTaskRun &&
               !['completed', 'cancelled'].includes(activeTaskRun.status) &&
