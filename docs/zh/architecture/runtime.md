@@ -103,6 +103,24 @@ live/cold runtime 选择、wake 调度、groups、retirement 和 surface policy�
 
 状态：typed framework ledger 已成为唯一 delivery authority
 
+## Agent 控制工具绑定
+
+模型可见的十个 Agent 协作工具（list/inspect/message/followup/wait/interrupt/spawn/
+resume/handoff/group）由 `AppState` 绑定到每个执行 owner 自己的 ToolManager。绑定是
+owner 生命周期内的初始化行为，而不是每次读取都重建的副作用：
+
+- 绑定身份同时包含 workspace 身份与 opaque generation、实际 `AgentHandle`、该 Agent
+  当前写入的共享 `ToolManager` 对象、owner 的 `TaskRuntimeStore`/`ConversationStore`，
+  以及稳定的 delivery wake 与 app ops owner。名称相同或进程级 bool 都不构成身份。
+- 普通消息/用量/任务读取继续取得同一 execution owner；身份一致时直接复用，不构造
+  service、不取得 Agent 写锁、不 remove/add 工具，也不打印注册日志。
+- 首次正式绑定、bootstrap 过渡、ToolManager 替换、workspace generation 变更或
+  binding 资源变化各自只触发一次必要更新。更新通过 ToolManager 的原子 replace 完成，
+  不先删除全部工具。只有十个工具全部存在时才发布成功身份。
+- 并发首次读取共用同一次初始化（slot 的初始化准入）；调用方取消或错误不会把未完成
+  绑定标成成功，下一次读取可重试。查询前后的 workspace generation 校验、弱引用
+  AppState 退出和 followup 唤醒语义保持不变。
+
 ## 背景
 
 EKO 曾在应用层同时维护 DAG frontier、claim、retry、pause/cancel 和 descendant block，

@@ -2346,70 +2346,273 @@ pub struct AgentHandoffRequest {
     pub follow_up: Option<String>,
 }
 
-/// Register all six control tools on the existing shared ToolManager. The
-/// helper is idempotent with respect to repeated post-hoc setup calls.
-pub async fn register_agent_control_tools_on_agent(
+fn agent_control_tool_name(operation: AgentControlOperation) -> &'static str {
+    match operation {
+        AgentControlOperation::List => "agent_list",
+        AgentControlOperation::Inspect => "agent_inspect",
+        AgentControlOperation::Message => "agent_message",
+        AgentControlOperation::Followup => "agent_followup",
+        AgentControlOperation::Wait => "agent_wait",
+        AgentControlOperation::Interrupt => "agent_interrupt",
+        AgentControlOperation::Spawn => "agent_spawn",
+        AgentControlOperation::Resume => "agent_resume",
+        AgentControlOperation::Handoff => "agent_handoff",
+        AgentControlOperation::Group => "agent_group",
+    }
+}
+
+const AGENT_CONTROL_OPERATIONS: [AgentControlOperation; 10] = [
+    AgentControlOperation::List,
+    AgentControlOperation::Inspect,
+    AgentControlOperation::Message,
+    AgentControlOperation::Followup,
+    AgentControlOperation::Wait,
+    AgentControlOperation::Interrupt,
+    AgentControlOperation::Spawn,
+    AgentControlOperation::Resume,
+    AgentControlOperation::Handoff,
+    AgentControlOperation::Group,
+];
+
+/// Result of one physical registration pass over the Agent's tool table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentControlInstallReceipt {
+    /// Tools that did not exist in the table before this pass.
+    pub(crate) added: usize,
+    /// Tools that existed and were atomically replaced with the new service.
+    pub(crate) replaced: usize,
+    /// Whether all ten control tools are present after the pass. Callers may
+    /// only publish a binding after a complete pass.
+    pub(crate) complete: bool,
+}
+
+/// Object identity of one published Agent-control binding.
+///
+/// The identity compares the actual owners instead of names or a process-wide
+/// flag: the workspace incarnation, the Agent handle, the ToolManager the Agent
+/// currently writes into, and the resources the installed service captured must
+/// all still be the same objects. A different ToolManager therefore invalidates
+/// the binding even when the AgentHandle is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentControlBindingIdentity {
+    workspace_id: String,
+    workspace_generation: String,
+    agent: usize,
+    tool_manager: usize,
+    task_runtime: usize,
+    conversation_store: Option<usize>,
+    app_ops: Option<usize>,
+    delivery_wake: Option<usize>,
+}
+
+impl AgentControlBindingIdentity {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        workspace_id: String,
+        workspace_generation: String,
+        agent: usize,
+        tool_manager: usize,
+        task_runtime: usize,
+        conversation_store: Option<usize>,
+        app_ops: Option<usize>,
+        delivery_wake: Option<usize>,
+    ) -> Self {
+        Self {
+            workspace_id,
+            workspace_generation,
+            agent,
+            tool_manager,
+            task_runtime,
+            conversation_store,
+            app_ops,
+            delivery_wake,
+        }
+    }
+
+    /// Capture the identity from the live owners. `tool_manager` is read from
+    /// the Agent under a read lock; the binding itself never takes that read
+    /// lock again while it holds the registration admission.
+    pub(crate) async fn capture(
+        workspace_id: &str,
+        workspace_generation: &str,
+        agent: &AgentHandle,
+        task_runtime: &Arc<TaskRuntimeStore>,
+        conversation_store: Option<&Arc<dyn ConversationStore>>,
+        app_ops: Option<&Arc<dyn AgentControlAppOps>>,
+        delivery_wake: Option<&DeliveryWake>,
+    ) -> Self {
+        let tool_manager = agent
+            .read(|agent| Arc::as_ptr(agent.tool_manager()) as usize)
+            .await;
+        Self::new(
+            workspace_id.to_string(),
+            workspace_generation.to_string(),
+            Arc::as_ptr(agent.inner()) as usize,
+            tool_manager,
+            Arc::as_ptr(task_runtime) as usize,
+            conversation_store.map(|store| Arc::as_ptr(store) as *const () as usize),
+            app_ops.map(|ops| Arc::as_ptr(ops) as *const () as usize),
+            delivery_wake.map(|wake| Arc::as_ptr(wake) as *const () as usize),
+        )
+    }
+}
+
+/// Non-persistent publication state for one execution owner's control binding.
+///
+/// The mutex is the initialization admission: concurrent callers wait for the
+/// same publication, and a caller cancelled mid-install drops the guard without
+/// publishing, so the next read retries. The slot never outlives its owner and
+/// holds no strong references, so it cannot keep a retired workspace reachable.
+pub(crate) struct AgentControlBindingSlot {
+    state: tokio::sync::Mutex<AgentControlBindingState>,
+    #[cfg(test)]
+    attempts: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    installs: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+struct AgentControlBindingState {
+    published: Option<AgentControlBindingIdentity>,
+    last_failure: Option<String>,
+}
+
+impl Default for AgentControlBindingSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Outcome of one identity admission. `first` distinguishes the first binding
+/// of an owner from a necessary replacement (bootstrap, tool table, workspace
+/// generation or binding resources changed).
+#[derive(Debug)]
+pub(crate) enum AgentControlBindOutcome {
+    Reused,
+    Installed {
+        first: bool,
+        receipt: AgentControlInstallReceipt,
+    },
+    Failed {
+        error: String,
+        repeated: bool,
+    },
+}
+
+impl AgentControlBindingSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: tokio::sync::Mutex::new(AgentControlBindingState::default()),
+            #[cfg(test)]
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            installs: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Publish `identity` only after the initializer reports a complete pass.
+    ///
+    /// Holding the admission across the initializer is intentional: it makes
+    /// concurrent first reads share one publication. The initializer must not
+    /// re-enter this slot; it only uses resources already captured by the
+    /// caller, and it never asks this owner for a chat runtime or tool table.
+    pub(crate) async fn ensure<F, Fut>(
+        &self,
+        identity: AgentControlBindingIdentity,
+        initialize: F,
+    ) -> AgentControlBindOutcome
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<AgentControlInstallReceipt, String>>,
+    {
+        let mut state = self.state.lock().await;
+        if state.published.as_ref() == Some(&identity) {
+            return AgentControlBindOutcome::Reused;
+        }
+        let first = state.published.is_none();
+        #[cfg(test)]
+        self.attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let receipt = match initialize().await {
+            Ok(receipt) if receipt.complete => receipt,
+            Ok(_) => {
+                let error = "control tool installation is incomplete".to_string();
+                let repeated = state.last_failure.as_deref() == Some(error.as_str());
+                state.last_failure = Some(error.clone());
+                return AgentControlBindOutcome::Failed { error, repeated };
+            }
+            Err(error) => {
+                let repeated = state.last_failure.as_deref() == Some(error.as_str());
+                state.last_failure = Some(error.clone());
+                return AgentControlBindOutcome::Failed { error, repeated };
+            }
+        };
+        // All ten tools are present; publish the exact identity that produced
+        // them. Any later mismatch (new ToolManager, workspace generation,
+        // bootstrap fallback, app ops) re-enters this path exactly once.
+        state.published = Some(identity);
+        state.last_failure = None;
+        #[cfg(test)]
+        self.installs
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        AgentControlBindOutcome::Installed { first, receipt }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_count(&self) -> usize {
+        self.installs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attempt_count(&self) -> usize {
+        self.attempts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl std::fmt::Debug for AgentControlBindingSlot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentControlBindingSlot")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Install the ten Agent control tools into the Agent's current shared
+/// ToolManager. Each tool is replaced atomically through the registry's
+/// existing replacement boundary, so a necessary update never leaves a window
+/// without the control plane. Callers gate this through
+/// [`AgentControlBindingSlot`] so unchanged reads do not touch the table.
+pub(crate) async fn register_agent_control_tools_on_agent(
     agent_handle: &AgentHandle,
     service: Arc<AgentControlService>,
-) {
-    let replace_existing = service.delivery_wake.is_some();
-    let operations = [
-        AgentControlOperation::List,
-        AgentControlOperation::Inspect,
-        AgentControlOperation::Message,
-        AgentControlOperation::Followup,
-        AgentControlOperation::Wait,
-        AgentControlOperation::Interrupt,
-        AgentControlOperation::Spawn,
-        AgentControlOperation::Resume,
-        AgentControlOperation::Handoff,
-        AgentControlOperation::Group,
-    ];
-    let added = agent_handle
+) -> AgentControlInstallReceipt {
+    let (added, replaced, complete) = agent_handle
         .write(|agent| {
             let mut added = 0_usize;
-            for operation in operations {
-                let name = match operation {
-                    AgentControlOperation::List => "agent_list",
-                    AgentControlOperation::Inspect => "agent_inspect",
-                    AgentControlOperation::Message => "agent_message",
-                    AgentControlOperation::Followup => "agent_followup",
-                    AgentControlOperation::Wait => "agent_wait",
-                    AgentControlOperation::Interrupt => "agent_interrupt",
-                    AgentControlOperation::Spawn => "agent_spawn",
-                    AgentControlOperation::Resume => "agent_resume",
-                    AgentControlOperation::Handoff => "agent_handoff",
-                    AgentControlOperation::Group => "agent_group",
-                };
-                if replace_existing
-                    && agent
-                        .tool_names()
-                        .iter()
-                        .any(|registered| registered == name)
-                {
-                    // AppState-bound registration replaces the bootstrap
-                    // fallback so Conversation messages also wake the sole
-                    // delivery supervisor. The ToolManager remains the
-                    // canonical registry; no second tool path is created.
-                    let _ = agent.remove_tool(name);
-                }
-                if !agent
-                    .tool_names()
-                    .iter()
-                    .any(|registered| registered == name)
-                {
-                    agent.add_tool(Box::new(AgentControlTool::new(
-                        Arc::clone(&service),
-                        operation,
-                    )));
+            let mut replaced = 0_usize;
+            for operation in AGENT_CONTROL_OPERATIONS {
+                let displaced = agent.replace_tool(Box::new(AgentControlTool::new(
+                    Arc::clone(&service),
+                    operation,
+                )));
+                if displaced.is_some() {
+                    replaced = replaced.saturating_add(1);
+                } else {
                     added = added.saturating_add(1);
                 }
             }
-            added
+            let tool_names = agent.tool_names();
+            let complete = AGENT_CONTROL_OPERATIONS.iter().all(|operation| {
+                let name = agent_control_tool_name(*operation);
+                tool_names.iter().any(|registered| registered == name)
+            });
+            (added, replaced, complete)
         })
         .await;
-    if added > 0 {
-        tracing::info!(added, "Registered unified model Agent control tools");
+    AgentControlInstallReceipt {
+        added,
+        replaced,
+        complete,
     }
 }
 
@@ -3663,5 +3866,182 @@ mod tests {
         let target = AgentAddress::new(WorkspaceId::from_raw("global".into()), "target");
         assert!(service.router.records(&target).await?.is_empty());
         Ok(())
+    }
+
+    fn binding_identity(agent: usize, tool_manager: usize) -> AgentControlBindingIdentity {
+        AgentControlBindingIdentity::new(
+            "global".to_string(),
+            "global".to_string(),
+            agent,
+            tool_manager,
+            3,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn complete_receipt() -> AgentControlInstallReceipt {
+        AgentControlInstallReceipt {
+            added: 10,
+            replaced: 0,
+            complete: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn binding_slot_reuses_published_identity_and_rebinds_on_change() {
+        let slot = AgentControlBindingSlot::new();
+        let initializations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let identity = binding_identity(1, 2);
+        let counted = Arc::clone(&initializations);
+        let first = slot
+            .ensure(identity.clone(), move || async move {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(complete_receipt())
+            })
+            .await;
+        assert!(matches!(
+            first,
+            AgentControlBindOutcome::Installed { first: true, .. }
+        ));
+        assert_eq!(slot.install_count(), 1);
+        assert_eq!(slot.attempt_count(), 1);
+        assert_eq!(initializations.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let reused = slot
+            .ensure(identity, || async { Ok(complete_receipt()) })
+            .await;
+        assert!(matches!(reused, AgentControlBindOutcome::Reused));
+        assert_eq!(slot.install_count(), 1);
+        assert_eq!(slot.attempt_count(), 1);
+        assert_eq!(initializations.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let updated = slot
+            .ensure(binding_identity(1, 9), || async {
+                Ok(AgentControlInstallReceipt {
+                    added: 0,
+                    replaced: 10,
+                    complete: true,
+                })
+            })
+            .await;
+        let replaced = matches!(
+            updated,
+            AgentControlBindOutcome::Installed {
+                first: false,
+                receipt,
+            } if receipt.replaced == 10
+        );
+        assert!(replaced, "expected a replacement, got {updated:?}");
+        assert_eq!(slot.install_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn binding_slot_retries_after_failure_and_only_logs_first_failure() {
+        let slot = AgentControlBindingSlot::new();
+        let identity = binding_identity(1, 2);
+        let failed = slot
+            .ensure(identity.clone(), || async {
+                Err("agent write lock unavailable".to_string())
+            })
+            .await;
+        assert!(matches!(
+            failed,
+            AgentControlBindOutcome::Failed {
+                repeated: false,
+                ..
+            }
+        ));
+        assert_eq!(slot.install_count(), 0);
+
+        let repeated = slot
+            .ensure(identity.clone(), || async {
+                Err("agent write lock unavailable".to_string())
+            })
+            .await;
+        assert!(matches!(
+            repeated,
+            AgentControlBindOutcome::Failed { repeated: true, .. }
+        ));
+        assert_eq!(slot.install_count(), 0);
+        assert_eq!(slot.attempt_count(), 2);
+
+        let retried = slot
+            .ensure(identity, || async { Ok(complete_receipt()) })
+            .await;
+        assert!(matches!(
+            retried,
+            AgentControlBindOutcome::Installed { first: true, .. }
+        ));
+        assert_eq!(slot.install_count(), 1);
+        assert_eq!(slot.attempt_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn cancelled_binding_initialization_is_retryable() {
+        let slot = AgentControlBindingSlot::new();
+        let identity = binding_identity(1, 2);
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            slot.ensure(identity.clone(), || async {
+                std::future::pending::<()>().await;
+                Ok(complete_receipt())
+            }),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "the initializer should still be pending"
+        );
+        assert_eq!(slot.install_count(), 0);
+        assert_eq!(slot.attempt_count(), 1);
+
+        let retried = slot
+            .ensure(identity, || async { Ok(complete_receipt()) })
+            .await;
+        assert!(matches!(
+            retried,
+            AgentControlBindOutcome::Installed { first: true, .. }
+        ));
+        assert_eq!(slot.install_count(), 1);
+        assert_eq!(slot.attempt_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_binding_calls_share_one_install() {
+        let slot = Arc::new(AgentControlBindingSlot::new());
+        let initializations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let identity = binding_identity(1, 2);
+        let caller = || {
+            let slot = Arc::clone(&slot);
+            let initializations = Arc::clone(&initializations);
+            let identity = identity.clone();
+            async move {
+                slot.ensure(identity, move || {
+                    let initializations = Arc::clone(&initializations);
+                    async move {
+                        initializations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                        Ok(complete_receipt())
+                    }
+                })
+                .await
+            }
+        };
+        let (left, middle, right) = tokio::join!(caller(), caller(), caller());
+        let installed = [left, middle, right]
+            .into_iter()
+            .filter(|outcome| {
+                matches!(
+                    outcome,
+                    AgentControlBindOutcome::Installed { first: true, .. }
+                )
+            })
+            .count();
+        assert_eq!(installed, 1);
+        assert_eq!(initializations.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(slot.install_count(), 1);
+        assert_eq!(slot.attempt_count(), 1);
     }
 }

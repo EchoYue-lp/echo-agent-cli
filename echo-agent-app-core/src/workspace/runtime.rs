@@ -153,6 +153,10 @@ pub(crate) struct WorkspaceExecutionRuntime {
     task_runtime: Arc<TaskRuntimeStore>,
     review_integration: Arc<ReviewIntegration>,
     plugin_runtime: Option<Arc<crate::plugin_runtime::PluginRuntimeService>>,
+    /// Non-persistent publication state for this owner's Agent control tools.
+    /// It lives exactly as long as the execution generation, so a retired or
+    /// rebuilt workspace can never reuse another generation's binding.
+    control_binding: crate::agent_control::AgentControlBindingSlot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -742,6 +746,7 @@ impl WorkspaceRuntimeHost {
                         task_runtime,
                         review_integration,
                         plugin_runtime,
+                        control_binding: crate::agent_control::AgentControlBindingSlot::new(),
                     },
                 );
                 // Shutdown can close a borrowed owner while the pool is being
@@ -877,6 +882,11 @@ impl WorkspaceRuntimeHost {
 impl WorkspaceExecutionRuntime {
     pub(crate) fn primary_agent(&self) -> crate::agent_handle::AgentHandle {
         self.primary_agent.clone()
+    }
+
+    /// Publication slot for this owner's Agent control-tool binding.
+    pub(crate) fn control_binding(&self) -> &crate::agent_control::AgentControlBindingSlot {
+        &self.control_binding
     }
 
     pub(crate) fn pool(&self) -> Arc<AgentPool> {

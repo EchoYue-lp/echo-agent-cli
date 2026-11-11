@@ -7630,3 +7630,362 @@ mod permission_rule_tests {
         Ok(())
     }
 }
+
+
+#[cfg(test)]
+mod agent_control_binding_tests {
+    use super::*;
+    use echo_agent::agent::ReactAgentBuilder;
+    use echo_agent::testing::MockLlmClient;
+
+    const CONTROL_TOOL_NAMES: [&str; 10] = [
+        "agent_list",
+        "agent_inspect",
+        "agent_message",
+        "agent_followup",
+        "agent_wait",
+        "agent_interrupt",
+        "agent_spawn",
+        "agent_resume",
+        "agent_handoff",
+        "agent_group",
+    ];
+
+    struct Fixture {
+        temp: tempfile::TempDir,
+        state: Arc<AppState>,
+    }
+
+    async fn fixture() -> Result<Fixture, String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let primary = ReactAgentBuilder::new()
+            .llm_client(Arc::new(MockLlmClient::new().with_responses(["ok"])))
+            .system_prompt("agent control binding fixture")
+            .build()
+            .map(AgentHandle::new)
+            .map_err(|error| error.to_string())?;
+        let pool = Arc::new(
+            crate::agent_pool::AgentPool::new_for_test(primary.clone(), None, None, 4, false).await,
+        );
+        let mcp = Arc::new(crate::mcp_config_runtime::McpConfigRuntime::new(
+            temp.path().join("mcp.json"),
+            Default::default(),
+        ));
+        let mut state = AppState::from_shared(
+            primary,
+            None,
+            Arc::new(crate::hitl::HitlDispatcher::new()),
+            None,
+            None,
+            Default::default(),
+            mcp,
+            crate::product_data_io::ProductDataIoService::new(),
+        )
+        .map_err(|error| error.to_string())?;
+        state.workspace.registry = Arc::new(
+            crate::state::WorkspaceRegistry::with_base_dir(temp.path().join("workspaces"))
+                .map_err(|error| error.to_string())?,
+        );
+        state.set_pool(pool);
+        let state = Arc::new(state);
+        state.register_agent_control_tools().await;
+        Ok(Fixture { temp, state })
+    }
+
+    fn create_workspace(
+        fixture: &Fixture,
+        name: &str,
+    ) -> Result<crate::workspace::Workspace, String> {
+        let root = fixture
+            .temp
+            .path()
+            .join("workspace-roots")
+            .join(name);
+        fixture
+            .state
+            .workspace
+            .registry
+            .create_at(name, crate::workspace::WorkspaceKind::General, root)
+            .map_err(|error| error.to_string())
+    }
+
+    async fn focus(fixture: &Fixture, name: &str) -> Result<(), String> {
+        fixture
+            .state
+            .switch_workspace_registered(crate::workspace::WorkspaceId::from_name(name))
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn read_runtime(fixture: &Fixture, name: &str) -> Result<(), String> {
+        drop(
+            fixture
+                .state
+                .chat_runtime_for_scope(name)
+                .await
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(())
+    }
+
+    async fn workspace_execution(
+        fixture: &Fixture,
+        name: &str,
+    ) -> Result<Arc<crate::workspace::runtime::WorkspaceExecutionRuntime>, String> {
+        fixture
+            .state
+            .workspace
+            .runtimes
+            .loaded_execution_runtimes()
+            .await
+            .into_iter()
+            .find(|(workspace_id, _)| workspace_id.as_str() == name)
+            .map(|(_, runtime)| runtime)
+            .ok_or_else(|| format!("workspace '{name}' execution was not loaded"))
+    }
+
+    async fn tool_identities(agent: &AgentHandle) -> Vec<(String, usize)> {
+        agent
+            .read(|agent| {
+                CONTROL_TOOL_NAMES
+                    .iter()
+                    .filter_map(|name| {
+                        agent.tool_manager().get_tool(name).map(|tool| {
+                            ((*name).to_string(), Arc::as_ptr(&tool) as *const () as usize)
+                        })
+                    })
+                    .collect()
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn repeated_workspace_reads_reuse_one_control_binding() -> Result<(), String> {
+        let fixture = fixture().await?;
+        create_workspace(&fixture, "repeated-reads")?;
+        focus(&fixture, "repeated-reads").await?;
+        read_runtime(&fixture, "repeated-reads").await?;
+        let execution = workspace_execution(&fixture, "repeated-reads").await?;
+        assert_eq!(execution.control_binding().install_count(), 1);
+        assert_eq!(execution.control_binding().attempt_count(), 1);
+        let before = tool_identities(&execution.primary_agent()).await;
+        assert_eq!(before.len(), CONTROL_TOOL_NAMES.len());
+
+        for _ in 0..100 {
+            read_runtime(&fixture, "repeated-reads").await?;
+        }
+
+        assert_eq!(execution.control_binding().install_count(), 1);
+        assert_eq!(execution.control_binding().attempt_count(), 1);
+        assert_eq!(
+            tool_identities(&execution.primary_agent()).await,
+            before,
+            "an unchanged read must not remove or replace any control tool"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_reads_share_one_control_binding() -> Result<(), String> {
+        let fixture = fixture().await?;
+        create_workspace(&fixture, "concurrent-first")?;
+        focus(&fixture, "concurrent-first").await?;
+        let callers = (0..8).map(|_| fixture.state.chat_runtime_for_scope("concurrent-first"));
+        let results = futures::future::join_all(callers).await;
+        for result in results {
+            assert!(result.is_ok(), "{:?}", result.err());
+        }
+
+        let execution = workspace_execution(&fixture, "concurrent-first").await?;
+        assert_eq!(execution.control_binding().install_count(), 1);
+        assert_eq!(execution.control_binding().attempt_count(), 1);
+        let names = execution
+            .primary_agent()
+            .read(|agent| agent.tool_names())
+            .await;
+        for name in CONTROL_TOOL_NAMES {
+            assert_eq!(
+                names
+                    .iter()
+                    .filter(|registered| registered.as_str() == name)
+                    .count(),
+                1,
+                "{name} must be registered exactly once"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bootstrap_binding_is_replaced_once_by_the_formal_wake() -> Result<(), String> {
+        let fixture = fixture().await?;
+        create_workspace(&fixture, "bootstrap-binding")?;
+        focus(&fixture, "bootstrap-binding").await?;
+        let execution = workspace_execution(&fixture, "bootstrap-binding").await?;
+        let bootstrap = Arc::new(crate::agent_control::AgentControlService::new(
+            Arc::clone(&fixture.state.agent_router),
+            execution.task_runtime(),
+            Arc::clone(&fixture.state.workspace.registry),
+        ));
+        let receipt = crate::agent_control::register_agent_control_tools_on_agent(
+            &execution.primary_agent(),
+            bootstrap,
+        )
+        .await;
+        assert!(receipt.complete);
+        assert_eq!(receipt.added, CONTROL_TOOL_NAMES.len());
+        assert_eq!(
+            execution.control_binding().install_count(),
+            0,
+            "a bootstrap pass alone must not publish a final binding"
+        );
+        let bootstrap_tools = tool_identities(&execution.primary_agent()).await;
+
+        read_runtime(&fixture, "bootstrap-binding").await?;
+        assert_eq!(execution.control_binding().install_count(), 1);
+        assert_eq!(execution.control_binding().attempt_count(), 1);
+        let formal_tools = tool_identities(&execution.primary_agent()).await;
+        assert_eq!(formal_tools.len(), CONTROL_TOOL_NAMES.len());
+        assert_ne!(
+            bootstrap_tools, formal_tools,
+            "the formal pass must replace the bootstrap tools in place"
+        );
+
+        read_runtime(&fixture, "bootstrap-binding").await?;
+        assert_eq!(execution.control_binding().install_count(), 1);
+        assert_eq!(
+            tool_identities(&execution.primary_agent()).await,
+            formal_tools
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replaced_tool_manager_rebinds_exactly_once() -> Result<(), String> {
+        let fixture = fixture().await?;
+        create_workspace(&fixture, "replaced-tools")?;
+        focus(&fixture, "replaced-tools").await?;
+        read_runtime(&fixture, "replaced-tools").await?;
+        let execution = workspace_execution(&fixture, "replaced-tools").await?;
+        assert_eq!(execution.control_binding().install_count(), 1);
+
+        let replacement = Arc::new(echo_agent::tools::ToolManager::new());
+        execution
+            .primary_agent()
+            .write(move |agent| agent.set_tool_manager(replacement))
+            .await;
+        read_runtime(&fixture, "replaced-tools").await?;
+        assert_eq!(execution.control_binding().install_count(), 2);
+        assert_eq!(
+            tool_identities(&execution.primary_agent()).await.len(),
+            CONTROL_TOOL_NAMES.len()
+        );
+
+        read_runtime(&fixture, "replaced-tools").await?;
+        assert_eq!(execution.control_binding().install_count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn focus_round_trip_and_recreated_generation_stay_scoped() -> Result<(), String> {
+        let fixture = fixture().await?;
+        let workspace_a = create_workspace(&fixture, "binding-a")?;
+        create_workspace(&fixture, "binding-b")?;
+
+        focus(&fixture, "binding-a").await?;
+        read_runtime(&fixture, "binding-a").await?;
+        let execution_a = workspace_execution(&fixture, "binding-a").await?;
+
+        focus(&fixture, "binding-b").await?;
+        read_runtime(&fixture, "binding-b").await?;
+        let execution_b = workspace_execution(&fixture, "binding-b").await?;
+        assert_eq!(execution_b.control_binding().install_count(), 1);
+
+        focus(&fixture, "binding-a").await?;
+        read_runtime(&fixture, "binding-a").await?;
+        assert_eq!(
+            execution_a.control_binding().install_count(),
+            1,
+            "A must reuse its own binding after B"
+        );
+        assert_eq!(
+            execution_b.control_binding().install_count(),
+            1,
+            "B must not be rebound by A's read"
+        );
+
+        // Recreate the same workspace identity at the same root. The host and
+        // its execution generation may either be reused with a new opaque
+        // generation or replaced; both must end with one binding for the new
+        // generation and none for the retired one.
+        fixture
+            .state
+            .workspace
+            .registry
+            .delete(&workspace_a.id)
+            .map_err(|error| error.to_string())?;
+        let recreated = create_workspace(&fixture, "binding-a")?;
+        assert_ne!(
+            workspace_a.opaque_product_data_generation(),
+            recreated.opaque_product_data_generation(),
+            "recreation must produce a new opaque generation"
+        );
+        focus(&fixture, "binding-a").await?;
+        read_runtime(&fixture, "binding-a").await?;
+        let execution_after = workspace_execution(&fixture, "binding-a").await?;
+        assert_eq!(
+            tool_identities(&execution_after.primary_agent()).await.len(),
+            CONTROL_TOOL_NAMES.len()
+        );
+        if Arc::ptr_eq(&execution_a, &execution_after) {
+            assert_eq!(
+                execution_after.control_binding().install_count(),
+                2,
+                "a reused owner must invalidate the retired generation"
+            );
+        } else {
+            assert_eq!(
+                execution_after.control_binding().install_count(),
+                1,
+                "a replacement owner must publish its own binding"
+            );
+        }
+        assert_eq!(execution_b.control_binding().install_count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_generation_rejection_is_preserved() -> Result<(), String> {
+        let fixture = fixture().await?;
+        create_workspace(&fixture, "stale-generation")?;
+        focus(&fixture, "stale-generation").await?;
+        let generation = fixture
+            .state
+            .workspace
+            .registry
+            .open(&crate::workspace::WorkspaceId::from_name("stale-generation"))
+            .map_err(|error| error.to_string())?
+            .opaque_product_data_generation();
+
+        let rejected = fixture
+            .state
+            .workspace_control_for_generation("stale-generation", "stale-generation")
+            .await;
+        assert!(rejected.is_err(), "stale generation must still be rejected");
+
+        let control = fixture
+            .state
+            .workspace_control_for_generation("stale-generation", &generation)
+            .await
+            .map_err(|error| error.to_string())?;
+        drop(control);
+        let execution = workspace_execution(&fixture, "stale-generation").await?;
+        assert_eq!(execution.control_binding().install_count(), 1);
+        assert_eq!(
+            tool_identities(&execution.primary_agent()).await.len(),
+            CONTROL_TOOL_NAMES.len()
+        );
+        Ok(())
+    }
+}

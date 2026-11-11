@@ -52,6 +52,9 @@ pub struct AppState {
     /// plane. Set once on the first Arc-backed registration; the shared
     /// ToolManager then exposes them to every pooled conversation Agent.
     agent_control_ops: Arc<std::sync::OnceLock<Arc<dyn crate::agent_control::AgentControlAppOps>>>,
+    /// Publication state for the global Agent's control tools. Workspace
+    /// owners keep an equivalent slot inside their execution runtime.
+    agent_control_binding: crate::agent_control::AgentControlBindingSlot,
     /// Owned lifetime for asynchronous inbox consumers.
     pub agent_deliveries: Arc<crate::agent_router::AgentDeliverySupervisor>,
     /// Product projections that must be retired before workspace metadata can
@@ -294,6 +297,7 @@ impl AppState {
             agent_router: crate::agent_router::AgentRouter::at_default_root(),
             agent_control_wake: Arc::new(std::sync::OnceLock::new()),
             agent_control_ops: Arc::new(std::sync::OnceLock::new()),
+            agent_control_binding: crate::agent_control::AgentControlBindingSlot::new(),
             agent_deliveries: Arc::new(crate::agent_router::AgentDeliverySupervisor::default()),
             workspace_delete_hook: None,
             #[cfg(test)]
@@ -3442,62 +3446,129 @@ impl AppState {
             tracing::warn!("Agent control tools require a TaskRuntimeStore");
             return;
         };
-        self.register_agent_control_tools_for(&self.connection.primary_agent(), task_runtime)
-            .await;
-    }
-
-    async fn register_agent_control_tools_for(
-        self: &Arc<Self>,
-        agent: &crate::agent_handle::AgentHandle,
-        task_runtime: Arc<crate::tasks::task_runtime::TaskRuntimeStore>,
-    ) {
         let weak_state = Arc::downgrade(self);
-        let wake: crate::agent_control::DeliveryWake = Arc::new(move |target| {
-            let Some(state) = weak_state.upgrade() else {
-                return Err("AppState is no longer available".to_string());
-            };
-            state
-                .kick_agent_delivery(target)
-                .map_err(|error| error.to_string())
+        // The wake and app-ops owners are process-stable: a repeated call must
+        // reuse the published closure, otherwise the binding identity would
+        // change on every call and defeat reuse.
+        self.agent_control_wake.get_or_init(|| {
+            Arc::new(move |target| {
+                let Some(state) = weak_state.upgrade() else {
+                    return Err("AppState is no longer available".to_string());
+                };
+                state
+                    .kick_agent_delivery(target)
+                    .map_err(|error| error.to_string())
+            }) as crate::agent_control::DeliveryWake
         });
-        let _ = self.agent_control_wake.set(Arc::clone(&wake));
-        let _ = self
-            .agent_control_ops
-            .set(Arc::new(AppStateAgentControlOps::new(self))
-                as Arc<dyn crate::agent_control::AgentControlAppOps>);
-        self.register_agent_control_tools_with_wake(
-            agent,
+        let _ = self.agent_control_ops.get_or_init(|| {
+            Arc::new(AppStateAgentControlOps::new(self))
+                as Arc<dyn crate::agent_control::AgentControlAppOps>
+        });
+        self.bind_agent_control_tools(
+            &self.agent_control_binding,
+            &self.connection.primary_agent(),
             task_runtime,
-            wake,
             self.workspace.global_conversation.store.clone(),
+            "global",
+            "global",
         )
         .await;
     }
 
-    async fn register_agent_control_tools_with_wake(
+    /// Bind the ten control tools for one execution owner, reusing the
+    /// published binding unless the owner's actual identity changed.
+    ///
+    /// No service, Agent write lock or tool replacement happens on an
+    /// unchanged read. The resources are captured before the admission and
+    /// never re-resolved from focus, so an old owner cannot be retargeted at
+    /// the workspace that happens to be focused when it is next read.
+    #[allow(clippy::too_many_arguments)]
+    async fn bind_agent_control_tools(
         &self,
+        slot: &crate::agent_control::AgentControlBindingSlot,
         agent: &crate::agent_handle::AgentHandle,
         task_runtime: Arc<crate::tasks::task_runtime::TaskRuntimeStore>,
-        wake: crate::agent_control::DeliveryWake,
         conversation_store: Option<Arc<dyn ConversationStore>>,
+        workspace_id: &str,
+        workspace_generation: &str,
     ) {
-        let workspace_id = task_runtime.active_workspace_id();
-        let service = crate::agent_control::AgentControlService::new(
-            Arc::clone(&self.agent_router),
-            task_runtime,
-            Arc::clone(&self.workspace.registry),
+        let delivery_wake = self.agent_control_wake.get().cloned();
+        let app_ops = self.agent_control_ops.get().cloned();
+        let identity = crate::agent_control::AgentControlBindingIdentity::capture(
+            workspace_id,
+            workspace_generation,
+            agent,
+            &task_runtime,
+            conversation_store.as_ref(),
+            app_ops.as_ref(),
+            delivery_wake.as_ref(),
         )
-        .with_delivery_wake(wake);
-        let service = match conversation_store {
-            Some(store) => service.with_conversation_store(store, workspace_id),
-            None => service,
-        };
-        let service = match self.agent_control_ops.get() {
-            Some(ops) => service.with_app_ops(Arc::clone(ops)),
-            None => service,
-        };
-        let service = Arc::new(service);
-        crate::agent_control::register_agent_control_tools_on_agent(agent, service).await;
+        .await;
+        let router = Arc::clone(&self.agent_router);
+        let registry = Arc::clone(&self.workspace.registry);
+        let service_workspace_id = workspace_id.to_string();
+        let outcome = slot
+            .ensure(identity, move || {
+                let task_runtime = task_runtime;
+                let conversation_store = conversation_store;
+                let delivery_wake = delivery_wake;
+                let app_ops = app_ops;
+                async move {
+                    let mut service = crate::agent_control::AgentControlService::new(
+                        router,
+                        task_runtime,
+                        registry,
+                    );
+                    if let Some(wake) = delivery_wake {
+                        service = service.with_delivery_wake(wake);
+                    }
+                    if let Some(store) = conversation_store {
+                        service = service.with_conversation_store(store, service_workspace_id);
+                    }
+                    if let Some(ops) = app_ops {
+                        service = service.with_app_ops(ops);
+                    }
+                    Ok(
+                        crate::agent_control::register_agent_control_tools_on_agent(
+                            agent,
+                            Arc::new(service),
+                        )
+                        .await,
+                    )
+                }
+            })
+            .await;
+        match outcome {
+            crate::agent_control::AgentControlBindOutcome::Reused => {}
+            crate::agent_control::AgentControlBindOutcome::Installed {
+                first: true,
+                receipt,
+            } => {
+                tracing::info!(
+                    added = receipt.added,
+                    replaced = receipt.replaced,
+                    "Registered unified model Agent control tools"
+                );
+            }
+            crate::agent_control::AgentControlBindOutcome::Installed {
+                first: false,
+                receipt,
+            } => {
+                tracing::info!(
+                    added = receipt.added,
+                    replaced = receipt.replaced,
+                    "Updated unified model Agent control tool binding"
+                );
+            }
+            crate::agent_control::AgentControlBindOutcome::Failed { error, repeated } => {
+                if !repeated {
+                    tracing::warn!(
+                        %error,
+                        "Agent control tool binding failed; the next read retries"
+                    );
+                }
+            }
+        }
     }
 
     async fn validate_agent_address(
@@ -3873,12 +3944,15 @@ impl AppState {
         })?;
         let execution = host.get_or_open_execution(seed_pool).await?;
         let task_runtime = execution.task_runtime();
-        if let Some(wake) = self.agent_control_wake.get() {
-            self.register_agent_control_tools_with_wake(
+        if self.agent_control_wake.get().is_some() {
+            let workspace = host.workspace().await;
+            self.bind_agent_control_tools(
+                execution.control_binding(),
                 &execution.primary_agent(),
                 task_runtime.clone(),
-                Arc::clone(wake),
                 Some(host.resources().conversation_store()),
+                workspace.id.as_str(),
+                &workspace.opaque_product_data_generation(),
             )
             .await;
         }
