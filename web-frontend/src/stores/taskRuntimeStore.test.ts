@@ -329,6 +329,33 @@ describe('taskRuntimeStore conversation loading', () => {
     useTaskRuntimeStore.getState().reset();
   });
 
+  it('keeps Goal activities while paging more than 500 later events', async () => {
+    mocks.latestRunForConversation.mockResolvedValue(run('completed'));
+    mocks.getRun.mockResolvedValue(run('completed'));
+    const goal = {
+      ...note('1'),
+      event_type: 'run_goal_updated' as const,
+      payload: { new_goal_revision: 2 },
+    };
+    mocks.listEvents.mockResolvedValueOnce(eventPage([goal], '0', true));
+    await useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1');
+    expect(useTaskRuntimeStore.getState().hasMoreEvents).toBe(true);
+    for (const [start, count, more] of [
+      [2, 256, true],
+      [258, 256, true],
+      [514, 188, false],
+    ] as const) {
+      const events = Array.from({ length: count }, (_, index) => note(String(start + index)));
+      mocks.listEvents.mockResolvedValueOnce(eventPage(events, String(start - 1), more));
+      await useTaskRuntimeStore.getState().refresh('workspace-1', 'run-1');
+    }
+    expect(useTaskRuntimeStore.getState().events).toHaveLength(500);
+    expect(useTaskRuntimeStore.getState().events.some((event) => event.seq === '1')).toBe(false);
+    expect(useTaskRuntimeStore.getState().goalActivityProjection.events).toEqual([goal]);
+    expect(useTaskRuntimeStore.getState().goalActivityProjection.truncated).toBe(false);
+    expect(useTaskRuntimeStore.getState().hasMoreEvents).toBe(false);
+  });
+
   it('starts polling for an active run and stops after loading its terminal snapshot', async () => {
     mocks.latestRunForConversation.mockResolvedValueOnce(run('running'));
 

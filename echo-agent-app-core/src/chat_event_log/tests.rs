@@ -177,6 +177,7 @@ mod tests {
                 run_id: Some("run-1".to_string()),
                 name: "shell".to_string(),
                 args_preview: "command=test".to_string(),
+                display_detail: None,
                 status: crate::tool_execution::ToolExecutionStatus::Running,
                 started_at: 1,
                 finished_at: None,
@@ -2882,7 +2883,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         }
         let first = log
-            .native_history_publication_read_step("workspace-1", "conversation-1", &message, None)
+            .native_history_publication_read_step("workspace-1", "conversation-1", std::slice::from_ref(&message), None, &echo_agent::agent::CancellationToken::new())
             .map_err(|error| error.to_string())?;
         let NativeHistoryReadStep::Pending(cursor) = first else {
             return Err("first batch did not retain continuation".into());
@@ -2901,15 +2902,16 @@ mod tests {
             .native_history_publication_read_step(
                 "workspace-1",
                 "conversation-1",
-                &message,
+                std::slice::from_ref(&message),
                 Some(cursor.clone()),
+                &echo_agent::agent::CancellationToken::new(),
             )
             .map_err(|error| error.to_string())?;
         let NativeHistoryReadStep::Ready(events) = second else {
             return Err("fixed head chased unrelated append".into());
         };
         assert_eq!(
-            events.first().map(|event| &event.event_id),
+            events.first().and_then(|row| row.first()).map(|event| &event.event_id),
             Some(&original.event_id)
         );
         {
@@ -2933,8 +2935,9 @@ mod tests {
             log.native_history_publication_read_step(
                 "workspace-1",
                 "conversation-1",
-                &message,
-                Some(cursor)
+                std::slice::from_ref(&message),
+                Some(cursor),
+                &echo_agent::agent::CancellationToken::new()
             ),
             Err(ChatEventLogError::NativeHistoryReadChanged)
         ));
@@ -3032,4 +3035,85 @@ mod tests {
         );
         Ok(())
     }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn native_history_batch_reads_one_frozen_source_without_per_message_sync() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let log = Arc::new(ChatEventLog::open(temp.path(), ChatEventRetention::default()).map_err(|error| error.to_string())?);
+        let (message, event) = native_history_test_message()?;
+        let original = append_native_history_test_event(&log, 1, event)?;
+        let cancel = echo_agent::agent::CancellationToken::new();
+        log.native_history_publications_async("workspace-1", "conversation-1", &message, &cancel).await.map_err(|error| error.to_string())?;
+        let observer = native_history_perf_io::Observation::begin(temp.path().to_path_buf())?;
+        let messages = vec![message; 68];
+        let rows = log.native_history_publications_batch_async("workspace-1", "conversation-1", &messages, &cancel).await.map_err(|error| error.to_string())?;
+        assert_eq!(rows.len(), messages.len());
+        for row in rows {
+            assert_eq!(serde_json::to_value(row).map_err(|error| error.to_string())?, serde_json::to_value(vec![original.clone()]).map_err(|error| error.to_string())?);
+        }
+        let counts = observer.finish()?;
+        for operation in ["journal_sync", "coverage_load", "coverage_save"] {
+            let count = counts.get(operation).ok_or("missing batch I/O observation")?;
+            assert_eq!(count.attempted, 1, "one batch must confirm source once: {operation}");
+            assert_eq!(count.succeeded, 1);
+            assert_eq!(count.failed, 0);
+        }
+        Ok(())
+    }
+    #[test]
+    fn native_history_batch_rebases_after_another_reader_advances_original_coverage() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default()).map_err(|error| error.to_string())?;
+        let (message, event) = native_history_test_message()?;
+        let original = append_native_history_test_event(&log, 1, event)?;
+        for _ in 1..4097 {
+            log.append("workspace-1", Some("conversation-1"), "turn-1", ChatDriverEvent::TurnStatus { status: "running".into() }).map_err(|error| error.to_string())?;
+        }
+        let cancel = echo_agent::agent::CancellationToken::new();
+        let messages = vec![message.clone(), message.clone()];
+        let NativeHistoryReadStep::Pending(first) = log.native_history_publication_read_step("workspace-1", "conversation-1", &messages, None, &cancel).map_err(|error| error.to_string())? else {
+            return Err("first reader did not stop at original batch boundary".into());
+        };
+        log.append("workspace-1", Some("conversation-1"), "turn-1", ChatDriverEvent::TurnStatus { status: "running".into() }).map_err(|error| error.to_string())?;
+        // 第二个真实读者将同一原journal覆盖推到4098，不能使第一个读者报假损坏。
+        log.native_history_publications("workspace-1", "conversation-1", &message).map_err(|error| error.to_string())?;
+        let NativeHistoryReadStep::Pending(rebased) = log.native_history_publication_read_step("workspace-1", "conversation-1", &messages, Some(first.clone()), &cancel).map_err(|error| error.to_string())? else {
+            return Err("advanced coverage must rebase the original read point".into());
+        };
+        assert_eq!(rebased.head, 4098);
+        assert_eq!(rebased.journal_identity, first.journal_identity);
+        let NativeHistoryReadStep::Ready(rows) = log.native_history_publication_read_step("workspace-1", "conversation-1", &messages, Some(rebased), &cancel).map_err(|error| error.to_string())? else {
+            return Err("rebased batch did not settle at original generation".into());
+        };
+        assert_eq!(rows.len(), 2);
+        for row in rows { assert_eq!(row.first().map(|event| &event.event_id), Some(&original.event_id)); }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_history_batch_preserves_different_message_slots_and_original_witnesses() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let log = Arc::new(ChatEventLog::open(temp.path(), ChatEventRetention::default()).map_err(|error| error.to_string())?);
+        let (first, event) = native_history_test_message()?;
+        let original = append_native_history_test_event(&log, 1, event)?;
+        let mut second = first.clone();
+        let block = second.approved_assistant_blocks.as_mut().and_then(|blocks| blocks.first_mut()).ok_or("missing approved block")?;
+        block.block_id = "second-original-block".into();
+        block.delta = "第二条不同正文".into();
+        second.assistant_blocks = Some(vec![block.clone()]);
+        second.content = echo_agent::llm::types::Message::assistant("第二条不同正文".to_string()).content;
+        let second_event = append_native_history_test_event(&log, 2, AgentEvent::AssistantMessage { block: block.clone() })?;
+        let mut missing = first.clone();
+        missing.approved_assistant_blocks.as_mut().and_then(|blocks| blocks.first_mut()).ok_or("missing block")?.block_id = "no-original-witness".into();
+        let messages = vec![echo_agent::llm::types::Message::user("用户原文".to_string()), first, second, missing];
+        let rows = log.native_history_publications_batch_async("workspace-1", "conversation-1", &messages, &echo_agent::agent::CancellationToken::new()).await.map_err(|error| error.to_string())?;
+        assert_eq!(rows.len(), 4);
+        assert!(rows.first().is_some_and(Vec::is_empty));
+        assert_eq!(rows.get(1).and_then(|row| row.first()).map(|event| &event.event_id), Some(&original.event_id));
+        assert_eq!(rows.get(2).and_then(|row| row.first()).map(|event| &event.event_id), Some(&second_event.event_id));
+        assert!(rows.get(3).is_some_and(Vec::is_empty));
+        Ok(())
+    }
+
 }

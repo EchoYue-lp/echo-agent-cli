@@ -1,3 +1,4 @@
+import { ConversationTimeline } from './ConversationTimeline';
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +13,7 @@ import { useChatStore } from '../../stores/chatStore';
 import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { useSubagentRunStore } from '../../stores/subagentRunStore';
 import { useToolExecutionStore } from '../../stores/toolExecutionStore';
-import type { AssistantMessageBlock } from '../../types/api';
+import type { AssistantMessageBlock, ChatMessage, HitlRequestIdentity } from '../../types/api';
 import { MessageBubble } from './MessageBubble';
 import { NativeMessageTimeline } from './NativeMessageTimeline';
 import { chatMessagesToSaved } from '../../stores/conversationStore';
@@ -55,14 +56,255 @@ describe('原生消息时间线', () => {
     const message = useChatStore.getState().messages.at(-1);
     if (!message) throw new Error('missing assistant');
     const { container } = render(<MessageBubble message={message} />);
+    for (const button of screen.getAllByRole('button', { name: '展开中间过程' }))
+      fireEvent.click(button);
     const text = container.textContent ?? '';
-    expect(text.indexOf('先检查文件。')).toBeLessThan(text.indexOf('状态未恢复'));
-    expect(text.indexOf('状态未恢复')).toBeLessThan(text.indexOf('发现配置冲突。'));
-    expect(screen.queryByText('原生思考摘要')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '展开思考' }));
+    expect(text.indexOf('先检查文件。')).toBeLessThan(text.indexOf('详情未恢复'));
+    expect(text.indexOf('详情未恢复')).toBeLessThan(text.indexOf('发现配置冲突。'));
+    // 行内先显示公开预览，完整原文默认收起；展开后同一文本出现两处。
     expect(screen.getByText('原生思考摘要')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '折叠思考' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '展开思考' }));
+    expect(screen.getAllByText('原生思考摘要')).toHaveLength(2);
     expect(message.content).toBe('');
     expect(message.isStreaming).toBe(true);
+  });
+
+  it('没有父执行见证的计划提交在同root续接中只显示一次运行活动', () => {
+    const message: ChatMessage = {
+      id: 'task-revision-message',
+      role: 'assistant',
+      content: '',
+      timestamp: 1,
+      turnSource: {
+        workspace_id: 'w',
+        conversation_id: 'c',
+        root_turn_id: 't',
+        turn_id: 't',
+        execution_id: 'e',
+      },
+      assistantBlocks: [
+        {
+          block: {
+            block_id: 'body',
+            request_id: 'r',
+            sequence: 0,
+            phase: 'commentary',
+            delta: '提交后继续',
+            complete: true,
+            provider: null,
+            reasoning: null,
+          },
+          content: '提交后继续',
+          journal_source: { stream_id: 'stream', sequence: 2 },
+        },
+      ],
+      executionSteps: [{ type: 'assistant', index: 0 }],
+      presentationRecords: [
+        {
+          cursor: { stream_id: 'stream', sequence: 1 },
+          event_id: 'revision-event',
+          content_hash: 'hash',
+          timestamp: '2026-01-01T00:00:00Z',
+          scope: {
+            workspace_id: 'w',
+            conversation_id: 'c',
+            root_turn_id: 't',
+            turn_id: 't',
+            message_id: 't',
+          },
+          payload: {
+            kind: 'task_revision',
+            data: {
+              event: {
+                workspace_id: 'w',
+                conversation_id: 'c',
+                run_id: 'run-1',
+                scope: 'run',
+                task_id: null,
+                subagent_run_id: null,
+                event: 'plan_revision_committed',
+                agent: null,
+                payload: { revision: 2, task_count: 6 },
+                framework_event: null,
+              },
+            },
+          },
+        },
+      ],
+    };
+    const continuation: ChatMessage = {
+      ...message,
+      id: 'continuation',
+      turnSource: {
+        ...message.turnSource!,
+        turn_id: 'continuation',
+        execution_id: 'next-execution',
+      },
+    };
+    render(<ConversationTimeline messages={[message, continuation]} containerKey="original" />);
+    expect(screen.getAllByText('计划已提交 · 第 2 版，共 6 项')).toHaveLength(1);
+    expect(screen.getByLabelText('任务运行活动 · 轮次位置未记录')).toBeTruthy();
+  });
+
+  it('真实人工请求成为提问行，只在原队列仍存在时可打开原弹窗', () => {
+    const identity: HitlRequestIdentity = {
+      request_id: 'req-1',
+      response_target: 'target-1',
+      scope: {
+        workspace_id: 'w',
+        host_generation: 'g',
+        conversation_id: 'c',
+        root_turn_id: 't',
+        turn_id: 't',
+      },
+      kind: 'input',
+    };
+    useChatStore.getState().enqueueHitlRequest({
+      kind: 'input',
+      identity,
+      requestId: 'req-1',
+      prompt: '是否保留旧配置？',
+    });
+    const message: ChatMessage = {
+      id: 'question-message',
+      role: 'assistant',
+      content: '',
+      timestamp: 1,
+      turnSource: {
+        workspace_id: 'w',
+        conversation_id: 'c',
+        root_turn_id: 't',
+        turn_id: 't',
+        execution_id: 'e',
+      },
+      assistantBlocks: [
+        {
+          block: {
+            block_id: 'body',
+            request_id: 'r',
+            sequence: 0,
+            phase: 'commentary',
+            delta: '等待你的决定',
+            complete: true,
+            provider: null,
+            reasoning: null,
+          },
+          content: '等待你的决定',
+          journal_source: { stream_id: 'stream', sequence: 3 },
+        },
+      ],
+      executionSteps: [{ type: 'assistant', index: 0 }],
+      presentationRecords: [
+        {
+          cursor: { stream_id: 'stream', sequence: 2 },
+          event_id: 'question-event',
+          content_hash: 'hash',
+          timestamp: '2026-01-01T00:00:00Z',
+          scope: {
+            workspace_id: 'w',
+            conversation_id: 'c',
+            root_turn_id: 't',
+            turn_id: 't',
+            message_id: 't',
+          },
+          payload: {
+            kind: 'question_request',
+            data: { request_id: 'req-1', identity, prompt: '是否保留旧配置？' },
+          },
+        },
+      ],
+    };
+    expect(useChatStore.getState().pendingHitlRequests).toHaveLength(1);
+    render(<NativeMessageTimeline message={message} />);
+    expect(screen.getByText('补充信息 · 是否保留旧配置？')).toBeTruthy();
+    expect(screen.getByText('等待你回答')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /补充信息/ }));
+    expect(useChatStore.getState().focusedHitlIdentity).toEqual(identity);
+  });
+
+  it('请求释放后只显示请求结束，不冒称已回答或已批准', () => {
+    const identity: HitlRequestIdentity = {
+      request_id: 'req-2',
+      response_target: 'target-2',
+      scope: {
+        workspace_id: 'w',
+        host_generation: 'g',
+        conversation_id: 'c',
+        root_turn_id: 't',
+        turn_id: 't',
+      },
+      kind: 'approval',
+    };
+    const message: ChatMessage = {
+      id: 'released-question',
+      role: 'assistant',
+      content: '',
+      timestamp: 1,
+      turnSource: {
+        workspace_id: 'w',
+        conversation_id: 'c',
+        root_turn_id: 't',
+        turn_id: 't',
+        execution_id: 'e',
+      },
+      assistantBlocks: [
+        {
+          block: {
+            block_id: 'body',
+            request_id: 'r',
+            sequence: 0,
+            phase: 'commentary',
+            delta: '已结束等待',
+            complete: true,
+            provider: null,
+            reasoning: null,
+          },
+          content: '已结束等待',
+          journal_source: { stream_id: 'stream', sequence: 4 },
+        },
+      ],
+      executionSteps: [{ type: 'assistant', index: 0 }],
+      presentationRecords: [
+        {
+          cursor: { stream_id: 'stream', sequence: 2 },
+          event_id: 'question-request',
+          content_hash: 'hash',
+          timestamp: '2026-01-01T00:00:00Z',
+          scope: {
+            workspace_id: 'w',
+            conversation_id: 'c',
+            root_turn_id: 't',
+            turn_id: 't',
+            message_id: 't',
+          },
+          payload: {
+            kind: 'question_request',
+            data: { request_id: 'req-2', identity, prompt: '是否执行破坏性命令？' },
+          },
+        },
+        {
+          cursor: { stream_id: 'stream', sequence: 3 },
+          event_id: 'question-released',
+          content_hash: 'hash',
+          timestamp: '2026-01-01T00:00:00Z',
+          scope: {
+            workspace_id: 'w',
+            conversation_id: 'c',
+            root_turn_id: 't',
+            turn_id: 't',
+            message_id: 't',
+          },
+          payload: { kind: 'question_released', data: { identity } },
+        },
+      ],
+    };
+    render(<NativeMessageTimeline message={message} />);
+    fireEvent.click(screen.getByRole('button', { name: '展开中间过程' }));
+    expect(screen.getByText('操作确认 · 是否执行破坏性命令？')).toBeTruthy();
+    expect(screen.getByText('请求已结束 · 结果未记录')).toBeTruthy();
+    expect(screen.queryByText('已回答')).toBeNull();
+    expect(screen.queryByText('已批准')).toBeNull();
   });
 
   it('候选块即便 complete 也不公开最终正文或赋予分叉资格', () => {
@@ -147,7 +389,7 @@ describe('原生消息时间线', () => {
     expect(container.childElementCount).toBe(0);
   });
 
-  it('工具前typed Reasoning空delta独立折叠并仅呈现thinking和公开summary，Unknown保普通正文', () => {
+  it('工具前typed Reasoning空delta逐项成行并仅呈现thinking和公开summary，Unknown保普通正文', () => {
     const signed = {
       ...block('mixed-original-reasoning-0', 'reasoning', '', 0),
       request_id: 'resource-chain-request-1',
@@ -200,14 +442,16 @@ describe('原生消息时间线', () => {
     const original = JSON.stringify(message);
     const { container } = render(<NativeMessageTimeline message={message} />);
     expect(screen.getByText(body.delta)).toBeTruthy();
-    expect(screen.queryByText('原签名推理🙂')).toBeNull();
-    expect(screen.queryByText('native-copy-summary')).toBeNull();
-    const foldButtons = screen.getAllByRole('button', { name: /^展开思考/ });
-    // 连续Reasoning共用一个过程入口，全部公开内容仍须原序保留。
-    expect(foldButtons).toHaveLength(1);
-    for (const button of foldButtons) fireEvent.click(button);
+    // 两个公开 Reasoning 各自成行：行内只有 96 字预览，完整原文默认收起。
+    for (const button of screen.getAllByRole('button', { name: '展开中间过程' }))
+      fireEvent.click(button);
     expect(screen.getByText('原签名推理🙂')).toBeTruthy();
     expect(screen.getByText('native-copy-summary')).toBeTruthy();
+    const foldButtons = screen.getAllByRole('button', { name: /^展开思考/ });
+    expect(foldButtons).toHaveLength(2);
+    for (const button of foldButtons) fireEvent.click(button);
+    expect(screen.getAllByText('原签名推理🙂')).toHaveLength(2);
+    expect(screen.getAllByText('native-copy-summary')).toHaveLength(2);
     expect(screen.queryByText('native-copy-signature')).toBeNull();
     expect(screen.queryByText('native-copy-redacted')).toBeNull();
     expect(screen.queryByText('native-copy-encrypted')).toBeNull();
@@ -223,7 +467,7 @@ describe('原生消息时间线', () => {
     }
     expect(displayed.indexOf('原签名推理🙂')).toBeLessThan(displayed.indexOf(body.delta));
     expect(displayed.indexOf('native-copy-summary')).toBeLessThan(displayed.indexOf(body.delta));
-    expect(displayed.indexOf(body.delta)).toBeLessThan(displayed.indexOf('状态未恢复'));
+    expect(displayed.indexOf(body.delta)).toBeLessThan(displayed.indexOf('详情未恢复'));
     expect(JSON.stringify(message)).toBe(original);
     expect(message.assistantBlocks.map((view) => view.block.phase)).toEqual([
       'reasoning',

@@ -111,6 +111,8 @@ export function ChatPanel() {
   const messages = useChatStore((s) => s.messages);
   const pendingHitlRequests = useChatStore((s) => s.pendingHitlRequests);
   const pendingHitlRequest = pendingHitlRequests.at(0) ?? null;
+  const focusedHitlIdentity = useChatStore((s) => s.focusedHitlIdentity);
+  const hitlFocusVersion = useChatStore((s) => s.hitlFocusVersion);
   const isStreaming = useChatStore((s) => s.isStreaming);
   const hasActivity = useChatStore((s) => s.activity !== null);
   const isCancelled = useChatStore((s) => s.isCancelled);
@@ -124,6 +126,8 @@ export function ChatPanel() {
   const activeTaskRun = useTaskRuntimeStore((state) => state.activeRun);
   const taskScope = useTaskRuntimeStore((state) => state.taskScope);
   const activeConversationId = useConversationStore((state) => state.activeId);
+  const historyLoading = useConversationStore((state) => state.isLoading);
+  const loadingConversationId = useConversationStore((state) => state.loadingId);
   const conversationEpoch = useConversationStore((state) => state.newConversationEpoch);
   const conversations = useConversationStore((state) => state.conversations);
   const sideConversations = useConversationStore((state) => state.sideConversations);
@@ -719,6 +723,8 @@ export function ChatPanel() {
             <div className={`w-full ${CHAT_GUTTER}`}>
               <HitlDialog
                 requests={pendingHitlRequests}
+                focus={focusedHitlIdentity}
+                focusVersion={hitlFocusVersion}
                 conversationLabel={pendingConversationLabel}
                 onApproval={(request, approved, reason, scope) =>
                   sendApproval(request.identity, approved, reason, scope)
@@ -793,6 +799,17 @@ export function ChatPanel() {
           </div>
         }
       >
+        {historyLoading && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`w-full py-2 text-xs text-[var(--text-tertiary)] ${CHAT_GUTTER}`}
+          >
+            {loadingConversationId === activeConversationId
+              ? '历史正文已载入，正在恢复会话上下文…'
+              : '正在读取所选历史对话…'}
+          </div>
+        )}
         {agentInputReadError && (
           <div
             role="status"

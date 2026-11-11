@@ -177,8 +177,15 @@ export function visibleSubagentTimelineEntries(
       if (entry.kind === 'text') {
         return { ...entry, content: stageStreamingResultTail(entry.content) };
       }
-      if (entry.kind === 'native' && entry.content) {
-        return { ...entry, content: stageStreamingResultTail(entry.content) };
+      if (entry.kind === 'native') {
+        const event = entry.envelope.payload;
+        const text =
+          event.type === 'final_answer'
+            ? event.data
+            : event.type === 'assistant_message' && event.data.block.phase !== 'reasoning'
+              ? (entry.content ?? event.data.block.delta)
+              : undefined;
+        if (text !== undefined) return { ...entry, content: stageStreamingResultTail(text) };
       }
       return entry;
     })

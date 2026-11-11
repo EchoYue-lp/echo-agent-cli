@@ -1473,9 +1473,9 @@ describe('canonical tool transcript recovery', () => {
     if (!first) throw new Error('missing first canonical message');
     render(createElement(MessageBubble, { message: first }));
     fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
-    expect(screen.getByText('1 个工具 · 1 个状态未恢复')).toBeDefined();
-    fireEvent.click(screen.getByRole('button', { name: '展开工具执行过程' }));
-    expect(screen.getByRole('button', { name: /shell.*状态未恢复/ })).toBeDefined();
+    expect(screen.getByRole('button', { name: /状态未恢复/ })).toBeDefined();
+    expect(screen.queryByRole('button', { name: '展开工具执行过程' })).toBeNull();
+    expect(screen.getByRole('button', { name: /运行命令.*状态未恢复/ })).toBeDefined();
     expect(screen.queryByText('success', { exact: true })).toBeNull();
     expect(useToolExecutionStore.getState().tools['known-detail']?.status).toBe('succeeded');
   });
@@ -1498,7 +1498,7 @@ describe('canonical tool transcript recovery', () => {
     if (!message) throw new Error('missing history');
     render(createElement(MessageBubble, { message }));
     fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
-    expect(screen.getByText(/1 个失败/)).toBeDefined();
+    expect(screen.getByText('失败', { exact: true })).toBeDefined();
     expect(screen.queryByText('历史执行状态未恢复')).toBeNull();
   });
 
@@ -1540,9 +1540,9 @@ describe('canonical tool transcript recovery', () => {
     if (!message) throw new Error('missing history');
     render(createElement(MessageBubble, { message }));
     fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
-    expect(screen.getByText('1 个工具 · 1 个状态未恢复')).toBeDefined();
-    fireEvent.click(screen.getByRole('button', { name: '展开工具执行过程' }));
-    expect(screen.getByRole('button', { name: /shell.*状态未恢复/ })).toBeDefined();
+    expect(screen.getByRole('button', { name: /状态未恢复/ })).toBeDefined();
+    expect(screen.queryByRole('button', { name: '展开工具执行过程' })).toBeNull();
+    expect(screen.getByRole('button', { name: /运行命令.*状态未恢复/ })).toBeDefined();
     expect(screen.queryByText('success', { exact: true })).toBeNull();
   });
 
@@ -1562,7 +1562,7 @@ describe('canonical tool transcript recovery', () => {
     if (!message) throw new Error('missing history');
     render(createElement(MessageBubble, { message }));
     fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
-    expect(screen.getByText('1 个工具 · 1 个状态未恢复')).toBeDefined();
+    expect(screen.getByRole('button', { name: /状态未恢复/ })).toBeDefined();
   });
 
   it('does not let a failed old inner restore turn a newer loaded conversation into history-only mode', async () => {
@@ -1654,7 +1654,7 @@ describe('canonical tool transcript recovery', () => {
     expect(finalRow.getByRole('button', { name: '分叉会话' })).toBeDefined();
     expect(finalRow.getByRole('button', { name: '重新生成' })).toBeDefined();
     fireEvent.click(finalRow.getByRole('button', { name: '展开执行过程' }));
-    expect(finalRow.getByRole('button', { name: /Subagent.*reviewer/ })).toBeDefined();
+    expect(finalRow.getByRole('button', { name: /子智能体.*reviewer/ })).toBeDefined();
     expect(
       within(screen.getByTestId('assistant-before')).queryByRole('button', { name: /Subagent/ })
     ).toBeNull();
@@ -1746,7 +1746,7 @@ describe('canonical tool transcript recovery', () => {
     if (!message) throw new Error('missing history');
     render(createElement(MessageBubble, { message }));
     fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
-    expect(screen.getByText('历史执行状态未恢复')).toBeDefined();
+    expect(screen.getByText('已恢复 1 项 · 部分记录未恢复')).toBeDefined();
   });
 
   it('does not infer the original owner from a unique call id in an older message', async () => {
@@ -1838,7 +1838,7 @@ describe('canonical tool transcript recovery', () => {
     render(createElement(MessageBubble, { message }));
     expect(screen.queryByText('已完成', { exact: true })).toBeNull();
     expect(screen.queryByRole('button', { name: '展开执行过程' })).toBeNull();
-    expect(screen.getByText('正在执行 1 个工具')).toBeDefined();
+    expect(screen.getByText('执行中', { exact: true })).toBeDefined();
     expect(screen.queryByText(/1 个失败/)).toBeNull();
   });
 
@@ -1892,10 +1892,10 @@ describe('canonical tool transcript recovery', () => {
     expect(Object.values(useToolExecutionStore.getState().tools)).toEqual([]);
     if (!message) throw new Error('missing historical message');
     render(createElement(MessageBubble, { message }));
-    expect(screen.getByText('历史执行状态未恢复')).toBeDefined();
+    expect(screen.getByText('已恢复 1 项 · 部分记录未恢复')).toBeDefined();
     fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
-    fireEvent.click(screen.getByRole('button', { name: '展开工具执行过程' }));
-    fireEvent.click(screen.getByRole('button', { name: /shell.*状态未恢复/ }));
+    expect(screen.queryByRole('button', { name: '展开工具执行过程' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /运行命令.*状态未恢复/ }));
     expect(screen.getByText('原始请求参数')).toBeDefined();
     expect(screen.getByText('{"command":"echo 中文 🧭"}')).toBeDefined();
     expect(screen.getByText('{"success":true,"output":"原记录"}')).toBeDefined();
@@ -2070,4 +2070,108 @@ it('does not create or rename a conversation from an Agent observation alone', a
   });
   expect(mocks.updateConversation).not.toHaveBeenCalled();
   expect(mocks.saveConversation).not.toHaveBeenCalled();
+});
+
+it('shows canonical history while original Agent context restoration is still pending', async () => {
+  const restore = deferred<void>();
+  mocks.getConversation.mockResolvedValue({
+    messages: [{ role: 'assistant', content: '目标历史正文' }],
+  });
+  mocks.restoreConversation.mockReturnValueOnce(restore.promise);
+  const pending = useConversationStore.getState().loadConversation('slow-restore');
+  try {
+    await waitFor(() => expect(mocks.restoreConversation).toHaveBeenCalled());
+    expect(
+      useChatStore.getState().messages.some((message) => message.content === '目标历史正文')
+    ).toBe(true);
+    expect(useChatStore.getState().isHistoryView).toBe(true);
+  } finally {
+    restore.resolve();
+    await pending;
+  }
+  expect(useChatStore.getState().isHistoryView).toBe(false);
+});
+
+it('retains the displayed conversation and rejects a stale selection without clearing a newer load', async () => {
+  mocks.getConversation.mockReset();
+  const second = deferred<{ messages: SavedMessage[] }>();
+  const third = deferred<{ messages: SavedMessage[] }>();
+  useConversationStore.setState({ activeId: 'first', loadingId: null });
+  useChatStore.getState().addUserMessage('当前会话与草稿保持');
+  const original = useChatStore.getState().messages;
+  mocks.getConversation.mockReturnValueOnce(second.promise).mockReturnValueOnce(third.promise);
+  const selectingSecond = useConversationStore.getState().loadConversation('second');
+  expect(useConversationStore.getState().retainCurrentSelection('first')).toBe(true);
+  expect(useConversationStore.getState().isLoading).toBe(false);
+  const selectingThird = useConversationStore.getState().loadConversation('third');
+  second.resolve({ messages: [{ role: 'assistant', content: '迟到的第二会话' } as SavedMessage] });
+  expect(await selectingSecond).toBe(false);
+  expect(useConversationStore.getState()).toMatchObject({
+    activeId: 'first',
+    loadingId: 'third',
+    isLoading: true,
+  });
+  expect(useChatStore.getState().messages).toBe(original);
+  third.resolve({ messages: [{ role: 'assistant', content: '第三会话' } as SavedMessage] });
+  expect(await selectingThird).toBe(true);
+  expect(useConversationStore.getState().activeId).toBe('third');
+  expect(mocks.restoreConversation).toHaveBeenCalledExactlyOnceWith('global', 'third');
+});
+
+it('retains the displayed conversation while its own restore remains pending', async () => {
+  mocks.getConversation.mockReset();
+  const restore = deferred<void>();
+  mocks.getConversation.mockResolvedValueOnce({
+    messages: [{ role: 'assistant', content: '当前历史正文' }],
+  });
+  mocks.restoreConversation.mockReturnValueOnce(restore.promise);
+  const selecting = useConversationStore.getState().loadConversation('current');
+  try {
+    await waitFor(() => expect(mocks.restoreConversation).toHaveBeenCalled());
+    expect(useConversationStore.getState().retainCurrentSelection('current')).toBe(true);
+    expect(useConversationStore.getState()).toMatchObject({
+      activeId: 'current',
+      loadingId: 'current',
+      isLoading: true,
+    });
+    expect(useChatStore.getState().isHistoryView).toBe(true);
+  } finally {
+    restore.resolve();
+    await selecting;
+  }
+  expect(useConversationStore.getState().isLoading).toBe(false);
+  expect(useChatStore.getState().isHistoryView).toBe(false);
+});
+
+it('retries the selected readonly context after another selection interrupted its restore', async () => {
+  mocks.getConversation.mockReset();
+  const olderRestore = deferred<void>();
+  const otherRecord = deferred<{ messages: SavedMessage[] }>();
+  mocks.getConversation
+    .mockResolvedValueOnce({ messages: [{ role: 'assistant', content: '原恢复中的正文' }] })
+    .mockReturnValueOnce(otherRecord.promise)
+    .mockResolvedValueOnce({ messages: [{ role: 'assistant', content: '重新接纳的当前正文' }] });
+  mocks.restoreConversation.mockReturnValueOnce(olderRestore.promise);
+  const original = useConversationStore.getState().loadConversation('current');
+  await waitFor(() => expect(mocks.restoreConversation).toHaveBeenCalledTimes(1));
+  const other = useConversationStore.getState().loadConversation('other');
+  expect(useConversationStore.getState().retainCurrentSelection('current')).toBe(false);
+  expect(useChatStore.getState().isHistoryView).toBe(true);
+  const retry = useConversationStore.getState().loadConversation('current');
+  olderRestore.resolve();
+  expect(await original).toBe(false);
+  otherRecord.resolve({
+    messages: [{ role: 'assistant', content: '迟到的其它正文' } as SavedMessage],
+  });
+  expect(await other).toBe(false);
+  expect(await retry).toBe(true);
+  expect(useConversationStore.getState()).toMatchObject({
+    activeId: 'current',
+    isLoading: false,
+    loadingId: null,
+  });
+  expect(useChatStore.getState().isHistoryView).toBe(false);
+  expect(useChatStore.getState().messages.map((message) => message.content)).toEqual([
+    '重新接纳的当前正文',
+  ]);
 });

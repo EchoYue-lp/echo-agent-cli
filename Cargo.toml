@@ -75,3 +75,17 @@ tempfile = "3"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+# 本地 GUI 恢复会解析和校验较大的历史；保留开发期检查并避免 opt-level=0 的数秒计算开销。
+# 同一 88 条消息副本的读取/摘要校验 A/B 记录见本次历史恢复验收。
+[profile.dev]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+
+# 应用自身保持快速重编译；历史解析、恢复与摘要计算所在的依赖仍使用上面的基础优化。
+[profile.dev.package.echo-agent-app-core]
+opt-level = 0
+
+[profile.dev.package.echo-agent-cli]
+opt-level = 0

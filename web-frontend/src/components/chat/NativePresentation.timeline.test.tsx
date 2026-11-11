@@ -202,9 +202,9 @@ describe('原journal呈现引用', () => {
         targetScope={{ workspaceId: 'workspace', conversationId: 'conversation' }}
       />
     );
-    expect(screen.getAllByRole('button', { name: '展开中间过程' })).toHaveLength(1);
-    expect(screen.getAllByRole('group', { name: '图表' })).toHaveLength(1);
+    // 中间过程可折叠；展开后工具与子智能体仍按原序平铺。
     fireEvent.click(screen.getByRole('button', { name: '展开中间过程' }));
+    expect(screen.getAllByRole('group', { name: '图表' })).toHaveLength(1);
     expect(document.body.textContent?.indexOf('进度 A')).toBeLessThan(
       document.body.textContent?.indexOf('原子代理') ?? -1
     );
@@ -258,8 +258,9 @@ describe('原journal呈现引用', () => {
     expect(screen.getByText('原已确认最终答案')).not.toBeNull();
     expect(screen.getAllByRole('group', { name: '图表' })).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
-    fireEvent.click(screen.getByRole('button', { name: '展开中间过程' }));
-    expect(screen.getByText('原子代理')).not.toBeNull();
+    for (const button of screen.queryAllByRole('button', { name: '展开中间过程' }))
+      fireEvent.click(button);
+    expect(screen.getByText(/原子代理/)).not.toBeNull();
     expect(screen.getByTitle('查看来源结果摘要；完整日志请打开来源会话')).not.toBeNull();
   });
 

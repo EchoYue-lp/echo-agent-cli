@@ -286,6 +286,15 @@ fn advance_native_publication_projection_through(
     authority: &StreamAuthority,
     frozen_head: u64,
 ) -> Result<(u64, u64), ChatEventLogError> {
+    advance_native_publication_projection_with_coverage(authority, frozen_head)
+        .map(|(through, head, _)| (through, head))
+}
+
+// 同一 mutex/head 下复用刚校验并确认 barrier 的 coverage，不再次加载派生文件。
+fn advance_native_publication_projection_with_coverage(
+    authority: &StreamAuthority,
+    frozen_head: u64,
+) -> Result<(u64, u64, NativePublicationCoverage), ChatEventLogError> {
     let path = authority.journal.directory();
     // 先确认原journal，不从仅存在于checkpoint的内容创造事实。
     #[cfg(feature = "test-utils")]
@@ -377,9 +386,19 @@ fn advance_native_publication_projection_through(
             coverage
                 .presentation
                 .get_or_insert_with(|| NativePresentationCoverage {
+                    projection_version: NATIVE_PRESENTATION_VERSION,
                     first_observed_sequence: floor,
                     through_sequence: floor.saturating_sub(1),
                 });
+        if presentation.projection_version != NATIVE_PRESENTATION_VERSION {
+            // 仅重建可恢复的展示投影；原publication/usage覆盖不回退。
+            // 仍保留的原件按固定batch重折；已裁前缀显式保留为展示缺口。
+            *presentation = NativePresentationCoverage {
+                projection_version: NATIVE_PRESENTATION_VERSION,
+                first_observed_sequence: floor,
+                through_sequence: floor.saturating_sub(1),
+            };
+        }
         for (first, cursor) in [
             (usage.first_observed_sequence, usage.through_sequence),
             (
@@ -461,7 +480,7 @@ fn advance_native_publication_projection_through(
         },
     );
     save_result.map_err(|error| journal_error(path, error))?;
-    Ok((through.min(usage_through).min(presentation_through), head))
+    Ok((through.min(usage_through).min(presentation_through), head, coverage))
 }
 
 fn read_native_publication_anchor(

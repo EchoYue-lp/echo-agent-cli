@@ -3751,9 +3751,43 @@ describe('useTauriChat foreground turn recovery', () => {
         })
       );
       expect(useChatStore.getState().pendingHitlRequests).toEqual([]);
+      // 提交回执只记录“已提交”，不表示已答复；活动行据此显示回复已提交等待确认。
+      expect(
+        useChatStore
+          .getState()
+          .submittedHitlIdentities.some(
+            (value) =>
+              value.request_id === identity.request_id &&
+              value.response_target === identity.response_target
+          )
+      ).toBe(true);
       hook.unmount();
     }
   );
+
+  it('keeps the draft request unsubmitted when the original reply call fails', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const identity = { ...hitlIdentity('request-failed'), kind: 'input' as const };
+    const previous = mocks.apiInvoke.getMockImplementation();
+    mocks.apiInvoke.mockImplementation(async (command) =>
+      command === 'send_input_response'
+        ? Promise.reject(new Error('reply rejected'))
+        : previous?.(command, {})
+    );
+    useChatStore
+      .getState()
+      .enqueueHitlRequest({ kind: 'input', requestId: identity.request_id, identity, prompt: 'q' });
+    const hook = renderHook(() => useTauriChat());
+    let accepted = true;
+    await act(async () => {
+      accepted = await hook.result.current.sendInput(identity, '保留草稿');
+    });
+    expect(accepted).toBe(false);
+    expect(useChatStore.getState().pendingHitlRequests).toHaveLength(1);
+    expect(useChatStore.getState().submittedHitlIdentities).toEqual([]);
+    consoleError.mockRestore();
+    hook.unmount();
+  });
 
   it('does not let an earlier submission acknowledgement remove a reused-id successor', async () => {
     const original = {

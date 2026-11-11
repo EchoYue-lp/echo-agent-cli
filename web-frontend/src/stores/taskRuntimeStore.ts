@@ -8,9 +8,7 @@
 //! streaming store) — a TaskRuntime run outlives any single chat turn and
 //! survives page refresh via the canonical file-backed store on the backend.
 
-/// Maximum number of events retained in-memory. Events are not rendered
-/// (only plan/todos/artifacts are), so this cap prevents unbounded growth
-/// on long-running complex tasks without impacting the user-facing UI.
+/// 普通执行明细仅保留有界尾窗；目标活动另保留只读事实，不能被工具/token噪声挤掉。
 const MAX_EVENTS = 500;
 
 /// P1-7: 防止 polling 的 refresh 重叠。模块级而非 state 字段, 避免触发渲染。
@@ -24,6 +22,10 @@ let eventRequestGeneration = 0;
 let pollingTickInFlight = false;
 
 import { create } from 'zustand';
+import {
+  mergeGoalActivityProjection,
+  type GoalActivityProjection,
+} from '../lib/runActivityPresentation';
 import {
   taskRuntimeApi,
   toolExecutionApi,
@@ -153,6 +155,7 @@ export type TaskRuntimeView = Pick<
   | 'plan'
   | 'todos'
   | 'events'
+  | 'goalActivityProjection'
   | 'artifacts'
   | 'recoveryBlockers'
   | 'continuation'
@@ -287,6 +290,7 @@ async function runAction<T>(
                     plan: state.plan,
                     todos: state.todos,
                     events: state.events,
+                    goalActivityProjection: state.goalActivityProjection,
                     artifacts: state.artifacts,
                     recoveryBlockers: state.recoveryBlockers,
                     continuation: state.continuation,
@@ -355,6 +359,7 @@ export interface TaskRuntimeState {
   plan: PlanRevision | null;
   todos: TodoItem[];
   events: RuntimeTaskEvent[];
+  goalActivityProjection: GoalActivityProjection;
   artifacts: RuntimeArtifact[];
   recoveryBlockers: RecoveryBlocker[];
   continuation: RunContinuationState | null;
@@ -458,6 +463,7 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
   plan: null,
   todos: [],
   events: [],
+  goalActivityProjection: mergeGoalActivityProjection(undefined, [], null),
   artifacts: [],
   recoveryBlockers: [],
   continuation: null,
@@ -598,6 +604,7 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
           ...snapshot,
           activeRun: run,
           events: page.events,
+          goalActivityProjection: mergeGoalActivityProjection(undefined, page.events, run.run_id),
           lastSeq: page.next_after_sequence,
           hasMoreEvents: page.has_more,
           error: null,
@@ -658,6 +665,11 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
           ...snapshot,
           activeRun: updated,
           events: [...(get().historySnapshot?.events ?? []), ...page.events].slice(-MAX_EVENTS),
+          goalActivityProjection: mergeGoalActivityProjection(
+            get().historySnapshot?.goalActivityProjection,
+            page.events,
+            run.run_id
+          ),
           lastSeq: page.next_after_sequence,
           hasMoreEvents: page.has_more,
           error: null,
@@ -738,6 +750,11 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
         ...snapshot,
         activeRun: run,
         events: [...get().events, ...page.events].slice(-MAX_EVENTS),
+        goalActivityProjection: mergeGoalActivityProjection(
+          get().goalActivityProjection,
+          page.events,
+          run.run_id
+        ),
         lastSeq: page.next_after_sequence,
         hasMoreEvents: page.has_more,
         error: null,
@@ -832,6 +849,7 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
           ...snapshot,
           activeRun: run,
           events: page.events,
+          goalActivityProjection: mergeGoalActivityProjection(undefined, page.events, run.run_id),
           lastSeq: page.next_after_sequence,
           hasMoreEvents: page.has_more,
           error: null,
@@ -844,6 +862,7 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
           plan: null,
           todos: [],
           events: [],
+          goalActivityProjection: mergeGoalActivityProjection(undefined, [], null),
           artifacts: [],
           recoveryBlockers: [],
           continuation: null,
@@ -1084,6 +1103,7 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
       plan: null,
       todos: [],
       events: [],
+      goalActivityProjection: mergeGoalActivityProjection(undefined, [], null),
       artifacts: [],
       recoveryBlockers: [],
       continuation: null,

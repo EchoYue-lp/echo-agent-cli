@@ -771,7 +771,9 @@ export function ChatInput({
 
   // ── Send ──
 
+  const historyLoading = useConversationStore((state) => state.isLoading);
   const handleSend = async () => {
+    if (useConversationStore.getState().isLoading) return;
     const draftText = textRef.current;
     const trimmed = draftText.trim();
     const files = filesRef.current;
@@ -1161,6 +1163,7 @@ export function ChatInput({
               <button
                 onClick={handleSend}
                 disabled={
+                  historyLoading ||
                   !hasContent ||
                   (!displayModel && !(pendingFiles.length === 0 && parseGuiSlashCommand(text))) ||
                   currentSubmissionPending

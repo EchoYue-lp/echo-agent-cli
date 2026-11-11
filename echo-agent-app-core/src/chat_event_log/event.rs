@@ -221,7 +221,7 @@ struct NativeHistoryReadCursor {
 
 enum NativeHistoryReadStep {
     Pending(NativeHistoryReadCursor),
-    Ready(Vec<ChatEventEnvelope>),
+    Ready(Vec<Vec<ChatEventEnvelope>>),
 }
 
 #[cfg(test)]

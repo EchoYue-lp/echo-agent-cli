@@ -155,6 +155,8 @@ export interface ToolExecution {
   run_id?: string | null;
   name: string;
   args_preview: string;
+  /** 后端从完整调用派生的有界展示字段；旧记录缺失时回退到 args_preview。 */
+  display_detail?: string | null;
   status: ToolExecutionStatus;
   started_at: number;
   finished_at?: number | null;
@@ -844,7 +846,13 @@ export interface NativePresentationRecord {
         kind: 'chart';
         data: { execution_id: string | null; publication_event_id: string; spec: unknown };
       }
-    | { kind: 'subagent'; data: { event: ExecEvent } };
+    | { kind: 'subagent'; data: { event: ExecEvent } }
+    | { kind: 'task_revision'; data: { event: ExecEvent } }
+    | {
+        kind: 'question_request';
+        data: { request_id: string; identity: HitlRequestIdentity; prompt: string };
+      }
+    | { kind: 'question_released'; data: { identity: HitlRequestIdentity } };
 }
 
 export interface NativePresentationSupplement {

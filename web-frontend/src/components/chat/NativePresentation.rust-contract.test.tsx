@@ -78,10 +78,11 @@ describe('真实Rust裁剪冷恢复DTO进入原conversationStore与React', () =>
     expect(screen.queryByText('先核对来源')).toBeNull();
     expect(screen.getAllByRole('group', { name: '图表' })).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
-    fireEvent.click(screen.getByRole('button', { name: '展开中间过程' }));
+    for (const button of screen.queryAllByRole('button', { name: '展开中间过程' }))
+      fireEvent.click(button);
     expect(screen.getByText('先核对来源')).not.toBeNull();
     expect(screen.getByText('已得到子运行记录')).not.toBeNull();
-    expect(screen.getAllByText('child-agent').length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/child-agent/).length).toBeGreaterThan(0);
     expect(document.body.textContent).not.toContain('do-not-copy-this-argument');
   });
 });

@@ -43,7 +43,29 @@ export function presentationRecordFromEnvelope(
   const cursor = { stream_id: envelope.stream_id, sequence: envelope.sequence };
   if (!isNativeJournalCursor(cursor)) return null;
   let payload: NativePresentationRecord['payload'];
-  if (envelope.payload.source === 'agent') {
+  const source = envelope.payload.source;
+  if (
+    source === 'approval_request' ||
+    source === 'input_request' ||
+    source === 'selection_request'
+  ) {
+    const event = envelope.payload.event;
+    const identity = event.identity;
+    if (
+      !identity ||
+      identity.request_id !== event.request_id ||
+      (source === 'approval_request' && identity.kind !== 'approval') ||
+      (source === 'input_request' && identity.kind !== 'input') ||
+      (source === 'selection_request' && identity.kind !== 'selection')
+    )
+      return null;
+    payload = {
+      kind: 'question_request',
+      data: { request_id: event.request_id, identity, prompt: event.prompt },
+    };
+  } else if (source === 'hitl_request_released') {
+    payload = { kind: 'question_released', data: { identity: envelope.payload.event.identity } };
+  } else if (source === 'agent') {
     const agent = envelope.payload.event;
     if (
       agent.conversation_id !== envelope.conversation_id ||
@@ -76,9 +98,12 @@ export function presentationRecordFromEnvelope(
     const event = envelope.payload.event;
     if (
       event.workspace_id !== envelope.workspace_id ||
-      event.conversation_id !== envelope.conversation_id ||
-      event.scope !== 'subagent' ||
-      ![
+      event.conversation_id !== envelope.conversation_id
+    )
+      return null;
+    if (
+      event.scope === 'subagent' &&
+      [
         'started',
         'completed',
         'failed',
@@ -88,8 +113,10 @@ export function presentationRecordFromEnvelope(
         'isolation_observed',
       ].includes(event.event)
     )
-      return null;
-    payload = { kind: 'subagent', data: { event } };
+      payload = { kind: 'subagent', data: { event } };
+    else if (event.scope === 'run' && event.event === 'plan_revision_committed')
+      payload = { kind: 'task_revision', data: { event } };
+    else return null;
   } else return null;
   return {
     cursor,
@@ -117,6 +144,21 @@ export function recordBelongsToTurn(
     record.scope.root_turn_id !== source.root_turn_id
   )
     return false;
+  // 运行级提交通常没有父execution见证；root/cursor只能排序，不能授权归属。
+  // 无精确关联的记录由会话级运行活动区去重展示，不能复制到同root每个续接轮。
+  if (record.payload.kind === 'task_revision')
+    return (
+      record.scope.turn_id === source.turn_id &&
+      record.payload.data.event.framework_event?.parent_execution_id === source.execution_id
+    );
+  if (record.payload.kind === 'question_request' || record.payload.kind === 'question_released') {
+    const scope = record.payload.data.identity.scope;
+    return (
+      (scope.workspace_id == null || scope.workspace_id === source.workspace_id) &&
+      (scope.conversation_id == null || scope.conversation_id === source.conversation_id) &&
+      (scope.turn_id == null || scope.turn_id === source.turn_id)
+    );
+  }
   if (record.payload.kind === 'subagent') {
     const event = record.payload.data.event;
     return (

@@ -369,15 +369,29 @@ impl ChatEventLog {
         message: &echo_agent::llm::types::Message,
         cancel: &echo_agent::agent::CancellationToken,
     ) -> Result<Vec<ChatEventEnvelope>, ChatEventLogError> {
+        self.native_history_publications_batch_async(
+            workspace_id, conversation_id, std::slice::from_ref(message), cancel,
+        ).await.map(|rows| rows.into_iter().next().unwrap_or_default())
+    }
+
+    /// 同一历史读取共享原generation/冻结head与一次batch推进，避免每条消息重复fsync。
+    /// 只批量读取原publication见证；不缓存正文权威、不绕过身份/裁剪/取消验证。
+    pub async fn native_history_publications_batch_async(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        conversation_id: &str,
+        messages: &[echo_agent::llm::types::Message],
+        cancel: &echo_agent::agent::CancellationToken,
+    ) -> Result<Vec<Vec<ChatEventEnvelope>>, ChatEventLogError> {
         if cancel.is_cancelled() {
             return Err(ChatEventLogError::NativeHistoryReadCancelled);
         }
-        if !native_history_message_requires_publications(message) {
-            return Ok(Vec::new());
+        if !messages.iter().any(native_history_message_requires_publications) {
+            return Ok(vec![Vec::new(); messages.len()]);
         }
         let workspace_id = workspace_id.to_string();
         let conversation_id = conversation_id.to_string();
-        let message = Arc::new(message.clone());
+        let messages = Arc::new(messages.to_vec());
         let mut cursor = None;
         loop {
             if cancel.is_cancelled() {
@@ -392,8 +406,9 @@ impl ChatEventLog {
             let log = Arc::clone(self);
             let workspace = workspace_id.clone();
             let conversation = conversation_id.clone();
-            let canonical = Arc::clone(&message);
+            let canonical = Arc::clone(&messages);
             let previous = cursor.take();
+            let read_cancel = cancel.clone();
             // 不在Tokio线程持有std mutex/同步文件I/O；一个批真实结束后才看取消/下一批。
             let step = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -402,6 +417,7 @@ impl ChatEventLog {
                     &conversation,
                     canonical.as_ref(),
                     previous,
+                    &read_cancel,
                 )
             })
             .await
@@ -435,8 +451,9 @@ impl ChatEventLog {
         &self,
         workspace_id: &str,
         conversation_id: &str,
-        message: &echo_agent::llm::types::Message,
+        messages: &[echo_agent::llm::types::Message],
         cursor: Option<NativeHistoryReadCursor>,
+        cancel: &echo_agent::agent::CancellationToken,
     ) -> Result<NativeHistoryReadStep, ChatEventLogError> {
         let stream = stream_id(workspace_id, Some(conversation_id), conversation_id)?;
         let mut cursor = if let Some(cursor) = cursor {
@@ -446,7 +463,7 @@ impl ChatEventLog {
             cursor
         } else {
             let Some(cached) = self.stream_journal(&stream, false)? else {
-                return Ok(NativeHistoryReadStep::Ready(Vec::new()));
+                return Ok(NativeHistoryReadStep::Ready(vec![Vec::new(); messages.len()]));
             };
             let (identity, head) = {
                 let guard = lock_cached_stream(&cached);
@@ -472,21 +489,35 @@ impl ChatEventLog {
         if authority.journal.journal_identity() != &cursor.journal_identity {
             return Err(ChatEventLogError::NativeHistoryReadChanged);
         }
-        let (through, _) = advance_native_publication_projection_through(authority, cursor.head)?;
-        if through < cursor.head {
-            drop(guard);
-            return Ok(NativeHistoryReadStep::Pending(cursor));
-        }
-        let events = match native_publications_for_message(authority, message, Some(cursor.head)) {
-            Ok(events) => events,
+        let (through, _) = match advance_native_publication_projection_through(authority, cursor.head) {
+            Ok(progress) => progress,
             Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. }) => {
-                // 同原generation出现了新pub投影，自动重定一次有限head，不能混头/换owner。
+                // 其它读者/retention已推进原覆盖：整批重定同generation的读点。
                 cursor.head = authority.journal.last_sequence();
                 drop(guard);
                 return Ok(NativeHistoryReadStep::Pending(cursor));
             }
             Err(error) => return Err(error),
         };
+        if through < cursor.head {
+            drop(guard);
+            return Ok(NativeHistoryReadStep::Pending(cursor));
+        }
+        let mut events = Vec::with_capacity(messages.len());
+        for message in messages {
+            if cancel.is_cancelled() { return Err(ChatEventLogError::NativeHistoryReadCancelled); }
+            if !native_history_message_requires_publications(message) { events.push(Vec::new()); continue; }
+            match native_publications_for_message(authority, message, Some(cursor.head)) {
+                Ok(originals) => events.push(originals),
+                Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. }) => {
+                    // 任一消息越过原读点时整批重取同generation，不能混合前后head。
+                    cursor.head = authority.journal.last_sequence();
+                    drop(guard);
+                    return Ok(NativeHistoryReadStep::Pending(cursor));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         if through == authority.journal.last_sequence() {
             self.prune_native_history_checkpointed(authority, &stream);
         }

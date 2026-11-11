@@ -28,6 +28,25 @@ describe('ExecutionProcessGroup', () => {
   });
 });
 
+it('summarizes only recovered activity rows and marks partial coverage', () => {
+  const complete = renderToStaticMarkup(
+    <ExecutionProcessGroup completed activityCount={6}>
+      <span>平铺详情</span>
+    </ExecutionProcessGroup>
+  );
+  expect(complete).toContain('执行过程 · 6 项活动');
+  expect(complete).not.toContain('平铺详情');
+  // 折叠摘要之外的容器不再追加左边线，展开后与运行期共用同一条左边界。
+  expect(complete).not.toContain('border-l');
+
+  const partial = renderToStaticMarkup(
+    <ExecutionProcessGroup completed activityCount={6} unrestored>
+      <span>平铺详情</span>
+    </ExecutionProcessGroup>
+  );
+  expect(partial).toContain('已恢复 6 项 · 部分记录未恢复');
+});
+
 it('uses neutral history knowledge instead of a completed success mark for unrestored tools', () => {
   const markup = renderToStaticMarkup(
     <ExecutionProcessGroup completed unrestored>

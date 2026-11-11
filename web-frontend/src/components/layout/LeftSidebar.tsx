@@ -38,7 +38,6 @@ import { workspaceLocationLabel, workspaceIsRemote } from '../../lib/workspacePr
 import { useToastStore } from '../../stores/toastStore';
 import { useWorkspaceViewStore } from '../../stores/workspaceViewStore';
 
-const MAX_RECENT_CONVERSATIONS = 5;
 const WORKSPACE_BATCH = 6;
 const RECENT_PER_WORKSPACE = 8;
 interface RecentTask {
@@ -103,7 +102,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
     current?.product_data_generation ?? GLOBAL_WORKSPACE_ID,
   ]);
   const [isSearching, setIsSearching] = useState(false);
-  const [showAllConvs, setShowAllConvs] = useState(false);
   const [renamingSideId, setRenamingSideId] = useState<string | null>(null);
   const [sideTitleDraft, setSideTitleDraft] = useState('');
   const [isRenamingSide, setIsRenamingSide] = useState(false);
@@ -379,7 +377,19 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
       )
         return;
       if (task.hasConversation !== false) {
-        const projected = await loadConversation(task.conversation.conversation_id);
+        const projected = await loadConversation(
+          task.conversation.conversation_id,
+          undefined,
+          false,
+          () => {
+            if (
+              useUiStore.getState().navigationEpoch === epoch &&
+              useConversationStore.getState().newConversationEpoch === draftEpoch
+            ) {
+              useWorkspaceViewStore.getState().openChat();
+            }
+          }
+        );
         if (!projected) return;
       }
       if (
@@ -471,7 +481,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
   }, [current?.id, current?.product_data_generation, searchQuery]);
 
   useEffect(() => {
-    setShowAllConvs(false);
     setRenamingSideId(null);
     setSideTitleDraft('');
   }, [current?.id]);
@@ -561,18 +570,25 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
       if (useUiStore.getState().navigationEpoch !== epoch) return;
       useWorkspaceViewStore.getState().openChat();
       setExpandedId(ws.id);
-      setShowAllConvs(false);
     } catch (err) {
       if (useUiStore.getState().navigationEpoch === epoch) reportWorkspaceSwitchFailure(ws, err);
     }
   };
 
   const handleSelectConv = async (convId: string) => {
-    if (convId === activeConvId) return;
     const epoch = useUiStore.getState().beginNavigation();
-    await loadConversation(convId);
-    if (useUiStore.getState().navigationEpoch === epoch)
+    if (useConversationStore.getState().retainCurrentSelection(convId)) {
       useWorkspaceViewStore.getState().openChat();
+      return;
+    }
+    let opened = false;
+    const openProjectedChat = () => {
+      if (useUiStore.getState().navigationEpoch !== epoch) return;
+      opened = true;
+      useWorkspaceViewStore.getState().openChat();
+    };
+    const loaded = await loadConversation(convId, undefined, false, openProjectedChat);
+    if (loaded && !opened) openProjectedChat();
   };
 
   const handleSearchResult = async (id: string, scope: string) => {
@@ -652,14 +668,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
   const filteredConversations = conversations.filter(
     (conversation) => !conversation.archived && !sideConversationIds.has(conversation.id)
   );
-  const visibleConvs = current
-    ? filteredConversations.slice(
-        0,
-        showAllConvs ? filteredConversations.length : MAX_RECENT_CONVERSATIONS
-      )
-    : [];
-  const hasMoreConvs =
-    current && !showAllConvs && filteredConversations.length > MAX_RECENT_CONVERSATIONS;
+  const visibleConvs = current ? filteredConversations : [];
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-sidebar)] text-[var(--text-secondary)]">
@@ -824,7 +833,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                   onClick={() => void openRecentTask(task)}
                   aria-label={`打开任务 ${task.conversation.title || '新任务'}，${task.workspaceName}`}
                   title={`${task.conversation.title || '新任务'} · ${task.workspaceName}`}
-                  className={`group flex min-h-8 w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--bg-sidebar-hover)] ${activeConvId === task.conversation.conversation_id && (current?.id ?? GLOBAL_WORKSPACE_ID) === task.workspaceId ? 'bg-[var(--bg-sidebar-active)] text-[var(--text-primary)]' : ''}`}
+                  className={`group flex min-h-8 w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--bg-sidebar-hover)] focus-visible:bg-[var(--bg-sidebar-hover)] ${activeConvId === task.conversation.conversation_id && (current?.id ?? GLOBAL_WORKSPACE_ID) === task.workspaceId ? 'font-medium text-[var(--text-primary)]' : ''}`}
                 >
                   <MessageSquare size={13} className="shrink-0 text-[var(--text-tertiary)]" />
                   <span className="min-w-0 flex-1">
@@ -905,10 +914,11 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                 role="button"
                 tabIndex={0}
                 aria-label={`打开工作空间 ${ws.name}`}
-                className={`group relative cursor-pointer rounded-md transition-colors
+                aria-current={isActive ? 'page' : undefined}
+                className={`group relative cursor-pointer rounded-md transition-colors hover:bg-[var(--bg-sidebar-hover)] focus-within:bg-[var(--bg-sidebar-hover)]
                   ${
                     isActive
-                      ? 'bg-[var(--bg-sidebar-active)] text-[var(--text-primary)]'
+                      ? 'font-medium text-[var(--text-primary)]'
                       : 'hover:bg-[var(--bg-sidebar-hover)]'
                   }`}
                 onClick={() => handleSwitch(ws)}
@@ -971,25 +981,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
 
               {/* Expanded conversations */}
               {isExpanded && (
-                <div className="ml-7 border-l border-[var(--border-primary)] pb-1 pl-2">
-                  <div className="mb-1 flex items-center justify-between px-2 py-1">
-                    <span className="text-xs font-medium text-[var(--text-tertiary)]">
-                      最近会话
-                    </span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openSettings();
-                        setActiveSettingsTab('archives');
-                      }}
-                      className="flex items-center gap-1 rounded-md px-1.5 py-1 text-xs text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      title="管理已归档会话"
-                    >
-                      <Archive size={11} />
-                      管理归档
-                    </button>
-                  </div>
+                <div className="ml-7 pb-1">
                   {isConvLoading && visibleConvs.length === 0 && (
                     <div className="flex items-center gap-2 py-2 px-1">
                       <Loader2 size={12} className="animate-spin text-[var(--text-tertiary)]" />
@@ -1010,10 +1002,11 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                     return (
                       <div key={conv.id}>
                         <div
-                          className={`group relative rounded-md text-[13px] transition-colors
+                          aria-current={activeConvId === conv.id ? 'page' : undefined}
+                          className={`group relative rounded-md text-[13px] transition-colors hover:bg-[var(--bg-hover)] focus-within:bg-[var(--bg-hover)]
                             ${
                               activeConvId === conv.id
-                                ? 'bg-[var(--bg-sidebar-active)] font-medium text-[var(--text-primary)]'
+                                ? 'font-medium text-[var(--text-primary)]'
                                 : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                             }`}
                         >
@@ -1060,9 +1053,9 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                           return (
                             <div
                               key={child.conversation_id}
-                              className={`group relative ml-3 rounded-md border-l border-[var(--border-secondary)] pl-1 text-xs transition-colors ${
+                              className={`group relative ml-3 rounded-md border-l border-[var(--border-secondary)] pl-1 text-xs transition-colors hover:bg-[var(--bg-hover)] focus-within:bg-[var(--bg-hover)] ${
                                 activeConvId === child.conversation_id
-                                  ? 'bg-[var(--bg-sidebar-active)] font-medium text-[var(--text-primary)]'
+                                  ? 'font-medium text-[var(--text-primary)]'
                                   : 'text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                               }`}
                             >
@@ -1183,21 +1176,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                       </div>
                     );
                   })}
-
-                  {hasMoreConvs && (
-                    <div className="mt-1 text-center">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setShowAllConvs(true);
-                        }}
-                        className="text-xs text-[var(--accent)] cursor-pointer hover:underline"
-                      >
-                        查看更多 ({filteredConversations.length - MAX_RECENT_CONVERSATIONS})...
-                      </button>
-                    </div>
-                  )}
                 </div>
               )}
             </div>

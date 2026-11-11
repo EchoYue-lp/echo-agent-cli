@@ -3,7 +3,11 @@ import { useMemo, useState, memo } from 'react';
 import { transcriptToolExecution, type ChatMessage } from '../../types/api';
 import { Copy, Check, RefreshCw, GitFork, Pencil, X, ArrowUp, File, Download } from 'lucide-react';
 import MarkdownContent from '../common/MarkdownContent';
-import { NativeMessageTimeline, nativeTimelineItems } from './NativeMessageTimeline';
+import {
+  NativeMessageTimeline,
+  messageActivityCount,
+  nativeTimelineItems,
+} from './NativeMessageTimeline';
 import { ParallelExecutionBlock, visibleSubagentRuns } from './ParallelExecutionBlock';
 import { ToolExecutionGroup } from './ToolExecutionGroup';
 import { ExecutionProcessGroup } from './ExecutionProcessGroup';
@@ -255,6 +259,7 @@ export const MessageBubble = memo(function MessageBubble({
             <ToolExecutionGroup
               toolIds={message.transcriptTools?.map((record) => record.id) ?? []}
               transcriptTools={message.transcriptTools}
+              detailsOnly
             />
           </div>
           {message.content && (
@@ -401,7 +406,7 @@ export const MessageBubble = memo(function MessageBubble({
                 </div>
               </div>
             ) : (
-              <div className="rounded-lg bg-[var(--bg-user-bubble)] px-3 py-1.5 text-sm leading-normal text-[var(--text-primary)]">
+              <div className="chat-message-body rounded-lg bg-[var(--bg-user-bubble)] px-3 py-1.5 text-[var(--text-primary)]">
                 <div className="whitespace-pre-wrap break-words">{message.content}</div>
               </div>
             )}
@@ -430,7 +435,7 @@ export const MessageBubble = memo(function MessageBubble({
               (hasNativeTimeline && (hasVisibleNativeContent || visibleRuns.length > 0) ? (
                 <ExecutionProcessGroup
                   completed={Boolean(message.finalAnswerConfirmed && hasBody)}
-                  statusLabel="最终结果已发布"
+                  activityCount={messageActivityCount(message)}
                   unrestored={hasUnrestoredTranscript}
                   toolFailureCount={toolFailureCount}
                 >
@@ -440,6 +445,10 @@ export const MessageBubble = memo(function MessageBubble({
               ) : !hasNativeTimeline && hasExecutionProcess ? (
                 <ExecutionProcessGroup
                   completed={processCompleted}
+                  activityCount={executionItems.reduce(
+                    (total, item) => total + item.toolIds.length,
+                    0
+                  )}
                   unrestored={hasUnrestoredTranscript}
                   toolFailureCount={toolFailureCount}
                 >
@@ -451,6 +460,7 @@ export const MessageBubble = memo(function MessageBubble({
                           key={`tools-${i}`}
                           toolIds={item.toolIds}
                           transcriptTools={message.transcriptTools}
+                          detailsOnly
                         />
                       );
                     })}

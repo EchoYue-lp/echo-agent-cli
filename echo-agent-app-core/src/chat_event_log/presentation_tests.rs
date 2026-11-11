@@ -612,3 +612,341 @@ async fn standard_chart_result_projection_requires_declared_public_data_and_exac
     }
     Ok(())
 }
+
+#[test]
+fn plan_revision_projection_keeps_exact_committed_revision_and_count() -> Result<(), String> {
+    use crate::tasks::task_runtime::executor::ExecEventScope;
+    let exec = ExecEvent::run(
+        "workspace",
+        "conversation",
+        "run-1",
+        RuntimeEventKind::PlanRevisionCommitted,
+        serde_json::json!({"revision": 2, "task_count": 6}),
+    );
+    let envelope = ChatEventEnvelope {
+        schema_version: super::CHAT_EVENT_SCHEMA_VERSION,
+        event_id: "revision-event".into(),
+        content_hash: "controlled-hash".into(),
+        sequence: 7,
+        stream_id: "main-stream".into(),
+        workspace_id: "workspace".into(),
+        conversation_id: Some("conversation".into()),
+        root_turn_id: "turn".into(),
+        turn_id: "turn".into(),
+        message_id: "turn".into(),
+        timestamp: Utc::now(),
+        payload: ChatDriverEvent::Execution(Box::new(exec)),
+    };
+    let record = presentation_record(&envelope, &[]).ok_or("task revision record missing")?;
+    assert_eq!(record.cursor.sequence, 7);
+    assert_eq!(record.scope.message_id, "turn");
+    match record.payload {
+        NativePresentationPayload::TaskRevision { event } => {
+            assert_eq!(event.scope, ExecEventScope::Run);
+            assert_eq!(event.event, RuntimeEventKind::PlanRevisionCommitted);
+            assert_eq!(event.payload["revision"], 2);
+            assert_eq!(event.payload["task_count"], 6);
+            assert_eq!(event.run_id, "run-1");
+        }
+        _ => return Err("expected task revision payload".to_string()),
+    }
+    Ok(())
+}
+
+#[test]
+fn task_revision_projection_ignores_unrelated_run_events() -> Result<(), String> {
+    let exec = ExecEvent::run(
+        "workspace",
+        "conversation",
+        "run-1",
+        RuntimeEventKind::RunStarted,
+        serde_json::json!({}),
+    );
+    let envelope = ChatEventEnvelope {
+        schema_version: super::CHAT_EVENT_SCHEMA_VERSION,
+        event_id: "unrelated-event".into(),
+        content_hash: "controlled-hash".into(),
+        sequence: 8,
+        stream_id: "main-stream".into(),
+        workspace_id: "workspace".into(),
+        conversation_id: Some("conversation".into()),
+        root_turn_id: "turn".into(),
+        turn_id: "turn".into(),
+        message_id: "turn".into(),
+        timestamp: Utc::now(),
+        payload: ChatDriverEvent::Execution(Box::new(exec)),
+    };
+    assert!(presentation_record(&envelope, &[]).is_none());
+    Ok(())
+}
+
+#[test]
+fn question_projection_keeps_identity_and_bounds_prompt() -> Result<(), String> {
+    use crate::hitl::{HitlRequestIdentity, HitlRequestKind, HitlRequestScope};
+    let identity = HitlRequestIdentity {
+        request_id: "req-1".into(),
+        response_target: "target-1".into(),
+        scope: HitlRequestScope {
+            workspace_id: Some("workspace".into()),
+            conversation_id: Some("conversation".into()),
+            ..Default::default()
+        },
+        kind: HitlRequestKind::Input,
+    };
+    let envelope = ChatEventEnvelope {
+        schema_version: super::CHAT_EVENT_SCHEMA_VERSION,
+        event_id: "question-event".into(),
+        content_hash: "controlled-hash".into(),
+        sequence: 9,
+        stream_id: "main-stream".into(),
+        workspace_id: "workspace".into(),
+        conversation_id: Some("conversation".into()),
+        root_turn_id: "turn".into(),
+        turn_id: "turn".into(),
+        message_id: "turn".into(),
+        timestamp: Utc::now(),
+        payload: ChatDriverEvent::InputRequest {
+            request_id: "req-1".into(),
+            identity: Some(identity.clone()),
+            prompt: "问题".repeat(400),
+        },
+    };
+    let record = presentation_record(&envelope, &[]).ok_or("question record missing")?;
+    match record.payload {
+        NativePresentationPayload::QuestionRequest {
+            request_id,
+            identity: recorded,
+            prompt,
+        } => {
+            assert_eq!(request_id, "req-1");
+            assert_eq!(recorded, identity);
+            assert_eq!(prompt.chars().count(), QUESTION_PROMPT_CHARS + 1);
+            assert!(prompt.ends_with('…'));
+            // 私有 context 与答复正文不进入展示补充。
+            assert!(!prompt.contains("context"));
+        }
+        _ => return Err("expected question request payload".to_string()),
+    }
+    Ok(())
+}
+
+#[test]
+fn question_release_projection_only_records_request_end() -> Result<(), String> {
+    use crate::hitl::{HitlRequestIdentity, HitlRequestKind, HitlRequestScope};
+    let identity = HitlRequestIdentity {
+        request_id: "req-2".into(),
+        response_target: "target-2".into(),
+        scope: HitlRequestScope {
+            workspace_id: Some("workspace".into()),
+            conversation_id: Some("conversation".into()),
+            ..Default::default()
+        },
+        kind: HitlRequestKind::Approval,
+    };
+    let envelope = ChatEventEnvelope {
+        schema_version: super::CHAT_EVENT_SCHEMA_VERSION,
+        event_id: "question-released-event".into(),
+        content_hash: "controlled-hash".into(),
+        sequence: 10,
+        stream_id: "main-stream".into(),
+        workspace_id: "workspace".into(),
+        conversation_id: Some("conversation".into()),
+        root_turn_id: "turn".into(),
+        turn_id: "turn".into(),
+        message_id: "turn".into(),
+        timestamp: Utc::now(),
+        payload: ChatDriverEvent::HitlRequestReleased {
+            identity: identity.clone(),
+        },
+    };
+    let record = presentation_record(&envelope, &[]).ok_or("release record missing")?;
+    match record.payload {
+        NativePresentationPayload::QuestionReleased { identity: recorded } => {
+            assert_eq!(recorded, identity);
+        }
+        _ => return Err("expected question released payload".to_string()),
+    }
+    Ok(())
+}
+
+#[test]
+fn old_presentation_checkpoint_rebuilds_new_activity_kinds_from_retained_journal()
+-> Result<(), String> {
+    let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let root = temp.path().join("activity-upgrade");
+    let retention = ChatEventRetention::default();
+    let log = ChatEventLog::open(&root, retention).map_err(|error| error.to_string())?;
+    append(
+        &log,
+        1,
+        AgentEvent::AssistantMessage {
+            block: block("body", AssistantPhase::Commentary, "原始正文"),
+        },
+    )?;
+    log.append(
+        "workspace",
+        Some("conversation"),
+        "turn",
+        ChatDriverEvent::Execution(Box::new(ExecEvent::run(
+            "workspace",
+            "conversation",
+            "run",
+            RuntimeEventKind::PlanRevisionCommitted,
+            serde_json::json!({"revision": 2, "task_count": 6}),
+        ))),
+    )
+    .map_err(|error| error.to_string())?;
+    let live = read(&log)?;
+    assert!(live.records.iter().any(|record| matches!(
+        record.payload,
+        NativePresentationPayload::TaskRevision { .. }
+    )));
+    let selected =
+        stream_id("workspace", Some("conversation"), "turn").map_err(|error| error.to_string())?;
+    let directory = log.stream_dir(&selected).join(NATIVE_HISTORY_DIRECTORY);
+    // 模拟旧版已经追平head但尚不认识任务/提问的真实耐久派生缓存。
+    let coverage = FileCheckpointStore::<serde_json::Value>::open(directory.join("coverage.json"));
+    let mut frame = coverage
+        .load()
+        .map_err(|error| error.to_string())?
+        .ok_or("coverage missing")?;
+    frame
+        .state
+        .get_mut("presentation")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("presentation coverage missing")?
+        .remove("projection_version");
+    coverage
+        .save(&frame.journal_identity, &frame.state, frame.sequence)
+        .map_err(|error| error.to_string())?;
+    let checkpoint = FileCheckpointStore::<serde_json::Value>::open(directory.join(format!(
+        "{}.json",
+        presentation_key(&selected, "turn").map_err(|error| error.to_string())?
+    )));
+    let mut frame = checkpoint
+        .load()
+        .map_err(|error| error.to_string())?
+        .ok_or("presentation missing")?;
+    frame.state["records"] = serde_json::json!([]);
+    checkpoint
+        .save(&frame.journal_identity, &frame.state, frame.sequence)
+        .map_err(|error| error.to_string())?;
+    drop(log);
+    let cold = ChatEventLog::open(&root, retention).map_err(|error| error.to_string())?;
+    let restored = read(&cold)?;
+    assert_eq!(
+        restored
+            .records
+            .iter()
+            .filter(|record| matches!(
+                record.payload,
+                NativePresentationPayload::TaskRevision { .. }
+            ))
+            .count(),
+        1
+    );
+    assert!(restored.prefix_complete);
+    Ok(())
+}
+
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+async fn native_presentation_batch_loads_each_root_once_and_keeps_missing_source_unavailable()
+-> Result<(), String> {
+    let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let log = Arc::new(
+        ChatEventLog::open(temp.path(), ChatEventRetention::default())
+            .map_err(|error| error.to_string())?,
+    );
+    let mut sources = Vec::new();
+    for root in 0..3 {
+        let turn = format!("turn-{root}");
+        for execution in 0..2 {
+            let execution_id = format!("execution-{root}-{execution}");
+            let identity = EventIdentity::new(format!("stream-{root}-{execution}"), &turn)
+                .and_then(|value| value.with_conversation_id("conversation"))
+                .and_then(|value| value.with_message_id(&turn))
+                .and_then(|value| value.with_execution_id(&execution_id))
+                .map_err(|error| error.to_string())?;
+            let event = EventEnvelope::new(
+                &identity,
+                1,
+                None,
+                AgentEvent::ToolCall {
+                    call_id: format!("call-{root}-{execution}"),
+                    invocation: ToolInvocation {
+                        requested_name: "read_file".into(),
+                        requested_args: serde_json::json!({}),
+                        name: "read_file".into(),
+                        args: serde_json::json!({}),
+                        rewrites: Vec::new(),
+                    },
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            log.append(
+                "workspace",
+                Some("conversation"),
+                &turn,
+                ChatDriverEvent::Agent(Box::new(event)),
+            )
+            .map_err(|error| error.to_string())?;
+            sources.push(NativeTurnSource {
+                workspace_id: "workspace".into(),
+                conversation_id: "conversation".into(),
+                root_turn_id: turn.clone(),
+                turn_id: turn.clone(),
+                execution_id,
+            });
+        }
+    }
+    let cancel = echo_agent::agent::CancellationToken::new();
+    log.native_presentations_batch_async("workspace", "conversation", &sources, &cancel)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut missing = sources.first().cloned().ok_or("source fixture missing")?;
+    missing.execution_id = "missing-original-witness".into();
+    sources.push(missing);
+    let observer = native_history_perf_io::Observation::begin(temp.path().to_path_buf())?;
+    let values = log
+        .native_presentations_batch_async("workspace", "conversation", &sources, &cancel)
+        .await
+        .map_err(|error| error.to_string())?;
+    let counts = observer.finish()?;
+    assert_eq!(values.len(), 7);
+    for value in values.iter().take(6) {
+        let value = value.as_ref().map_err(|error| error.to_string())?;
+        assert!(value.prefix_complete);
+        assert_eq!(
+            value.records.len(),
+            2,
+            "same root retains both original executions"
+        );
+    }
+    assert!(matches!(
+        values.last(),
+        Some(Err(ChatEventLogError::NativeHistoryGap { .. }))
+    ));
+    for operation in ["journal_sync", "coverage_load", "coverage_save"] {
+        assert_eq!(
+            counts.get(operation).ok_or("missing I/O count")?.attempted,
+            1,
+            "{operation}"
+        );
+    }
+    assert_eq!(
+        counts
+            .get("presentation_load")
+            .ok_or("missing root count")?
+            .attempted,
+        3
+    );
+    assert_eq!(
+        counts
+            .get("anchor_load")
+            .ok_or("missing witness count")?
+            .attempted,
+        7
+    );
+    Ok(())
+}

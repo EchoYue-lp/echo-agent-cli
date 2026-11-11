@@ -36,6 +36,7 @@ import type {
 let listGeneration = 0;
 let loadGeneration = 0;
 let loadingConversationId: string | null = null;
+const allowProjection = () => true;
 
 /**
  * 把当前读取范围与完整性交给子智能体投影。
@@ -110,6 +111,7 @@ interface ConversationState {
   newConversationEpoch: number;
   /** Whether we're loading a conversation */
   isLoading: boolean;
+  loadingId: string | null;
 
   /** Initialize: load from backend */
   init: (workspaceId: string) => Promise<void>;
@@ -121,7 +123,14 @@ interface ConversationState {
     onCreated?: (address: ViewAddress) => void
   ) => Promise<ViewAddress | null>;
   /** 仅本次已投影 transcript 时返回 true；包含上下文恢复失败后的只读历史。 */
-  loadConversation: (id: string, canProject?: () => boolean) => Promise<boolean>;
+  loadConversation: (
+    id: string,
+    canProject?: () => boolean,
+    deferProjectionUntilRestored?: boolean,
+    onProjected?: () => void
+  ) => Promise<boolean>;
+  /** 保留已经显示的会话，撤销另一条尚未投影的选择；自身恢复仍保持加载。 */
+  retainCurrentSelection: (id: string) => boolean;
   /** Branch the canonical transcript immediately before one user turn. */
   branchCurrent: (userTurnIndex: number) => Promise<{ id: string; targetContent: string }>;
   /** Copy through a completed reply, refresh the list, and open the ordinary fork. */
@@ -493,6 +502,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   activeId: null,
   newConversationEpoch: 0,
   isLoading: false,
+  loadingId: null,
 
   init: async (workspaceId: string) => {
     const generation = listGeneration + 1;
@@ -658,14 +668,33 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     return savedAddress;
   },
 
-  loadConversation: async (id: string, canProject = () => true) => {
+  retainCurrentSelection: (id: string) => {
+    const state = get();
+    if (state.activeId !== id) return false;
+    if (state.loadingId === id) return true;
+    // 原恢复已被其它选择打断，或此前恢复失败：沿正常 load 重试，不能把只读正文当成可发送现场。
+    if (useChatStore.getState().isHistoryView) return false;
+    if (state.loadingId !== null) {
+      loadGeneration += 1;
+      loadingConversationId = null;
+      set({ isLoading: false, loadingId: null });
+    }
+    return true;
+  },
+
+  loadConversation: async (
+    id: string,
+    canProject = allowProjection,
+    deferProjectionUntilRestored = canProject !== allowProjection,
+    onProjected?: () => void
+  ) => {
     const workspaceId = get().workspaceId;
     const generation = loadGeneration + 1;
     loadGeneration = generation;
     loadingConversationId = id;
     // Keep the current view and its live projection until the requested record
     // has loaded successfully. A parse error must not erase the prior view.
-    set({ isLoading: true });
+    set({ isLoading: true, loadingId: id });
 
     try {
       const [record, tools] = await Promise.all([
@@ -674,18 +703,22 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       ]);
       if (generation !== loadGeneration || get().workspaceId !== workspaceId || !canProject())
         return false;
-      // Restore agent context on the backend so conversation can continue.
-      let restoreReady = true;
-      try {
-        await conversationApi.restore(workspaceId, id);
-      } catch (e) {
-        if (generation !== loadGeneration || get().workspaceId !== workspaceId || !canProject())
+      // 普通历史读取先投影已验证正文；上下文恢复不再阻塞首屏。
+      // Fork/支线接纳仍可显式要求恢复后才替换来源视图。
+      const restoreContext = async () => {
+        try {
+          await conversationApi.restore(workspaceId, id);
+          return true;
+        } catch (error) {
+          if (generation === loadGeneration && get().workspaceId === workspaceId && canProject()) {
+            console.error('Failed to restore agent context:', error);
+            useToastStore.getState().addToast('error', '会话上下文恢复失败，已切换为只读历史视图');
+          }
           return false;
-        restoreReady = false;
-        console.error('Failed to restore agent context:', e);
-        useToastStore.getState().addToast('error', '会话上下文恢复失败，已切换为只读历史视图');
-        useChatStore.getState().setHistoryView(true);
-      }
+        }
+      };
+      let restoreReady = false;
+      if (deferProjectionUntilRestored) restoreReady = await restoreContext();
       if (generation !== loadGeneration || get().workspaceId !== workspaceId || !canProject())
         return false;
       // Keep the source projection until hydration and navigation admission
@@ -788,25 +821,39 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
 
       set((state) => ({
         activeId: id,
-        isLoading: false,
+        isLoading: !deferProjectionUntilRestored,
+        loadingId: deferProjectionUntilRestored ? null : id,
         sideConversations: state.sideConversations.map((entry) =>
           entry.conversation_id === id ? { ...entry, unread_count: 0 } : entry
         ),
       }));
+      // 来源已经接纳时通知导航；原restore的耗时不能继续挡住工作台→聊天切换。
+      try {
+        onProjected?.();
+      } catch (error) {
+        console.warn('历史投影导航观察失败', error);
+      }
+      if (!deferProjectionUntilRestored) {
+        restoreReady = await restoreContext();
+        if (generation !== loadGeneration || get().workspaceId !== workspaceId || !canProject())
+          return false;
+        chatStore.setHistoryView(!restoreReady);
+        set({ isLoading: false, loadingId: null });
+      }
       loadingConversationId = null;
       return true;
     } catch (e) {
       console.error('Failed to load conversation:', e);
       if (generation === loadGeneration && get().workspaceId === workspaceId && canProject()) {
         loadingConversationId = null;
-        set({ isLoading: false });
+        set({ isLoading: false, loadingId: null });
         useToastStore.getState().addToast('error', '无法加载会话或工具历史；原始记录保留，请重试');
       }
       return false;
     } finally {
       if (generation === loadGeneration && get().workspaceId === workspaceId && !canProject()) {
         loadingConversationId = null;
-        set({ isLoading: false });
+        set({ isLoading: false, loadingId: null });
       }
     }
   },
@@ -937,7 +984,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           },
           productDataScope(useWorkspaceStore.getState().current)
         );
-      await get().loadConversation(receipt.id, canProject);
+      await get().loadConversation(receipt.id, canProject, true);
       const opened =
         canProject() && get().activeId === receipt.id && get().workspaceId === receipt.workspace_id;
       return {
@@ -1011,7 +1058,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     const selectionGeneration = loadGeneration + 1;
     const opened = await get().loadConversation(
       childId,
-      () => ownsSource() && loadGeneration === selectionGeneration
+      () => ownsSource() && loadGeneration === selectionGeneration,
+      true
     );
     if (
       !opened ||
@@ -1112,7 +1160,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     if (removesConversation(get().activeId) || removesConversation(loadingConversationId)) {
       loadGeneration += 1;
       loadingConversationId = null;
-      set({ isLoading: false });
+      set({ isLoading: false, loadingId: null });
     }
     try {
       const receipt = await conversationApi.delete(get().workspaceId, id);
@@ -1214,7 +1262,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     const generation = loadGeneration;
     const { workspaceId, activeId, newConversationEpoch } = get();
     loadingConversationId = null;
-    set({ isLoading: false });
+    set({ isLoading: false, loadingId: null });
     try {
       if (activeId) await sessionApi.reset(workspaceId, activeId);
     } catch (e) {

@@ -3,7 +3,8 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen, fireEvent, act, waitFor } from '@testing-library/react';
 import { toolExecutionIdsForOwner, useToolExecutionStore } from '../../stores/toolExecutionStore';
 import type { ToolExecution, TranscriptToolRecord } from '../../types/api';
-import { InlineToolCall, toolSummaryText } from './InlineToolCall';
+import { InlineToolCall } from './InlineToolCall';
+import { formatToolSummary } from '../../lib/activityPresentation';
 
 const detailApi = vi.hoisted(() => ({ detail: vi.fn(), readOutput: vi.fn() }));
 vi.mock('../../api/endpoints', () => ({ toolExecutionApi: detailApi }));
@@ -18,6 +19,7 @@ function summary(overrides: Partial<ToolExecution> = {}): ToolExecution {
     run_id: 'run-1',
     name: 'shell',
     args_preview: '{"command":"printf hello"}',
+    display_detail: 'printf hello',
     status: 'succeeded',
     started_at: 1_000,
     finished_at: 2_000,
@@ -37,8 +39,8 @@ describe('InlineToolCall', () => {
     const tool = useToolExecutionStore.getState().tools['detail-1'];
 
     expect(tool).toEqual(summary());
-    expect(toolSummaryText(tool?.name ?? '', tool?.args_preview ?? '')).toBe(
-      'shell · {"command":"printf hello"}'
+    expect(formatToolSummary(tool?.name ?? '', tool?.display_detail, tool?.args_preview)).toBe(
+      '运行命令 · printf hello'
     );
   });
 
@@ -95,11 +97,11 @@ describe('InlineToolCall canonical transcript display', () => {
 
   it('expands original records without inventing an execution status or duration', () => {
     render(<InlineToolCall toolId={transcript.id} transcript={transcript} />);
-    fireEvent.click(screen.getByRole('button', { name: /shell.*状态未恢复/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行命令.*状态未恢复/ }));
     expect(screen.getByText('原始请求参数')).toBeDefined();
     expect(screen.getByText(transcript.requestedArguments ?? '')).toBeDefined();
     expect(screen.getByText(transcript.recordedOutput ?? '')).toBeDefined();
-    expect(screen.queryByText('failed', { exact: true })).toBeNull();
+    expect(screen.queryByText('失败', { exact: true })).toBeNull();
     expect(screen.queryByText(/\d+\.\d+s/)).toBeNull();
   });
 
@@ -112,13 +114,13 @@ describe('InlineToolCall canonical transcript display', () => {
     });
     useToolExecutionStore.getState().ingest(running);
     render(<InlineToolCall toolId={transcript.id} transcript={transcript} />);
-    expect(screen.getByText('running', { exact: true })).toBeDefined();
+    expect(screen.getByText('执行中', { exact: true })).toBeDefined();
     act(() =>
       useToolExecutionStore
         .getState()
         .ingest({ ...running, status: 'cancelled', finished_at: 3000, duration_ms: 2000 })
     );
-    expect(screen.getByText('cancelled', { exact: true })).toBeDefined();
+    expect(screen.getByText('已取消', { exact: true })).toBeDefined();
     expect(screen.queryByText('状态未恢复', { exact: true })).toBeNull();
     expect(useToolExecutionStore.getState().tools['detail-1']?.status).toBe('cancelled');
   });
@@ -129,7 +131,7 @@ describe('InlineToolCall canonical transcript display', () => {
       .ingest(summary({ id: transcript.id, owner: { kind: 'chat', message_id: 'wrong-owner' } }));
     render(<InlineToolCall toolId={transcript.id} transcript={transcript} />);
     expect(screen.getByText('状态未恢复', { exact: true })).toBeDefined();
-    expect(screen.queryByText('success', { exact: true })).toBeNull();
+    expect(screen.queryByText('已完成', { exact: true })).toBeNull();
   });
 });
 
@@ -149,7 +151,7 @@ it('hides an already loaded detail when the original owner/call identity later b
   });
   useToolExecutionStore.getState().ingest(summary());
   render(<InlineToolCall toolId={transcript.id} transcript={transcript} />);
-  fireEvent.click(screen.getByRole('button', { name: /shell.*success/ }));
+  fireEvent.click(screen.getByRole('button', { name: /运行命令.*已完成/ }));
   await screen.findByText('精确来源的详情正文');
   act(() =>
     useToolExecutionStore
@@ -191,7 +193,7 @@ describe('InlineToolCall bound detail request isolation', () => {
     );
     useToolExecutionStore.getState().replaceAll([detailSummary('detail-A')]);
     render(<InlineToolCall toolId={transcript.id} transcript={transcript} />);
-    fireEvent.click(screen.getByRole('button', { name: /shell.*success/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行命令.*已完成/ }));
     await screen.findByText('A已加载详情');
     act(() => useToolExecutionStore.getState().replaceAll([detailSummary('detail-B')]));
     await screen.findByText('B新详情');
@@ -216,7 +218,7 @@ describe('InlineToolCall bound detail request isolation', () => {
       );
       useToolExecutionStore.getState().replaceAll([detailSummary('detail-A')]);
       render(<InlineToolCall toolId={transcript.id} transcript={transcript} />);
-      fireEvent.click(screen.getByRole('button', { name: /shell.*success/ }));
+      fireEvent.click(screen.getByRole('button', { name: /运行命令.*已完成/ }));
       await waitFor(() => expect(detailApi.detail).toHaveBeenCalledTimes(1));
       act(() => useToolExecutionStore.getState().replaceAll([]));
       expect(screen.getByText('状态未恢复', { exact: true })).toBeDefined();
@@ -239,7 +241,7 @@ describe('InlineToolCall bound detail request isolation', () => {
     detailApi.detail.mockResolvedValue(testManifest('detail-B'));
     detailApi.readOutput.mockResolvedValue(testPage('从未知恢复B'));
     render(<InlineToolCall toolId={transcript.id} transcript={transcript} />);
-    fireEvent.click(screen.getByRole('button', { name: /shell.*状态未恢复/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行命令.*状态未恢复/ }));
     expect(detailApi.detail).not.toHaveBeenCalled();
     act(() => useToolExecutionStore.getState().replaceAll([detailSummary('detail-B')]));
     await screen.findByText('从未知恢复B');
@@ -252,7 +254,7 @@ describe('InlineToolCall bound detail request isolation', () => {
       .mockResolvedValueOnce(testPage('owner-B详情'));
     useToolExecutionStore.getState().replaceAll([detailSummary('same-detail')]);
     const { rerender } = render(<InlineToolCall toolId={transcript.id} transcript={transcript} />);
-    fireEvent.click(screen.getByRole('button', { name: /shell.*success/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行命令.*已完成/ }));
     await screen.findByText('owner-A详情');
     act(() =>
       useToolExecutionStore.getState().replaceAll([
@@ -293,7 +295,7 @@ it.each(['resolve', 'reject'] as const)(
     );
     useToolExecutionStore.getState().replaceAll([detailSummary('detail-A')]);
     render(<InlineToolCall toolId={transcript.id} transcript={transcript} />);
-    fireEvent.click(screen.getByRole('button', { name: /shell.*success/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行命令.*已完成/ }));
     await waitFor(() => expect(detailApi.detail).toHaveBeenCalledTimes(1));
     act(() => useToolExecutionStore.getState().replaceAll([detailSummary('detail-B')]));
     await waitFor(() => expect(detailApi.detail).toHaveBeenCalledTimes(2));
@@ -319,7 +321,7 @@ it('retries only the current bound detail after a real current request failure',
   detailApi.readOutput.mockResolvedValue(testPage('B重试成功详情'));
   useToolExecutionStore.getState().replaceAll([detailSummary('detail-B')]);
   render(<InlineToolCall toolId={transcript.id} transcript={transcript} />);
-  fireEvent.click(screen.getByRole('button', { name: /shell.*success/ }));
+  fireEvent.click(screen.getByRole('button', { name: /运行命令.*已完成/ }));
   await screen.findByText('当前详情读取失败');
   expect(detailApi.detail).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole('button', { name: '重试加载' }));
@@ -327,4 +329,36 @@ it('retries only the current bound detail after a real current request failure',
   expect(screen.queryByText('当前详情读取失败')).toBeNull();
   expect(detailApi.detail).toHaveBeenCalledTimes(2);
   expect(detailApi.detail).toHaveBeenLastCalledWith('workspace-1', 'detail-B');
+});
+
+it('does not invent elapsed time for a terminal history lacking both duration and finish time', () => {
+  useToolExecutionStore.getState().ingest(summary({ duration_ms: null, finished_at: null }));
+  render(<InlineToolCall toolId="detail-1" />);
+  expect(screen.getByText('已完成', { exact: true })).toBeTruthy();
+  expect(screen.queryByText(/^\d+\.\d+s$/)).toBeNull();
+  cleanup();
+});
+
+it('refreshes only a running observation and then uses the stored terminal duration', () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(2000);
+  try {
+    const tool = summary({ status: 'running', duration_ms: null, finished_at: null });
+    useToolExecutionStore.getState().replaceAll([tool]);
+    render(<InlineToolCall toolId="detail-1" />);
+    expect(screen.getByText('1.0s')).toBeTruthy();
+    act(() => vi.advanceTimersByTime(500));
+    expect(screen.getByText('1.5s')).toBeTruthy();
+    act(() =>
+      useToolExecutionStore
+        .getState()
+        .ingest({ ...tool, status: 'succeeded', finished_at: 3000, duration_ms: 2000 })
+    );
+    expect(screen.getByText('2.0s')).toBeTruthy();
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByText('2.0s')).toBeTruthy();
+  } finally {
+    cleanup();
+    vi.useRealTimers();
+  }
 });

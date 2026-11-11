@@ -163,10 +163,9 @@ describe('聊天正文与空消息投影', () => {
       />
     );
     fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
-    expect(screen.getByText(/1 个失败$/)).toBeDefined();
-    fireEvent.click(screen.getByRole('button', { name: '展开工具执行过程' }));
-    expect(screen.getByText('read_file')).toBeDefined();
-    expect(screen.getByText('failed', { exact: true })).toBeDefined();
+    expect(screen.queryByRole('button', { name: '展开工具执行过程' })).toBeNull();
+    expect(screen.getByText('读取文件 · 只读工具')).toBeDefined();
+    expect(screen.getByText('失败', { exact: true })).toBeDefined();
   });
 
   it('原生Reasoning始终从typed块显示，不需要旧字符串思考投影', () => {
@@ -195,7 +194,7 @@ describe('聊天正文与空消息投影', () => {
     );
     expect(screen.queryByRole('button', { name: '展开历史执行说明' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '展开思考' }));
-    expect(screen.getByText('原生推理摘要')).toBeDefined();
+    expect(screen.getAllByText('原生推理摘要')).toHaveLength(2);
   });
 
   it('只有关联 Subagent 时保留其执行详情', () => {
@@ -214,7 +213,7 @@ describe('聊天正文与空消息投影', () => {
     });
     render(<MessageBubble message={emptyReply} />);
     fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
-    expect(screen.getByRole('button', { name: /Subagent.*reviewer.*失败/ })).toBeDefined();
+    expect(screen.getByRole('button', { name: /子智能体.*reviewer.*失败/ })).toBeDefined();
     fireEvent.click(screen.getByRole('button', { name: '展开结果摘要' }));
     expect(screen.getByText('真实 Subagent 失败原因')).toBeDefined();
   });
@@ -247,7 +246,7 @@ describe('聊天正文与空消息投影', () => {
       />
     );
     fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
-    expect(screen.getByText('1 个工具 · 1 个状态未恢复')).toBeDefined();
+    expect(screen.getByText(/工具记录.*详情未恢复/)).toBeDefined();
   });
 
   it('无正文的内部消息标记保留，普通空行不冒充内部消息', () => {
@@ -291,7 +290,7 @@ describe('聊天正文与空消息投影', () => {
     });
     render(<MessageBubble message={{ ...emptyReply, isStreaming: true }} />);
     expect(screen.queryByRole('button', { name: '展开执行过程' })).toBeNull();
-    expect(screen.getByRole('button', { name: /Subagent.*reviewer/ })).toBeDefined();
+    expect(screen.getByRole('button', { name: /子智能体.*reviewer/ })).toBeDefined();
   });
 
   it('错误与内部消息保持明确，代码块与复制操作仍存在', () => {
@@ -340,7 +339,7 @@ it('does not mark a non-streaming tool history completed while its exact tool is
   );
   expect(screen.queryByText('已完成', { exact: true })).toBeNull();
   expect(screen.queryByRole('button', { name: '展开执行过程' })).toBeNull();
-  expect(screen.getByText('正在执行 1 个工具')).toBeDefined();
+  expect(screen.getByText('执行中', { exact: true })).toBeDefined();
 });
 
 it('retains the exact TaskRun terminal authority over delayed tool presentation', () => {

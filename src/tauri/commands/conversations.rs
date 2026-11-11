@@ -677,7 +677,22 @@ async fn project_conversation_messages_with_native_history(
     log: &std::sync::Arc<echo_agent_app_core::api::chat_event_log::ChatEventLog>,
     cancel: &echo_agent::agent::CancellationToken,
 ) -> Result<Vec<SavedMessage>, IpcError> {
-    let mut publications = Vec::with_capacity(stored.len());
+    let projection_started = std::time::Instant::now();
+    let diagnostics =
+        cfg!(debug_assertions) && std::env::var_os("ECLIP_HISTORY_DIAGNOSTICS").is_some();
+    let request = uuid::Uuid::new_v4();
+    let observe = |stage: &str, count: usize| {
+        if diagnostics {
+            eprintln!(
+                "ECLIP_HISTORY_DIAG request={} command=history_projection stage={} elapsed_ms={} count={}",
+                request,
+                stage,
+                projection_started.elapsed().as_millis(),
+                count
+            );
+        }
+    };
+    let mut canonical = Vec::with_capacity(stored.len());
     for message in &stored {
         if cancel.is_cancelled() {
             return Err(IpcError::Validation("会话历史读取已取消".into()));
@@ -687,26 +702,31 @@ async fn project_conversation_messages_with_native_history(
             .as_deref()
             .and_then(AttachmentsPayload::parse)
             .is_some_and(|payload| payload.native_history_import.is_some());
-        let events = if imported {
-            Vec::new()
-        } else {
-            let canonical = echo_agent::memory::restore_message(message)
-                .map_err(|error| IpcError::Internal(error.to_string()))?;
-            log.native_history_publications_async(workspace_id, conversation_id, &canonical, cancel)
-                .await
-                .map_err(|error| IpcError::Internal(error.to_string()))?
-        };
-        publications.push(events);
+        let mut restored = echo_agent::memory::restore_message(message)
+            .map_err(|error| IpcError::Internal(error.to_string()))?;
+        if imported {
+            // Fork 导入沿原只读publication载体验证，不向目标journal查询源发布资格。
+            restored.approved_assistant_blocks = None;
+            restored.execution_status = None;
+        }
+        canonical.push(restored);
     }
+    observe("canonical_restore", canonical.len());
+    let publications = log
+        .native_history_publications_batch_async(workspace_id, conversation_id, &canonical, cancel)
+        .await
+        .map_err(|error| IpcError::Internal(error.to_string()))?;
     if cancel.is_cancelled() {
         return Err(IpcError::Validation("会话历史读取已取消".into()));
     }
+    observe("publication_batch", publications.len());
     let mut projected = project_conversation_messages(
         stored,
         side_initial_identity,
         internal_message_ids,
         Some((workspace_id, conversation_id, &publications)),
     )?;
+    observe("saved_projection", projected.len());
     let mut supplements = std::collections::HashMap::new();
     for message in &projected {
         if let Some(value) = message.native_presentation.as_ref() {
@@ -740,25 +760,58 @@ async fn project_conversation_messages_with_native_history(
             }
         }
     }
+    let mut missing = std::collections::HashSet::new();
+    let mut groups = std::collections::HashMap::<(String, String), Vec<_>>::new();
+    for source in projected
+        .iter()
+        .filter_map(|message| message.turn_source.as_ref())
+    {
+        if !supplements.contains_key(source) && missing.insert(source.clone()) {
+            groups
+                .entry((source.workspace_id.clone(), source.conversation_id.clone()))
+                .or_default()
+                .push(source.clone());
+        }
+    }
+    for ((workspace, conversation), sources) in groups {
+        match log
+            .native_presentations_batch_async(&workspace, &conversation, &sources, cancel)
+            .await
+        {
+            Ok(values) => {
+                if values.len() != sources.len() {
+                    return Err(IpcError::Internal(
+                        "展示补充页与原 source 索引不一致".into(),
+                    ));
+                }
+                for (source, value) in sources.into_iter().zip(values) {
+                    let value = match value {
+                        Ok(value) => Some(value),
+                        Err(error) => {
+                            tracing::warn!(error=%error,"原展示补充未恢复，正文资格不变");
+                            None
+                        }
+                    };
+                    supplements.insert(source, value);
+                }
+            }
+            Err(error) => {
+                if cancel.is_cancelled() {
+                    return Err(IpcError::Validation("会话历史读取已取消".into()));
+                }
+                tracing::warn!(error=%error,"原展示补充批次未恢复，正文资格不变");
+                for source in sources {
+                    supplements.insert(source, None);
+                }
+            }
+        }
+    }
+    observe("presentation_batch", missing.len());
     let mut emitted = std::collections::HashSet::new();
     for message in &mut projected {
         let Some(source) = message.turn_source.as_ref() else {
             continue;
         };
-        if let std::collections::hash_map::Entry::Vacant(entry) = supplements.entry(source.clone())
-        {
-            let value = match log.native_presentation_async(source, cancel).await {
-                Ok(value) => Some(value),
-                Err(error) => {
-                    if cancel.is_cancelled() {
-                        return Err(IpcError::Validation("会话历史读取已取消".into()));
-                    }
-                    tracing::warn!(error=%error,"原展示补充未恢复，正文资格不变");
-                    None
-                }
-            };
-            entry.insert(value);
-        }
         let value = supplements.get(source).and_then(Option::as_ref);
         message.presentation_unavailable |= value.is_none_or(|value| !value.prefix_complete);
         // 一个响应只传一份同root补充；前端按原source共享引用，分页不依赖消息位置。
@@ -2042,6 +2095,23 @@ pub async fn get_conversation(
     workspace_id: String,
     id: String,
 ) -> Result<serde_json::Value, IpcError> {
+    let read_started = std::time::Instant::now();
+    let read_diagnostics =
+        cfg!(debug_assertions) && std::env::var_os("ECLIP_HISTORY_DIAGNOSTICS").is_some();
+    let read_request = uuid::Uuid::new_v4();
+    let observe_read = |stage: &str, count: usize| {
+        if read_diagnostics {
+            eprintln!(
+                "ECLIP_HISTORY_DIAG request={} command=get_conversation stage={} elapsed_ms={} count={}",
+                read_request,
+                stage,
+                read_started.elapsed().as_millis(),
+                count
+            );
+        }
+    };
+    observe_read("begin", 0);
+
     let control = state
         .app_state
         .workspace_control_for_scope(&workspace_id)
@@ -2063,6 +2133,7 @@ pub async fn get_conversation(
         .get_messages(&conv.conversation_id)
         .await
         .map_err(|e| IpcError::Internal(e.to_string()))?;
+    observe_read("canonical_rows", stored.len());
     let side_conversations =
         echo_agent_app_core::api::side_conversation::SideConversationService::new(Arc::clone(
             &state.app_state.agent_router,
@@ -2111,6 +2182,7 @@ pub async fn get_conversation(
         &read_cancel,
     )
     .await?;
+    observe_read("publication_projection", messages.len());
     let (usage, usage_error) = match state
         .app_state
         .storage
@@ -2121,6 +2193,7 @@ pub async fn get_conversation(
         Ok(usage) => (Some(usage), None),
         Err(error) => (None, Some(error.to_string())),
     };
+    observe_read("usage_projection", messages.len());
     // 原workspace/control和conversation创建身份fence；前端loadGeneration/canProject继续挡旧视图。
     let _same_workspace = state
         .app_state
@@ -2136,6 +2209,7 @@ pub async fn get_conversation(
         return Err(IpcError::Validation("历史读取期间会话身份已变更".into()));
     }
 
+    observe_read("ready", messages.len());
     Ok(serde_json::json!({
         "id": conv.id,
         "conversation_id": conv.conversation_id,
@@ -3820,6 +3894,23 @@ pub async fn restore_conversation(
     workspace_id: String,
     id: String,
 ) -> Result<serde_json::Value, IpcError> {
+    let read_started = std::time::Instant::now();
+    let read_diagnostics =
+        cfg!(debug_assertions) && std::env::var_os("ECLIP_HISTORY_DIAGNOSTICS").is_some();
+    let read_request = uuid::Uuid::new_v4();
+    let observe_read = |stage: &str, count: usize| {
+        if read_diagnostics {
+            eprintln!(
+                "ECLIP_HISTORY_DIAG request={} command=restore_conversation stage={} elapsed_ms={} count={}",
+                read_request,
+                stage,
+                read_started.elapsed().as_millis(),
+                count
+            );
+        }
+    };
+    observe_read("begin", 0);
+
     state
         .app_state
         .prepare_side_conversation_model(&workspace_id, &id)
@@ -3836,11 +3927,6 @@ pub async fn restore_conversation(
         .map_err(|e| IpcError::Internal(e.to_string()))?
         .ok_or_else(|| IpcError::NotFound(format!("Conversation '{}' not found", id)))?;
 
-    let stored = store
-        .get_messages(&conv.conversation_id)
-        .await
-        .map_err(|e| IpcError::Internal(e.to_string()))?;
-
     let active = state
         .app_state
         .session
@@ -3853,9 +3939,15 @@ pub async fn restore_conversation(
             "ready",
         )
     } else {
+        let stored = store
+            .get_messages(&conv.conversation_id)
+            .await
+            .map_err(|error| IpcError::Internal(error.to_string()))?;
+        observe_read("canonical_rows", stored.len());
         (stored.len(), "active")
     };
 
+    observe_read("agent_context_ready", message_count);
     Ok(serde_json::json!({
         "success": true,
         "message_count": message_count,

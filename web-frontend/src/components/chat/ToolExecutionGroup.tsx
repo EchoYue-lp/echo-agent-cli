@@ -132,7 +132,7 @@ export const ToolExecutionGroup = memo(function ToolExecutionGroup({
   });
   if (detailsOnly) return <div className="min-w-0">{details}</div>;
   return (
-    <div className="min-w-0 pl-2">
+    <div className="min-w-0">
       <button
         type="button"
         onClick={() => setExpanded((value) => !value)}
@@ -147,9 +147,7 @@ export const ToolExecutionGroup = memo(function ToolExecutionGroup({
         {statusSuffix && <span className="shrink-0">· {statusSuffix}</span>}
       </button>
 
-      {expanded && (
-        <div className="ml-3 border-l border-[var(--border-primary)] pl-2">{details}</div>
-      )}
+      {expanded && <div className="mt-1 min-w-0">{details}</div>}
     </div>
   );
 });

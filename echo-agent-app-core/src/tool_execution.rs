@@ -18,6 +18,10 @@ use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
 
 pub const TOOL_ARGS_PREVIEW_CHARS: usize = 160;
+/// Upper bound of the human-readable argument excerpt carried by the activity
+/// summary. It is derived once from the complete invocation, so the GUI can
+/// render an exact preview without reading per-tool detail payloads.
+pub const TOOL_DISPLAY_DETAIL_CHARS: usize = 160;
 pub const DEFAULT_DETAIL_PAGE_BYTES: usize = 64 * 1024;
 const STREAM_SCAN_BYTES: usize = 8 * 1024;
 const STREAM_CURSOR_PREFIX: &str = "stream-v1";
@@ -123,6 +127,13 @@ pub struct ToolExecutionSummary {
     pub run_id: Option<String>,
     pub name: String,
     pub args_preview: String,
+    /// Bounded excerpt of the argument that best describes *what* the call does
+    /// (command, path, pattern, query, task title). Derived at projection time
+    /// from the complete invocation; `None` for unknown tools, missing fields or
+    /// records written before this field existed. Readers must fall back to
+    /// `args_preview` and never parse a truncated preview as JSON.
+    #[serde(default)]
+    pub display_detail: Option<String>,
     pub status: ToolExecutionStatus,
     pub started_at: u64,
     pub finished_at: Option<u64>,
@@ -338,6 +349,7 @@ impl ToolExecutionRepository {
             run_id: run_id.map(str::to_string),
             name: invocation.name.clone(),
             args_preview: preview_args(&invocation.args),
+            display_detail: tool_display_detail(&invocation.name, &invocation.args),
             status: ToolExecutionStatus::Running,
             started_at: now,
             finished_at: None,
@@ -977,6 +989,53 @@ impl ToolExecutionRepository {
     }
 }
 
+/// Extract the bounded, human-readable argument excerpt shown by activity rows.
+///
+/// Only known fields of known tools are read. The function never parses
+/// `args_preview` (which may be truncated JSON), never inspects results, and
+/// never infers intent from unrelated text: unknown tools or unknown shapes
+/// return `None` so the UI falls back to the original name and argument preview.
+pub fn tool_display_detail(name: &str, args: &serde_json::Value) -> Option<String> {
+    let object = args.as_object()?;
+    let field = match name {
+        "shell" => "command",
+        "read_file" | "read_artifact" | "write_file" | "edit_file" | "list_dir" => "path",
+        "glob" | "grep" | "code_search" => "pattern",
+        "web_search" => "query",
+        "web_fetch" => "url",
+        "task_create" => {
+            let title = object
+                .get("tasks")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|tasks| tasks.first())
+                .and_then(|task| task.get("title"))
+                .and_then(serde_json::Value::as_str)?;
+            return bounded_detail(title);
+        }
+        "agent_tool" => "task",
+        "human_in_loop" => "reasoning",
+        _ => return None,
+    };
+    bounded_detail(object.get(field)?.as_str()?)
+}
+
+fn bounded_detail(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let mut chars = value.chars();
+    let preview = chars
+        .by_ref()
+        .take(TOOL_DISPLAY_DETAIL_CHARS)
+        .collect::<String>();
+    Some(if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    })
+}
+
 pub fn preview_args(args: &serde_json::Value) -> String {
     let serialized = serde_json::to_string(args).unwrap_or_default();
     if serialized.chars().count() <= TOOL_ARGS_PREVIEW_CHARS {
@@ -1337,6 +1396,88 @@ mod tests {
         let preview = preview_args(&args);
         assert!(preview.chars().count() <= TOOL_ARGS_PREVIEW_CHARS.saturating_add(3));
         assert!(preview.ends_with("..."));
+    }
+
+    #[test]
+    fn display_detail_uses_known_fields_only() {
+        let detail = |name: &str, args: serde_json::Value| tool_display_detail(name, &args);
+        assert_eq!(
+            detail("shell", serde_json::json!({"command": "cargo test"})).as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            detail("read_file", serde_json::json!({"path": "README.md"})).as_deref(),
+            Some("README.md")
+        );
+        assert_eq!(
+            detail("grep", serde_json::json!({"pattern": "fn main"})).as_deref(),
+            Some("fn main")
+        );
+        assert_eq!(
+            detail("web_search", serde_json::json!({"query": "rust 2024"})).as_deref(),
+            Some("rust 2024")
+        );
+        assert_eq!(
+            detail(
+                "task_create",
+                serde_json::json!({"tasks": [{"title": "分析当前项目架构"}]})
+            )
+            .as_deref(),
+            Some("分析当前项目架构")
+        );
+        // Unknown tools, missing fields and non-string values stay on the
+        // original name/args preview fallback instead of guessing.
+        assert_eq!(detail("mcp_custom", serde_json::json!({"x": "y"})), None);
+        assert_eq!(detail("shell", serde_json::json!({})), None);
+        assert_eq!(detail("shell", serde_json::json!({"command": "  "})), None);
+        assert_eq!(detail("read_file", serde_json::json!({"path": 42})), None);
+        assert_eq!(
+            detail("shell", serde_json::json!({"text": "你🙂".repeat(200)})),
+            None
+        );
+    }
+
+    #[test]
+    fn display_detail_is_bounded_and_utf8_safe() {
+        let detail =
+            tool_display_detail("shell", &serde_json::json!({"command": "你🙂".repeat(200)}))
+                .unwrap_or_default();
+        assert_eq!(detail.chars().count(), TOOL_DISPLAY_DETAIL_CHARS + 1);
+        assert!(detail.ends_with('…'));
+    }
+
+    #[test]
+    fn summaries_written_before_display_detail_still_load() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let legacy = serde_json::json!({
+            "summary": {
+                "id": "detail-1",
+                "call_id": "call-1",
+                "owner": {"kind": "chat", "message_id": "message-1"},
+                "workspace_id": "workspace-1",
+                "conversation_id": null,
+                "run_id": null,
+                "name": "shell",
+                "args_preview": "{\"command\":\"ls\"}",
+                "status": "running",
+                "started_at": 1,
+                "finished_at": null,
+                "duration_ms": null,
+                "detail_ref": "detail-1"
+            },
+            "invocation": {
+                "requested_name": "shell",
+                "requested_args": {},
+                "name": "shell",
+                "args": {},
+                "rewrites": []
+            },
+            "result": null,
+            "output_bytes": 0
+        });
+        let manifest: StoredManifest = serde_json::from_value(legacy)?;
+        assert_eq!(manifest.summary.display_detail, None);
+        Ok(())
     }
 
     #[test]

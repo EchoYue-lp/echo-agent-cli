@@ -13,12 +13,16 @@ import {
 } from 'lucide-react';
 import { Modal } from '../common/Modal';
 import type { PendingHitlRequest } from '../../stores/chatStore';
+import { sameHitlIdentity, type HitlRequestIdentity } from '../../types/api';
 import './HitlDialog.css';
 
 type Reply = void | boolean;
 
 interface HitlDialogProps {
   requests: readonly PendingHitlRequest[];
+  /** 活动行请求查看的原请求；只移动弹窗显示项，不改变队列顺序。 */
+  focus?: HitlRequestIdentity | null;
+  focusVersion?: number;
   conversationLabel?: string;
   onApproval: (
     request: PendingHitlRequest,
@@ -42,7 +46,10 @@ const requestLabels = {
 
 /** Presentation only: the original queue and reply callbacks retain request ownership. */
 export function HitlDialog(props: HitlDialogProps) {
-  const request = props.requests.at(0);
+  const focused = props.focus
+    ? props.requests.find((item) => sameHitlIdentity(item.identity, props.focus!))
+    : undefined;
+  const request = focused ?? props.requests.at(0);
   if (!request) return null;
 
   return <HitlRequestDialog key={JSON.stringify(request.identity)} {...props} request={request} />;
@@ -52,11 +59,14 @@ function HitlRequestDialog({
   request,
   requests,
   conversationLabel,
+  focusVersion = 0,
   onApproval,
   onInput,
   onSelection,
 }: HitlDialogProps & { request: PendingHitlRequest }) {
-  const [open, setOpen] = useState(true);
+  // 关闭只记住当前打开意图；再次定位同一请求即可重开，并保留原表单草稿。
+  const [closedAt, setClosedAt] = useState<number | null>(null);
+  const open = closedAt !== focusVersion;
   const [answer, setAnswer] = useState('');
   const [selection, setSelection] = useState('');
   const [feedbackMode, setFeedbackMode] = useState<'reject' | 'modify' | null>(null);
@@ -109,7 +119,7 @@ function HitlRequestDialog({
 
   return (
     <>
-      <button type="button" className="hitl-pending" onClick={() => setOpen(true)}>
+      <button type="button" className="hitl-pending" onClick={() => setClosedAt(null)}>
         <span className="hitl-pending-icon">
           <Icon size={17} />
         </span>
@@ -124,7 +134,7 @@ function HitlRequestDialog({
       {open && (
         <Modal
           ariaLabel={label}
-          onClose={() => setOpen(false)}
+          onClose={() => setClosedAt(focusVersion)}
           className="hitl-dialog"
           overlayClassName="hitl-overlay"
           initialFocusRef={request.kind === 'input' ? answerRef : closeRef}
@@ -142,7 +152,7 @@ function HitlRequestDialog({
               type="button"
               className="hitl-icon-button"
               aria-label="稍后处理"
-              onClick={() => setOpen(false)}
+              onClick={() => setClosedAt(focusVersion)}
             >
               <X size={19} />
             </button>
@@ -366,7 +376,9 @@ function HitlRequestDialog({
                       type="button"
                       className="hitl-button hitl-button-secondary"
                       disabled={busy || submitted}
-                      onClick={() => (feedbackMode ? setFeedbackMode(null) : setOpen(false))}
+                      onClick={() =>
+                        feedbackMode ? setFeedbackMode(null) : setClosedAt(focusVersion)
+                      }
                     >
                       {feedbackMode ? '返回' : '稍后处理'}
                     </button>

@@ -159,8 +159,19 @@ async fn settled_state(
     let existing = runtime_state
         .load_runtime_state(conversation_id, conversation_id)
         .await?;
-    if existing.is_none() {
+    let Some(state) = existing else {
         return Ok(None);
+    };
+    // 无 durable pending 时，原加载已验证完整 owner；不要为无副作用的
+    // settle 再读取两次同一 checkpoint。存在 pending 仍沿原结算再 fresh load。
+    let pending = state
+        .checkpoint
+        .as_ref()
+        .map(AgentCheckpoint::restore_managed_runtime_payload)
+        .transpose()?
+        .is_some_and(|payload| payload.pending_transcript_projection.is_some());
+    if !pending {
+        return Ok(Some(state));
     }
     let context = PersistenceCallContext::with_timeout(Duration::from_secs(30))?;
     let settlement = settle_pending_transcript_projection(
@@ -360,7 +371,6 @@ pub async fn resume_or_import(
 ) -> Result<usize> {
     let state_before = settled_state(store, runtime_state, conversation_id).await?;
     let current = authority(store, conversation_id).await?;
-    let stored = store.get_messages(conversation_id).await?;
     if let Some(state) = state_before.as_ref()
         && state.scope.conversation_epoch == Some(current.epoch)
         && state.checkpoint.is_some()
@@ -368,13 +378,21 @@ pub async fn resume_or_import(
         let restored = agent
             .read_async(|agent| Box::pin(async move { agent.resume_from_state_store().await }))
             .await?;
-        let checkpoint = restored.context("managed runtime checkpoint disappeared")?;
-        return Ok(checkpoint
-            .restore_messages()?
-            .into_iter()
-            .filter(|message| message.role != Role::System)
-            .count());
+        restored.context("managed runtime checkpoint disappeared")?;
+        return Ok(agent
+            .read_async(|agent| {
+                Box::pin(async move {
+                    agent
+                        .get_messages()
+                        .await
+                        .into_iter()
+                        .filter(|message| message.role != Role::System)
+                        .count()
+                })
+            })
+            .await);
     }
+    let stored = store.get_messages(conversation_id).await?;
     let rows = canonical_rows(conversation_id, &stored);
     let scope_epoch = state_before
         .as_ref()

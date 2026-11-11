@@ -2,6 +2,8 @@
 import { render, fireEvent, screen, cleanup } from '@testing-library/react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { SubagentNativeEvent } from '../subagent/SubagentNativeEvent';
+import type { AgentEventEnvelope } from '../../types/api';
 import type { SubagentRunState } from '../../stores/subagentRunStore';
 import {
   SubagentDetailView,
@@ -463,5 +465,65 @@ it('shows accumulated signed reasoning after empty deltas without the placeholde
     expect(screen.queryByText('已保留原生推理状态')).toBeNull();
   } finally {
     cleanup();
+  }
+});
+
+describe('native Result staging before runtime settlement', () => {
+  for (const mode of ['first-block', 'final-answer', 'empty-projection'] as const) {
+    it(`keeps the internal Result out of visible prose for ${mode}`, () => {
+      const raw = '## Result\n```json\n{"contract_version":1,"summary":"内部回执"}\n```';
+      const envelope = {
+        schema_version: 5,
+        event_id: 'event',
+        content_hash: 'hash',
+        sequence: 1,
+        stream_id: 'stream',
+        turn_id: 'turn',
+        message_id: 'message',
+        conversation_id: 'conversation',
+        run_id: 'run',
+        execution_id: 'execution',
+        parent_event_id: null,
+        timestamp: '2026-11-11T00:00:00Z',
+        payload:
+          mode === 'final-answer'
+            ? { type: 'final_answer', data: raw }
+            : {
+                type: 'assistant_message',
+                data: {
+                  block: {
+                    block_id: 'block',
+                    request_id: 'request',
+                    sequence: 1,
+                    phase: 'commentary',
+                    delta: raw,
+                    complete: false,
+                    provider: 'fixture',
+                    reasoning: null,
+                  },
+                },
+              },
+      } as AgentEventEnvelope;
+      const entries = visibleSubagentTimelineEntries(false, '', [
+        {
+          kind: 'native',
+          key: 'event',
+          envelope,
+          ...(mode === 'empty-projection' ? { content: raw } : {}),
+        },
+      ]);
+      const entry = entries[0];
+      expect(entry?.kind).toBe('native');
+      if (entry?.kind !== 'native') return;
+      const { container } = render(
+        <SubagentNativeEvent envelope={entry.envelope} content={entry.content} />
+      );
+      expect(
+        Array.from(container.querySelectorAll('p'))
+          .map((node) => node.textContent)
+          .join('')
+      ).not.toContain('## Result');
+      cleanup();
+    });
   }
 });

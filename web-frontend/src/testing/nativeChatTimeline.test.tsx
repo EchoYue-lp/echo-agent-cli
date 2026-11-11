@@ -214,7 +214,7 @@ function fixture(): TimelineFixture {
           visible: [
             { text: '检查文件', count: 1 },
             { text: '最终正文', count: 1 },
-            { text: '已执行 1 个工具', count: 1 },
+            { text: '执行过程 · 1 项活动', count: 1 },
           ],
           absent: ['状态未恢复'],
         },
@@ -313,7 +313,8 @@ describe('现有native probe的真实聊天组件producer', () => {
         fireEvent.click(open);
         await waitFor(() => expect(document.body.textContent?.split('检查文件').length).toBe(2));
         expect(document.body.textContent?.split('最终正文').length).toBe(2);
-        expect(document.body.textContent).toContain('已执行 1 个工具');
+        // 工具行逐项平铺：动作标签 + 原参数预览，不再有聚合的“已执行 N 个工具”。
+        expect(document.body.textContent).toContain('读取文件 · {}');
         const close = document.querySelector<HTMLButtonElement>('[aria-label="折叠执行过程"]');
         if (!close) throw new Error('整轮过程无法收起');
         fireEvent.click(close);

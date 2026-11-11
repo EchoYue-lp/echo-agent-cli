@@ -1,5 +1,27 @@
 # echo-agent-cli(Eclip)AGENTS.md
 
+## 2026-11-11 历史恢复修复与 rustix 补丁的 CLI ac2a2c6d 精确绑定
+
+用户对列明本次源码、新锁和原五项完整风险身份的问题直接回答：“同意，仅本次 CLI 候选（推荐）”。原问题与回答保存在主根 `.echo-semantic/local/eclip-history-process-repair-20261111-r01/rustix-fix-candidate-r01/authorization.json`，SHA256 `1363fd5d16716dade859189213edf37c122e7bce1af07516eec60111b5570a3f`。
+
+本次仅采用 CLI consumer `ac2a2c6da75e315ab6a46eb4a917fdfbf88d754667099d8dcba8a8b28b187ad1`（275个 Rust／构建输入）及新锁 `863741e7fdcc7253982d8aa0a99a3f0c683ba57367811acc9157449f8fea1c85`（769包）。依赖身份只将 rustix 1.1.4 更新为 1.1.6／checksum `e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa`，修复新增 `RUSTSEC-2026-0486`；其余768包块、全部依赖边和来源保持。policy只更新 lock＋consumer，SHA256 `326670a101b62a4156c087236f8298ef4f6c90a57ef23d1f48e678f26193a7cf`。原五项完整 name/version/source/checksum/advisory/kind、collector、checker、八控制与扫描设置保持，不增加 ignore、不关闭 fetch/yanked、不扩大过滤或接受未来风险。
+
+原 glib 0.18.5 unsound，以及 proc-macro-error 1.0.4、zvariant 5.13.1、zbus_names 4.3.4、zvariant_derive 5.14.0 unmaintained 仍未修复，本次不是零 warning 审计。候选全目标编译、原八控制和 actual-lock／canonical-origin 两项默认 fresh 严格比较已通过；原 scanner 各1、0漏洞、恰原5 warning，原网络失败及空JSON保留。采用后仍实际执行原八控制及两项默认 fresh 正式门禁，scanner 与 gate 分别记录，正式结果另行补记。
+
+本次不采用 Framework／SDK 的新锁或基线，也不继承给其它仓。Framework 独立完整门禁仍被 SQLite `RUSTSEC-2026-0459` 阻断；GUI 验收由用户人工完成，尚无完整 GUI ≤1秒通过声明。提交、合并、发布与精确 main CI 仍按原流程独立处理。下方 f8 与更早授权、失败和验证保留原切点意义。
+
+正式采用后原8项控制实际自然0；actual-lock与canonical-origin两项默认fresh正式gate／caller均自然0，原官方scanner各自然1、0漏洞、恰原5项完整warning、769包，ignore=[]、noFetch=false。DB为 `fd6f39814c4d3c359fdbe223d0280dec4933f78f`／1458条。两份独立原JSON分别为formal-actual-r01：10795B／SHA256 `c50e6b28b2f7649397030eb21995d07f59b785f1a4941612416689efbaca97e1`；formal-canonical-r01：10795B／SHA256 `c50e6b28b2f7649397030eb21995d07f59b785f1a4941612416689efbaca97e1`。正式执行为主根 `.echo-semantic/local/eclip-history-process-repair-20261111-r01/rustix-fix-candidate-r01/formal/execution.json`，SHA256 `439a4633444d319d13000de7d86e299cef0f57f8505b19d88758c7f0013f9b56`。执行后consumer、正式锁与policy无漂移；旧告警、新增rustix拒绝、网络／空JSON及候选原件均保留。原五风险仍未修复；GUI仍由用户人工验收，Framework／SDK、提交／合并／main CI继续独立处理。
+
+## 2026-11-11 活动流修复的 CLI consumer f8c17e15 精确绑定
+
+用户对列明本次源码、原锁与五项完整风险身份的问题直接回答：“同意，仅此次 f8c17e15 精确绑定（推荐）”。原问答保存在主根 `.echo-semantic/local/eclip-review-repair-20261111-r01/authorization.json`，SHA256 `56f9701be4865ba81c34f3b17abf9e528f81beb84c1a2cfb8f177fb0f0e81b00`。提问中的283为沿用旧记录的数量标注；原collector实际统计275输入，批准的consumer哈希与当前字节始终相同，原问答保留并另记更正，不增加输入或授权范围。
+
+本次仅绑定 consumer `f8c17e156b10a998ce9d2cde50d99a3ad6b1baa9e66caa22230b5457793fc5d4`（275个Rust/构建输入）与原锁 `48eece730daaa9eff539e416861454441c23c54abf02bacaa2c3bdb375bd6329`（769包）。policy仅更新consumer，SHA256 `996ec5d13ad1711e662e371f84c4680e2afb4be199154278f40946a5ddf74dfc`；原五项完整name/version/source/checksum/advisory/kind、collector、checker、八控制、URL、TLS、fetch、yanked与ignore设置均保持。不接受后续新源码/锁/版本/来源或新风险，不向Framework/SDK继承。
+
+原glib0.18.5 unsound，以及proc-macro-error1.0.4、zvariant5.13.1、zbus_names4.3.4、zvariant_derive5.14.0 unmaintained仍未修复，本次不是零warning审计。候选八控制已通过；两项默认fresh候选扫描在GitHub数据库下载阶段失败、原JSON为空，原件保留。两个缓存诊断各为scanner1、零漏洞与原五warning，但noFetch=true，明确不能替代fresh或正式门禁。采用后仍执行原八控制及actual-lock/canonical-origin两项默认fresh正式gate，scanner与gate出口分别记录。完整Rust矩阵、本地前端及受控浏览器资格与真实App/GUI、Provider、main CI分别验收。
+
+正式采用后原8项控制自然0；actual-lock与canonical-origin两项默认fresh正式gate/caller均自然0，两个原官方scanner各自然1、0漏洞、恰原5项完整warning、769包、noFetch=false、ignore=[]。DB为`28d73fc95e5972af3403225a217def57dcaba3c4`／1446条；两份独立完整原JSON各10795B／SHA256 `7d89c8eee75ac2ac45c680577bb5dde6f9a6b7c55a96c2903d10bf0d393334ef`。完整记录为主根`.echo-semantic/local/eclip-review-repair-20261111-r01/formal-risk-execution.json`，SHA256 `f1903c972c190a0ab2bb0d65c48666ae9943ab8802fe58ee02e9338a2c517a0b`。原正式旧consumer拒绝、网络失败/空JSON、候选及缓存诊断全部保留，不追改为fresh成功；275输入与正式policy在执行后复核无漂移。用户明确的14px正文/11px代码及读取/编辑/搜索分类已实施；真实GUI空闲窗口、App/Provider和精确main CI资格仍单独验收，原五风险未修复。
+
 ## 2026-11-10 提示词与夹具后继 bb038 的 CLI 精确绑定
 
 用户对本次列明最终源码、原锁和五项风险的问题直接回答：“同意，仅此次 bb038fb1 最终绑定（推荐）”。原问题与回答保存在主根 `.echo-semantic/local/eclip-system-prompt-merge-20261110-r01/fixture-repair-r03/authorization.json`，SHA256 `d44624f59b007839790ea11275018bf273b1163042993f0ec5c114ce11d6f2b3`。此前8c批准保留原切点，未冒作本后继授权或正式采用。

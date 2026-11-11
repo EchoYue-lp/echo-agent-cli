@@ -31,7 +31,7 @@ export function AgentPane({
 }: AgentPaneProps) {
   return (
     <section
-      className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--bg-chat)]"
+      className="chat-reading flex h-full min-h-0 min-w-0 flex-col bg-[var(--bg-chat)]"
       role={role}
       aria-label={ariaLabel}
     >

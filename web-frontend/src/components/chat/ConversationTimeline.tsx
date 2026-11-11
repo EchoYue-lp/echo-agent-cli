@@ -5,13 +5,19 @@ import {
 } from '../../lib/conversationTimeline';
 import { useToolExecutionStore } from '../../stores/toolExecutionStore';
 import { MessageBubble } from './MessageBubble';
-import { NativeMessageTimeline, projectNativeTimeline } from './NativeMessageTimeline';
+import {
+  NativeMessageTimeline,
+  projectNativeTimeline,
+  timelineActivityCount,
+} from './NativeMessageTimeline';
 import { ExecutionProcessGroup } from './ExecutionProcessGroup';
 import { ChartCard } from './ChartCard';
 import { SubagentStreamBlock } from './SubagentStreamBlock';
 import { useSubagentRunStore } from '../../stores/subagentRunStore';
 import { recordBelongsToTurn, uniquePresentationRecords } from '../../lib/nativePresentation';
 import { toolExecutionGroupPresentation } from './ToolExecutionGroup';
+import { RunActivityFeed } from './RunActivityFeed';
+import { ActivityRow } from './ActivityRow';
 import type { ChatMessage } from '../../types/api';
 
 type MessageActions = Pick<
@@ -94,7 +100,7 @@ function TurnTimeline({
     <section className="min-w-0 py-1" aria-label="助手轮次" data-turn-key={item.key}>
       <ExecutionProcessGroup
         completed={Boolean(qualifiedFinal)}
-        statusLabel="最终结果已发布"
+        activityCount={timelineActivityCount(projection.items)}
         unrestored={
           presentation.missingCount > 0 ||
           presentation.uncertainCount > 0 ||
@@ -172,6 +178,11 @@ export function ConversationTimeline({
   );
   const records = uniquePresentationRecords(
     messages.flatMap((message) => message.presentationRecords ?? [])
+  );
+  const runRevisions = records.filter(
+    (record) =>
+      record.payload.kind === 'task_revision' &&
+      !sources.some((source) => recordBelongsToTurn(record, source))
   );
   const unassociatedCharts = records.flatMap((record) =>
     record.payload.kind === 'chart' &&
@@ -262,6 +273,41 @@ export function ConversationTimeline({
           </div>
         );
       })}
+      {runRevisions.length > 0 && (
+        <section className="mt-2 min-w-0 space-y-1" aria-label="任务运行活动 · 轮次位置未记录">
+          <p className="text-xs text-[var(--text-tertiary)]">运行活动 · 轮次位置未记录</p>
+          {runRevisions.map((record) => {
+            if (record.payload.kind !== 'task_revision') return null;
+            const event = record.payload.data.event;
+            const payload = event.payload as { revision?: unknown; task_count?: unknown } | null;
+            const revision = payload?.revision;
+            const count = payload?.task_count;
+            const known =
+              typeof revision === 'number' &&
+              Number.isSafeInteger(revision) &&
+              revision >= 0 &&
+              typeof count === 'number' &&
+              Number.isSafeInteger(count) &&
+              count >= 0;
+            return (
+              <ActivityRow
+                key={record.event_id}
+                kind="task"
+                summary={known ? `计划已提交 · 第 ${revision} 版，共 ${count} 项` : '计划已提交'}
+                trailing={
+                  <span
+                    className="min-w-0 max-w-24 truncate text-xs text-[var(--text-tertiary)]"
+                    title={`运行 ${event.run_id}`}
+                  >
+                    运行 {event.run_id}
+                  </span>
+                }
+              />
+            );
+          })}
+        </section>
+      )}
+      {targetScope && <RunActivityFeed targetScope={targetScope} />}
       {unassociatedCharts.map((chart) => (
         <div key={chart.id}>
           <p role="status" className="text-xs text-[var(--text-tertiary)]">

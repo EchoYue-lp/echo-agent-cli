@@ -51,10 +51,11 @@ describe('MessageBubble completed execution', () => {
 
     const markup = renderToStaticMarkup(<MessageBubble message={message} />);
 
-    expect(markup).toContain('aria-label="展开中间过程"');
-    expect(markup).not.toContain('aria-label="展开思考"');
+    // 最终正文未确认发布时，思考行保持收起，只显示公开原文预览。
+    expect(markup).toContain('aria-label="展开思考"');
+    expect(markup).not.toContain('aria-label="折叠思考"');
+    expect(markup).toContain('不应默认展开的思考');
     expect(markup).toContain('最终结果正文');
-    expect(markup).not.toContain('不应默认展开的思考');
     expect(markup).not.toContain('不应默认展开的 Subagent 结果');
   });
 

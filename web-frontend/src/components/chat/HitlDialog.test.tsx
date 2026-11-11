@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { PendingHitlRequest } from '../../stores/chatStore';
+import { useChatStore, type PendingHitlRequest } from '../../stores/chatStore';
 import type { HitlRequestIdentity } from '../../types/api';
 import { HitlDialog } from './HitlDialog';
 
@@ -288,4 +288,63 @@ describe('HitlDialog', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.queryByRole('button')).toBeNull();
   });
+});
+
+describe('HitlDialog focus', () => {
+  it('shows the focused original request without reordering the queue', () => {
+    const props = callbacks();
+    render(
+      <HitlDialog
+        requests={[approval, input, selection]}
+        focus={input.identity}
+        onApproval={props.onApproval}
+        onInput={props.onInput}
+        onSelection={props.onSelection}
+      />
+    );
+    expect(screen.getAllByText('请补充你的偏好').length).toBeGreaterThan(0);
+    expect(screen.queryAllByText('查看本次改动，可以吗？')).toHaveLength(0);
+    // 其余队列仅作为计数提示保留，顺序未改变。
+    expect(document.body.textContent).toContain('2');
+  });
+
+  it('falls back to the queue front when the focused request no longer exists', () => {
+    const props = callbacks();
+    render(
+      <HitlDialog
+        requests={[approval]}
+        focus={requestIdentity('input', 'gone')}
+        onApproval={props.onApproval}
+        onInput={props.onInput}
+        onSelection={props.onSelection}
+      />
+    );
+    expect(screen.getAllByText('查看本次改动，可以吗？').length).toBeGreaterThan(0);
+  });
+});
+
+it('reopens the same original question repeatedly from its activity without losing its draft', () => {
+  useChatStore.setState({ pendingHitlRequests: [input], focusedHitlIdentity: null });
+  const props = callbacks();
+  function Harness() {
+    const focus = useChatStore((state) => state.focusedHitlIdentity);
+    const version = useChatStore((state) => state.hitlFocusVersion);
+    return (
+      <>
+        <button onClick={() => useChatStore.getState().focusHitlRequest(input.identity)}>
+          定位原提问
+        </button>
+        <HitlDialog requests={[input]} focus={focus} focusVersion={version} {...props} />
+      </>
+    );
+  }
+  render(<Harness />);
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '保留中文草稿🙂' } });
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    fireEvent.click(screen.getAllByRole('button', { name: '稍后处理' })[0]);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '定位原提问' }));
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('保留中文草稿🙂');
+  }
 });

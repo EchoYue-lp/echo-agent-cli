@@ -25,7 +25,10 @@ export function SubagentNativeEvent({
         return typeof raw?.thinking === 'string' ? [raw.thinking] : [];
       })
       .join('');
-    const content = combined || block.delta || thinking;
+    const content =
+      combined !== undefined && (combined.length > 0 || block.phase !== 'reasoning')
+        ? combined
+        : block.delta || thinking;
     return (
       <div
         data-block-id={block.block_id}
@@ -64,7 +67,7 @@ export function SubagentNativeEvent({
       </p>
     );
   if (event.type === 'final_answer')
-    return <p className="whitespace-pre-wrap break-words text-sm">{event.data}</p>;
+    return <p className="whitespace-pre-wrap break-words text-sm">{combined ?? event.data}</p>;
   if (event.type === 'cancelled')
     return <p role="status">Agent 执行已取消，任务状态沿原结算确认</p>;
   if (event.type === 'error') return <p role="alert">{event.data.message}</p>;

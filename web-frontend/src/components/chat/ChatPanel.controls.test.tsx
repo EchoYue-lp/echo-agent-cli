@@ -357,7 +357,7 @@ describe('真实流式消息与等待状态', () => {
     append('reason', '正在分析 中文 🧭', 2);
     expect(container.querySelectorAll('.spinner')).toHaveLength(0);
     fireEvent.click(screen.getByRole('button', { name: '展开思考' }));
-    expect(screen.getByText('正在分析 中文 🧭')).toBeTruthy();
+    expect(screen.getAllByText('正在分析 中文 🧭')).toHaveLength(2);
     append('reason-next', '', 3);
     expect(container.querySelectorAll('.spinner')).toHaveLength(0);
     append('body', '正文首段 中文', 4, 'commentary');

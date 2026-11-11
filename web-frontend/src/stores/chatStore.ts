@@ -103,6 +103,12 @@ interface ChatState {
   observeActivity: (key: string, label: string, at?: number, scope?: string) => void;
   noteActivityEvent: (at?: number) => void;
   pendingHitlRequests: PendingHitlRequest[];
+  /** 用户在活动行里最近点开的原请求；只影响弹窗显示哪一项，不改队列顺序。 */
+  focusedHitlIdentity: HitlRequestIdentity | null;
+  /** 每次原请求定位都形成新的打开意图；不属于回复结果。 */
+  hitlFocusVersion: number;
+  /** 原提交回执确认接纳过的请求身份；只表示已提交，不表示已答复。 */
+  submittedHitlIdentities: HitlRequestIdentity[];
   /** True when viewing a loaded historical conversation (agent has no context) */
   isHistoryView: boolean;
   /** 当前上下文窗口占用（来自最近一次 llm_usage 事件的真实 prompt_tokens）。null = 首次响应前 / 刚压缩后。 */
@@ -145,6 +151,8 @@ interface ChatState {
   enqueueHitlRequest: (request: PendingHitlRequest) => void;
   removeHitlRequest: (identity: HitlRequestIdentity) => void;
   clearHitlRequests: () => void;
+  focusHitlRequest: (identity: HitlRequestIdentity | null) => void;
+  markHitlSubmitted: (identity: HitlRequestIdentity) => void;
   addChartMessage: (spec: unknown, messageId?: string | null) => void;
   clearMessages: () => void;
   replaceMessages: (messages: ChatMessage[]) => void;
@@ -243,6 +251,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
   activity: null,
   transcriptSaves: {},
   pendingHitlRequests: [],
+  focusedHitlIdentity: null,
+  hitlFocusVersion: 0,
+  submittedHitlIdentities: [],
   isHistoryView: false,
   contextWindow: null,
   contextInvalidated: false,
@@ -678,10 +689,32 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const front = pendingHitlRequests.at(0);
       return {
         pendingHitlRequests,
+        focusedHitlIdentity:
+          state.focusedHitlIdentity && sameHitlIdentity(state.focusedHitlIdentity, identity)
+            ? null
+            : state.focusedHitlIdentity,
         runStatus: front ? waitingStatus(front) : 'running',
       };
     }),
-  clearHitlRequests: () => set({ pendingHitlRequests: [] }),
+  clearHitlRequests: () => set({ pendingHitlRequests: [], focusedHitlIdentity: null }),
+
+  // 只有原队列里仍存在的请求才允许把弹窗焦点移到它；不等同于重排或复制队列。
+  focusHitlRequest: (identity) =>
+    set((state) =>
+      identity &&
+      state.pendingHitlRequests.some((request) => sameHitlIdentity(request.identity, identity))
+        ? { focusedHitlIdentity: identity, hitlFocusVersion: state.hitlFocusVersion + 1 }
+        : { focusedHitlIdentity: null }
+    ),
+
+  // 提交回执确认接纳后才记录；释放/失败不进入这里，避免把本地提交冒作答复结果。
+  markHitlSubmitted: (identity) =>
+    set((state) => {
+      if (!isHitlRequestIdentity(identity)) return state;
+      if (state.submittedHitlIdentities.some((value) => sameHitlIdentity(value, identity)))
+        return state;
+      return { submittedHitlIdentities: [...state.submittedHitlIdentities, identity] };
+    }),
 
   addChartMessage: (spec, messageId) =>
     set((state) => {
@@ -709,6 +742,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       isThinking: false,
       isHistoryView: false,
       pendingHitlRequests: [],
+      focusedHitlIdentity: null,
+      submittedHitlIdentities: [],
       contextWindow: null,
       contextInvalidated: false,
       usageAccumulator: { totalInput: 0, totalCached: 0 },
@@ -724,6 +759,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       isCancelled: false,
       isHistoryView: true,
       pendingHitlRequests: [],
+      focusedHitlIdentity: null,
+      submittedHitlIdentities: [],
       // 加载历史会话时清空实时上下文占用（历史视图无 live llm_usage，显示旧值会误导）。
       contextWindow: null,
       contextInvalidated: false,

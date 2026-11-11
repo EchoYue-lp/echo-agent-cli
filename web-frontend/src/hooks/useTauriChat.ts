@@ -1239,6 +1239,7 @@ export function useTauriChat() {
         if (receipt?.submitted !== true || receipt.response_target !== identity.response_target) {
           throw new Error('HITL response submission was not acknowledged');
         }
+        useChatStore.getState().markHitlSubmitted(identity);
         useChatStore.getState().removeHitlRequest(identity);
       } catch (e) {
         console.error('[TauriChat] Failed to send approval:', e);
@@ -1269,6 +1270,7 @@ export function useTauriChat() {
         if (receipt?.submitted !== true || receipt.response_target !== identity.response_target) {
           throw new Error('HITL response submission was not acknowledged');
         }
+        useChatStore.getState().markHitlSubmitted(identity);
         useChatStore.getState().removeHitlRequest(identity);
         return true;
       } catch (e) {
@@ -1309,6 +1311,7 @@ export function useTauriChat() {
         if (receipt?.submitted !== true || receipt.response_target !== identity.response_target) {
           throw new Error('HITL response submission was not acknowledged');
         }
+        useChatStore.getState().markHitlSubmitted(identity);
         useChatStore.getState().removeHitlRequest(identity);
         return true;
       } catch (e) {

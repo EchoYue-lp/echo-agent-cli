@@ -1,13 +1,6 @@
-import { memo, useState } from 'react';
-import {
-  AlertCircle,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Circle,
-  Loader2,
-} from 'lucide-react';
-import type { SubagentRunState } from '../../stores/subagentRunStore';
+import { memo, useId, useState } from 'react';
+import { ChevronDown, ChevronRight, Loader2 } from 'lucide-react';
+import type { SubagentRunState, SubagentStatus } from '../../stores/subagentRunStore';
 import {
   toolExecutionIdsForOwner,
   toolExecutionOwnerKey,
@@ -17,6 +10,16 @@ import { useContextPaneStore } from '../../stores/contextPaneStore';
 import { SubagentOutcomeView } from '../subagent/SubagentOutcomeView';
 import { statusLabel } from '../../utils/subagentProgress';
 import { subagentOutcomePresentation } from '../../utils/subagentOutcome';
+import { previewText, type ActivityStatusTone } from '../../lib/activityPresentation';
+import { ActivityRow } from './ActivityRow';
+
+const SUBAGENT_STATUS_TONES: Record<SubagentStatus, ActivityStatusTone> = {
+  running: 'running',
+  completed: 'success',
+  failed: 'error',
+  cancelled: 'neutral',
+  timed_out: 'error',
+};
 
 interface SubagentStreamBlockProps {
   run: SubagentRunState;
@@ -39,6 +42,7 @@ export const SubagentStreamBlock = memo(function SubagentStreamBlock({
   readOnlySource = false,
 }: SubagentStreamBlockProps) {
   const [expanded, setExpanded] = useState(false);
+  const detailId = useId();
   const ownerKey = toolExecutionOwnerKey(
     {
       kind: 'subagent',
@@ -49,74 +53,59 @@ export const SubagentStreamBlock = memo(function SubagentStreamBlock({
   const toolIds = useToolExecutionStore((state) =>
     toolExecutionIdsForOwner(state.idsByOwner, ownerKey)
   );
-  const summary = toolIds.length > 0 ? `${toolIds.length} 工具` : '';
+  const toolSummary = toolIds.length > 0 ? `${toolIds.length} 工具` : '';
   const presentation = subagentOutcomePresentation(run);
+  // 任务标题优先取原派发标题；没有时用实际 agent 身份，不根据输出内容起名。
+  const rowTitle = previewText(taskTitle ?? run.task ?? '', 96);
 
   const openDetail = () => {
     useContextPaneStore.getState().openSubagent(run.runId, run.subagentRunId);
   };
 
-  const statusIcon =
-    run.status === 'running' ? (
-      <Loader2 size={11} className="animate-spin text-[var(--color-info)]" />
-    ) : run.status === 'completed' ? (
-      <CheckCircle2 size={11} className="text-[var(--color-success)]" />
-    ) : run.status === 'failed' || run.status === 'timed_out' ? (
-      <AlertCircle size={11} className="text-[var(--color-error)]" />
-    ) : (
-      <Circle size={11} className="text-[var(--text-tertiary)]" />
-    );
-
   return (
-    <div className="my-0.5 min-w-0">
-      <div className="flex w-full items-center gap-1.5 text-[12px]">
+    <ActivityRow
+      kind="subagent"
+      summary={rowTitle ? `${rowTitle} · ${run.agent}` : run.agent}
+      status={{ text: statusLabel(run.status), tone: SUBAGENT_STATUS_TONES[run.status] }}
+      title={
+        readOnlySource ? '查看来源结果摘要；完整日志请打开来源会话' : '在右侧边栏查看完整执行过程'
+      }
+      trailing={
+        <span className="inline-flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--text-tertiary)]">
+          {run.attempt != null && run.attempt > 1 && <span>第 {run.attempt} 次尝试</span>}
+          {toolSummary && <span>{toolSummary}</span>}
+        </span>
+      }
+      expanded={expanded}
+      detailId={detailId}
+      leading={
         <button
           type="button"
           onClick={() => setExpanded((value) => !value)}
-          className="shrink-0 text-[var(--text-tertiary)]"
+          className="text-[var(--text-tertiary)]"
           aria-label={expanded ? '折叠结果摘要' : '展开结果摘要'}
         >
           {expanded ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
         </button>
-        <button
-          type="button"
-          onClick={readOnlySource ? () => setExpanded((value) => !value) : openDetail}
-          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left hover:bg-[var(--bg-hover)]"
-          title={
-            readOnlySource
-              ? '查看来源结果摘要；完整日志请打开来源会话'
-              : '在右侧边栏查看完整执行过程'
-          }
-        >
-          {statusIcon}
-          <span className="shrink-0 font-medium text-[var(--text-primary)]">Subagent</span>
-          <span className="shrink-0 text-[var(--text-secondary)]">{run.agent}</span>
-          {taskTitle && <span className="truncate text-[var(--text-primary)]">{taskTitle}</span>}
-          <span className="ml-auto shrink-0 text-[10px] text-[var(--text-tertiary)]">
-            {statusLabel(run.status)}
-            {summary ? ` · ${summary}` : ''}
-          </span>
-        </button>
+      }
+      onActivate={readOnlySource ? () => setExpanded((value) => !value) : openDetail}
+    >
+      <div className="min-w-0">
+        {run.outcome || presentation.text ? (
+          <SubagentOutcomeView
+            outcome={run.outcome}
+            content={presentation.text}
+            envelope={presentation.envelope}
+            unrecognizedEnvelope={presentation.unrecognizedEnvelope}
+            maxHeight={200}
+          />
+        ) : (
+          <div className="flex items-center gap-1.5 py-0.5 text-[11px] text-[var(--text-tertiary)]">
+            {run.status === 'running' && <Loader2 size={11} className="animate-spin" />}
+            {run.status === 'running' ? '正在执行，点击标题行查看实时过程' : '暂无结果'}
+          </div>
+        )}
       </div>
-
-      {expanded && (
-        <div className="ml-5 mt-1 min-w-0 pl-2">
-          {run.outcome || presentation.text ? (
-            <SubagentOutcomeView
-              outcome={run.outcome}
-              content={presentation.text}
-              envelope={presentation.envelope}
-              unrecognizedEnvelope={presentation.unrecognizedEnvelope}
-              maxHeight={200}
-            />
-          ) : (
-            <div className="flex items-center gap-1.5 py-0.5 text-[11px] text-[var(--text-tertiary)]">
-              {run.status === 'running' && <Loader2 size={11} className="animate-spin" />}
-              {run.status === 'running' ? '正在执行，点击标题行查看实时过程' : '暂无结果'}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
+    </ActivityRow>
   );
 });
