@@ -22,7 +22,7 @@ import {
   useToolExecutionStore,
 } from '../../stores/toolExecutionStore';
 import { statusLabel } from '../../utils/subagentProgress';
-import { subagentOutcomePresentation } from '../../utils/subagentOutcome';
+import { stageStreamingResultTail, subagentOutcomePresentation } from '../../utils/subagentOutcome';
 import { AgentComposerFrame } from '../chat/AgentComposerFrame';
 import { AgentPane } from '../chat/AgentPane';
 import { ExecutionProcessGroup } from '../chat/ExecutionProcessGroup';
@@ -169,17 +169,30 @@ export function visibleSubagentTimelineEntries(
     normalizedOutput.length > 0 &&
     normalizedStream.length > 0 &&
     normalizedOutput.includes(normalizedStream);
-  return entries.filter((entry) => {
-    if (terminal && terminalCoversStream && entry.kind === 'text') return false;
-    if (
-      terminal &&
-      entry.kind === 'native' &&
-      entry.envelope.payload.type === 'final_answer' &&
-      entry.envelope.payload.data === finalOutput
-    )
-      return false;
-    return true;
-  });
+  return entries
+    .map((entry) => {
+      if (terminal) return entry;
+      // While the run is still streaming, keep a Result-contract candidate tail
+      // out of the projection. The original events and final output are intact.
+      if (entry.kind === 'text') {
+        return { ...entry, content: stageStreamingResultTail(entry.content) };
+      }
+      if (entry.kind === 'native' && entry.content) {
+        return { ...entry, content: stageStreamingResultTail(entry.content) };
+      }
+      return entry;
+    })
+    .filter((entry) => {
+      if (terminal && terminalCoversStream && entry.kind === 'text') return false;
+      if (
+        terminal &&
+        entry.kind === 'native' &&
+        entry.envelope.payload.type === 'final_answer' &&
+        entry.envelope.payload.data === finalOutput
+      )
+        return false;
+      return true;
+    });
 }
 
 export function SubagentDetailView({ run, onBack }: SubagentDetailViewProps) {
@@ -452,6 +465,8 @@ export function SubagentDetailView({ run, onBack }: SubagentDetailViewProps) {
             outcome={run.outcome}
             content={presentation.text}
             error={run.error}
+            envelope={presentation.envelope}
+            unrecognizedEnvelope={presentation.unrecognizedEnvelope}
           />
         ) : run.status === 'running' ? (
           <div className="flex items-center gap-2 py-2 text-xs text-[var(--text-tertiary)]">

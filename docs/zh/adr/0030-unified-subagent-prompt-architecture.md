@@ -48,3 +48,26 @@ prompt 中增加工具名称，也无法证明 description、disabled 状态和�
 - system prompt 稳定可缓存，workspace 与 task facts 保持 invocation scoped；
 - plugin/team 与 builtin Subagent 使用同一语言、边界和 outcome policy；
 - 角色 Markdown 只保留 identity、method 和 domain knowledge。
+
+## 2026-11-11 后继：Result 约定按真实 assignment execution 投影
+
+真实 GUI 发现普通主会话回答末尾附带内部 Result JSON。复查装配来源确认：上文第 2、7 条
+把 framework Result Contract、Result Quality、suggested-task 和子任务约束放进了 primary
+稳定 system profile，导致每次普通聊天都被要求输出内部回执。
+
+本次只调整 primary 的归属，Subagent 合同保持不变：
+
+- `compile_system(Primary)` 只保留角色正文、tool discovery、capability snapshot 和普通
+  primary 语言规则；不再包含 `## Result`、Result Quality、suggested_tasks、
+  `[task_context]` 或“不要操作父计划”等 assignment 约束。
+- `primary_assignment_policy()` 复用同一组常量，但只由 `turn_context` 在真实 PlanTask
+  物理执行（`compile_primary_invocation` 的同一 execution）注册并投影。策略与 prepared
+  project 共用同一个 turn registration，避免连续注册覆盖项目正文。
+- 注册 guard 覆盖整个模型循环，成功、失败、取消和撤回时随注册 ID 释放；后续普通请求
+  在同一边界清除该 projection，冷恢复、压缩和 Fork 不把历史任务指令提升为当前策略。
+- 真正的 Subagent 继续由 `compile_system(Subagent)` 携带统一 Result Contract、Result
+  Quality、语言与边界规则，framework 解析器和终态权威不变。
+
+验证：`subagent_prompt` 断言 primary profile 不含内部合同而 Subagent 仍含；`turn_context`
+断言策略只作用于原 execution 且 drop 后清除；`executor` 受控模型请求覆盖任务成功、失败、
+取消后的任务→普通聊天，确认只有真实 assignment 的出站请求携带合同。

@@ -105,6 +105,8 @@ export const SubagentStreamBlock = memo(function SubagentStreamBlock({
             <SubagentOutcomeView
               outcome={run.outcome}
               content={presentation.text}
+              envelope={presentation.envelope}
+              unrecognizedEnvelope={presentation.unrecognizedEnvelope}
               maxHeight={200}
             />
           ) : (

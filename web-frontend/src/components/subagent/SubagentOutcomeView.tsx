@@ -7,13 +7,24 @@ interface Props {
   content?: string;
   error?: string;
   maxHeight?: number;
+  /** Trusted terminal Result block for this exact run; raw and copyable. */
+  envelope?: string;
+  /** A Result-shaped block could not be tied to the runtime outcome. */
+  unrecognizedEnvelope?: boolean;
 }
 
 function normalizedText(value: string): string {
   return value.trim().replaceAll(/\s+/g, ' ');
 }
 
-export function SubagentOutcomeView({ outcome, content, error, maxHeight }: Props) {
+export function SubagentOutcomeView({
+  outcome,
+  content,
+  error,
+  maxHeight,
+  envelope,
+  unrecognizedEnvelope = false,
+}: Props) {
   const displayText = content?.trim() || outcome?.summary.trim() || '';
   const errorText = error?.trim() || '';
   const visibleError =
@@ -27,7 +38,7 @@ export function SubagentOutcomeView({ outcome, content, error, maxHeight }: Prop
     seenRemaining.add(normalized);
     return true;
   });
-  if (!displayText && !visibleError && !outcome) return null;
+  if (!displayText && !visibleError && !outcome && !envelope) return null;
 
   return (
     <div className="space-y-3 text-[11px] text-[var(--text-secondary)]">
@@ -39,6 +50,23 @@ export function SubagentOutcomeView({ outcome, content, error, maxHeight }: Prop
         <div role="alert" className="text-sm text-[var(--color-error)]">
           {visibleError}
         </div>
+      )}
+
+      {unrecognizedEnvelope && (
+        <p className="text-[10px] text-[var(--text-tertiary)]">
+          检测到未识别的 Result 区段，已按原文显示。
+        </p>
+      )}
+
+      {envelope && (
+        <details className="rounded border border-[var(--border-subtle)] px-2 py-1">
+          <summary className="cursor-pointer text-[10px] font-medium text-[var(--text-tertiary)]">
+            结构化回执（原始记录）
+          </summary>
+          <div className="mt-1">
+            <MarkdownContent content={envelope} />
+          </div>
+        </details>
       )}
 
       {(outcome?.verification.length ?? 0) > 0 && (

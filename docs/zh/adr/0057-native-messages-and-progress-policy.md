@@ -346,3 +346,20 @@ foreign反控只在注入前调用原reader物化各自合法generation；后续
 后续仍真实删除派生目录、执行原cold-first及默认prune。超限safe-point的完整durability、
 coverage和物理裁剪必须由被测调用完成，不能由后置oracle补完。既有from-1覆盖、旧缺coverage
 的typed Gap、固定head、原publications/usage/presentation、degraded及pin验收均继续适用。
+
+## 2026-11-11 后继：可信 Result 回执与可读正文分开展示
+
+Subagent 终态输出的展示适配改为按来源判定，而不是按尾部字符串猜测：
+
+- 只有尾部完整 `## Result` fenced JSON 的 `contract_version`、`status` 和 `summary`
+  与该 run 已解析的 `SubagentOutcome` 完全一致时，才把该区段视为可信内部回执；正文取
+  heading 之前的可读内容。
+- 可信回执不再进入默认正文，而是在摘要和右栏详情的“结构化回执（原始记录）”中保留原文
+  和复制能力；同一 `subagentOutcomePresentation` 同时供主时间线摘要、右栏详情和原生
+  最终内容使用。
+- 尾部不完整、解析失败、来源或字段不匹配时保留原始文本，并显示简短的未识别提示；
+  `JSON status=completed` 不能把实际 failed/cancelled 的运行显示为完成。
+- 用户主动请求的 JSON、普通代码块中的 `summary`/`contract_version` 和旧无来源回答均由
+  通用 `MarkdownContent` 原样渲染，不做全局过滤。
+- 流式阶段只在明确进入 Result 区段（完整/部分 heading 或 json fence 候选）时暂存尾部，
+  这是可重建的 UI 投影，不修改 run.events、canonical 历史或用户复制内容。

@@ -7392,4 +7392,280 @@ Read the runtime path and found one missing branch.
         );
         Ok(())
     }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AssignmentCase {
+        Success,
+        Failure,
+        Cancelled,
+    }
+
+    #[derive(Clone, Default)]
+    struct AssignmentObservation {
+        task_requests: usize,
+        task_requests_with_assignment: usize,
+        plain_requests: usize,
+        plain_requests_with_assignment: usize,
+    }
+
+    struct AssignmentRecordingClient {
+        case: AssignmentCase,
+        observation: std::sync::Mutex<AssignmentObservation>,
+        task_started: Arc<tokio::sync::Notify>,
+        cancel: CancellationToken,
+    }
+
+    fn assignment_contract_version() -> Result<u32, String> {
+        echo_agent::subagent::render_result_contract()
+            .split("\"contract_version\":")
+            .nth(1)
+            .and_then(|rest| {
+                rest.trim_start()
+                    .split(|character: char| !character.is_ascii_digit())
+                    .next()
+            })
+            .and_then(|digits| digits.parse::<u32>().ok())
+            .ok_or_else(|| "framework Result contract version is unreadable".to_string())
+    }
+
+    impl AssignmentRecordingClient {
+        fn script(
+            &self,
+            request: &echo_agent::llm::ChatRequest,
+        ) -> echo_agent::error::Result<echo_agent::testing::MockLlmClient> {
+            use echo_agent::error::ReactError;
+            let rendered = request
+                .messages
+                .iter()
+                .filter_map(|message| message.text_content())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let is_plain = rendered.contains("普通聊天探针");
+            let is_task = !is_plain && rendered.contains("AssignmentContractProbe");
+            let carries_assignment = rendered.contains("## TaskRuntime Assignment Mode");
+            let mut observation = self.observation.lock().map_err(|error| {
+                ReactError::Other(format!("assignment fixture observation lock: {error}"))
+            })?;
+            if is_task {
+                observation.task_requests = observation.task_requests.saturating_add(1);
+                if carries_assignment {
+                    observation.task_requests_with_assignment =
+                        observation.task_requests_with_assignment.saturating_add(1);
+                }
+                self.task_started.notify_one();
+                if self.case == AssignmentCase::Failure {
+                    return Err(ReactError::Other(
+                        "assignment contract fixture failure".to_string(),
+                    ));
+                }
+                return Ok(echo_agent::testing::MockLlmClient::new().with_response(format!(
+                    "完成受控验证。\n\n## Result\n```json\n{{\"contract_version\":{},\"status\":\"completed\",\"summary\":\"Assignment contract fixture verified\",\"artifacts\":[],\"evidence\":[],\"remaining_work\":[]}}\n```",
+                    assignment_contract_version().map_err(ReactError::Other)?
+                )));
+            }
+            if is_plain {
+                observation.plain_requests = observation.plain_requests.saturating_add(1);
+                if carries_assignment {
+                    observation.plain_requests_with_assignment =
+                        observation.plain_requests_with_assignment.saturating_add(1);
+                }
+            }
+            Ok(echo_agent::testing::MockLlmClient::new().with_response("普通回答"))
+        }
+    }
+
+    impl echo_agent::llm::LlmClient for AssignmentRecordingClient {
+        fn model_name(&self) -> &str {
+            "assignment-contract-fixture"
+        }
+
+        fn chat(
+            &self,
+            request: echo_agent::llm::ChatRequest,
+        ) -> BoxFuture<'_, echo_agent::error::Result<echo_agent::llm::ChatResponse>> {
+            let selected = self.script(&request);
+            Box::pin(async move {
+                if self.case == AssignmentCase::Cancelled {
+                    // Keep the request physically in flight until the harness
+                    // cancels the run after assignment publication.
+                    self.cancel.cancelled().await;
+                    return Err(echo_agent::error::ReactError::Other(
+                        "assignment fixture cancelled".to_string(),
+                    ));
+                }
+                let script = selected?;
+                echo_agent::llm::LlmClient::chat(&script, request).await
+            })
+        }
+
+        fn chat_stream(
+            &self,
+            request: echo_agent::llm::ChatRequest,
+        ) -> BoxFuture<
+            '_,
+            echo_agent::error::Result<
+                BoxStream<'static, echo_agent::error::Result<echo_agent::llm::ChatChunk>>,
+            >,
+        > {
+            let selected = self.script(&request);
+            Box::pin(async move {
+                if self.case == AssignmentCase::Cancelled {
+                    self.cancel.cancelled().await;
+                    return Err(echo_agent::error::ReactError::Other(
+                        "assignment fixture cancelled".to_string(),
+                    ));
+                }
+                let script = selected?;
+                echo_agent::llm::LlmClient::chat_stream(&script, request).await
+            })
+        }
+    }
+
+    async fn drive_assignment_contract_case(
+        case: AssignmentCase,
+    ) -> Result<(RunOutcome, AssignmentObservation), String> {
+        let fixture = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let store = Arc::new(
+            TaskRuntimeStore::open_for_workspace(fixture.path().join("tasks"), "ws_test")
+                .map_err(|error| error.to_string())?,
+        );
+        let _resource_scope = store.test_resource_scope();
+        let task = PlanTask {
+            id: "assignment-contract".to_string(),
+            title: "Assignment result contract".to_string(),
+            description:
+                "AssignmentContractProbe: 执行受控验证并返回结构化 Result 回执。".to_string(),
+            kind: PlanTaskKind::Verification,
+            agent_role: "primary".to_string(),
+            ..Default::default()
+        };
+        let run_id = seed_run(&store, vec![task])?;
+        let product_data_io = crate::product_data_io::ProductDataIoService::new();
+        let command_cells = super::super::command_cells::CommandCellRuntimeService::new(
+            Arc::new(echo_agent::sandbox::SandboxManager::local_sandbox()),
+            Arc::new(
+                crate::chat_event_log::ChatEventLog::open(
+                    fixture.path().join("chat-events"),
+                    Default::default(),
+                )
+                .map_err(|error| error.to_string())?,
+            ),
+            product_data_io.clone(),
+        )?;
+        let created = crate::infra::create_agent_with_diagnostics(
+            &crate::infra::AgentCreateParams {
+                system_prompt: Some(
+                    "只执行本次受控 AssignmentContractProbe 验证，不委派或修改任务。".to_string(),
+                ),
+                working_dir: Some(fixture.path().to_path_buf()),
+                workspace_data_root: Some(fixture.path().join("product-data")),
+                task_runtime_store: Some(store.clone()),
+                command_cell_runtime: Some(command_cells.clone()),
+                product_data_io: Some(product_data_io.clone()),
+                ..Default::default()
+            },
+            &crate::config::EkoConfig::default(),
+        )
+        .await?;
+        let cancel = CancellationToken::new();
+        let client = Arc::new(AssignmentRecordingClient {
+            case,
+            observation: std::sync::Mutex::new(AssignmentObservation::default()),
+            task_started: Arc::new(tokio::sync::Notify::new()),
+            cancel: cancel.clone(),
+        });
+        let mut agent = created.agent;
+        agent.set_llm_client(client.clone());
+        let agent = crate::agent_handle::AgentHandle::new(agent);
+        if case == AssignmentCase::Cancelled {
+            let started = Arc::clone(&client.task_started);
+            let token = cancel.clone();
+            tokio::spawn(async move {
+                started.notified().await;
+                token.cancel();
+            });
+        }
+        let outcome = execute_run(
+            store.clone(),
+            Some(agent.clone()),
+            None,
+            None,
+            None,
+            None,
+            &run_id,
+            cancel,
+            super::super::memory_bridge::MemoryPolicy::None,
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let execution_id = format!("{run_id}:assignment-contract:1:1");
+        if crate::turn_context::turn_prompt_context_registry().contains(&execution_id) {
+            return Err("assignment registration leaked beyond its execution".to_string());
+        }
+        if case != AssignmentCase::Cancelled {
+            use echo_agent::agent::Agent;
+            agent
+                .read_async(|agent| Box::pin(async move { agent.chat("普通聊天探针").await }))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let observation = client
+            .observation
+            .lock()
+            .map_err(|error| error.to_string())?
+            .clone();
+        let command_shutdown = command_cells.shutdown().await;
+        drop(agent);
+        drop(created.model_consumers);
+        drop(created.command_cell_runtime);
+        drop(command_cells);
+        let io_shutdown = product_data_io.join_shutdown().await;
+        command_shutdown?;
+        io_shutdown?;
+        Ok((outcome, observation))
+    }
+
+    #[tokio::test]
+    async fn primary_assignment_projects_result_contract_only_for_its_execution()
+    -> Result<(), String> {
+        let (outcome, observation) = drive_assignment_contract_case(AssignmentCase::Success).await?;
+        assert!(matches!(outcome, RunOutcome::Completed), "{outcome:?}");
+        assert_eq!(observation.task_requests, 1);
+        assert_eq!(observation.task_requests_with_assignment, 1);
+        assert_eq!(observation.plain_requests, 1);
+        assert_eq!(
+            observation.plain_requests_with_assignment, 0,
+            "ordinary chat must not inherit the assignment Result contract"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_primary_assignment_releases_result_contract() -> Result<(), String> {
+        let (outcome, observation) = drive_assignment_contract_case(AssignmentCase::Failure).await?;
+        assert!(matches!(outcome, RunOutcome::Failed { .. }), "{outcome:?}");
+        assert_eq!(observation.task_requests_with_assignment, 1);
+        assert_eq!(observation.plain_requests, 1);
+        assert_eq!(observation.plain_requests_with_assignment, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_primary_assignment_releases_result_contract() -> Result<(), String> {
+        let (outcome, observation) = drive_assignment_contract_case(AssignmentCase::Cancelled).await?;
+        // The driver may settle the cancelled turn directly or surface the
+        // aborted model request as a terminal failure; neither may publish a
+        // completed run after cancellation.
+        assert!(
+            matches!(outcome, RunOutcome::Cancelled | RunOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            observation.task_requests_with_assignment, 1,
+            "the assignment policy must have been projected before cancellation"
+        );
+        Ok(())
+    }
+
 }

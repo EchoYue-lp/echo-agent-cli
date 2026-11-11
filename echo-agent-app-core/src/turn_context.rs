@@ -23,6 +23,8 @@ use crate::tasks::task_runtime::compact_context::{
 
 /// Stable projection owner for the current turn's product contract.
 pub const TURN_CONTRACT_MARKER: &str = "eko:turn-contract";
+/// Projection marker for one physical primary TaskRuntime assignment.
+pub const TASK_ASSIGNMENT_MARKER: &str = "eko:task-assignment";
 
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const PROGRESS_REMINDER_MARKER: &str = "eko:progress-reminder";
@@ -75,6 +77,10 @@ struct TurnRegistration {
     /// Already-read values belonging to this exact turn, never an I/O cache
     /// for another turn or a replacement for the Workspace location owner.
     project: Option<Arc<crate::infra::PreparedProjectContext>>,
+    /// Result contract and task rules for one real assignment execution.
+    /// Ordinary turns leave this empty, so history and later chat cannot
+    /// inherit the assignment strategy.
+    assignment: Option<Arc<str>>,
     progress: TurnProgressState,
 }
 
@@ -100,6 +106,7 @@ impl TurnPromptContextRegistry {
             turn_id.into(),
             Some(TurnContract { origin, authorship }),
             None,
+            None,
         )
     }
 
@@ -108,7 +115,20 @@ impl TurnPromptContextRegistry {
         turn_id: String,
         prepared: crate::infra::PreparedProjectContext,
     ) -> TurnPromptContextRegistration {
-        self.register_values(turn_id, None, Some(Arc::new(prepared)))
+        self.register_values(turn_id, None, Some(Arc::new(prepared)), None)
+    }
+
+    /// Register one physical TaskRuntime assignment execution. The assignment
+    /// policy and the prepared project share this single registration; two
+    /// consecutive registrations for the same execution would silently drop
+    /// one of them.
+    pub(crate) fn register_task_assignment(
+        self: &Arc<Self>,
+        execution_id: String,
+        prepared: Option<crate::infra::PreparedProjectContext>,
+        assignment: Arc<str>,
+    ) -> TurnPromptContextRegistration {
+        self.register_values(execution_id, None, prepared.map(Arc::new), Some(assignment))
     }
 
     fn register_values(
@@ -116,6 +136,7 @@ impl TurnPromptContextRegistry {
         turn_id: String,
         contract: Option<TurnContract>,
         project: Option<Arc<crate::infra::PreparedProjectContext>>,
+        assignment: Option<Arc<str>>,
     ) -> TurnPromptContextRegistration {
         let id = uuid::Uuid::new_v4();
         self.registrations
@@ -127,6 +148,7 @@ impl TurnPromptContextRegistry {
                     id,
                     contract,
                     project,
+                    assignment,
                     progress: TurnProgressState::new(Instant::now()),
                 },
             );
@@ -151,6 +173,14 @@ impl TurnPromptContextRegistry {
             .unwrap_or_else(|error| error.into_inner())
             .get(turn_id)
             .and_then(|registration| registration.project.clone())
+    }
+
+    fn assignment_policy(&self, turn_id: &str) -> Option<Arc<str>> {
+        self.registrations
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(turn_id)
+            .and_then(|registration| registration.assignment.clone())
     }
 
     fn progress_reminder(&self, turn_id: &str, iteration: usize) -> bool {
@@ -337,6 +367,27 @@ impl PreModelContextProjector for EkoContextProjector {
             // 它们按内容版本追加在已见历史之后：同一回合内内容不变就不重复物化，
             // 换回合/换内容时只追加新版本，绝不改写早部历史。
             let turn_id = context.turn_id.as_deref().unwrap_or_default();
+            // Assignment policy exists only while this exact execution's
+            // registration guard is alive. Once the guard drops, the same
+            // marker is cleared at the next model boundary instead of leaking
+            // the Result contract into later ordinary chat or restored history.
+            let assignment = context
+                .turn_id
+                .as_deref()
+                .and_then(|turn_id| self.turns.assignment_policy(turn_id));
+            if let Some(policy) = assignment {
+                projections.push(ContextProjection::versioned(
+                    TASK_ASSIGNMENT_MARKER,
+                    projection_content_version(&[turn_id, policy.as_ref()]),
+                    Some(Message::user(policy.to_string())),
+                ));
+            } else {
+                projections.push(ContextProjection::versioned(
+                    TASK_ASSIGNMENT_MARKER,
+                    projection_content_version(&[turn_id, "cleared"]),
+                    None,
+                ));
+            }
             if let Some(contract) = context
                 .turn_id
                 .as_deref()
@@ -1612,6 +1663,61 @@ mod tests {
             .and_then(|projection| projection.message.as_ref());
         if stale.is_some() || turn_registry.contains("turn-a") {
             return Err("turn contract leaked beyond its registration".to_string());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn assignment_policy_is_scoped_to_one_execution_and_cleared_after_drop()
+    -> Result<(), String> {
+        let task_registry = Arc::new(TaskRuntimeProjectionRegistry::new());
+        let turn_registry = Arc::new(TurnPromptContextRegistry::new());
+        let projector = EkoContextProjector::new(task_registry, Arc::clone(&turn_registry));
+        let policy: Arc<str> = Arc::from(crate::subagent_prompt::primary_assignment_policy());
+        let registration = turn_registry.register_task_assignment(
+            "execution-a".to_string(),
+            None,
+            Arc::clone(&policy),
+        );
+
+        let active = projector
+            .project(&projection_context(Some("execution-a")))
+            .await
+            .map_err(|error| error.to_string())?;
+        let assignment = active
+            .iter()
+            .find(|projection| projection.marker == TASK_ASSIGNMENT_MARKER)
+            .and_then(|projection| projection.message.as_ref())
+            .and_then(|message| message.content.as_text())
+            .ok_or_else(|| "active assignment policy missing".to_string())?;
+        if !assignment.contains("[task_context]") || !assignment.contains("## Result") {
+            return Err(format!("assignment policy is incomplete: {assignment}"));
+        }
+
+        let other = projector
+            .project(&projection_context(Some("execution-b")))
+            .await
+            .map_err(|error| error.to_string())?;
+        if other
+            .iter()
+            .find(|projection| projection.marker == TASK_ASSIGNMENT_MARKER)
+            .and_then(|projection| projection.message.as_ref())
+            .is_some()
+        {
+            return Err("assignment policy leaked to another execution".to_string());
+        }
+
+        drop(registration);
+        let cleared = projector
+            .project(&projection_context(Some("execution-a")))
+            .await
+            .map_err(|error| error.to_string())?;
+        let remaining = cleared
+            .iter()
+            .find(|projection| projection.marker == TASK_ASSIGNMENT_MARKER)
+            .ok_or_else(|| "assignment marker was not cleared".to_string())?;
+        if remaining.message.is_some() || turn_registry.contains("execution-a") {
+            return Err("assignment policy leaked beyond its registration".to_string());
         }
         Ok(())
     }

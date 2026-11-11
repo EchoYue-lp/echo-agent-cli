@@ -20,6 +20,12 @@ const PRIMARY_PROFILE_END: &str = "<!-- eko:primary-task-profile:end -->";
 const SUBAGENT_LANGUAGE_POLICY: &str = r#"## Response Language
 The user's original request is the only language anchor. Reply in that language for all natural-language prose, including progress, summaries, details, recommendations, and result sections. Do not follow the language of the role prompt, task template, structural labels, source code, tool output, or logs. If the current request has no clear natural language, use the most recent clear user message. An explicitly requested output language always wins. Keep code, identifiers, paths, commands, protocol fields, the exact `## Result` heading, and verbatim logs unchanged."#;
 
+/// Stable language rule for ordinary primary chat. It deliberately does not
+/// mention `## Result`: the Result contract is projected only for a real
+/// TaskRuntime assignment execution.
+const PRIMARY_LANGUAGE_POLICY: &str = r#"## Response Language
+The user's original request is the only language anchor. Reply in that language for all natural-language prose, including progress, summaries, details, and recommendations. Do not follow the language of system instructions, structural labels, source code, tool output, or logs. If the current request has no clear natural language, use the most recent clear user message. An explicit requested output language always wins. Keep code, identifiers, paths, commands, protocol fields, and verbatim logs unchanged."#;
+
 const COMMON_ORCHESTRATION_POLICY: &str = r#"## Assignment Policy
 - Complete the assigned outcome using the smallest evidence-backed approach.
 - Inspect relevant evidence before concluding and distinguish observed facts from inference.
@@ -43,6 +49,24 @@ Put the complete user-facing deliverable in the final answer before `## Result`.
 
 const PRIMARY_TASK_RUNTIME_POLICY: &str = r#"## TaskRuntime Assignment Mode
 The assignment, follow-up suggestion, result-quality, and Result Contract rules below apply only when the current invocation contains a `[task_context]` block. Ordinary chat replies keep the primary Agent's normal response contract."#;
+
+/// Result contract and task rules projected into one physical primary
+/// execution that really executes a PlanTask assignment.
+///
+/// Ordinary primary chat never receives this block. The strategy owner is the
+/// execution registration in `turn_context`, not the user's text and not a
+/// permanent primary system prompt.
+pub(crate) fn primary_assignment_policy() -> String {
+    [
+        PRIMARY_TASK_RUNTIME_POLICY,
+        SUBAGENT_LANGUAGE_POLICY,
+        COMMON_ORCHESTRATION_POLICY,
+        SUGGESTED_TASKS_POLICY,
+        SUBAGENT_RESULT_QUALITY_POLICY,
+        render_result_contract().as_str(),
+    ]
+    .join("\n\n")
+}
 
 const SUGGESTED_TASKS_POLICY: &str = r#"## Optional Follow-up Suggestions
 If evidence reveals genuinely required work outside the assignment, you may place this optional fenced JSON block before `## Result`:
@@ -228,16 +252,20 @@ impl SubagentPromptCompiler for EkoSubagentPromptCompiler {
                 "subagent_definition.markdown"
             },
         );
-        diagnostics.record("common-rules", "eko.common_policy");
         if input.actor == PromptActor::Subagent {
+            diagnostics.record("common-rules", "eko.common_policy");
             diagnostics.record("protocol", "eko.subagent_protocol");
         }
         diagnostics.record("tool-discovery", "eko.tool_discovery_policy");
         diagnostics.record("capability", "subagent_definition.frontmatter");
-        diagnostics.record("suggested-tasks", "eko.optional_follow_up_policy");
-        diagnostics.record("language", "eko.language_policy");
-        diagnostics.record("result-quality", "eko.result_quality_policy");
-        diagnostics.record("contract", "echo_agent.render_result_contract");
+        diagnostics.record(
+            "language",
+            if input.actor == PromptActor::Primary {
+                "eko.primary_language_policy"
+            } else {
+                "eko.language_policy"
+            },
+        );
 
         let access = if input.boundary.access == SubagentAccessMode::ReadOnly {
             "Read-only. Do not edit files, install dependencies, change repository state, or perform mutating side effects."
@@ -282,16 +310,17 @@ impl SubagentPromptCompiler for EkoSubagentPromptCompiler {
 
         let mut sections = vec![input.role_prompt.trim().to_string()];
         if input.actor == PromptActor::Primary {
-            diagnostics.record("primary-task-mode", "eko.primary_task_runtime_policy");
+            // Ordinary primary chat owns only stable product rules. Assignment
+            // scope, Result framing, quality and follow-up suggestions belong to
+            // the physical assignment execution registered by turn_context.
+            diagnostics.record("primary-profile", "eko.primary_profile");
             // 应用工厂已装配共享规则；独立 primary compiler 调用仍需补齐。
             // 只复用完全相同的正文，不能凭同名标题跳过当前规则。
             if !input.role_prompt.contains(TOOL_DISCOVERY_POLICY) {
                 sections.push(TOOL_DISCOVERY_POLICY.to_string());
             }
             sections.push(capabilities);
-            sections.push(SUBAGENT_LANGUAGE_POLICY.to_string());
-            sections.push(PRIMARY_TASK_RUNTIME_POLICY.to_string());
-            sections.push(COMMON_ORCHESTRATION_POLICY.to_string());
+            sections.push(PRIMARY_LANGUAGE_POLICY.to_string());
         } else {
             sections.push(COMMON_ORCHESTRATION_POLICY.to_string());
             sections.push(SUBAGENT_COMMUNICATION_PROTOCOL.to_string());
@@ -299,12 +328,12 @@ impl SubagentPromptCompiler for EkoSubagentPromptCompiler {
             sections.push(capabilities);
             sections.push(SUGGESTED_TASKS_POLICY.to_string());
             sections.push(SUBAGENT_LANGUAGE_POLICY.to_string());
+            sections.push(SUBAGENT_RESULT_QUALITY_POLICY.to_string());
+            sections.push(render_result_contract());
+            diagnostics.record("suggested-tasks", "eko.optional_follow_up_policy");
+            diagnostics.record("result-quality", "eko.result_quality_policy");
+            diagnostics.record("contract", "echo_agent.render_result_contract");
         }
-        if input.actor == PromptActor::Primary {
-            sections.push(SUGGESTED_TASKS_POLICY.to_string());
-        }
-        sections.push(SUBAGENT_RESULT_QUALITY_POLICY.to_string());
-        sections.push(render_result_contract());
 
         CompiledSubagentSystemPrompt {
             system_prompt: sections.join("\n\n"),
@@ -1013,18 +1042,50 @@ mod tests {
             system.system_prompt.matches("## Response Language").count(),
             1
         );
-        assert_eq!(system.system_prompt.matches("## Result Quality").count(), 1);
+        // Ordinary primary chat carries only stable product rules. Result
+        // framing/quality/suggestions are assignment-execution policy.
+        assert!(!system.system_prompt.contains("## Result Quality"));
+        assert!(!system.system_prompt.contains("## Result"));
+        assert!(!system.system_prompt.contains("suggested_tasks"));
+        assert!(!system.system_prompt.contains("[task_context]"));
+        assert_eq!(system.diagnostics.count("result-quality"), 0);
+        assert_eq!(system.diagnostics.count("contract"), 0);
+        assert!(!compiled.task_input().contains("## Response Language"));
+        assert!(!compiled.task_input().contains("## Result Quality"));
+        assert!(!compiled.task_input().contains("## Result"));
+
+        // The same components remain available to one real assignment
+        // execution, and to real Subagents through the unchanged compiler.
+        let assignment = primary_assignment_policy();
+        assert!(assignment.contains("[task_context]"));
+        assert!(assignment.contains("## Result Quality"));
+        assert!(assignment.contains("## Result"));
+        assert!(assignment.contains("suggested_tasks"));
+        let subagent = compiler.compile_system(&SubagentSystemPromptInput {
+            actor: PromptActor::Subagent,
+            name: "explorer",
+            description: "explorer",
+            role_prompt: "# Role\nExplore.",
+            capabilities: &capabilities,
+            boundary: SubagentExecutionBoundary {
+                access: SubagentAccessMode::ReadOnly,
+                isolation: "context",
+                can_delegate: false,
+            },
+        });
         assert_eq!(
-            system
+            subagent.system_prompt.matches("## Result Quality").count(),
+            1
+        );
+        assert_eq!(
+            subagent
                 .system_prompt
                 .lines()
                 .filter(|line| *line == "## Result")
                 .count(),
             1
         );
-        assert!(!compiled.task_input().contains("## Response Language"));
-        assert!(!compiled.task_input().contains("## Result Quality"));
-        assert!(!compiled.task_input().contains("## Result"));
+        assert_eq!(subagent.diagnostics.count("contract"), 1);
         Ok(())
     }
 }

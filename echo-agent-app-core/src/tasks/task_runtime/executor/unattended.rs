@@ -1606,10 +1606,14 @@ async fn run_main_agent_task_with_resources(
     // Each primary verification is already a distinct physical execution.
     // Its root message is still the user's original trigger; using that root
     // as this turn's key would collide with parallel target verifications.
-    let _project_projection = prepared_project.map(|prepared| {
-        crate::turn_context::turn_prompt_context_registry()
-            .register_project_context(execution_id.clone(), prepared)
-    });
+    //
+    // The prepared project and the Result contract share one registration for
+    // this exact execution. The guard spans the model loop and is dropped on
+    // completion, failure, cancellation and acceptance withdrawal, so later
+    // ordinary chat cannot inherit assignment rules.
+    let assignment = std::sync::Arc::<str>::from(crate::subagent_prompt::primary_assignment_policy());
+    let _turn_registration = crate::turn_context::turn_prompt_context_registry()
+        .register_task_assignment(execution_id.clone(), prepared_project, assignment);
 
     primary_agent
         .read_async(|agent| {

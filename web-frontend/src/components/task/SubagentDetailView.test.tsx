@@ -52,8 +52,10 @@ describe('SubagentDetailView', () => {
     expect(html).not.toContain('aria-pressed');
   });
 
-  it('shows the complete terminal output without protocol metadata', () => {
+  it('shows the readable terminal body and keeps the trusted envelope in raw details', () => {
     const actualResult = '# Complete architecture report\n\n' + 'User-facing details. '.repeat(12);
+    const envelope =
+      '## Result\n\n```json\n{"contract_version":1,"status":"completed","summary":"done"}\n```';
     const run: SubagentRunState = {
       subagentRunId: 'task-1:1',
       runId: 'run-1',
@@ -62,11 +64,11 @@ describe('SubagentDetailView', () => {
       task: '重构支付模块并补齐退款边界单测',
       status: 'completed',
       startedAt: 1,
-      finalOutput: `${actualResult}\n\n## Result\n\n\`\`\`json\n{"contract_version":1,"summary":"done"}\n\`\`\``,
+      finalOutput: `${actualResult}\n\n${envelope}`,
       outcome: {
-        contract_version: 0,
+        contract_version: 1,
         status: 'completed',
-        summary: '见上方分析结果。',
+        summary: 'done',
         artifacts: [],
         evidence: [],
         verification: [],
@@ -82,9 +84,62 @@ describe('SubagentDetailView', () => {
     expect(html).toContain('User-facing details');
     // The task prompt stays visible alongside the terminal output.
     expect(html).toContain('重构支付模块并补齐退款边界单测');
-    expect(html).not.toContain('见上方分析结果');
-    expect(html).not.toContain('## Result');
-    expect(html).not.toContain('Cargo.toml');
+    expect(html).toContain('结构化回执（原始记录）');
+    expect(html).toContain('contract_version');
+    // Protocol evidence lives inside the details section, never above it as body copy.
+    expect(html.indexOf('结构化回执（原始记录）')).toBeLessThan(html.indexOf('contract_version'));
+  });
+
+  it('stages a streaming Result candidate without dropping the visible body', () => {
+    const run: SubagentRunState = {
+      subagentRunId: 'task-1:3',
+      runId: 'run-1',
+      taskId: 'task-1',
+      agent: 'explorer',
+      status: 'running',
+      startedAt: 1,
+      events: [
+        {
+          kind: 'subagent',
+          workspace_id: 'workspace-1',
+          conversation_id: 'conversation-1',
+          run_id: 'run-1',
+          subagent_run_id: 'task-1:3',
+          agent: 'explorer',
+          event: 'token_delta',
+          content: 'Visible body.\n\n## Res',
+        },
+      ],
+    };
+    const entries = subagentTimelineEntries(run, [], {});
+    const visible = visibleSubagentTimelineEntries(false, '', entries);
+    const text = visible.find((entry) => entry.kind === 'text');
+
+    expect(text?.kind).toBe('text');
+    if (text?.kind === 'text') expect(text.content).toBe('Visible body.');
+  });
+
+  it('does not turn a completed JSON into a completed run', () => {
+    const finalOutput =
+      '## Result\n\n```json\n{"contract_version":1,"status":"completed","summary":"claimed done"}\n```';
+    const run: SubagentRunState = {
+      subagentRunId: 'task-1:2',
+      runId: 'run-1',
+      taskId: 'task-1',
+      agent: 'explorer',
+      status: 'failed',
+      startedAt: 1,
+      error: 'provider failed after partial output',
+      finalOutput,
+      events: [],
+    };
+
+    const html = renderToStaticMarkup(<SubagentDetailView run={run} onBack={() => undefined} />);
+
+    expect(html).toContain('provider failed after partial output');
+    expect(html).toContain('检测到未识别的 Result 区段');
+    expect(html).toContain('claimed done');
+    expect(html).not.toContain('结构化回执（原始记录）');
   });
 
   it('routes a settled attempt through the follow-up composer presentation', () => {
@@ -403,7 +458,8 @@ it('shows accumulated signed reasoning after empty deltas without the placeholde
   render(<SubagentDetailView run={run} onBack={() => undefined} />);
   try {
     fireEvent.click(screen.getByRole('button', { name: '展开思考' }));
-    expect(screen.getByText('第一段第二段')).toBeTruthy();
+    // 行内保留公开预览，展开后完整原文会出现第二处。
+    expect(screen.getAllByText('第一段第二段')).toHaveLength(2);
     expect(screen.queryByText('已保留原生推理状态')).toBeNull();
   } finally {
     cleanup();
