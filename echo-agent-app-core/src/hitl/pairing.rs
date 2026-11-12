@@ -153,6 +153,7 @@ pub struct HitlRequestIdentity {
 pub struct PairedHumanLoopRequest {
     pub request: HumanLoopRequest,
     pub identity: HitlRequestIdentity,
+    pub deadline: tokio::time::Instant,
 }
 
 impl PairedHumanLoopRequest {
@@ -184,6 +185,11 @@ pub fn pair_request(
         scope.task_id = request.task_id.clone();
     }
     let paired = PairedHumanLoopRequest {
+        deadline: tokio::time::Instant::now()
+            + request
+                .timeout
+                .unwrap_or(std::time::Duration::from_secs(300))
+                .min(std::time::Duration::from_secs(300)),
         identity: HitlRequestIdentity {
             request_id,
             response_target: uuid::Uuid::new_v4().to_string(),
@@ -202,6 +208,27 @@ pub trait PairedHumanLoopProvider: Send + Sync {
         &self,
         request: PairedHumanLoopRequest,
     ) -> BoxFuture<'_, Result<HumanLoopResponse, echo_agent::error::ReactError>>;
+
+    fn request_observed(
+        &self,
+        request: PairedHumanLoopRequest,
+    ) -> BoxFuture<'_, super::ObservedHumanLoopResult> {
+        Box::pin(async move {
+            super::ObservedHumanLoopResult::new(self.request_paired(request).await, false)
+        })
+    }
+
+    /// Observe only the outcome selected by the original request owner.
+    /// Providers must not publish their own competing submission as a decision.
+    /// Return true when this provider owns outcome observation, so arbitration
+    /// uses one journal writer even when multiple surfaces show the request.
+    fn observe_outcome(
+        &self,
+        _identity: &HitlRequestIdentity,
+        _outcome: super::HitlRequestOutcome,
+    ) -> echo_agent::error::Result<bool> {
+        Ok(false)
+    }
 }
 
 #[cfg(test)]

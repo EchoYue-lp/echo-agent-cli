@@ -62,6 +62,8 @@ export function handleChatEventEnvelope(envelope: ChatEventEnvelope, ctx: EventC
       identity.scope.turn_id !== envelope.turn_id
     )
       return;
+    const presentation = presentationRecordFromEnvelope(envelope);
+    if (presentation) useChatStore.getState().recordNativePresentation(presentation);
   }
   switch (payload.source) {
     case 'agent': {

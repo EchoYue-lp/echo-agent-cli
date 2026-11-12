@@ -133,7 +133,9 @@ impl ChatEventLog {
     ) -> Result<ChatEventEnvelope, ChatEventLogError> {
         if matches!(
             &event,
-            ChatDriverEvent::InputLifecycle(_) | ChatDriverEvent::WeixinControlDelivery(_)
+            ChatDriverEvent::InputLifecycle(_)
+                | ChatDriverEvent::WeixinControlDelivery(_)
+                | ChatDriverEvent::ChannelDelivery(_)
         ) {
             return Err(ChatEventLogError::InvalidEvent(
                 "durable ingress/control writes must use their original owner".to_string(),
@@ -345,7 +347,10 @@ impl ChatEventLog {
         let Some(authority) = guard.as_mut() else {
             return Ok(Vec::new());
         };
-        let (through, head) = advance_native_publication_projection(authority)?;
+        let (through, head, coverage) = advance_native_publication_projection_with_coverage(
+            authority,
+            authority.journal.last_sequence(),
+        )?;
         if through < head {
             return Err(ChatEventLogError::NativeHistoryPending {
                 through_sequence: through,
@@ -353,7 +358,11 @@ impl ChatEventLog {
             });
         }
         self.prune_native_history_checkpointed(authority, &selected_stream_id);
-        let events = native_publications_for_message(authority, message, None)?;
+        let complete = coverage
+            .tool_requests
+            .as_ref()
+            .is_some_and(|coverage| coverage.first_observed_sequence == 1);
+        let events = native_publications_for_message(authority, message, None, complete)?;
         drop(guard);
         drop(cached);
         self.evict_inactive_streams(None);
@@ -370,8 +379,13 @@ impl ChatEventLog {
         cancel: &echo_agent::agent::CancellationToken,
     ) -> Result<Vec<ChatEventEnvelope>, ChatEventLogError> {
         self.native_history_publications_batch_async(
-            workspace_id, conversation_id, std::slice::from_ref(message), cancel,
-        ).await.map(|rows| rows.into_iter().next().unwrap_or_default())
+            workspace_id,
+            conversation_id,
+            std::slice::from_ref(message),
+            cancel,
+        )
+        .await
+        .map(|rows| rows.into_iter().next().unwrap_or_default())
     }
 
     /// 同一历史读取共享原generation/冻结head与一次batch推进，避免每条消息重复fsync。
@@ -386,7 +400,10 @@ impl ChatEventLog {
         if cancel.is_cancelled() {
             return Err(ChatEventLogError::NativeHistoryReadCancelled);
         }
-        if !messages.iter().any(native_history_message_requires_publications) {
+        if !messages
+            .iter()
+            .any(native_history_message_requires_publications)
+        {
             return Ok(vec![Vec::new(); messages.len()]);
         }
         let workspace_id = workspace_id.to_string();
@@ -463,7 +480,10 @@ impl ChatEventLog {
             cursor
         } else {
             let Some(cached) = self.stream_journal(&stream, false)? else {
-                return Ok(NativeHistoryReadStep::Ready(vec![Vec::new(); messages.len()]));
+                return Ok(NativeHistoryReadStep::Ready(vec![
+                    Vec::new();
+                    messages.len()
+                ]));
             };
             let (identity, head) = {
                 let guard = lock_cached_stream(&cached);
@@ -489,25 +509,35 @@ impl ChatEventLog {
         if authority.journal.journal_identity() != &cursor.journal_identity {
             return Err(ChatEventLogError::NativeHistoryReadChanged);
         }
-        let (through, _) = match advance_native_publication_projection_through(authority, cursor.head) {
-            Ok(progress) => progress,
-            Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. }) => {
-                // 其它读者/retention已推进原覆盖：整批重定同generation的读点。
-                cursor.head = authority.journal.last_sequence();
-                drop(guard);
-                return Ok(NativeHistoryReadStep::Pending(cursor));
-            }
-            Err(error) => return Err(error),
-        };
+        let (through, _, coverage) =
+            match advance_native_publication_projection_with_coverage(authority, cursor.head) {
+                Ok(progress) => progress,
+                Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. }) => {
+                    // 其它读者/retention已推进原覆盖：整批重定同generation的读点。
+                    cursor.head = authority.journal.last_sequence();
+                    drop(guard);
+                    return Ok(NativeHistoryReadStep::Pending(cursor));
+                }
+                Err(error) => return Err(error),
+            };
         if through < cursor.head {
             drop(guard);
             return Ok(NativeHistoryReadStep::Pending(cursor));
         }
         let mut events = Vec::with_capacity(messages.len());
         for message in messages {
-            if cancel.is_cancelled() { return Err(ChatEventLogError::NativeHistoryReadCancelled); }
-            if !native_history_message_requires_publications(message) { events.push(Vec::new()); continue; }
-            match native_publications_for_message(authority, message, Some(cursor.head)) {
+            if cancel.is_cancelled() {
+                return Err(ChatEventLogError::NativeHistoryReadCancelled);
+            }
+            if !native_history_message_requires_publications(message) {
+                events.push(Vec::new());
+                continue;
+            }
+            let complete = coverage
+                .tool_requests
+                .as_ref()
+                .is_some_and(|coverage| coverage.first_observed_sequence == 1);
+            match native_publications_for_message(authority, message, Some(cursor.head), complete) {
                 Ok(originals) => events.push(originals),
                 Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. }) => {
                     // 任一消息越过原读点时整批重取同generation，不能混合前后head。
@@ -792,7 +822,11 @@ impl ChatEventLog {
                             input_id: identity.input_id.clone(),
                         });
                     }
-                    if current.projection.receipt.phase == ConversationInputPhase::Cancelled {
+                    if current.projection.receipt.phase == ConversationInputPhase::Cancelled
+                        || (current.projection.receipt.phase == ConversationInputPhase::TurnSettled
+                            && current.projection.receipt.drained
+                            && current.projection.receipt.outcome.is_some())
+                    {
                         // A late recovery observation belongs to an older
                         // owner; it must never resurrect a user-abandoned
                         // input, even when it carries no expected revision.
@@ -2185,6 +2219,29 @@ impl ChatEventLog {
         if segments.len() <= self.retention.max_segments && !metadata.cleanup_pending {
             return;
         }
+        let natural_keep = segments
+            .get(segments.len().saturating_sub(self.retention.max_segments))
+            .map_or(metadata.retained_floor, |segment| segment.start_sequence);
+        let keep_from = authority
+            .pins
+            .earliest()
+            .map_or(natural_keep, |pin| natural_keep.min(pin));
+        let keep_from = authority
+            .channel_readers
+            .values()
+            .fold(keep_from, |keep, after| keep.min(after.saturating_add(1)));
+        if !metadata.cleanup_pending
+            && !segments
+                .iter()
+                .take(segments.len().saturating_sub(1))
+                .any(|segment| segment.end_sequence < keep_from)
+        {
+            // Pending inputs/deliveries already retain the original prefix.
+            // Do not synchronously materialize every streaming delta when no
+            // closed segment can be removed. History readers still advance
+            // their own bounded projection before returning derived facts.
+            return;
+        }
         // 原journal prune合同要求先耐久保存将被裁前缀。投影失败/追平未完时保原事实，
         // 不能重试已commit的append，也不能拿缺原pub的history冒成功。
         match advance_native_publication_projection(authority) {
@@ -2216,6 +2273,10 @@ impl ChatEventLog {
             .pins
             .earliest()
             .map_or(natural_keep, |pin| natural_keep.min(pin));
+        let keep_from = authority
+            .channel_readers
+            .values()
+            .fold(keep_from, |keep, after| keep.min(after.saturating_add(1)));
         #[cfg(feature = "test-utils")]
         native_history_perf_io_event(authority, "retention_prune", "attempt");
         match authority.journal.prune_closed_segments_before(keep_from) {

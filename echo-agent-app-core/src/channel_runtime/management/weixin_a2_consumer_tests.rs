@@ -75,13 +75,13 @@ impl ReplyReceiptCapture {
         Ok(events.clone())
     }
 
-    fn verify(&self, client_ids: &[&str]) -> anyhow::Result<()> {
+    fn verify(&self, client_ids: &[(&str, u64)]) -> anyhow::Result<()> {
         let events = self.snapshot()?;
         anyhow::ensure!(
             events.len() == client_ids.len(),
             "actual accepted observation count mismatch"
         );
-        for (event, client_id) in events.iter().zip(client_ids) {
+        for (event, (client_id, ordinal)) in events.iter().zip(client_ids) {
             anyhow::ensure!(
                 event.explicit_root,
                 "receipt observation inherited a caller span"
@@ -113,12 +113,8 @@ impl ReplyReceiptCapture {
                     == Some("Weixin original reply received its platform acknowledgement"),
                 "accepted observation included non-canonical text"
             );
-            let ordinal = client_id
-                .rsplit(':')
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("receipt ordinal missing"))?;
             anyhow::ensure!(
-                event.values.get("reply_ordinal").map(String::as_str) == Some(ordinal),
+                event.values.get("reply_ordinal") == Some(&ordinal.to_string()),
                 "receipt ordinal changed"
             );
         }
@@ -193,6 +189,8 @@ struct Provider {
 struct Pages {
     admitted_pages: std::sync::atomic::AtomicUsize,
     messages: Vec<(String, String)>,
+    peer_overrides: std::collections::HashMap<String, String>,
+    text_overrides: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 struct LocalProvider {
@@ -316,8 +314,8 @@ async fn poll(
     let messages = match selected {
         Some((provider_id, text)) => vec![serde_json::json!({
             "message_id": provider_id, "message_type": 1,
-            "from_user_id": state.account.user_id,
-            "item_list": [{"type": 1, "text_item": {"text": text}}],
+            "from_user_id": state.pages.as_ref().and_then(|pages|pages.peer_overrides.get(provider_id)).unwrap_or(&state.account.user_id),
+            "item_list": [{"type": 1, "text_item": {"text": state.pages.as_ref().and_then(|pages|pages.text_overrides.lock().ok().and_then(|texts|texts.get(provider_id).cloned())).unwrap_or_else(||text.clone())}}],
         })],
         _ => Vec::new(),
     };
@@ -342,7 +340,12 @@ async fn send(
         && request
             .pointer("/msg/to_user_id")
             .and_then(serde_json::Value::as_str)
-            == Some(state.account.user_id.as_str())
+            .is_some_and(|peer| {
+                peer == state.account.user_id
+                    || state.pages.as_ref().is_some_and(|pages| {
+                        pages.peer_overrides.values().any(|allowed| allowed == peer)
+                    })
+            })
         && request
             .pointer("/msg/client_id")
             .and_then(serde_json::Value::as_str)
@@ -425,11 +428,18 @@ fn protocol_base(request: &serde_json::Value) -> bool {
 // 与旧冷重开用例共用应用原 owner；只替换模型依赖和临时产品数据根。
 async fn application(
     root: &Path,
-    llm: Arc<echo_agent::testing::MockLlmClient>,
+    llm: Arc<dyn echo_agent::llm::LlmClient>,
 ) -> anyhow::Result<(crate::runtime::ApplicationLifecycleOwner, Arc<AppState>)> {
+    let artifacts = root.join("artifacts");
+    std::fs::create_dir_all(&artifacts)?;
     let primary = echo_agent::agent::AgentHandle::new(
         echo_agent::agent::ReactAgentBuilder::new()
             .model("local-a2-consumer")
+            .enable_tools()
+            .enable_human_in_loop()
+            .tool_output_artifacts(echo_agent::tools::artifact::ToolOutputArtifactConfig::new(
+                artifacts, "conversation_or_30d",
+            ))
             .llm_client(llm.clone())
             .build()?,
     );
@@ -766,6 +776,21 @@ async fn child_entry(local_channel: LocalChannel) -> anyhow::Result<()> {
     }
     if phase == "managed-long-stop" {
         return managed_long_stop_case().await;
+    }
+    if phase == "queued-peer-shutdown" {
+        return queued_peer_no_effect_case(false).await;
+    }
+    if phase == "queued-peer-stop" {
+        return queued_peer_no_effect_case(true).await;
+    }
+    if phase == "real-hitl-im" {
+        return real_hitl_priority_case(false).await;
+    }
+    if phase == "real-hitl-gui" {
+        return real_hitl_priority_case(true).await;
+    }
+    if phase == "public-delivery-pressure" {
+        return public_delivery_pressure_case().await;
     }
     if phase == "repair-and-crash" {
         let log = Arc::new(crate::chat_event_log::ChatEventLog::open(
@@ -1358,6 +1383,44 @@ async fn input_projection(
     .await?
 }
 
+fn prepared_client_ids(
+    state: &AppState,
+    input: &ConversationInputProjection,
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    use sha2::Digest;
+    let root = input
+        .receipt
+        .turn_id
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("original input root missing"))?;
+    let mut reader = state.storage.chat_events.channel_reader_after(
+        &input.receipt.identity.address.workspace_id,
+        Some(&input.receipt.identity.address.conversation_id),
+        root,
+        0,
+    )?;
+    let mut ids = std::collections::HashSet::new();
+    loop {
+        let before = reader.position();
+        for envelope in reader.read_batch()? {
+            if let crate::chat_driver::ChatDriverEvent::ChannelDelivery(fact) = envelope.payload
+                && let crate::channel_delivery::ChannelDeliveryFact::Prepared {
+                    delivery_id, ..
+                } = fact.as_ref()
+            {
+                ids.insert(format!(
+                    "eclip:{}",
+                    hex::encode(sha2::Sha256::digest(delivery_id.as_bytes()))
+                ));
+            }
+        }
+        if reader.position() == before {
+            break;
+        }
+    }
+    Ok(ids)
+}
+
 async fn completed_network_input(
     state: &AppState,
     provider: &LocalProvider,
@@ -1412,6 +1475,8 @@ async fn managed_reconnect_case() -> anyhow::Result<()> {
     let account = account(suffix);
     let pages = Arc::new(Pages {
         admitted_pages: std::sync::atomic::AtomicUsize::new(1),
+        peer_overrides: Default::default(),
+        text_overrides: Default::default(),
         messages: vec![
             ("managed-first".into(), "original durable input".into()),
             ("managed-first".into(), "original durable input".into()),
@@ -1728,10 +1793,11 @@ async fn managed_reconnect_case() -> anyhow::Result<()> {
             });
             anyhow::ensure!(persisted == 1 && claimed == 1 && expected.receipt.attempt == Some(1),
                 "network input did not retain its single DATA and claim");
-            let client_prefix = format!("eko-input:{}:", expected.receipt.identity.input_id);
+            let client_ids=prepared_client_ids(&state,expected)?;
+            anyhow::ensure!(client_ids.len()==1,"fixture business answer did not have exactly one original prepared message");
             let accepted_replies = provider.observed.borrow().sends.iter().filter(|request| {
                 request.pointer("/msg/client_id").and_then(Value::as_str)
-                    .is_some_and(|client_id| client_id.starts_with(&client_prefix))
+                    .is_some_and(|client_id| client_ids.contains(client_id))
                     && request.pointer("/msg/item_list/0/text_item/text").and_then(Value::as_str) == Some(BUSINESS_REPLY)
             }).count();
             anyhow::ensure!(accepted_replies == 1,
@@ -1873,6 +1939,8 @@ async fn managed_long_stop_case() -> anyhow::Result<()> {
     let account = account("managed-long-stop");
     let pages = Arc::new(Pages {
         admitted_pages: std::sync::atomic::AtomicUsize::new(1),
+        peer_overrides: Default::default(),
+        text_overrides: Default::default(),
         messages: vec![
             ("managed-long-first".into(), "original long reply".into()),
             ("managed-long-next".into(), "new incarnation reply".into()),
@@ -1951,9 +2019,11 @@ async fn managed_long_stop_case() -> anyhow::Result<()> {
             OutboundMessage::new("weixin", &target, ChatType::Direct, "ORIGINAL_LATE_FENCE")
                 .with_reply_to("managed-long-first"),
         );
-        let old_prefix = format!("eko-input:{}:", first.receipt.identity.input_id);
+        let old_ids=tokio::time::timeout(Duration::from_secs(2),async {
+            loop {let ids=prepared_client_ids(&state,&first)?;if ids.len()==chunks.len() {return Ok::<_,anyhow::Error>(ids);}tokio::task::yield_now().await;}
+        }).await??;
         anyhow::ensure!(held_request.pointer("/msg/client_id").and_then(Value::as_str)
-            .is_some_and(|value| value.starts_with(&old_prefix)), "held HTTP lost original input client identity");
+            .is_some_and(|value| old_ids.contains(value)), "held HTTP lost original input client identity");
         anyhow::ensure!(held_request.pointer("/msg/item_list/0/text_item/text").and_then(Value::as_str)
             == chunks.first().map(String::as_str), "held request was not the original first long chunk");
         anyhow::ensure!(provider.observed.borrow().sends.iter().all(|request|
@@ -1991,10 +2061,10 @@ async fn managed_long_stop_case() -> anyhow::Result<()> {
         anyhow::ensure!(handle.management_snapshot().await.shutdown_settled, "Stop lacked original physical settlement");
         observation_step = "accepted-after-original-http";
         let old_client_id = held_request.pointer("/msg/client_id").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("original accepted client identity missing"))?;
-        accepted_observations.verify(&[old_client_id])?;
+        accepted_observations.verify(&[(old_client_id,1)])?;
         let before_reconnect = provider.observed.borrow().clone();
         let old_count = before_reconnect.sends.iter().filter(|request|
-            request.pointer("/msg/client_id").and_then(Value::as_str).is_some_and(|id| id.starts_with(&old_prefix))).count();
+            request.pointer("/msg/client_id").and_then(Value::as_str).is_some_and(|id| old_ids.contains(id))).count();
         anyhow::ensure!(old_count == 1 && before_reconnect.sends.iter().filter(|request|
             request.pointer("/msg/item_list/0/text_item/text").and_then(Value::as_str)
                 == chunks.first().map(String::as_str)).count() == 1,
@@ -2039,17 +2109,18 @@ async fn managed_long_stop_case() -> anyhow::Result<()> {
         }
         let after = provider.observed.borrow().clone();
         anyhow::ensure!(after.sends.iter().filter(|request| request.pointer("/msg/client_id").and_then(Value::as_str)
-            .is_some_and(|id| id.starts_with(&old_prefix))).count() == old_count,
+            .is_some_and(|id| old_ids.contains(id))).count() == old_count,
             "old incarnation output entered the reopened session");
-        let new_prefix = format!("eko-input:{}:", second.receipt.identity.input_id);
-        anyhow::ensure!(new_prefix != old_prefix && after.sends.iter().filter(|request|
-            request.pointer("/msg/client_id").and_then(Value::as_str).is_some_and(|id| id.starts_with(&new_prefix))
+        let new_ids=prepared_client_ids(&state,&second)?;
+        anyhow::ensure!(new_ids.len()==1 && old_ids.is_disjoint(&new_ids),"new input borrowed old prepared identity");
+        anyhow::ensure!(after.sends.iter().filter(|request|
+            request.pointer("/msg/client_id").and_then(Value::as_str).is_some_and(|id| new_ids.contains(id))
             && request.pointer("/msg/item_list/0/text_item/text").and_then(Value::as_str) == Some(BUSINESS_REPLY)).count() == 1,
             "new input lacked its own exactly-once original reply identity");
         observation_step = "accepted-after-new-http";
-        let new_client_id = after.sends.iter().find(|request| request.pointer("/msg/client_id").and_then(Value::as_str).is_some_and(|id| id.starts_with(&new_prefix)))
+        let new_client_id = after.sends.iter().find(|request| request.pointer("/msg/client_id").and_then(Value::as_str).is_some_and(|id| new_ids.contains(id)))
             .and_then(|request| request.pointer("/msg/client_id")).and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("new accepted client identity missing"))?;
-        accepted_observations.verify(&[old_client_id, new_client_id])?;
+        accepted_observations.verify(&[(old_client_id,1),(new_client_id,1)])?;
         observation_step = "late-old-fence";
         let new_delivery = channels.weixin_delivery.lock()
             .map_err(|_| anyhow::anyhow!("current delivery slot unavailable"))?
@@ -2062,7 +2133,7 @@ async fn managed_long_stop_case() -> anyhow::Result<()> {
             "new accepting delivery did not reject the real old template with typed StaleDelivery");
         anyhow::ensure!(provider.observed.borrow().send_requests == sends_before_stale,
             "late original fence reached HTTP");
-        accepted_observations.verify(&[old_client_id, new_client_id])?;
+        accepted_observations.verify(&[(old_client_id,1),(new_client_id,1)])?;
         anyhow::ensure!(llm.call_count() == 6, "Stop/reconnect ran another model attempt");
         observation_step = "final-stop";
         control_original(&channels, &state, ChannelControlAction::Stop).await?;
@@ -2179,6 +2250,325 @@ async fn consumer_process_entry() -> anyhow::Result<()> {
     child_entry(WeixinChannel::for_local_fixture).await
 }
 
+struct HttpGatedModel {
+    inner: Arc<echo_agent::testing::MockLlmClient>,
+    held: tokio::sync::watch::Receiver<Option<Value>>,
+    cancel: CancellationToken,
+    stream_calls: std::sync::atomic::AtomicUsize,
+}
+impl echo_agent::llm::LlmClient for HttpGatedModel {
+    fn chat(
+        &self,
+        request: echo_agent::llm::ChatRequest,
+    ) -> futures::future::BoxFuture<'_, echo_agent::error::Result<echo_agent::llm::ChatResponse>>
+    {
+        self.inner.chat(request)
+    }
+    fn chat_stream(
+        &self,
+        request: echo_agent::llm::ChatRequest,
+    ) -> futures::future::BoxFuture<
+        '_,
+        echo_agent::error::Result<
+            futures::stream::BoxStream<
+                'static,
+                echo_agent::error::Result<echo_agent::llm::ChatChunk>,
+            >,
+        >,
+    > {
+        Box::pin(async move {
+            use futures::StreamExt;
+            let gate_required = self.stream_calls.fetch_add(1, Ordering::SeqCst) == 1;
+            let mut source = self.inner.chat_stream(request).await?;
+            let mut held = self.held.clone();
+            let cancel = self.cancel.clone();
+            Ok(async_stream::try_stream! {
+                // 后继模型事件必须发生在真实 HTTP 已进入 provider、尚未返回 ret0 时。
+                while gate_required && held.borrow_and_update().is_none() {
+                    let changed=tokio::select! {
+                        _=cancel.cancelled()=>Err(echo_agent::error::ReactError::Other("controlled model gate canceled during fixture cleanup".into())),
+                        result=held.changed()=>result.map_err(|error|echo_agent::error::ReactError::Other(error.to_string())),
+                    };
+                    changed?;
+                }
+                while let Some(chunk) = source.next().await { yield chunk?; }
+            }.boxed())
+        })
+    }
+    fn model_name(&self) -> &str {
+        "http-gated-original-model"
+    }
+}
+
+async fn public_delivery_pressure_case() -> anyhow::Result<()> {
+    use crate::conversation_input::{ConversationInputOutcome, ConversationInputPhase};
+    use echo_agent::agent::{AssistantMessageBlock, AssistantPhase};
+    use echo_agent::llm::types::DeltaMessage;
+    use echo_agent::testing::{MockLlmClient, StreamChunk};
+    let temporary = tempfile::tempdir()?;
+    let account = account("public-pressure");
+    let pages = Arc::new(Pages {
+        admitted_pages: std::sync::atomic::AtomicUsize::new(1),
+        peer_overrides: Default::default(),
+        text_overrides: Default::default(),
+        messages: vec![
+            ("pressure-first".into(), "first original request".into()),
+            ("pressure-next".into(), "next original request".into()),
+        ],
+    });
+    let (request, captured) = tokio::sync::watch::channel(None);
+    let gate = Arc::new(HeldSend {
+        request,
+        release: tokio::sync::Notify::new(),
+    });
+    let provider = LocalProvider::start_with_send_gate(
+        account.clone(),
+        None,
+        Some(pages.clone()),
+        Some(gate.clone()),
+    )
+    .await?;
+    let block = |phase, text: String, sequence, complete| AssistantMessageBlock {
+        provider_source: None,
+        block_id: if phase == AssistantPhase::Reasoning {
+            "original-reasoning".into()
+        } else {
+            format!("original-{sequence}")
+        },
+        request_id: if phase == AssistantPhase::Commentary {
+            "progress-request".into()
+        } else {
+            "pressure-final-request".into()
+        },
+        sequence,
+        phase,
+        delta: text,
+        complete,
+        provider: None,
+        reasoning: None,
+    };
+    let mut progress = vec![StreamChunk::Delta(Box::new(DeltaMessage {
+        assistant_blocks: Some(vec![block(
+            AssistantPhase::Commentary,
+            format!("{LONG_REPLY_PREFIX}公开进度。"),
+            1,
+            true,
+        )]),
+        ..Default::default()
+    }))];
+    progress.push(StreamChunk::Terminal {
+        finish_reason: Some("continue".into()),
+        usage: None,
+    });
+    let mut chunks = Vec::new();
+    for sequence in 2..=5001 {
+        chunks.push(StreamChunk::Delta(Box::new(DeltaMessage {
+            assistant_blocks: Some(vec![block(
+                AssistantPhase::Reasoning,
+                "private".into(),
+                sequence,
+                sequence == 5001,
+            )]),
+            ..Default::default()
+        })));
+    }
+    let source_file = temporary.path().join("product-data/pressure-source.txt");
+    let tool = serde_json::from_value(
+        serde_json::json!({"index":0,"id":"pressure-original-read","type":"function","function":{"name":"read_file","arguments":serde_json::json!({"path":source_file}).to_string()}}),
+    )?;
+    chunks.push(StreamChunk::Delta(Box::new(DeltaMessage {
+        tool_calls: Some(vec![tool]),
+        ..Default::default()
+    })));
+    chunks.push(StreamChunk::Terminal {
+        finish_reason: Some("tool_calls".into()),
+        usage: None,
+    });
+    let routing = r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#;
+    let critique = r#"{"score":9.0,"passed":true,"feedback":"verified","suggestions":[]}"#;
+    let mock = Arc::new(
+        MockLlmClient::new()
+            .with_response(routing)
+            .with_stream_script(progress)
+            .then_tool_call(
+                "discover-pressure-read",
+                "tool_search",
+                r#"{"query":"read_file"}"#,
+            )
+            .with_stream_script(chunks)
+            .with_response("first confirmed answer")
+            .with_response(critique)
+            .with_responses([routing, BUSINESS_REPLY, critique]),
+    );
+    let model_gate_cancel = CancellationToken::new();
+    let client: Arc<dyn echo_agent::llm::LlmClient> = Arc::new(HttpGatedModel {
+        inner: mock.clone(),
+        held: captured.clone(),
+        cancel: model_gate_cancel.clone(),
+        stream_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let (mut lifecycle, state) = application(temporary.path(), client).await?;
+    std::fs::write(&source_file, "PRESSURE_REAL_FILE")?;
+    let mut runtime = ChannelRuntime::from_state(Arc::downgrade(&state));
+    runtime.weixin_fixture_address = Some(provider.address);
+    let channels = Arc::new(runtime);
+    lifecycle.bind_channel_runtime(channels.clone());
+    let observed = async {
+        let revision = state.config.configuration_snapshot().await.1;
+        state.update_channels_config_owned(revision, move |config| { config.weixin.enabled = true; config.weixin.account = Some(account); Ok(()) }).await?;
+        control_original(&channels, &state, ChannelControlAction::Start).await?;
+        let original_first=input_projection(&state,"pressure-first").await?;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let first=state.storage.chat_events.observed_channel_input(original_first.receipt.identity.clone()).await?;
+                if first.receipt.phase == ConversationInputPhase::TurnSettled {
+                    anyhow::ensure!(first.receipt.outcome == Some(ConversationInputOutcome::Completed), "original first execution failed: {:?}", first.receipt);
+                    break Ok::<_, anyhow::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await??;
+        anyhow::ensure!(captured.borrow().is_some(), "no real HTTP request entered provider");
+        anyhow::ensure!(provider.observed.borrow().sends.is_empty(), "held HTTP was called accepted");
+        pages.admitted_pages.store(2, Ordering::SeqCst);
+        let original_next=input_projection(&state,"pressure-next").await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let next=state.storage.chat_events.observed_channel_input(original_next.receipt.identity.clone()).await?;
+                if next.receipt.phase == ConversationInputPhase::TurnSettled {
+                    anyhow::ensure!(next.receipt.outcome == Some(ConversationInputOutcome::Completed), "next execution failed");
+                    break Ok::<_, anyhow::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await??;
+        anyhow::ensure!(mock.call_count() == 9, "network backlog blocked the next original model execution");
+        let first = input_projection(&state, "pressure-first").await?;
+        let root = first.receipt.turn_id.as_deref().ok_or_else(|| anyhow::anyhow!("missing original root"))?;
+        let mut reader = state.storage.chat_events.channel_reader_after(&first.receipt.identity.address.workspace_id, Some(&first.receipt.identity.address.conversation_id), root, 0)?;
+        let mut reasoning = 0_usize;
+        let mut tool_results=0_usize;
+        loop {
+            let before = reader.position();
+            for event in reader.read_batch()? {
+                if let crate::chat_driver::ChatDriverEvent::Agent(agent)=&event.payload {
+                    if matches!(&agent.payload,echo_agent::agent::AgentEvent::AssistantMessage {block} if block.phase==AssistantPhase::Reasoning) {reasoning=reasoning.saturating_add(1);}
+                    if matches!(&agent.payload,echo_agent::agent::AgentEvent::ToolResult {call_id,name,result} if call_id=="pressure-original-read" && name=="read_file" && result.success && result.output.contains("PRESSURE_REAL_FILE")) {tool_results=tool_results.saturating_add(1);}
+                }
+            }
+            if reader.position() == before { break; }
+        }
+        anyhow::ensure!(reasoning >= 5000, "fixture did not produce the required original runtime events: {reasoning}");
+        anyhow::ensure!(tool_results==1,"held HTTP prevented the real original tool result or duplicated it: {tool_results}");
+        gate.release.notify_one();
+        let second = completed_network_input(&state, &provider, "pressure-next", 1).await?;
+        anyhow::ensure!(second.receipt.drained, "next original input was not drained");
+        let texts: Vec<_> = provider.observed.borrow().sends.iter().filter_map(|request| request.pointer("/msg/item_list/0/text_item/text").and_then(Value::as_str).map(ToString::to_string)).collect();
+        anyhow::ensure!(texts.iter().all(|text| !text.contains("private") && !text.contains("consumer closed") && !text.contains("PRESSURE_REAL_FILE") && !text.contains("[tool:")), "internal events reached IM");
+        control_original(&channels, &state, ChannelControlAction::Stop).await?;
+        Ok::<_, anyhow::Error>((reasoning,tool_results))
+    }.await;
+    if let Err(error) = &observed {
+        eprintln!(
+            "PRESSURE_ORIGINAL_FAILURE:{error:?}; model_calls={}",
+            mock.call_count()
+        );
+        let (inputs, complete) = state.storage.chat_events.channel_input_bindings().await?;
+        for input in inputs {
+            let replay = state.storage.chat_events.replay(
+                &input.receipt.identity.address.workspace_id,
+                Some(&input.receipt.identity.address.conversation_id),
+                input
+                    .receipt
+                    .turn_id
+                    .as_deref()
+                    .unwrap_or(&input.receipt.identity.input_id),
+                0,
+            )?;
+            let mut classes = std::collections::BTreeMap::<String, usize>::new();
+            for event in replay.events {
+                let class = match event.payload {
+                    crate::chat_driver::ChatDriverEvent::Agent(agent) => match agent.payload {
+                        echo_agent::agent::AgentEvent::AssistantMessage { block } => format!(
+                            "agent:{:?}:own={}",
+                            block.phase,
+                            Some(event.root_turn_id.as_str()) == input.receipt.turn_id.as_deref()
+                        ),
+                        echo_agent::agent::AgentEvent::Error { source, message, .. } => {
+                            eprintln!("PRESSURE_ORIGINAL_RUNTIME_ERROR:{source}:{}", message.chars().take(500).collect::<String>());
+                            "agent:error".into()
+                        }
+                        echo_agent::agent::AgentEvent::ToolResult { name, result, .. } if !result.success => {
+                            eprintln!("PRESSURE_ORIGINAL_TOOL_ERROR:{name}:{}", result.error.as_deref().unwrap_or(&result.output).chars().take(500).collect::<String>());
+                            "agent:tool-failure".into()
+                        }
+                        echo_agent::agent::AgentEvent::FinalAnswer(_) => "agent:confirmed".into(),
+                        _ => "agent:other".into(),
+                    },
+                    crate::chat_driver::ChatDriverEvent::Execution(_) => "execution".into(),
+                    crate::chat_driver::ChatDriverEvent::ChannelDelivery(fact) => {
+                        format!("delivery:{:?}", std::mem::discriminant(fact.as_ref()))
+                    }
+                    _ => "other".into(),
+                };
+                *classes.entry(class).or_default() += 1;
+            }
+            eprintln!(
+                "PRESSURE_ORIGINAL_INPUT:complete={complete}; phase={:?}; outcome={:?}; reason={:?}; classes={classes:?}",
+                input.receipt.phase, input.receipt.outcome, input.receipt.reason
+            );
+        }
+    }
+    model_gate_cancel.cancel();
+    gate.release.notify_one();
+    let settled = lifecycle
+        .settle(crate::runtime::ApplicationLifecycleReason::Shutdown, None)
+        .await
+        .wait_final()
+        .await;
+    let actual = provider.close().await;
+    let (reasoning, tool_results) = observed?;
+    let actual = actual?;
+    anyhow::ensure!(
+        settled.is_clean(),
+        "original lifecycle did not settle: {:?}",
+        settled
+    );
+    emit(
+        serde_json::json!({"phase":"public-delivery-pressure", "model_calls":mock.call_count(), "original_reasoning_events":reasoning, "actual_tool_results":tool_results, "real_http_send_requests":actual.send_requests}),
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_http_backlog_keeps_5000_events_and_next_execution_alive() -> anyhow::Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let (receipt, parent_provider) = child(
+        temporary.path(),
+        "public-pressure",
+        "public-delivery-pressure",
+        9,
+        CHILD_TEST,
+    )
+    .await?;
+    anyhow::ensure!(
+        receipt
+            .get("original_reasoning_events")
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count >= 5000),
+        "missing pressure proof"
+    );
+    anyhow::ensure!(
+        parent_provider.send_requests == 0,
+        "isolated pressure case used unrelated parent provider"
+    );
+    anyhow::ensure!(
+        receipt.get("actual_tool_results").and_then(Value::as_u64) == Some(1),
+        "missing original tool-result proof"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn p1_clean_cold_ready_drives_and_sends_once_then_restart_is_quiet() -> anyhow::Result<()> {
     clean_cold_case(CHILD_TEST).await
@@ -2197,4 +2587,602 @@ async fn n1_confirmed_attempt_survives_torn_tail_without_new_effect() -> anyhow:
 #[tokio::test]
 async fn n2_complete_corruption_isolated_while_independent_input_recovers() -> anyhow::Result<()> {
     corrupt_isolation_case(CHILD_TEST).await
+}
+
+async fn queued_peer_no_effect_case(explicit_stop: bool) -> anyhow::Result<()> {
+    use crate::channel_delivery::ChannelDeliveryFact as Fact;
+    use crate::conversation_input::{ConversationInputOutcome, ConversationInputPhase};
+    let temporary = tempfile::tempdir()?;
+    let account = account(if explicit_stop {
+        "queued-stop"
+    } else {
+        "queued-shutdown"
+    });
+    let pages = Arc::new(Pages {
+        admitted_pages: std::sync::atomic::AtomicUsize::new(0),
+        peer_overrides: Default::default(),
+        text_overrides: Default::default(),
+        messages: vec![
+            (
+                "queued-second".into(),
+                "original input behind background notification".into(),
+            ),
+            ("queued-next".into(), "new input after Stop".into()),
+        ],
+    });
+    let (request, mut captured) = tokio::sync::watch::channel(None);
+    let gate = Arc::new(HeldSend {
+        request,
+        release: tokio::sync::Notify::new(),
+    });
+    let provider = LocalProvider::start_with_send_gate(
+        account.clone(),
+        None,
+        Some(pages.clone()),
+        Some(gate.clone()),
+    )
+    .await?;
+    let routing = r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#;
+    let critique = r#"{"score":9.0,"passed":true,"feedback":"verified","suggestions":[]}"#;
+    let llm = Arc::new(echo_agent::testing::MockLlmClient::new().with_responses([
+        routing,
+        BUSINESS_REPLY,
+        critique,
+        routing,
+        BUSINESS_REPLY,
+        critique,
+    ]));
+    let (initial, state) = application(temporary.path(), llm.clone()).await?;
+    let mut lifecycle = Some(initial);
+    let mut runtime = ChannelRuntime::from_state(Arc::downgrade(&state));
+    runtime.weixin_fixture_address = Some(provider.address);
+    let channels = Arc::new(runtime);
+    if let Some(owner) = lifecycle.as_mut() {
+        owner.bind_channel_runtime(channels.clone());
+    }
+    let mut notification_task = None;
+    let mut stop_task = None;
+    let mut restarted_owner = None;
+    let observed=async {
+        let revision=state.config.configuration_snapshot().await.1;let config_account=account.clone();state.update_channels_config_owned(revision,move|config|{config.weixin.enabled=true;config.weixin.account=Some(config_account);Ok(())}).await?;
+        control_original(&channels,&state,ChannelControlAction::Start).await?;
+        let delivery=channels.weixin_delivery_handle(&account.account_id,&account.generation).map_err(anyhow::Error::msg)?;
+        let target=echo_agent::channels::weixin::encode_target(&account.account_id,&account.user_id)?;
+        notification_task=Some(tokio::spawn(async move {delivery.send_with_context(echo_agent::channels::OutboundMessage::new("weixin",target,echo_agent::channels::ChatType::Direct,format!("{LONG_REPLY_PREFIX}original held background notification")),None,"original-held-notification").await}));
+        tokio::time::timeout(Duration::from_secs(10),async {while captured.borrow().is_none(){captured.changed().await?;}Ok::<_,anyhow::Error>(())}).await??;
+        pages.admitted_pages.store(1,Ordering::SeqCst);
+        let initial=input_projection(&state,"queued-second").await?;
+        let second=tokio::time::timeout(Duration::from_secs(10),async {loop {
+            let input=state.storage.chat_events.observed_channel_input(initial.receipt.identity.clone()).await?;
+            if input.receipt.phase==ConversationInputPhase::TurnSettled && input.receipt.outcome==Some(ConversationInputOutcome::Completed) {
+                let root=input.receipt.turn_id.as_deref().ok_or_else(||anyhow::anyhow!("settled root missing"))?;
+                let replay=state.storage.chat_events.replay(&input.receipt.identity.address.workspace_id,Some(&input.receipt.identity.address.conversation_id),root,0)?;
+                if replay.events.iter().any(|event|event.root_turn_id==root && matches!(&event.payload,crate::chat_driver::ChatDriverEvent::ChannelDelivery(fact) if matches!(fact.as_ref(),Fact::Started {..}))) {break Ok::<_,anyhow::Error>(input);}
+            }tokio::task::yield_now().await;
+        }}).await??;
+        let ids=prepared_client_ids(&state,&second)?;anyhow::ensure!(ids.len()==1 && llm.call_count()==3 && provider.observed.borrow().send_requests==1 && provider.observed.borrow().sends.is_empty(),"queued input did not finish independently before its actual network admission");
+        let coordinator=channels.coordinators.lock().map_err(|_|anyhow::anyhow!("coordinator unavailable"))?.get("weixin").and_then(|owners|owners.last()).cloned().ok_or_else(||anyhow::anyhow!("original coordinator missing"))?;
+        let (_,wake)=coordinator.find_session_wake("weixin",&second.receipt.identity.address.conversation_id).ok_or_else(||anyhow::anyhow!("original wake missing"))?;let cancel=wake.wiring.service_cancel.clone();
+        if explicit_stop {let stopping=channels.clone();let stop_state=state.clone();stop_task=Some(tokio::spawn(async move {control_original(&stopping,&stop_state,ChannelControlAction::Stop).await?;Ok::<_,anyhow::Error>(())}));}
+        else {let owner=lifecycle.take().ok_or_else(||anyhow::anyhow!("original lifecycle missing"))?;stop_task=Some(tokio::spawn(async move {let receipt=owner.settle(crate::runtime::ApplicationLifecycleReason::Shutdown,None).await.wait_final().await;anyhow::ensure!(receipt.is_clean(),"shutdown failed: {receipt:?}");Ok::<_,anyhow::Error>(())}));}
+        tokio::time::timeout(Duration::from_secs(2),cancel.cancelled()).await?;anyhow::ensure!(stop_task.as_ref().is_some_and(|task|!task.is_finished()),"shutdown abandoned the original held HTTP");
+        gate.release.notify_one();stop_task.take().ok_or_else(||anyhow::anyhow!("original shutdown missing"))?.await??;
+        let root=second.receipt.turn_id.as_deref().ok_or_else(||anyhow::anyhow!("root missing"))?;let replay=state.storage.chat_events.replay(&second.receipt.identity.address.workspace_id,Some(&second.receipt.identity.address.conversation_id),root,0)?;
+        let facts:Vec<_>=replay.events.iter().filter(|event|event.root_turn_id==root).filter_map(|event|match &event.payload {crate::chat_driver::ChatDriverEvent::ChannelDelivery(fact)=>Some(fact.as_ref()),_=>None}).collect();
+        anyhow::ensure!(facts.iter().any(|fact|matches!(fact,Fact::DeferredBeforeSend {..})) && !facts.iter().any(|fact|matches!(fact,Fact::Accepted {..}|Fact::Unknown {..})),"known unattempted send was lost or declared attempted");
+        anyhow::ensure!(provider.observed.borrow().sends.iter().all(|request|request.pointer("/msg/client_id").and_then(Value::as_str).is_none_or(|id|!ids.contains(id))),"queued body reached HTTP before restart");
+        if explicit_stop {
+            anyhow::ensure!(facts.iter().any(|fact|matches!(fact,Fact::Suppressed {..})),"explicit Stop did not withdraw queued body");
+            pages.admitted_pages.store(2,Ordering::SeqCst);control_original(&channels,&state,ChannelControlAction::Reconnect).await?;
+            let next=completed_network_input(&state,&provider,"queued-next",1).await?;anyhow::ensure!(ids.is_disjoint(&prepared_client_ids(&state,&next)?) && llm.call_count()==6,"Stop replayed old business/output identity");
+            anyhow::ensure!(provider.observed.borrow().sends.iter().all(|request|request.pointer("/msg/client_id").and_then(Value::as_str).is_none_or(|id|!ids.contains(id))),"withdrawn body returned after reconnect");
+        } else {
+            anyhow::ensure!(!facts.iter().any(|fact|matches!(fact,Fact::Suppressed {..}|Fact::SuppressedBeforeSend {..})),"App shutdown withdrew queued body");
+            let (mut owner,reopened)=application(temporary.path(),llm.clone()).await?;let mut runtime=ChannelRuntime::from_state(Arc::downgrade(&reopened));runtime.weixin_fixture_address=Some(provider.address);let restarted=Arc::new(runtime);owner.bind_channel_runtime(restarted.clone());restarted_owner=Some(owner);
+            let revision=reopened.config.configuration_snapshot().await.1;reopened.update_channels_config_owned(revision,move|config|{config.weixin.enabled=true;config.weixin.account=Some(account);Ok(())}).await?;control_original(&restarted,&reopened,ChannelControlAction::Start).await?;
+            tokio::time::timeout(Duration::from_secs(10),async {loop {if provider.observed.borrow().sends.iter().filter(|request|request.pointer("/msg/client_id").and_then(Value::as_str).is_some_and(|id|ids.contains(id))).count()==1 {break;}tokio::task::yield_now().await;}}).await?;
+            anyhow::ensure!(llm.call_count()==3,"output recovery reran original business");let restored=input_projection(&reopened,"queued-second").await?;anyhow::ensure!(restored.receipt.outcome==Some(ConversationInputOutcome::Completed) && restored.receipt.attempt==Some(1),"recovery changed original business receipt");
+        }
+        Ok::<_,anyhow::Error>(())
+    }.await;
+    if let Err(error) = &observed {
+        eprintln!("QUEUED_ORIGINAL_FAILURE:{error:?}");
+    }
+    gate.release.notify_one();
+    if let Some(task) = stop_task.take() {
+        task.await??;
+    }
+    let notification = if let Some(task) = notification_task.take() {
+        Some(task.await?)
+    } else {
+        None
+    };
+    if let Some(owner) = lifecycle.take() {
+        let receipt = owner
+            .settle(crate::runtime::ApplicationLifecycleReason::Shutdown, None)
+            .await
+            .wait_final()
+            .await;
+        anyhow::ensure!(receipt.is_clean(), "original cleanup failed: {receipt:?}");
+    }
+    if let Some(owner) = restarted_owner.take() {
+        let receipt = owner
+            .settle(crate::runtime::ApplicationLifecycleReason::Shutdown, None)
+            .await
+            .wait_final()
+            .await;
+        anyhow::ensure!(receipt.is_clean(), "restart cleanup failed: {receipt:?}");
+    }
+    let actual_result = provider.close().await;
+    observed?;
+    let actual = actual_result?;
+    anyhow::ensure!(
+        matches!(
+            notification,
+            Some(Ok(
+                echo_agent::channels::weixin::WeixinSendOutcome::Accepted { .. }
+            ))
+        ),
+        "original in-flight notification did not retain actual acknowledgement"
+    );
+    anyhow::ensure!(
+        actual.protocol_errors == 0 && actual.send_requests == actual.sends.len(),
+        "unconfirmed/rejected fixture request"
+    );
+    emit(
+        serde_json::json!({"phase":if explicit_stop {"queued-peer-stop"} else {"queued-peer-shutdown"},"model_calls":llm.call_count(),"real_http_send_requests":actual.send_requests,"accepted":actual.sends.len(),"protocol_errors":actual.protocol_errors}),
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_queued_peer_no_effect_survives_app_shutdown_without_business_replay()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (receipt, parent) = child(
+        temp.path(),
+        "queued-shutdown",
+        "queued-peer-shutdown",
+        3,
+        CHILD_TEST,
+    )
+    .await?;
+    anyhow::ensure!(
+        receipt.get("model_calls").and_then(Value::as_u64) == Some(3) && parent.send_requests == 0,
+        "invalid isolated shutdown proof"
+    );
+    Ok(())
+}
+#[tokio::test]
+async fn real_queued_peer_no_effect_is_withdrawn_only_by_explicit_stop() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (receipt, parent) = child(
+        temp.path(),
+        "queued-stop",
+        "queued-peer-stop",
+        6,
+        CHILD_TEST,
+    )
+    .await?;
+    anyhow::ensure!(
+        receipt.get("model_calls").and_then(Value::as_u64) == Some(6) && parent.send_requests == 0,
+        "invalid isolated Stop proof"
+    );
+    Ok(())
+}
+
+struct ControlledGuiAnswer {
+    admitted: tokio::sync::watch::Sender<Option<crate::hitl::HitlRequestIdentity>>,
+    release: tokio::sync::Notify,
+}
+impl crate::hitl::PairedHumanLoopProvider for ControlledGuiAnswer {
+    fn request_paired(
+        &self,
+        request: crate::hitl::PairedHumanLoopRequest,
+    ) -> futures::future::BoxFuture<
+        '_,
+        echo_agent::error::Result<echo_agent::human_loop::HumanLoopResponse>,
+    > {
+        Box::pin(async move {
+            request.validate()?;
+            self.admitted.send_replace(Some(request.identity));
+            self.release.notified().await;
+            Ok(echo_agent::human_loop::HumanLoopResponse::Text(
+                "CONTROLLED_GUI_WINNER".into(),
+            ))
+        })
+    }
+}
+fn real_hitl_priority_case(
+    gui_wins: bool,
+) -> futures::future::LocalBoxFuture<'static, anyhow::Result<()>> {
+    Box::pin(async move {
+        use crate::channel_delivery::ChannelDeliveryFact as Fact;
+        use crate::conversation_input::{ConversationInputOutcome, ConversationInputPhase};
+        let temp = tempfile::tempdir()?;
+        let account = account(if gui_wins {
+            "real-hitl-gui"
+        } else {
+            "real-hitl-im"
+        });
+        let pages = Arc::new(Pages {
+            admitted_pages: std::sync::atomic::AtomicUsize::new(1),
+            peer_overrides: Default::default(),
+            text_overrides: Default::default(),
+            messages: vec![
+                ("hitl-first".into(), "original long answer".into()),
+                ("hitl-second".into(), "ask original user".into()),
+                (
+                    "hitl-answer".into(),
+                    "not admitted until actual prompt".into(),
+                ),
+            ],
+        });
+        let (request, mut captured) = tokio::sync::watch::channel(None);
+        let gate = Arc::new(HeldSend {
+            request,
+            release: tokio::sync::Notify::new(),
+        });
+        let provider = LocalProvider::start_with_send_gate(
+            account.clone(),
+            None,
+            Some(pages.clone()),
+            Some(gate.clone()),
+        )
+        .await?;
+        let routing = r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#;
+        let critique = r#"{"score":9.0,"passed":true,"feedback":"verified","suggestions":[]}"#;
+        let llm = Arc::new(
+            echo_agent::testing::MockLlmClient::new()
+                .with_responses([
+                    routing.to_string(),
+                    format!(
+                        "{LONG_REPLY_PREFIX}{}",
+                        "original queued progress🙂".repeat(350)
+                    ),
+                    critique.to_string(),
+                    routing.to_string(),
+                ])
+                .then_tool_call(
+                    "discover-human-input",
+                    "tool_search",
+                    r#"{"query":"human_in_loop"}"#,
+                )
+                .then_tool_call(
+                    "actual-human-request",
+                    "human_in_loop",
+                    r#"{"reasoning":"ORIGINAL_HITL_REQUEST","approval_type":"LLM"}"#,
+                )
+                .with_responses([BUSINESS_REPLY, critique]),
+        );
+        let (mut lifecycle, state) = application(temp.path(), llm.clone()).await?;
+        let mut runtime = ChannelRuntime::from_state(Arc::downgrade(&state));
+        runtime.weixin_fixture_address = Some(provider.address);
+        let channels = Arc::new(runtime);
+        lifecycle.bind_channel_runtime(channels.clone());
+        let (admitted, mut gui_seen) = tokio::sync::watch::channel(None);
+        let gui = Arc::new(ControlledGuiAnswer {
+            admitted,
+            release: tokio::sync::Notify::new(),
+        });
+        if gui_wins {
+            let provider = gui.clone();
+            channels.install_gui_hitl_factory(Arc::new(move |_, _| {
+                Ok(provider.clone() as Arc<dyn crate::hitl::PairedHumanLoopProvider>)
+            }));
+        }
+        let operation: futures::future::LocalBoxFuture<'_, anyhow::Result<(usize, String)>> =
+            Box::pin(async {
+                let revision = state.config.configuration_snapshot().await.1;
+                state
+                    .update_channels_config_owned(revision, move |config| {
+                        config.weixin.enabled = true;
+                        config.weixin.account = Some(account);
+                        Ok(())
+                    })
+                    .await?;
+                control_original(&channels, &state, ChannelControlAction::Start).await?;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while captured.borrow().is_none() {
+                        captured.changed().await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await??;
+                let first = completed_network_input(&state, &provider, "hitl-first", 0).await?;
+                let first_root = first
+                    .receipt
+                    .turn_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("first root missing"))?;
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        if matches!(
+                            state.storage.chat_events.next_channel_delivery(
+                                &first.receipt.identity.address.workspace_id,
+                                &first.receipt.identity.address.conversation_id,
+                                first_root
+                            )?,
+                            Some(Fact::Prepared { is_hitl: false, .. })
+                        ) {
+                            break Ok::<_, anyhow::Error>(());
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await??;
+                pages.admitted_pages.store(2, Ordering::SeqCst);
+                let (second, question_id) = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let input = input_projection(&state, "hitl-second").await?;
+                        let Some(root) = input.receipt.turn_id.as_deref() else {
+                            tokio::task::yield_now().await;
+                            continue;
+                        };
+                        let replay = state.storage.chat_events.replay(
+                            &input.receipt.identity.address.workspace_id,
+                            Some(&input.receipt.identity.address.conversation_id),
+                            root,
+                            0,
+                        )?;
+                        anyhow::ensure!(
+                            !replay.truncated,
+                            "small HITL fixture unexpectedly truncated"
+                        );
+                        let question = replay
+                            .events
+                            .iter()
+                            .filter(|event| event.root_turn_id == root)
+                            .find_map(|event| match &event.payload {
+                                crate::chat_driver::ChatDriverEvent::ChannelDelivery(fact) => {
+                                    match fact.as_ref() {
+                                        Fact::Prepared {
+                                            delivery_id,
+                                            is_hitl: true,
+                                            ..
+                                        } => Some(delivery_id.clone()),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            });
+                        if let Some(question) = question {
+                            break Ok::<_, anyhow::Error>((input, question));
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await??;
+                anyhow::ensure!(
+                    second.receipt.phase != ConversationInputPhase::TurnSettled
+                        && provider.observed.borrow().sends.is_empty(),
+                    "HITL business or network completed without a response"
+                );
+                let root = second
+                    .receipt
+                    .turn_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("second root missing"))?;
+                let request_log = state.storage.chat_events.replay(
+                    &second.receipt.identity.address.workspace_id,
+                    Some(&second.receipt.identity.address.conversation_id),
+                    root,
+                    0,
+                )?;
+                let request_identity = request_log
+                    .events
+                    .iter()
+                    .find_map(|event| match &event.payload {
+                        crate::chat_driver::ChatDriverEvent::InputRequest {
+                            identity: Some(identity),
+                            ..
+                        } if identity.scope.root_turn_id.as_deref() == Some(root) => {
+                            Some(identity.clone())
+                        }
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("original scoped Input request was not journaled")
+                    })?;
+                anyhow::ensure!(
+                    request_identity.scope.workspace_id.as_deref()
+                        == Some(second.receipt.identity.address.workspace_id.as_str())
+                        && request_identity.scope.conversation_id.as_deref()
+                            == Some(second.receipt.identity.address.conversation_id.as_str()),
+                    "request borrowed another input scope"
+                );
+                let question_client = format!(
+                    "eclip:{}",
+                    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                        question_id.as_bytes()
+                    ))
+                );
+                if gui_wins {
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while gui_seen.borrow().is_none() {
+                            gui_seen.changed().await?;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await??;
+                    anyhow::ensure!(
+                        gui_seen.borrow().as_ref() == Some(&request_identity),
+                        "GUI provider observed a different original request"
+                    );
+                    gui.release.notify_one();
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            let input = input_projection(&state, "hitl-second").await?;
+                            if input.receipt.phase == ConversationInputPhase::TurnSettled
+                                && input.receipt.outcome
+                                    == Some(ConversationInputOutcome::Completed)
+                            {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await??;
+                    anyhow::ensure!(
+                        provider.observed.borrow().sends.is_empty(),
+                        "GUI answer manufactured an HTTP acknowledgement"
+                    );
+                }
+                gate.release.notify_one();
+                if !gui_wins {
+                    let text = tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            let sent = provider.observed.borrow().sends.clone();
+                            if sent.len() > 1 {
+                                let message = &sent[1];
+                                anyhow::ensure!(
+                                    message.pointer("/msg/client_id").and_then(Value::as_str)
+                                        == Some(question_client.as_str()),
+                                    "ordinary queued body overtook the actual HITL"
+                                );
+                                break Ok::<_, anyhow::Error>(
+                                    message
+                                        .pointer("/msg/item_list/0/text_item/text")
+                                        .and_then(Value::as_str)
+                                        .ok_or_else(|| anyhow::anyhow!("HITL text missing"))?
+                                        .to_string(),
+                                );
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await??;
+                    let target = text
+                        .split_whitespace()
+                        .skip_while(|word| *word != "/reply")
+                        .nth(1)
+                        .ok_or_else(|| anyhow::anyhow!("actual response target missing"))?;
+                    anyhow::ensure!(
+                        target == request_identity.response_target,
+                        "network prompt borrowed a different request target"
+                    );
+                    pages
+                        .text_overrides
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("fixture response page unavailable"))?
+                        .insert(
+                            "hitl-answer".into(),
+                            format!("/reply {target} CONTROLLED_IM_WINNER"),
+                        );
+                    pages.admitted_pages.store(3, Ordering::SeqCst);
+                }
+                let completed =
+                    completed_network_input(&state, &provider, "hitl-second", 1).await?;
+                anyhow::ensure!(
+                    completed.receipt.attempt == Some(1) && llm.call_count() == 8,
+                    "HITL response replayed business or changed original attempt"
+                );
+                let actual_count = provider
+                    .observed
+                    .borrow()
+                    .sends
+                    .iter()
+                    .filter(|request| {
+                        request.pointer("/msg/client_id").and_then(Value::as_str)
+                            == Some(question_client.as_str())
+                    })
+                    .count();
+                anyhow::ensure!(
+                    actual_count == usize::from(!gui_wins),
+                    "obsolete/duplicate HITL was sent"
+                );
+                let root = completed
+                    .receipt
+                    .turn_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("root missing"))?;
+                let replay = state.storage.chat_events.replay(
+                    &completed.receipt.identity.address.workspace_id,
+                    Some(&completed.receipt.identity.address.conversation_id),
+                    root,
+                    0,
+                )?;
+                anyhow::ensure!(replay.events.iter().any(|event|matches!(&event.payload,crate::chat_driver::ChatDriverEvent::Agent(agent) if matches!(&agent.payload,echo_agent::agent::AgentEvent::ToolResult {call_id,name,result} if call_id=="actual-human-request" && name=="human_in_loop" && result.success && result.output.contains(if gui_wins {"CONTROLLED_GUI_WINNER"} else {"CONTROLLED_IM_WINNER"})))),"original tool did not settle the actual selected human answer");
+                if gui_wins {
+                    anyhow::ensure!(replay.events.iter().any(|event|matches!(&event.payload,crate::chat_driver::ChatDriverEvent::ChannelDelivery(fact) if matches!(fact.as_ref(),Fact::Suppressed {delivery_id}|Fact::SuppressedBeforeSend {delivery_id} if delivery_id==&question_id))),"GUI winner did not suppress old IM prompt");
+                }
+                Ok::<_, anyhow::Error>((actual_count, question_client))
+            });
+        let observed = operation.await;
+        gate.release.notify_one();
+        gui.release.notify_one();
+        if let Err(error) = &observed {
+            eprintln!("HITL_ORIGINAL_FAILURE:{error:?}; model_calls={}", llm.call_count());
+            let (inputs, _) = state.storage.chat_events.channel_input_bindings().await?;
+            for input in inputs {
+                let Some(root) = input.receipt.turn_id.as_deref() else { continue; };
+                let replay = state.storage.chat_events.replay(
+                    &input.receipt.identity.address.workspace_id,
+                    Some(&input.receipt.identity.address.conversation_id), root, 0)?;
+                for event in replay.events {
+                    if let crate::chat_driver::ChatDriverEvent::Agent(agent) = event.payload
+                        && let echo_agent::agent::AgentEvent::ToolResult {name,result,..} = agent.payload {
+                        eprintln!("HITL_ORIGINAL_TOOL:{name}; success={}; output={}", result.success,
+                            result.output.chars().take(300).collect::<String>());
+                    }
+                }
+            }
+        }
+        let receipt = lifecycle
+            .settle(crate::runtime::ApplicationLifecycleReason::Shutdown, None)
+            .await
+            .wait_final()
+            .await;
+        let actual_result = provider.close().await;
+        let (hitl_count, question_client) = observed?;
+        let actual = actual_result?;
+        let final_hitl_count = actual
+            .sends
+            .iter()
+            .filter(|request| {
+                request.pointer("/msg/client_id").and_then(Value::as_str)
+                    == Some(question_client.as_str())
+            })
+            .count();
+        anyhow::ensure!(
+            final_hitl_count == hitl_count
+                && actual.protocol_errors == 0
+                && actual.send_requests == actual.sends.len(),
+            "cleanup introduced a duplicate/refused/unconfirmed network send"
+        );
+        anyhow::ensure!(
+            receipt.is_clean(),
+            "original HITL lifecycle failed: {receipt:?}"
+        );
+        emit(
+            serde_json::json!({"phase":if gui_wins {"real-hitl-gui"} else {"real-hitl-im"},"model_calls":llm.call_count(),"hitl_http_accepted":hitl_count,"real_http_send_requests":actual.send_requests,"protocol_errors":actual.protocol_errors}),
+        )?;
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn real_tool_hitl_is_next_after_held_http_before_queued_body() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (receipt, parent) =
+        child(temp.path(), "real-hitl-im", "real-hitl-im", 7, CHILD_TEST).await?;
+    anyhow::ensure!(
+        parent.send_requests == 0
+            && receipt.get("hitl_http_accepted").and_then(Value::as_u64) == Some(1),
+        "invalid IM HITL proof"
+    );
+    Ok(())
+}
+#[tokio::test]
+async fn controlled_gui_winner_withdraws_actual_tool_hitl_before_http() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (receipt, parent) =
+        child(temp.path(), "real-hitl-gui", "real-hitl-gui", 7, CHILD_TEST).await?;
+    anyhow::ensure!(
+        parent.send_requests == 0
+            && receipt.get("hitl_http_accepted").and_then(Value::as_u64) == Some(0),
+        "invalid controlled GUI HITL proof"
+    );
+    Ok(())
 }

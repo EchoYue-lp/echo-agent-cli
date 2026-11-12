@@ -213,6 +213,13 @@ export interface HitlRequestIdentity {
   kind: 'approval' | 'input' | 'selection';
   scope: HitlRequestScope;
 }
+export type HitlRequestOutcome =
+  | 'approved'
+  | 'rejected'
+  | 'cancelled'
+  | 'timed_out'
+  | 'answered'
+  | 'unavailable';
 export function isHitlRequestIdentity(value: unknown): value is HitlRequestIdentity {
   if (typeof value !== 'object' || value === null) return false;
   const identity = value as Record<string, unknown>;
@@ -311,7 +318,7 @@ export type ChatEvent = {
       context?: unknown;
       phase?: string | null;
     }
-  | { type: 'hitl_request_released'; identity: HitlRequestIdentity }
+  | { type: 'hitl_request_released'; identity: HitlRequestIdentity; outcome?: HitlRequestOutcome }
   | { type: 'tool_batch_start'; tool_count: number }
   | { type: 'tool_batch_end' }
   | {
@@ -548,7 +555,7 @@ export type ChatDriverEvent =
     }
   | {
       source: 'hitl_request_released';
-      event: { identity: HitlRequestIdentity };
+      event: { identity: HitlRequestIdentity; outcome?: HitlRequestOutcome };
     }
   | {
       source: 'context_compressed';
@@ -852,7 +859,10 @@ export interface NativePresentationRecord {
         kind: 'question_request';
         data: { request_id: string; identity: HitlRequestIdentity; prompt: string };
       }
-    | { kind: 'question_released'; data: { identity: HitlRequestIdentity } };
+    | {
+        kind: 'question_released';
+        data: { identity: HitlRequestIdentity; outcome?: HitlRequestOutcome };
+      };
 }
 
 export interface NativePresentationSupplement {

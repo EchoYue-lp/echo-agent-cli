@@ -685,6 +685,11 @@ impl TaskRuntimeStore {
     ) -> Result<(), StoreError> {
         use echo_agent::channels::weixin::WeixinSendOutcome;
         let (outcome, reason, reply) = match outcome {
+            Ok(WeixinSendOutcome::NotSent { .. }) => (
+                DeliveryOutcome::Failed,
+                Some("(local not sent) original sender confirmed no network admission".to_string()),
+                None,
+            ),
             Ok(WeixinSendOutcome::Accepted { message_id, .. }) => {
                 (DeliveryOutcome::Completed, None, message_id)
             }

@@ -51,7 +51,7 @@ async fn texts(
 
 #[test]
 fn native_sink_keeps_reasoning_signature_and_original_envelope_order() -> anyhow::Result<()> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel(super::CHANNEL_EVENT_QUEUE_CAPACITY);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(super::TEST_EVENT_CAPTURE_CAPACITY);
     let sink = ChannelSurfaceSink::new(tx, CancellationToken::new());
     let mut reasoning = block(AssistantPhase::Reasoning, "", 1, false);
     if let AgentEvent::AssistantMessage { block } = &mut reasoning {
@@ -86,8 +86,7 @@ fn native_sink_keeps_reasoning_signature_and_original_envelope_order() -> anyhow
 }
 
 #[tokio::test]
-async fn native_public_blocks_keep_tool_order_and_only_confirmed_answer_is_sent_once()
--> anyhow::Result<()> {
+async fn native_public_blocks_preserve_order_and_hide_internal_tools() -> anyhow::Result<()> {
     let before = agent_event(
         1,
         block(AssistantPhase::Commentary, "先核对原文件。", 1, true),
@@ -123,15 +122,11 @@ async fn native_public_blocks_keep_tool_order_and_only_confirmed_answer_is_sent_
         Ok(ChannelRenderEvent::Terminal(TurnOutcome::Completed)),
     ];
     let output = texts(events).await?;
-    assert_eq!(output.first().map(String::as_str), Some("先核对原文件。"));
-    assert!(
-        output
-            .get(1)
-            .is_some_and(|value| value.contains("[tool:call-original] started read_file"))
+    assert_eq!(
+        output,
+        vec!["先核对原文件。", "已找到具体问题。", "最终确认回答🙂"]
     );
-    assert_eq!(output.get(2).map(String::as_str), Some("已找到具体问题。"));
-    assert_eq!(output.last().map(String::as_str), Some("最终确认回答🙂"));
-    assert_eq!(output.len(), 4);
+    assert!(!output.concat().contains("call-original"));
     assert!(!output.concat().contains("未校验候选"));
     Ok(())
 }
@@ -330,7 +325,15 @@ async fn native_real_journal_reopen_preserves_signature_block_coordinates_and_re
             serde_json::to_value(actual)?
         );
     }
-    let mut events = Vec::new();
+    let origin = reopened
+        .channel_reader_after(
+            "native-workspace",
+            Some("native-conversation"),
+            "native-im-turn",
+            0,
+        )?
+        .origin()?;
+    let mut events = vec![Ok(ChannelRenderEvent::Origin(origin))];
     for event in replay.events {
         events.push(Ok(ChannelRenderEvent::Journaled(Box::new(event.clone()))));
         events.push(Ok(ChannelRenderEvent::Journaled(Box::new(event))));
@@ -345,7 +348,7 @@ async fn native_real_journal_reopen_preserves_signature_block_coordinates_and_re
 
 #[test]
 fn native_more_than_512_deltas_preserve_coordinates_with_a_drained_reader() -> anyhow::Result<()> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel(super::CHANNEL_EVENT_QUEUE_CAPACITY);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(super::TEST_EVENT_CAPTURE_CAPACITY);
     let cancel = CancellationToken::new();
     let sink = ChannelSurfaceSink::new(tx, cancel.clone());
     for sequence in 1..=513 {
@@ -371,26 +374,6 @@ fn native_more_than_512_deltas_preserve_coordinates_with_a_drained_reader() -> a
     assert!(
         matches!(rx.try_recv()?, ChannelRenderEvent::Driver(ChatDriverEvent::Agent(envelope)) if matches!(&envelope.payload, AgentEvent::FinalAnswer(_)))
     );
-    Ok(())
-}
-
-#[test]
-fn native_actual_queue_backpressure_still_cancels_the_original_token() -> anyhow::Result<()> {
-    let (tx, _rx) = tokio::sync::mpsc::channel(super::CHANNEL_EVENT_QUEUE_CAPACITY);
-    let cancel = CancellationToken::new();
-    let sink = ChannelSurfaceSink::new(tx, cancel.clone());
-    for index in 0..super::CHANNEL_EVENT_QUEUE_CAPACITY {
-        let sequence = u64::try_from(index)?.saturating_add(1);
-        assert!(sink.on_event(agent_event(
-            sequence,
-            block(AssistantPhase::Commentary, "x", sequence, false)
-        )?));
-    }
-    assert!(!sink.on_event(agent_event(
-        65,
-        block(AssistantPhase::Commentary, "x", 65, false)
-    )?));
-    assert!(cancel.is_cancelled());
     Ok(())
 }
 
@@ -461,7 +444,7 @@ async fn native_confirmed_execution_a_stays_before_execution_b_progress_and_canc
 async fn native_confirmed_answer_and_cancellation_both_survive_exhausted_ordinary_output()
 -> anyhow::Result<()> {
     // 只构造旧版已有的render事件，最终沿原aggregate/transport生成OutboundMessage。
-    // 256条普通提示会耗尽原消息额度；使用飞书既有节流策略约需32秒，不改配额或时钟。
+    // 原展示总条数不再吞掉后继确认回答或取消通知。
     let mut events = (0..256)
         .map(|index| Ok(ChannelRenderEvent::Prompt(format!("message-{index}"))))
         .collect::<Vec<_>>();
@@ -489,7 +472,7 @@ async fn native_confirmed_answer_and_cancellation_both_survive_exhausted_ordinar
     .map_ok(|message| message.text)
     .try_collect::<Vec<_>>()
     .await?;
-    assert!(output.len() <= super::CHANNEL_OUTBOUND_TOTAL_MESSAGES);
+    assert_eq!(output.len(), 258);
     assert_eq!(
         output
             .iter()
@@ -532,7 +515,10 @@ async fn native_unknown_buffer_is_bounded_and_never_crosses_execution_identity()
         ),
     )?)])
     .await;
-    assert!(result.is_err());
+    assert!(
+        result?.is_empty(),
+        "unknown content has no public qualification or budget cancellation"
+    );
     Ok(())
 }
 
@@ -555,6 +541,26 @@ async fn native_incremental_same_block_is_joined_without_losing_or_repeating_del
     }
     events.push(Ok(ChannelRenderEvent::Terminal(TurnOutcome::Completed)));
     assert_eq!(texts(events).await?, vec!["先核对。"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_messages_accept_zero_first_sequence_and_keep_distinct_boundaries()
+-> anyhow::Result<()> {
+    for phase in [AssistantPhase::Commentary, AssistantPhase::PartialAnswer] {
+        let first = block(phase, "首片完整正文🙂", 0, true);
+        let mut second = block(phase, "下一条正文", 0, true);
+        if let AgentEvent::AssistantMessage { block } = &mut second {
+            block.block_id = "second-original-message".into();
+        }
+        let output = texts(vec![
+            render(agent_event(1, first)?),
+            render(agent_event(2, second)?),
+            Ok(ChannelRenderEvent::Terminal(TurnOutcome::Completed)),
+        ])
+        .await?;
+        assert_eq!(output, vec!["首片完整正文🙂", "下一条正文"]);
+    }
     Ok(())
 }
 
@@ -667,7 +673,7 @@ async fn native_empty_confirmation_does_not_consume_the_original_execution_slot(
 }
 
 #[tokio::test]
-async fn native_second_reserved_answer_is_an_explicit_projection_failure() -> anyhow::Result<()> {
+async fn native_multiple_confirmed_answers_survive_large_prior_output() -> anyhow::Result<()> {
     let mut events = (0..256)
         .map(|index| Ok(ChannelRenderEvent::Prompt(format!("message-{index}"))))
         .collect::<Vec<_>>();
@@ -708,7 +714,7 @@ async fn native_second_reserved_answer_is_an_explicit_projection_failure() -> an
             }
         }
     }
-    assert!(failed);
+    assert!(!failed);
     assert_eq!(
         messages
             .iter()
@@ -716,8 +722,14 @@ async fn native_second_reserved_answer_is_an_explicit_projection_failure() -> an
             .count(),
         1
     );
-    assert!(!messages.concat().contains("confirmed-second"));
-    assert!(messages.len() <= super::CHANNEL_OUTBOUND_TOTAL_MESSAGES);
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|text| text.contains("confirmed-second"))
+            .count(),
+        1
+    );
+    assert_eq!(messages.len(), 258);
     Ok(())
 }
 
@@ -903,7 +915,7 @@ async fn original_tail_channel_execution(
     Vec<String>,
     Vec<echo_agent::agent::ExecutionStatus>,
 )> {
-    let (tx, rx) = tokio::sync::mpsc::channel(super::CHANNEL_EVENT_QUEUE_CAPACITY);
+    let (tx, rx) = tokio::sync::mpsc::channel(super::TEST_EVENT_CAPTURE_CAPACITY);
     let cancel = CancellationToken::new();
     let seen_final = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let reached_eof = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

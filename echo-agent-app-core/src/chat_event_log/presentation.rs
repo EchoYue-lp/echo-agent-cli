@@ -66,9 +66,11 @@ pub enum NativePresentationPayload {
         identity: crate::hitl::HitlRequestIdentity,
         prompt: String,
     },
-    /// 原请求已释放：只表示入口结束，不表示已回答、已批准或已拒绝。
+    /// None 只是入口清理；Some 保留原请求 owner 已确认的结果，不含答复正文。
     QuestionReleased {
         identity: crate::hitl::HitlRequestIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<crate::hitl::HitlRequestOutcome>,
     },
 }
 
@@ -357,9 +359,10 @@ fn presentation_record(
                 prompt: bounded_question_prompt(prompt),
             }
         }
-        ChatDriverEvent::HitlRequestReleased { identity } => {
+        ChatDriverEvent::HitlRequestReleased { identity, outcome } => {
             NativePresentationPayload::QuestionReleased {
                 identity: identity.clone(),
+                outcome: *outcome,
             }
         }
         _ => return None,
@@ -441,9 +444,20 @@ fn validate_presentation_checkpoint(
         // 保持缺省，不补造归属。
         let question_identity = match &record.payload {
             NativePresentationPayload::QuestionRequest { identity, .. }
-            | NativePresentationPayload::QuestionReleased { identity } => Some(identity),
+            | NativePresentationPayload::QuestionReleased { identity, .. } => Some(identity),
             _ => None,
         };
+        if let NativePresentationPayload::QuestionReleased {
+            identity,
+            outcome: Some(outcome),
+        } = &record.payload
+            && !outcome.matches_kind(identity.kind)
+        {
+            return Err(corrupt(
+                path,
+                "native HITL outcome does not match its request kind",
+            ));
+        }
         if let Some(identity) = question_identity
             && (identity
                 .scope
@@ -540,12 +554,26 @@ enum NativePresentationReadStep {
 
 impl ChatEventLog {
     #[cfg(any(test, feature = "test-utils"))]
-    fn native_presentation(&self, source: &crate::conversation_projection::NativeTurnSource)
-        -> Result<NativePresentationSupplement, ChatEventLogError> {
-        match self.native_presentations_read_step(&source.workspace_id, &source.conversation_id,
-            std::slice::from_ref(source), None, &echo_agent::agent::CancellationToken::new())? {
-            NativePresentationReadStep::Ready(mut values) => values.pop().ok_or(ChatEventLogError::NativeHistoryReadChanged)?,
-            NativePresentationReadStep::Pending(cursor) => Err(ChatEventLogError::NativeHistoryPending { through_sequence: 0, latest_sequence: cursor.head }),
+    fn native_presentation(
+        &self,
+        source: &crate::conversation_projection::NativeTurnSource,
+    ) -> Result<NativePresentationSupplement, ChatEventLogError> {
+        match self.native_presentations_read_step(
+            &source.workspace_id,
+            &source.conversation_id,
+            std::slice::from_ref(source),
+            None,
+            &echo_agent::agent::CancellationToken::new(),
+        )? {
+            NativePresentationReadStep::Ready(mut values) => values
+                .pop()
+                .ok_or(ChatEventLogError::NativeHistoryReadChanged)?,
+            NativePresentationReadStep::Pending(cursor) => {
+                Err(ChatEventLogError::NativeHistoryPending {
+                    through_sequence: 0,
+                    latest_sequence: cursor.head,
+                })
+            }
         }
     }
 
@@ -559,54 +587,82 @@ impl ChatEventLog {
     ) -> Result<NativePresentationReadStep, ChatEventLogError> {
         let stream = stream_id(workspace_id, Some(conversation_id), conversation_id)?;
         let mut cursor = if let Some(cursor) = cursor {
-            if cursor.stream_id != stream { return Err(ChatEventLogError::NativeHistoryReadChanged); }
+            if cursor.stream_id != stream {
+                return Err(ChatEventLogError::NativeHistoryReadChanged);
+            }
             cursor
         } else {
-            let cached = self.stream_journal(&stream, false)?.ok_or_else(|| ChatEventLogError::NativeHistoryGap {
-                retained_floor: 0, key: "presentation-original-journal-missing".into(),
+            let cached = self.stream_journal(&stream, false)?.ok_or_else(|| {
+                ChatEventLogError::NativeHistoryGap {
+                    retained_floor: 0,
+                    key: "presentation-original-journal-missing".into(),
+                }
             })?;
             let (journal_identity, head) = {
                 let guard = lock_cached_stream(&cached);
-                let authority = guard.as_ref().ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
-                (authority.journal.journal_identity().clone(), authority.journal.last_sequence())
+                let authority = guard
+                    .as_ref()
+                    .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+                (
+                    authority.journal.journal_identity().clone(),
+                    authority.journal.last_sequence(),
+                )
             };
-            NativeHistoryReadCursor { stream_id: stream.clone(), cached, journal_identity, head }
+            NativeHistoryReadCursor {
+                stream_id: stream.clone(),
+                cached,
+                journal_identity,
+                head,
+            }
         };
         let mut guard = lock_cached_stream(&cursor.cached);
-        let authority = guard.as_mut().ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+        let authority = guard
+            .as_mut()
+            .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
         if authority.journal.journal_identity() != &cursor.journal_identity {
             return Err(ChatEventLogError::NativeHistoryReadChanged);
         }
-        let (through, _, coverage) = match advance_native_publication_projection_with_coverage(authority, cursor.head) {
-            Ok(progress) => progress,
-            Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. }) => {
-                cursor.head = authority.journal.last_sequence();
-                drop(guard);
-                return Ok(NativePresentationReadStep::Pending(cursor));
-            }
-            Err(error) => return Err(error),
-        };
+        let (through, _, coverage) =
+            match advance_native_publication_projection_with_coverage(authority, cursor.head) {
+                Ok(progress) => progress,
+                Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. }) => {
+                    cursor.head = authority.journal.last_sequence();
+                    drop(guard);
+                    return Ok(NativePresentationReadStep::Pending(cursor));
+                }
+                Err(error) => return Err(error),
+            };
         if through < cursor.head {
             drop(guard);
             return Ok(NativePresentationReadStep::Pending(cursor));
         }
-        let coverage = coverage.presentation.ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+        let coverage = coverage
+            .presentation
+            .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
         let mut roots: HashMap<String, Vec<NativePresentationRecord>> = HashMap::new();
         let mut results = Vec::with_capacity(sources.len());
         for source in sources {
-            if cancel.is_cancelled() { return Err(ChatEventLogError::NativeHistoryReadCancelled); }
+            if cancel.is_cancelled() {
+                return Err(ChatEventLogError::NativeHistoryReadCancelled);
+            }
             let selected = (|| {
-                if source.workspace_id != workspace_id || source.conversation_id != conversation_id {
+                if source.workspace_id != workspace_id || source.conversation_id != conversation_id
+                {
                     return Err(ChatEventLogError::NativeHistoryReadChanged);
                 }
                 let scope_key = native_publication_key("scope", &source.execution_id)?;
-                let witnesses = read_native_publication_anchor(authority, &scope_key, Some(cursor.head))?;
-                if witnesses.is_empty() || witnesses.iter().any(|event| {
-                    event.workspace_id != source.workspace_id
-                        || event.conversation_id.as_deref() != Some(source.conversation_id.as_str())
-                        || event.root_turn_id != source.root_turn_id || event.turn_id != source.turn_id
-                        || event.message_id != source.root_turn_id
-                }) {
+                let witnesses =
+                    read_native_publication_anchor(authority, &scope_key, Some(cursor.head))?;
+                if witnesses.is_empty()
+                    || witnesses.iter().any(|event| {
+                        event.workspace_id != source.workspace_id
+                            || event.conversation_id.as_deref()
+                                != Some(source.conversation_id.as_str())
+                            || event.root_turn_id != source.root_turn_id
+                            || event.turn_id != source.turn_id
+                            || event.message_id != source.root_turn_id
+                    })
+                {
                     return Err(ChatEventLogError::NativeHistoryGap {
                         retained_floor: authority.journal.retention_metadata().retained_floor,
                         key: "presentation-parent-source-unavailable".into(),
@@ -616,26 +672,38 @@ impl ChatEventLog {
                     let key = presentation_key(&stream, &source.root_turn_id)?;
                     #[cfg(feature = "test-utils")]
                     native_history_perf_io_event(authority, "presentation_load", "attempt");
-                    let frame = native_history_checkpoint::<NativePresentationCheckpoint>(authority, &key).load()
-                        .map_err(|error| journal_error(authority.journal.directory(), error))?;
+                    let frame =
+                        native_history_checkpoint::<NativePresentationCheckpoint>(authority, &key)
+                            .load()
+                            .map_err(|error| journal_error(authority.journal.directory(), error))?;
                     let records = if let Some(frame) = frame {
                         validate_presentation_checkpoint(authority, &source.root_turn_id, &frame)?;
                         if frame.sequence > cursor.head {
-                            return Err(ChatEventLogError::NativeHistorySnapshotAdvanced { frozen_head: cursor.head, latest_sequence: frame.sequence });
+                            return Err(ChatEventLogError::NativeHistorySnapshotAdvanced {
+                                frozen_head: cursor.head,
+                                latest_sequence: frame.sequence,
+                            });
                         }
                         frame.state.records
-                    } else { Vec::new() };
+                    } else {
+                        Vec::new()
+                    };
                     roots.insert(source.root_turn_id.clone(), records);
                 }
                 Ok(NativePresentationSupplement {
-                    source: source.clone(), journal_identity: cursor.journal_identity.clone(),
+                    source: source.clone(),
+                    journal_identity: cursor.journal_identity.clone(),
                     through_sequence: coverage.through_sequence,
                     first_observed_sequence: coverage.first_observed_sequence,
-                    prefix_complete: coverage.first_observed_sequence == 1 && coverage.through_sequence == cursor.head,
+                    prefix_complete: coverage.first_observed_sequence == 1
+                        && coverage.through_sequence == cursor.head,
                     records: roots.get(&source.root_turn_id).cloned().unwrap_or_default(),
                 })
             })();
-            if matches!(selected, Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. })) {
+            if matches!(
+                selected,
+                Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. })
+            ) {
                 // 任一 anchor/root 越过读点：丢弃整批局部结果，仅沿原 generation 重定 head。
                 cursor.head = authority.journal.last_sequence();
                 drop(guard);
@@ -654,15 +722,22 @@ impl ChatEventLog {
         conversation_id: &str,
         sources: &[crate::conversation_projection::NativeTurnSource],
         cancel: &echo_agent::agent::CancellationToken,
-    ) -> Result<Vec<Result<NativePresentationSupplement, ChatEventLogError>>, ChatEventLogError> {
-        if cancel.is_cancelled() { return Err(ChatEventLogError::NativeHistoryReadCancelled); }
-        if sources.is_empty() { return Ok(Vec::new()); }
+    ) -> Result<Vec<Result<NativePresentationSupplement, ChatEventLogError>>, ChatEventLogError>
+    {
+        if cancel.is_cancelled() {
+            return Err(ChatEventLogError::NativeHistoryReadCancelled);
+        }
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
         let workspace_id = workspace_id.to_string();
         let conversation_id = conversation_id.to_string();
         let sources = Arc::new(sources.to_vec());
         let mut cursor = None;
         loop {
-            if cancel.is_cancelled() { return Err(ChatEventLogError::NativeHistoryReadCancelled); }
+            if cancel.is_cancelled() {
+                return Err(ChatEventLogError::NativeHistoryReadCancelled);
+            }
             let permit = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ChatEventLogError::NativeHistoryReadCancelled),
@@ -677,12 +752,25 @@ impl ChatEventLog {
             let read_cancel = cancel.clone();
             let step = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                log.native_presentations_read_step(&workspace, &conversation, &sources, previous, &read_cancel)
-            }).await.map_err(|error| ChatEventLogError::Serialization(error.to_string()))??;
-            if cancel.is_cancelled() { return Err(ChatEventLogError::NativeHistoryReadCancelled); }
+                log.native_presentations_read_step(
+                    &workspace,
+                    &conversation,
+                    &sources,
+                    previous,
+                    &read_cancel,
+                )
+            })
+            .await
+            .map_err(|error| ChatEventLogError::Serialization(error.to_string()))??;
+            if cancel.is_cancelled() {
+                return Err(ChatEventLogError::NativeHistoryReadCancelled);
+            }
             match step {
                 NativePresentationReadStep::Ready(values) => return Ok(values),
-                NativePresentationReadStep::Pending(next) => { cursor = Some(next); tokio::task::yield_now().await; }
+                NativePresentationReadStep::Pending(next) => {
+                    cursor = Some(next);
+                    tokio::task::yield_now().await;
+                }
             }
         }
     }
@@ -692,7 +780,14 @@ impl ChatEventLog {
         source: &crate::conversation_projection::NativeTurnSource,
         cancel: &echo_agent::agent::CancellationToken,
     ) -> Result<NativePresentationSupplement, ChatEventLogError> {
-        self.native_presentations_batch_async(&source.workspace_id, &source.conversation_id, std::slice::from_ref(source), cancel)
-            .await?.pop().ok_or(ChatEventLogError::NativeHistoryReadChanged)?
+        self.native_presentations_batch_async(
+            &source.workspace_id,
+            &source.conversation_id,
+            std::slice::from_ref(source),
+            cancel,
+        )
+        .await?
+        .pop()
+        .ok_or(ChatEventLogError::NativeHistoryReadChanged)?
     }
 }

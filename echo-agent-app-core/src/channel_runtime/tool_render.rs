@@ -1,7 +1,6 @@
 //! Ephemeral channel rendering over canonical tool projections.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 
 use super::outbound::channel_safe_text;
 
@@ -9,7 +8,6 @@ pub(super) const CHANNEL_TOOL_PROGRESS_CHARS: usize = 240;
 const CHANNEL_TOOL_PROGRESS_EVENTS: usize = 8;
 #[cfg(test)]
 pub(super) const CHANNEL_TOOL_OUTPUT_CHARS: usize = 800;
-const CHANNEL_TOOL_RESULT_CHARS: usize = 500;
 pub(super) const CHANNEL_ACTIVE_TOOL_LIMIT: usize = 64;
 pub(super) const CHANNEL_RECENT_TOOL_TERMINALS: usize = 128;
 const CHANNEL_TOOL_IDENTITY_CONFLICTS: usize = 128;
@@ -93,8 +91,6 @@ pub(super) struct ChannelToolRenderEntry {
     address: ChannelToolAddress,
     pub(super) summary: crate::tool_execution::ToolExecutionSummary,
     output_events: usize,
-    progress_events: usize,
-    progress_limit_reported: bool,
 }
 
 #[derive(Default)]
@@ -170,8 +166,6 @@ impl ChannelToolRenderState {
                 address,
                 summary: update.summary,
                 output_events: 0,
-                progress_events: 0,
-                progress_limit_reported: false,
             },
         );
         ChannelToolObserveOutcome::Accepted
@@ -226,30 +220,6 @@ impl ChannelToolRenderState {
             .and_then(|canonical_id| self.entries.get(canonical_id))
     }
 
-    pub(super) fn chat_address(
-        &self,
-        call_id: &str,
-        fallback_message_id: &str,
-    ) -> ChannelToolAddress {
-        let active = unique_chat_address(self.addresses.keys(), call_id);
-        if let Some(address) = active {
-            return address;
-        }
-        if let Some(conflict) = self.identity_conflicts.iter().find(|address| {
-            address.call_id == call_id
-                && matches!(
-                    &address.owner,
-                    ChannelToolOwner::Chat(message_id) if message_id == fallback_message_id
-                )
-        }) {
-            return conflict.clone();
-        }
-        let recent = unique_chat_address(self.recent_terminals.keys(), call_id);
-        recent.unwrap_or_else(|| {
-            ChannelToolAddress::chat("", None, None, fallback_message_id, call_id)
-        })
-    }
-
     fn entry_mut(&mut self, address: &ChannelToolAddress) -> Option<&mut ChannelToolRenderEntry> {
         if self.identity_conflicts_saturated || self.identity_conflicts.contains(address) {
             return None;
@@ -282,18 +252,6 @@ impl ChannelToolRenderState {
         ChannelToolTerminal::Render(entry.map(Box::new))
     }
 
-    pub(super) fn finish_owner(&mut self, owner: &ChannelToolOwner) {
-        let addresses = self
-            .addresses
-            .keys()
-            .filter(|address| &address.owner == owner)
-            .cloned()
-            .collect::<Vec<_>>();
-        for address in addresses {
-            let _terminal = self.finish(&address);
-        }
-    }
-
     fn remember_terminal(&mut self, address: ChannelToolAddress, canonical_id: Option<String>) {
         if let Some(canonical_id) = canonical_id.as_ref() {
             self.canonical_addresses
@@ -321,31 +279,6 @@ impl ChannelToolRenderState {
         }
     }
 
-    pub(super) fn progress_preview(
-        &mut self,
-        address: &ChannelToolAddress,
-        _message: &str,
-    ) -> Option<String> {
-        let Some(entry) = self.entry_mut(address) else {
-            return Some("progress update available in the durable trace".to_string());
-        };
-        if entry.progress_events < CHANNEL_TOOL_PROGRESS_EVENTS {
-            entry.progress_events = entry.progress_events.saturating_add(1);
-            return Some(format!(
-                "progress available in detail {}",
-                channel_safe_text(&entry.summary.detail_ref, CHANNEL_TOOL_PROGRESS_CHARS)
-            ));
-        }
-        if entry.progress_limit_reported {
-            return None;
-        }
-        entry.progress_limit_reported = true;
-        Some(format!(
-            "additional progress is available in detail {}",
-            channel_safe_text(&entry.summary.detail_ref, CHANNEL_TOOL_PROGRESS_CHARS)
-        ))
-    }
-
     pub(super) fn output_preview(
         &mut self,
         address: &ChannelToolAddress,
@@ -365,20 +298,6 @@ impl ChannelToolRenderState {
     }
 }
 
-fn unique_chat_address<'a>(
-    addresses: impl Iterator<Item = &'a ChannelToolAddress>,
-    call_id: &str,
-) -> Option<ChannelToolAddress> {
-    let mut matches = addresses.filter(|address| {
-        address.call_id == call_id && matches!(address.owner, ChannelToolOwner::Chat(_))
-    });
-    let first = matches.next().cloned();
-    match (first, matches.next()) {
-        (Some(first), None) => Some(first),
-        _ => None,
-    }
-}
-
 pub(super) enum ChannelToolTerminal {
     Render(Option<Box<ChannelToolRenderEntry>>),
     Duplicate,
@@ -393,145 +312,4 @@ pub(super) fn channel_tool_args_preview(args: &serde_json::Value) -> String {
     }
     .sanitize_json(&mut args);
     crate::tool_execution::preview_args(&args)
-}
-
-pub(super) fn channel_tool_result_message(
-    entry: Option<&ChannelToolRenderEntry>,
-    artifact: Option<&echo_agent::tools::artifact::ToolOutputArtifactRef>,
-    call_id: &str,
-    name: &str,
-    result: &echo_agent::tools::ToolResult,
-) -> String {
-    let raw = if result.success {
-        result.output.as_str()
-    } else {
-        result.error.as_deref().unwrap_or(result.output.as_str())
-    };
-    let preview = channel_safe_text(raw, CHANNEL_TOOL_RESULT_CHARS);
-    let reference = channel_tool_reference(entry.map(|entry| &entry.summary), artifact, result);
-    let reference = if reference.is_empty() {
-        String::new()
-    } else {
-        format!(" [{reference}]")
-    };
-    if result.success {
-        format!(
-            "[tool:{}] result {}: {}{}",
-            channel_safe_text(call_id, CHANNEL_TOOL_PROGRESS_CHARS),
-            channel_safe_text(name, CHANNEL_TOOL_PROGRESS_CHARS),
-            preview,
-            reference
-        )
-    } else {
-        let failure = result.failure.as_ref().map_or_else(
-            || "failed".to_string(),
-            |failure| {
-                format!(
-                    "{} -> {}",
-                    failure.category.as_str(),
-                    failure.recovery.as_str()
-                )
-            },
-        );
-        format!(
-            "[tool:{}] error {} [{}]: {}{}",
-            channel_safe_text(call_id, CHANNEL_TOOL_PROGRESS_CHARS),
-            channel_safe_text(name, CHANNEL_TOOL_PROGRESS_CHARS),
-            failure,
-            preview,
-            reference
-        )
-    }
-}
-
-fn channel_tool_reference(
-    summary: Option<&crate::tool_execution::ToolExecutionSummary>,
-    artifact: Option<&echo_agent::tools::artifact::ToolOutputArtifactRef>,
-    result: &echo_agent::tools::ToolResult,
-) -> String {
-    let artifact = artifact.map(|artifact| {
-        format!(
-            "artifact {} ({} bytes, sha256 {}, retention {})",
-            channel_safe_text(&artifact.path.to_string_lossy(), 4_096),
-            artifact.artifact_bytes,
-            channel_safe_text(&artifact.sha256, CHANNEL_TOOL_PROGRESS_CHARS),
-            channel_safe_text(&artifact.retention, CHANNEL_TOOL_PROGRESS_CHARS)
-        )
-    });
-    let truncated = (result.truncated
-        || result
-            .metadata
-            .get("output_truncated")
-            .is_some_and(|value| value == "true"))
-    .then(|| "truncated".to_string());
-    let detail = summary.map(|summary| {
-        format!(
-            "detail {}",
-            channel_safe_text(&summary.detail_ref, CHANNEL_TOOL_PROGRESS_CHARS)
-        )
-    });
-    [truncated, artifact, detail]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-pub(super) async fn channel_verified_artifact(
-    repository: Arc<crate::tool_execution::ToolExecutionRepository>,
-    summary: Option<&crate::tool_execution::ToolExecutionSummary>,
-    result: &echo_agent::tools::ToolResult,
-) -> Option<echo_agent::tools::artifact::ToolOutputArtifactRef> {
-    let expected = result.artifact.clone()?;
-    let summary = summary?;
-    let workspace_id = summary.workspace_id.clone();
-    let detail_ref = summary.detail_ref.clone();
-    match tokio::task::spawn_blocking(move || {
-        repository.verified_artifact_reference(&workspace_id, &detail_ref)
-    })
-    .await
-    {
-        Ok(Ok(Some(artifact))) if artifact == expected => Some(artifact),
-        Ok(Ok(Some(_))) => {
-            tracing::warn!(
-                "channel omitted a tool artifact that did not match the canonical result"
-            );
-            None
-        }
-        Ok(Ok(None)) => None,
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "channel omitted an invalid tool artifact reference");
-            None
-        }
-        Err(error) => {
-            tracing::warn!(%error, "channel artifact validation task did not complete");
-            None
-        }
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ChannelExecutionToolStarted {
-    pub(super) call_id: String,
-    pub(super) invocation: echo_agent::agent::ToolInvocation,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ChannelExecutionToolOutput {
-    pub(super) call_id: String,
-    pub(super) name: String,
-    pub(super) channel: Option<String>,
-    pub(super) chunk: Option<String>,
-    pub(super) message: Option<String>,
-    pub(super) percent: Option<u8>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ChannelExecutionToolCompleted {
-    pub(super) call_id: String,
-    pub(super) name: String,
-    pub(super) result: echo_agent::tools::ToolResult,
 }

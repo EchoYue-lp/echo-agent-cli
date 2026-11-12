@@ -36,6 +36,18 @@ export function earliestNativeJournalCursor(
   return next.sequence < previous.sequence ? next : previous;
 }
 
+/** Keep the same Unicode preview contract as the original journal projection. */
+function boundedQuestionPrompt(prompt: string): string {
+  let preview = '';
+  let count = 0;
+  for (const character of prompt.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')) {
+    if (count >= 500) return `${preview}…`;
+    preview += character;
+    count += 1;
+  }
+  return preview;
+}
+
 /** 只从同一个已解码原envelope摘引用；不构造发布、终态或用量事件。 */
 export function presentationRecordFromEnvelope(
   envelope: ChatEventEnvelope
@@ -61,10 +73,16 @@ export function presentationRecordFromEnvelope(
       return null;
     payload = {
       kind: 'question_request',
-      data: { request_id: event.request_id, identity, prompt: event.prompt },
+      data: { request_id: event.request_id, identity, prompt: boundedQuestionPrompt(event.prompt) },
     };
   } else if (source === 'hitl_request_released') {
-    payload = { kind: 'question_released', data: { identity: envelope.payload.event.identity } };
+    payload = {
+      kind: 'question_released',
+      data: {
+        identity: envelope.payload.event.identity,
+        outcome: envelope.payload.event.outcome,
+      },
+    };
   } else if (source === 'agent') {
     const agent = envelope.payload.event;
     if (
@@ -256,4 +274,73 @@ export function savedPresentationBySource(
     } else sources.set(key, value);
   }
   return sources;
+}
+
+/** Bind tools only inside the message's independently verified runtime source. */
+export function nativeToolMessageBindings(
+  messages: readonly SavedMessage[],
+  presentations: ReadonlyMap<string, NativePresentationSupplement | null>,
+  workspaceId: string,
+  conversationId: string
+): ReadonlyMap<string, string> {
+  const counts = new Map<string, number>();
+  for (const message of messages)
+    for (const call of message.tool_calls ?? [])
+      counts.set(call.id, (counts.get(call.id) ?? 0) + 1);
+
+  const calls = new Map<string, { source: NativeTurnSource; record: NativePresentationRecord }[]>();
+  for (const value of presentations.values()) {
+    if (
+      !value?.prefix_complete ||
+      value.source.workspace_id !== workspaceId ||
+      value.source.conversation_id !== conversationId
+    )
+      continue;
+    for (const record of uniquePresentationRecords(value.records)) {
+      if (
+        record.payload.kind !== 'tool_call' ||
+        !record.payload.data.publication_event_id ||
+        !record.event_id ||
+        !record.content_hash ||
+        !isNativeJournalCursor(record.cursor) ||
+        record.cursor.sequence > value.through_sequence ||
+        !recordBelongsToTurn(record, value.source)
+      )
+        continue;
+      const entries = calls.get(record.payload.data.call_id) ?? [];
+      entries.push({ source: value.source, record });
+      calls.set(record.payload.data.call_id, entries);
+    }
+  }
+
+  const owners = new Map<string, string>();
+  for (const message of messages) {
+    const requested = message.tool_calls ?? [];
+    if (
+      message.role !== 'assistant' ||
+      message.internal_agent ||
+      message.presentation_unavailable ||
+      !message.turn_source ||
+      requested.length === 0
+    )
+      continue;
+    const sourceKey = nativeSourceKey(message.turn_source);
+    const matches = requested.map((call) =>
+      counts.get(call.id) !== 1
+        ? []
+        : (calls.get(call.id) ?? []).filter(
+            ({ source, record }) =>
+              record.payload.kind === 'tool_call' &&
+              record.payload.data.name === call.function.name &&
+              nativeSourceKey(source) === sourceKey
+          )
+    );
+    if (matches.some((entries) => entries.length !== 1)) continue;
+    for (const entries of matches) {
+      const binding = entries.at(0);
+      if (binding?.record.payload.kind === 'tool_call')
+        owners.set(binding.record.payload.data.call_id, binding.record.scope.message_id);
+    }
+  }
+  return owners;
 }

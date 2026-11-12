@@ -731,7 +731,7 @@ fn question_projection_keeps_identity_and_bounds_prompt() -> Result<(), String> 
 }
 
 #[test]
-fn question_release_projection_only_records_request_end() -> Result<(), String> {
+fn question_release_projection_keeps_cleanup_and_explicit_outcome_separate() -> Result<(), String> {
     use crate::hitl::{HitlRequestIdentity, HitlRequestKind, HitlRequestScope};
     let identity = HitlRequestIdentity {
         request_id: "req-2".into(),
@@ -757,15 +757,33 @@ fn question_release_projection_only_records_request_end() -> Result<(), String> 
         timestamp: Utc::now(),
         payload: ChatDriverEvent::HitlRequestReleased {
             identity: identity.clone(),
+            outcome: None,
         },
     };
     let record = presentation_record(&envelope, &[]).ok_or("release record missing")?;
     match record.payload {
-        NativePresentationPayload::QuestionReleased { identity: recorded } => {
+        NativePresentationPayload::QuestionReleased {
+            identity: recorded,
+            outcome,
+        } => {
             assert_eq!(recorded, identity);
+            assert!(outcome.is_none());
         }
         _ => return Err("expected question released payload".to_string()),
     }
+    let settled = ChatEventEnvelope {
+        payload: ChatDriverEvent::HitlRequestReleased {
+            identity: identity.clone(),
+            outcome: Some(crate::hitl::HitlRequestOutcome::Approved),
+        },
+        ..envelope
+    };
+    let record = presentation_record(&settled, &[]).ok_or("settled record missing")?;
+    assert!(
+        matches!(record.payload, NativePresentationPayload::QuestionReleased {
+        identity: recorded, outcome: Some(crate::hitl::HitlRequestOutcome::Approved),
+    } if recorded == identity)
+    );
     Ok(())
 }
 

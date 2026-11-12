@@ -15,7 +15,7 @@ import {
 } from '../../lib/nativePresentation';
 import { useSubagentRunStore, type SubagentRunState } from '../../stores/subagentRunStore';
 import { useChatStore } from '../../stores/chatStore';
-import { sameHitlIdentity } from '../../types/api';
+import { sameHitlIdentity, type HitlRequestOutcome } from '../../types/api';
 import { SubagentStreamBlock } from './SubagentStreamBlock';
 import { useToolExecutionStore } from '../../stores/toolExecutionStore';
 import MarkdownContent from '../common/MarkdownContent';
@@ -64,6 +64,7 @@ type ProcessEntry =
       identity: HitlRequestIdentity;
       prompt: string;
       released: boolean;
+      outcome?: HitlRequestOutcome | null;
       cursor: NativeJournalCursor;
     };
 
@@ -165,22 +166,36 @@ const QUESTION_KIND_ACTIONS: Record<HitlRequestIdentity['kind'], string> = {
   selection: '选择下一步',
 };
 
+const QUESTION_OUTCOME_VIEWS: Record<HitlRequestOutcome, ActivityStatusView> = {
+  approved: { text: '已批准', tone: 'success' },
+  rejected: { text: '已拒绝', tone: 'neutral' },
+  cancelled: { text: '已取消', tone: 'neutral' },
+  timed_out: { text: '已超时', tone: 'warning' },
+  answered: { text: '已回答', tone: 'success' },
+  unavailable: { text: '请求未完成', tone: 'warning' },
+};
+
 /** 提问行只读原请求事实与本地提交回执；普通正文中的问句不会走到这里。 */
 function QuestionActivityRow({ entry }: { entry: Extract<ProcessEntry, { type: 'question' }> }) {
   const pending = useChatStore((state) => state.pendingHitlRequests);
   const submitted = useChatStore((state) => state.submittedHitlIdentities);
   const isPending = pending.some((request) => sameHitlIdentity(request.identity, entry.identity));
   const isSubmitted = submitted.some((identity) => sameHitlIdentity(identity, entry.identity));
-  const status: ActivityStatusView = entry.released
-    ? { text: '请求已结束 · 结果未记录', tone: 'neutral' }
-    : isPending && !isSubmitted
-      ? {
-          text: entry.identity.kind === 'approval' ? '等待确认' : '等待你回答',
-          tone: 'warning',
-        }
-      : isSubmitted
-        ? { text: '回复已提交，等待确认', tone: 'neutral' }
-        : { text: '请求已结束 · 结果未记录', tone: 'neutral' };
+  const status: ActivityStatusView =
+    entry.outcome === null
+      ? { text: '请求结果冲突', tone: 'warning' }
+      : entry.outcome
+        ? QUESTION_OUTCOME_VIEWS[entry.outcome]
+        : entry.released
+          ? { text: '请求已结束 · 结果未记录', tone: 'neutral' }
+          : isPending && !isSubmitted
+            ? {
+                text: entry.identity.kind === 'approval' ? '等待确认' : '等待你回答',
+                tone: 'warning',
+              }
+            : isSubmitted
+              ? { text: '回复已提交，等待确认', tone: 'neutral' }
+              : { text: '请求已结束 · 结果未记录', tone: 'neutral' };
   const preview = previewText(entry.prompt, 96);
   return (
     <ActivityRow
@@ -306,24 +321,37 @@ export function projectNativeTimeline(
     insertions.set(position, entries);
   }
   // 人工请求按原 cursor 进入轮次；释放只是同一请求的状态更新，不新增一行。
-  const releasedQuestions = new Set(
-    records.flatMap((record) =>
-      record.payload.kind === 'question_released'
-        ? [JSON.stringify(record.payload.data.identity)]
-        : []
-    )
-  );
+  const releasedQuestions = new Map<string, HitlRequestOutcome | null | undefined>();
   for (const record of records) {
+    if (record.payload.kind !== 'question_released') continue;
+    const key = JSON.stringify(record.payload.data.identity);
+    const outcome = record.payload.data.outcome;
+    const previous = releasedQuestions.get(key);
+    if (!releasedQuestions.has(key)) releasedQuestions.set(key, outcome);
+    else if (previous !== null && outcome) {
+      releasedQuestions.set(key, previous && previous !== outcome ? null : outcome);
+    }
+  }
+  const seenQuestions = new Set<string>();
+  const questions = records
+    .filter((record) => record.payload.kind === 'question_request')
+    .sort((left, right) => left.cursor.sequence - right.cursor.sequence);
+  for (const record of questions) {
     if (record.payload.kind !== 'question_request') continue;
+    // GUI and IM can both deliver the same original pair. They share one row.
+    const questionKey = JSON.stringify([record.payload.data.identity, record.payload.data.prompt]);
+    if (seenQuestions.has(questionKey)) continue;
+    seenQuestions.add(questionKey);
     const position = insertionPosition(atoms, record.cursor);
     if (position === null) continue;
     const entries = insertions.get(position) ?? [];
     entries.push({
       type: 'question',
-      key: `question:${record.event_id}`,
+      key: `question:${questionKey}`,
       identity: record.payload.data.identity,
       prompt: record.payload.data.prompt,
       released: releasedQuestions.has(JSON.stringify(record.payload.data.identity)),
+      outcome: releasedQuestions.get(JSON.stringify(record.payload.data.identity)),
       cursor: record.cursor,
     });
     insertions.set(position, entries);

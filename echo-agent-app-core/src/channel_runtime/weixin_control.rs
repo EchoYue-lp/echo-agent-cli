@@ -321,6 +321,207 @@ fn is_known_control(message: &str) -> bool {
 }
 
 impl AppChannelMessageHandler {
+    async fn recover_terminal_reply(
+        &self,
+        msg: &InboundMessage,
+        receipt: &crate::conversation_input::ConversationInputReceipt,
+        binding: &crate::conversation_input::ChannelInputBinding,
+        context: Option<echo_agent::channels::weixin::WeixinContextRef>,
+    ) -> Result<(), String> {
+        let Some(root) = receipt.turn_id.as_ref() else {
+            return Ok(());
+        };
+        let log = self.app_state.storage.chat_events.clone();
+        let identity = receipt.identity.clone();
+        let owner_root = root.clone();
+        let owns_output = tokio::task::spawn_blocking(move || {
+            log.channel_output_owner_matches(&identity, &owner_root)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+        if !owns_output {
+            return Ok(());
+        }
+        let Some(retained) = self.input_pump.claim_delivery_recovery(root) else {
+            return Ok(());
+        };
+        let cancel = self
+            .service_cancel
+            .lock()
+            .map_err(|_| "original IM service unavailable")?
+            .clone()
+            .ok_or("original IM service token unavailable")?;
+        let control: futures::future::BoxFuture<'_, _> =
+            Box::pin(self.app_state.channel_control_for_generation(
+                &receipt.identity.address.workspace_id,
+                &binding.workspace_generation,
+            ));
+        let (publication, control) = control.await.map_err(|error| error.to_string())?;
+        let workspace_io = control.runtime().workspace_io_receipt();
+        drop(publication);
+        let scope = delivery::DeliveryScope {
+            origin: Arc::new(std::sync::OnceLock::new()),
+            workspace_io,
+            log: self.app_state.storage.chat_events.clone(),
+            workspace: receipt.identity.address.workspace_id.clone(),
+            conversation: receipt.identity.address.conversation_id.clone(),
+            root: root.clone(),
+            owner: Some(delivery::original_service(
+                Arc::downgrade(&self.session_coordinator),
+                Arc::downgrade(&self.input_pump),
+                root.clone(),
+            )),
+            service_cancel: cancel.clone(),
+        };
+        scope.register()?;
+        let read = scope.clone();
+        let debt = tokio::task::spawn_blocking(move || {
+            read.log
+                .channel_delivery_debt(&read.workspace, &read.conversation, &read.root)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+        if !debt {
+            return Ok(());
+        }
+        let transport = self
+            .weixin_delivery
+            .clone()
+            .ok_or("original Weixin delivery unavailable")?;
+        let template = self.session_instance.bind_outbound(
+            echo_agent::channels::OutboundMessage::new(
+                "weixin",
+                msg.reply_target(),
+                msg.chat_type,
+                "",
+            )
+            .with_reply_to(binding.provider_message_id.clone()),
+        );
+        let read = scope.clone();
+        let after = tokio::task::spawn_blocking(move || {
+            read.log
+                .channel_projection_after(&read.workspace, &read.conversation, &read.root)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+        let capture = scope.clone();
+        let origin = crate::chat_event_log::channel_io(move || match after {
+            Some(after) => capture
+                .log
+                .channel_reader_after(
+                    &capture.workspace,
+                    Some(&capture.conversation),
+                    &capture.root,
+                    after,
+                )?
+                .origin(),
+            None => capture.log.channel_existing_origin(
+                &capture.workspace,
+                &capture.conversation,
+                &capture.root,
+            ),
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        let _ = scope.origin.set(origin);
+        let projection = if let Some(after) = after {
+            let outcome = match receipt.outcome {
+                Some(crate::conversation_input::ConversationInputOutcome::Completed) => {
+                    Some(crate::chat_driver::TurnOutcome::Completed)
+                }
+                Some(crate::conversation_input::ConversationInputOutcome::Cancelled) => {
+                    Some(crate::chat_driver::TurnOutcome::Cancelled)
+                }
+                Some(crate::conversation_input::ConversationInputOutcome::Failed) => {
+                    Some(crate::chat_driver::TurnOutcome::Failed(
+                        echo_agent::error::AgentFailure::message(
+                            "recovered_input",
+                            receipt
+                                .reason
+                                .clone()
+                                .unwrap_or_else(|| "原处理已失败".into()),
+                        ),
+                    ))
+                }
+                // Dropped supplies no original physical terminal receipt.
+                Some(crate::conversation_input::ConversationInputOutcome::Dropped) | None => None,
+            };
+            let terminal_key = match receipt.outcome {
+                Some(crate::conversation_input::ConversationInputOutcome::Completed) => None,
+                Some(crate::conversation_input::ConversationInputOutcome::Cancelled) => {
+                    Some("terminal:cancelled:part:0")
+                }
+                Some(crate::conversation_input::ConversationInputOutcome::Failed) => {
+                    Some("terminal:failed:part:0")
+                }
+                Some(crate::conversation_input::ConversationInputOutcome::Dropped) | None => None,
+            };
+            let existing_terminal = if let Some(key) = terminal_key {
+                scope
+                    .phase(delivery::output_id(&scope.root, key))
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+            } else {
+                false
+            };
+            let events = journal_stream::recovered_source(
+                scope.log.clone(),
+                scope.workspace.clone(),
+                scope.conversation.clone(),
+                scope.root.clone(),
+                after,
+                outcome,
+                !existing_terminal,
+            );
+            Some(
+                aggregate_by_sentence_with_repository(
+                    events,
+                    "weixin".into(),
+                    template.to.clone(),
+                    template.chat_type,
+                    self.app_state.storage.tool_executions.clone(),
+                    Some(cancel.clone()),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let stream = delivery::restore_then_send(scope, template.clone(), projection);
+        let (_route, receiver) = input_pump::channel_input_reply_route(msg);
+        let deferred = input_pump::DeferredWeixinReply {
+            scope: input_pump::WeixinReplyScope {
+                recovered: true,
+                state: self.app_state.clone(),
+                address: receipt.identity.address.clone(),
+                binding: binding.clone(),
+                service_cancel: cancel,
+            },
+            receiver,
+            delivery: transport,
+            context,
+            template,
+            client_id_prefix: format!("eko-input:{}", receipt.identity.input_id),
+        };
+        let tools = self.app_state.storage.tool_executions.clone();
+        self.session_coordinator
+            .input_pump_tasks
+            .lock()
+            .map_err(|_| "IM owner unavailable")?
+            .tasks
+            .lock()
+            .map_err(|_| "IM task registry unavailable")?
+            .spawn(async move {
+                let _retained = retained;
+                drive_weixin_reply_stream(deferred, tools, Some(stream)).await;
+                Ok(())
+            });
+        Ok(())
+    }
     fn admit_weixin_data<'a>(
         &'a self,
         msg: InboundMessage,
@@ -370,6 +571,44 @@ impl AppChannelMessageHandler {
                 .channel_input_bindings()
                 .await
                 .map_err(|error| fail(error.to_string()))?;
+            // A new input may wake earlier unattempted replies through their original
+            // recovery route. Never replay business work or an Unknown network attempt.
+            if inventory_complete {
+                for input in &inventory {
+                    let Some(original) = input.payload.channel_binding.as_ref() else {
+                        continue;
+                    };
+                    if original.channel_id != "weixin"
+                        || &original.account_id != account_id
+                        || &original.credential_generation != generation
+                        || original.peer_id != target.peer
+                        || original.provider_message_id == msg.message_id
+                        || !channel_input_has_terminal_fact(&input.receipt)
+                    {
+                        continue;
+                    }
+                    let context = match &original.context {
+                        FrozenChannelContext::Absent => None,
+                        FrozenChannelContext::Reference(reference) => Some(
+                            echo_agent::channels::weixin::WeixinContextRef::from(reference.clone()),
+                        ),
+                    };
+                    let inbound = InboundMessage::new(
+                        "weixin",
+                        msg.sender_id.clone(),
+                        msg.chat_id.clone(),
+                        msg.chat_type,
+                        input.payload.text.clone(),
+                        original.provider_message_id.clone(),
+                    );
+                    if let Err(error) = self
+                        .recover_terminal_reply(&inbound, &input.receipt, original, context)
+                        .await
+                    {
+                        tracing::warn!(%error,"earlier reply recovery remains unconfirmed; new input admission continues");
+                    }
+                }
+            }
             let saved = inventory
                 .into_iter()
                 .filter(|input| {
@@ -549,6 +788,9 @@ impl AppChannelMessageHandler {
                 .map_err(|error| fail(error.to_string()))?;
             drop(publication);
             if channel_input_has_terminal_fact(&submitted) {
+                self.recover_terminal_reply(&msg, &submitted, &binding, context.clone())
+                    .await
+                    .map_err(fail)?;
                 receipt.publish(ChannelIngressDisposition::DurableInput);
                 return Ok(());
             }

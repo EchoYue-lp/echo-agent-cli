@@ -235,8 +235,36 @@ fn publication_turn_source<'a>(
     source
 }
 
-/// 无终态坐标的中间块只能依据同一原消息的批准块与实际发布记录呈现。
-/// 返回原 envelope，供 Fork 原样迁移；这条路径不赋予最终回复或执行完成资格。
+/// 原生纯工具回复仍保留原模型请求号；这不是工具或任务完成证明。
+pub(crate) fn tool_only_request_id(message: &echo_agent::llm::types::Message) -> Option<&str> {
+    if message.role != echo_agent::llm::types::Role::Assistant
+        || message.execution_status.is_some()
+        || (message.assistant_blocks.is_none() && message.approved_assistant_blocks.is_none())
+        || message
+            .approved_assistant_blocks
+            .as_ref()
+            .is_some_and(|blocks| !blocks.is_empty())
+        || message.tool_calls.as_ref().is_none_or(Vec::is_empty)
+    {
+        return None;
+    }
+    let metadata = message.provider_response.as_ref()?;
+    let request_id = metadata
+        .request_id
+        .as_deref()
+        .filter(|request| !request.trim().is_empty())?;
+    for call in message.tool_calls.as_deref().unwrap_or_default() {
+        if let Some(source) = call.provider_source.as_ref()
+            && (source.request_id != request_id || source.protocol != metadata.protocol)
+        {
+            return None;
+        }
+    }
+    Some(request_id)
+}
+
+/// 无终态坐标的进度须匹配原批准块，纯工具回复须匹配原 ToolPending 请求。
+/// 返回原 envelope，供 Fork 原样迁移；不赋予最终回复或执行完成资格。
 pub fn native_progress_publication_events(
     message: &echo_agent::llm::types::Message,
     workspace_id: &str,
@@ -327,6 +355,46 @@ pub fn native_progress_publication_events(
             }
         }
         selected.push(event.clone());
+    }
+    if selected.is_empty()
+        && let Some(request_id) = tool_only_request_id(message)
+    {
+        let mut original = None;
+        for event in events {
+            let Some(agent) = publication_agent(event) else {
+                continue;
+            };
+            let AgentEvent::ExecutionStatus(status) = &agent.payload else {
+                continue;
+            };
+            if event.workspace_id != workspace_id
+                || event.conversation_id.as_deref() != Some(conversation_id)
+                || status.status != echo_agent::agent::ExecutionStatusKind::ToolPending
+                || status.request_id.as_deref() != Some(request_id)
+                || status.adapter_generated
+            {
+                continue;
+            }
+            if publication_turn_source(std::iter::once(event)).is_none()
+                || agent.execution_id.as_ref().map(|id| id.as_str())
+                    != Some(status.execution_id.as_str())
+                || status.phase != echo_agent::agent::AgentPhase::Acting
+            {
+                return Err("原工具请求的执行身份不一致，原始消息已保留".into());
+            }
+            let encoded = echo_agent::utils::canonical_json::canonical_json_bytes(event)
+                .map_err(|error| error.to_string())?;
+            if original
+                .as_ref()
+                .is_some_and(|(_, previous)| previous != &encoded)
+            {
+                return Err("原工具请求存在多个发布来源，原始消息已保留".into());
+            }
+            original = Some((event, encoded));
+        }
+        if let Some((event, _)) = original {
+            selected.push(event.clone());
+        }
     }
     Ok(selected)
 }

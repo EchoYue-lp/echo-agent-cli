@@ -814,6 +814,11 @@ impl AgentPool {
         app_config: EkoConfig,
     ) -> Self {
         let mut shared = SharedResources::extract_from(agent, review_integration).await;
+        // Match production: raw input validation uses this exact artifact scope.
+        let tool_output_artifacts = agent
+            .read(|agent| agent.tool_output_artifacts())
+            .await
+            .unwrap_or_else(|| crate::infra::tool_output_artifact_config(None));
         if let Some(store) = store {
             shared.store = Some(store);
         }
@@ -846,7 +851,7 @@ impl AgentPool {
             cleanup_handle: Mutex::new(None),
             conversation_store_override: RwLock::new(None),
             state_store_override: RwLock::new(None),
-            tool_output_artifacts: RwLock::new(crate::infra::tool_output_artifact_config(None)),
+            tool_output_artifacts: RwLock::new(tool_output_artifacts),
             workspace_kind: RwLock::new(WorkspaceKind::General),
             instruction_projection: RwLock::new(None),
             tool_control: Arc::new(crate::tool_control::ToolControlService::default()),

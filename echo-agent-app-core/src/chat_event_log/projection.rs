@@ -2,6 +2,7 @@
 // 不能把tail4096或尚未追平的投影冒充完整history。
 const NATIVE_HISTORY_PROJECTION_BATCH: usize = REPLAY_BATCH_SIZE;
 const NATIVE_HISTORY_DIRECTORY: &str = "native-publications";
+const NATIVE_TOOL_REQUEST_VERSION: u32 = 1;
 
 fn native_history_message_requires_publications(message: &echo_agent::llm::types::Message) -> bool {
     message.role == echo_agent::llm::types::Role::Assistant
@@ -9,7 +10,28 @@ fn native_history_message_requires_publications(message: &echo_agent::llm::types
             .approved_assistant_blocks
             .as_ref()
             .is_some_and(|blocks| !blocks.is_empty())
-            || message.execution_status.is_some())
+            || message.execution_status.is_some()
+            || crate::conversation_projection::tool_only_request_id(message).is_some())
+}
+
+fn native_tool_request_key(event: &ChatEventEnvelope) -> Result<Option<String>, ChatEventLogError> {
+    let ChatDriverEvent::Agent(agent) = &event.payload else {
+        return Ok(None);
+    };
+    let echo_agent::agent::AgentEvent::ExecutionStatus(status) = &agent.payload else {
+        return Ok(None);
+    };
+    if status.status != echo_agent::agent::ExecutionStatusKind::ToolPending
+        || status.adapter_generated
+    {
+        return Ok(None);
+    }
+    status
+        .request_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| native_publication_key("tool-request-v1", &id))
+        .transpose()
 }
 
 fn native_publication_key<T: Serialize>(
@@ -125,6 +147,7 @@ fn validate_native_anchor(
             || event.sequence > frame.sequence
             || (native_publication_fact_key(event)?.as_deref() != Some(expected_key)
                 && native_execution_scope_key(event)?.as_deref() != Some(expected_key)
+                && native_tool_request_key(event)?.as_deref() != Some(expected_key)
                 && !usage_anchor_keys(event)?
                     .iter()
                     .any(|key| key == expected_key))
@@ -362,6 +385,7 @@ fn advance_native_publication_projection_with_coverage(
                 first_observed_sequence: floor,
                 usage: None,
                 presentation: None,
+                tool_requests: None,
             },
         )
     };
@@ -373,7 +397,7 @@ fn advance_native_publication_projection_with_coverage(
             key: "original-prefix-uncovered".into(),
         });
     }
-    let (usage_through, presentation_through) = {
+    let (usage_through, presentation_through, tool_requests_through) = {
         let usage = coverage
             .usage
             .get_or_insert_with(|| ConversationUsageProjection {
@@ -399,11 +423,31 @@ fn advance_native_publication_projection_with_coverage(
                 through_sequence: floor.saturating_sub(1),
             };
         }
+        let tool_requests = coverage
+            .tool_requests
+            .get_or_insert(NativeToolRequestCoverage {
+                projection_version: NATIVE_TOOL_REQUEST_VERSION,
+                first_observed_sequence: floor,
+                through_sequence: floor.saturating_sub(1),
+            });
+        if tool_requests.projection_version != NATIVE_TOOL_REQUEST_VERSION
+            || tool_requests.through_sequence < floor.saturating_sub(1)
+        {
+            *tool_requests = NativeToolRequestCoverage {
+                projection_version: NATIVE_TOOL_REQUEST_VERSION,
+                first_observed_sequence: floor,
+                through_sequence: floor.saturating_sub(1),
+            };
+        }
         for (first, cursor) in [
             (usage.first_observed_sequence, usage.through_sequence),
             (
                 presentation.first_observed_sequence,
                 presentation.through_sequence,
+            ),
+            (
+                tool_requests.first_observed_sequence,
+                tool_requests.through_sequence,
             ),
         ] {
             if first == 0
@@ -417,7 +461,11 @@ fn advance_native_publication_projection_with_coverage(
                 ));
             }
         }
-        if through > head || usage.through_sequence > head || presentation.through_sequence > head {
+        if through > head
+            || usage.through_sequence > head
+            || presentation.through_sequence > head
+            || tool_requests.through_sequence > head
+        {
             return Err(ChatEventLogError::NativeHistorySnapshotAdvanced {
                 frozen_head: head,
                 latest_sequence: actual_head,
@@ -425,7 +473,8 @@ fn advance_native_publication_projection_with_coverage(
         }
         let mut replayed = through
             .min(usage.through_sequence)
-            .min(presentation.through_sequence);
+            .min(presentation.through_sequence)
+            .min(tool_requests.through_sequence);
         if replayed < head {
             // 一个固定原batch服务发布、费用和展示，避免每项派生投影另扫4096条。
             let batch = authority
@@ -459,10 +508,20 @@ fn advance_native_publication_projection_with_coverage(
                 if event.sequence > presentation.through_sequence {
                     fold_presentation_event(authority, presentation, &event)?;
                 }
+                if event.sequence > tool_requests.through_sequence {
+                    if let Some(key) = native_tool_request_key(&event)? {
+                        preserve_native_publication_key(authority, &event, &key, through)?;
+                    }
+                    tool_requests.through_sequence = event.sequence;
+                }
                 replayed = event.sequence;
             }
         }
-        (usage.through_sequence, presentation.through_sequence)
+        (
+            usage.through_sequence,
+            presentation.through_sequence,
+            tool_requests.through_sequence,
+        )
     };
     // 所有原pub原子落盘以后才提交coverage；任何barrier错误都阻止后续prune。
     // 即使load已见rename，也重新save以确认本次父目录barrier，不把degraded当成功。
@@ -480,7 +539,14 @@ fn advance_native_publication_projection_with_coverage(
         },
     );
     save_result.map_err(|error| journal_error(path, error))?;
-    Ok((through.min(usage_through).min(presentation_through), head, coverage))
+    Ok((
+        through
+            .min(usage_through)
+            .min(presentation_through)
+            .min(tool_requests_through),
+        head,
+        coverage,
+    ))
 }
 
 fn read_native_publication_anchor(
@@ -537,8 +603,14 @@ fn native_publications_for_message(
     authority: &StreamAuthority,
     message: &echo_agent::llm::types::Message,
     frozen_head: Option<u64>,
+    tool_request_prefix_complete: bool,
 ) -> Result<Vec<ChatEventEnvelope>, ChatEventLogError> {
     let mut keys = Vec::new();
+    if tool_request_prefix_complete
+        && let Some(request) = crate::conversation_projection::tool_only_request_id(message)
+    {
+        keys.push(native_publication_key("tool-request-v1", &request)?);
+    }
     for block in message
         .approved_assistant_blocks
         .as_deref()
@@ -634,6 +706,7 @@ fn open_stream_authority(
         journal,
         pins,
         barrier_pending: false,
+        channel_readers: HashMap::new(),
         #[cfg(any(test, feature = "channels"))]
         weixin_control_active: false,
     })
@@ -761,6 +834,81 @@ impl RetentionPins {
                 self.weixin_control_first.get_or_insert(sequence);
                 self.refresh_earliest();
             }
+            ChatDriverEvent::ChannelDelivery(fact) => {
+                use crate::channel_delivery::{
+                    ChannelDeliveryFact as Fact, ChannelDeliveryPhase as Phase,
+                    ChannelDeliveryState,
+                };
+                #[cfg(any(feature = "channels", test))]
+                let namespace = match fact.as_ref() {
+                    Fact::ProjectionStarted {
+                        input_identity,
+                        source_epoch,
+                        ..
+                    } => input_identity
+                        .as_ref()
+                        .and_then(|owner| {
+                            self.conversation_inputs
+                                .get(&owner.input_id)
+                                .filter(|input| input.projection.receipt.identity == *owner)
+                        })
+                        .and_then(|input| input.projection.payload.channel_binding.as_ref())
+                        .map(crate::channel_delivery::ChannelDeliveryNamespace::binding)
+                        .or_else(|| {
+                            source_epoch.as_ref().map(|epoch| {
+                                crate::channel_delivery::ChannelDeliveryNamespace::Session(
+                                    epoch.clone(),
+                                )
+                            })
+                        }),
+                    _ => None,
+                };
+                let phase = match fact.as_ref() {
+                    Fact::ProjectionStarted { .. } => Phase::Projecting,
+                    Fact::ProjectionSettled { .. } => Phase::Projected,
+                    Fact::Prepared { .. } | Fact::DeferredBeforeSend { .. } => Phase::Prepared,
+                    Fact::Started { .. } => Phase::Started,
+                    Fact::Accepted { .. } => Phase::Accepted,
+                    Fact::Rejected { .. } => Phase::Rejected,
+                    Fact::Unknown { .. } => Phase::Unknown,
+                    Fact::Suppressed { .. } | Fact::SuppressedBeforeSend { .. } => {
+                        Phase::Suppressed
+                    }
+                };
+                self.channel_deliveries
+                    .entry(fact.id().to_string())
+                    .and_modify(|state| state.phase = phase)
+                    .or_insert(ChannelDeliveryState {
+                        sequence,
+                        #[cfg(any(feature = "channels", test))]
+                        root: event.root_turn_id.clone(),
+                        phase,
+                        #[cfg(any(feature = "channels", test))]
+                        is_hitl: matches!(fact.as_ref(), Fact::Prepared { is_hitl: true, .. }),
+                        #[cfg(any(feature = "channels", test))]
+                        namespace,
+                    });
+                #[cfg(any(feature = "channels", test))]
+                {
+                    let root = &event.root_turn_id;
+                    let projected = self
+                        .channel_deliveries
+                        .values()
+                        .any(|state| state.root == *root && state.phase == Phase::Projected);
+                    let pending = self.channel_deliveries.values().any(|state| {
+                        state.root == *root
+                            && matches!(
+                                state.phase,
+                                Phase::Prepared | Phase::Started | Phase::Projecting
+                            )
+                    });
+                    if projected && !pending {
+                        self.channel_deliveries
+                            .retain(|_, state| state.root != *root);
+                    }
+                }
+                self.refresh_earliest();
+            }
             ChatDriverEvent::InputLifecycle(fact) => {
                 self.apply_conversation_input_fact(sequence, fact, true);
             }
@@ -795,6 +943,11 @@ impl RetentionPins {
     }
 
     fn refresh_earliest(&mut self) {
+        let delivery_first = self
+            .channel_deliveries
+            .values()
+            .map(|state| state.sequence)
+            .min();
         let conversation_input_earliest = self
             .conversation_inputs
             .values()
@@ -811,6 +964,7 @@ impl RetentionPins {
             .chain(self.active_cells.values())
             .chain(conversation_input_earliest.iter())
             .chain(self.weixin_control_first.iter())
+            .chain(delivery_first.iter())
             .copied()
             .min();
     }
@@ -1029,6 +1183,7 @@ impl RetentionPins {
                     // uncertainty fact from an older owner cannot turn it back
                     // into a blocking recovery item.
                     && entry.projection.receipt.phase != ConversationInputPhase::Cancelled
+                    && !(entry.projection.receipt.phase==ConversationInputPhase::TurnSettled && entry.projection.receipt.drained && entry.projection.receipt.outcome.is_some())
                 {
                     entry.projection.receipt.phase = ConversationInputPhase::RecoveryRequired;
                     entry.projection.receipt.reason = Some(reason.clone());
@@ -1514,6 +1669,7 @@ fn append_durability(event: &ChatDriverEvent) -> FileDurability {
         | ChatDriverEvent::CommandCellWatchDeliveryStarted { .. }
         | ChatDriverEvent::CommandCellWatchAcknowledged { .. }
         | ChatDriverEvent::WeixinControlDelivery(_)
+        | ChatDriverEvent::ChannelDelivery(_)
         | ChatDriverEvent::InputLifecycle(_)
         | ChatDriverEvent::ApprovalRequest { .. }
         | ChatDriverEvent::InputRequest { .. }
@@ -1592,7 +1748,7 @@ fn event_identity(event: &ChatDriverEvent, root_turn_id: &str) -> (String, Strin
             identity: Some(identity),
             ..
         }
-        | ChatDriverEvent::HitlRequestReleased { identity } => (
+        | ChatDriverEvent::HitlRequestReleased { identity, .. } => (
             identity
                 .scope
                 .turn_id
@@ -1683,7 +1839,17 @@ fn validate_event_stream_identity(
             identity: Some(identity),
             ..
         }
-        | ChatDriverEvent::HitlRequestReleased { identity } => {
+        | ChatDriverEvent::HitlRequestReleased { identity, .. } => {
+            if let ChatDriverEvent::HitlRequestReleased {
+                outcome: Some(outcome),
+                ..
+            } = event
+                && !outcome.matches_kind(identity.kind)
+            {
+                return Err(ChatEventLogError::InvalidIdentity(
+                    "HITL outcome does not match its request kind".into(),
+                ));
+            }
             let request_matches = match event {
                 ChatDriverEvent::ApprovalRequest { request_id, .. } => {
                     request_id == &identity.request_id

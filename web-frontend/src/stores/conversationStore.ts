@@ -18,6 +18,7 @@ import { useTaskRuntimeStore } from './taskRuntimeStore';
 import {
   assessPresentationRead,
   nativeSourceKey,
+  nativeToolMessageBindings,
   savedPresentationBySource,
 } from '../lib/nativePresentation';
 import type { RuntimeReadStatus } from '../lib/conversationRuntimePresentation';
@@ -330,7 +331,8 @@ function restoreTranscriptTools(
   messages: ChatMessage[],
   workspaceId: string,
   conversationId: string,
-  tools: Readonly<Record<string, ToolExecution>>
+  tools: Readonly<Record<string, ToolExecution>>,
+  nativeToolMessageIds: ReadonlyMap<string, string>
 ): ChatMessage[] {
   const callCounts = new Map<string, number>();
   for (const message of saved) {
@@ -362,6 +364,13 @@ function restoreTranscriptTools(
     if (!message) return;
     byIndex.set(sourceIndex, message);
     if (source.role !== 'assistant') return;
+    const legacyOwner =
+      !source.turn_source ||
+      (source.turn_source.workspace_id === workspaceId &&
+        source.turn_source.conversation_id === conversationId &&
+        source.message_id === source.turn_source.root_turn_id)
+        ? source.message_id
+        : undefined;
     const existingIds = new Set([
       ...(message.executionSteps?.flatMap((step) => (step.type === 'tool' ? [step.callId] : [])) ??
         []),
@@ -373,7 +382,7 @@ function restoreTranscriptTools(
         id: `transcript:${JSON.stringify([workspaceId, conversationId, sourceIndex, callIndex, call.id])}`,
         workspaceId,
         conversationId,
-        messageId: source.message_id,
+        messageId: nativeToolMessageIds.get(call.id) ?? legacyOwner,
         callId: call.id,
         callType: call.type,
         name: call.function.name,
@@ -424,16 +433,16 @@ function restoreTranscriptTools(
       const referenced = tools[id];
       const exactOwner =
         referenced &&
-        source.message_id &&
+        legacyOwner &&
         referenced.workspace_id === workspaceId &&
         referenced.conversation_id === conversationId &&
         referenced.owner.kind === 'chat' &&
-        referenced.owner.message_id === source.message_id;
+        referenced.owner.message_id === legacyOwner;
       records.push({
         id,
         workspaceId,
         conversationId,
-        messageId: source.message_id,
+        messageId: legacyOwner,
         callId: exactOwner ? referenced.call_id : undefined,
         name: exactOwner ? referenced.name : undefined,
         identityAmbiguous: !exactOwner || (callCounts.get(referenced.call_id) ?? 0) > 1,
@@ -732,6 +741,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       useToolExecutionStore.getState().hydrateConversation(workspaceId, id, tools);
 
       const presentations = savedPresentationBySource(record.messages);
+      const nativeBindings = nativeToolMessageBindings(
+        record.messages,
+        presentations,
+        workspaceId,
+        id
+      );
       for (const value of presentations.values()) {
         for (const entry of value?.records ?? []) {
           if (entry.payload.kind === 'subagent')
@@ -814,7 +829,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           chatMessages,
           workspaceId,
           id,
-          useToolExecutionStore.getState().tools
+          useToolExecutionStore.getState().tools,
+          nativeBindings
         )
       );
       chatStore.setHistoryView(!restoreReady);

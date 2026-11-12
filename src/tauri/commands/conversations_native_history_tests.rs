@@ -276,6 +276,45 @@ async fn guard_transform_unknown_multiple_blocks_cold_loader_does_not_publish_pr
 }
 
 #[tokio::test]
+async fn native_backend_keeps_two_same_source_rows_without_inventing_ui_message_ids()
+-> anyhow::Result<()> {
+    let fixture = produce_and_reopen(true).await?;
+    let first = fixture.stored.clone();
+    let mut second = fixture.stored;
+    second.id = Some(
+        second
+            .id
+            .ok_or_else(|| anyhow::anyhow!("stored row identity absent"))?
+            .saturating_add(1),
+    );
+    let views = [first, second]
+        .into_iter()
+        .map(|stored| {
+            project_stored_message_with_publications(
+                stored,
+                Some(WORKSPACE),
+                Some(CONVERSATION),
+                &fixture.publications,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let source = views
+        .first()
+        .and_then(|view| view.turn_source.as_ref())
+        .ok_or_else(|| anyhow::anyhow!("verified source absent"))?;
+    assert!(
+        views
+            .iter()
+            .all(|view| view.turn_source.as_ref() == Some(source))
+    );
+    assert!(
+        views.iter().all(|view| view.message_id.is_none()),
+        "runtime roots are tool owners, not per-row UI identities"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn imported_native_history_survives_source_close_and_target_cold_load() -> anyhow::Result<()>
 {
     let fixture = produce_and_reopen(false).await?;

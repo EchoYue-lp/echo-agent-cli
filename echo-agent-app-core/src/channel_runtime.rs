@@ -116,12 +116,26 @@ async fn render_agent_command_result(
 }
 
 #[cfg(feature = "channels")]
+// The control queue has 16 slots. Keeping its owned driver packet inline
+// avoids another allocation when normalizing one journal record; raw event
+// backlogs stay in the journal and never accumulate in this enum queue.
+#[allow(clippy::large_enum_variant)]
 enum ChannelRenderEvent {
+    Origin(crate::chat_event_log::ChannelEventOrigin),
+    Source(futures::stream::BoxStream<'static, echo_agent::error::Result<ChannelRenderEvent>>),
     Driver(crate::chat_driver::ChatDriverEvent),
     // Keep the full owned journal envelope without inflating every bounded queue slot.
     Journaled(Box<crate::chat_event_log::ChatEventEnvelope>),
+    #[cfg(test)]
     ToolProjection(crate::tool_execution_projection::ToolExecutionProjectionUpdate),
     Prompt(String),
+    HitlPrompt {
+        prompt: String,
+        guard: Arc<dyn echo_agent::channels::OutboundSendObserver>,
+    },
+    ObservationFailed(echo_agent::error::ReactError),
+    // The original physical outcome is known; its immutable notice already exists.
+    TerminalWithoutNotice(crate::chat_driver::TurnOutcome),
     Terminal(crate::chat_driver::TurnOutcome),
 }
 
@@ -135,11 +149,12 @@ fn trace_channel_boundary(boundary: &str) {
 /// Use the existing bounded render queue without blocking the original driver
 /// (including its cancellation/GUI winner). Backpressure is not session death.
 #[cfg(feature = "channels")]
-async fn drive_with_channel_prompts<F: std::future::Future>(
+async fn drive_with_scoped_channel_prompts<F: std::future::Future>(
     drive: F,
     mut prompts: tokio::sync::broadcast::Receiver<String>,
     prompt_tx: tokio::sync::mpsc::Sender<ChannelRenderEvent>,
     hitl: &ChannelHumanLoopProvider,
+    expected: Option<crate::hitl::HitlRequestScope>,
 ) -> F::Output {
     tokio::pin!(drive);
     let mut prompt_open = true;
@@ -156,9 +171,13 @@ async fn drive_with_channel_prompts<F: std::future::Future>(
                     hitl.reject_all("Original IM prompt observer is unavailable").await;
                 }
                 Ok(prompt) => {
+                    let event = match hitl.prompt_guard(&prompt,expected.as_ref()) {
+                        Some(guard) => ChannelRenderEvent::HitlPrompt { prompt, guard },
+                        None => continue,
+                    };
                     tokio::select! {
                         result = &mut drive => return result,
-                        delivered = prompt_tx.send(ChannelRenderEvent::Prompt(prompt)) => {
+                        delivered = prompt_tx.send(event) => {
                             if delivered.is_err() {
                                 // Withdraw only current IM deliveries. A later
                                 // turn gets its own renderer on this same session.
@@ -182,6 +201,20 @@ async fn drive_with_channel_prompts<F: std::future::Future>(
     }
 }
 
+#[cfg(all(test, feature = "channels"))]
+async fn drive_with_channel_prompts<F: std::future::Future>(
+    drive: F,
+    prompts: tokio::sync::broadcast::Receiver<String>,
+    tx: tokio::sync::mpsc::Sender<ChannelRenderEvent>,
+    hitl: &ChannelHumanLoopProvider,
+) -> F::Output {
+    drive_with_scoped_channel_prompts(drive, prompts, tx, hitl, None).await
+}
+
+#[cfg(feature = "channels")]
+mod delivery;
+#[cfg(feature = "channels")]
+mod journal_stream;
 #[cfg(feature = "channels")]
 mod outbound;
 
@@ -194,25 +227,24 @@ mod input_pump;
 
 #[cfg(feature = "channels")]
 use outbound::{
-    CHANNEL_EVENT_QUEUE_CAPACITY, ChannelOutboundDraft, ChannelSurfaceSink,
-    channel_outbound_chunks, channel_outbound_transport, channel_safe_text,
-    channel_terminal_stream,
+    CHANNEL_CONTROL_QUEUE_CAPACITY, ChannelOutboundDraft, channel_outbound_chunks,
+    channel_outbound_transport, channel_terminal_stream,
 };
+#[cfg(all(feature = "channels", test))]
+use outbound::{ChannelSurfaceSink, TEST_EVENT_CAPTURE_CAPACITY};
 
-#[cfg(feature = "channels")]
+#[cfg(all(feature = "channels", test))]
 mod tool_render;
 
-#[cfg(feature = "channels")]
+#[cfg(all(feature = "channels", test))]
 use tool_render::{
-    CHANNEL_TOOL_PROGRESS_CHARS, ChannelExecutionToolCompleted, ChannelExecutionToolOutput,
-    ChannelExecutionToolStarted, ChannelToolAddress, ChannelToolObserveOutcome, ChannelToolOwner,
-    ChannelToolRenderState, ChannelToolTerminal, channel_tool_args_preview,
-    channel_tool_result_message, channel_verified_artifact,
+    ChannelToolAddress, ChannelToolObserveOutcome, ChannelToolRenderState, ChannelToolTerminal,
+    channel_tool_args_preview,
 };
 
 #[cfg(all(feature = "channels", test))]
 use outbound::{
-    CHANNEL_OUTBOUND_TOTAL_MESSAGES, ChannelBufferOutcome, ChannelStreamingSanitizer,
+    ChannelBufferOutcome, ChannelStreamingSanitizer, TEST_OUTPUT_MESSAGE_COUNT,
     channel_outbound_transport_unpaced, channel_rate_deadline, channel_rate_policy,
 };
 
@@ -387,7 +419,7 @@ fn channel_live_terminal_projector(
     })
 }
 
-#[cfg(feature = "channels")]
+#[cfg(all(feature = "channels", test))]
 async fn project_channel_committed_events(
     log: &crate::chat_event_log::ChatEventLog,
     identity: &crate::conversation_input::ConversationInputIdentity,
@@ -416,7 +448,6 @@ async fn project_channel_committed_events(
         if matches!(
             &envelope.payload,
             crate::chat_driver::ChatDriverEvent::InputLifecycle(_)
-                | crate::chat_driver::ChatDriverEvent::Execution(_)
         ) {
             render_tx
                 .send(ChannelRenderEvent::Driver(envelope.payload))
@@ -818,7 +849,16 @@ impl ChannelSessionCoordinator {
                 if !owns_recovery_claim { continue; }
                 // Retained terminal DATA exists for provider deduplication, not
                 // another recovery attempt. Preserve its original outcome.
-                if channel_input_has_terminal_fact(&input.receipt) { continue; }
+                if channel_input_has_terminal_fact(&input.receipt) {
+                    let Some(root) = input.receipt.turn_id.as_deref() else { continue; };
+                    let log = state.storage.chat_events.clone();
+                    let workspace = input.receipt.identity.address.workspace_id.clone();
+                    let conversation = input.receipt.identity.address.conversation_id.clone();
+                    let root = root.to_string();
+                    let debt = tokio::task::spawn_blocking(move || log.channel_delivery_debt(&workspace, &conversation, &root))
+                        .await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?;
+                    if !debt { continue; }
+                }
                 // The SAME private admission path distinguishes a current live
                 // route from lost RAM and performs the original journal proof.
                 // A separate precheck here could mark a freshly started live
@@ -831,6 +871,10 @@ impl ChannelSessionCoordinator {
                 // This local observation never advances a provider cursor.
                 if let Err(error) = handler.admit_with_ingress(inbound, cancel.child_token(), receipt).await {
                     if cancel.is_cancelled() { return Ok(()); }
+                    if channel_input_has_terminal_fact(&input.receipt) {
+                        tracing::warn!(%error,"original terminal reply recovery remains unconfirmed; business receipt retained");
+                        continue;
+                    }
                     state.storage.chat_events.mark_channel_input_uncertain_checked(input.receipt.identity.clone(), Some(input.receipt.queue_revision),
                         format!("original channel recovery route was not admitted: {error}")).await.map_err(|error| error.to_string())?;
                 }
@@ -1503,12 +1547,31 @@ impl Drop for ChannelStreamDropGuard {
 
 #[cfg(feature = "channels")]
 fn channel_render_event_stream(
+    driver_rx: tokio::sync::mpsc::Receiver<ChannelRenderEvent>,
+    prompt_rx: tokio::sync::broadcast::Receiver<String>,
+    terminal_rx: tokio::sync::oneshot::Receiver<
+        Result<crate::chat_driver::TurnOutcome, crate::chat_driver::ChatTurnError>,
+    >,
+    stream_drop_guard: ChannelStreamDropGuard,
+) -> futures::stream::BoxStream<'static, echo_agent::error::Result<ChannelRenderEvent>> {
+    channel_render_event_stream_with_scope(
+        driver_rx,
+        prompt_rx,
+        terminal_rx,
+        stream_drop_guard,
+        None,
+    )
+}
+
+#[cfg(feature = "channels")]
+fn channel_render_event_stream_with_scope(
     mut driver_rx: tokio::sync::mpsc::Receiver<ChannelRenderEvent>,
     mut prompt_rx: tokio::sync::broadcast::Receiver<String>,
     mut terminal_rx: tokio::sync::oneshot::Receiver<
         Result<crate::chat_driver::TurnOutcome, crate::chat_driver::ChatTurnError>,
     >,
     stream_drop_guard: ChannelStreamDropGuard,
+    hitl: Option<(Arc<ChannelHumanLoopProvider>, crate::hitl::HitlRequestScope)>,
 ) -> futures::stream::BoxStream<'static, echo_agent::error::Result<ChannelRenderEvent>> {
     use futures::StreamExt;
 
@@ -1518,9 +1581,12 @@ fn channel_render_event_stream(
         let mut prompt_open = true;
         let mut terminal_open = true;
         let mut terminal_outcome = None;
+        let mut source_origin=None;
+        let mut source: Option<futures::stream::BoxStream<'static, echo_agent::error::Result<ChannelRenderEvent>>> = None;
         loop {
             tokio::select! {
                 event = driver_rx.recv(), if driver_open => match event {
+                    Some(ChannelRenderEvent::Source(stream)) => source = Some(stream),
                     Some(event) => yield Ok(event),
                     None => {
                         #[cfg(test)]
@@ -1528,8 +1594,20 @@ fn channel_render_event_stream(
                         driver_open = false;
                     },
                 },
+                event = async { match source.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => futures::future::pending().await,
+                } }, if source.is_some() => match event {
+                    Some(Ok(ChannelRenderEvent::Origin(origin))) => {source_origin=Some(origin.clone());yield Ok(ChannelRenderEvent::Origin(origin));}
+                    Some(event) => yield event,
+                    None => source = None,
+                },
                 prompt = prompt_rx.recv(), if prompt_open => match prompt {
-                    Ok(prompt) => yield Ok(ChannelRenderEvent::Prompt(prompt)),
+                    Ok(prompt) => {
+                        if let Some((hitl,scope))=hitl.as_ref() {
+                            if let Some(guard)=hitl.prompt_guard(&prompt,Some(scope)) { yield Ok(ChannelRenderEvent::HitlPrompt {prompt,guard}); }
+                        } else { yield Ok(ChannelRenderEvent::Prompt(prompt)); }
+                    },
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "channel HITL prompt receiver lagged");
                     }
@@ -1559,11 +1637,26 @@ fn channel_render_event_stream(
                         let accepted_events = driver_rx.len();
                         for _ in 0..accepted_events {
                             match driver_rx.try_recv() {
+                                Ok(ChannelRenderEvent::Source(stream)) => source=Some(stream),
                                 Ok(event) => yield Ok(event),
                                 Err(_) => break,
                             }
                         }
-                        yield Err(error);
+                        // The original Source has a finite published prefix; preserve it
+                        // without waiting for a still-retained driver's watch to close.
+                        if source_origin.is_none() && let Some(stream)=source.as_mut() {
+                            match stream.next().await {
+                                Some(Ok(ChannelRenderEvent::Origin(origin)))=>source_origin=Some(origin),
+                                Some(Err(source_error))=>tracing::warn!(%source_error,"original IM source unavailable while observing terminal failure"),
+                                _=>{},
+                            }
+                        }
+                        drop(source.take());
+                        if let Some(origin)=source_origin.take() {
+                            let mut snapshot=journal_stream::snapshot_source(origin);
+                            while let Some(event)=snapshot.next().await {yield event;}
+                        }
+                        yield Ok(ChannelRenderEvent::ObservationFailed(error));
                         break;
                     }
                 }
@@ -1571,7 +1664,7 @@ fn channel_render_event_stream(
             // The single foreground owner spans every finite continuation turn.
             // Publish its terminal receipt only after the renderer channel has
             // closed, preserving all driver events and HITL prompts before Done.
-            if !driver_open
+            if !driver_open && source.is_none()
                 && let Some(outcome) = terminal_outcome.take()
             {
                 #[cfg(test)]
@@ -1594,13 +1687,14 @@ async fn channel_input_response_stream(
     echo_agent::error::Result<echo_agent::channels::OutboundMessage>,
 > {
     let correlation = receiver.correlation;
+    let delivery_scope = receiver.delivery_scope;
     let events = channel_render_event_stream(
         receiver.render_rx,
         tokio::sync::broadcast::channel(1).1,
         receiver.terminal_rx,
         ChannelStreamDropGuard(echo_agent::agent::CancellationToken::new()),
     );
-    aggregate_by_sentence_with_repository(
+    let stream = aggregate_by_sentence_with_repository(
         events,
         correlation.channel_id,
         correlation.to,
@@ -1608,13 +1702,28 @@ async fn channel_input_response_stream(
         tool_executions,
         service_cancel,
     )
-    .await
+    .await;
+    delivery::observe_stream(stream, delivery_scope)
 }
 
 #[cfg(feature = "channels")]
 async fn drive_deferred_weixin_reply(
     deferred: input_pump::DeferredWeixinReply,
     tool_executions: Arc<crate::tool_execution::ToolExecutionRepository>,
+) {
+    drive_weixin_reply_stream(deferred, tool_executions, None).await;
+}
+
+#[cfg(feature = "channels")]
+async fn drive_weixin_reply_stream(
+    deferred: input_pump::DeferredWeixinReply,
+    tool_executions: Arc<crate::tool_execution::ToolExecutionRepository>,
+    recovered: Option<
+        futures::stream::BoxStream<
+            'static,
+            echo_agent::error::Result<echo_agent::channels::OutboundMessage>,
+        >,
+    >,
 ) {
     use echo_agent::channels::weixin::WeixinSendOutcome;
     use futures::StreamExt;
@@ -1628,12 +1737,17 @@ async fn drive_deferred_weixin_reply(
         template,
         client_id_prefix,
     } = deferred;
-    let mut stream = channel_input_response_stream(
-        receiver,
-        tool_executions,
-        Some(scope.service_cancel.clone()),
-    )
-    .await;
+    let mut stream = match recovered {
+        Some(stream) => stream,
+        None => {
+            channel_input_response_stream(
+                receiver,
+                tool_executions,
+                Some(scope.service_cancel.clone()),
+            )
+            .await
+        }
+    };
     let mut ordinal = 0_u64;
     let mut sending = true;
     while let Some(item) = stream.next().await {
@@ -1679,12 +1793,17 @@ async fn drive_deferred_weixin_reply(
             continue;
         }
         message.reply_to = template.reply_to.clone();
-        let client_id = format!("{client_id_prefix}:{ordinal}");
+        let client_id = output
+            .send_observer
+            .as_ref()
+            .and_then(|observer| observer.delivery_key())
+            .map(|key| format!("eclip:{}", hex::encode(Sha256::digest(key.as_bytes()))))
+            .unwrap_or_else(|| format!("{client_id_prefix}:{ordinal}"));
         if scope.service_cancel.is_cancelled() {
             sending = false;
             continue;
         }
-        let (_publication, _control) = match scope
+        let (publication, control) = match scope
             .state
             .channel_control_for_generation(
                 &scope.address.workspace_id,
@@ -1699,6 +1818,8 @@ async fn drive_deferred_weixin_reply(
                 continue;
             }
         };
+        let _workspace_io = control.runtime().workspace_io_receipt();
+        drop(publication);
         if delivery
             .validate_message_context(
                 &template.to,
@@ -1716,10 +1837,12 @@ async fn drive_deferred_weixin_reply(
             sending = false;
             continue;
         }
+        message.send_observer = output.send_observer.clone();
         match delivery
             .send_with_context(message, context.as_ref(), &client_id)
             .await
         {
+            Ok(WeixinSendOutcome::NotSent { .. }) => {}
             Ok(WeixinSendOutcome::Accepted { client_id, .. }) => {
                 // 只观察原发送future返回的业务回执；不拥有恢复/重试，也不证明手机收件。
                 // 原始client_id、账号、context和正文均不进入日志，只保留可关联的摘要。
@@ -2040,6 +2163,7 @@ impl ChannelRuntimeRetirementContext {
 
 #[cfg(feature = "channels")]
 struct ChannelInputPumpAdapter {
+    coordinator: std::sync::Weak<ChannelSessionCoordinator>,
     retirement: Option<Arc<ChannelRuntimeRetirementContext>>,
     weixin_identity: Option<(String, String)>,
     session_instance: Option<echo_agent::channels::ChannelSessionInstance>,
@@ -2100,6 +2224,7 @@ impl ChannelPumpWiring {
             .upgrade()
             .ok_or_else(|| "original channel app state unavailable".to_string())?;
         Ok(ChannelInputPumpAdapter {
+            coordinator: self.coordinator.clone(),
             retirement: self.retirement.clone(),
             weixin_identity: self.weixin_identity.clone(),
             session_instance: self.session_instance.clone(),
@@ -2915,19 +3040,62 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 }
             };
             let mut reply = reply;
+            *reply
+                .delivery_scope
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(delivery::DeliveryScope {
+                origin: Arc::new(std::sync::OnceLock::new()),
+                workspace_io: item.runtime.workspace_io_receipt(),
+                log: self.app_state.storage.chat_events.clone(),
+                workspace: item.attempt.identity.address.workspace_id.clone(),
+                conversation: item.attempt.identity.address.conversation_id.clone(),
+                root: item.attempt.turn_id.clone(),
+                owner: Some(delivery::original_service(
+                    self.coordinator.clone(),
+                    self.reply_slot
+                        .as_ref()
+                        .map(Arc::downgrade)
+                        .unwrap_or_default(),
+                    item.attempt.turn_id.clone(),
+                )),
+                service_cancel: self.service_cancel.clone(),
+            });
+            if let Some(scope) = reply
+                .delivery_scope
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+            {
+                scope.register().map_err(|error| {
+                    input_pump::ChannelInputExecutionError::from_driver_error(error.into())
+                })?;
+            }
             let deferred_weixin = reply.deferred_weixin.take();
-            let lifecycle_render_tx = reply.render_tx.clone();
-            let lifecycle_terminal_tx = reply.render_tx.clone();
-            let lifecycle_cursor = Arc::clone(&reply.lifecycle_cursor);
-            let terminal_lifecycle_cursor = Arc::clone(&reply.lifecycle_cursor);
-            let lifecycle_log = Arc::clone(&self.app_state.storage.chat_events);
-            let terminal_lifecycle_log = Arc::clone(&self.app_state.storage.chat_events);
-            let lifecycle_identity = item.attempt.identity.clone();
-            let terminal_lifecycle_identity = item.attempt.identity.clone();
             let prompt_tx = reply.render_tx.clone();
             let prompts = self.hitl.subscribe_prompts();
-            let inner_sink: Arc<dyn crate::chat_driver::ChatSink> =
-                Arc::new(ChannelSurfaceSink::new(reply.render_tx, cancel.clone()));
+            let (inner_sink, source_origin) = journal_stream::ChannelJournalSink::attach(
+                reply.render_tx,
+                self.app_state.storage.chat_events.clone(),
+                &item.attempt.identity.address.workspace_id,
+                Some(&item.attempt.identity.address.conversation_id),
+                &item.attempt.turn_id,
+                Some(item.attempt.identity.clone()),
+                self.session_instance
+                    .as_ref()
+                    .map(|instance| instance.incarnation_id().to_string()),
+            )
+            .await
+            .map_err(|error| {
+                input_pump::ChannelInputExecutionError::from_driver_error(error.into())
+            })?;
+            if let Some(scope) = reply
+                .delivery_scope
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+            {
+                let _ = scope.origin.set(source_origin);
+            }
             let terminal_tx = reply.terminal_tx;
             let sink = crate::chat_event_log::bind_surface_chat_sink(
                 crate::chat_event_log::ChatSurface::Channel,
@@ -2961,10 +3129,6 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 let service = observer_service.clone();
                 let observed_control = observed_resume_control.clone();
                 let attempt = observer_attempt.clone();
-                let render_tx = lifecycle_render_tx.clone();
-                let cursor = Arc::clone(&lifecycle_cursor);
-                let log = Arc::clone(&lifecycle_log);
-                let identity = lifecycle_identity.clone();
                 Box::pin(async move {
                     // This callback is invoked by the original driver AFTER
                     // its exact RunTurn claim and Domain preparation, before
@@ -2972,28 +3136,11 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                     if let Some(control) = observed_control {
                         control.report(ControlEffectOutcome::Applied).await;
                     }
-                    let observed = service
+                    service
                         .observe_turn_input_through_drain(attempt, receipt)
-                        .await;
-                    let projected = project_channel_committed_events(
-                        log.as_ref(),
-                        &identity,
-                        &render_tx,
-                        cursor.as_ref(),
-                    )
-                    .await;
-                    match (observed, projected) {
-                        (Ok(_), Ok(())) => Ok(()),
-                        (Err(error), Ok(())) => Err(error.to_string()),
-                        (Ok(_), Err(error)) => {
-                            tracing::warn!(%error, "channel input lifecycle projection was not delivered");
-                            Ok(())
-                        }
-                        (Err(observed), Err(projected)) => {
-                            tracing::warn!(error = %projected, "channel input failure lifecycle projection was not delivered");
-                            Err(observed.to_string())
-                        }
-                    }
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
                 })
             });
             let terminal_service = self.app_state.conversation_inputs();
@@ -3001,25 +3148,11 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
             let durable_terminal = move |outcome| {
                 let service = terminal_service.clone();
                 let attempt = terminal_attempt.clone();
-                let render_tx = lifecycle_terminal_tx.clone();
-                let cursor = Arc::clone(&terminal_lifecycle_cursor);
-                let log = Arc::clone(&terminal_lifecycle_log);
-                let identity = terminal_lifecycle_identity.clone();
                 async move {
                     service
                         .settle_attempt(&attempt, &outcome)
                         .await
                         .map_err(|error| error.to_string())?;
-                    if let Err(error) = project_channel_committed_events(
-                        log.as_ref(),
-                        &identity,
-                        &render_tx,
-                        cursor.as_ref(),
-                    )
-                    .await
-                    {
-                        tracing::warn!(%error, "channel input terminal lifecycle projection was not delivered");
-                    }
                     Ok(())
                 }
             };
@@ -3228,8 +3361,20 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 result
             });
             let original_driver = async {
-                let driven =
-                    drive_with_channel_prompts(drive, prompts, prompt_tx, self.hitl.as_ref());
+                let driven = drive_with_scoped_channel_prompts(
+                    drive,
+                    prompts,
+                    prompt_tx,
+                    self.hitl.as_ref(),
+                    Some(crate::hitl::HitlRequestScope {
+                        workspace_id: Some(item.attempt.identity.address.workspace_id.clone()),
+                        conversation_id: Some(
+                            item.attempt.identity.address.conversation_id.clone(),
+                        ),
+                        root_turn_id: Some(item.attempt.turn_id.clone()),
+                        ..Default::default()
+                    }),
+                );
                 tokio::pin!(driven);
                 let outcome = tokio::select! {
                     biased;
@@ -3246,6 +3391,34 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 Ok(())
             };
             if let Some(deferred) = deferred_weixin {
+                if let Some(coordinator) = self.coordinator.upgrade() {
+                    let tools = self.app_state.storage.tool_executions.clone();
+                    let retained = self
+                        .reply_slot
+                        .as_ref()
+                        .map(|slot| slot.retain_delivery_for(&item.attempt.turn_id));
+                    coordinator
+                        .input_pump_tasks
+                        .lock()
+                        .map_err(|_| {
+                            input_pump::ChannelInputExecutionError::from_driver_error(
+                                "IM service owner unavailable".to_string().into(),
+                            )
+                        })?
+                        .tasks
+                        .lock()
+                        .map_err(|_| {
+                            input_pump::ChannelInputExecutionError::from_driver_error(
+                                "IM service task registry unavailable".to_string().into(),
+                            )
+                        })?
+                        .spawn(async move {
+                            let _retained = retained;
+                            drive_deferred_weixin_reply(deferred, tools).await;
+                            Ok(())
+                        });
+                    return original_driver.await;
+                }
                 // Neither side is spawned or detached. A failed send still
                 // drains the renderer and observes the ORIGINAL driver terminal.
                 let (result, ()) = futures::join!(
@@ -3388,7 +3561,8 @@ impl AppChannelMessageHandler {
         let hitl = Arc::new(
             ChannelHumanLoopProvider::new()
                 .with_scope(hitl_scope)
-                .with_scope_resolver(hitl_scope_resolver.clone()),
+                .with_scope_resolver(hitl_scope_resolver.clone())
+                .with_journal(app_state.storage.chat_events.clone()),
         );
         Self {
             service_cancel: std::sync::Mutex::new(None),
@@ -3725,6 +3899,7 @@ impl AppChannelMessageHandler {
         let observer_phase = Arc::clone(&observed_phase);
         let pump_slot = Arc::clone(&self.input_pump);
         let pump_adapter = Arc::new(ChannelInputPumpAdapter {
+            coordinator: Arc::downgrade(&self.session_coordinator),
             retirement: Some(self.runtime_retirement_context()),
             weixin_identity: self.weixin_identity.clone(),
             session_instance: Some(self.session_instance.clone()),
@@ -7926,7 +8101,6 @@ impl AppChannelMessageHandler {
                     return Ok(channel_immediate_response(&msg, detail));
                 }
             }
-            let stream_cancel = foreground_lease.cancellation_token();
             let text = resume_task_run.as_ref().map_or_else(
                 || msg.text.clone(),
                 |(expected, _, _)| {
@@ -7949,7 +8123,7 @@ impl AppChannelMessageHandler {
             let prepared_workspace_receipt = workspace_io_receipt.clone();
 
             let (tx, rx) =
-                tokio::sync::mpsc::channel::<ChannelRenderEvent>(CHANNEL_EVENT_QUEUE_CAPACITY);
+                tokio::sync::mpsc::channel::<ChannelRenderEvent>(CHANNEL_CONTROL_QUEUE_CAPACITY);
             let (terminal_tx, terminal_rx) = tokio::sync::oneshot::channel();
             let store = scoped_runtime.task_runtime();
             let execution_scope = scoped_runtime.execution_scope().clone();
@@ -7996,7 +8170,6 @@ impl AppChannelMessageHandler {
                 Some(ChannelResumeDispatch::Continuation(binding)) => (None, Some(binding)),
                 None => (None, None),
             };
-            let renderer_cancel = stream_cancel.clone();
             let active_turns = Arc::clone(&self.active_turns);
             let active_surface_id_for_owner = active_surface_id.clone();
             let active_turn_id = turn_id.clone();
@@ -8006,6 +8179,27 @@ impl AppChannelMessageHandler {
                 active_turn_id.clone(),
             );
             let driver_turn_id = turn_id.clone();
+            let output_scope = Arc::new(std::sync::Mutex::new(Some(delivery::DeliveryScope {
+                origin: Arc::new(std::sync::OnceLock::new()),
+                workspace_io: scoped_runtime.workspace_io_receipt(),
+                log: self.app_state.storage.chat_events.clone(),
+                workspace: execution_scope.workspace_id().to_string(),
+                conversation: conv.clone(),
+                root: turn_id.clone(),
+                owner: Some(delivery::original_service(
+                    Arc::downgrade(&self.session_coordinator),
+                    Arc::downgrade(&self.input_pump),
+                    turn_id.clone(),
+                )),
+                service_cancel: self
+                    .service_cancel
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone()
+                    .unwrap_or_default(),
+            })));
+            let source_epoch = self.session_instance.incarnation_id().to_string();
+            let driver_output_scope = output_scope.clone();
             let owner_control = control.clone();
             let supervision =
                 self.foreground_turns
@@ -8013,8 +8207,24 @@ impl AppChannelMessageHandler {
                         let _active_owner = active_owner;
                         use crate::foreground_turn::drive_foreground_pooled_chat_turn;
 
-                        let renderer: std::sync::Arc<dyn crate::chat_driver::ChatSink> =
-                            std::sync::Arc::new(ChannelSurfaceSink::new(tx, renderer_cancel));
+                        let registration=driver_output_scope.lock().unwrap_or_else(|error|error.into_inner()).as_ref().ok_or_else(||"Original output scope unavailable".to_string()).and_then(|scope|scope.register());
+                        let renderer = if let Err(error)=registration {Err(error)} else {journal_stream::ChannelJournalSink::attach(
+                            tx, app_state.storage.chat_events.clone(),
+                            execution_scope.workspace_id(), Some(&conv_owned), &driver_turn_id,
+None, Some(source_epoch),
+).await};
+                        let renderer = match renderer {
+                            Ok((renderer, origin)) => {
+                                if let Some(scope) = driver_output_scope.lock().unwrap_or_else(|error| error.into_inner()).as_ref() { let _ = scope.origin.set(origin); }
+                                renderer
+                            },
+                            Err(error) => {
+                                let outcome = crate::chat_driver::TurnOutcome::Failed(echo_agent::error::AgentFailure::message("channel_journal", error));
+                                let result = settle_channel_turn_after_input_observers(foreground_lease, outcome).await.map_err(|error| error.to_string().into());
+                                let _ = terminal_tx.send(result);
+                                return;
+                            }
+                        };
                         let sink = crate::chat_event_log::bind_surface_chat_sink(
                             crate::chat_event_log::ChatSurface::Channel,
                             renderer,
@@ -8265,27 +8475,45 @@ impl AppChannelMessageHandler {
                 ));
             }
             // Project the complete shared product stream into channel text.
-            // Construct the guard before the generator so dropping an unpolled
-            // stream still cancels the lease-owned token.
-            let stream_drop_guard = ChannelStreamDropGuard(stream_cancel);
-            let event_stream =
-                channel_render_event_stream(rx, prompt_rx, terminal_rx, stream_drop_guard);
+            // Construct the guard before the generator to release its observer
+            // wait on drop. The foreground owner retains the execution token.
+            let stream_drop_guard =
+                ChannelStreamDropGuard(echo_agent::agent::CancellationToken::new());
+            let render_scope = output_scope
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .map(|scope| crate::hitl::HitlRequestScope {
+                    workspace_id: Some(scope.workspace.clone()),
+                    conversation_id: Some(scope.conversation.clone()),
+                    root_turn_id: Some(scope.root.clone()),
+                    ..Default::default()
+                });
+            let event_stream = channel_render_event_stream_with_scope(
+                rx,
+                prompt_rx,
+                terminal_rx,
+                stream_drop_guard,
+                render_scope.map(|scope| (self.hitl.clone(), scope)),
+            );
 
             // 4. 聚合成逐段 OutboundMessage 流
             let channel_id = msg.channel_id.clone();
             let to = msg.reply_target().to_string();
             let chat_type = msg.chat_type;
-            Ok(ChannelHandlerResponse::Stream(
-                aggregate_by_sentence_with_repository(
-                    event_stream,
-                    channel_id,
-                    to,
-                    chat_type,
-                    self.app_state.storage.tool_executions.clone(),
-                    None,
-                )
-                .await,
-            ))
+            let stream = aggregate_by_sentence_with_repository(
+                event_stream,
+                channel_id,
+                to,
+                chat_type,
+                self.app_state.storage.tool_executions.clone(),
+                None,
+            )
+            .await;
+            Ok(ChannelHandlerResponse::Stream(delivery::observe_stream(
+                stream,
+                output_scope,
+            )))
         })
     }
 }
@@ -8587,6 +8815,7 @@ async fn prepare_channel_turn(
 }
 
 #[cfg(feature = "channels")]
+#[cfg(test)]
 const FLUSH_THRESHOLD: usize = 80;
 
 /// 把共享 `ChatDriverEvent` 流投影为有界的内部文本 drafts。
@@ -8627,522 +8856,188 @@ async fn aggregate_by_sentence_with_repository<'a>(
     channel_id: String,
     to: String,
     chat_type: echo_agent::channels::ChatType,
-    tool_executions: Arc<crate::tool_execution::ToolExecutionRepository>,
+    _tool_executions: Arc<crate::tool_execution::ToolExecutionRepository>,
     service_cancel: Option<echo_agent::agent::CancellationToken>,
 ) -> futures::stream::BoxStream<'a, echo_agent::error::Result<echo_agent::channels::OutboundMessage>>
 {
     use crate::chat_driver::ChatDriverEvent;
-    use echo_agent::agent::AgentEvent;
+    use echo_agent::agent::{AgentEvent, AssistantPhase};
     use futures::StreamExt;
-
-    let s = async_stream::try_stream! {
-        let mut buf = String::new();
-        let mut tool_state = ChannelToolRenderState::default();
-        let mut tool_capacity_reported = false;
-        let mut tool_identity_conflict_reported = false;
-        let mut native_events = HashSet::new();
-        let mut unknown_blocks: HashMap<_, String> = HashMap::new();
-        let mut unknown_bytes = 0_usize;
-        let mut confirmed_executions = HashSet::new();
-        // flush 全 buf(若非空)的统一动作,被多个终态/flush 分支共用。
-        macro_rules! flush_all {
-            () => {
-                if !buf.is_empty() {
-                    yield ChannelOutboundDraft::stream(std::mem::take(&mut buf));
-                }
-            };
-        }
-        macro_rules! discard_unknown_execution {
-            ($stream:expr, $turn:expr, $execution:expr) => {
-                unknown_blocks.retain(|(stream, turn, execution, _, _), text| {
-                    let discard = stream == $stream && turn == $turn && execution == $execution;
-                    if discard { unknown_bytes = unknown_bytes.saturating_sub(text.len()); }
-                    !discard
-                });
-            };
-        }
-        while let Some(ev) = events.next().await {
-            let event = match ev? {
-                ChannelRenderEvent::Journaled(envelope) => {
-                    ChannelRenderEvent::Driver(envelope.payload)
-                }
-                event => event,
-            };
-            match event {
-                ChannelRenderEvent::ToolProjection(update) => {
-                    match tool_state.observe(update) {
-                        ChannelToolObserveOutcome::Accepted
-                        | ChannelToolObserveOutcome::Duplicate => {}
-                        ChannelToolObserveOutcome::Capacity if !tool_capacity_reported => {
-                            tool_capacity_reported = true;
-                            flush_all!();
-                            yield ChannelOutboundDraft::ordinary(
-                                "[tool] live detail capacity reached; canonical events remain available in the durable trace.",
-                            );
-                        }
-                        ChannelToolObserveOutcome::IdentityConflict
-                            if !tool_identity_conflict_reported =>
-                        {
-                            tool_identity_conflict_reported = true;
-                            flush_all!();
-                            yield ChannelOutboundDraft::ordinary(
-                                "[tool] canonical identity conflict; channel detail and artifact references were withheld.",
-                            );
-                        }
-                        ChannelToolObserveOutcome::Capacity
-                        | ChannelToolObserveOutcome::IdentityConflict => {}
-                    }
-                }
-                ChannelRenderEvent::Prompt(prompt) => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::ordinary(prompt);
-                }
-                ChannelRenderEvent::Driver(ChatDriverEvent::Agent(envelope)) => {
-                let fallback_message_id = envelope
-                    .message_id
-                    .as_ref()
-                    .map(|message_id| message_id.as_str())
-                    .unwrap_or_else(|| envelope.turn_id.as_str())
-                    .to_string();
-                let chat_owner = ChannelToolOwner::Chat(fallback_message_id.clone());
-                match envelope.payload {
-                AgentEvent::AssistantMessage { block } => {
-                    // 仅去重原event身份的重复呈现，不生成消息或完成事实。
-                    let observation = (
-                        envelope.stream_id.clone(), envelope.turn_id.clone(),
-                        envelope.execution_id.clone(), envelope.event_id,
-                    );
-                    if !native_events.insert(observation) { continue; }
-                    let block_key = (
-                        envelope.stream_id, envelope.turn_id, envelope.execution_id,
-                        block.request_id, block.block_id,
-                    );
-                    match block.phase {
-                        echo_agent::agent::AssistantPhase::Commentary
-                        | echo_agent::agent::AssistantPhase::PartialAnswer => {
-                            if block.phase == echo_agent::agent::AssistantPhase::Commentary
-                                && let Some(previous) = unknown_blocks.remove(&block_key)
-                            {
-                                unknown_bytes = unknown_bytes.saturating_sub(previous.len());
-                                buf.push_str(&previous);
-                            }
-                            buf.push_str(&block.delta);
-                            if block.complete {
-                                flush_all!();
-                                // 公开块完成是文字呈现边界，不是执行终态。
-                                yield ChannelOutboundDraft::ordinary(String::new());
-                            } else if buf.chars().count() >= FLUSH_THRESHOLD {
-                                flush_all!();
-                            }
-                        }
-                        // reasoning含签名/opaque原件已原样经过sink和journal；
-                        // IM不将其或未知/最终候选转成公开进度。
-                        echo_agent::agent::AssistantPhase::Unknown => {
-                            if block.delta.len() > outbound::CHANNEL_TURN_EVENT_BYTES.saturating_sub(unknown_bytes) {
-                                Err(echo_agent::error::ReactError::Other("channel unknown-message projection exceeds its existing event-byte budget".to_string()))?;
-                            }
-                            unknown_bytes = unknown_bytes.saturating_add(block.delta.len());
-                            unknown_blocks.entry(block_key).or_default().push_str(&block.delta);
-                        }
-                        echo_agent::agent::AssistantPhase::Reasoning
-                        | echo_agent::agent::AssistantPhase::FinalAnswer => {}
-                    }
-                }
-                // 原生状态已由原sink/journal记录；它们不包含用户回答，也不是
-                // 手机进度文案。只由真实Terminal发布失败/取消，不在此发送内部ID。
-                AgentEvent::ExecutionStatus(_) => {}
-                AgentEvent::ToolCall { call_id, invocation } => {
-                    flush_all!();
-                    let address = tool_state.chat_address(&call_id, &fallback_message_id);
-                    let args_preview = channel_tool_args_preview(&invocation.args);
-                    let detail = tool_state
-                        .detail_ref(&address)
-                        .map(|detail_ref| {
-                            format!(
-                                " [detail {}]",
-                                channel_safe_text(detail_ref, CHANNEL_TOOL_PROGRESS_CHARS)
-                            )
-                        })
-                        .unwrap_or_default();
-                    yield ChannelOutboundDraft::ordinary(
-                        format!(
-                            "[tool:{}] started {}: {}{}",
-                            channel_safe_text(&call_id, CHANNEL_TOOL_PROGRESS_CHARS),
-                            channel_safe_text(&invocation.name, CHANNEL_TOOL_PROGRESS_CHARS),
-                            args_preview,
-                            detail
-                        )
-                    );
-                }
-                AgentEvent::ToolStream {
-                    call_id,
-                    name,
-                    event: echo_agent::tools::ToolStreamEvent::Progress { message, percent },
-                } => {
-                    let address = tool_state.chat_address(&call_id, &fallback_message_id);
-                    if let Some(preview) = tool_state.progress_preview(&address, &message) {
-                        flush_all!();
-                        let percent = percent
-                            .map(|percent| format!(" {percent}%"))
-                            .unwrap_or_default();
-                        yield ChannelOutboundDraft::ordinary(
-                            format!(
-                                "[tool:{}] progress {}{}: {}",
-                                channel_safe_text(&call_id, CHANNEL_TOOL_PROGRESS_CHARS),
-                                channel_safe_text(&name, CHANNEL_TOOL_PROGRESS_CHARS),
-                                percent,
-                                preview
-                            )
-                        );
-                    }
-                }
-                AgentEvent::ToolStream {
-                    call_id,
-                    name,
-                    event: echo_agent::tools::ToolStreamEvent::Output { channel, chunk },
-                } => {
-                    let address = tool_state.chat_address(&call_id, &fallback_message_id);
-                    if let Some(preview) = tool_state.output_preview(&address, &chunk) {
-                        flush_all!();
-                        let channel = match channel {
-                            echo_agent::tools::ToolOutputChannel::Stdout => "stdout",
-                            echo_agent::tools::ToolOutputChannel::Stderr => "stderr",
-                            echo_agent::tools::ToolOutputChannel::Log => "log",
-                        };
-                        yield ChannelOutboundDraft::ordinary(
-                            format!(
-                                "[tool:{}] {channel} {}: {}",
-                                channel_safe_text(&call_id, CHANNEL_TOOL_PROGRESS_CHARS),
-                                channel_safe_text(&name, CHANNEL_TOOL_PROGRESS_CHARS),
-                                preview
-                            )
-                        );
-                    }
-                }
-                AgentEvent::ToolStream {
-                    call_id,
-                    name,
-                    event: echo_agent::tools::ToolStreamEvent::Complete(result),
-                }
-                | AgentEvent::ToolResult {
-                    call_id,
-                    name,
-                    result,
-                } => {
-                    flush_all!();
-                    let address = tool_state.chat_address(&call_id, &fallback_message_id);
-                    match tool_state.finish(&address) {
-                        ChannelToolTerminal::Duplicate => {}
-                        ChannelToolTerminal::IdentityConflict => {
-                            yield ChannelOutboundDraft::ordinary(format!(
-                                "[tool:{}] result withheld because canonical tool identity conflicted; inspect the durable trace.",
-                                channel_safe_text(&call_id, CHANNEL_TOOL_PROGRESS_CHARS),
-                            ));
-                        }
-                        ChannelToolTerminal::Render(entry) => {
-                            let artifact = channel_verified_artifact(
-                                Arc::clone(&tool_executions),
-                                entry.as_deref().map(|entry| &entry.summary),
-                                &result,
-                            )
-                            .await;
-                            yield ChannelOutboundDraft::ordinary(channel_tool_result_message(
-                                entry.as_deref(),
-                                artifact.as_ref(),
-                                &call_id,
-                                &name,
-                                &result,
-                            ));
-                        }
-                    }
-                }
-                AgentEvent::FinalAnswer(answer) => {
-                    flush_all!();
-                    if answer.trim().is_empty() {
-                        tool_state.finish_owner(&chat_owner);
-                        continue;
-                    }
-                    discard_unknown_execution!(&envelope.stream_id, &envelope.turn_id, &envelope.execution_id);
-                    {
-                        // FinalAnswer是原Framework校验/持久化后的正文发布，不证明后继物理结算成功。
-                        // 按原事件顺序呈现；Terminal仍独占foreground关闭，
-                        // 不由此把Agent执行结束提升成TaskRun完成。
-                        let execution = (
-                            envelope.stream_id,
-                            envelope.turn_id,
-                            envelope.execution_id,
-                        );
-                        if confirmed_executions.insert(execution) {
-                            yield ChannelOutboundDraft::confirmed_answer(answer);
-                        }
-                    }
-                    tool_state.finish_owner(&chat_owner);
-                }
-                AgentEvent::Cancelled => {
-                    flush_all!();
-                    discard_unknown_execution!(&envelope.stream_id, &envelope.turn_id, &envelope.execution_id);
-                    tool_state.finish_owner(&chat_owner);
-                }
-                AgentEvent::Error { .. } => {
-                    flush_all!();
-                    discard_unknown_execution!(&envelope.stream_id, &envelope.turn_id, &envelope.execution_id);
-                    tool_state.finish_owner(&chat_owner);
-                }
-                AgentEvent::BudgetDecision { decision, reason, .. } => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::ordinary(format!("[budget] {decision:?}: {reason}"));
-                }
-                AgentEvent::GuardTriggered { guard, blocked } => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::ordinary(format!("[guard] {guard} (blocked={blocked})"));
-                }
-                AgentEvent::MemoryRecalled { count } => {
-                    tracing::debug!(count, "channel agent recalled memory");
-                }
-                AgentEvent::Chart { spec } => {
-                    flush_all!();
-                    let preview: String = spec.to_string().chars().take(500).collect();
-                    yield ChannelOutboundDraft::ordinary(format!("[chart] {preview}"));
-                }
-                AgentEvent::SafetyNotice { action, reason, risk, permission } => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::ordinary(format!("[safety] {action}: {reason} (risk={risk}, permission={permission})"));
-                }
-                AgentEvent::ParameterError { tool, parameter, expected, got } => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::ordinary(format!("[parameter] {tool}.{parameter}: expected {expected}, got {got}"));
-                }
-                _ => {}
-                }
-                }
-                ChannelRenderEvent::Driver(ChatDriverEvent::Execution(event)) => {
-                    let mut handled_tool_event = false;
-                    if event.scope
-                        == crate::tasks::task_runtime::executor::ExecEventScope::Subagent
-                        && let Some(subagent_run_id) = event.subagent_run_id.as_deref()
-                    {
-                        let owner = ChannelToolOwner::Subagent(subagent_run_id.to_string());
-                        match event.event {
-                            crate::tasks::task_runtime::RuntimeEventKind::ToolStarted => {
-                                handled_tool_event = true;
-                                if let Ok(payload) = serde_json::from_value::<ChannelExecutionToolStarted>(event.payload.clone()) {
-                                    flush_all!();
-                                    let address = ChannelToolAddress::subagent(
-                                        &event.workspace_id,
-                                        &event.conversation_id,
-                                        &event.run_id,
-                                        subagent_run_id,
-                                        &payload.call_id,
-                                    );
-                                    let detail = tool_state.detail_ref(&address).map(|detail_ref| {
-                                        format!(" [detail {}]", channel_safe_text(detail_ref, CHANNEL_TOOL_PROGRESS_CHARS))
-                                    }).unwrap_or_default();
-                                    yield ChannelOutboundDraft::ordinary(format!(
-                                        "[subagent:{} tool:{}] started {}: {}{}",
-                                        channel_safe_text(subagent_run_id, CHANNEL_TOOL_PROGRESS_CHARS),
-                                        channel_safe_text(&payload.call_id, CHANNEL_TOOL_PROGRESS_CHARS),
-                                        channel_safe_text(&payload.invocation.name, CHANNEL_TOOL_PROGRESS_CHARS),
-                                        channel_tool_args_preview(&payload.invocation.args),
-                                        detail,
-                                    ));
-                                }
-                            }
-                            crate::tasks::task_runtime::RuntimeEventKind::ToolOutput => {
-                                handled_tool_event = true;
-                                if let Ok(payload) = serde_json::from_value::<ChannelExecutionToolOutput>(event.payload.clone()) {
-                                    let address = ChannelToolAddress::subagent(
-                                        &event.workspace_id,
-                                        &event.conversation_id,
-                                        &event.run_id,
-                                        subagent_run_id,
-                                        &payload.call_id,
-                                    );
-                                    let projected = match (payload.channel, payload.chunk, payload.message) {
-                                        (Some(channel), Some(chunk), None) => tool_state
-                                            .output_preview(&address, &chunk)
-                                            .map(|preview| format!(
-                                                "[subagent:{} tool:{}] {} {}: {}",
-                                                channel_safe_text(subagent_run_id, CHANNEL_TOOL_PROGRESS_CHARS),
-                                                channel_safe_text(&payload.call_id, CHANNEL_TOOL_PROGRESS_CHARS),
-                                                channel_safe_text(&channel, CHANNEL_TOOL_PROGRESS_CHARS),
-                                                channel_safe_text(&payload.name, CHANNEL_TOOL_PROGRESS_CHARS),
-                                                preview,
-                                            )),
-                                        (None, None, Some(message)) => tool_state
-                                            .progress_preview(&address, &message)
-                                            .map(|preview| {
-                                                let percent = payload.percent.map(|percent| format!(" {percent}%")).unwrap_or_default();
-                                                format!(
-                                                    "[subagent:{} tool:{}] progress {}{}: {}",
-                                                    channel_safe_text(subagent_run_id, CHANNEL_TOOL_PROGRESS_CHARS),
-                                                    channel_safe_text(&payload.call_id, CHANNEL_TOOL_PROGRESS_CHARS),
-                                                    channel_safe_text(&payload.name, CHANNEL_TOOL_PROGRESS_CHARS),
-                                                    percent,
-                                                    preview,
-                                                )
-                                            }),
-                                        _ => None,
-                                    };
-                                    if let Some(projected) = projected {
-                                        flush_all!();
-                                        yield ChannelOutboundDraft::ordinary(projected);
-                                    }
-                                }
-                            }
-                            crate::tasks::task_runtime::RuntimeEventKind::ToolCompleted => {
-                                handled_tool_event = true;
-                                if let Ok(payload) = serde_json::from_value::<ChannelExecutionToolCompleted>(event.payload.clone()) {
-                                    flush_all!();
-                                    let address = ChannelToolAddress::subagent(
-                                        &event.workspace_id,
-                                        &event.conversation_id,
-                                        &event.run_id,
-                                        subagent_run_id,
-                                        &payload.call_id,
-                                    );
-                                    match tool_state.finish(&address) {
-                                        ChannelToolTerminal::Duplicate => {}
-                                        ChannelToolTerminal::IdentityConflict => {
-                                            yield ChannelOutboundDraft::ordinary(format!(
-                                                "[subagent:{} tool:{}] result withheld because canonical tool identity conflicted; inspect the durable trace.",
-                                                channel_safe_text(subagent_run_id, CHANNEL_TOOL_PROGRESS_CHARS),
-                                                channel_safe_text(&payload.call_id, CHANNEL_TOOL_PROGRESS_CHARS),
-                                            ));
-                                        }
-                                        ChannelToolTerminal::Render(entry) => {
-                                            let artifact = channel_verified_artifact(
-                                                Arc::clone(&tool_executions),
-                                                entry.as_deref().map(|entry| &entry.summary),
-                                                &payload.result,
-                                            ).await;
-                                            yield ChannelOutboundDraft::ordinary(format!(
-                                                "[subagent:{}] {}",
-                                                channel_safe_text(subagent_run_id, CHANNEL_TOOL_PROGRESS_CHARS),
-                                                channel_tool_result_message(
-                                                    entry.as_deref(),
-                                                    artifact.as_ref(),
-                                                    &payload.call_id,
-                                                    &payload.name,
-                                                    &payload.result,
-                                                )
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                            crate::tasks::task_runtime::RuntimeEventKind::Cancelled
-                            | crate::tasks::task_runtime::RuntimeEventKind::TimedOut
-                            | crate::tasks::task_runtime::RuntimeEventKind::Completed
-                            | crate::tasks::task_runtime::RuntimeEventKind::Failed => {
-                                tool_state.finish_owner(&owner);
-                            }
-                            _ => {}
-                        }
-                    }
-                    if !handled_tool_event && event.event.is_attention_event() {
-                        flush_all!();
-                        let detail: String = event.payload.to_string().chars().take(500).collect();
-                        yield ChannelOutboundDraft::ordinary(format!("[task:{}] {}: {detail}", event.run_id, event.event));
-                    }
-                }
-                ChannelRenderEvent::Driver(ChatDriverEvent::TurnStatus { .. })
-                | ChannelRenderEvent::Driver(ChatDriverEvent::ExecutionPath { .. })
-                | ChannelRenderEvent::Driver(ChatDriverEvent::TurnConfiguration { .. }) => {}
-                ChannelRenderEvent::Driver(ChatDriverEvent::Interrupt { run_id, goal, new_message }) => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::ordinary(format!("[paused:{run_id}] {goal}; new instruction: {new_message}"));
-                }
-                // 输入持久化/排队/ACK事实继续留在原journal；不主动向用户
-                // 投递input ID或逐阶段调试标签。公开提示与HITL仍走原分支。
-                ChannelRenderEvent::Driver(ChatDriverEvent::InputLifecycle(_)) => {}
-                ChannelRenderEvent::Driver(ChatDriverEvent::CommandCellStarted { cell }) => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::ordinary(format!("[cell:{}] started: {}", cell.cell_id, cell.name));
-                }
-                ChannelRenderEvent::Driver(ChatDriverEvent::CommandCellSettled { cell }) => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::ordinary(format!("[cell:{}] settled: {}", cell.cell_id, cell.phase));
-                }
-                ChannelRenderEvent::Driver(ChatDriverEvent::CommandCellWatchReady { result }) => {
-                    flush_all!();
-                    let event = ChatDriverEvent::CommandCellWatchReady { result };
-                    let message = crate::tasks::task_runtime::project_command_cell_watch_surface_event(&event)
-                        .map(|projection| projection.display_message())
-                        .unwrap_or_else(|| "CommandCellWatch result is unavailable".to_string());
-                    yield ChannelOutboundDraft::ordinary(message);
-                }
-                ChannelRenderEvent::Driver(
-                    ChatDriverEvent::CommandCellWatchDeliveryStarted { .. }
-                    | ChatDriverEvent::CommandCellWatchAcknowledged { .. },
-                ) => {}
-                ChannelRenderEvent::Driver(ChatDriverEvent::ExtensionReceipt(receipt)) => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::ordinary(receipt.display_message());
-                }
-                ChannelRenderEvent::Driver(ChatDriverEvent::ApprovalRequest {
-                    request_id,
-                    tool_name,
-                    prompt,
-                    ..
-                }) => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::ordinary(format!("[approval:{request_id}] {tool_name}: {prompt}"));
-                }
-                ChannelRenderEvent::Driver(ChatDriverEvent::InputRequest { request_id, prompt, .. }) => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::ordinary(format!("[input:{request_id}] {prompt}"));
-                }
-                ChannelRenderEvent::Driver(ChatDriverEvent::SelectionRequest {
-                    request_id,
-                    prompt,
-                    options,
-                    ..
-                }) => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::ordinary(format!("[selection:{request_id}] {prompt} ({})", options.join(", ")));
-                }
-                ChannelRenderEvent::Driver(ChatDriverEvent::HitlRequestReleased { .. })
-                | ChannelRenderEvent::Driver(ChatDriverEvent::WeixinControlDelivery(_)) => {}
-                ChannelRenderEvent::Driver(ChatDriverEvent::ContextCompressed {
-                    before_count,
-                    after_count,
-                    before_tokens,
-                    after_tokens,
-                }) => {
-                    flush_all!();
-                    let saved = before_tokens.saturating_sub(after_tokens);
-                    yield ChannelOutboundDraft::ordinary(
-                        format!(
-                            "[context] compressed {before_count}->{after_count} messages, \
-                             {before_tokens}->{after_tokens} tokens ({saved} saved)"
-                        )
-                    );
-                }
-                ChannelRenderEvent::Terminal(
-                    crate::chat_driver::TurnOutcome::Completed,
-                ) => {
-                    flush_all!();
-                    break;
-                }
-                ChannelRenderEvent::Terminal(
-                    crate::chat_driver::TurnOutcome::Cancelled,
-                ) => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::terminal("本次处理已取消。");
-                    break;
-                }
-                ChannelRenderEvent::Terminal(
-                    crate::chat_driver::TurnOutcome::Failed(failure),
-                ) => {
-                    flush_all!();
-                    yield ChannelOutboundDraft::terminal(format!("本次处理失败：{}", failure.message));
-                    break;
-                }
-                ChannelRenderEvent::Journaled(_) => {}
+    struct PendingBody {
+        text: String,
+        selected: Option<crate::chat_event_log::ChannelBodySelection>,
+        sequence: Option<u64>,
+        phase: AssistantPhase,
+        order: u64,
+        omitted: bool,
+    }
+    impl PendingBody {
+        async fn into_text(
+            self,
+            origin: Option<&crate::chat_event_log::ChannelEventOrigin>,
+            cancel: Option<echo_agent::agent::CancellationToken>,
+        ) -> echo_agent::error::Result<String> {
+            match (self.selected, origin) {
+                (Some(selected), Some(origin)) => origin
+                    .public_body(selected, outbound::CHANNEL_PUBLIC_MESSAGE_BYTES, cancel)
+                    .await
+                    .map_err(echo_agent::error::ReactError::Other),
+                (None, _) => Ok(self.text),
+                _ => Err(echo_agent::error::ReactError::Other(
+                    "IM public body has no original source".into(),
+                )),
             }
         }
-    };
-    channel_outbound_transport(s.boxed(), channel_id, to, chat_type, service_cancel)
+    }
+    fn take_public(pending: &mut HashMap<String, PendingBody>) -> Vec<(String, PendingBody)> {
+        let mut remaining: Vec<_> = pending
+            .drain()
+            .filter(|(_, body)| {
+                matches!(
+                    body.phase,
+                    AssistantPhase::Commentary | AssistantPhase::PartialAnswer
+                )
+            })
+            .collect();
+        remaining.sort_by_key(|(_, body)| body.order);
+        remaining
+    }
+    // 同一公开消息的 transport fragments 共用原 key；不同消息从不合并。
+    let body_cancel = service_cancel.clone();
+    let drafts = async_stream::try_stream! {
+        let mut pending = HashMap::<String, PendingBody>::new();
+        let mut complete = HashSet::new();
+        let mut confirmed = HashSet::new();
+        let mut order = 0_u64;
+        let mut origin: Option<crate::chat_event_log::ChannelEventOrigin> = None;
+        let mut recent_complete = std::collections::VecDeque::new();
+        let mut recent_confirmed = std::collections::VecDeque::new();
+        macro_rules! remember {
+            ($set:ident, $recent:ident, $key:expr) => {{
+                let key=$key;
+                if $set.insert(key.clone()) {
+                    $recent.push_back(key);
+                    if $recent.len()>256 && let Some(old)=$recent.pop_front() { $set.remove(&old); }
+                    true
+                } else { false }
+            }};
+        }
+        while let Some(event) = events.next().await {
+            let mut selected=None;
+            let event = match event? {
+                ChannelRenderEvent::Journaled(envelope) => {
+                    if let ChatDriverEvent::Agent(agent)=&envelope.payload
+                        && let AgentEvent::AssistantMessage { block }=&agent.payload
+                        && matches!(block.phase,AssistantPhase::Commentary|AssistantPhase::PartialAnswer)
+                    {
+                        selected=Some(crate::chat_event_log::ChannelBodySelection { key: crate::chat_event_log::channel_body_key(agent,block).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?, through: envelope.sequence, event_id: envelope.event_id.clone(), content_hash: envelope.content_hash.clone() });
+                    }
+                    ChannelRenderEvent::Driver(envelope.payload)
+                }
+                event=>event,
+            };
+            match event {
+                ChannelRenderEvent::Origin(value) => { #[cfg(test)] trace_channel_boundary("render.origin"); origin=Some(value); }
+                ChannelRenderEvent::Source(_) => Err(echo_agent::error::ReactError::Other("nested IM journal source".into()))?,
+                ChannelRenderEvent::HitlPrompt { prompt, guard } => {
+                    let key = format!("hitl:{}", hex::encode(Sha256::digest(prompt.as_bytes())));
+                    yield ChannelOutboundDraft::hitl(prompt, guard).with_key(key);
+                }
+                ChannelRenderEvent::Prompt(text) => {
+                    let key = format!("notice:{}", hex::encode(Sha256::digest(text.as_bytes())));
+                    yield ChannelOutboundDraft::ordinary(text).with_key(key);
+                }
+                ChannelRenderEvent::Driver(ChatDriverEvent::Agent(event)) => match event.payload {
+                    AgentEvent::AssistantMessage { block } => {
+                        if matches!(block.phase, AssistantPhase::Reasoning | AssistantPhase::FinalAnswer)
+                            || (origin.is_some() && block.phase == AssistantPhase::Unknown) { continue; }
+                        let key = serde_json::to_string(&(event.stream_id.as_str(), event.turn_id.as_str(), event.execution_id.as_ref().map(|id| id.as_str()), &block.request_id, &block.block_id))
+                            .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+                        if complete.contains(&key) { continue; }
+                        order = order.saturating_add(1);
+                        let entry = pending.entry(key.clone()).or_insert_with(|| PendingBody { text: String::new(), selected: None, sequence: None, phase: block.phase, order, omitted: false });
+                        // Unknown 只允许后继明确 Commentary 释放，不把空 complete 的
+                        // PartialAnswer 标记倒推成原候选已取得公开资格。
+                        if entry.phase == AssistantPhase::Unknown && block.phase == AssistantPhase::PartialAnswer {
+                            if block.delta.is_empty() { entry.sequence = Some(entry.sequence.unwrap_or(block.sequence).max(block.sequence)); continue; }
+                            entry.text.clear();
+                        }
+                        if origin.is_some() { entry.selected=selected; }
+                        if entry.sequence.is_none_or(|previous| block.sequence > previous) {
+                            if origin.is_none() && !entry.omitted {
+                                if block.delta.len() > outbound::CHANNEL_PUBLIC_MESSAGE_BYTES.saturating_sub(entry.text.len()) {
+                                    entry.text = outbound::CHANNEL_LONG_MESSAGE_NOTICE.into();
+                                    entry.omitted = true;
+                                } else { entry.text.push_str(&block.delta); }
+                            }
+                            entry.sequence = Some(block.sequence);
+                        }
+                        entry.phase = block.phase;
+                        if block.complete && block.phase != AssistantPhase::Unknown
+                            && let Some(body) = pending.remove(&key) {
+                                remember!(complete,recent_complete,key.clone());
+                                let text=body.into_text(origin.as_ref(),body_cancel.clone()).await?;
+                                if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
+                        }
+                    }
+                    AgentEvent::FinalAnswer(text) => {
+                        if text.trim().is_empty() { continue; }
+                        for (key,body) in take_public(&mut pending) {
+            let text=body.into_text(origin.as_ref(),body_cancel.clone()).await?;
+            remember!(complete,recent_complete,key.clone());
+            if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
+        }
+                        let key = serde_json::to_string(&("final", event.stream_id.as_str(), event.turn_id.as_str(), event.execution_id.as_ref().map(|id|id.as_str())))
+                            .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+                        if remember!(confirmed,recent_confirmed,key.clone()) { yield ChannelOutboundDraft::confirmed_answer(text).with_key(key); }
+                    }
+                    AgentEvent::Cancelled | AgentEvent::Error { .. } => { for (key,body) in take_public(&mut pending) {
+            let text=body.into_text(origin.as_ref(),body_cancel.clone()).await?;
+            remember!(complete,recent_complete,key.clone());
+            if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
+        } }
+                    _ => {}
+                },
+                ChannelRenderEvent::ObservationFailed(error) => {
+                    // An observation loss is no message/physical boundary.
+                    // Keep unfinished blocks in the original journal for a
+                    // later complete replay, with the same immutable identity.
+                    yield ChannelOutboundDraft::terminal("无法确认本次处理结果。请查看原会话记录。").with_key("terminal:observation-failed".into());
+                    Err::<(), _>(error)?;
+                }
+                ChannelRenderEvent::TerminalWithoutNotice(_original_outcome) => {
+                    for (key,body) in take_public(&mut pending) {
+                        let text=body.into_text(origin.as_ref(),body_cancel.clone()).await?;
+                        remember!(complete,recent_complete,key.clone());
+                        if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
+                    }
+                    break;
+                }
+                ChannelRenderEvent::Terminal(outcome) => {
+                    for (key,body) in take_public(&mut pending) {
+            let text=body.into_text(origin.as_ref(),body_cancel.clone()).await?;
+            remember!(complete,recent_complete,key.clone());
+            if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
+        }
+                    match outcome {
+                        crate::chat_driver::TurnOutcome::Completed => {},
+                        crate::chat_driver::TurnOutcome::Cancelled => yield ChannelOutboundDraft::terminal("本次处理已取消。").with_key("terminal:cancelled".into()),
+                        crate::chat_driver::TurnOutcome::Failed(failure) => yield ChannelOutboundDraft::terminal(format!("本次处理失败：{}", failure.message)).with_key("terminal:failed".into()),
+                    }
+                    break;
+                }
+                // 原始工具、执行状态、用量和 GUI 的审批观察均由后台记录。
+                // 用户可操作的 HITL 只走原 provider 的带身份提示。
+                _ => {}
+            }
+        }
+        for (key,body) in take_public(&mut pending) {
+            let text=body.into_text(origin.as_ref(),body_cancel.clone()).await?;
+            remember!(complete,recent_complete,key.clone());
+            if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
+        }
+    }.boxed();
+    channel_outbound_transport(drafts, channel_id, to, chat_type, service_cancel)
 }
 
 #[cfg(test)]
@@ -12917,9 +12812,10 @@ mod tests {
             let prompt = tokio::time::timeout(std::time::Duration::from_secs(2), output.recv())
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("original prompt missing"))?;
-            let ChannelRenderEvent::Prompt(prompt) = prompt else {
+            let ChannelRenderEvent::HitlPrompt { prompt, guard } = prompt else {
                 return Err(anyhow::anyhow!("unexpected render event"));
             };
+            assert!(guard.started().await?);
             let target = prompt
                 .split_whitespace()
                 .skip_while(|word| *word != "/reply")
@@ -13072,9 +12968,10 @@ mod tests {
             let prompt = tokio::time::timeout(std::time::Duration::from_secs(2), output.recv())
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("fresh renderer prompt missing"))?;
-            let ChannelRenderEvent::Prompt(prompt) = prompt else {
+            let ChannelRenderEvent::HitlPrompt { prompt, guard } = prompt else {
                 return Err(anyhow::anyhow!("unexpected fresh renderer event"));
             };
+            assert!(guard.started().await?);
             let target = prompt
                 .split_whitespace()
                 .skip_while(|word| *word != "/reply")
@@ -13518,9 +13415,12 @@ mod tests {
         }
         let joined = texts.join("\n");
         assert!(!joined.contains(secret));
-        assert!(joined.contains("[REDACTED]"));
+        assert_eq!(
+            texts,
+            vec![super::outbound::CHANNEL_LONG_MESSAGE_NOTICE.to_string()]
+        );
         assert!(texts.iter().all(|text| text.len() <= 1_800));
-        assert!(texts.len() <= super::CHANNEL_OUTBOUND_TOTAL_MESSAGES);
+        assert!(texts.len() <= super::TEST_OUTPUT_MESSAGE_COUNT);
         Ok(())
     }
 
@@ -13789,7 +13689,7 @@ mod tests {
             assert!(terminal.contains("channel-budget"));
         }
         assert!(texts.iter().all(|text| text.len() <= 1_800));
-        assert!(texts.len() <= super::CHANNEL_OUTBOUND_TOTAL_MESSAGES);
+        assert!(texts.len() <= super::TEST_OUTPUT_MESSAGE_COUNT);
         let _closed = terminal.close("channel-budget").await?;
         Ok(())
     }
@@ -13818,62 +13718,6 @@ mod tests {
             control
                 .snapshot(ForegroundTurnSurface::Channel, "channel:test")
                 .is_none()
-        );
-        Ok(())
-    }
-
-    #[cfg(feature = "channels")]
-    #[test]
-    fn bounded_surface_sink_cancels_when_consumer_does_not_poll() {
-        use crate::chat_driver::{ChatDriverEvent, ChatSink};
-
-        let (tx, rx) = tokio::sync::mpsc::channel(super::CHANNEL_EVENT_QUEUE_CAPACITY);
-        let cancellation = echo_agent::agent::CancellationToken::new();
-        let sink = super::ChannelSurfaceSink::new(tx, cancellation.clone());
-        for index in 0..super::CHANNEL_EVENT_QUEUE_CAPACITY {
-            assert!(sink.on_event(ChatDriverEvent::TurnStatus {
-                status: format!("running-{index}"),
-            }));
-        }
-        assert!(!sink.on_event(ChatDriverEvent::TurnStatus {
-            status: "queue-full".to_string(),
-        }));
-        assert!(cancellation.is_cancelled());
-        assert_eq!(rx.len(), super::CHANNEL_EVENT_QUEUE_CAPACITY);
-    }
-
-    #[cfg(feature = "channels")]
-    #[test]
-    fn native_surface_sink_keeps_large_utf8_block_and_rejects_oversized_event() -> Result<(), String>
-    {
-        use crate::chat_driver::{ChatDriverEvent, ChatSink};
-        let (tx, mut rx) = tokio::sync::mpsc::channel(super::CHANNEL_EVENT_QUEUE_CAPACITY);
-        let cancellation = echo_agent::agent::CancellationToken::new();
-        let sink = super::ChannelSurfaceSink::new(tx, cancellation.clone());
-        let original = native_commentary_event(1, "中文🙂".repeat(25_000))
-            .map_err(|error| error.to_string())?;
-        assert!(sink.on_event(original.clone()));
-        let super::ChannelRenderEvent::Driver(delivered) =
-            rx.try_recv().map_err(|error| error.to_string())?
-        else {
-            return Err("native block lost its original envelope".to_string());
-        };
-        assert_eq!(
-            serde_json::to_value(delivered).map_err(|error| error.to_string())?,
-            serde_json::to_value(original).map_err(|error| error.to_string())?
-        );
-        assert!(!cancellation.is_cancelled());
-        assert!(rx.try_recv().is_err());
-        let oversized =
-            native_commentary_event(2, "中".repeat(super::outbound::CHANNEL_TURN_EVENT_BYTES))
-                .map_err(|error| error.to_string())?;
-        assert!(matches!(&oversized, ChatDriverEvent::Agent(envelope)
-            if matches!(&envelope.payload, echo_agent::agent::AgentEvent::AssistantMessage { .. })));
-        assert!(!sink.on_event(oversized));
-        assert!(cancellation.is_cancelled());
-        assert!(
-            rx.try_recv().is_err(),
-            "拒绝超限原事件，不能匿名截断或造新envelope"
         );
         Ok(())
     }
@@ -13920,6 +13764,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let coordinator = super::ChannelSessionCoordinator::new();
         let adapter = Arc::new(super::ChannelInputPumpAdapter {
+            coordinator: std::sync::Weak::new(),
             retirement: None,
             weixin_identity: None,
             session_instance: None,
@@ -13976,7 +13821,7 @@ mod tests {
             .ok_or_else(|| "channel ended without observation".to_string())?;
         assert!(matches!(
             observed,
-            Err(ReactError::ExecutionNotSettled { run_id, execution_id })
+            Ok(super::ChannelRenderEvent::ObservationFailed(ReactError::ExecutionNotSettled { run_id, execution_id }))
                 if run_id == "channel-original-run"
                     && execution_id.as_deref() == Some("channel-original-execution")
         ));
@@ -14128,13 +13973,13 @@ mod tests {
                     .ok_or_else(|| "missing original observation".to_string())?;
                 match &terminal_error {
                     Some(ChatTurnError::Observation { .. }) => assert!(matches!(second,
-                    Err(echo_agent::error::ReactError::ExecutionNotSettled { run_id, execution_id })
+                    Ok(super::ChannelRenderEvent::ObservationFailed(echo_agent::error::ReactError::ExecutionNotSettled { run_id, execution_id }))
                         if run_id == "original-run" && execution_id.as_deref() == Some("original-execution"))),
                     Some(_) => assert!(matches!(second,
-                    Err(echo_agent::error::ReactError::Other(message))
+                    Ok(super::ChannelRenderEvent::ObservationFailed(echo_agent::error::ReactError::Other(message)))
                         if message == "original renderer failure")),
                     None => assert!(matches!(second,
-                    Err(echo_agent::error::ReactError::Other(message))
+                    Ok(super::ChannelRenderEvent::ObservationFailed(echo_agent::error::ReactError::Other(message)))
                         if message == "channel foreground owner ended without a physical terminal receipt")),
                 }
                 assert!(stream.next().await.is_none());
@@ -14493,7 +14338,21 @@ mod tests {
                     _ => {}
                 }
             }
-            assert!(saw_background_execution);
+            assert!(
+                !saw_background_execution,
+                "internal execution was forwarded to IM rendering"
+            );
+            let original = log
+                .replay(
+                    "channel-workspace",
+                    Some("channel-conversation"),
+                    &submitted.identity.input_id,
+                    0,
+                )
+                .map_err(|error| error.to_string())?;
+            assert!(original.events.iter().any(|event| matches!(&event.payload,
+                ChatDriverEvent::Execution(event) if event.subagent_run_id.as_deref() == Some("background-execution"))),
+                "filtering the IM projection lost the original execution fact");
             assert_eq!(
                 completed_phases,
                 vec![
@@ -15098,8 +14957,8 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn tool_lifecycle_is_ordered_redacted_and_bounded() -> std::result::Result<(), String>
-        {
+        async fn tool_lifecycle_stays_internal_and_physical_terminal_is_public()
+        -> std::result::Result<(), String> {
             let secret = "ghp_abcdefghijklmnopqrstuvwxyz1234567890";
             let args = serde_json::json!({
                 "path": "src/main.rs",
@@ -15306,59 +15165,13 @@ mod tests {
             let output =
                 aggregate_by_sentence(events, "qq".into(), "u1".into(), ChatType::Direct).await;
             let texts = collect_texts(output).await;
-            let joined = texts.join("\n");
-
-            assert!(!joined.contains(secret));
-            assert!(!joined.contains("secretvalue123456"));
-            assert!(joined.contains("[REDACTED]"));
-            assert!(joined.contains("started grep"));
-            assert!(joined.contains("progress grep 25%"));
-            assert!(joined.contains("stdout grep"));
-            assert!(joined.contains("stderr grep"));
-            assert!(joined.contains("log grep"));
-            assert!(joined.contains("output available in detail chat/message-1/call-1"));
-            assert!(joined.contains("result grep"));
-            assert!(joined.contains("truncated"));
-            assert!(!joined.contains("artifact /tmp/channel-tool-full.log"));
-            assert!(joined.contains("detail chat/message-1/call-1"));
-            assert!(joined.contains("error shell [timeout -> verify_then_retry]"));
-            assert_eq!(
-                joined
-                    .matches("error shell [timeout -> verify_then_retry]")
-                    .count(),
-                1
-            );
-            assert!(joined.contains("error read_file [invalid_arguments -> correct_arguments]"));
-            assert!(texts.iter().all(|text| {
-                text.chars().count() <= CHANNEL_TOOL_OUTPUT_CHARS.saturating_add(400)
-            }));
-
-            let started = texts
-                .iter()
-                .position(|text| text.contains("started grep"))
-                .ok_or_else(|| "started event is missing".to_string())?;
-            let progress = texts
-                .iter()
-                .position(|text| text.contains("progress grep"))
-                .ok_or_else(|| "progress event is missing".to_string())?;
-            let result = texts
-                .iter()
-                .position(|text| text.contains("result grep"))
-                .ok_or_else(|| "result event is missing".to_string())?;
-            let terminal = texts
-                .iter()
-                .position(|text| text == "本次处理已取消。")
-                .ok_or_else(|| "terminal event is missing".to_string())?;
-            assert!(started < progress);
-            assert!(progress < result);
-            assert!(result < terminal);
-            assert_eq!(terminal, texts.len().saturating_sub(1));
+            assert_eq!(texts, vec!["本次处理已取消。"]);
             Ok(())
         }
 
         #[tokio::test]
-        async fn only_registered_verified_artifact_is_rendered() -> std::result::Result<(), String>
-        {
+        async fn verified_artifact_stays_in_original_details_without_automatic_im_output()
+        -> std::result::Result<(), String> {
             let temporary = TestDirectory::new("verified-artifact")?;
             let artifact_config = echo_agent::tools::artifact::ToolOutputArtifactConfig::new(
                 temporary.path().join("artifacts"),
@@ -15464,17 +15277,18 @@ mod tests {
             .await;
             let joined = collect_texts(output).await.join("\n");
             assert!(
-                joined.contains(&artifact.path.to_string_lossy().to_string()),
-                "verified artifact was omitted: {joined}"
+                joined.is_empty(),
+                "tool artifacts belong to original details, not automatic IM text"
             );
-            assert!(joined.contains(&artifact.sha256));
-            assert!(joined.contains("retention conversation_or_30d"));
+            let bytes = std::fs::read(&artifact.path).map_err(|error| error.to_string())?;
+            use sha2::Digest;
+            assert_eq!(hex::encode(sha2::Sha256::digest(&bytes)), artifact.sha256);
             Ok(())
         }
 
         #[tokio::test]
-        async fn main_and_subagent_same_call_id_render_independently()
-        -> std::result::Result<(), String> {
+        async fn main_and_subagent_tool_details_do_not_enter_im() -> std::result::Result<(), String>
+        {
             use crate::tasks::task_runtime::RuntimeEventKind;
             use crate::tasks::task_runtime::executor::ExecEvent;
 
@@ -15622,13 +15436,10 @@ mod tests {
             )
             .await
             .join("\n");
-            assert!(joined.contains("[tool:shared-call] started read_file"));
-            assert!(joined.contains("[subagent:subagent-1 tool:shared-call] started read_file"));
-            assert!(!joined.contains("main-supersecret"));
-            assert!(!joined.contains("subagent-supersecret"));
-            assert!(joined.contains("output available in detail"));
-            assert!(joined.contains("main-result"));
-            assert!(joined.contains("subagent-result"));
+            assert!(
+                joined.is_empty(),
+                "main and Subagent tool streams stay in their original details"
+            );
             Ok(())
         }
 
@@ -15744,7 +15555,7 @@ mod tests {
             assert!(!joined.contains(secret));
             assert!(joined.contains("[REDACTED]"));
             assert!(texts.iter().all(|text| text.len() <= 1_800));
-            assert!(texts.len() <= super::super::CHANNEL_OUTBOUND_TOTAL_MESSAGES);
+            assert!(texts.len() <= super::super::TEST_OUTPUT_MESSAGE_COUNT);
             let terminal = texts
                 .last()
                 .ok_or_else(|| "terminal output is missing".to_string())?;
@@ -15754,7 +15565,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn outbound_total_budget_preserves_reserved_terminal_without_real_wait()
+        async fn outbound_message_count_never_discards_body_or_terminal()
         -> std::result::Result<(), String> {
             let mut drafts = (0..300)
                 .map(|index| Ok(ChannelOutboundDraft::ordinary(format!("message-{index}"))))
@@ -15767,9 +15578,10 @@ mod tests {
                 ChatType::Direct,
             ))
             .await;
-            assert!(texts.len() <= super::super::CHANNEL_OUTBOUND_TOTAL_MESSAGES);
+            assert_eq!(texts.len(), 301);
             assert_eq!(texts.last().map(String::as_str), Some("terminal"));
-            assert!(texts.iter().any(|text| text.contains("additional output")));
+            assert!(texts.iter().any(|text| text == "message-299"));
+            assert!(!texts.iter().any(|text| text.contains("additional output")));
             Ok(())
         }
 
@@ -15966,7 +15778,7 @@ mod tests {
             assert!(literal.contains("literal [REDACTED]foovisible123 "));
 
             let overflow = futures::stream::iter(vec![
-                Ok(ChannelOutboundDraft::stream("x".repeat(260 * 1024))),
+                Ok(ChannelOutboundDraft::stream("x".repeat(600 * 1024))),
                 Ok(ChannelOutboundDraft::terminal("terminal")),
             ])
             .boxed();

@@ -115,6 +115,8 @@ pub enum ChatDriverEvent {
     InputLifecycle(Box<crate::conversation_input::ConversationInputFact>),
     /// Backend-only control lifecycle; payload is a digest, never the command or HITL answer.
     WeixinControlDelivery(Box<echo_agent::state::delivery::DeliveryEvent<String, String>>),
+    /// Backend-only IM delivery facts; never rendered as model output.
+    ChannelDelivery(Box<crate::channel_delivery::ChannelDeliveryFact>),
     ApprovalRequest {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,10 +141,12 @@ pub enum ChatDriverEvent {
         context: Option<serde_json::Value>,
         phase: Option<String>,
     },
-    /// Projection removal derived from the original provider reservation Drop.
-    /// This is neither an approval decision nor another terminal authority.
+    /// Request cleanup, with an optional outcome from the original request owner.
+    /// Provider reservation Drop only emits cleanup without a decision.
     HitlRequestReleased {
         identity: crate::hitl::HitlRequestIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<crate::hitl::HitlRequestOutcome>,
     },
     ContextCompressed {
         before_count: usize,
@@ -178,6 +182,11 @@ pub enum ChatDriverEvent {
 pub trait ChatSink: Send + Sync + 'static {
     /// Return `false` to stop the current stream because the consumer closed.
     fn on_event(&self, event: ChatDriverEvent) -> bool;
+
+    /// Preserve a concrete durable-source rejection instead of guessing a disconnect.
+    fn rejection_failure(&self) -> Option<echo_agent::error::AgentFailure> {
+        None
+    }
 
     /// Receive an event only after the ordinary-chat journal has accepted it.
     /// Text surfaces may render the payload, while GUI keeps the envelope's
@@ -2006,47 +2015,51 @@ async fn project_eko_turn_event(
             &event.payload,
             AgentEvent::ToolResult { name, .. } if name == "task_execute"
         ) || matches!(&event.payload, AgentEvent::FinalAnswer(_));
-        let run_id = run_id.to_string();
-        let diagnostic_run_id = run_id.clone();
-        let turn_id = turn_id.to_string();
-        let event_id = event.event_id.clone();
-        match crate::tasks::task_runtime::TaskRuntimeOperation::new(store.clone())
-            .run_store("project EKO turn TaskRuntime event", move |store| {
-                if let Some((input_tokens, output_tokens)) = usage
-                    && store.account_run_turn_usage(
-                        &run_id,
-                        &turn_id,
-                        event_id.as_str(),
-                        input_tokens,
-                        output_tokens,
-                    )?
-                {
-                    store.request_pause_with_reason(
+        if usage.is_none() && !compaction && !reveal {
+            false
+        } else {
+            let run_id = run_id.to_string();
+            let diagnostic_run_id = run_id.clone();
+            let turn_id = turn_id.to_string();
+            let event_id = event.event_id.clone();
+            match crate::tasks::task_runtime::TaskRuntimeOperation::new(store.clone())
+                .run_store("project EKO turn TaskRuntime event", move |store| {
+                    if let Some((input_tokens, output_tokens)) = usage
+                        && store.account_run_turn_usage(
+                            &run_id,
+                            &turn_id,
+                            event_id.as_str(),
+                            input_tokens,
+                            output_tokens,
+                        )?
+                    {
+                        store.request_pause_with_reason(
                         &run_id,
                         crate::tasks::task_runtime::RunPauseReason::TokenBudget,
                         Some(
                             "the configured token budget was reached at a provider usage boundary",
                         ),
                     )?;
+                    }
+                    if compaction {
+                        store.record_run_turn_compaction(&run_id, &turn_id, event_id.as_str())?;
+                    }
+                    if reveal {
+                        return store.get_run(&run_id).map(|run| {
+                            run.is_some_and(|run| {
+                                run.status == crate::tasks::task_runtime::TaskRunStatus::Completed
+                            })
+                        });
+                    }
+                    Ok(false)
+                })
+                .await
+            {
+                Ok(reveal) => reveal,
+                Err(error) => {
+                    tracing::warn!(%error, active_run_id = diagnostic_run_id, "failed to project EKO turn TaskRuntime event");
+                    false
                 }
-                if compaction {
-                    store.record_run_turn_compaction(&run_id, &turn_id, event_id.as_str())?;
-                }
-                if reveal {
-                    return store.get_run(&run_id).map(|run| {
-                        run.is_some_and(|run| {
-                            run.status == crate::tasks::task_runtime::TaskRunStatus::Completed
-                        })
-                    });
-                }
-                Ok(false)
-            })
-            .await
-        {
-            Ok(reveal) => reveal,
-            Err(error) => {
-                tracing::warn!(%error, active_run_id = diagnostic_run_id, "failed to project EKO turn TaskRuntime event");
-                false
             }
         }
     } else {
@@ -2101,15 +2114,15 @@ async fn project_eko_turn_event(
         }
         Ok(SinkControl::Continue)
     } else {
-        let failure = echo_agent::error::AgentFailure::message(
-            "downstream_disconnect",
-            "chat event consumer rejected an undelivered framework envelope",
-        );
+        let failure = sink.rejection_failure().unwrap_or_else(|| {
+            echo_agent::error::AgentFailure::message(
+                "downstream_disconnect",
+                "chat event consumer rejected an undelivered framework envelope",
+            )
+        });
+        let detail = format!("{}: {}", failure.code, failure.message);
         state.downstream_failure = Some(failure);
-        Err(echo_agent::error::ReactError::Other(
-            "downstream_disconnect: chat event consumer rejected an undelivered framework envelope"
-                .to_string(),
-        ))
+        Err(echo_agent::error::ReactError::Other(detail))
     }
 }
 
@@ -3927,6 +3940,7 @@ mod tests {
                 | ChatDriverEvent::TurnConfiguration { .. }
                 | ChatDriverEvent::Interrupt { .. }
                 | ChatDriverEvent::WeixinControlDelivery(_)
+                | ChatDriverEvent::ChannelDelivery(_)
                 | ChatDriverEvent::InputLifecycle(_)
                 | ChatDriverEvent::ApprovalRequest { .. }
                 | ChatDriverEvent::InputRequest { .. }

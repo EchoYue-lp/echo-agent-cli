@@ -153,6 +153,15 @@ struct NativePublicationCoverage {
     usage: Option<ConversationUsageProjection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     presentation: Option<NativePresentationCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_requests: Option<NativeToolRequestCoverage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NativeToolRequestCoverage {
+    projection_version: u32,
+    first_observed_sequence: u64,
+    through_sequence: u64,
 }
 
 type StartedCommandCellWatchDelivery = (
@@ -165,6 +174,7 @@ type StartedCommandCellWatchDelivery = (
 #[derive(Debug, Default)]
 struct RetentionPins {
     cursor: u64,
+    channel_deliveries: BTreeMap<String, crate::channel_delivery::ChannelDeliveryState>,
     pending_command_cell_watches: HashMap<String, u64>,
     started_command_cell_watches: HashMap<
         String,
@@ -202,6 +212,8 @@ struct StreamAuthority {
     journal: StreamJournal,
     pins: RetentionPins,
     barrier_pending: bool,
+    /// 活跃读取位置只约束原 journal 的裁剪；不保存另一份事件或发送结果。
+    channel_readers: HashMap<String, u64>,
     #[cfg(any(test, feature = "channels"))]
     weixin_control_active: bool,
 }
@@ -298,6 +310,7 @@ pub enum ChatDeliveryGuarantee {
 }
 
 pub struct JournaledChatSink {
+    failure: std::sync::Mutex<Option<echo_agent::error::AgentFailure>>,
     inner: Arc<dyn crate::chat_driver::ChatSink>,
     log: Arc<ChatEventLog>,
     tool_execution_projector: Arc<ToolExecutionProjector>,
@@ -308,6 +321,14 @@ pub struct JournaledChatSink {
 }
 
 impl JournaledChatSink {
+    fn reject_durable(&self, code: &str, error: impl std::fmt::Display) {
+        self.failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_or_insert_with(|| {
+                echo_agent::error::AgentFailure::message(code, error.to_string())
+            });
+    }
     fn wrap(
         inner: Arc<dyn crate::chat_driver::ChatSink>,
         log: Arc<ChatEventLog>,
@@ -318,6 +339,7 @@ impl JournaledChatSink {
         turn_id: impl Into<String>,
     ) -> Arc<dyn crate::chat_driver::ChatSink> {
         Arc::new(Self {
+            failure: std::sync::Mutex::new(None),
             inner,
             log,
             tool_execution_projector,
@@ -531,6 +553,13 @@ pub fn bind_boot_recovery_chat_sink(
 }
 
 impl crate::chat_driver::ChatSink for JournaledChatSink {
+    fn rejection_failure(&self) -> Option<echo_agent::error::AgentFailure> {
+        self.failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .or_else(|| self.inner.rejection_failure())
+    }
     fn on_event(&self, event: ChatDriverEvent) -> bool {
         match self.log.append(
             &self.workspace_id,
@@ -549,11 +578,13 @@ impl crate::chat_driver::ChatSink for JournaledChatSink {
                     self.inner.on_journaled_event(envelope)
                 }
                 Err(error) => {
+                    self.reject_durable("tool_projection", &error);
                     tracing::error!(%error, surface = ?self.surface, "failed to project journaled tool execution; closing surface stream");
                     false
                 }
             },
             Err(error) => {
+                self.reject_durable("chat_event_storage", &error);
                 tracing::error!(%error, surface = ?self.surface, "failed to persist chat event; closing surface stream");
                 false
             }

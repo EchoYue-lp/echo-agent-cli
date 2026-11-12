@@ -680,6 +680,13 @@ impl ChannelRuntime {
         Ok((handler, bound_workspace))
     }
     async fn stop_selected(&self, handle: &ChannelHandle) -> Result<Vec<String>, String> {
+        self.stop_selected_with_pending(handle, false).await
+    }
+    async fn stop_selected_with_pending(
+        &self,
+        handle: &ChannelHandle,
+        suppress_pending: bool,
+    ) -> Result<Vec<String>, String> {
         let coordinators = self
             .coordinators
             .lock()
@@ -687,12 +694,88 @@ impl ChannelRuntime {
             .get(handle.id())
             .cloned()
             .unwrap_or_default();
+        // Freeze original runtime scopes before session-end removes their wake handles.
+        let mut output_scopes = Vec::new();
+        if suppress_pending {
+            for coordinator in &coordinators {
+                for wake in coordinator
+                    .session_wakes
+                    .lock()
+                    .map_err(|_| "Original session scopes unavailable")?
+                    .values()
+                {
+                    if let (Some(instance), Some(runtime)) = (
+                        &wake.wiring.session_instance,
+                        &wake.wiring.bound_control_runtime,
+                    ) {
+                        output_scopes.push((
+                            runtime.execution_scope().workspace_id().to_string(),
+                            super::AppChannelMessageHandler::conversation_id(
+                                instance.channel_id(),
+                                instance.conversation_id(),
+                                instance.sender_id(),
+                            ),
+                            None::<String>,
+                        ));
+                    }
+                }
+            }
+        }
+        let original_account = if suppress_pending && handle.id() == "weixin" {
+            self.weixin_delivery
+                .lock()
+                .map_err(|_| "Original Weixin account unavailable")?
+                .as_ref()
+                .map(|(account, _)| (account.account_id.clone(), account.generation.clone()))
+        } else {
+            None
+        };
         let mut unknown = Vec::new();
         let mut completed_failures = Vec::new();
         for coordinator in &coordinators {
             if let Err(error) = coordinator.begin_input_pump_shutdown() {
                 unknown.push(error);
             }
+        }
+        if suppress_pending {
+            for coordinator in &coordinators {
+                for slot in coordinator
+                    .input_pumps
+                    .lock()
+                    .map_err(|_| "Original output slots unavailable")?
+                    .values()
+                {
+                    for (workspace, conversation) in slot.output_scopes()? {
+                        output_scopes.push((workspace, conversation, None));
+                    }
+                }
+            }
+        }
+        // Pin current physical namespaces before physical session cleanup releases
+        // the last live writer. A deleted/replaced journal cannot be recreated here.
+        let state = self.state()?;
+        let mut output_capabilities = Vec::new();
+        if suppress_pending {
+            let log = state.storage.chat_events.clone();
+            let scopes = output_scopes.clone();
+            output_capabilities = crate::chat_event_log::channel_io(move || {
+                let mut captured = Vec::new();
+                for (workspace, conversation, root) in scopes {
+                    match log.channel_existing_origin(
+                        &workspace,
+                        &conversation,
+                        root.as_deref().unwrap_or("channel-stop"),
+                    ) {
+                        Ok(origin) => captured.push((workspace, conversation, root, origin)),
+                        Err(crate::chat_event_log::ChatEventLogError::NativeHistoryReadChanged) => {
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok::<_, crate::chat_event_log::ChatEventLogError>(captured)
+            })
+            .await?
+            .map_err(|error| error.to_string())?;
         }
         if let Err(error) = handle.stop().await {
             unknown.push(error.to_string());
@@ -710,6 +793,80 @@ impl ChannelRuntime {
             {
                 unknown.push("Original channel foreground ownership remains unsettled".to_string());
             }
+        }
+        if suppress_pending && unknown.is_empty() {
+            let state = self.state()?;
+            if let Some((account, generation)) = original_account {
+                let (inputs, complete) = state
+                    .storage
+                    .chat_events
+                    .channel_input_bindings()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !complete {
+                    return Err(
+                        "Original channel output inventory is incomplete after physical Stop"
+                            .into(),
+                    );
+                }
+                for input in inputs {
+                    if input
+                        .payload
+                        .channel_binding
+                        .as_ref()
+                        .is_some_and(|binding| {
+                            binding.account_id == account
+                                && binding.credential_generation == generation
+                        })
+                        && let Some(root) = input.receipt.turn_id
+                    {
+                        output_scopes.push((
+                            input.receipt.identity.address.workspace_id,
+                            input.receipt.identity.address.conversation_id,
+                            Some(root),
+                        ));
+                    }
+                }
+            }
+            let log = state.storage.chat_events.clone();
+            crate::chat_event_log::channel_io(move || {
+                // Inventory-only roots were already closed before restart; bind
+                // their still-existing namespace, without a create fallback.
+                for (workspace, conversation, root) in output_scopes {
+                    if output_capabilities.iter().any(
+                        |(known_workspace, known_conversation, known_root, _)| {
+                            known_workspace == &workspace
+                                && known_conversation == &conversation
+                                && (known_root.is_none() || known_root == &root)
+                        },
+                    ) {
+                        continue;
+                    }
+                    match log.channel_existing_origin(
+                        &workspace,
+                        &conversation,
+                        root.as_deref().unwrap_or("channel-stop"),
+                    ) {
+                        Ok(origin) => {
+                            output_capabilities.push((workspace, conversation, root, origin))
+                        }
+                        Err(crate::chat_event_log::ChatEventLogError::NativeHistoryReadChanged) => {
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                for (workspace, conversation, root, origin) in output_capabilities {
+                    log.suppress_pending_channel_output(
+                        &workspace,
+                        &conversation,
+                        root.as_deref(),
+                        &origin,
+                    )?;
+                }
+                Ok::<_, crate::chat_event_log::ChatEventLogError>(())
+            })
+            .await?
+            .map_err(|error| error.to_string())?;
         }
         self.completed_cleanup_failures
             .lock()
@@ -782,7 +939,7 @@ impl ChannelRuntime {
         }
         if matches!(action, ChannelControlAction::Stop) {
             if let Some(handle) = current {
-                self.stop_selected(&handle).await?;
+                self.stop_selected_with_pending(&handle, true).await?;
             }
             return self.status().await;
         }
@@ -2442,8 +2599,10 @@ mod tests {
     #[tokio::test]
     async fn shutdown_retry_reports_original_failure_before_a_fresh_pending_observation()
     -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let state = state(temp.path()).await?;
         let (plugin, probe) = test_support::channel(false, true, false);
-        let channels = ChannelRuntime::with_original_test_plugin(Weak::new(), plugin)
+        let channels = ChannelRuntime::with_original_test_plugin(Arc::downgrade(&state), plugin)
             .map_err(anyhow::Error::msg)?;
         channels.begin_shutdown().map_err(anyhow::Error::msg)?;
         let mut first = {

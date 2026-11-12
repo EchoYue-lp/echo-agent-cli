@@ -1,6 +1,7 @@
 //! Per-sender HumanLoopProvider for text-based IM channels.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{
@@ -18,6 +19,8 @@ struct PendingChannelRequest {
     request: HumanLoopRequest,
     identity: HitlRequestIdentity,
     response_tx: oneshot::Sender<Result<HumanLoopResponse, echo_agent::error::ReactError>>,
+    expires_at: tokio::time::Instant,
+    cancelled: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,14 +78,75 @@ impl Drop for ChannelRequestReservation {
     }
 }
 
+#[cfg(feature = "channels")]
+struct ChannelPromptGuard {
+    state: Arc<Mutex<ChannelHumanLoopState>>,
+    identity: HitlRequestIdentity,
+}
+#[cfg(feature = "channels")]
+impl std::fmt::Debug for ChannelPromptGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChannelPromptGuard")
+    }
+}
+#[async_trait::async_trait]
+#[cfg(feature = "channels")]
+impl echo_agent::channels::OutboundSendObserver for ChannelPromptGuard {
+    fn is_control(&self) -> bool {
+        true
+    }
+    async fn started(&self) -> echo_agent::error::Result<bool> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        Ok(state.accepting
+            && state.pending.iter().any(|pending| {
+                pending.identity == self.identity
+                    && !pending.response_tx.is_closed()
+                    && tokio::time::Instant::now() < pending.expires_at
+            }))
+    }
+    async fn finished(
+        &self,
+        _outcome: echo_agent::channels::OutboundSendOutcome,
+    ) -> echo_agent::error::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct ChannelHumanLoopProvider {
     state: Arc<Mutex<ChannelHumanLoopState>>,
     prompt_tx: broadcast::Sender<String>,
     scope: HitlRequestScope,
     scope_resolver: Option<super::HitlScopeResolver>,
+    journal: Option<Arc<crate::chat_event_log::ChatEventLog>>,
 }
 
 impl ChannelHumanLoopProvider {
+    /// 从原 provider 的确切提示取得资格；不从文本重建 request/scope。
+    #[cfg(feature = "channels")]
+    pub(crate) fn prompt_guard(
+        &self,
+        prompt: &str,
+        expected: Option<&super::HitlRequestScope>,
+    ) -> Option<Arc<dyn echo_agent::channels::OutboundSendObserver>> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state
+            .pending
+            .iter()
+            .find(|pending| {
+                format_prompt(&pending.identity.response_target, &pending.request) == prompt
+                    && expected.is_none_or(|scope| {
+                        pending.identity.scope.workspace_id == scope.workspace_id
+                            && pending.identity.scope.conversation_id == scope.conversation_id
+                            && pending.identity.scope.root_turn_id == scope.root_turn_id
+                    })
+            })
+            .map(|pending| {
+                Arc::new(ChannelPromptGuard {
+                    state: self.state.clone(),
+                    identity: pending.identity.clone(),
+                }) as Arc<dyn echo_agent::channels::OutboundSendObserver>
+            })
+    }
     pub fn new() -> Self {
         let (prompt_tx, _) = broadcast::channel(8);
         Self {
@@ -95,11 +159,17 @@ impl ChannelHumanLoopProvider {
             prompt_tx,
             scope: HitlRequestScope::default(),
             scope_resolver: None,
+            journal: None,
         }
     }
 
     pub fn with_scope(mut self, scope: HitlRequestScope) -> Self {
         self.scope = scope;
+        self
+    }
+
+    pub fn with_journal(mut self, journal: Arc<crate::chat_event_log::ChatEventLog>) -> Self {
+        self.journal = Some(journal);
         self
     }
 
@@ -154,6 +224,7 @@ impl ChannelHumanLoopProvider {
         let reason = reason.into();
         let mut rejected = 0usize;
         while let Some(request) = state.pending.pop_front() {
+            request.cancelled.store(true, Ordering::Release);
             if request
                 .response_tx
                 .send(Err(echo_agent::error::ReactError::Other(reason.clone())))
@@ -179,6 +250,7 @@ impl ChannelHumanLoopProvider {
         Self::prune_closed(&mut state.pending);
         let mut rejected = 0usize;
         while let Some(request) = state.pending.pop_front() {
+            request.cancelled.store(true, Ordering::Release);
             if request
                 .response_tx
                 .send(Err(echo_agent::error::ReactError::Other(reason.clone())))
@@ -198,7 +270,9 @@ impl ChannelHumanLoopProvider {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self::prune_closed(&mut state.pending);
+        if Self::prune_closed(&mut state.pending) {
+            self.publish_front(&state.pending);
+        }
         let reply = parse_targeted_reply(message);
         let Some(request) = state.pending.front() else {
             if reply.is_some() {
@@ -234,6 +308,9 @@ impl ChannelHumanLoopProvider {
         let Some(request) = state.pending.pop_front() else {
             return ChannelHumanLoopResolution::NoPending;
         };
+        request
+            .cancelled
+            .store(is_cancel_reply(answer), Ordering::Release);
         let request_id = request.request_id;
         let delivered = request.response_tx.send(Ok(response)).is_ok();
         self.publish_front(&state.pending);
@@ -249,7 +326,22 @@ impl ChannelHumanLoopProvider {
 
     fn prune_closed(pending: &mut VecDeque<PendingChannelRequest>) -> bool {
         let previous_front = pending.front().map(|request| request.request_id.clone());
-        pending.retain(|request| !request.response_tx.is_closed());
+        let now = tokio::time::Instant::now();
+        for _ in 0..pending.len() {
+            let Some(request) = pending.pop_front() else {
+                break;
+            };
+            if request.response_tx.is_closed() {
+                continue;
+            }
+            if now >= request.expires_at {
+                // Admission enforces the original deadline even if the timer
+                // future has not been polled since the reactor was delayed.
+                let _ = request.response_tx.send(Ok(HumanLoopResponse::Timeout));
+            } else {
+                pending.push_back(request);
+            }
+        }
         let current_front = pending.front().map(|request| request.request_id.clone());
         previous_front != current_front
     }
@@ -284,15 +376,57 @@ impl HumanLoopProvider for ChannelHumanLoopProvider {
     ) -> BoxFuture<'_, Result<HumanLoopResponse, echo_agent::error::ReactError>> {
         Box::pin(async move {
             let paired = pair_request(request, self.request_scope()?)?;
-            self.request_paired(paired).await
+            let mut guard =
+                super::HitlOutcomeGuard::new(paired.identity.clone(), |identity, outcome| {
+                    self.observe_outcome(identity, outcome).map(|_| ())
+                });
+            let (response, outcome) = self.request_observed(paired).await.into_parts();
+            guard.finish(outcome);
+            response
         })
     }
 }
 
 impl PairedHumanLoopProvider for ChannelHumanLoopProvider {
+    fn observe_outcome(
+        &self,
+        identity: &HitlRequestIdentity,
+        outcome: super::HitlRequestOutcome,
+    ) -> echo_agent::error::Result<bool> {
+        if let Some(journal) = self.journal.as_ref() {
+            super::outcome::observe_journal_outcome(journal, identity, outcome)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn request_paired(
         &self,
         paired: PairedHumanLoopRequest,
+    ) -> BoxFuture<'_, Result<HumanLoopResponse, echo_agent::error::ReactError>> {
+        Box::pin(async move { self.request_observed(paired).await.into_parts().0 })
+    }
+
+    fn request_observed(
+        &self,
+        paired: PairedHumanLoopRequest,
+    ) -> BoxFuture<'_, super::ObservedHumanLoopResult> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        Box::pin(async move {
+            let response = self
+                .request_with_observation(paired, cancelled.clone())
+                .await;
+            super::ObservedHumanLoopResult::new(response, cancelled.load(Ordering::Acquire))
+        })
+    }
+}
+
+impl ChannelHumanLoopProvider {
+    fn request_with_observation(
+        &self,
+        paired: PairedHumanLoopRequest,
+        cancelled: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<HumanLoopResponse, echo_agent::error::ReactError>> {
         Box::pin(async move {
             paired.validate()?;
@@ -312,8 +446,9 @@ impl PairedHumanLoopProvider for ChannelHumanLoopProvider {
             }
 
             let (response_tx, response_rx) = oneshot::channel();
+            let expires_at = paired.deadline;
             let request_id = identity.request_id.clone();
-            {
+            let publish = {
                 let mut state = self
                     .state
                     .lock()
@@ -339,13 +474,13 @@ impl PairedHumanLoopProvider for ChannelHumanLoopProvider {
                 state.pending.push_back(PendingChannelRequest {
                     request_id: request_id.clone(),
                     request: request.clone(),
-                    identity,
+                    identity: identity.clone(),
+                    cancelled,
                     response_tx,
+                    expires_at,
                 });
-                if publish {
-                    self.publish_front(&state.pending);
-                }
-            }
+                publish
+            };
             let mut reservation = ChannelRequestReservation {
                 state: Arc::clone(&self.state),
                 prompt_tx: self.prompt_tx.clone(),
@@ -353,11 +488,18 @@ impl PairedHumanLoopProvider for ChannelHumanLoopProvider {
                 active: true,
             };
 
-            let timeout = request
-                .timeout
-                .unwrap_or(std::time::Duration::from_secs(300))
-                .min(std::time::Duration::from_secs(300));
-            let response = match tokio::time::timeout(timeout, response_rx).await {
+            if let Some(journal) = self.journal.as_ref()
+                && let Err(error) =
+                    super::outcome::observe_journal_request(journal, &identity, &request)
+            {
+                tracing::warn!(%error, request_id=%identity.request_id, "HITL request observation failed; original request is unchanged");
+            }
+            if publish {
+                let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                self.publish_front(&state.pending);
+            }
+
+            let response = match tokio::time::timeout_at(expires_at, response_rx).await {
                 Ok(Ok(response)) => response,
                 Ok(Err(_)) => Err(echo_agent::error::ReactError::Other(
                     "Channel response was dropped".to_string(),
@@ -388,9 +530,14 @@ fn parse_targeted_reply(message: &str) -> Option<Result<(&str, &str), &'static s
     Some(Ok((target, answer)))
 }
 
+fn is_cancel_reply(message: &str) -> bool {
+    let value = message.trim();
+    value.eq_ignore_ascii_case("/cancel") || value == "取消"
+}
+
 fn parse_response(request: &HumanLoopRequest, message: &str) -> Result<HumanLoopResponse, String> {
     let value = message.trim();
-    if value.eq_ignore_ascii_case("/cancel") || value == "取消" {
+    if is_cancel_reply(value) {
         return Ok(HumanLoopResponse::Rejected {
             reason: Some("Cancelled by user".to_string()),
         });
@@ -483,6 +630,127 @@ fn format_prompt(response_target: &str, request: &HumanLoopRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_missing_journal_scope_does_not_block_the_original_standalone_request()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let log = Arc::new(crate::chat_event_log::ChatEventLog::open(
+            directory.path(),
+            crate::chat_event_log::ChatEventRetention::default(),
+        )?);
+        let provider = Arc::new(ChannelHumanLoopProvider::new().with_journal(log));
+        let mut prompts = provider.subscribe_prompts();
+        let actor = provider.clone();
+        let task = tokio::spawn(async move {
+            actor
+                .request(HumanLoopRequest::approval("read", serde_json::json!({})))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), prompts.recv()).await??;
+        let identity = provider
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
+            .front()
+            .map(|request| request.identity.clone())
+            .ok_or_else(|| anyhow::anyhow!("original request absent"))?;
+        assert!(identity.scope.workspace_id.is_none());
+        assert!(matches!(
+            provider.try_resolve_message(&format!("/reply {} y", identity.response_target)),
+            ChannelHumanLoopResolution::Resolved(_)
+        ));
+        assert!(matches!(task.await??, HumanLoopResponse::Approved));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn journal_records_im_request_and_outcome_without_changing_reply_semantics()
+    -> anyhow::Result<()> {
+        use crate::chat_driver::ChatDriverEvent;
+        use crate::chat_event_log::{ChatEventLog, ChatEventRetention};
+        use crate::hitl::HitlRequestOutcome;
+        for (answer, expected) in [
+            ("y", HitlRequestOutcome::Approved),
+            ("n", HitlRequestOutcome::Rejected),
+            ("/cancel", HitlRequestOutcome::Cancelled),
+            ("close", HitlRequestOutcome::Cancelled),
+            ("timeout", HitlRequestOutcome::TimedOut),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let log = Arc::new(ChatEventLog::open(
+                directory.path(),
+                ChatEventRetention::default(),
+            )?);
+            let provider = Arc::new(
+                ChannelHumanLoopProvider::new()
+                    .with_scope(HitlRequestScope {
+                        workspace_id: Some("w".into()),
+                        conversation_id: Some("c".into()),
+                        root_turn_id: Some("root".into()),
+                        turn_id: Some("turn".into()),
+                        ..Default::default()
+                    })
+                    .with_journal(log.clone()),
+            );
+            let mut prompts = provider.subscribe_prompts();
+            let mut request = HumanLoopRequest::approval("read", serde_json::json!({}));
+            request.timeout = Some(std::time::Duration::from_millis(if answer == "timeout" {
+                20
+            } else {
+                2000
+            }));
+            let actor = provider.clone();
+            let task = tokio::spawn(async move { actor.request(request).await });
+            tokio::time::timeout(std::time::Duration::from_secs(2), prompts.recv()).await??;
+            let replay = log.replay("w", Some("c"), "root", 0)?;
+            let identity = replay
+                .events
+                .iter()
+                .find_map(|event| match &event.payload {
+                    ChatDriverEvent::ApprovalRequest {
+                        identity: Some(identity),
+                        ..
+                    } => Some(identity.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| anyhow::anyhow!("missing original journal request"))?;
+            if answer == "close" {
+                assert_eq!(provider.close_now("original close error"), 1);
+            } else if answer != "timeout" {
+                assert!(matches!(
+                    provider.try_resolve_message(&format!(
+                        "/reply {} {answer}",
+                        identity.response_target
+                    )),
+                    ChannelHumanLoopResolution::Resolved(_)
+                ));
+            }
+            let response = task.await?;
+            match answer {
+                "y" => assert!(matches!(response?, HumanLoopResponse::Approved)),
+                "n" | "/cancel" => assert!(matches!(response?, HumanLoopResponse::Rejected { .. })),
+                "close" => assert!(
+                    response
+                        .err()
+                        .is_some_and(|error| error.to_string().contains("original close error"))
+                ),
+                _ => assert!(matches!(response?, HumanLoopResponse::Timeout)),
+            }
+            drop(provider);
+            drop(log);
+            let reopened = ChatEventLog::open(directory.path(), ChatEventRetention::default())?;
+            let replay = reopened.replay("w", Some("c"), "root", 0)?;
+            assert_eq!(replay.events.len(), 2);
+            assert!(
+                matches!(replay.events.last().map(|event| &event.payload), Some(ChatDriverEvent::HitlRequestReleased {
+                identity: original, outcome: Some(actual),
+            }) if original == &identity && *actual == expected)
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cancelled_id_reuse_never_accepts_an_old_target_bare_text_or_foreign_scope()
@@ -592,6 +860,87 @@ mod tests {
         answer: &str,
     ) -> ChannelHumanLoopResolution {
         provider.try_resolve_message(&format!("/reply {} {answer}", front_target(provider)))
+    }
+
+    #[tokio::test]
+    async fn elapsed_deadline_rejects_reply_before_timeout_future_is_polled() -> anyhow::Result<()>
+    {
+        let provider = ChannelHumanLoopProvider::new();
+        let mut request = HumanLoopRequest::approval("shell", serde_json::json!({}));
+        request.timeout = Some(std::time::Duration::from_millis(30));
+        let mut waiting = provider.request(request);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        let target = front_target(&provider);
+        let deadline = provider
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
+            .front()
+            .map(|request| request.expires_at)
+            .ok_or_else(|| anyhow::anyhow!("original pending request missing"))?;
+        // Deliberately leave the original timer future unpolled during a reactor stall.
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_add(std::time::Duration::from_millis(1)),
+        );
+        assert!(matches!(
+            provider.try_resolve_message(&format!("/reply {target} y")),
+            ChannelHumanLoopResolution::Rejected(_)
+        ));
+        assert!(matches!(waiting.await?, HumanLoopResponse::Timeout));
+        assert!(matches!(
+            provider.try_resolve_message(&format!("/reply {target} y")),
+            ChannelHumanLoopResolution::Rejected(_)
+        ));
+        assert!(matches!(
+            provider.try_resolve_message("ordinary chat"),
+            ChannelHumanLoopResolution::NoPending
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_reply_promotes_and_publishes_the_next_original_request() -> anyhow::Result<()> {
+        let provider = ChannelHumanLoopProvider::new();
+        let mut prompts = provider.subscribe_prompts();
+        let mut first = HumanLoopRequest::approval("first", serde_json::json!({}));
+        first.timeout = Some(std::time::Duration::from_millis(30));
+        let mut a = provider.request(first);
+        assert!(futures::poll!(a.as_mut()).is_pending());
+        let target = front_target(&provider);
+        let _first_prompt = prompts.try_recv()?;
+        let mut next = HumanLoopRequest::approval("second", serde_json::json!({}));
+        next.timeout = Some(std::time::Duration::from_secs(5));
+        let mut b = provider.request(next);
+        assert!(futures::poll!(b.as_mut()).is_pending());
+        let deadline = provider
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
+            .front()
+            .map(|request| request.expires_at)
+            .ok_or_else(|| anyhow::anyhow!("original request missing"))?;
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_add(std::time::Duration::from_millis(1)),
+        );
+        assert!(matches!(
+            provider.try_resolve_message(&format!("/reply {target} y")),
+            ChannelHumanLoopResolution::Rejected(_)
+        ));
+        let published = prompts.try_recv()?;
+        assert!(published.contains(&front_target(&provider)) && published.contains("second"));
+        assert!(matches!(
+            reply_front(&provider, "y"),
+            ChannelHumanLoopResolution::Resolved(_)
+        ));
+        assert!(matches!(a.await?, HumanLoopResponse::Timeout));
+        assert!(matches!(b.await?, HumanLoopResponse::Approved));
+        Ok(())
     }
 
     #[tokio::test]

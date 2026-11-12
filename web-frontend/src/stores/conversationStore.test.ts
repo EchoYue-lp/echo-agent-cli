@@ -1452,6 +1452,99 @@ function canonicalHistorySummary(overrides: Record<string, unknown> = {}) {
 }
 
 describe('canonical tool transcript recovery', () => {
+  it.each([
+    ['display-row-a', 'display-row-b'],
+    [undefined, undefined],
+  ])(
+    'restores native owners while keeping distinct message keys: %s / %s',
+    async (firstId, secondId) => {
+      const { conversationTimeline } = await import('../lib/conversationTimeline');
+      const source = {
+        workspace_id: 'global',
+        conversation_id: 'canonical-history',
+        root_turn_id: 'canonical-assistant',
+        turn_id: 'turn-1',
+        execution_id: 'exec-1',
+      };
+      const records = ['canonical-call', 'tool-only-call'].map((callId, index) => ({
+        cursor: { stream_id: 'journal-1', sequence: index + 1 },
+        event_id: `event-${index}`,
+        content_hash: `hash-${index}`,
+        timestamp: '2026-11-12T02:24:00Z',
+        scope: { ...source, message_id: source.root_turn_id },
+        payload: {
+          kind: 'tool_call',
+          data: {
+            execution_id: source.execution_id,
+            publication_event_id: `publication-${index}`,
+            call_id: callId,
+            name: 'shell',
+          },
+        },
+      }));
+      mocks.getConversation.mockResolvedValue({
+        messages: [
+          canonicalHistoryCall({
+            message_id: firstId,
+            turn_source: source,
+            native_presentation: {
+              source,
+              journal_identity: 'journal-1',
+              through_sequence: 2,
+              first_observed_sequence: 1,
+              prefix_complete: true,
+              records,
+            },
+          }),
+          canonicalHistoryCall({
+            message_id: secondId,
+            turn_source: source,
+            tool_calls: [
+              {
+                id: 'tool-only-call',
+                type: 'function',
+                function: { name: 'shell', arguments: '{"command":"echo second"}' },
+              },
+            ],
+          }),
+          { role: 'assistant', content: '后续思考', turn_source: source },
+        ],
+      });
+      mocks.listToolExecutions.mockResolvedValue([
+        canonicalHistorySummary({ status: 'succeeded' }),
+        canonicalHistorySummary({
+          id: 'second-detail',
+          detail_ref: 'second-detail',
+          call_id: 'tool-only-call',
+        }),
+      ]);
+
+      expect(await useConversationStore.getState().loadConversation('canonical-history')).toBe(
+        true
+      );
+      const messages = useChatStore.getState().messages;
+      expect(messages.at(0)?.transcriptTools?.at(0)).toMatchObject({
+        id: 'known-detail',
+        messageId: source.root_turn_id,
+      });
+      expect(messages.at(1)?.transcriptTools?.at(0)).toMatchObject({
+        id: 'second-detail',
+        messageId: source.root_turn_id,
+      });
+      expect(messages.at(1)?.turnSource).toEqual(source);
+      expect(new Set(messages.map((message) => message.id)).size).toBe(3);
+      expect(messages.at(0)?.id).toBe(firstId ?? 'loaded-canonical-history-0');
+      expect(messages.at(1)?.id).toBe(secondId ?? 'loaded-canonical-history-1');
+      const timeline = conversationTimeline(messages, 'canonical-history');
+      expect(timeline).toHaveLength(1);
+      expect(timeline.at(0)).toMatchObject({ kind: 'turn', source, messages });
+      render(createElement(MessageBubble, { message: messages.at(0) as ChatMessage }));
+      fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
+      expect(screen.getByText('已完成', { exact: true })).toBeDefined();
+      expect(screen.queryByText('状态未恢复', { exact: true })).toBeNull();
+    }
+  );
+
   it('reuses an exact existing display reference across duplicate call ids without granting status or output ownership', async () => {
     mocks.getConversation.mockResolvedValue({
       messages: [

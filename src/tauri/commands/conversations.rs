@@ -708,6 +708,7 @@ async fn project_conversation_messages_with_native_history(
             // Fork 导入沿原只读publication载体验证，不向目标journal查询源发布资格。
             restored.approved_assistant_blocks = None;
             restored.execution_status = None;
+            restored.tool_calls = None;
         }
         canonical.push(restored);
     }

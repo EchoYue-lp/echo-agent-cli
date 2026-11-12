@@ -46,11 +46,32 @@ impl PairedHumanLoopProvider for GuiPairedEntry {
         &self,
         paired: PairedHumanLoopRequest,
     ) -> BoxFuture<'_, Result<HumanLoopResponse, ReactError>> {
+        Box::pin(async move { self.request_observed(paired).await.into_parts().0 })
+    }
+
+    fn request_observed(
+        &self,
+        paired: PairedHumanLoopRequest,
+    ) -> BoxFuture<'_, super::ObservedHumanLoopResult> {
         Box::pin(async move {
-            paired.validate()?;
-            let provider = (self.factory)(paired.identity.scope.clone(), self.scope.clone())?;
-            provider.request_paired(paired).await
+            let provider = paired
+                .validate()
+                .and_then(|()| (self.factory)(paired.identity.scope.clone(), self.scope.clone()));
+            match provider {
+                Ok(provider) => provider.request_observed(paired).await,
+                Err(error) => super::ObservedHumanLoopResult::new(Err(error), false),
+            }
         })
+    }
+
+    fn observe_outcome(
+        &self,
+        identity: &super::HitlRequestIdentity,
+        outcome: super::HitlRequestOutcome,
+    ) -> echo_agent::error::Result<bool> {
+        // Use the original paired scope even if the active foreground has advanced.
+        let observer = (self.factory)(identity.scope.clone(), self.scope.clone())?;
+        observer.observe_outcome(identity, outcome)
     }
 }
 impl HumanLoopProvider for ChannelHumanLoopEntry {
@@ -96,7 +117,10 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     type GuiDelivery = (PairedHumanLoopRequest, oneshot::Sender<HumanLoopResponse>);
-    struct GuiObserver(mpsc::UnboundedSender<GuiDelivery>);
+    struct GuiObserver(
+        mpsc::UnboundedSender<GuiDelivery>,
+        Arc<Mutex<Vec<(HitlRequestIdentity, super::super::HitlRequestOutcome)>>>,
+    );
     impl PairedHumanLoopProvider for GuiObserver {
         fn request_paired(
             &self,
@@ -113,25 +137,48 @@ mod tests {
                     .map_err(|error| ReactError::Other(error.to_string()))
             })
         }
+
+        fn observe_outcome(
+            &self,
+            identity: &HitlRequestIdentity,
+            outcome: super::super::HitlRequestOutcome,
+        ) -> echo_agent::error::Result<bool> {
+            self.1
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push((identity.clone(), outcome));
+            Ok(true)
+        }
     }
 
     #[tokio::test]
     async fn real_channel_entry_shares_one_pair_and_rejects_late_answers_after_either_surface_wins()
     -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let log = Arc::new(crate::chat_event_log::ChatEventLog::open(
+            directory.path(),
+            crate::chat_event_log::ChatEventRetention::default(),
+        )?);
         let scope = HitlRequestScope {
             workspace_id: Some("original-workspace".into()),
             conversation_id: Some("original-conversation".into()),
+            root_turn_id: Some("original-root".into()),
+            turn_id: Some("original-turn".into()),
             channel_id: Some("qqbot".into()),
             sender_incarnation: Some("original-incarnation".into()),
             ..Default::default()
         };
         let observed_scope = scope.clone();
         let resolver: HitlScopeResolver = Arc::new(move || Ok(observed_scope.clone()));
-        let channel =
-            Arc::new(ChannelHumanLoopProvider::new().with_scope_resolver(resolver.clone()));
+        let channel = Arc::new(
+            ChannelHumanLoopProvider::new()
+                .with_scope_resolver(resolver.clone())
+                .with_journal(log.clone()),
+        );
         let mut prompts = channel.subscribe_prompts();
         let (deliver, mut gui_deliveries) = mpsc::unbounded_channel();
-        let observer = Arc::new(GuiObserver(deliver));
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let observer = Arc::new(GuiObserver(deliver, outcomes.clone()));
         let factory: ChannelGuiHitlFactory = Arc::new(move |_, _| Ok(observer.clone()));
         let entry = Arc::new(ChannelHumanLoopEntry::new(
             channel.clone(),
@@ -224,6 +271,36 @@ mod tests {
                             HumanLoopResponse::Selection { .. }
                         )
                 ));
+                let expected = if kind == HumanLoopKind::Approval {
+                    super::super::HitlRequestOutcome::Approved
+                } else {
+                    super::super::HitlRequestOutcome::Answered
+                };
+                assert!(
+                    outcomes
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .is_empty(),
+                    "the GUI observer must not duplicate the channel journal writer"
+                );
+                let replay = log.replay(
+                    "original-workspace",
+                    Some("original-conversation"),
+                    "original-root",
+                    0,
+                )?;
+                let recorded: Vec<_> = replay
+                    .events
+                    .iter()
+                    .filter_map(|event| match &event.payload {
+                        crate::chat_driver::ChatDriverEvent::HitlRequestReleased {
+                            identity,
+                            outcome: Some(outcome),
+                        } if identity == &paired.identity => Some(*outcome),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(recorded, vec![expected]);
                 assert!(!matches!(
                     channel.try_resolve_message(&format!(
                         "/reply {} {answer}",

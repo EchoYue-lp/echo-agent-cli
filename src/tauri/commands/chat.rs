@@ -17,8 +17,9 @@ use echo_agent_app_core::api::conversation_input::{
     ConversationInputReceipt, ConversationInputSource, stable_scoped_input_id,
 };
 use echo_agent_app_core::api::hitl::{
-    HitlRequestIdentity, HitlRequestKind, HitlRequestScope, HitlScopeResolver,
-    PairedHumanLoopProvider, PairedHumanLoopRequest, pair_request,
+    HitlOutcomeGuard, HitlRequestIdentity, HitlRequestKind, HitlRequestOutcome, HitlRequestScope,
+    HitlScopeResolver, ObservedHumanLoopResult, PairedHumanLoopProvider, PairedHumanLoopRequest,
+    pair_request,
 };
 use echo_agent_app_core::api::subagent_event_projection::JournaledExecutionProjector;
 use echo_agent_app_core::api::tasks::task_runtime::executor::ExecEvent;
@@ -29,6 +30,7 @@ use echo_agent_app_core::api::tool_execution_projection::{
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, MutexGuard as StdMutexGuard};
 use tauri::Emitter;
 use tokio::sync::oneshot;
@@ -36,7 +38,10 @@ use uuid::Uuid;
 
 pub(crate) fn emit_chat_envelope(app: &tauri::AppHandle, envelope: &ChatEventEnvelope) -> bool {
     // This is a backend durability fact, not a user conversation event.
-    if matches!(&envelope.payload, ChatDriverEvent::WeixinControlDelivery(_)) {
+    if matches!(
+        &envelope.payload,
+        ChatDriverEvent::WeixinControlDelivery(_) | ChatDriverEvent::ChannelDelivery(_)
+    ) {
         return true;
     }
     if let Err(error) = app.emit("chat://event", envelope) {
@@ -255,6 +260,7 @@ static PENDING_RESPONSES: LazyLock<Arc<StdMutex<HashMap<String, PendingRequest>>
     LazyLock::new(|| Arc::new(StdMutex::new(HashMap::new())));
 
 struct PendingRequest {
+    expires_at: tokio::time::Instant,
     message_key: String,
     identity: HitlRequestIdentity,
     selection_options: Option<Vec<String>>,
@@ -319,6 +325,7 @@ impl Drop for PendingResponseReservation {
         if let Some(sink) = self.sink.as_ref() {
             let _ = sink.on_event(ChatDriverEvent::HitlRequestReleased {
                 identity: self.identity.clone(),
+                outcome: None,
             });
         }
     }
@@ -467,7 +474,16 @@ impl HumanLoopProvider for TauriHumanLoopHandler {
     ) -> BoxFuture<'_, echo_agent::error::Result<HumanLoopResponse>> {
         Box::pin(async move {
             let paired = pair_request(request, self.request_scope()?)?;
-            self.request_with_delivery(paired, true).await
+            let mut outcome =
+                HitlOutcomeGuard::new(paired.identity.clone(), |identity, outcome| {
+                    self.observe_outcome(identity, outcome).map(|_| ())
+                });
+            let (response, result) = self
+                .request_with_observation(paired, true)
+                .await
+                .into_parts();
+            outcome.finish(result);
+            response
         })
     }
 }
@@ -477,15 +493,64 @@ impl PairedHumanLoopProvider for TauriHumanLoopHandler {
         &self,
         paired: PairedHumanLoopRequest,
     ) -> BoxFuture<'_, echo_agent::error::Result<HumanLoopResponse>> {
-        self.request_with_delivery(paired, false)
+        Box::pin(async move { self.request_observed(paired).await.into_parts().0 })
+    }
+
+    fn request_observed(
+        &self,
+        paired: PairedHumanLoopRequest,
+    ) -> BoxFuture<'_, ObservedHumanLoopResult> {
+        self.request_with_observation(paired, false)
+    }
+
+    fn observe_outcome(
+        &self,
+        identity: &HitlRequestIdentity,
+        outcome: HitlRequestOutcome,
+    ) -> echo_agent::error::Result<bool> {
+        let mut expected = self.scope.clone();
+        if self.scope_resolver.is_some() {
+            // The resolver may advance the active turn. Settlement keeps the
+            // exact pair admitted earlier, rather than consulting today's turn.
+            expected.turn_id = None;
+        }
+        if !expected.accepts(&identity.scope) || !outcome.matches_kind(identity.kind) {
+            return Err(echo_agent::error::ReactError::Other(
+                "GUI HITL outcome scope mismatch".into(),
+            ));
+        }
+        // The existing sink journals before publishing to the view. A closed
+        // observer must not change the already selected GUI/IM response.
+        if !self.sink.on_event(ChatDriverEvent::HitlRequestReleased {
+            identity: identity.clone(),
+            outcome: Some(outcome),
+        }) {
+            tracing::warn!(request_id=%identity.request_id, "HITL outcome observation failed; original response is unchanged");
+        }
+        Ok(true)
     }
 }
 
 impl TauriHumanLoopHandler {
+    fn request_with_observation(
+        &self,
+        paired: PairedHumanLoopRequest,
+        fail_turn_on_delivery_error: bool,
+    ) -> BoxFuture<'_, ObservedHumanLoopResult> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        Box::pin(async move {
+            let response = self
+                .request_with_delivery(paired, fail_turn_on_delivery_error, cancelled.clone())
+                .await;
+            ObservedHumanLoopResult::new(response, cancelled.load(Ordering::Acquire))
+        })
+    }
+
     fn request_with_delivery(
         &self,
         paired: PairedHumanLoopRequest,
         fail_turn_on_delivery_error: bool,
+        cancelled: Arc<AtomicBool>,
     ) -> BoxFuture<'_, echo_agent::error::Result<HumanLoopResponse>> {
         let (tx_response, rx_response) = oneshot::channel();
         let sink = self.sink.clone();
@@ -503,10 +568,7 @@ impl TauriHumanLoopHandler {
             let request_id = identity.request_id.clone();
             let response_target = identity.response_target.clone();
             let req = paired.request;
-            let timeout = req
-                .timeout
-                .unwrap_or(std::time::Duration::from_secs(300))
-                .min(std::time::Duration::from_secs(300));
+            let deadline = paired.deadline;
             tracing::debug!(
                 request_id = %request_id,
                 message_key = %message_key,
@@ -528,6 +590,7 @@ impl TauriHumanLoopHandler {
                         pending.clone(),
                         response_target.clone(),
                         PendingRequest {
+                            expires_at: deadline,
                             message_key: message_key.clone(),
                             identity: identity.clone(),
                             selection_options: req.options.clone(),
@@ -544,6 +607,7 @@ impl TauriHumanLoopHandler {
 
                     tokio::select! {
                         response = rx_response => {
+                            if tokio::time::Instant::now() >= deadline { return Ok(HumanLoopResponse::Timeout); }
                             match response {
                                 Ok(PendingResponse::Approval { approved, reason, scope }) => {
                                     if approved {
@@ -560,12 +624,13 @@ impl TauriHumanLoopHandler {
                                     }
                                 }
                                 Ok(PendingResponse::Cancelled { reason }) => {
+                                    cancelled.store(true, Ordering::Release);
                                     Err(echo_agent::error::ReactError::Other(reason))
                                 }
                                 _ => Err(echo_agent::error::ReactError::Other("GUI HITL response unavailable".to_string())),
                             }
                         }
-                        _ = tokio::time::sleep(timeout) => {
+                        _ = tokio::time::sleep_until(deadline) => {
                             lock_std(&pending, "pending GUI HITL responses").remove(&response_target);
                             Ok(HumanLoopResponse::Timeout)
                         }
@@ -581,6 +646,7 @@ impl TauriHumanLoopHandler {
                         pending.clone(),
                         response_target.clone(),
                         PendingRequest {
+                            expires_at: deadline,
                             message_key: message_key.clone(),
                             identity: identity.clone(),
                             selection_options: req.options.clone(),
@@ -597,15 +663,17 @@ impl TauriHumanLoopHandler {
 
                     tokio::select! {
                         response = rx_response => {
+                            if tokio::time::Instant::now() >= deadline { return Ok(HumanLoopResponse::Timeout); }
                             match response {
                                 Ok(PendingResponse::Input { text }) => Ok(HumanLoopResponse::Text(text)),
                                 Ok(PendingResponse::Cancelled { reason }) => {
+                                    cancelled.store(true, Ordering::Release);
                                     Err(echo_agent::error::ReactError::Other(reason))
                                 }
                                 _ => Err(echo_agent::error::ReactError::Other("GUI HITL response unavailable".to_string())),
                             }
                         }
-                        _ = tokio::time::sleep(timeout) => {
+                        _ = tokio::time::sleep_until(deadline) => {
                             lock_std(&pending, "pending GUI HITL responses").remove(&response_target);
                             Ok(HumanLoopResponse::Timeout)
                         }
@@ -625,6 +693,7 @@ impl TauriHumanLoopHandler {
                         pending.clone(),
                         response_target.clone(),
                         PendingRequest {
+                            expires_at: deadline,
                             message_key: message_key.clone(),
                             identity: identity.clone(),
                             selection_options: req.options.clone(),
@@ -641,17 +710,19 @@ impl TauriHumanLoopHandler {
 
                     tokio::select! {
                         response = rx_response => {
+                            if tokio::time::Instant::now() >= deadline { return Ok(HumanLoopResponse::Timeout); }
                             match response {
                                 Ok(PendingResponse::Selection { selection, instructions }) => {
                                     Ok(HumanLoopResponse::Selection { selection, instructions })
                                 }
                                 Ok(PendingResponse::Cancelled { reason }) => {
+                                    cancelled.store(true, Ordering::Release);
                                     Err(echo_agent::error::ReactError::Other(reason))
                                 }
                                 _ => Err(echo_agent::error::ReactError::Other("GUI HITL response unavailable".to_string())),
                             }
                         }
-                        _ = tokio::time::sleep(timeout) => {
+                        _ = tokio::time::sleep_until(deadline) => {
                             lock_std(&pending, "pending GUI HITL responses").remove(&response_target);
                             Ok(HumanLoopResponse::Timeout)
                         }
@@ -2106,6 +2177,9 @@ fn take_pending_hitl(
             "HITL response does not match its original owner and kind".to_string(),
         ));
     }
+    if tokio::time::Instant::now() >= request.expires_at {
+        return Err(IpcError::NotFound("HITL response target is expired".into()));
+    }
     let valid = match (expected_kind, response) {
         (HitlRequestKind::Approval, PendingResponse::Approval { scope, .. }) => {
             scope.as_deref().is_none_or(|scope| scope == "session_tool")
@@ -3334,7 +3408,14 @@ mod hitl_pending_tests {
                     )
             ));
             assert!(sink.0.lock().unwrap_or_else(|error| error.into_inner()).iter().any(|event|
-                matches!(event, ChatDriverEvent::HitlRequestReleased { identity: released } if released == &identity)));
+                matches!(event, ChatDriverEvent::HitlRequestReleased { identity: released, .. } if released == &identity)));
+            let expected_outcome = if kind == HitlRequestKind::Approval {
+                HitlRequestOutcome::Approved
+            } else {
+                HitlRequestOutcome::Answered
+            };
+            assert!(sink.0.lock().unwrap_or_else(|error| error.into_inner()).iter().any(|event|
+                matches!(event, ChatDriverEvent::HitlRequestReleased { identity: released, outcome: Some(outcome) } if released == &identity && *outcome == expected_outcome)));
         }
         Ok(())
     }
@@ -3387,6 +3468,7 @@ mod hitl_pending_tests {
                 PENDING_RESPONSES.clone(),
                 identity.response_target.clone(),
                 PendingRequest {
+                    expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(300),
                     message_key: identity.request_id.clone(),
                     identity: identity.clone(),
                     selection_options: options,
@@ -3440,6 +3522,7 @@ mod hitl_pending_tests {
             PENDING_RESPONSES.clone(),
             current.response_target.clone(),
             PendingRequest {
+                expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(300),
                 message_key: id,
                 identity: current.clone(),
                 selection_options: None,
@@ -3501,6 +3584,43 @@ mod hitl_pending_tests {
         );
         Ok(())
     }
+    #[tokio::test]
+    async fn gui_reply_rejects_original_expired_deadline_before_timer_cleanup() -> anyhow::Result<()>
+    {
+        let mut identity = test_identity(&Uuid::new_v4().to_string());
+        identity.kind = HitlRequestKind::Approval;
+        let (tx, mut receiver) = oneshot::channel();
+        let _reservation = PendingResponseReservation::insert(
+            PENDING_RESPONSES.clone(),
+            identity.response_target.clone(),
+            PendingRequest {
+                expires_at: tokio::time::Instant::now(),
+                message_key: identity.request_id.clone(),
+                identity: identity.clone(),
+                selection_options: None,
+                tx,
+            },
+            None,
+        );
+        assert!(matches!(
+            take_pending_hitl(
+                &identity,
+                HitlRequestKind::Approval,
+                &PendingResponse::Approval {
+                    approved: true,
+                    reason: None,
+                    scope: None
+                }
+            ),
+            Err(IpcError::NotFound(_))
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        Ok(())
+    }
+
     fn test_identity(id: &str) -> HitlRequestIdentity {
         HitlRequestIdentity {
             request_id: id.to_string(),
@@ -3523,6 +3643,7 @@ mod hitl_pending_tests {
             pending.clone(),
             "request-1".to_string(),
             PendingRequest {
+                expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(300),
                 message_key: "root-message".to_string(),
                 identity: test_identity("request-1"),
                 selection_options: None,
@@ -3555,6 +3676,7 @@ mod hitl_pending_tests {
         lock_std(&PENDING_RESPONSES, "test pending GUI HITL responses").insert(
             request_id.clone(),
             PendingRequest {
+                expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(300),
                 message_key: message_key.clone(),
                 identity: test_identity(&request_id),
                 selection_options: None,

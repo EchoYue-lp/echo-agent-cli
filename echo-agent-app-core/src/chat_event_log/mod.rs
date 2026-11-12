@@ -3,6 +3,10 @@ include!("journal.rs");
 include!("projection.rs");
 include!("usage.rs");
 include!("presentation.rs");
+#[cfg(any(feature = "channels", test))]
+include!("channel_reader.rs");
+#[cfg(any(feature = "channels", test))]
+include!("channel_delivery.rs");
 #[cfg(any(test, feature = "test-utils"))]
 #[path = "presentation_tests.rs"]
 mod presentation_tests;

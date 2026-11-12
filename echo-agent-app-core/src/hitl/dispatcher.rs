@@ -20,17 +20,25 @@ impl ProviderEntry {
         &self,
         request: HumanLoopRequest,
         identity: Option<super::HitlRequestIdentity>,
-    ) -> BoxFuture<'_, Result<HumanLoopResponse, echo_agent::error::ReactError>> {
+        deadline: tokio::time::Instant,
+    ) -> BoxFuture<'_, super::ObservedHumanLoopResult> {
         match self {
-            Self::Legacy(provider) => provider.request(request),
+            Self::Legacy(provider) => Box::pin(async move {
+                super::ObservedHumanLoopResult::new(provider.request(request).await, false)
+            }),
             Self::Paired(provider) => match identity {
-                Some(identity) => {
-                    provider.request_paired(PairedHumanLoopRequest { request, identity })
-                }
+                Some(identity) => provider.request_observed(PairedHumanLoopRequest {
+                    request,
+                    identity,
+                    deadline,
+                }),
                 None => Box::pin(async {
-                    Err(echo_agent::error::ReactError::Other(
-                        "Paired HITL provider requires its original identity".to_string(),
-                    ))
+                    super::ObservedHumanLoopResult::new(
+                        Err(echo_agent::error::ReactError::Other(
+                            "Paired HITL provider requires its original identity".to_string(),
+                        )),
+                        false,
+                    )
                 }),
             },
         }
@@ -277,6 +285,13 @@ impl HumanLoopProvider for HitlDispatcher {
                 (req, None)
             };
 
+            let observers: Vec<_> = providers
+                .iter()
+                .filter_map(|(_, provider)| match provider {
+                    ProviderEntry::Paired(provider) => Some(provider.clone()),
+                    ProviderEntry::Legacy(_) => None,
+                })
+                .collect();
             // Give each provider its own clone of the request so the dispatch
             // futures can each be `'static` and driven independently inside a
             // `FuturesUnordered` (the per-iteration `FnMut` cannot move `req`
@@ -290,18 +305,44 @@ impl HumanLoopProvider for HitlDispatcher {
             let mut pending: FuturesUnordered<_> = prepared
                 .into_iter()
                 .map(|(name, provider, req_for_provider, identity)| async move {
-                    let fut = provider.request(req_for_provider, identity);
-                    // `timeout_at` returns `Err(Elapsed)` immediately if the
-                    // deadline is already in the past — consistent timeout
-                    // reporting without a separate per-future branch.
+                    let fut = provider.request(req_for_provider, identity, deadline);
+                    // Bound polling by the shared deadline. The winner path
+                    // also checks it because a ready inner future can be
+                    // polled before an already elapsed Tokio timer.
                     let result = tokio::time::timeout_at(deadline, fut).await;
                     (name, result)
                 })
                 .collect();
 
+            // Drop the owner outcome guard before competing futures, while
+            // their live observation sinks are still retained.
+            let mut outcome_guard = identity.clone().map(|identity| {
+                super::HitlOutcomeGuard::new(identity, move |identity, outcome| {
+                    for provider in &observers {
+                        if provider.observe_outcome(identity, outcome)? {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })
+            });
+
             let mut failures: Vec<String> = Vec::new();
             let mut unanswered = false;
             while let Some((name, outcome)) = pending.next().await {
+                if uses_pair && tokio::time::Instant::now() >= deadline {
+                    if let Some(guard) = outcome_guard.as_mut() {
+                        guard.finish(super::HitlRequestOutcome::TimedOut);
+                    }
+                    return Ok(HumanLoopResponse::Timeout);
+                }
+                let (outcome, observed_outcome) = match outcome {
+                    Ok(observed) => {
+                        let (response, outcome) = observed.into_parts();
+                        (Ok(response), Some(outcome))
+                    }
+                    Err(error) => (Err(error), None),
+                };
                 match outcome {
                     Ok(Ok(HumanLoopResponse::Timeout | HumanLoopResponse::Deferred))
                         if uses_pair =>
@@ -338,6 +379,11 @@ impl HumanLoopProvider for HitlDispatcher {
                         // Returning drops `pending`, which cancels the remaining
                         // provider futures (their `JoinHandle`-like semantics
                         // come from the `Future` being polled inside the stream).
+                        if let Some(guard) = outcome_guard.as_mut() {
+                            guard.finish(observed_outcome.unwrap_or_else(|| {
+                                super::HitlRequestOutcome::from_response(&response)
+                            }));
+                        }
                         return Ok(response);
                     }
                     Ok(Err(e)) => {
@@ -361,10 +407,17 @@ impl HumanLoopProvider for HitlDispatcher {
 
             if unanswered {
                 tokio::time::sleep_until(deadline).await;
+                if let Some(guard) = outcome_guard.as_mut() {
+                    guard.finish(super::HitlRequestOutcome::TimedOut);
+                }
                 return Ok(HumanLoopResponse::Timeout);
             }
 
             // All providers failed or timed out — fail-closed (default deny).
+            // This fallback is not a human rejection.
+            if let Some(guard) = outcome_guard.as_mut() {
+                guard.finish(super::HitlRequestOutcome::Unavailable);
+            }
             Ok(HumanLoopResponse::Rejected {
                 reason: Some(format!(
                     "All HITL providers failed or timed out ({})",
@@ -379,6 +432,282 @@ impl HumanLoopProvider for HitlDispatcher {
 mod paired_tests {
     use super::*;
     use std::sync::Mutex;
+
+    struct BrokenObservation {
+        response: Option<HumanLoopResponse>,
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl PairedHumanLoopProvider for BrokenObservation {
+        fn request_paired(
+            &self,
+            _: PairedHumanLoopRequest,
+        ) -> BoxFuture<'_, echo_agent::error::Result<HumanLoopResponse>> {
+            Box::pin(async move {
+                self.response.clone().ok_or_else(|| {
+                    echo_agent::error::ReactError::Other("original_provider_error".into())
+                })
+            })
+        }
+        fn observe_outcome(
+            &self,
+            _: &super::super::HitlRequestIdentity,
+            _: super::super::HitlRequestOutcome,
+        ) -> echo_agent::error::Result<bool> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(echo_agent::error::ReactError::Other(
+                "observation_error".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn observation_errors_never_replace_the_selected_response_or_original_failure()
+    -> echo_agent::error::Result<()> {
+        for (request, response, expected) in [
+            (
+                HumanLoopRequest::approval("read", serde_json::json!({})),
+                Some(HumanLoopResponse::Approved),
+                "approved",
+            ),
+            (
+                HumanLoopRequest::input("input"),
+                Some(HumanLoopResponse::Text("original_text".into())),
+                "text",
+            ),
+            (
+                HumanLoopRequest::selection("task", "choose", vec!["yes".into()]),
+                Some(HumanLoopResponse::Selection {
+                    selection: "yes".into(),
+                    instructions: None,
+                }),
+                "selection",
+            ),
+            (
+                HumanLoopRequest::approval("read", serde_json::json!({})),
+                Some(HumanLoopResponse::Rejected {
+                    reason: Some("original_rejection".into()),
+                }),
+                "rejected",
+            ),
+            (
+                HumanLoopRequest::approval("read", serde_json::json!({})),
+                None,
+                "failed",
+            ),
+        ] {
+            let dispatcher = Arc::new(HitlDispatcher::new());
+            let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let _registration = dispatcher
+                .register_paired_owned(
+                    "observer",
+                    Arc::new(BrokenObservation {
+                        response,
+                        attempts: attempts.clone(),
+                    }),
+                )
+                .await;
+            let result = dispatcher.request(request).await?;
+            match expected {
+                "approved" => assert!(matches!(result, HumanLoopResponse::Approved)),
+                "text" => assert!(
+                    matches!(result, HumanLoopResponse::Text(value) if value == "original_text")
+                ),
+                "selection" => assert!(
+                    matches!(result, HumanLoopResponse::Selection { selection, .. } if selection == "yes")
+                ),
+                "rejected" => assert!(
+                    matches!(result, HumanLoopResponse::Rejected { reason: Some(value) } if value == "original_rejection")
+                ),
+                _ => assert!(
+                    matches!(result, HumanLoopResponse::Rejected { reason: Some(value) } if value.contains("original_provider_error") && !value.contains("observation_error"))
+                ),
+            }
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+        Ok(())
+    }
+
+    type ObservedOutcomes = Arc<
+        Mutex<
+            Vec<(
+                super::super::HitlRequestIdentity,
+                super::super::HitlRequestOutcome,
+            )>,
+        >,
+    >;
+    type PendingPair = (
+        PairedHumanLoopRequest,
+        tokio::sync::oneshot::Sender<HumanLoopResponse>,
+    );
+    struct OutcomeObserver {
+        deliver: tokio::sync::mpsc::UnboundedSender<PendingPair>,
+        outcomes: ObservedOutcomes,
+    }
+    impl PairedHumanLoopProvider for OutcomeObserver {
+        fn request_paired(
+            &self,
+            paired: PairedHumanLoopRequest,
+        ) -> BoxFuture<'_, echo_agent::error::Result<HumanLoopResponse>> {
+            Box::pin(async move {
+                let (answer, receiver) = tokio::sync::oneshot::channel();
+                self.deliver
+                    .send((paired, answer))
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+                receiver
+                    .await
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+            })
+        }
+        fn observe_outcome(
+            &self,
+            identity: &super::super::HitlRequestIdentity,
+            outcome: super::super::HitlRequestOutcome,
+        ) -> echo_agent::error::Result<bool> {
+            self.outcomes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push((identity.clone(), outcome));
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_deadline_rejects_late_ready_provider_response() -> anyhow::Result<()> {
+        let outcomes: ObservedOutcomes = Arc::default();
+        let (deliver, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let dispatcher = Arc::new(HitlDispatcher::new());
+        let _registration = dispatcher
+            .register_paired_owned(
+                "GUI",
+                Arc::new(OutcomeObserver {
+                    deliver,
+                    outcomes: outcomes.clone(),
+                }),
+            )
+            .await;
+        let mut request = HumanLoopRequest::approval("read", serde_json::json!({}));
+        request.timeout = Some(std::time::Duration::from_millis(30));
+        let mut waiting = dispatcher.request(request);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        let (paired, answer) = receive.try_recv()?;
+        std::thread::sleep(
+            paired
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_add(std::time::Duration::from_millis(1)),
+        );
+        answer
+            .send(HumanLoopResponse::Approved)
+            .map_err(|_| anyhow::anyhow!("original answer receiver disappeared"))?;
+        assert!(matches!(waiting.await?, HumanLoopResponse::Timeout));
+        assert_eq!(
+            *outcomes.lock().unwrap_or_else(|error| error.into_inner()),
+            vec![(paired.identity, super::super::HitlRequestOutcome::TimedOut)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_original_dispatcher_records_the_winner_or_owner_cancellation()
+    -> echo_agent::error::Result<()> {
+        use super::super::HitlRequestOutcome;
+        for completed in [true, false] {
+            let outcomes: ObservedOutcomes = Arc::default();
+            let (deliver, mut receive) = tokio::sync::mpsc::unbounded_channel();
+            let dispatcher = Arc::new(HitlDispatcher::new());
+            let _registration = dispatcher
+                .register_paired_owned(
+                    "GUI",
+                    Arc::new(OutcomeObserver {
+                        deliver,
+                        outcomes: outcomes.clone(),
+                    }),
+                )
+                .await;
+            let actor = dispatcher.clone();
+            let task = tokio::spawn(async move {
+                actor
+                    .request(HumanLoopRequest::approval("read", serde_json::json!({})))
+                    .await
+            });
+            let (paired, answer) = receive.recv().await.ok_or_else(|| {
+                echo_agent::error::ReactError::Other("missing original request".into())
+            })?;
+            if completed {
+                answer.send(HumanLoopResponse::Approved).map_err(|_| {
+                    echo_agent::error::ReactError::Other("request was already released".into())
+                })?;
+                assert!(matches!(
+                    task.await
+                        .map_err(|error| echo_agent::error::ReactError::Other(
+                            error.to_string()
+                        ))??,
+                    HumanLoopResponse::Approved
+                ));
+            } else {
+                task.abort();
+                assert!(task.await.is_err());
+                assert!(answer.send(HumanLoopResponse::Approved).is_err());
+            }
+            let recorded = outcomes.lock().unwrap_or_else(|error| error.into_inner());
+            assert_eq!(
+                *recorded,
+                vec![(
+                    paired.identity,
+                    if completed {
+                        HitlRequestOutcome::Approved
+                    } else {
+                        HitlRequestOutcome::Cancelled
+                    }
+                )]
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_losing_observer_records_the_actual_im_winner_without_a_false_cancellation()
+    -> echo_agent::error::Result<()> {
+        let outcomes: ObservedOutcomes = Arc::default();
+        let (deliver, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let dispatcher = Arc::new(HitlDispatcher::new());
+        let _gui = dispatcher
+            .register_paired_owned(
+                "GUI",
+                Arc::new(OutcomeObserver {
+                    deliver,
+                    outcomes: outcomes.clone(),
+                }),
+            )
+            .await;
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let _im = dispatcher
+            .register_paired_owned(
+                "IM",
+                Arc::new(PairedFixture {
+                    observed,
+                    delay: std::time::Duration::ZERO,
+                    response: HumanLoopResponse::Rejected {
+                        reason: Some("private reason".into()),
+                    },
+                }),
+            )
+            .await;
+        let response = dispatcher
+            .request(HumanLoopRequest::approval("read", serde_json::json!({})))
+            .await?;
+        assert!(matches!(response, HumanLoopResponse::Rejected { .. }));
+        let (paired, late) = receive.recv().await.ok_or_else(|| {
+            echo_agent::error::ReactError::Other("missing GUI observation".into())
+        })?;
+        assert!(late.send(HumanLoopResponse::Approved).is_err());
+        assert_eq!(
+            *outcomes.lock().unwrap_or_else(|error| error.into_inner()),
+            vec![(paired.identity, super::super::HitlRequestOutcome::Rejected)]
+        );
+        Ok(())
+    }
 
     struct PairedFixture {
         observed: Arc<Mutex<Vec<super::super::HitlRequestIdentity>>>,

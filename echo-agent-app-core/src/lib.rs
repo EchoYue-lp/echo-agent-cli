@@ -6,6 +6,7 @@ pub(crate) mod analysis;
 pub(crate) mod analysis_runtime;
 pub(crate) mod attachments;
 pub(crate) mod auto_memory;
+pub(crate) mod channel_delivery;
 pub(crate) mod chat_driver;
 pub(crate) mod chat_event_log;
 pub(crate) mod chat_resources;

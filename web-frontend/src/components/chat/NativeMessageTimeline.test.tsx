@@ -17,6 +17,7 @@ import type { AssistantMessageBlock, ChatMessage, HitlRequestIdentity } from '..
 import { MessageBubble } from './MessageBubble';
 import { NativeMessageTimeline } from './NativeMessageTimeline';
 import { chatMessagesToSaved } from '../../stores/conversationStore';
+import { presentationRecordFromEnvelope } from '../../lib/nativePresentation';
 
 function block(
   block_id: string,
@@ -223,7 +224,14 @@ describe('原生消息时间线', () => {
     expect(useChatStore.getState().focusedHitlIdentity).toEqual(identity);
   });
 
-  it('请求释放后只显示请求结束，不冒称已回答或已批准', () => {
+  it.each([
+    [undefined, '请求已结束 · 结果未记录'],
+    ['approved', '已批准'],
+    ['rejected', '已拒绝'],
+    ['cancelled', '已取消'],
+    ['timed_out', '已超时'],
+    ['unavailable', '请求未完成'],
+  ] as const)('请求释放后按原记录显示结果：%s', (outcome, label) => {
     const identity: HitlRequestIdentity = {
       request_id: 'req-2',
       response_target: 'target-2',
@@ -261,7 +269,7 @@ describe('原生消息时间线', () => {
             reasoning: null,
           },
           content: '已结束等待',
-          journal_source: { stream_id: 'stream', sequence: 4 },
+          journal_source: { stream_id: 'stream', sequence: 6 },
         },
       ],
       executionSteps: [{ type: 'assistant', index: 0 }],
@@ -283,9 +291,9 @@ describe('原生消息时间线', () => {
             data: { request_id: 'req-2', identity, prompt: '是否执行破坏性命令？' },
           },
         },
-        {
-          cursor: { stream_id: 'stream', sequence: 3 },
-          event_id: 'question-released',
+        ...[undefined, outcome, undefined].map((value, index) => ({
+          cursor: { stream_id: 'stream', sequence: index + 3 },
+          event_id: `question-released-${index}`,
           content_hash: 'hash',
           timestamp: '2026-01-01T00:00:00Z',
           scope: {
@@ -295,16 +303,82 @@ describe('原生消息时间线', () => {
             turn_id: 't',
             message_id: 't',
           },
-          payload: { kind: 'question_released', data: { identity } },
-        },
+          payload: {
+            kind: 'question_released' as const,
+            data: { identity, ...(value ? { outcome: value } : {}) },
+          },
+        })),
       ],
     };
-    render(<NativeMessageTimeline message={message} />);
+    if (outcome === 'approved') {
+      const cold = message.presentationRecords?.find(
+        (record) => record.payload.kind === 'question_request'
+      );
+      if (!cold || cold.payload.kind !== 'question_request')
+        throw new Error('missing cold request');
+      cold.payload.data.prompt = `\uFEFF${'🙂'.repeat(499)}…`;
+      const live = presentationRecordFromEnvelope({
+        schema_version: 1,
+        event_id: 'live-question',
+        content_hash: 'live-hash',
+        stream_id: 'stream',
+        sequence: 1,
+        timestamp: '2026-01-01T00:00:00Z',
+        workspace_id: 'w',
+        conversation_id: 'c',
+        root_turn_id: 't',
+        turn_id: 't',
+        message_id: 't',
+        payload: {
+          source: 'approval_request',
+          event: {
+            request_id: identity.request_id,
+            identity,
+            tool_name: 'shell',
+            args: {},
+            prompt: `\u0085  \uFEFF${'🙂'.repeat(501)}  \u0085`,
+          },
+        },
+      });
+      if (!live || live.payload.kind !== 'question_request')
+        throw new Error('missing live request');
+      expect(live.payload.data.prompt).toBe(cold.payload.data.prompt);
+      expect([...live.payload.data.prompt]).toHaveLength(501);
+      message.presentationRecords?.push(live);
+    }
+    const { rerender } = render(<NativeMessageTimeline message={message} />);
     fireEvent.click(screen.getByRole('button', { name: '展开中间过程' }));
-    expect(screen.getByText('操作确认 · 是否执行破坏性命令？')).toBeTruthy();
-    expect(screen.getByText('请求已结束 · 结果未记录')).toBeTruthy();
+    expect(screen.getAllByText(/^操作确认 · /)).toHaveLength(1);
+    if (outcome !== 'approved')
+      expect(screen.getByText('操作确认 · 是否执行破坏性命令？')).toBeTruthy();
+    expect(screen.getByText(label)).toBeTruthy();
     expect(screen.queryByText('已回答')).toBeNull();
-    expect(screen.queryByText('已批准')).toBeNull();
+    if (outcome !== 'approved') expect(screen.queryByText('已批准')).toBeNull();
+    if (outcome === 'approved') {
+      const release = message.presentationRecords?.find(
+        (record) => record.payload.kind === 'question_released'
+      );
+      if (!release || release.payload.kind !== 'question_released')
+        throw new Error('missing release fixture');
+      rerender(
+        <NativeMessageTimeline
+          message={{
+            ...message,
+            presentationRecords: [
+              ...(message.presentationRecords ?? []),
+              {
+                ...release,
+                event_id: 'conflicting-outcome',
+                cursor: { stream_id: 'stream', sequence: 7 },
+                payload: { kind: 'question_released', data: { identity, outcome: 'rejected' } },
+              },
+            ],
+          }}
+        />
+      );
+      expect(screen.getByText('请求结果冲突')).toBeTruthy();
+      expect(screen.queryByText('已批准')).toBeNull();
+    }
   });
 
   it('候选块即便 complete 也不公开最终正文或赋予分叉资格', () => {

@@ -54,8 +54,10 @@ pub(super) struct DeferredWeixinReply {
 
 /// Sender half retained until the exact durable input is claimed.
 pub(super) struct ChannelInputReplyRoute {
+    pub(super) delivery_scope: Arc<Mutex<Option<super::delivery::DeliveryScope>>>,
     pub(super) deferred_weixin: Option<DeferredWeixinReply>,
     pub(super) render_tx: tokio::sync::mpsc::Sender<ChannelRenderEvent>,
+    #[cfg(test)]
     pub(super) lifecycle_cursor: Arc<Mutex<u64>>,
     pub(super) terminal_tx: tokio::sync::oneshot::Sender<
         Result<crate::chat_driver::TurnOutcome, crate::chat_driver::ChatTurnError>,
@@ -70,6 +72,7 @@ impl ChannelInputReplyRoute {
 
 /// Receiver half returned by the inbound handler's existing response stream.
 pub(super) struct ChannelInputReplyReceiver {
+    pub(super) delivery_scope: Arc<Mutex<Option<super::delivery::DeliveryScope>>>,
     pub(super) correlation: ChannelReplyCorrelation,
     pub(super) render_rx: tokio::sync::mpsc::Receiver<ChannelRenderEvent>,
     pub(super) terminal_rx: tokio::sync::oneshot::Receiver<
@@ -81,17 +84,21 @@ pub(super) fn channel_input_reply_route(
     message: &echo_agent::channels::InboundMessage,
 ) -> (ChannelInputReplyRoute, ChannelInputReplyReceiver) {
     let correlation = ChannelReplyCorrelation::from_inbound(message);
+    let delivery_scope = Arc::new(Mutex::new(None));
     let (render_tx, render_rx) =
-        tokio::sync::mpsc::channel(super::outbound::CHANNEL_EVENT_QUEUE_CAPACITY);
+        tokio::sync::mpsc::channel(super::outbound::CHANNEL_CONTROL_QUEUE_CAPACITY);
     let (terminal_tx, terminal_rx) = tokio::sync::oneshot::channel();
     (
         ChannelInputReplyRoute {
+            delivery_scope: delivery_scope.clone(),
             deferred_weixin: None,
             render_tx,
+            #[cfg(test)]
             lifecycle_cursor: Arc::new(Mutex::new(0)),
             terminal_tx,
         },
         ChannelInputReplyReceiver {
+            delivery_scope,
             correlation,
             render_rx,
             terminal_rx,
@@ -166,6 +173,9 @@ where
     reply_routes: HashMap<Identity, ChannelInputReplyRoute>,
     pending_reply_admissions: usize,
     unroutable_recovery: Option<Identity>,
+    deliveries: usize,
+    delivery_roots: HashMap<String, usize>,
+    output_scopes: std::collections::HashSet<(String, String)>,
 }
 
 impl<Identity> Default for ChannelInputPumpState<Identity>
@@ -182,6 +192,9 @@ where
             reply_routes: HashMap::new(),
             pending_reply_admissions: 0,
             unroutable_recovery: None,
+            deliveries: 0,
+            delivery_roots: HashMap::new(),
+            output_scopes: Default::default(),
         }
     }
 }
@@ -195,6 +208,8 @@ where
     Identity: Clone + Eq + Hash,
 {
     state: Mutex<ChannelInputPumpState<Identity>>,
+    pub(super) output_gate: Arc<tokio::sync::Mutex<super::delivery::SendSchedule>>,
+    pub(super) output_changed: tokio::sync::watch::Sender<u64>,
 }
 
 impl<Identity> Default for ChannelInputPumpSlot<Identity>
@@ -204,6 +219,8 @@ where
     fn default() -> Self {
         Self {
             state: Mutex::new(ChannelInputPumpState::default()),
+            output_gate: Arc::new(tokio::sync::Mutex::new(Default::default())),
+            output_changed: tokio::sync::watch::channel(0).0,
         }
     }
 }
@@ -212,6 +229,58 @@ impl<Identity> ChannelInputPumpSlot<Identity>
 where
     Identity: Clone + Eq + Hash,
 {
+    pub(super) fn register_output_scope(
+        &self,
+        workspace: &str,
+        conversation: &str,
+    ) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Original output scope registry unavailable")?;
+        if state.shutting_down {
+            return Err("Original channel is stopping".into());
+        }
+        state
+            .output_scopes
+            .insert((workspace.to_string(), conversation.to_string()));
+        Ok(())
+    }
+    pub(super) fn output_scopes(&self) -> Result<Vec<(String, String)>, String> {
+        self.state
+            .lock()
+            .map(|state| state.output_scopes.iter().cloned().collect())
+            .map_err(|_| "Original output scope registry unavailable".into())
+    }
+    pub(super) fn output_admission_open(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| !state.shutting_down)
+            .unwrap_or(false)
+    }
+    pub(super) fn retain_delivery_for(
+        self: &Arc<Self>,
+        root: &str,
+    ) -> ChannelDeliveryLease<Identity> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.deliveries = state.deliveries.saturating_add(1);
+        let count = state.delivery_roots.entry(root.to_string()).or_default();
+        *count = count.saturating_add(1);
+        drop(state);
+        ChannelDeliveryLease(self.clone(), root.to_string())
+    }
+    pub(super) fn claim_delivery_recovery(
+        self: &Arc<Self>,
+        root: &str,
+    ) -> Option<ChannelDeliveryLease<Identity>> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.delivery_roots.contains_key(root) || state.shutting_down {
+            return None;
+        }
+        state.deliveries = state.deliveries.saturating_add(1);
+        state.delivery_roots.insert(root.to_string(), 1);
+        Some(ChannelDeliveryLease(self.clone(), root.to_string()))
+    }
     // 测试只观察原slot状态；不选举、不增加epoch，关闭后仍可核验已发生的唤醒。
     #[cfg(test)]
     pub(super) fn observed_wake_epoch_for_test(&self) -> Result<u64, ChannelInputPumpError> {
@@ -303,6 +372,7 @@ where
                     || state.pending_reply_admissions != 0
                     || state.active_owner_id.is_some()
                     || state.unroutable_recovery.is_some()
+                    || state.deliveries != 0
             })
             .unwrap_or(true)
     }
@@ -412,6 +482,54 @@ where
             owner_id,
             active: true,
         }))
+    }
+}
+
+pub(super) struct ChannelDeliveryLease<Identity: Clone + Eq + Hash>(
+    Arc<ChannelInputPumpSlot<Identity>>,
+    String,
+);
+
+#[cfg(test)]
+mod delivery_recovery_tests {
+    use super::*;
+    #[test]
+    fn another_root_does_not_consume_this_roots_recovery_opportunity() -> Result<(), String> {
+        let slot = Arc::new(ChannelInputPumpSlot::<String>::default());
+        let active = slot.retain_delivery_for("active-root");
+        assert!(slot.claim_delivery_recovery("active-root").is_none());
+        let other = slot
+            .claim_delivery_recovery("other-root")
+            .ok_or("other root was silently skipped")?;
+        drop(active);
+        let resumed = slot
+            .claim_delivery_recovery("active-root")
+            .ok_or("released root could not resume while another root was active")?;
+        assert!(slot.has_pending_work());
+        drop(other);
+        drop(resumed);
+        assert!(!slot.has_pending_work());
+        Ok(())
+    }
+}
+impl<Identity: Clone + Eq + Hash> Drop for ChannelDeliveryLease<Identity> {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.deliveries = state.deliveries.saturating_sub(1);
+        if let Some(count) = state.delivery_roots.get_mut(&self.1) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.delivery_roots.remove(&self.1);
+            }
+        }
+        drop(state);
+        self.0
+            .output_changed
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 }
 

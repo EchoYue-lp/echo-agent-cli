@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { NativePresentationSupplement, NativeTurnSource, SavedMessage } from '../types/api';
-import { assessPresentationRead, savedPresentationBySource } from './nativePresentation';
+import {
+  assessPresentationRead,
+  nativeToolMessageBindings,
+  savedPresentationBySource,
+} from './nativePresentation';
 
 const source: NativeTurnSource = {
   workspace_id: 'ws',
@@ -107,5 +111,101 @@ describe('展示读取完整性', () => {
     ];
     const read = assessPresentationRead(messages, savedPresentationBySource(messages));
     expect(read.reasons).toEqual(['展示补充不可用', '历史记录缺少展示补充']);
+  });
+});
+
+describe('原生工具调用的历史归属', () => {
+  function fixture() {
+    const record = {
+      cursor: { stream_id: 'journal-1', sequence: 1 },
+      event_id: 'event-1',
+      content_hash: 'hash-1',
+      timestamp: '2026-11-12T02:24:00Z',
+      scope: { ...source, message_id: source.root_turn_id },
+      payload: {
+        kind: 'tool_call' as const,
+        data: {
+          execution_id: source.execution_id,
+          publication_event_id: 'publication-1',
+          call_id: 'call-1',
+          name: 'shell',
+        },
+      },
+    };
+    const value = supplement({ records: [record] });
+    const requested = message({
+      content: null,
+      turn_source: source,
+      tool_calls: [
+        {
+          id: 'call-1',
+          type: 'function',
+          function: { name: 'shell', arguments: '{}' },
+        },
+      ],
+    });
+    const messages = [message({ turn_source: source, native_presentation: value }), requested];
+    return { record, value, requested, messages };
+  }
+
+  it('在后端确认的轮次中匹配原工具 owner，保持原消息标识不变', () => {
+    const { messages, requested } = fixture();
+    const bound = nativeToolMessageBindings(
+      messages,
+      savedPresentationBySource(messages),
+      'ws',
+      'conv-1'
+    );
+    expect(bound.get('call-1')).toBe('root-1');
+    expect(requested.turn_source).toBe(source);
+    expect(requested.message_id).toBeUndefined();
+    expect(assessPresentationRead(messages, savedPresentationBySource(messages)).status).toBe(
+      'complete'
+    );
+  });
+
+  it.each([
+    'missing',
+    'missing-source',
+    'incomplete',
+    'foreign-workspace',
+    'foreign-conversation',
+    'foreign-owner',
+    'foreign-execution',
+    'wrong-name',
+    'duplicate-publication',
+    'duplicate-call',
+    'conflicting-source',
+    'unavailable',
+    'internal-agent',
+  ])('不通过 %s 的记录补造关联', (mode) => {
+    const { record, value, requested, messages } = fixture();
+    if (mode === 'missing') value.records = [];
+    if (mode === 'missing-source') requested.turn_source = undefined;
+    if (mode === 'incomplete') value.prefix_complete = false;
+    if (mode === 'foreign-workspace') value.source = { ...source, workspace_id: 'foreign' };
+    if (mode === 'foreign-conversation') value.source = { ...source, conversation_id: 'foreign' };
+    if (mode === 'foreign-owner') record.scope.message_id = 'foreign';
+    if (mode === 'foreign-execution') record.payload.data.execution_id = 'foreign';
+    if (mode === 'wrong-name') record.payload.data.name = 'other-tool';
+    if (mode === 'duplicate-publication')
+      value.records.push({
+        ...record,
+        event_id: 'event-2',
+        cursor: { stream_id: 'journal-1', sequence: 2 },
+      });
+    if (mode === 'duplicate-call') messages.push({ ...requested });
+    if (mode === 'conflicting-source')
+      requested.turn_source = { ...source, execution_id: 'foreign' };
+    if (mode === 'unavailable') requested.presentation_unavailable = true;
+    if (mode === 'internal-agent') requested.internal_agent = true;
+    const bound = nativeToolMessageBindings(
+      messages,
+      savedPresentationBySource(messages),
+      'ws',
+      'conv-1'
+    );
+    expect(bound.size).toBe(0);
+    expect(messages.at(1)).toBe(requested);
   });
 });

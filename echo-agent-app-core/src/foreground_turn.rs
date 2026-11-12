@@ -428,10 +428,7 @@ impl ForegroundTurnProgress {
         }
         result.map(|outcome| match outcome {
             crate::chat_driver::RunTurnDriveOutcome::Driven(mut receipt) => {
-                receipt.outcome = TurnOutcome::Failed(echo_agent::error::AgentFailure::message(
-                    "downstream_disconnect",
-                    "chat event consumer closed before terminal delivery",
-                ));
+                receipt.outcome = TurnOutcome::Failed(delivery.failure());
                 crate::chat_driver::RunTurnDriveOutcome::Driven(receipt)
             }
             crate::chat_driver::RunTurnDriveOutcome::Deferred => {
@@ -1807,11 +1804,24 @@ struct CancellationAwareChatSink {
 
 #[derive(Default)]
 struct DownstreamDeliveryState {
+    failure: std::sync::Mutex<Option<echo_agent::error::AgentFailure>>,
     rejected: AtomicBool,
     terminal_delivered: AtomicBool,
 }
 
 impl DownstreamDeliveryState {
+    fn failure(&self) -> echo_agent::error::AgentFailure {
+        self.failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .unwrap_or_else(|| {
+                echo_agent::error::AgentFailure::message(
+                    "downstream_disconnect",
+                    "chat event consumer closed before terminal delivery",
+                )
+            })
+    }
     fn terminal_was_delivered(&self) -> bool {
         self.terminal_delivered.load(Ordering::Acquire)
     }
@@ -1822,6 +1832,9 @@ impl DownstreamDeliveryState {
 }
 
 impl ChatSink for CancellationAwareChatSink {
+    fn rejection_failure(&self) -> Option<echo_agent::error::AgentFailure> {
+        self.inner.rejection_failure()
+    }
     fn on_event(&self, event: ChatDriverEvent) -> bool {
         if self.delivery.rejected.load(Ordering::Acquire) {
             return false;
@@ -1840,6 +1853,13 @@ impl ChatSink for CancellationAwareChatSink {
                 .terminal_delivered
                 .store(true, Ordering::Release);
         } else if !accepted {
+            if let Some(failure) = self.inner.rejection_failure() {
+                self.delivery
+                    .failure
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get_or_insert(failure);
+            }
             self.delivery.rejected.store(true, Ordering::Release);
             self.cancel.cancel();
         }
@@ -1870,12 +1890,7 @@ fn normalize_downstream_outcome(
         // Events already accepted by the consumer remain delivered; only the
         // authoritative terminal result is replaced when that consumer closed
         // before accepting a terminal event.
-        return Ok(TurnOutcome::Failed(
-            echo_agent::error::AgentFailure::message(
-                "downstream_disconnect",
-                "chat event consumer closed before terminal delivery",
-            ),
-        ));
+        return Ok(TurnOutcome::Failed(delivery.failure()));
     }
     result
 }

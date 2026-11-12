@@ -6,10 +6,12 @@
 pub mod channel_entry;
 pub mod channel_provider;
 pub mod dispatcher;
+pub mod outcome;
 pub mod pairing;
 
 pub use channel_provider::{ChannelHumanLoopProvider, ChannelHumanLoopResolution};
 pub use dispatcher::{HitlDispatcher, HitlProviderRegistration};
+pub use outcome::{HitlOutcomeGuard, HitlRequestOutcome, ObservedHumanLoopResult};
 pub use pairing::{
     HitlRequestIdentity, HitlRequestKind, HitlRequestScope, HitlScopeResolver,
     PairedHumanLoopProvider, PairedHumanLoopRequest, pair_request,
