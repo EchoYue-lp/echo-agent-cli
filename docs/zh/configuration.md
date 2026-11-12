@@ -185,6 +185,8 @@ ConversationStore 保存。详见 [ADR 0048](./adr/0048-context-compression-prod
 
 Eclip 主 Agent 不设置固定的推理／工具迭代轮数上限，持续执行至完成或取消；基础配置不提供该参数。
 旧配置文件中的 `agent.max_iterations` 会被忽略，保存时不再写出。
+内置只读、可写 Subagent 及其 Fork 实例默认同样不设置固定迭代轮数上限；自定义角色可通过
+`max_turns` 显式指定有限上限，未声明时不会回落到框架默认的 10 轮。
 
 工具、workspace memory 与 human-loop 是 Eclip 固定启用的完整 Agent 能力；Eclip YAML 不接受
 framework 通用的 `enable_tools`、`enable_memory`、`enable_human_in_loop` 开关。

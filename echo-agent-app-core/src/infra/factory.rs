@@ -1595,9 +1595,10 @@ async fn register_default_subagents(
                 if let Some(ref m) = subagent_def.model {
                     builder = builder.model(m);
                 }
-                if let Some(max_turns) = subagent_def.max_turns {
-                    builder = builder.max_iterations(max_turns);
-                }
+                // 目录定义同样表达"未声明 = 不限"：显式写入 `usize::MAX`，
+                // 避免注册信息（以及任何按定义构建的消费者）回落到框架 builder 的
+                // 有限默认值上。
+                builder = builder.max_iterations(subagent_def.max_turns.unwrap_or(usize::MAX));
                 // Optional per-Subagent execution timeout. None keeps the
                 // framework default.
                 if let Some(timeout_secs) = subagent_def.timeout_secs {
@@ -1942,9 +1943,15 @@ fn build_writer_subagent_agent(
         builder = builder.store(store);
     }
 
-    if max_iterations > 0 {
-        builder = builder.max_iterations(max_iterations);
-    }
+    // `0` = 不限轮数。必须显式写成 `usize::MAX`：若在这里跳过设置，
+    // `ReactAgentBuilder` 的默认 10 轮会让未声明 `max_turns` 的角色在第 10 次
+    // 迭代后以 `MaxIterationsExceeded` 终止（Subagent 与主 Agent 一样应当持续
+    // 工作到完成或被取消）。
+    builder = builder.max_iterations(if max_iterations == 0 {
+        usize::MAX
+    } else {
+        max_iterations
+    });
 
     if can_delegate {
         // Role capability is static. The original invocation's bound policy
@@ -2104,9 +2111,13 @@ fn build_readonly_subagent_agent(
         builder = builder.store(store);
     }
 
-    if max_iterations > 0 {
-        builder = builder.max_iterations(max_iterations);
-    }
+    // 见 `build_writer_subagent_agent`：`0` = 不限轮数，显式落成 `usize::MAX`，
+    // 不回落到框架默认的 10 轮。
+    builder = builder.max_iterations(if max_iterations == 0 {
+        usize::MAX
+    } else {
+        max_iterations
+    });
 
     if can_delegate {
         // Keep the role menu reusable across bound limits 1/2/3. Runtime

@@ -713,6 +713,125 @@ mod resolve_subagent_model_tests {
         ))
     }
 
+    fn iteration_test_subagent(
+        readonly: bool,
+        max_iterations: usize,
+    ) -> echo_agent::error::Result<echo_agent::agent::ReactAgent> {
+        let prompt_compiler = Arc::new(crate::subagent_prompt::EkoSubagentPromptCompiler);
+        let registry = Arc::new(SubagentRegistry::new());
+        let sandbox = Arc::new(SandboxManager::local_sandbox());
+        let files = Arc::new(echo_agent::tools::files::LocalFileSystem);
+        if readonly {
+            build_readonly_subagent_agent(
+                "explorer",
+                "inspect files",
+                "test-model",
+                None,
+                None,
+                None,
+                32_768,
+                None,
+                30_000,
+                1_024,
+                "iteration-test",
+                max_iterations,
+                false,
+                prompt_compiler,
+                registry,
+                sandbox,
+                test_command_cells()?,
+                None,
+                files,
+            )
+        } else {
+            build_writer_subagent_agent(
+                "implementer",
+                "edit files",
+                "test-model",
+                None,
+                None,
+                None,
+                32_768,
+                None,
+                30_000,
+                1_024,
+                "iteration-test",
+                max_iterations,
+                false,
+                prompt_compiler,
+                registry,
+                sandbox,
+                test_command_cells()?,
+                Arc::new(crate::analysis_runtime::AnalyticsRuntime::default()),
+                true,
+                None,
+                files,
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn unbounded_subagents_complete_after_twelve_tool_iterations() -> anyhow::Result<()> {
+        use echo_agent::agent::{Agent, critic::StaticCritic};
+        use echo_agent::testing::{MockLlmClient, MockTool};
+
+        for readonly in [true, false] {
+            let mut script = MockLlmClient::new();
+            for iteration in 0..12 {
+                script =
+                    script.then_tool_call(format!("read-{iteration}"), "iteration_probe", "{}");
+            }
+            let transport = Arc::new(script.with_response("已完成十二轮工具查询。"));
+            let mut agent = iteration_test_subagent(readonly, 0)?;
+            assert_eq!(agent.config().get_max_iterations(), usize::MAX);
+            agent.set_llm_client(transport.clone());
+            agent.set_critic(Arc::new(StaticCritic::always_pass()));
+            agent.register_tool(Box::new(
+                MockTool::new("iteration_probe").with_default_success("本轮查询已完成"),
+            ));
+
+            let answer = agent.execute("完成十二轮工具查询后给出结论。").await?;
+            assert!(
+                answer.contains("已完成十二轮工具查询"),
+                "readonly={readonly}"
+            );
+            assert_eq!(transport.call_count(), 13, "readonly={readonly}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subagents_keep_explicit_finite_iteration_limits() -> anyhow::Result<()> {
+        use echo_agent::agent::{Agent, critic::StaticCritic};
+        use echo_agent::testing::{MockLlmClient, MockTool};
+
+        for readonly in [true, false] {
+            let transport = Arc::new(
+                MockLlmClient::new()
+                    .then_tool_call("read-1", "iteration_probe", "{}")
+                    .then_tool_call("read-2", "iteration_probe", "{}")
+                    .with_response("不应执行到这里。"),
+            );
+            let mut agent = iteration_test_subagent(readonly, 2)?;
+            agent.set_llm_client(transport.clone());
+            agent.set_critic(Arc::new(StaticCritic::always_pass()));
+            agent.register_tool(Box::new(
+                MockTool::new("iteration_probe").with_default_success("本轮查询已完成"),
+            ));
+
+            let result = agent.execute("继续查询直到完成。").await;
+            let error = result
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("explicit limit ignored"))?;
+            assert!(
+                error.to_string().contains("Max iterations exceeded: 2"),
+                "{error}"
+            );
+            assert_eq!(transport.call_count(), 2, "readonly={readonly}");
+        }
+        Ok(())
+    }
+
     /// GitHub 托管 runner 的内核限制会让 bwrap 无法在新 network namespace
     /// 里配置 loopback(`RTM_NEWADDR: Operation not permitted`)。shell 策略
     /// 测试验证的是工具层权限让渡,不依赖网络隔离本身;netns 不可用的
