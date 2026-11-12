@@ -5,7 +5,7 @@
 // 因此所有函数保持确定性：输入相同，输出相同。
 import type { ToolExecution } from '../types/api';
 
-/** 九类活动短标签。标签是轻量行内文字，不是独立标题。 */
+/** 活动短标签。标签是轻量行内文字，不是独立标题。 */
 export type ActivityKind =
   | 'reasoning'
   | 'tool'
@@ -15,7 +15,9 @@ export type ActivityKind =
   | 'question'
   | 'edit'
   | 'read'
-  | 'search';
+  | 'search'
+  | 'wait'
+  | 'message';
 
 export const ACTIVITY_KIND_LABELS: Record<ActivityKind, string> = {
   reasoning: '思考',
@@ -27,6 +29,8 @@ export const ACTIVITY_KIND_LABELS: Record<ActivityKind, string> = {
   edit: '编辑',
   read: '读取',
   search: '搜索',
+  wait: '等待消息',
+  message: '发送消息',
 };
 
 export type ActivityStatusTone = 'running' | 'success' | 'error' | 'warning' | 'neutral';
@@ -65,9 +69,10 @@ const TOOL_ACTIVITY: Record<string, { kind: ActivityKind; action: string }> = {
   task_list: { kind: 'task', action: '读取任务' },
   task_execute: { kind: 'task', action: '执行任务' },
   agent_tool: { kind: 'subagent', action: '派发子智能体' },
-  agent_message: { kind: 'subagent', action: '发送消息' },
-  agent_followup: { kind: 'subagent', action: '追加消息' },
-  subagent_message: { kind: 'subagent', action: '子智能体消息' },
+  agent_wait: { kind: 'wait', action: '等待结果' },
+  agent_message: { kind: 'message', action: '发送消息' },
+  agent_followup: { kind: 'message', action: '追加消息' },
+  subagent_message: { kind: 'message', action: '子智能体消息' },
   human_in_loop: { kind: 'question', action: '提问' },
 };
 

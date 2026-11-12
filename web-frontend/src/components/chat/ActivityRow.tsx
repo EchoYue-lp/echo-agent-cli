@@ -7,8 +7,10 @@ import {
   ChevronDown,
   ChevronRight,
   CircleStop,
+  Clock3,
   ListChecks,
   LoaderCircle,
+  MessageCircle,
   MessageCircleQuestion,
   Target,
   Wrench,
@@ -34,6 +36,8 @@ const KIND_ICONS: Record<ActivityKind, typeof Brain> = {
   edit: FilePenLine,
   read: FileText,
   search: Search,
+  wait: Clock3,
+  message: MessageCircle,
 };
 
 const STATUS_COLORS: Record<ActivityStatusTone, string> = {

@@ -23,6 +23,8 @@ describe('activity kinds', () => {
       edit: '编辑',
       read: '读取',
       search: '搜索',
+      wait: '等待消息',
+      message: '发送消息',
     });
   });
 });
@@ -40,6 +42,10 @@ describe('tool action mapping', () => {
     ['task_list', '读取任务', 'task'],
     ['task_execute', '执行任务', 'task'],
     ['agent_tool', '派发子智能体', 'subagent'],
+    ['agent_wait', '等待结果', 'wait'],
+    ['agent_message', '发送消息', 'message'],
+    ['agent_followup', '追加消息', 'message'],
+    ['subagent_message', '子智能体消息', 'message'],
     ['human_in_loop', '提问', 'question'],
   ])('%s → %s', (name, action, kind) => {
     expect(toolActionLabel(name)).toBe(action);

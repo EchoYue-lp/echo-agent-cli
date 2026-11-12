@@ -66,7 +66,10 @@ afterEach(cleanup);
 it('shows the exact typed send result outside collapsed tool details and only navigates on click', async () => {
   mocks.detail.mockResolvedValue(manifest());
   render(<ToolExecutionGroup toolIds={[tool.id]} />);
-  const link = await screen.findByRole('button', { name: '已发送消息到会话 · target-chat' });
+  const link = await screen.findByRole('button', {
+    name: /发送消息.*已发送消息到会话 · target-chat/,
+  });
+  expect(link.closest('[data-activity-kind]')?.getAttribute('data-activity-kind')).toBe('message');
   expect(screen.getByText('persisted')).toBeDefined();
   expect(mocks.open).not.toHaveBeenCalled();
   expect(mocks.detail).toHaveBeenCalledExactlyOnceWith('w', 'original-detail');
@@ -91,7 +94,9 @@ it('resolves a cold transcript call to its distinct exact detail identity before
       ]}
     />
   );
-  const link = await screen.findByRole('button', { name: '已发送消息到会话 · target-chat' });
+  const link = await screen.findByRole('button', {
+    name: /发送消息.*已发送消息到会话 · target-chat/,
+  });
   expect(mocks.detail).toHaveBeenCalledExactlyOnceWith('w', 'original-detail');
   fireEvent.click(link);
   expect(mocks.open).toHaveBeenCalledExactlyOnceWith(target);
@@ -139,8 +144,8 @@ it('keeps a terminal delivery failure reason and original tool details available
   };
   mocks.detail.mockResolvedValue(detail);
   render(<ToolExecutionGroup toolIds={[tool.id]} />);
-  await screen.findByRole('button', { name: '消息投递失败 · target-chat' });
-  expect(screen.queryByRole('button', { name: /^已发送消息到会话/ })).toBeNull();
+  await screen.findByRole('button', { name: /发送消息.*消息投递失败 · target-chat/ });
+  expect(screen.queryByRole('button', { name: /已发送消息到会话/ })).toBeNull();
   fireEvent.click(screen.getByText('消息工具详情'));
   expect(screen.getByText('原目标执行失败，原投递没有重放')).toBeDefined();
   expect(mocks.open).not.toHaveBeenCalled();
