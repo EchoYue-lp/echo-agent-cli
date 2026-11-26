@@ -293,6 +293,7 @@ pub(super) fn channel_outbound_transport<'a>(
         chat_type,
         rate_policy,
         service_cancel,
+        false,
     )
 }
 
@@ -314,6 +315,7 @@ pub(super) fn channel_outbound_transport_unpaced<'a>(
             sustained_interval: std::time::Duration::from_secs(1),
         },
         None,
+        false,
     )
 }
 
@@ -324,6 +326,7 @@ fn channel_outbound_transport_with_rate<'a>(
     chat_type: echo_agent::channels::ChatType,
     rate_policy: ChannelRatePolicy,
     service_cancel: Option<echo_agent::agent::CancellationToken>,
+    limit_terminal_messages: bool,
 ) -> futures::stream::BoxStream<'a, echo_agent::error::Result<echo_agent::channels::OutboundMessage>>
 {
     use futures::StreamExt;
@@ -331,9 +334,12 @@ fn channel_outbound_transport_with_rate<'a>(
         let mut sanitizer = ChannelStreamingSanitizer::default();
         let mut remaining_burst = rate_policy.burst;
         let mut next_sustained = tokio::time::Instant::now() + rate_policy.sustained_interval;
-        while let Some(draft) = drafts.next().await {
-            let draft = draft?;
-            if draft.continuation {
+        let mut ordinary_count = 0;
+        loop {
+            let draft = drafts.next().await.transpose()?;
+            if let Some(draft) = &draft
+                && draft.continuation
+            {
                 let _ = sanitizer.push(&draft.text);
                 continue;
             }
@@ -341,25 +347,34 @@ fn channel_outbound_transport_with_rate<'a>(
             if let Some(text) = sanitizer.finish() {
                 ready.push(ChannelOutboundDraft { kind: ChannelOutboundKind::Buffered, text, continuation: false, observer: None, message_key: None });
             }
-            if !draft.text.is_empty() { ready.push(draft); }
+            let source_closed = draft.is_none();
+            if let Some(draft) = draft
+                && !draft.text.is_empty()
+            {
+                ready.push(draft);
+            }
             for item in ready {
                 for (part, chunk) in channel_outbound_chunks(&channel_id, &item).into_iter().enumerate() {
                     if chunk.is_empty() { continue; }
+                    if limit_terminal_messages && item.kind != ChannelOutboundKind::Terminal {
+                        // Keep one slot for an exit or detach notice after actual channel splitting.
+                        if ordinary_count == CHANNEL_TERMINAL_MAX_MESSAGES - 1 {
+                            yield echo_agent::channels::OutboundMessage::new(
+                                &channel_id, &to, chat_type,
+                                "Terminal channel forwarding detached after reaching its message budget; use /terminal status or attach to continue.",
+                            );
+                            return;
+                        }
+                        ordinary_count += 1;
+                    }
                     await_channel_rate(&mut remaining_burst, &mut next_sustained, rate_policy, service_cancel.as_ref()).await;
                     let mut message = echo_agent::channels::OutboundMessage::new(&channel_id, &to, chat_type, chunk);
                     message.send_observer = item.message_key.as_ref().map(|key| super::delivery::message_identity(format!("{key}:part:{part}"), item.observer.clone())).or_else(|| item.observer.clone());
                     yield message;
                 }
             }
-        }
-        if let Some(text) = sanitizer.finish() {
-            let item = ChannelOutboundDraft { kind: ChannelOutboundKind::Buffered, text, continuation: false, observer: None, message_key: None };
-            for (part, chunk) in channel_outbound_chunks(&channel_id, &item).into_iter().enumerate() {
-                if chunk.is_empty() { continue; }
-                await_channel_rate(&mut remaining_burst, &mut next_sustained, rate_policy, service_cancel.as_ref()).await;
-                let mut message = echo_agent::channels::OutboundMessage::new(&channel_id, &to, chat_type, chunk);
-                message.send_observer = item.message_key.as_ref().map(|key| super::delivery::message_identity(format!("{key}:part:{part}"), item.observer.clone())).or_else(|| item.observer.clone());
-                yield message;
+            if source_closed {
+                break;
             }
         }
     }.boxed()
@@ -408,6 +423,7 @@ impl ChannelAnsiStripper {
 }
 
 const CHANNEL_TERMINAL_MAX_EVENTS: usize = 512;
+const CHANNEL_TERMINAL_MAX_MESSAGES: usize = 256;
 const CHANNEL_TERMINAL_MAX_BYTES: usize = 512 * 1024;
 const CHANNEL_TERMINAL_MAX_SECONDS: u64 = 10 * 60;
 
@@ -524,7 +540,64 @@ pub(super) fn channel_terminal_stream(
         }
     }
     .boxed();
-    channel_outbound_transport(drafts, channel_id, reply_target, chat_type, None)
+    channel_outbound_transport_with_rate(
+        drafts,
+        channel_id,
+        reply_target,
+        chat_type,
+        ChannelRatePolicy {
+            burst: usize::MAX,
+            sustained_interval: std::time::Duration::from_secs(1),
+        },
+        None,
+        true,
+    )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn terminal_stream_reserves_detach_notice_after_message_splitting() -> anyhow::Result<()> {
+    use crate::terminal::{TerminalEvent, TerminalExitReason};
+    use echo_agent::channels::{ChatType, InboundMessage};
+    use futures::StreamExt;
+
+    let terminal_id = "message-budget";
+    let (sender, receiver) = tokio::sync::broadcast::channel(256);
+    for _ in 0..120 {
+        sender.send(TerminalEvent::Output {
+            id: terminal_id.into(),
+            bytes: vec![b'x'; 4096],
+        })?;
+    }
+    sender.send(TerminalEvent::Exited {
+        id: terminal_id.into(),
+        reason: TerminalExitReason::ProcessExited,
+        exit_code: 0,
+        signal: None,
+    })?;
+    let message = InboundMessage::new(
+        "qq",
+        "user",
+        "conversation",
+        ChatType::Direct,
+        "/terminal create message-budget",
+        "message-1",
+    );
+    let messages =
+        channel_terminal_stream(&message, "created".into(), receiver, terminal_id.into())
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(messages.len(), TEST_OUTPUT_MESSAGE_COUNT);
+    assert_eq!(messages[0].text, "created");
+    assert!(messages.iter().all(|message| message.text.len() <= 1800));
+    assert!(messages.last().is_some_and(|message| {
+        message
+            .text
+            .contains("detached after reaching its message budget")
+    }));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -564,6 +637,7 @@ mod service_stop_rate_tests {
                 sustained_interval: std::time::Duration::from_secs(60),
             },
             Some(stop),
+            false,
         );
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -595,6 +669,7 @@ mod service_stop_rate_tests {
                 sustained_interval: std::time::Duration::from_secs(60),
             },
             Some(stop.clone()),
+            false,
         );
         {
             let first = stream.next();
