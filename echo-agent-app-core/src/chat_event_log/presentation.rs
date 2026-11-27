@@ -1,7 +1,7 @@
 use crate::tasks::task_runtime::{RuntimeEventKind, executor::ExecEventScope};
 
 // 增加展示活动种类时递增；旧派生覆盖不能证明新reducer已处理旧原件。
-const NATIVE_PRESENTATION_VERSION: u32 = 1;
+const NATIVE_PRESENTATION_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NativePresentationCoverage {
@@ -52,11 +52,6 @@ pub enum NativePresentationPayload {
         spec: serde_json::Value,
     },
     Subagent {
-        event: Box<crate::tasks::task_runtime::executor::ExecEvent>,
-    },
-    /// 原 TaskRuntime 的 `PlanRevisionCommitted`：只携带已提交的 revision 与
-    /// task_count。它不证明任务完成、执行成功或最终发布资格。
-    TaskRevision {
         event: Box<crate::tasks::task_runtime::executor::ExecEvent>,
     },
     /// 原人工请求：只复制问题预览、种类和完整请求身份。答复正文、私有
@@ -157,98 +152,6 @@ fn matching_chart_calls<'a>(
         .collect()
 }
 
-// 仅重复native调用别名需要查原cursor；不增字段/index，也不永久保存args/log。
-fn normalized_chart_calls(
-    authority: &StreamAuthority,
-    calls: &[&NativePresentationRecord],
-) -> Result<Vec<NativePresentationRecord>, ChatEventLogError> {
-    let unchanged = || calls.iter().copied().cloned().collect::<Vec<_>>();
-    if calls.len() < 2 {
-        return Ok(unchanged());
-    }
-    let native_ids: HashSet<_> = calls
-        .iter()
-        .filter_map(|record| match &record.payload {
-            NativePresentationPayload::ToolCall {
-                publication_event_id,
-                ..
-            } => Some(publication_event_id.as_str()),
-            _ => None,
-        })
-        .collect();
-    if native_ids.len() != 1 {
-        return Ok(unchanged());
-    }
-    let Some(first) = calls.iter().min_by_key(|record| record.cursor.sequence) else {
-        return Ok(Vec::new());
-    };
-    let Some(last) = calls.iter().max_by_key(|record| record.cursor.sequence) else {
-        return Ok(Vec::new());
-    };
-    if first.cursor.sequence < authority.journal.retained_floor() {
-        return Ok(unchanged());
-    }
-    let span = last
-        .cursor
-        .sequence
-        .saturating_sub(first.cursor.sequence)
-        .saturating_add(1);
-    let Ok(limit) = usize::try_from(span) else {
-        return Ok(unchanged());
-    };
-    if limit > NATIVE_HISTORY_PROJECTION_BATCH {
-        return Ok(unchanged());
-    }
-    let selected: BTreeMap<_, _> = calls
-        .iter()
-        .map(|record| (record.cursor.sequence, *record))
-        .collect();
-    if selected.len() != calls.len() {
-        return Ok(unchanged());
-    }
-    let path = authority.journal.directory();
-    let raw = authority
-        .journal
-        .replay_after(first.cursor.sequence.saturating_sub(1), limit)
-        .map_err(|error| journal_error(path, error))?;
-    let mut signatures = HashSet::new();
-    let mut resolved = 0_usize;
-    for record in raw {
-        let Some(expected) = selected.get(&record.sequence) else {
-            continue;
-        };
-        let original = envelope_from_record(record, path, &authority.expected_stream_id)?;
-        let restored = presentation_record(&original, &[]).ok_or_else(|| {
-            corrupt(
-                path,
-                "native chart call cursor does not refer to original ToolCall",
-            )
-        })?;
-        let left = serde_json::to_value(&restored)
-            .map_err(|error| ChatEventLogError::Serialization(error.to_string()))?;
-        let right = serde_json::to_value(expected)
-            .map_err(|error| ChatEventLogError::Serialization(error.to_string()))?;
-        if left != right {
-            return Err(corrupt(
-                path,
-                "native chart call reference disagrees with original journal",
-            ));
-        }
-        let ChatDriverEvent::Agent(native) = original.payload else {
-            return Err(corrupt(path, "native chart call is not an Agent event"));
-        };
-        let encoded = echo_agent::utils::canonical_json::canonical_json_bytes(native.as_ref())
-            .map_err(|error| ChatEventLogError::Serialization(error.to_string()))?;
-        signatures.insert(digest(&encoded));
-        resolved = resolved.saturating_add(1);
-    }
-    // 原调用已被裁/跨度超过固定batch/真正内容冲突均保持未恢复，不能只按ID吞冲突。
-    if resolved != selected.len() || signatures.len() != 1 {
-        return Ok(unchanged());
-    }
-    Ok(vec![(**first).clone()])
-}
-
 fn presentation_record(
     event: &ChatEventEnvelope,
     previous: &[NativePresentationRecord],
@@ -305,16 +208,6 @@ fn presentation_record(
                 ) =>
         {
             NativePresentationPayload::Subagent {
-                event: exec.clone(),
-            }
-        }
-        // 计划提交是独立的运行事实：新 revision 是新活动，不能和 task_create
-        // 工具调用按名称或相邻时间合并成同一件事。
-        ChatDriverEvent::Execution(exec)
-            if exec.scope == ExecEventScope::Run
-                && exec.event == RuntimeEventKind::PlanRevisionCommitted =>
-        {
-            NativePresentationPayload::TaskRevision {
                 event: exec.clone(),
             }
         }
@@ -391,15 +284,15 @@ fn presentation_key(stream: &str, root: &str) -> Result<String, ChatEventLogErro
 }
 
 fn validate_presentation_checkpoint(
-    authority: &StreamAuthority,
+    authority: &dyn NativeProjectionAuthority,
     root: &str,
-    frame: &echo_agent::state::journal::CheckpointFrame<NativePresentationCheckpoint>,
+    frame: &ChatCheckpointFrame<NativePresentationCheckpoint>,
 ) -> Result<(), ChatEventLogError> {
-    let path = authority.journal.directory();
-    if &frame.journal_identity != authority.journal.journal_identity()
-        || frame.sequence > authority.journal.last_sequence()
+    let path = authority.journal().directory();
+    if &frame.journal_identity != authority.journal().journal_identity()
+        || frame.sequence > authority.journal().last_sequence()
         || frame.state.root_turn_id != root
-        || frame.state.key != presentation_key(&authority.expected_stream_id, root)?
+        || frame.state.key != presentation_key(authority.expected_stream_id(), root)?
     {
         return Err(corrupt(
             path,
@@ -407,7 +300,7 @@ fn validate_presentation_checkpoint(
         ));
     }
     for record in &frame.state.records {
-        if record.cursor.stream_id != authority.expected_stream_id
+        if record.cursor.stream_id != authority.expected_stream_id()
             || record.scope.root_turn_id != root
             || record.cursor.sequence > frame.sequence
             || record.event_id.is_empty()
@@ -416,7 +309,7 @@ fn validate_presentation_checkpoint(
                 &record.scope.workspace_id,
                 record.scope.conversation_id.as_deref(),
                 root,
-            )? != authority.expected_stream_id
+            )? != authority.expected_stream_id()
         {
             return Err(corrupt(
                 path,
@@ -475,75 +368,7 @@ fn validate_presentation_checkpoint(
                 "native question reference lost original coordinates",
             ));
         }
-        // 运行级提交事实没有 Subagent envelope 坐标；只校验它仍属于同一
-        // workspace/conversation 的原事件，不伪造 turn/message 归属。
-        if let NativePresentationPayload::TaskRevision { event } = &record.payload
-            && (event.scope != ExecEventScope::Run
-                || event.event != RuntimeEventKind::PlanRevisionCommitted
-                || event.workspace_id != record.scope.workspace_id
-                || Some(event.conversation_id.as_str()) != record.scope.conversation_id.as_deref())
-        {
-            return Err(corrupt(
-                path,
-                "native task revision reference lost original coordinates",
-            ));
-        }
     }
-    Ok(())
-}
-
-fn fold_presentation_event(
-    authority: &StreamAuthority,
-    coverage: &mut NativePresentationCoverage,
-    event: &ChatEventEnvelope,
-) -> Result<(), ChatEventLogError> {
-    let direct = presentation_record(event, &[]);
-    if direct.is_some() || has_public_chart_result(event) {
-        let key = presentation_key(&event.stream_id, &event.root_turn_id)?;
-        let checkpoint = native_history_checkpoint::<NativePresentationCheckpoint>(authority, &key);
-        let loaded = checkpoint
-            .load()
-            .map_err(|error| journal_error(authority.journal.directory(), error))?;
-        if let Some(frame) = &loaded {
-            validate_presentation_checkpoint(authority, &event.root_turn_id, frame)?;
-        }
-        let mut state = loaded
-            .as_ref()
-            .map(|frame| frame.state.clone())
-            .unwrap_or_else(|| NativePresentationCheckpoint {
-                key,
-                root_turn_id: event.root_turn_id.clone(),
-                records: Vec::new(),
-            });
-        let calls = if direct.is_none() {
-            normalized_chart_calls(authority, &matching_chart_calls(event, &state.records))?
-        } else {
-            Vec::new()
-        };
-        if let Some(record) = direct.or_else(|| presentation_record(event, &calls)) {
-            let identical = state.records.iter().any(|previous| {
-                previous.event_id == record.event_id && previous.content_hash == record.content_hash
-            });
-            let through = loaded
-                .as_ref()
-                .map_or(event.sequence, |frame| frame.sequence.max(event.sequence));
-            if !identical {
-                state.records.push(record);
-            }
-            if !identical
-                || loaded
-                    .as_ref()
-                    .is_none_or(|frame| frame.sequence > coverage.through_sequence)
-            {
-                // 原barrier确认后才准许裁剪；rename可见不等于已确认。只保引用、公开图表与生命周期，
-                // 不额外永久复制工具参数/日志、token噪声、私有推理或provider原文。
-                checkpoint
-                    .save(authority.journal.journal_identity(), &state, through)
-                    .map_err(|error| journal_error(authority.journal.directory(), error))?;
-            }
-        }
-    }
-    coverage.through_sequence = event.sequence;
     Ok(())
 }
 
@@ -619,6 +444,7 @@ impl ChatEventLog {
         let authority = guard
             .as_mut()
             .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+        authority.journal.refresh()?;
         if authority.journal.journal_identity() != &cursor.journal_identity {
             return Err(ChatEventLogError::NativeHistoryReadChanged);
         }
@@ -626,6 +452,7 @@ impl ChatEventLog {
             match advance_native_publication_projection_with_coverage(authority, cursor.head) {
                 Ok(progress) => progress,
                 Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. }) => {
+                    authority.journal.refresh()?;
                     cursor.head = authority.journal.last_sequence();
                     drop(guard);
                     return Ok(NativePresentationReadStep::Pending(cursor));
@@ -638,7 +465,15 @@ impl ChatEventLog {
         }
         let coverage = coverage
             .presentation
-            .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+            .filter(|coverage| {
+                coverage.projection_version == NATIVE_PRESENTATION_VERSION
+                    && coverage.first_observed_sequence == 1
+                    && coverage.through_sequence == cursor.head
+            })
+            .ok_or_else(|| ChatEventLogError::NativeHistoryGap {
+                retained_floor: authority.journal.retained_floor(),
+                key: "presentation-current-coverage".into(),
+            })?;
         let mut roots: HashMap<String, Vec<NativePresentationRecord>> = HashMap::new();
         let mut results = Vec::with_capacity(sources.len());
         for source in sources {
@@ -672,10 +507,17 @@ impl ChatEventLog {
                     let key = presentation_key(&stream, &source.root_turn_id)?;
                     #[cfg(feature = "test-utils")]
                     native_history_perf_io_event(authority, "presentation_load", "attempt");
-                    let frame =
+                    let loaded =
                         native_history_checkpoint::<NativePresentationCheckpoint>(authority, &key)
-                            .load()
-                            .map_err(|error| journal_error(authority.journal.directory(), error))?;
+                            .load();
+                    #[cfg(feature = "test-utils")]
+                    native_history_perf_io_event(
+                        authority,
+                        "presentation_load",
+                        if loaded.is_ok() { "success" } else { "failure" },
+                    );
+                    let frame = loaded
+                        .map_err(|error| journal_error(authority.journal.directory(), error))?;
                     let records = if let Some(frame) = frame {
                         validate_presentation_checkpoint(authority, &source.root_turn_id, &frame)?;
                         if frame.sequence > cursor.head {
@@ -705,6 +547,7 @@ impl ChatEventLog {
                 Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. })
             ) {
                 // 任一 anchor/root 越过读点：丢弃整批局部结果，仅沿原 generation 重定 head。
+                authority.journal.refresh()?;
                 cursor.head = authority.journal.last_sequence();
                 drop(guard);
                 return Ok(NativePresentationReadStep::Pending(cursor));

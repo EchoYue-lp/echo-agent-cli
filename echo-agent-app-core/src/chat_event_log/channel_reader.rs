@@ -1,3 +1,63 @@
+/// Active read positions belong to the database conversation, not a cached
+/// ChatEventLog instance. Readers/origins retain this owner across cache eviction.
+#[derive(Default)]
+struct SharedChannelReaderPins(Mutex<HashMap<String, u64>>);
+impl SharedChannelReaderPins {
+    fn insert(&self, id: String, after: u64) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, after);
+    }
+    fn remove(&self, id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(id);
+    }
+    fn contains_key(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(id)
+    }
+    fn earliest(&self) -> Option<u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .copied()
+            .min()
+    }
+}
+fn shared_channel_reader_pins(
+    store: &ChatEventStore,
+    stream: &str,
+    generation: &JournalIdentity,
+) -> Arc<SharedChannelReaderPins> {
+    type PinKey = (PathBuf, String, String, String);
+    type PinRegistry = Mutex<HashMap<PinKey, Weak<SharedChannelReaderPins>>>;
+    static PINS: OnceLock<PinRegistry> = OnceLock::new();
+    let db = store.database();
+    let key = (
+        db.path().to_path_buf(),
+        db.database_id().to_string(),
+        stream.to_string(),
+        generation.as_str().to_string(),
+    );
+    let mut registry = PINS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.retain(|_, pins| pins.strong_count() > 0);
+    if let Some(pins) = registry.get(&key).and_then(Weak::upgrade) {
+        return pins;
+    }
+    let pins = Arc::new(SharedChannelReaderPins::default());
+    registry.insert(key, Arc::downgrade(&pins));
+    pins
+}
+
 /// 连续读取者持有原缓存槽和裁剪位置；不同于面向界面的最近事件窗口。
 pub(crate) struct ChannelEventReader {
     cached: CachedStreamJournal,
@@ -20,7 +80,7 @@ mod continuous_channel_read_tests {
             ChatEventRetention {
                 segment_rollover_bytes: 1,
                 max_segments: 1,
-                ..Default::default()
+                max_replay_events: 4,
             },
         )?;
         let reader = log.channel_reader("workspace", Some("conversation"), "root")?;
@@ -34,11 +94,15 @@ mod continuous_channel_read_tests {
                 },
             )?;
         }
-        let stream = stream_id("workspace", Some("conversation"), "root")?;
-        assert!(
-            !log.stream_dir(&stream)
-                .join(NATIVE_HISTORY_DIRECTORY)
-                .exists(),
+        let checkpoints = log
+            .store
+            .get()?
+            .conversation_controls("workspace", "conversation")?
+            .into_iter()
+            .filter(|control| control.control_kind == CHAT_CONTROL_NATIVE_CHECKPOINT)
+            .count();
+        assert_eq!(
+            checkpoints, 0,
             "unprunable streaming prefix was synchronously checkpointed"
         );
         assert_eq!(
@@ -63,6 +127,179 @@ mod continuous_channel_read_tests {
         );
         Ok(())
     }
+    #[test]
+    fn cross_log_reader_and_origin_keep_prefix_through_lru_eviction() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let retention = ChatEventRetention {
+            segment_rollover_bytes: 1,
+            max_segments: 1,
+            max_replay_events: 4,
+        };
+        let first = ChatEventLog::open(temp.path(), retention)?;
+        let second = ChatEventLog::from_database_with_retention(
+            first.store.get()?.database().clone(),
+            retention,
+        )?;
+        let mut reader = first.channel_reader("workspace", Some("pinned-conversation"), "root")?;
+        let origin = reader.origin()?;
+        for index in 0..MAX_CACHED_STREAMS.saturating_add(2) {
+            first.append(
+                "workspace",
+                Some(&format!("unrelated-{index}")),
+                &format!("noise-{index}"),
+                ChatDriverEvent::TurnStatus {
+                    status: "running".into(),
+                },
+            )?;
+        }
+        let stream = stream_id("workspace", Some("pinned-conversation"), "root")?;
+        assert!(
+            !first.streams.contains_key(&stream),
+            "the original reader's cache slot must really be evicted"
+        );
+        for _ in 0..20 {
+            second.append(
+                "workspace",
+                Some("pinned-conversation"),
+                "root",
+                ChatDriverEvent::TurnStatus {
+                    status: "completed".into(),
+                },
+            )?;
+        }
+        assert_eq!(
+            second
+                .store
+                .get()?
+                .earliest_change_position("workspace", "pinned-conversation")?,
+            Some(1),
+            "another log cannot prune the exact active reader/origin prefix"
+        );
+        let events = reader.read_batch()?;
+        assert_eq!(events.len(), 20);
+        assert_eq!(events.first().map(|event| event.sequence), Some(1));
+        assert_eq!(events.last().map(|event| event.sequence), Some(20));
+        drop(reader);
+        second.append(
+            "workspace",
+            Some("pinned-conversation"),
+            "root",
+            ChatDriverEvent::TurnStatus {
+                status: "completed".into(),
+            },
+        )?;
+        assert_eq!(
+            second
+                .store
+                .get()?
+                .earliest_change_position("workspace", "pinned-conversation")?,
+            Some(1),
+            "origin keeps its fixed prefix after the reader advances and closes"
+        );
+        drop(origin);
+        second.append(
+            "workspace",
+            Some("pinned-conversation"),
+            "root",
+            ChatDriverEvent::TurnStatus {
+                status: "completed".into(),
+            },
+        )?;
+        assert!(
+            second
+                .store
+                .get()?
+                .earliest_change_position("workspace", "pinned-conversation")?
+                .is_some_and(|floor| floor > 1),
+            "retention resumes after the final exact owner releases its pin"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cross_log_delete_recreate_same_head_retires_original_reader_and_origin() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let first = ChatEventLog::open(temp.path(), ChatEventRetention::default())?;
+        let second = ChatEventLog::from_database(first.store.get()?.database().clone())?;
+        first.append(
+            "workspace",
+            Some("conversation"),
+            "root",
+            ChatDriverEvent::TurnStatus {
+                status: "running".into(),
+            },
+        )?;
+        let mut reader =
+            first.channel_reader_after("workspace", Some("conversation"), "root", 0)?;
+        let origin = reader.origin()?;
+        let old_generation = origin.0.generation.clone();
+        second.remove_conversation("workspace", "conversation")?;
+        second.append(
+            "workspace",
+            Some("conversation"),
+            "replacement",
+            ChatDriverEvent::TurnStatus {
+                status: "running".into(),
+            },
+        )?;
+        assert_eq!(
+            second
+                .store
+                .get()?
+                .latest_change_position("workspace", "conversation")?,
+            1,
+            "replacement deliberately reproduces the original head for the ABA negative control"
+        );
+        assert_ne!(
+            second
+                .store
+                .get()?
+                .current_generation("workspace", "conversation")?,
+            Some(old_generation.clone())
+        );
+        assert!(matches!(
+            reader.read_batch(),
+            Err(ChatEventLogError::NativeHistoryReadChanged)
+        ));
+        assert!(
+            matches!(
+                first.record_channel_delivery_at(
+                    "workspace",
+                    "conversation",
+                    "root",
+                    crate::channel_delivery::ChannelDeliveryFact::Prepared {
+                        delivery_id: "old-request".into(),
+                        text: "old body".into(),
+                        destination: "peer".into(),
+                        is_hitl: false
+                    },
+                    Some(&origin)
+                ),
+                Err(ChatEventLogError::NativeHistoryReadChanged)
+            ),
+            "an origin from the deleted generation must not write into the replacement"
+        );
+        drop(first);
+        drop(second);
+        let reopened = ChatEventLog::open(temp.path(), ChatEventRetention::default())?;
+        assert_ne!(
+            reopened
+                .store
+                .get()?
+                .current_generation("workspace", "conversation")?,
+            Some(old_generation)
+        );
+        assert_eq!(
+            reopened
+                .store
+                .get()?
+                .latest_change_position("workspace", "conversation")?,
+            1
+        );
+        Ok(())
+    }
+
     #[test]
     fn recovered_snapshot_does_not_chase_new_turns_or_its_own_output() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
@@ -123,6 +360,7 @@ impl ChannelEventReader {
         let authority = guard
             .as_mut()
             .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+        authority.journal.refresh()?;
         if authority.journal.journal_identity() != &self.generation
             || !authority.channel_readers.contains_key(&self.reader_id)
         {
@@ -193,7 +431,12 @@ impl ChatEventLog {
         root: &str,
         after: u64,
     ) -> Result<ChannelEventReader, ChatEventLogError> {
-        let mut reader = self.channel_reader_in(workspace, conversation, root, false)?;
+        let stream = stream_id(workspace, conversation, root)?;
+        let write_gate = self.conversation_write_gate(&stream)?;
+        let _write = write_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut reader = self.channel_reader_in_locked(workspace, conversation, root, false)?;
         {
             let mut guard = lock_cached_stream(&reader.cached);
             let authority = guard
@@ -223,6 +466,20 @@ impl ChatEventLog {
         self.channel_reader_in(workspace, conversation, root, true)
     }
     fn channel_reader_in(
+        &self,
+        workspace: &str,
+        conversation: Option<&str>,
+        root: &str,
+        create: bool,
+    ) -> Result<ChannelEventReader, ChatEventLogError> {
+        let stream = stream_id(workspace, conversation, root)?;
+        let write_gate = self.conversation_write_gate(&stream)?;
+        let _write = write_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.channel_reader_in_locked(workspace, conversation, root, create)
+    }
+    fn channel_reader_in_locked(
         &self,
         workspace: &str,
         conversation: Option<&str>,
@@ -262,6 +519,7 @@ struct ChannelOriginPin {
     cached: CachedStreamJournal,
     stream: String,
     root: String,
+    #[cfg(feature = "channels")]
     after: u64,
     generation: JournalIdentity,
     id: String,
@@ -276,6 +534,7 @@ impl Drop for ChannelOriginPin {
     }
 }
 impl ChannelEventOrigin {
+    #[cfg(feature = "channels")]
     pub(crate) fn snapshot_reader(&self) -> Result<ChannelEventReader, ChatEventLogError> {
         let through = {
             let guard = lock_cached_stream(&self.0.cached);
@@ -288,6 +547,15 @@ impl ChannelEventOrigin {
         self.reader_through(through)
     }
     fn validate(&self, authority: &StreamAuthority) -> Result<(), ChatEventLogError> {
+        if authority
+            .journal
+            .store
+            .current_generation(&authority.workspace_id, &authority.conversation_id)?
+            .as_ref()
+            != Some(&self.0.generation)
+        {
+            return Err(ChatEventLogError::NativeHistoryReadChanged);
+        }
         if authority.journal.journal_identity() != &self.0.generation
             || !authority.channel_readers.contains_key(&self.0.id)
         {
@@ -295,6 +563,7 @@ impl ChannelEventOrigin {
         }
         Ok(())
     }
+    #[cfg(feature = "channels")]
     pub(crate) fn reader_through(
         &self,
         through: u64,
@@ -337,6 +606,7 @@ impl ChannelEventReader {
             cached: self.cached.clone(),
             stream: self.stream.clone(),
             root: self.root.clone(),
+            #[cfg(feature = "channels")]
             after: self.after,
             generation: self.generation.clone(),
             id,
@@ -345,6 +615,7 @@ impl ChannelEventReader {
 }
 
 /// Share the original process-wide blocking IO admission; no unbounded blocking queue.
+#[cfg(feature = "channels")]
 pub(crate) async fn channel_io<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
@@ -361,6 +632,7 @@ pub(crate) async fn channel_io<T: Send + 'static>(
     .map_err(|error| error.to_string())
 }
 
+#[cfg(feature = "channels")]
 pub(crate) fn channel_body_key(
     event: &echo_agent::agent::EventEnvelope,
     block: &echo_agent::agent::AssistantMessageBlock,
@@ -373,6 +645,7 @@ pub(crate) fn channel_body_key(
         &block.block_id,
     ))
 }
+#[cfg(feature = "channels")]
 #[derive(Clone)]
 pub(crate) struct ChannelBodySelection {
     pub key: String,
@@ -380,6 +653,7 @@ pub(crate) struct ChannelBodySelection {
     pub event_id: String,
     pub content_hash: String,
 }
+#[cfg(feature = "channels")]
 impl ChannelEventOrigin {
     pub(crate) async fn public_body(
         &self,

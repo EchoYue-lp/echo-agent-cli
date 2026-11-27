@@ -1,8 +1,21 @@
-// Application-owned ordered event journal for ordinary chat turns.
+// Application-owned ordered chat change log and current chat state.
 //
-// The framework owns physical sequencing, segmentation, integrity, recovery,
-// durability and pruning. EKO owns stream identity, product retention pins and
-// projections for GUI, TUI, CLI, channels and boot recovery.
+// The durable authority is the `echo_agent_chat_*` business table set
+// (`chat_change` for the ordered, bounded change log; `chat_turn`,
+// `chat_control`, `chat_publication` and `chat_usage` for current state).
+// EKO owns stream identity, product retention, and the projections for GUI,
+// TUI, CLI, channels and boot recovery.
+//
+// Design rules enforced here (see
+// `docs/supreme/specs/2026-11-12T1749-SQLite会话存储与输出去重/design.md`
+// §业务表权威与状态恢复):
+//
+// - current state is a row set; recovery reads those rows directly and never
+//   replays the whole change history to rebuild them;
+// - `chat_change` is an append-only, position-ordered read log for bounded
+//   subscription catch-up and history display, not the sole recovery source;
+// - retention is expressed in retained rows per conversation instead of file
+//   segments.
 
 use crate::chat_driver::ChatDriverEvent;
 use crate::conversation_input::{
@@ -13,28 +26,24 @@ use crate::conversation_input::{
 };
 use crate::tool_execution::ToolExecutionRepository;
 use crate::tool_execution_projection::ToolExecutionProjector;
+use crate::tool_execution_projection::{ToolExecutionProjectionError, ToolProjectionOwner};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
-use echo_agent::state::journal::{
-    CheckpointStore, EventJournal, FileCheckpointStore, JournalDurabilityStatus, JournalIdentity,
-    JournalPhysicalCleanupStatus, JournalPruneCommitStatus, JournalRecord,
-    SegmentedFileEventJournal,
-};
-use echo_agent::utils::fs::FileDurability;
+use echo_agent::state::journal::JournalIdentity;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 pub const CHAT_EVENT_SCHEMA_VERSION: u16 = 2;
+/// Product-data generation of the standalone chat database (`open(root, ..)`).
+const CHAT_EVENT_GENERATION: &str = "echo-chat-events";
 const REPLAY_BATCH_SIZE: usize = 4096;
 const MAX_CACHED_STREAMS: usize = 128;
 const PROCESS_CHAT_EVENT_IO_LIMIT: usize = 8;
 static PROCESS_CHAT_EVENT_IO: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(PROCESS_CHAT_EVENT_IO_LIMIT)));
-const MAX_REGISTRY_ENTRIES_BEFORE_PRUNE: usize = MAX_CACHED_STREAMS * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChatEventRetention {
@@ -50,6 +59,26 @@ impl Default for ChatEventRetention {
             max_segments: 8,
             max_replay_events: 4096,
         }
+    }
+}
+
+impl ChatEventRetention {
+    /// Change rows retained per conversation.
+    ///
+    /// The former file policy kept `max_segments` segments of at most
+    /// `segment_rollover_bytes`; the table policy keeps the newest
+    /// `max_segments * max_replay_events` changes, which preserves the same
+    /// "a bounded, replayable tail" contract without inventing a byte budget for
+    /// rows whose encoded size varies.
+    pub(crate) fn retained_change_rows(&self) -> usize {
+        self.max_segments
+            .saturating_mul(self.max_replay_events)
+            .max(1)
+    }
+
+    /// Usage rows retained per conversation (same ordering budget).
+    pub(crate) fn retained_usage_rows(&self) -> usize {
+        self.retained_change_rows()
     }
 }
 
@@ -95,6 +124,19 @@ pub enum ChatEventLogError {
     Corrupt { path: PathBuf, message: String },
     #[error("chat event serialization failed: {0}")]
     Serialization(String),
+    /// A SQLite business-table read/write failed. The chat authority is the
+    /// current-format business row set, so a storage failure must surface as a
+    /// real error instead of being repaired from another authority.
+    #[error("chat business storage failed: {0}")]
+    Storage(String),
+    /// A compare-and-swap write observed another revision. The late writer must
+    /// not overwrite current state.
+    #[error("chat business revision conflict for {identity}: expected {expected}, stored {actual}")]
+    StaleRevision {
+        identity: String,
+        expected: u64,
+        actual: u64,
+    },
     #[error(
         "原生历史发布投影尚未追平原日志: through={through_sequence}, head={latest_sequence}；请续读同一原投影"
     )]
@@ -117,9 +159,15 @@ pub enum ChatEventLogError {
     NativeHistoryGap { retained_floor: u64, key: String },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+impl From<echo_agent::error::ReactError> for ChatEventLogError {
+    fn from(error: echo_agent::error::ReactError) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PersistedChatEvent {
+pub(crate) struct PersistedChatEvent {
     schema_version: u16,
     stream_id: String,
     workspace_id: String,
@@ -131,9 +179,7 @@ struct PersistedChatEvent {
     payload: ChatDriverEvent,
 }
 
-type StreamJournal = SegmentedFileEventJournal<PersistedChatEvent>;
-
-// 同一journal owner下的耐久派生投影；只复制原记录，不写新的publication/执行终态。
+// 同一chat scope下的耐久派生投影；只复制原记录，不写新的publication/执行终态。
 // 每个key只保唯一事实及歧义见证，避免把原Token/工具噪声或整条历史装成一个快照。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,7 +194,7 @@ struct NativePublicationAnchor {
 struct NativePublicationCoverage {
     // 兼容已有被裁日志：缺失的旧前缀不能因新增投影被误称已恢复。
     first_observed_sequence: u64,
-    /// 与原发布投影共享 journal owner/barrier；旧覆盖不证明旧 usage 已聚合。
+    /// 保留原wire字段：usage 已改为 `chat_usage` 当前行聚合，不再由该覆盖推进。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     usage: Option<ConversationUsageProjection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,9 +217,16 @@ type StartedCommandCellWatchDelivery = (
     crate::tasks::task_runtime::command_cells::CommandCellWatchAcknowledgement,
 );
 
+/// Process-local fold of the original control facts for one conversation.
+///
+/// Nothing here is authoritative: every entry is also a current
+/// `echo_agent_chat_control` row, and recovery rebuilds this fold from those rows
+/// (never by replaying the change history).
 #[derive(Debug, Default)]
 struct RetentionPins {
     cursor: u64,
+    /// Revisions observed with the current-state snapshot, never replaced at commit time.
+    control_revisions: HashMap<String, u64>,
     channel_deliveries: BTreeMap<String, crate::channel_delivery::ChannelDeliveryState>,
     pending_command_cell_watches: HashMap<String, u64>,
     started_command_cell_watches: HashMap<
@@ -188,8 +241,6 @@ struct RetentionPins {
     queue_order: Vec<String>,
     queue_revision: u64,
     command_cell_watch_facts: HashMap<String, u64>,
-    // A control stream is tiny, but its full lifecycle must survive provider replay.
-    weixin_control_first: Option<u64>,
     earliest: Option<u64>,
     #[cfg(test)]
     recovered_records: usize,
@@ -205,23 +256,32 @@ struct FoldedConversationInput {
     ever_claimed: bool,
 }
 
-#[derive(Debug)]
 struct StreamAuthority {
     expected_stream_id: String,
-    retention: ChatEventRetention,
-    journal: StreamJournal,
+    workspace_id: String,
+    conversation_id: String,
+    /// Bounded read/append view of the `chat_change` rows of this conversation.
+    journal: ChatChangeAuthority,
     pins: RetentionPins,
-    barrier_pending: bool,
-    /// 活跃读取位置只约束原 journal 的裁剪；不保存另一份事件或发送结果。
-    channel_readers: HashMap<String, u64>,
+    /// 活跃读取位置只约束原journal的裁剪；不保存另一份事件或发送结果。
+    #[cfg(any(test, feature = "channels"))]
+    channel_readers: Arc<SharedChannelReaderPins>,
     #[cfg(any(test, feature = "channels"))]
     weixin_control_active: bool,
 }
 
+impl std::fmt::Debug for StreamAuthority {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StreamAuthority")
+            .field("stream_id", &self.expected_stream_id)
+            .field("head", &self.journal.last_sequence())
+            .finish_non_exhaustive()
+    }
+}
+
 type StreamAuthorityCell = Mutex<Option<StreamAuthority>>;
 type CachedStreamJournal = Arc<StreamAuthorityCell>;
-type StreamAuthorityRegistry = HashMap<PathBuf, Weak<StreamAuthorityCell>>;
-
 // 当前调用局部的读游标，持有原缓存槽；不注册新owner/store/后台循环。
 #[derive(Clone)]
 struct NativeHistoryReadCursor {
@@ -263,21 +323,46 @@ pub struct ProjectedEventLiveDelivery {
     pub all_succeeded: bool,
 }
 
-fn stream_authority_registry() -> &'static Mutex<StreamAuthorityRegistry> {
-    static REGISTRY: OnceLock<Mutex<StreamAuthorityRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+/// Durability handle of the chat business store.
+///
+/// Construction normally succeeds; the fallback state exists so a composition
+/// root that cannot open any database still gets a log whose operations report
+/// the storage failure instead of the process panicking.
+#[derive(Clone)]
+enum ChatStoreHandle {
+    Ready(ChatEventStore),
+    Unavailable(String),
+}
+
+impl std::fmt::Debug for ChatStoreHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready(store) => formatter.debug_tuple("Ready").field(store).finish(),
+            Self::Unavailable(error) => formatter.debug_tuple("Unavailable").field(error).finish(),
+        }
+    }
+}
+
+impl ChatStoreHandle {
+    fn get(&self) -> Result<&ChatEventStore, ChatEventLogError> {
+        match self {
+            Self::Ready(store) => Ok(store),
+            Self::Unavailable(error) => Err(ChatEventLogError::Storage(error.clone())),
+        }
+    }
 }
 
 pub struct ChatEventLog {
-    root: PathBuf,
+    /// SQLite business-table authority (`echo_agent_chat_*`).
+    store: ChatStoreHandle,
+    // Shared cache cells must never retain a single request's temporary I/O guard.
+    cache_store: ChatStoreHandle,
     retention: ChatEventRetention,
-    streams: DashMap<String, CachedStreamJournal>,
-    stream_access: Mutex<VecDeque<String>>,
-    live_sinks: Mutex<LiveChatSinkRegistry>,
+    streams: Arc<DashMap<String, CachedStreamJournal>>,
+    stream_access: Arc<Mutex<VecDeque<String>>>,
+    live_sinks: Arc<Mutex<LiveChatSinkRegistry>>,
     #[cfg(test)]
-    native_history_read_test_barrier: Mutex<Option<Arc<NativeHistoryReadTestBarrier>>>,
-    #[cfg(test)]
-    deletion_pause: Option<Arc<(std::sync::Barrier, std::sync::Barrier)>>,
+    native_history_read_test_barrier: Arc<Mutex<Option<Arc<NativeHistoryReadTestBarrier>>>>,
     #[cfg(test)]
     orphan_recovery_pause: Option<Arc<(std::sync::Barrier, std::sync::Barrier)>>,
 }
@@ -286,9 +371,8 @@ impl std::fmt::Debug for ChatEventLog {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ChatEventLog")
-            .field("root", &self.root)
+            .field("store", &self.store)
             .field("retention", &self.retention)
-            .field("streams", &self.streams)
             .finish_non_exhaustive()
     }
 }
@@ -315,9 +399,18 @@ pub struct JournaledChatSink {
     log: Arc<ChatEventLog>,
     tool_execution_projector: Arc<ToolExecutionProjector>,
     surface: ChatSurface,
+    producer: JournaledChatProducer,
+    // Retain the original typed producer binding; never recover services from
+    // its opaque lifetime receipt or a later workspace selection.
+    projection_owner: Option<ToolProjectionOwner>,
+}
+
+#[derive(Clone)]
+struct JournaledChatProducer {
     workspace_id: String,
     conversation_id: Option<String>,
     turn_id: String,
+    generation: Result<JournalIdentity, String>,
 }
 
 impl JournaledChatSink {
@@ -329,6 +422,33 @@ impl JournaledChatSink {
                 echo_agent::error::AgentFailure::message(code, error.to_string())
             });
     }
+    fn forward_committed_event(&self, envelope: ChatEventEnvelope) -> bool {
+        // Tool detail is a secondary observation of an already-saved execution.
+        // Only rejection of the original chat stream closes that stream.
+        match self.tool_execution_projector.project_envelope(&envelope) {
+            Ok(updates) => {
+                for update in &updates {
+                    if !self.inner.on_tool_execution_projection(update) {
+                        tracing::warn!(
+                            surface = ?self.surface,
+                            event_id = %envelope.event_id,
+                            "failed to deliver saved tool execution detail"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    surface = ?self.surface,
+                    event_id = %envelope.event_id,
+                    "failed to read saved tool execution detail"
+                );
+            }
+        }
+        self.inner.on_journaled_event(envelope)
+    }
+
     fn wrap(
         inner: Arc<dyn crate::chat_driver::ChatSink>,
         log: Arc<ChatEventLog>,
@@ -338,15 +458,42 @@ impl JournaledChatSink {
         conversation_id: Option<String>,
         turn_id: impl Into<String>,
     ) -> Arc<dyn crate::chat_driver::ChatSink> {
+        let workspace_id = workspace_id.into();
+        let turn_id = turn_id.into();
+        let generation = log
+            .bind_stream_generation(&workspace_id, conversation_id.as_deref(), &turn_id)
+            .map_err(|error| error.to_string());
+        Self::wrap_bound(
+            inner,
+            log,
+            tool_execution_projector,
+            surface,
+            JournaledChatProducer {
+                workspace_id,
+                conversation_id,
+                turn_id,
+                generation,
+            },
+            None,
+        )
+    }
+
+    fn wrap_bound(
+        inner: Arc<dyn crate::chat_driver::ChatSink>,
+        log: Arc<ChatEventLog>,
+        tool_execution_projector: Arc<ToolExecutionProjector>,
+        surface: ChatSurface,
+        producer: JournaledChatProducer,
+        projection_owner: Option<ToolProjectionOwner>,
+    ) -> Arc<dyn crate::chat_driver::ChatSink> {
         Arc::new(Self {
             failure: std::sync::Mutex::new(None),
             inner,
             log,
             tool_execution_projector,
             surface,
-            workspace_id: workspace_id.into(),
-            conversation_id,
-            turn_id: turn_id.into(),
+            producer,
+            projection_owner,
         })
     }
 }
@@ -378,6 +525,51 @@ pub fn bind_surface_chat_sink(
         conversation_id,
         turn_id,
     )
+}
+
+/// Capture the already-admitted host's sole canonical tool projector.
+/// Root Goal source pins are produced after the same original tool result is
+/// committed, before its canonical envelope is published to the surface.
+pub fn bind_scoped_surface_chat_sink(
+    surface: ChatSurface,
+    inner: Arc<dyn crate::chat_driver::ChatSink>,
+    runtime: &crate::state::ScopedChatRuntime,
+    conversation_id: Option<String>,
+    turn_id: impl Into<String>,
+) -> Result<Arc<dyn crate::chat_driver::ChatSink>, ToolExecutionProjectionError> {
+    let owner = ToolProjectionOwner::capture(runtime)?;
+    let workspace_id = runtime.execution_scope().workspace_id().to_owned();
+    let turn_id = turn_id.into();
+    let generation = owner
+        .chat_events
+        .bind_stream_generation(&workspace_id, conversation_id.as_deref(), &turn_id)
+        .map_err(|error| ToolExecutionProjectionError::InvalidPayload {
+            event: "tool_projection_owner",
+            message: error.to_string(),
+        })?;
+    owner.chat_events.register_live_sink(
+        surface,
+        &inner,
+        &workspace_id,
+        conversation_id.as_deref(),
+        &turn_id,
+    );
+    Ok(JournaledChatSink::wrap_bound(
+        inner,
+        owner.chat_events.clone(),
+        Arc::new(ToolExecutionProjector::new(
+            owner.repository.clone(),
+            owner.task_runtime.clone(),
+        )),
+        surface,
+        JournaledChatProducer {
+            workspace_id,
+            conversation_id,
+            turn_id,
+            generation: Ok(generation),
+        },
+        Some(owner),
+    ))
 }
 
 impl ChatEventLog {
@@ -553,6 +745,13 @@ pub fn bind_boot_recovery_chat_sink(
 }
 
 impl crate::chat_driver::ChatSink for JournaledChatSink {
+    fn preview_sink(
+        &self,
+        identity: &echo_agent::agent::EventIdentity,
+    ) -> Option<echo_agent::agent::AssistantPreviewSink> {
+        self.inner.preview_sink(identity)
+    }
+
     fn rejection_failure(&self) -> Option<echo_agent::error::AgentFailure> {
         self.failure
             .lock()
@@ -561,31 +760,67 @@ impl crate::chat_driver::ChatSink for JournaledChatSink {
             .or_else(|| self.inner.rejection_failure())
     }
     fn on_event(&self, event: ChatDriverEvent) -> bool {
-        match self.log.append(
-            &self.workspace_id,
-            self.conversation_id.as_deref(),
-            &self.turn_id,
-            event,
+        if matches!(
+            &event,
+            ChatDriverEvent::InputLifecycle(_)
+                | ChatDriverEvent::WeixinControlDelivery(_)
+                | ChatDriverEvent::ChannelDelivery(_)
         ) {
-            Ok(envelope) => match self.tool_execution_projector.project_envelope(&envelope) {
-                Ok(updates) => {
-                    for update in &updates {
-                        if !self.inner.on_tool_execution_projection(update) {
-                            tracing::error!(surface = ?self.surface, "failed to deliver persisted tool-execution projection; closing surface stream");
-                            return false;
-                        }
-                    }
-                    self.inner.on_journaled_event(envelope)
-                }
-                Err(error) => {
-                    self.reject_durable("tool_projection", &error);
-                    tracing::error!(%error, surface = ?self.surface, "failed to project journaled tool execution; closing surface stream");
-                    false
-                }
-            },
+            self.reject_durable(
+                "chat_event_storage",
+                "durable control writes must use their original owner",
+            );
+            return false;
+        }
+        let generation = match &self.producer.generation {
+            Ok(generation) => generation,
+            Err(error) => {
+                self.reject_durable("chat_event_storage", error);
+                return false;
+            }
+        };
+        match self.log.append_internal(
+            &self.producer.workspace_id,
+            self.producer.conversation_id.as_deref(),
+            &self.producer.turn_id,
+            event,
+            Some(generation),
+        ) {
+            Ok(envelope) => self.forward_committed_event(envelope),
             Err(error) => {
                 self.reject_durable("chat_event_storage", &error);
                 tracing::error!(%error, surface = ?self.surface, "failed to persist chat event; closing surface stream");
+                false
+            }
+        }
+    }
+
+    fn on_events(&self, events: Vec<ChatDriverEvent>) -> bool {
+        // Keep semantic boundaries on their original owner. A stream session
+        // sends only ordinary observations here; direct callers retain ordered
+        // single-event behaviour for mixed groups.
+        if !events.iter().all(is_batchable_stream_event) {
+            return events.into_iter().all(|event| self.on_event(event));
+        }
+        let generation = match &self.producer.generation {
+            Ok(generation) => generation,
+            Err(error) => {
+                self.reject_durable("chat_event_storage", error);
+                return false;
+            }
+        };
+        match self.log.append_stream_batch(
+            &self.producer.workspace_id,
+            self.producer.conversation_id.as_deref(),
+            &self.producer.turn_id,
+            generation,
+            events,
+        ) {
+            Ok(envelopes) => envelopes
+                .into_iter()
+                .all(|envelope| self.forward_committed_event(envelope)),
+            Err(error) => {
+                self.reject_durable("chat_event_storage", error);
                 false
             }
         }
@@ -604,31 +839,129 @@ impl crate::chat_driver::ChatSink for JournaledChatSink {
             self.log.register_live_sink(
                 self.surface,
                 &inner,
-                &self.workspace_id,
-                self.conversation_id.as_deref(),
-                &self.turn_id,
+                &self.producer.workspace_id,
+                self.producer.conversation_id.as_deref(),
+                &self.producer.turn_id,
             );
-            Self::wrap(
+            Self::wrap_bound(
                 inner,
                 self.log.clone(),
                 self.tool_execution_projector.clone(),
                 self.surface,
-                self.workspace_id.clone(),
-                self.conversation_id.clone(),
-                self.turn_id.clone(),
+                self.producer.clone(),
+                self.projection_owner.clone(),
             )
         })
     }
 
     fn deferred_continuation_sink(&self) -> Option<Arc<dyn crate::chat_driver::ChatSink>> {
-        Some(Self::wrap(
+        Some(Self::wrap_bound(
             Arc::new(JournalOnlySink),
             self.log.clone(),
             self.tool_execution_projector.clone(),
             self.surface,
-            self.workspace_id.clone(),
-            self.conversation_id.clone(),
-            self.turn_id.clone(),
+            self.producer.clone(),
+            self.projection_owner.clone(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod preview_forwarding_tests {
+    use super::*;
+    use crate::chat_driver::ChatSink;
+    use echo_agent::agent::{AssistantPreviewEvent, AssistantPreviewRequest, AssistantPreviewSink};
+
+    #[test]
+    fn journaled_preview_is_owned_and_never_uses_durable_or_deferred_paths() -> anyhow::Result<()> {
+        struct PreviewSurface {
+            callback: AssistantPreviewSink,
+            identities: Arc<Mutex<Vec<echo_agent::agent::EventIdentity>>>,
+        }
+
+        impl ChatSink for PreviewSurface {
+            fn on_event(&self, _event: ChatDriverEvent) -> bool {
+                panic!("preview must not enter the durable event path")
+            }
+
+            fn preview_sink(
+                &self,
+                identity: &echo_agent::agent::EventIdentity,
+            ) -> Option<AssistantPreviewSink> {
+                self.identities.lock().unwrap().push(identity.clone());
+                Some(self.callback.clone())
+            }
+        }
+
+        let temporary = tempfile::tempdir()?;
+        let blocked_tool_root = temporary.path().join("not-a-directory");
+        std::fs::write(&blocked_tool_root, b"no database can be opened here")?;
+        let repository = Arc::new(ToolExecutionRepository::without_initialization(
+            blocked_tool_root,
+        ));
+        assert!(repository.database_id().is_err());
+        let repository_weak = Arc::downgrade(&repository);
+        let log = Arc::new(ChatEventLog::unavailable(ChatEventLogError::Storage(
+            "preview has no SQL authority".into(),
+        )));
+        let log_weak = Arc::downgrade(&log);
+        let identities = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let captured = observed.clone();
+        let callback: AssistantPreviewSink = Arc::new(move |event| {
+            captured.lock().unwrap().push(event);
+        });
+        let sink = JournaledChatSink::wrap_bound(
+            Arc::new(PreviewSurface {
+                callback: callback.clone(),
+                identities: identities.clone(),
+            }),
+            log,
+            Arc::new(ToolExecutionProjector::new(repository, None)),
+            ChatSurface::Gui,
+            JournaledChatProducer {
+                workspace_id: "workspace".into(),
+                conversation_id: Some("conversation".into()),
+                turn_id: "root".into(),
+                generation: Err("preview has no canonical generation".into()),
+            },
+            None,
+        );
+        let identity = echo_agent::agent::EventIdentity::for_chat(
+            Some("conversation".into()),
+            "turn",
+            "root",
+            None,
+        )?;
+        let forwarded = sink
+            .preview_sink(&identity)
+            .ok_or_else(|| anyhow::anyhow!("live preview callback was not forwarded"))?;
+        assert!(Arc::ptr_eq(&callback, &forwarded));
+        assert_eq!(*identities.lock().unwrap(), vec![identity.clone()]);
+        assert!(sink.rejection_failure().is_none());
+        let deferred = sink
+            .deferred_continuation_sink()
+            .ok_or_else(|| anyhow::anyhow!("durable deferred sink was not retained"))?;
+        assert!(deferred.preview_sink(&identity).is_none());
+        assert!(JournalOnlySink.preview_sink(&identity).is_none());
+        drop(deferred);
+        drop(sink);
+        drop(callback);
+        assert!(log_weak.upgrade().is_none());
+        assert!(repository_weak.upgrade().is_none());
+
+        let event = AssistantPreviewEvent::Text {
+            request: AssistantPreviewRequest {
+                request_id: "model-request".into(),
+                request_index: 1,
+            },
+            source_request_id: "provider-request".into(),
+            block_id: "plaintext-block".into(),
+            piece_index: 0,
+            delta: "临时正文🙂".into(),
+        };
+        forwarded(event.clone());
+        assert_eq!(*observed.lock().unwrap(), vec![event]);
+        Ok(())
     }
 }

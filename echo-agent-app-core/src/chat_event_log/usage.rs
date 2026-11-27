@@ -148,7 +148,7 @@ fn usage_fact(event: &ChatEventEnvelope) -> Result<Option<UsageFact>, ChatEventL
                 .as_ref()
                 .and_then(|source| source.execution_id.clone())
                 .filter(|id| !id.trim().is_empty())
-                .or_else(|| exec.subagent_run_id.clone());
+                .or_else(|| exec.execution_id.clone());
             let root = source
                 .as_ref()
                 .and_then(|source| source.root_turn_id.clone())
@@ -159,7 +159,7 @@ fn usage_fact(event: &ChatEventEnvelope) -> Result<Option<UsageFact>, ChatEventL
                 .unwrap_or_else(|| event.turn_id.clone());
             (
                 usage,
-                exec.scope == ExecEventScope::Run && exec.task_id.is_none(),
+                exec.scope == ExecEventScope::Run,
                 id.to_string(),
                 execution,
                 root,
@@ -294,14 +294,11 @@ fn usage_anchor_keys(event: &ChatEventEnvelope) -> Result<Vec<String>, ChatEvent
 }
 
 fn usage_anchor_seen(
-    authority: &StreamAuthority,
+    authority: &dyn NativeProjectionAuthority,
     key: &str,
     through: u64,
 ) -> Result<Option<ChatEventEnvelope>, ChatEventLogError> {
-    let checkpoint = native_history_checkpoint::<NativePublicationAnchor>(authority, key);
-    let loaded = checkpoint
-        .load()
-        .map_err(|error| journal_error(authority.journal.directory(), error))?;
+    let loaded = authority.load_anchor(key)?;
     if let Some(frame) = loaded {
         validate_native_anchor(authority, key, &frame)?;
         return Ok(frame
@@ -358,7 +355,7 @@ impl UsageTotals {
 }
 
 fn fold_usage_event(
-    authority: &StreamAuthority,
+    authority: &dyn NativeProjectionAuthority,
     state: &mut ConversationUsageProjection,
     event: &ChatEventEnvelope,
 ) -> Result<(), ChatEventLogError> {
@@ -456,61 +453,314 @@ fn fold_usage_event(
     Ok(())
 }
 
+/// Kind of one `chat_usage` row.
+///
+/// A current row set cannot express "a call started but has no report yet" or
+/// "the last prompt size was invalidated by compression" through token facts
+/// alone, so those two states are stored as their own rows and folded back by
+/// `conversation_usage` in commit order - never by replaying the change log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UsageFactKind {
+    /// A provider call report (the original uploaded usage).
+    #[default]
+    Call,
+    /// A main-turn provider call has started (`Waiting` execution status).
+    CallStarted,
+    /// The main context was compressed: the last prompt size is no longer current.
+    ContextInvalidated,
+    /// One conversation turn was admitted (the old `usage-turn` anchor).
+    TurnAdmitted,
+}
+
+/// One stored usage fact: the original observation plus whether it belongs to
+/// the main turn or to a subagent execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedUsageFact {
+    usage: ObservedUsage,
+    main: bool,
+    #[serde(default)]
+    kind: UsageFactKind,
+}
+
+/// Stable row key of the "main call started" fact of one requested call.
+fn pending_call_attempt_key(call: &str) -> String {
+    format!("pending:{call}")
+}
+
+/// The requested call id of a `Waiting` main-turn execution status.
+fn pending_call_id(event: &ChatEventEnvelope) -> Option<String> {
+    let ChatDriverEvent::Agent(agent) = &event.payload else {
+        return None;
+    };
+    let echo_agent::agent::AgentEvent::ExecutionStatus(status) = &agent.payload else {
+        return None;
+    };
+    if status.adapter_generated
+        || status.status != echo_agent::agent::ExecutionStatusKind::Waiting
+        || !agent
+            .execution_id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == status.execution_id)
+        || event.turn_id != event.root_turn_id
+        || event.message_id != event.root_turn_id
+    {
+        return None;
+    }
+    status
+        .request_id
+        .as_ref()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn context_invalidated(event: &ChatEventEnvelope) -> bool {
+    match &event.payload {
+        ChatDriverEvent::ContextCompressed { .. } => true,
+        ChatDriverEvent::Agent(agent) => {
+            matches!(
+                agent.payload,
+                echo_agent::agent::AgentEvent::ContextCompressed { .. }
+            ) && event.turn_id == event.root_turn_id
+                && event.message_id == event.root_turn_id
+        }
+        _ => false,
+    }
+}
+
+/// Usage row committed together with the change that reported it.
+///
+/// The row id is the stable attempt key scoped to the change position, so a
+/// provider that transports the same fact twice keeps both rows and a changed
+/// payload stays observable as a conflict instead of overwriting the first one.
+fn usage_commit_for_event(envelope: &ChatEventEnvelope) -> Vec<ChatUsageFact> {
+    let mut facts = Vec::new();
+    if context_invalidated(envelope) {
+        facts.push(ChatUsageFact {
+            attempt_key: "context-invalidated".to_string(),
+            payload: serde_json::to_value(PersistedUsageFact {
+                usage: ObservedUsage {
+                    model: String::new(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cached_prompt_tokens: 0,
+                    cache_creation_prompt_tokens: 0,
+                    usage_reported: false,
+                    observation: None,
+                },
+                main: true,
+                kind: UsageFactKind::ContextInvalidated,
+            })
+            .unwrap_or(serde_json::Value::Null),
+        });
+    }
+    if let Some(call) = pending_call_id(envelope) {
+        facts.push(ChatUsageFact {
+            attempt_key: pending_call_attempt_key(&call),
+            payload: serde_json::to_value(PersistedUsageFact {
+                usage: ObservedUsage {
+                    model: String::new(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cached_prompt_tokens: 0,
+                    cache_creation_prompt_tokens: 0,
+                    usage_reported: false,
+                    observation: None,
+                },
+                main: true,
+                kind: UsageFactKind::CallStarted,
+            })
+            .unwrap_or(serde_json::Value::Null),
+        });
+    }
+    if let Some(key) = usage_turn_key(envelope).ok().flatten() {
+        facts.push(ChatUsageFact {
+            attempt_key: format!("turn:{key}"),
+            payload: serde_json::to_value(PersistedUsageFact {
+                usage: ObservedUsage {
+                    model: String::new(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cached_prompt_tokens: 0,
+                    cache_creation_prompt_tokens: 0,
+                    usage_reported: false,
+                    observation: None,
+                },
+                main: true,
+                kind: UsageFactKind::TurnAdmitted,
+            })
+            .unwrap_or(serde_json::Value::Null),
+        });
+    }
+    if let Some(fact) = usage_fact(envelope).ok().flatten()
+        && let Ok(payload) = serde_json::to_value(PersistedUsageFact {
+            usage: fact.usage,
+            main: fact.main,
+            kind: UsageFactKind::Call,
+        })
+    {
+        facts.push(ChatUsageFact {
+            attempt_key: fact.attempt_key,
+            payload,
+        });
+    }
+    facts
+}
+
 impl ChatEventLog {
-    /// 一次固定 batch；调用者看到 Pending 后续读，不把尾窗冒充累计。
+    /// Current usage of one conversation, aggregated from the business rows.
+    ///
+    /// `chat_usage` rows carry the original provider observation (written in the
+    /// same transaction as the change that reported it) and `chat_turn` rows
+    /// supply the turn identity. Nothing is replayed: the totals are a query over
+    /// the current row set.
     pub fn conversation_usage(
         &self,
         workspace: &str,
         conversation: &str,
     ) -> Result<ConversationUsageSnapshot, ChatEventLogError> {
-        let stream = stream_id(workspace, Some(conversation), conversation)?;
+        let store = self.store.get()?;
+        let turns = store.turn_ids_for_conversation(workspace, conversation)?;
+        let usage_rows = store.usage_rows_for_conversation(workspace, conversation)?;
+        let latest_sequence = store.latest_change_position(workspace, conversation)?;
+        let first_observed_sequence = store.earliest_change_position(workspace, conversation)?;
+        // An identity is only published for a conversation that really exists in
+        // the current rows. A fork target with no change row and no turn row has no
+        // journal, so `None` stays the honest "absent" answer for its consumers.
+        let exists = latest_sequence > 0 || !turns.is_empty();
         let mut result = ConversationUsageSnapshot {
             workspace_id: workspace.into(),
             conversation_id: conversation.into(),
-            journal_identity: None,
-            through_sequence: 0,
-            latest_sequence: 0,
-            first_observed_sequence: None,
-            prefix_complete: false,
+            journal_identity: if exists {
+                store.current_generation(workspace, conversation)?
+            } else {
+                None
+            },
+            through_sequence: latest_sequence,
+            latest_sequence,
+            first_observed_sequence,
+            prefix_complete: first_observed_sequence.is_some_and(|first| first == 1),
+            // Filled in below from the admitted-turn rows: a turn row also exists
+            // for trace/subagent roots, so counting rows would inflate it.
             turns: 0,
-            turns_known: false,
+            turns_known: true,
             main: UsageTotals::default(),
             subagent: UsageTotals::default(),
             models: BTreeMap::new(),
             auxiliary_coverage: "unobserved".into(),
         };
-        let Some(cached) = self.stream_journal(&stream, false)? else {
-            return Ok(result);
-        };
-        let mut guard = lock_cached_stream(&cached);
-        let Some(authority) = guard.as_mut() else {
-            return Ok(result);
-        };
-        let (through, head) = advance_native_publication_projection(authority)?;
-        if through < head {
-            return Err(ChatEventLogError::NativeHistoryPending {
-                through_sequence: through,
-                latest_sequence: head,
-            });
+        let turn_ids = turns.iter().map(String::as_str).collect::<HashSet<_>>();
+        // Rows are folded in commit order (the write appends `@{position}` to every
+        // row id), so "started, then reported" and "reported, then compressed"
+        // keep their real order without reading the change log.
+        let mut usage_rows = usage_rows;
+        usage_rows.sort_by_key(|(turn_id, usage)| {
+            let position = usage
+                .usage_id
+                .rsplit_once('@')
+                .and_then(|(_, position)| position.parse::<u64>().ok())
+                .unwrap_or(0);
+            (position, turn_id.clone())
+        });
+        let mut first_fact: BTreeMap<String, PersistedUsageFact> = BTreeMap::new();
+        let mut seen_calls: HashSet<String> = HashSet::new();
+        let mut started_calls: HashSet<String> = HashSet::new();
+        let mut reported_started: HashSet<String> = HashSet::new();
+        let mut admitted_turns: HashSet<String> = HashSet::new();
+        for (turn_id, usage) in usage_rows {
+            let attempt_key = usage
+                .usage_id
+                .rsplit_once('@')
+                .map(|(key, _)| key.to_string())
+                .unwrap_or_else(|| usage.usage_id.clone());
+            let Ok(fact) = serde_json::from_value::<PersistedUsageFact>(usage.payload) else {
+                continue;
+            };
+            match fact.kind {
+                UsageFactKind::ContextInvalidated => {
+                    // The last sent prompt size no longer describes the current
+                    // context; already incurred cost stays counted.
+                    result.main.latest_input_tokens = None;
+                    continue;
+                }
+                UsageFactKind::TurnAdmitted => {
+                    admitted_turns.insert(attempt_key);
+                    continue;
+                }
+                UsageFactKind::CallStarted => {
+                    let call = attempt_key
+                        .strip_prefix("pending:")
+                        .unwrap_or(&attempt_key)
+                        .to_string();
+                    if started_calls.insert(call.clone()) && !seen_calls.contains(&call) {
+                        result.main.steps = result.main.steps.saturating_add(1);
+                    }
+                    continue;
+                }
+                UsageFactKind::Call => {}
+            }
+            // One provider call is identified by the reported call id; a start fact
+            // carries the requested id, so a later report consumes its pending slot.
+            let reported_call = fact
+                .usage
+                .observation
+                .as_ref()
+                .map(|observation| observation.call_id.trim().to_string())
+                .filter(|call_id| !call_id.is_empty());
+            let call_key = reported_call.clone().unwrap_or_else(|| attempt_key.clone());
+            let first_for_call = seen_calls.insert(call_key.clone());
+            let started = reported_call
+                .as_ref()
+                .is_some_and(|call_id| started_calls.contains(call_id));
+            if first_for_call && started {
+                reported_started.insert(call_key.clone());
+            }
+            if fact.main && !turn_ids.contains(turn_id.as_str()) {
+                result.turns_known = false;
+            }
+            match first_fact.get(&attempt_key) {
+                None => {
+                    first_fact.insert(attempt_key, fact.clone());
+                }
+                Some(previous)
+                    if serde_json::to_value(&previous.usage).ok()
+                        != serde_json::to_value(&fact.usage).ok() =>
+                {
+                    let totals = if fact.main {
+                        &mut result.main
+                    } else {
+                        &mut result.subagent
+                    };
+                    totals.conflicts = totals.conflicts.saturating_add(1);
+                    continue;
+                }
+                Some(_) => continue,
+            }
+            let identified = fact.usage.observation.is_some();
+            let new_step = first_for_call && !started;
+            let totals = if fact.main {
+                &mut result.main
+            } else {
+                &mut result.subagent
+            };
+            totals.record(&fact.usage, new_step, identified);
+            if fact.main {
+                result
+                    .models
+                    .entry(fact.usage.model.clone())
+                    .or_default()
+                    .record(&fact.usage, new_step, identified);
+            }
         }
-        let frame = native_history_checkpoint::<NativePublicationCoverage>(authority, "coverage")
-            .load()
-            .map_err(|error| journal_error(authority.journal.directory(), error))?;
-        if let Some(frame) = frame
-            && let Some(usage) = frame.state.usage
-        {
-            result.journal_identity = Some(frame.journal_identity);
-            result.through_sequence = usage.through_sequence;
-            result.latest_sequence = head;
-            result.first_observed_sequence = Some(usage.first_observed_sequence);
-            result.prefix_complete =
-                usage.first_observed_sequence == 1 && usage.through_sequence == head;
-            result.turns = usage.turns;
-            result.turns_known = usage.turns_known;
-            result.main = usage.main;
-            result.subagent = usage.subagent;
-            result.models = usage.models;
-        }
+        result.main.pending_calls =
+            u64::try_from(started_calls.len().saturating_sub(reported_started.len()))
+                .unwrap_or(u64::MAX);
+        result.turns = u64::try_from(admitted_turns.len()).unwrap_or(u64::MAX);
+        result.auxiliary_coverage = if result.prefix_complete {
+            "complete".to_string()
+        } else {
+            "pruned-prefix".to_string()
+        };
         Ok(result)
     }
 

@@ -1,5 +1,126 @@
 impl ChatEventLog {
-    #[cfg(test)]
+    /// Read one original input's current receipt without enumerating a provider
+    /// inventory or materialising a stream/cache. Missing means this exact
+    /// indexed row is absent; a malformed current row is never treated as new.
+    pub(crate) async fn channel_input_by_id(
+        self: &Arc<Self>,
+        address: &ConversationInputAddress,
+        input_id: &str,
+    ) -> Result<Option<ConversationInputProjection>, ChatEventLogError> {
+        if address.workspace_id.trim().is_empty()
+            || address.conversation_id.trim().is_empty()
+            || input_id.trim().is_empty()
+        {
+            return Err(ChatEventLogError::InvalidIdentity(
+                "current input lookup requires its complete original address and id".into(),
+            ));
+        }
+        let log = self.clone();
+        let address = address.clone();
+        let input_id = input_id.to_string();
+        channel_io(move || {
+            let database = log.store.get()?.database();
+            if database.workspace_id().is_some_and(|workspace| workspace != address.workspace_id) {
+                return Err(ChatEventLogError::InvalidIdentity(
+                    "current input lookup belongs to another original workspace database".into(),
+                ));
+            }
+            read_business(database, |connection| {
+                let scope = chat_event_scope(&address.workspace_id, &address.conversation_id);
+                let Some(row) = read_control(connection, &scope, &input_id)? else {
+                    return Ok(None);
+                };
+                if row.control_kind != CHAT_CONTROL_QUEUED_INPUT || row.revision == 0 {
+                    return Err(ChatEventLogError::InvalidIdentity(
+                        "selected current input row has another kind or invalid revision".into(),
+                    ));
+                }
+                let pin: PersistedInputPin = serde_json::from_value(row.payload)
+                    .map_err(|error| storage_error("decode selected original input", error))?;
+                validate_input_pin_scope(&address.workspace_id, &address.conversation_id, &input_id, &pin)?;
+                let receipt = &pin.projection.receipt;
+                let target_invalid = pin.projection.task_target.as_ref().is_some_and(|target| {
+                    target.run_id.trim().is_empty() || target.turn_id.trim().is_empty()
+                        || target.identity != receipt.identity
+                        || receipt.turn_id.as_ref().is_some_and(|turn| turn != &target.turn_id)
+                });
+                if input_current_status(receipt) != row.status || receipt.identity.revision == 0
+                    || row.position != Some(pin.last_sequence) || pin.first_sequence == 0
+                    || pin.first_sequence > pin.last_sequence
+                    || receipt.attempt.is_some_and(|attempt| attempt == 0)
+                    || receipt.attempt.is_some() != receipt.attempt_id.is_some()
+                    || receipt.attempt.is_some() != receipt.turn_id.is_some()
+                    || receipt.attempt_id.as_ref().is_some_and(|id| id.trim().is_empty())
+                    || receipt.turn_id.as_ref().is_some_and(|id| id.trim().is_empty())
+                    || row.turn_id.as_ref().is_some_and(|turn| receipt.turn_id.as_ref() != Some(turn))
+                    || target_invalid
+                {
+                    return Err(ChatEventLogError::InvalidIdentity(
+                        "selected input header/phase/attempt/target differs from its original current payload".into(),
+                    ));
+                }
+                let payload = &pin.projection.payload;
+                if payload.channel_binding.is_some() {
+                    payload.validate_channel_digest(&address)
+                        .map_err(|error| ChatEventLogError::InvalidIdentity(error.to_string()))?;
+                } else {
+                    let validated = ConversationInputPayload::new_with_domain(
+                        payload.text.clone(), payload.attachments.clone(), payload.domain_plugin.clone(),
+                    ).map_err(|error| ChatEventLogError::InvalidIdentity(error.to_string()))?;
+                    if validated.payload_sha256 != payload.payload_sha256 {
+                        return Err(ChatEventLogError::InvalidIdentity(
+                            "selected original input payload digest is invalid".into(),
+                        ));
+                    }
+                }
+                let queue = read_control(connection, &scope, INPUT_QUEUE_CONTROL_ID)?
+                    .ok_or_else(|| ChatEventLogError::Storage("current input has no original queue revision".into()))?;
+                if queue.control_kind != CHAT_CONTROL_INPUT_QUEUE || queue.status != "current" || queue.revision == 0 {
+                    return Err(ChatEventLogError::InvalidIdentity("selected input queue header has another identity".into()));
+                }
+                let queue: PersistedInputQueue = serde_json::from_value(queue.payload)
+                    .map_err(|error| storage_error("decode original input queue revision", error))?;
+                if queue.revision < pin.last_sequence {
+                    return Err(ChatEventLogError::InvalidIdentity("original input queue revision precedes selected receipt".into()));
+                }
+                Ok(Some(normalized_conversation_input_projection(&pin.into_entry(), queue.revision)))
+            })
+        }).await.map_err(ChatEventLogError::Storage)?
+    }
+
+    fn current_channel_request(
+        &self,
+        workspace: &str,
+        conversation: &str,
+        root: &str,
+        id: &str,
+    ) -> Result<crate::channel_delivery::ChannelDeliveryFact, ChatEventLogError> {
+        let row = self
+            .store
+            .get()?
+            .conversation_control(workspace, conversation, id)?
+            .ok_or_else(|| {
+                ChatEventLogError::Storage("channel current request is missing".into())
+            })?;
+        if row.control_kind != CHAT_CONTROL_CHANNEL_DELIVERY {
+            return Err(ChatEventLogError::InvalidIdentity(
+                "channel request has another control kind".into(),
+            ));
+        }
+        let stored: PersistedChannelDelivery =
+            serde_json::from_value(row.payload).map_err(|error| {
+                ChatEventLogError::Storage(format!("channel current request is invalid: {error}"))
+            })?;
+        if stored.root_turn_id != root || stored.fact.id() != id || stored.original_fact.id() != id
+        {
+            return Err(ChatEventLogError::InvalidIdentity(
+                "channel current request belongs to another owner".into(),
+            ));
+        }
+        Ok(stored.original_fact)
+    }
+
+    #[cfg(all(test, feature = "channels"))]
     pub(crate) async fn observed_channel_input(
         self: &Arc<Self>,
         identity: ConversationInputIdentity,
@@ -16,14 +137,17 @@ impl ChatEventLog {
                     input_id: identity.input_id.clone(),
                 }
             })?;
-            let guard = lock_cached_stream(&cached);
+            let mut guard = lock_cached_stream(&cached);
             let authority =
                 guard
-                    .as_ref()
+                    .as_mut()
                     .ok_or_else(|| ConversationInputError::StaleRevision {
                         input_id: identity.input_id.clone(),
                     })?;
             authority
+                .pins
+                .load_input_current(&authority.journal, &identity.input_id)?;
+            let result = authority
                 .pins
                 .conversation_inputs
                 .get(&identity.input_id)
@@ -33,7 +157,9 @@ impl ChatEventLog {
                 })
                 .ok_or_else(|| ConversationInputError::StaleRevision {
                     input_id: identity.input_id.clone(),
-                })
+                });
+            authority.pins.discard_terminal_inputs();
+            result
         })
         .await
         .map_err(ConversationInputError::Validation)?
@@ -54,20 +180,25 @@ impl ChatEventLog {
                 .stream_journal(&stream, false)?
                 .ok_or(ChatEventLogError::NativeHistoryReadChanged)?,
         };
-        let guard = lock_cached_stream(&cached);
+        let mut guard = lock_cached_stream(&cached);
         let authority = guard
-            .as_ref()
+            .as_mut()
             .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+        authority.journal.refresh()?;
+        if authority.pins.cursor != authority.journal.last_sequence() {
+            authority.pins = RetentionPins::recover(&authority.journal)?;
+        }
+
         if let Some(origin) = origin {
             origin.validate(authority)?;
         }
         let states = &authority.pins.channel_deliveries;
         let namespace = states
-            .get(&format!("eclip-projection:{root}"))
+            .get(&format!("echo-projection:{root}"))
             .and_then(|state| state.namespace.as_ref());
         let same_namespace = |candidate: &crate::channel_delivery::ChannelDeliveryState| {
             states
-                .get(&format!("eclip-projection:{}", candidate.root))
+                .get(&format!("echo-projection:{}", candidate.root))
                 .and_then(|state| state.namespace.as_ref())
                 == namespace
         };
@@ -142,12 +273,10 @@ impl ChatEventLog {
                 _ => None,
             })
             .collect();
-        let path = self.stream_dir(&stream);
         for (root, fact) in facts {
             self.append_locked(
                 authority,
                 &stream,
-                &path,
                 workspace,
                 Some(conversation),
                 &root,
@@ -159,7 +288,7 @@ impl ChatEventLog {
         authority
             .journal
             .sync_data()
-            .map_err(|error| journal_error(&path, error))?;
+            .map_err(|error| ChatEventLogError::Storage(error.to_string()))?;
         Ok(())
     }
     pub(crate) fn channel_output_owner_matches(
@@ -175,29 +304,35 @@ impl ChatEventLog {
         let Some(cached) = self.stream_journal(&stream, false)? else {
             return Ok(false);
         };
-        let guard = lock_cached_stream(&cached);
+        let mut guard = lock_cached_stream(&cached);
         let authority = guard
-            .as_ref()
+            .as_mut()
             .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+        authority.journal.refresh()?;
+        if authority.pins.cursor != authority.journal.last_sequence() {
+            authority.pins = RetentionPins::recover(&authority.journal)?;
+        }
+
+        authority
+            .pins
+            .load_channel_current(&authority.journal, &format!("echo-projection:{root}"))?;
         let Some(state) = authority
             .pins
             .channel_deliveries
-            .get(&format!("eclip-projection:{root}"))
+            .get(&format!("echo-projection:{root}"))
         else {
             return Ok(false);
         };
-        let record = authority
-            .journal
-            .replay_after(state.sequence.saturating_sub(1), 1)
-            .map_err(|error| journal_error(authority.journal.directory(), error))?
-            .into_iter()
-            .next()
-            .filter(|record| record.sequence == state.sequence)
-            .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
-        Ok(
-            matches!(&record.event.payload, ChatDriverEvent::ChannelDelivery(fact)
-            if matches!(fact.as_ref(), crate::channel_delivery::ChannelDeliveryFact::ProjectionStarted { input_identity: Some(owner), .. } if owner == identity)),
-        )
+        let _ = state;
+        let original = self.current_channel_request(
+            &identity.address.workspace_id,
+            &identity.address.conversation_id,
+            root,
+            &format!("echo-projection:{root}"),
+        )?;
+        let matches = matches!(original,crate::channel_delivery::ChannelDeliveryFact::ProjectionStarted{input_identity:Some(owner),..}if &owner==identity);
+        authority.pins.discard_terminal_channels();
+        Ok(matches)
     }
 
     pub(crate) fn channel_projection_after(
@@ -211,11 +346,19 @@ impl ChatEventLog {
         let Some(cached) = self.stream_journal(&stream, false)? else {
             return Ok(None);
         };
-        let guard = lock_cached_stream(&cached);
+        let mut guard = lock_cached_stream(&cached);
         let authority = guard
-            .as_ref()
+            .as_mut()
             .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
-        let id = format!("eclip-projection:{root}");
+        authority.journal.refresh()?;
+        if authority.pins.cursor != authority.journal.last_sequence() {
+            authority.pins = RetentionPins::recover(&authority.journal)?;
+        }
+
+        let id = format!("echo-projection:{root}");
+        authority
+            .pins
+            .load_channel_current(&authority.journal, &id)?;
         let Some(state) = authority
             .pins
             .channel_deliveries
@@ -224,25 +367,15 @@ impl ChatEventLog {
         else {
             return Ok(None);
         };
-        let record = authority
-            .journal
-            .replay_after(state.sequence.saturating_sub(1), 1)
-            .map_err(|error| journal_error(authority.journal.directory(), error))?
-            .into_iter()
-            .next()
-            .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
-        match &record.event.payload {
-            ChatDriverEvent::ChannelDelivery(fact) => match fact.as_ref() {
-                Fact::ProjectionStarted { source_after, .. } => Ok(Some(*source_after)),
-                _ => Err(ChatEventLogError::InvalidEvent(
-                    "IM projection origin missing".into(),
-                )),
-            },
+        let _ = state;
+        match self.current_channel_request(workspace, conversation, root, &id)? {
+            Fact::ProjectionStarted { source_after, .. } => Ok(Some(source_after)),
             _ => Err(ChatEventLogError::InvalidEvent(
                 "IM projection origin missing".into(),
             )),
         }
     }
+
     pub(crate) fn channel_delivery_debt(
         &self,
         workspace: &str,
@@ -294,10 +427,15 @@ impl ChatEventLog {
             },
         };
         let ids: Vec<_> = {
-            let guard = lock_cached_stream(&cached);
+            let mut guard = lock_cached_stream(&cached);
             let authority = guard
-                .as_ref()
+                .as_mut()
                 .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+            authority.journal.refresh()?;
+            if authority.pins.cursor != authority.journal.last_sequence() {
+                authority.pins = RetentionPins::recover(&authority.journal)?;
+            }
+
             if let Some(origin) = origin {
                 origin.validate(authority)?;
             }
@@ -346,10 +484,15 @@ impl ChatEventLog {
                 None => return Ok(None),
             },
         };
-        let guard = lock_cached_stream(&cached);
+        let mut guard = lock_cached_stream(&cached);
         let authority = guard
-            .as_ref()
+            .as_mut()
             .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+        authority.journal.refresh()?;
+        if authority.pins.cursor != authority.journal.last_sequence() {
+            authority.pins = RetentionPins::recover(&authority.journal)?;
+        }
+
         if let Some(origin) = origin {
             origin.validate(authority)?;
             if origin.0.stream != stream || origin.0.root != root {
@@ -368,21 +511,25 @@ impl ChatEventLog {
         let Some(next) = next else {
             return Ok(None);
         };
-        let record = authority
-            .journal
-            .replay_after(next.sequence.saturating_sub(1), 1)
-            .map_err(|error| journal_error(authority.journal.directory(), error))?
-            .into_iter()
-            .next()
-            .filter(|record| record.sequence == next.sequence)
+        let id = authority
+            .pins
+            .channel_deliveries
+            .iter()
+            .find_map(|(id, state)| std::ptr::eq(state, next).then_some(id))
             .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
-        match &record.event.payload {
-            ChatDriverEvent::ChannelDelivery(fact) => Ok(Some(fact.as_ref().clone())),
-            _ => Err(ChatEventLogError::InvalidEvent(
-                "IM prepared payload is missing".into(),
-            )),
+        let original = self.current_channel_request(workspace, conversation, root, id)?;
+        if matches!(
+            original,
+            crate::channel_delivery::ChannelDeliveryFact::Prepared { .. }
+        ) {
+            Ok(Some(original))
+        } else {
+            Err(ChatEventLogError::InvalidEvent(
+                "IM prepared current request is missing".into(),
+            ))
         }
     }
+
     #[cfg(test)]
     pub(crate) fn channel_delivery_phase(
         &self,
@@ -409,23 +556,33 @@ impl ChatEventLog {
                 None => return Ok(None),
             },
         };
-        let guard = lock_cached_stream(&cached);
+        let mut guard = lock_cached_stream(&cached);
         let authority = guard
-            .as_ref()
+            .as_mut()
             .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+        authority.journal.refresh()?;
+        if authority.pins.cursor != authority.journal.last_sequence() {
+            authority.pins = RetentionPins::recover(&authority.journal)?;
+        }
+
         if let Some(origin) = origin {
             origin.validate(authority)?;
             if origin.0.stream != stream || origin.0.root != root {
                 return Err(ChatEventLogError::NativeHistoryReadChanged);
             }
         }
+        authority
+            .pins
+            .load_channel_current(&authority.journal, id)?;
         let state = authority.pins.channel_deliveries.get(id);
         if state.is_some_and(|state| state.root != root) {
             return Err(ChatEventLogError::InvalidIdentity(
                 "IM delivery belongs to another turn".into(),
             ));
         }
-        Ok(state.map(|state| state.phase))
+        let phase = state.map(|state| state.phase);
+        authority.pins.discard_terminal_channels();
+        Ok(phase)
     }
 
     #[cfg(test)]
@@ -453,6 +610,10 @@ impl ChatEventLog {
             ));
         }
         let stream = stream_id(workspace, Some(conversation), root)?;
+        let write_gate = self.conversation_write_gate(&stream)?;
+        let _write = write_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cached = match origin {
             Some(origin) => origin.0.cached.clone(),
             None => self
@@ -469,81 +630,368 @@ impl ChatEventLog {
                 return Err(ChatEventLogError::NativeHistoryReadChanged);
             }
         }
-        let previous = authority.pins.channel_deliveries.get(fact.id()).cloned();
-        if matches!(&fact, Fact::ProjectionSettled { .. })
-            && previous
-                .as_ref()
-                .is_some_and(|state| state.phase == Phase::Projected)
-        {
-            return Ok(());
-        }
-        if previous.as_ref().is_some_and(|state| state.root != root) {
-            return Err(ChatEventLogError::InvalidIdentity(
-                "IM delivery owner mismatch".into(),
-            ));
-        }
-        if matches!(
-            &fact,
-            Fact::Prepared { .. } | Fact::ProjectionStarted { .. }
-        ) && let Some(previous) = previous.as_ref()
-        {
-            let record = authority
-                .journal
-                .replay_after(previous.sequence.saturating_sub(1), 1)
-                .map_err(|error| journal_error(authority.journal.directory(), error))?
-                .into_iter()
-                .next()
-                .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
-            return if matches!(&record.event.payload, ChatDriverEvent::ChannelDelivery(actual) if actual.as_ref() == &fact)
-            {
-                Ok(())
-            } else {
-                Err(ChatEventLogError::InvalidEvent(
-                    "conflicting IM delivery payload".into(),
-                ))
-            };
-        }
-        let valid = match &fact {
-            Fact::ProjectionStarted { .. } => previous.is_none(),
-            Fact::ProjectionSettled { .. } => previous
-                .as_ref()
-                .is_some_and(|state| state.phase == Phase::Projecting),
-            Fact::Prepared {
-                text, destination, ..
-            } => previous.is_none() && !text.is_empty() && !destination.is_empty(),
-            Fact::Started { .. } | Fact::Suppressed { .. } => previous
-                .as_ref()
-                .is_some_and(|state| state.phase == Phase::Prepared),
-            Fact::Accepted { .. }
-            | Fact::Rejected { .. }
-            | Fact::Unknown { .. }
-            | Fact::SuppressedBeforeSend { .. }
-            | Fact::DeferredBeforeSend { .. } => previous
-                .as_ref()
-                .is_some_and(|state| state.phase == Phase::Started),
-        };
-        if !valid {
-            return Err(ChatEventLogError::InvalidEvent(
-                "invalid IM delivery transition".into(),
-            ));
-        }
-        let path = self.stream_dir(&stream);
-        self.append_locked(
-            authority,
-            &stream,
-            &path,
-            workspace,
-            Some(conversation),
-            root,
-            root.into(),
-            root.into(),
-            ChatDriverEvent::ChannelDelivery(Box::new(fact)),
-        )?;
-        // 网络 admission 之前必须有原物理 barrier，不能把 degraded append 当作许可。
+        self.recover_authority_pins(authority)?;
         authority
-            .journal
-            .sync_data()
-            .map_err(|error| journal_error(&path, error))?;
+            .pins
+            .load_channel_current(&authority.journal, fact.id())?;
+        let result = (|| {
+            let previous = authority.pins.channel_deliveries.get(fact.id()).cloned();
+            if matches!(&fact, Fact::ProjectionSettled { .. })
+                && previous
+                    .as_ref()
+                    .is_some_and(|state| state.phase == Phase::Projected)
+            {
+                return Ok(());
+            }
+            if previous.as_ref().is_some_and(|state| state.root != root) {
+                return Err(ChatEventLogError::InvalidIdentity(
+                    "IM delivery owner mismatch".into(),
+                ));
+            }
+            if matches!(
+                &fact,
+                Fact::Prepared { .. } | Fact::ProjectionStarted { .. }
+            ) && let Some(previous) = previous.as_ref()
+            {
+                let _ = previous;
+                return if self.current_channel_request(workspace, conversation, root, fact.id())?
+                    == fact
+                {
+                    Ok(())
+                } else {
+                    Err(ChatEventLogError::InvalidEvent(
+                        "conflicting IM delivery payload".into(),
+                    ))
+                };
+            }
+
+            let valid = match &fact {
+                Fact::ProjectionStarted { .. } => previous.is_none(),
+                Fact::ProjectionSettled { .. } => previous
+                    .as_ref()
+                    .is_some_and(|state| state.phase == Phase::Projecting),
+                Fact::Prepared {
+                    text, destination, ..
+                } => previous.is_none() && !text.is_empty() && !destination.is_empty(),
+                Fact::Started { .. } | Fact::Suppressed { .. } => previous
+                    .as_ref()
+                    .is_some_and(|state| state.phase == Phase::Prepared),
+                Fact::Accepted { .. }
+                | Fact::Rejected { .. }
+                | Fact::Unknown { .. }
+                | Fact::SuppressedBeforeSend { .. }
+                | Fact::DeferredBeforeSend { .. } => previous
+                    .as_ref()
+                    .is_some_and(|state| state.phase == Phase::Started),
+            };
+            if !valid {
+                return Err(ChatEventLogError::InvalidEvent(
+                    "invalid IM delivery transition".into(),
+                ));
+            }
+            self.append_locked(
+                authority,
+                &stream,
+                workspace,
+                Some(conversation),
+                root,
+                root.into(),
+                root.into(),
+                ChatDriverEvent::ChannelDelivery(Box::new(fact)),
+            )?;
+            // 网络 admission 之前必须有原物理 barrier，不能把 degraded append 当作许可。
+            authority
+                .journal
+                .sync_data()
+                .map_err(|error| ChatEventLogError::Storage(error.to_string()))?;
+            Ok(())
+        })();
+        authority.pins.discard_terminal_channels();
+        result
+    }
+}
+
+#[cfg(test)]
+mod channel_input_point_tests {
+    use super::*;
+    use crate::conversation_input::{
+        ChannelExecutionIntent, ChannelInputBinding, FrozenChannelContext,
+    };
+
+    fn input_address(workspace: &str, conversation: &str) -> ConversationInputAddress {
+        ConversationInputAddress {
+            workspace_id: workspace.into(),
+            conversation_id: conversation.into(),
+        }
+    }
+
+    fn channel_payload(
+        address: &ConversationInputAddress,
+    ) -> Result<ConversationInputPayload, ConversationInputError> {
+        ConversationInputPayload::new_for_channel(
+            address,
+            "original provider text\n🙂".into(),
+            Vec::new(),
+            Some("original-domain".into()),
+            ChannelInputBinding {
+                version: 1,
+                channel_id: "weixin".into(),
+                account_id: "original-account".into(),
+                credential_generation: "original-credentials".into(),
+                peer_id: "original-peer".into(),
+                provider_message_id: "original-message".into(),
+                workspace_generation: "original-workspace-generation".into(),
+                context: FrozenChannelContext::Absent,
+                execution: ChannelExecutionIntent::Chat,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn point_input_reads_one_original_row_after_prune_and_cold_with_100k_unrelated_terminals()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let retention = ChatEventRetention {
+            segment_rollover_bytes: 1,
+            max_segments: 1,
+            max_replay_events: 1,
+        };
+        let log = Arc::new(ChatEventLog::open(directory.path(), retention)?);
+        let address = input_address("workspace", "conversation");
+        let payload = channel_payload(&address)?;
+        let admitted = log
+            .submit_conversation_input(address.clone(), "original-input".into(), payload.clone())
+            .await?;
+        let terminal = log.cancel_conversation_input(admitted.identity).await?;
+        for _ in 0..4 {
+            log.append(
+                "workspace",
+                Some("conversation"),
+                "noise",
+                ChatDriverEvent::TurnStatus {
+                    status: "running".into(),
+                },
+            )?;
+        }
+        let database = log.sqlite_database()?;
+        write_business(&database, |connection| {
+            let body = echo_agent::sqlite::put_json(
+                connection,
+                echo_agent::sqlite::CODEC_JSON,
+                &serde_json::json!({"unrelated":"deliberately not a typed input"}),
+            )?;
+            let count=connection.execute("WITH RECURSIVE seq(n) AS(VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n+1<100000)
+                INSERT INTO echo_agent_chat_control(workspace_id,conversation_id,control_id,turn_id,control_kind,status,revision,position,payload_content_id)
+                SELECT 'workspace','conversation',printf('settled-input-%06d',n),NULL,'queued_input','turn_settled_drained',?1,NULL,?2 FROM seq",
+                echo_agent::sqlite::rusqlite::params![echo_agent::sqlite::encode_sequence(1).to_vec(),body])
+                .map_err(|error|storage_error("create unrelated settled input fixtures",error))?;
+            assert_eq!(count, 100000);
+            Ok(())
+        })?;
+        assert_eq!(
+            log.replay("workspace", Some("conversation"), "noise", 0)?
+                .events
+                .len(),
+            1
+        );
+        drop(database);
+        drop(log);
+        let cold = Arc::new(ChatEventLog::open(directory.path(), retention)?);
+        assert!(cold.streams.is_empty());
+        let current = cold
+            .channel_input_by_id(&address, "original-input")
+            .await?
+            .expect("exact current terminal survives pruning");
+        assert_eq!(current.receipt.identity, terminal.identity);
+        assert_eq!(current.receipt.phase, ConversationInputPhase::Cancelled);
+        assert_eq!(current.receipt.queue_revision, terminal.queue_revision);
+        assert_eq!(
+            serde_json::to_value(current.payload)?,
+            serde_json::to_value(payload)?
+        );
+        assert!(
+            cold.streams.is_empty(),
+            "point lookup must not load active recovery authorities or parse unrelated terminals"
+        );
+        assert!(
+            cold.channel_input_by_id(&address, "missing-input")
+                .await?
+                .is_none()
+        );
+        assert!(
+            cold.channel_input_by_id(
+                &input_address("foreign-workspace", "conversation"),
+                "original-input"
+            )
+            .await?
+            .is_none()
+        );
+        assert!(
+            cold.channel_input_by_id(
+                &input_address("workspace", "foreign-conversation"),
+                "original-input"
+            )
+            .await?
+            .is_none()
+        );
+        assert!(
+            cold.channel_input_by_id(&address, "settled-input-000000")
+                .await
+                .is_err(),
+            "a selected corrupt terminal cannot be treated as missing"
+        );
+        let before = cold
+            .store
+            .get()?
+            .latest_change_position("workspace", "conversation")?;
+        assert!(
+            cold.channel_input_by_id(&input_address("absent", "absent"), "never-created")
+                .await?
+                .is_none()
+        );
+        assert!(!cold.store.get()?.scope_exists("absent", "absent")?);
+        assert_eq!(
+            cold.store
+                .get()?
+                .latest_change_position("workspace", "conversation")?,
+            before
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn point_input_keeps_attempt_target_and_rejects_foreign_identity_digest_and_headers()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let log = Arc::new(ChatEventLog::open(directory.path(), Default::default())?);
+        let address = input_address("workspace", "conversation");
+        let original = log
+            .submit_conversation_input(
+                address.clone(),
+                "selected".into(),
+                channel_payload(&address)?,
+            )
+            .await?;
+        let started = log
+            .start_selected_conversation_input(
+                original.identity,
+                original.queue_revision,
+                "actual-turn".into(),
+            )
+            .await?;
+        let attempt = conversation_input_attempt_from_receipt(&started.receipt)
+            .expect("actual original attempt");
+        log.append_conversation_input_fact(ConversationInputFact::TaskRunTargetBound {
+            attempt: attempt.clone(),
+            run_id: "original-task-run".into(),
+            bound_at_ms: echo_agent::utils::time::now_millis(),
+        })
+        .await?;
+        let current = log
+            .channel_input_by_id(&address, "selected")
+            .await?
+            .expect("actual original current attempt");
+        assert_eq!(current.receipt.identity, attempt.identity);
+        assert_eq!(current.receipt.attempt, Some(attempt.attempt));
+        assert_eq!(
+            current.receipt.attempt_id.as_deref(),
+            Some(attempt.attempt_id.as_str())
+        );
+        assert_eq!(current.receipt.turn_id.as_deref(), Some("actual-turn"));
+        let target = current.task_target.expect("original TaskRun target");
+        assert_eq!(target.run_id, "original-task-run");
+        assert_eq!(target.turn_id, "actual-turn");
+        assert_eq!(target.identity, attempt.identity);
+        let store = log.store.get()?;
+        let scope = chat_event_scope("workspace", "conversation");
+        let original_row = store
+            .conversation_control("workspace", "conversation", "selected")?
+            .expect("source control");
+        let queue = store
+            .conversation_control("workspace", "conversation", INPUT_QUEUE_CONTROL_ID)?
+            .expect("source queue");
+        for mutation in [
+            "scope", "id", "digest", "binding", "phase", "kind", "target", "attempt",
+        ] {
+            let mut payload = original_row.payload.clone();
+            let mut kind = original_row.control_kind.as_str();
+            match mutation {
+                "scope" => {
+                    payload["projection"]["receipt"]["identity"]["address"]["workspace_id"] =
+                        serde_json::json!("foreign")
+                }
+                "id" => {
+                    payload["projection"]["receipt"]["identity"]["input_id"] =
+                        serde_json::json!("foreign-id")
+                }
+                "digest" => {
+                    payload["projection"]["payload"]["text"] =
+                        serde_json::json!("changed body with original SHA")
+                }
+                "binding" => {
+                    payload["projection"]["payload"]["channel_binding"]["credential_generation"] =
+                        serde_json::json!("foreign-credentials")
+                }
+                "phase" => {
+                    payload["projection"]["receipt"]["phase"] = serde_json::json!("cancelled")
+                }
+                "kind" => kind = CHAT_CONTROL_HITL,
+                "target" => {
+                    payload["projection"]["task_target"]["identity"]["revision"] =
+                        serde_json::json!(99)
+                }
+                "attempt" => {
+                    payload["projection"]["receipt"]["attempt_id"] = serde_json::Value::Null
+                }
+                _ => unreachable!(),
+            }
+            store.set_control(
+                &scope,
+                ChatControlWrite {
+                    control_id: "selected",
+                    turn_id: original_row.turn_id.as_deref(),
+                    control_kind: kind,
+                    status: &original_row.status,
+                    payload,
+                    position: original_row.position,
+                    expected_revision: None,
+                },
+            )?;
+            assert!(
+                log.channel_input_by_id(&address, "selected").await.is_err(),
+                "selected corruption must be a real failure: {mutation}"
+            );
+        }
+        store.set_control(
+            &scope,
+            ChatControlWrite {
+                control_id: "selected",
+                turn_id: original_row.turn_id.as_deref(),
+                control_kind: &original_row.control_kind,
+                status: &original_row.status,
+                payload: original_row.payload,
+                position: original_row.position,
+                expected_revision: None,
+            },
+        )?;
+        let mut bad_queue = queue.payload.clone();
+        bad_queue["revision"] = serde_json::json!(0);
+        store.set_control(
+            &scope,
+            ChatControlWrite {
+                control_id: INPUT_QUEUE_CONTROL_ID,
+                turn_id: None,
+                control_kind: CHAT_CONTROL_INPUT_QUEUE,
+                status: "current",
+                payload: bad_queue,
+                position: queue.position,
+                expected_revision: None,
+            },
+        )?;
+        assert!(
+            log.channel_input_by_id(&address, "selected").await.is_err(),
+            "queue revision corruption is not an empty projection"
+        );
         Ok(())
     }
 }
@@ -552,6 +1000,164 @@ impl ChatEventLog {
 mod channel_delivery_tests {
     use super::*;
     use crate::channel_delivery::{ChannelDeliveryFact as Fact, ChannelDeliveryPhase as Phase};
+
+    #[test]
+    fn current_channel_request_survives_prune_and_unknown_never_replays() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let retention = ChatEventRetention {
+            segment_rollover_bytes: 1,
+            max_segments: 1,
+            max_replay_events: 2,
+        };
+        let log = ChatEventLog::open(temp.path(), retention)?;
+        let request = prepared("retained-request", "原投递🙂", false);
+        log.record_channel_delivery("workspace", "conversation", "root", request.clone())?;
+        for _ in 0..12 {
+            log.append(
+                "workspace",
+                Some("conversation"),
+                "noise",
+                ChatDriverEvent::TurnStatus {
+                    status: "completed".into(),
+                },
+            )?;
+        }
+        assert!(
+            log.store
+                .get()?
+                .earliest_change_position("workspace", "conversation")?
+                .is_some_and(|floor| floor > 1)
+        );
+        drop(log);
+        let log = ChatEventLog::open(temp.path(), retention)?;
+        assert_eq!(
+            log.next_channel_delivery("workspace", "conversation", "root")?,
+            Some(request.clone())
+        );
+        log.record_channel_delivery(
+            "workspace",
+            "conversation",
+            "root",
+            Fact::Started {
+                delivery_id: "retained-request".into(),
+            },
+        )?;
+        log.recover_channel_delivery_attempts("workspace", "conversation", "root")?;
+        assert_eq!(
+            log.channel_delivery_phase("workspace", "conversation", "root", "retained-request")?,
+            Some(Phase::Unknown)
+        );
+        log.record_channel_delivery("workspace", "conversation", "root", request)?;
+        assert!(
+            log.next_channel_delivery("workspace", "conversation", "root")?
+                .is_none(),
+            "same prepared identity after ACK loss cannot resend an unknown external effect"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_and_cold_admission_preserve_original_fifo_and_hitl_class_through_started()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())?;
+        for (id, hitl) in [("body", false), ("question", true), ("terminal", false)] {
+            log.record_channel_delivery(
+                "workspace",
+                "conversation",
+                "root",
+                prepared(id, id, hitl),
+            )?;
+        }
+        assert!(log.channel_delivery_is_next(
+            "workspace",
+            "conversation",
+            "root",
+            "question",
+            None
+        )?);
+        log.record_channel_delivery(
+            "workspace",
+            "conversation",
+            "root",
+            Fact::Started {
+                delivery_id: "question".into(),
+            },
+        )?;
+        assert!(
+            log.channel_delivery_is_next("workspace", "conversation", "root", "question", None)?,
+            "starting HITL must retain its original priority at physical network admission"
+        );
+        let cold = ChatEventLog::from_database(log.store.get()?.database().clone())?;
+        assert!(cold.channel_delivery_is_next(
+            "workspace",
+            "conversation",
+            "root",
+            "question",
+            None
+        )?);
+        log.record_channel_delivery(
+            "workspace",
+            "conversation",
+            "root",
+            Fact::Accepted {
+                delivery_id: "question".into(),
+            },
+        )?;
+        assert!(log.channel_delivery_is_next("workspace", "conversation", "root", "body", None)?);
+        log.record_channel_delivery(
+            "workspace",
+            "conversation",
+            "root",
+            Fact::Started {
+                delivery_id: "body".into(),
+            },
+        )?;
+        assert!(
+            log.channel_delivery_is_next("workspace", "conversation", "root", "body", None)?,
+            "the Started fact cannot move the already-selected body behind a later Prepared terminal"
+        );
+        assert!(cold.channel_delivery_is_next(
+            "workspace",
+            "conversation",
+            "root",
+            "body",
+            None
+        )?);
+        let stream = stream_id("workspace", Some("conversation"), "root")?;
+        for owner in [&log, &cold] {
+            let cached = owner
+                .stream_journal(&stream, false)?
+                .ok_or_else(|| anyhow::anyhow!("scope missing"))?;
+            let guard = lock_cached_stream(&cached);
+            let state = guard
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("authority missing"))?
+                .pins
+                .channel_deliveries
+                .get("body")
+                .ok_or_else(|| anyhow::anyhow!("body missing"))?;
+            assert_eq!(state.sequence, 1);
+            assert!(!state.is_hitl);
+        }
+        log.record_channel_delivery(
+            "workspace",
+            "conversation",
+            "root",
+            Fact::Unknown {
+                delivery_id: "body".into(),
+            },
+        )?;
+        assert_eq!(
+            cold.channel_delivery_phase("workspace", "conversation", "root", "body")?,
+            Some(Phase::Unknown)
+        );
+        assert!(
+            !cold.channel_delivery_is_next("workspace", "conversation", "root", "body", None)?,
+            "unknown physical effect never becomes a new admissible send"
+        );
+        Ok(())
+    }
 
     fn prepared(id: &str, text: &str, is_hitl: bool) -> Fact {
         Fact::Prepared {
@@ -697,7 +1303,7 @@ mod channel_delivery_boundary_tests {
     use crate::channel_delivery::{ChannelDeliveryFact as Fact, ChannelDeliveryPhase as Phase};
     fn marker(root: &str) -> Fact {
         Fact::ProjectionStarted {
-            delivery_id: format!("eclip-projection:{root}"),
+            delivery_id: format!("echo-projection:{root}"),
             source_after: 0,
             input_identity: None,
             source_epoch: None,
@@ -729,7 +1335,7 @@ mod channel_delivery_boundary_tests {
             "conversation",
             "first",
             Fact::ProjectionSettled {
-                delivery_id: "eclip-projection:first".into(),
+                delivery_id: "echo-projection:first".into(),
             },
         )?;
         log.record_channel_delivery("workspace", "conversation", "second", marker("second"))?;
@@ -821,9 +1427,13 @@ mod channel_delivery_boundary_tests {
         let reader = log.channel_reader("workspace", Some("conversation"), "first")?;
         let origin = reader.origin()?;
         drop(reader);
-        let path = log.stream_dir(&stream_id("workspace", Some("conversation"), "first")?);
         log.remove_conversation("workspace", "conversation")?;
-        assert!(!path.exists());
+        assert!(
+            log.replay("workspace", Some("conversation"), "first", 0)?
+                .events
+                .is_empty(),
+            "removed conversation still serves its change rows"
+        );
         assert!(
             log.record_channel_delivery_at(
                 "workspace",
@@ -834,7 +1444,6 @@ mod channel_delivery_boundary_tests {
             )
             .is_err()
         );
-        assert!(!path.exists());
         log.append(
             "workspace",
             Some("conversation"),
@@ -939,7 +1548,7 @@ mod channel_delivery_boundary_tests {
             "conversation",
             "root",
             Fact::ProjectionStarted {
-                delivery_id: "eclip-projection:root".into(),
+                delivery_id: "echo-projection:root".into(),
                 source_after: 0,
                 input_identity: Some(identity.clone()),
                 source_epoch: None,
@@ -969,7 +1578,7 @@ mod channel_projected_retention_recovery_tests {
             ChatEventRetention {
                 segment_rollover_bytes: 256,
                 max_segments: 1,
-                ..Default::default()
+                max_replay_events: 8,
             },
         )?;
         for _ in 0..40 {
@@ -1005,7 +1614,7 @@ mod channel_projected_retention_recovery_tests {
             "conversation",
             "current",
             Fact::ProjectionStarted {
-                delivery_id: "eclip-projection:current".into(),
+                delivery_id: "echo-projection:current".into(),
                 source_after: after,
                 input_identity: None,
                 source_epoch: None,
@@ -1023,7 +1632,7 @@ mod channel_projected_retention_recovery_tests {
             "conversation",
             "current",
             Fact::ProjectionSettled {
-                delivery_id: "eclip-projection:current".into(),
+                delivery_id: "echo-projection:current".into(),
             },
         )?;
         assert!(
@@ -1095,7 +1704,7 @@ mod channel_namespace_recovery_tests {
                 "conversation",
                 root,
                 Fact::ProjectionStarted {
-                    delivery_id: format!("eclip-projection:{root}"),
+                    delivery_id: format!("echo-projection:{root}"),
                     source_after: 0,
                     input_identity: Some(input.identity),
                     source_epoch: Some(epoch.into()),
@@ -1117,7 +1726,7 @@ mod channel_namespace_recovery_tests {
                 "conversation",
                 root,
                 Fact::ProjectionSettled {
-                    delivery_id: format!("eclip-projection:{root}"),
+                    delivery_id: format!("echo-projection:{root}"),
                 },
             )?;
         }

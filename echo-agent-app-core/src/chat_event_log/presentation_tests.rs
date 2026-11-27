@@ -1,3 +1,4 @@
+use super::chat_event_store_tests::{checkpoint_payload, delete_control_row, put_checkpoint_row};
 use super::*;
 use crate::conversation_projection::{NativeTurnSource, SavedExecutionStep, SavedMessage};
 use crate::tasks::task_runtime::{
@@ -54,51 +55,125 @@ fn block(id: &str, phase: AssistantPhase, text: &str) -> AssistantMessageBlock {
     }
 }
 
-fn subagent(
-    log: &ChatEventLog,
+fn invocation_event(
     ordinal: u64,
     event: RuntimeEventKind,
     parent_event: &str,
-) -> Result<ChatEventEnvelope, String> {
-    let payload = if event == RuntimeEventKind::Started {
-        serde_json::json!({"agent":"child-agent","task":"核对原记录","message_id":"turn"})
-    } else {
-        serde_json::json!({"agent":"child-agent","output":"原子代理结果🙂","duration_ms":1,"message_id":"turn"})
+) -> Result<ExecEvent, String> {
+    use echo_agent::subagent::{
+        ExecutionMode, SubagentEvent, SubagentEventPayload, SubagentInvocationIdentity,
+        SubagentOutcome, SubagentStatus,
     };
-    let exec = ExecEvent::subagent(
+    let identity = EventIdentity::new("child-stream", "turn")
+        .and_then(|value| value.with_conversation_id("conversation"))
+        .and_then(|value| value.with_run_id("run"))
+        .and_then(|value| value.with_message_id("turn"))
+        .and_then(|value| value.with_execution_id("child-execution"))
+        .and_then(|value| value.with_parent_event_id(parent_event))
+        .map_err(|error| error.to_string())?;
+    let lineage = echo_agent::tools::SubagentLineage {
+        agent_name: Some("child-agent".into()),
+        execution_id: Some("child-execution".into()),
+        run_id: Some("run".into()),
+        parent_agent: Some("main".into()),
+        parent_execution_id: Some("main-execution".into()),
+        parent_event_id: Some(parent_event.into()),
+        agent_path: Some("root/child-agent".into()),
+        ..Default::default()
+    };
+    let mut invocation =
+        SubagentInvocationIdentity::from_lineage("main", "child-agent", &identity, Some(&lineage))
+            .map_err(|error| error.to_string())?;
+    invocation.agent_session_id = Some("child-session".into());
+    invocation.child_conversation_id = Some("child-conversation".into());
+    invocation.child_turn_id = Some("child-turn".into());
+    invocation.child_message_id = Some("child-message".into());
+    let original = match event {
+        RuntimeEventKind::Started => SubagentEvent::DispatchStarted {
+            parent: "main".into(),
+            agent: "child-agent".into(),
+            mode: ExecutionMode::Sync,
+            task: "核对原记录".into(),
+            execution_id: Some("child-execution".into()),
+            run_id: Some("run".into()),
+            conversation_id: Some("conversation".into()),
+            message_id: Some("turn".into()),
+            background: false,
+        },
+        RuntimeEventKind::Completed => SubagentEvent::DispatchCompleted {
+            parent: "main".into(),
+            agent: "child-agent".into(),
+            duration_ms: 1,
+            tokens_used: None,
+            iterations: Some(1),
+            output: "原子代理结果🙂".into(),
+            outcome: SubagentOutcome::terminal(
+                SubagentStatus::Completed,
+                "原子代理结果🙂",
+                Vec::new(),
+            ),
+            execution_id: Some("child-execution".into()),
+            run_id: Some("run".into()),
+        },
+        _ => return Err("unsupported native activity fixture event".into()),
+    };
+    let value = serde_json::to_value(&original).map_err(|error| error.to_string())?;
+    let payload = value
+        .as_object()
+        .and_then(|variants| variants.values().next())
+        .cloned()
+        .ok_or("original event payload missing")?;
+    let envelope = EventEnvelope::new(
+        &identity,
+        ordinal,
+        identity.parent_event_id.clone(),
+        SubagentEventPayload {
+            invocation,
+            event: original,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(ExecEvent::invocation(
         "workspace",
         "conversation",
         "run",
-        "task",
         "child-execution",
         event,
         payload,
     )
     .with_agent("child-agent")
     .with_framework_event(SubagentEventMetadata {
-        schema_version: echo_agent::agent::AGENT_EVENT_SCHEMA_VERSION,
-        event_id: format!("child-native-{ordinal}"),
-        content_hash: format!("controlled-hash-{ordinal}"),
+        schema_version: envelope.schema_version,
+        event_id: envelope.event_id.to_string(),
+        content_hash: envelope.content_hash.clone(),
         sequence: ordinal,
-        stream_id: "child-stream".into(),
-        turn_id: "child-execution".into(),
+        stream_id: envelope.stream_id.to_string(),
+        turn_id: envelope.turn_id.to_string(),
         message_id: Some("turn".into()),
         execution_id: "child-execution".into(),
         parent_event_id: Some(parent_event.into()),
-        timestamp: Utc::now().to_rfc3339(),
+        timestamp: envelope.timestamp.to_rfc3339(),
         parent_agent: "main".into(),
         agent_name: "child-agent".into(),
-        parent_execution_id: Some("main-execution".into()),
-        agent_path: None,
-        task_id: Some("task".into()),
-        attempt: Some(1),
-        plan_revision: Some(1),
-    });
+        agent_session_id: envelope.payload.invocation.agent_session_id,
+        child_conversation_id: envelope.payload.invocation.child_conversation_id,
+        child_turn_id: envelope.payload.invocation.child_turn_id,
+        child_message_id: envelope.payload.invocation.child_message_id,
+        parent_execution_id: envelope.payload.invocation.parent_execution_id,
+        agent_path: envelope.payload.invocation.agent_path,
+    }))
+}
+fn subagent(
+    log: &ChatEventLog,
+    ordinal: u64,
+    event: RuntimeEventKind,
+    parent_event: &str,
+) -> Result<ChatEventEnvelope, String> {
     log.append(
         "workspace",
         Some("conversation"),
         "turn",
-        ChatDriverEvent::Execution(Box::new(exec)),
+        ChatDriverEvent::Execution(Box::new(invocation_event(ordinal, event, parent_event)?)),
     )
     .map_err(|error| error.to_string())
 }
@@ -323,37 +398,41 @@ pub(crate) fn native_presentation_retention_case(root: &std::path::Path) -> Resu
             .is_some_and(|message| message.final_answer_confirmed)
     );
     // 给同源React消费的控制夹具；默认测试不写产品数据，不运行模型/工具/App。
-    if let Some(output) = std::env::var_os("ECLIP_UI_PRESENTATION_FIXTURE_OUT") {
+    if let Some(output) = std::env::var_os("ECHO_UI_PRESENTATION_FIXTURE_OUT") {
         let data = serde_json::json!({"verification":"controlled original ChatEventLog -> real checkpoint/prune/cold DTO; not live provider/native App","live":live,"cold":cold,"messages":messages});
-        fs::write(
+        std::fs::write(
             PathBuf::from(output),
             serde_json::to_vec_pretty(&data).map_err(|error| error.to_string())?,
         )
         .map_err(|error| error.to_string())?;
     }
+    // 表语义替代：露出的派生覆盖与 presentation anchor 都是 `chat_control`
+    // 当前行；用同一 control_id 改写/删除它们，而不是改写派生文件。
     let selected =
         stream_id("workspace", Some("conversation"), "turn").map_err(|error| error.to_string())?;
-    let path = cold_log
-        .stream_dir(&selected)
-        .join(NATIVE_HISTORY_DIRECTORY);
-    let coverage =
-        FileCheckpointStore::<NativePublicationCoverage>::open(path.join("coverage.json"));
-    let mut old = coverage
-        .load()
-        .map_err(|error| error.to_string())?
-        .ok_or("coverage missing")?;
+    let coverage_payload = checkpoint_payload(&cold_log, "workspace", "conversation", "coverage")?
+        .ok_or("coverage row missing")?;
+    let mut old: PersistedCheckpoint<NativePublicationCoverage> =
+        serde_json::from_value(coverage_payload).map_err(|error| error.to_string())?;
     old.state.presentation = None;
-    coverage
-        .save(&old.journal_identity, &old.state, old.sequence)
-        .map_err(|error| error.to_string())?;
-    fs::remove_file(path.join(format!(
-        "{}.json",
-        presentation_key(&selected, "turn").map_err(|error| error.to_string())?
-    )))
-    .map_err(|error| error.to_string())?;
-    let partial = read(&cold_log)?;
-    assert!(!partial.prefix_complete);
-    assert!(partial.records.is_empty());
+    put_checkpoint_row(
+        &cold_log,
+        "workspace",
+        "conversation",
+        "coverage",
+        serde_json::to_value(&old).map_err(|error| error.to_string())?,
+        Some(old.sequence),
+    )?;
+    delete_control_row(
+        &cold_log,
+        "workspace",
+        "conversation",
+        &presentation_key(&selected, "turn").map_err(|error| error.to_string())?,
+    )?;
+    assert!(
+        read(&cold_log).is_err(),
+        "missing current presentation coverage must be explicit; no replay repair or complete-empty result"
+    );
     assert!(
         saved(&cold_log, "final", &cf, None)?.final_answer_confirmed,
         "展示缺口不改变原final许可"
@@ -614,18 +693,18 @@ async fn standard_chart_result_projection_requires_declared_public_data_and_exac
 }
 
 #[test]
-fn plan_revision_projection_keeps_exact_committed_revision_and_count() -> Result<(), String> {
-    use crate::tasks::task_runtime::executor::ExecEventScope;
+fn goal_revision_keeps_original_facts_without_creating_graph_display_activity() -> Result<(), String>
+{
     let exec = ExecEvent::run(
         "workspace",
         "conversation",
         "run-1",
-        RuntimeEventKind::PlanRevisionCommitted,
-        serde_json::json!({"revision": 2, "task_count": 6}),
+        RuntimeEventKind::RunGoalUpdated,
+        serde_json::json!({"goal_revision":2,"requirement_count":6}),
     );
     let envelope = ChatEventEnvelope {
         schema_version: super::CHAT_EVENT_SCHEMA_VERSION,
-        event_id: "revision-event".into(),
+        event_id: "goal-revision-event".into(),
         content_hash: "controlled-hash".into(),
         sequence: 7,
         stream_id: "main-stream".into(),
@@ -637,24 +716,34 @@ fn plan_revision_projection_keeps_exact_committed_revision_and_count() -> Result
         timestamp: Utc::now(),
         payload: ChatDriverEvent::Execution(Box::new(exec)),
     };
-    let record = presentation_record(&envelope, &[]).ok_or("task revision record missing")?;
-    assert_eq!(record.cursor.sequence, 7);
-    assert_eq!(record.scope.message_id, "turn");
-    match record.payload {
-        NativePresentationPayload::TaskRevision { event } => {
-            assert_eq!(event.scope, ExecEventScope::Run);
-            assert_eq!(event.event, RuntimeEventKind::PlanRevisionCommitted);
-            assert_eq!(event.payload["revision"], 2);
-            assert_eq!(event.payload["task_count"], 6);
-            assert_eq!(event.run_id, "run-1");
-        }
-        _ => return Err("expected task revision payload".to_string()),
-    }
+    assert!(
+        presentation_record(&envelope, &[]).is_none(),
+        "Goal changes cannot create graph activities"
+    );
+    let ChatDriverEvent::Execution(event) = &envelope.payload else {
+        return Err("Goal source missing".into());
+    };
+    assert_eq!(event.run_id, "run-1");
+    assert_eq!(
+        event.payload.get("goal_revision"),
+        Some(&serde_json::json!(2))
+    );
+    assert_eq!(
+        event.payload.get("requirement_count"),
+        Some(&serde_json::json!(6))
+    );
+    assert_eq!(envelope.sequence, 7);
+    assert_eq!(envelope.message_id, "turn");
+    let retired = serde_json::json!({"kind":"task_revision","data":{"event":event}});
+    assert!(
+        serde_json::from_value::<NativePresentationPayload>(retired).is_err(),
+        "retired graph display data must not be accepted as current activity"
+    );
     Ok(())
 }
 
 #[test]
-fn task_revision_projection_ignores_unrelated_run_events() -> Result<(), String> {
+fn native_activity_projection_ignores_unrelated_run_events() -> Result<(), String> {
     let exec = ExecEvent::run(
         "workspace",
         "conversation",
@@ -788,82 +877,105 @@ fn question_release_projection_keeps_cleanup_and_explicit_outcome_separate() -> 
 }
 
 #[test]
-fn old_presentation_checkpoint_rebuilds_new_activity_kinds_from_retained_journal()
--> Result<(), String> {
-    let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let root = temp.path().join("activity-upgrade");
-    let retention = ChatEventRetention::default();
-    let log = ChatEventLog::open(&root, retention).map_err(|error| error.to_string())?;
-    append(
-        &log,
-        1,
-        AgentEvent::AssistantMessage {
-            block: block("body", AssistantPhase::Commentary, "原始正文"),
-        },
-    )?;
-    log.append(
-        "workspace",
-        Some("conversation"),
-        "turn",
-        ChatDriverEvent::Execution(Box::new(ExecEvent::run(
-            "workspace",
-            "conversation",
-            "run",
-            RuntimeEventKind::PlanRevisionCommitted,
-            serde_json::json!({"revision": 2, "task_count": 6}),
-        ))),
-    )
-    .map_err(|error| error.to_string())?;
-    let live = read(&log)?;
-    assert!(live.records.iter().any(|record| matches!(
-        record.payload,
-        NativePresentationPayload::TaskRevision { .. }
-    )));
-    let selected =
-        stream_id("workspace", Some("conversation"), "turn").map_err(|error| error.to_string())?;
-    let directory = log.stream_dir(&selected).join(NATIVE_HISTORY_DIRECTORY);
-    // 模拟旧版已经追平head但尚不认识任务/提问的真实耐久派生缓存。
-    let coverage = FileCheckpointStore::<serde_json::Value>::open(directory.join("coverage.json"));
-    let mut frame = coverage
-        .load()
-        .map_err(|error| error.to_string())?
-        .ok_or("coverage missing")?;
-    frame
-        .state
-        .get_mut("presentation")
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or("presentation coverage missing")?
-        .remove("projection_version");
-    coverage
-        .save(&frame.journal_identity, &frame.state, frame.sequence)
-        .map_err(|error| error.to_string())?;
-    let checkpoint = FileCheckpointStore::<serde_json::Value>::open(directory.join(format!(
-        "{}.json",
-        presentation_key(&selected, "turn").map_err(|error| error.to_string())?
-    )));
-    let mut frame = checkpoint
-        .load()
-        .map_err(|error| error.to_string())?
-        .ok_or("presentation missing")?;
-    frame.state["records"] = serde_json::json!([]);
-    checkpoint
-        .save(&frame.journal_identity, &frame.state, frame.sequence)
-        .map_err(|error| error.to_string())?;
-    drop(log);
-    let cold = ChatEventLog::open(&root, retention).map_err(|error| error.to_string())?;
-    let restored = read(&cold)?;
-    assert_eq!(
-        restored
-            .records
-            .iter()
-            .filter(|record| matches!(
-                record.payload,
-                NativePresentationPayload::TaskRevision { .. }
-            ))
-            .count(),
-        1
-    );
-    assert!(restored.prefix_complete);
+fn malformed_current_presentation_is_rejected_without_replaying_changes() -> Result<(), String> {
+    for mode in ["coverage-version", "activity-body"] {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path().join(mode);
+        let retention = ChatEventRetention::default();
+        let log = ChatEventLog::open(&root, retention).map_err(|error| error.to_string())?;
+        let parent = append(
+            &log,
+            1,
+            AgentEvent::AssistantMessage {
+                block: block("body", AssistantPhase::Commentary, "原始正文"),
+            },
+        )?;
+        let ChatDriverEvent::Agent(parent_event) = &parent.payload else {
+            return Err("original source event missing".into());
+        };
+        subagent(
+            &log,
+            1,
+            RuntimeEventKind::Started,
+            parent_event.event_id.as_str(),
+        )?;
+        let live = read(&log)?;
+        assert_eq!(
+            live.records
+                .iter()
+                .filter(|record| matches!(
+                    record.payload,
+                    NativePresentationPayload::Subagent { .. }
+                ))
+                .count(),
+            1
+        );
+        let database = log
+            .store
+            .get()
+            .map_err(|error| error.to_string())?
+            .database()
+            .clone();
+        let change_count =
+            super::chat_event_store_tests::change_row_count(&log, "workspace", "conversation")?;
+        let damaged_id = if mode == "coverage-version" {
+            let mut coverage: PersistedCheckpoint<serde_json::Value> = serde_json::from_value(
+                checkpoint_payload(&log, "workspace", "conversation", "coverage")?
+                    .ok_or("coverage missing")?,
+            )
+            .map_err(|error| error.to_string())?;
+            coverage
+                .state
+                .get_mut("presentation")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or("presentation coverage missing")?
+                .remove("projection_version");
+            put_checkpoint_row(
+                &log,
+                "workspace",
+                "conversation",
+                "coverage",
+                serde_json::to_value(coverage).map_err(|error| error.to_string())?,
+                Some(2),
+            )?;
+            read_business(&database,|connection|connection.query_row("SELECT source_content_id FROM echo_agent_chat_publication WHERE workspace_id='workspace' AND conversation_id='conversation' AND publication_key='coverage'",[],|row|row.get::<_,String>(0)).map_err(|error|ChatEventLogError::Storage(error.to_string()))).map_err(|error|error.to_string())?
+        } else {
+            let id=read_business(&database,|connection|connection.query_row("SELECT source_content_id FROM echo_agent_chat_publication WHERE workspace_id='workspace' AND conversation_id='conversation' AND publication_key LIKE 'activity-body:%' ORDER BY publication_key DESC LIMIT 1",[],|row|row.get::<_,String>(0)).map_err(|error|ChatEventLogError::Storage(error.to_string()))).map_err(|error|error.to_string())?;
+            write_business(&database,|connection|{
+                connection.execute("UPDATE echo_agent_content_blob SET payload=zeroblob(byte_length) WHERE content_id=?1",echo_agent::sqlite::rusqlite::params![id]).map_err(|error|ChatEventLogError::Storage(error.to_string()))?;Ok(())
+            }).map_err(|error|error.to_string())?;
+            id
+        };
+        let raw = |database: &echo_agent::sqlite::SqliteDatabase| -> Result<Vec<u8>, String> {
+            read_business(database, |connection| {
+                connection
+                    .query_row(
+                        "SELECT payload FROM echo_agent_content_blob WHERE content_id=?1",
+                        echo_agent::sqlite::rusqlite::params![damaged_id],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .map_err(|error| ChatEventLogError::Storage(error.to_string()))
+            })
+            .map_err(|error| error.to_string())
+        };
+        let before = raw(&database)?;
+        drop(log);
+        let cold = ChatEventLog::open(&root, retention).map_err(|error| error.to_string())?;
+        assert!(
+            read(&cold).is_err(),
+            "{mode}: damaged current presentation must be rejected, never replay repaired"
+        );
+        assert_eq!(
+            raw(&database)?,
+            before,
+            "{mode}: refusing the read must preserve the exact damaged current original"
+        );
+        assert_eq!(
+            super::chat_event_store_tests::change_row_count(&cold, "workspace", "conversation")?,
+            change_count,
+            "{mode}: malformed current rows cannot be repaired by consuming or rewriting original history"
+        );
+    }
     Ok(())
 }
 
@@ -945,11 +1057,20 @@ async fn native_presentation_batch_loads_each_root_once_and_keeps_missing_source
         values.last(),
         Some(Err(ChatEventLogError::NativeHistoryGap { .. }))
     ));
-    for operation in ["journal_sync", "coverage_load", "coverage_save"] {
-        assert_eq!(
-            counts.get(operation).ok_or("missing I/O count")?.attempted,
-            1,
-            "{operation}"
+    let coverage = counts
+        .get("coverage_load")
+        .ok_or("missing current coverage read observation")?;
+    assert_eq!(
+        (coverage.attempted, coverage.succeeded, coverage.failed),
+        (1, 1, 0),
+        "one exact current coverage read serves the whole batch"
+    );
+    for operation in ["journal_sync", "coverage_save", "anchor_save"] {
+        assert!(
+            counts
+                .get(operation)
+                .is_none_or(|count| count.attempted == 0),
+            "current read must not invent a {operation} operation"
         );
     }
     assert_eq!(
@@ -965,6 +1086,196 @@ async fn native_presentation_batch_loads_each_root_once_and_keeps_missing_source
             .ok_or("missing witness count")?
             .attempted,
         7
+    );
+    Ok(())
+}
+
+#[test]
+fn ordinary_invocation_source_rejects_foreign_or_incomplete_metadata_without_writing_history()
+-> Result<(), String> {
+    let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let log = ChatEventLog::open(root.path(), ChatEventRetention::default())
+        .map_err(|error| error.to_string())?;
+    let original = append(
+        &log,
+        1,
+        AgentEvent::AssistantMessage {
+            block: block("original", AssistantPhase::Commentary, "原来源"),
+        },
+    )?;
+    let ChatDriverEvent::Agent(parent) = original.payload else {
+        return Err("original parent missing".into());
+    };
+    let event = invocation_event(1, RuntimeEventKind::Started, parent.event_id.as_str())?;
+    validate_driver_event(&ChatDriverEvent::Execution(Box::new(event.clone())))
+        .map_err(|error| error.to_string())?;
+    validate_event_stream_identity(
+        "workspace",
+        Some("conversation"),
+        "turn",
+        &ChatDriverEvent::Execution(Box::new(event.clone())),
+    )
+    .map_err(|error| error.to_string())?;
+    let before =
+        super::chat_event_store_tests::change_row_count(&log, "workspace", "conversation")?;
+    for mode in [
+        "execution",
+        "agent",
+        "scope",
+        "workspace",
+        "conversation",
+        "message",
+        "parent",
+        "parent-execution",
+        "parent-event",
+        "payload-execution",
+        "payload-run",
+        "sequence",
+        "event-id",
+        "hash",
+        "stream",
+        "timestamp",
+        "version",
+        "session",
+        "child-conversation",
+        "child-turn",
+        "child-message",
+    ] {
+        let mut changed = event.clone();
+        match mode {
+            "execution" => changed.execution_id = Some("foreign".into()),
+            "agent" => changed.agent = Some("foreign".into()),
+            "scope" => changed.scope = crate::tasks::task_runtime::executor::ExecEventScope::Run,
+            "workspace" => changed.workspace_id = "foreign".into(),
+            "conversation" => changed.conversation_id = "foreign".into(),
+            "payload-execution" => {
+                changed
+                    .payload
+                    .as_object_mut()
+                    .ok_or("payload not an object")?
+                    .insert("execution_id".into(), serde_json::json!("foreign"));
+            }
+            "payload-run" => {
+                changed
+                    .payload
+                    .as_object_mut()
+                    .ok_or("payload not an object")?
+                    .insert("run_id".into(), serde_json::json!("foreign"));
+            }
+            _ => {
+                let metadata = changed.framework_event.as_mut().ok_or("metadata missing")?;
+                match mode {
+                    "message" => metadata.message_id = Some("foreign".into()),
+                    "parent" => metadata.parent_agent = "foreign".into(),
+                    "parent-execution" => {
+                        metadata.parent_execution_id = Some(metadata.execution_id.clone())
+                    }
+                    "parent-event" => metadata.parent_event_id = Some(metadata.event_id.clone()),
+                    "sequence" => metadata.sequence = 0,
+                    "event-id" => metadata.event_id.clear(),
+                    "hash" => metadata.content_hash = "sha256:damaged".into(),
+                    "stream" => metadata.stream_id.clear(),
+                    "timestamp" => metadata.timestamp = "invalid".into(),
+                    "version" => metadata.schema_version = 0,
+                    "session" => metadata.agent_session_id = None,
+                    "child-conversation" => metadata.child_conversation_id = Some("".into()),
+                    "child-turn" => metadata.child_turn_id = None,
+                    "child-message" => metadata.child_message_id = Some(" ".into()),
+                    _ => return Err(format!("unknown test mode {mode}")),
+                }
+            }
+        }
+        assert!(
+            log.append(
+                "workspace",
+                Some("conversation"),
+                "turn",
+                ChatDriverEvent::Execution(Box::new(changed))
+            )
+            .is_err(),
+            "{mode}: invalid source reached the original history writer"
+        );
+        assert_eq!(
+            super::chat_event_store_tests::change_row_count(&log, "workspace", "conversation")?,
+            before,
+            "{mode}: rejection changed history"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_invocation_presentation_keeps_original_hash_parent_and_all_child_window_ids()
+-> Result<(), String> {
+    let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let log = ChatEventLog::open(root.path(), ChatEventRetention::default())
+        .map_err(|error| error.to_string())?;
+    let parent = append(
+        &log,
+        1,
+        AgentEvent::AssistantMessage {
+            block: block("original", AssistantPhase::Commentary, "原来源"),
+        },
+    )?;
+    let ChatDriverEvent::Agent(parent_event) = parent.payload else {
+        return Err("parent source missing".into());
+    };
+    let event = invocation_event(1, RuntimeEventKind::Started, parent_event.event_id.as_str())?;
+    let expected = event
+        .framework_event
+        .clone()
+        .ok_or("expected metadata missing")?;
+    let actual = log
+        .append(
+            "workspace",
+            Some("conversation"),
+            "turn",
+            ChatDriverEvent::Execution(Box::new(event)),
+        )
+        .map_err(|error| error.to_string())?;
+    let supplement = read(&log)?;
+    let record = supplement
+        .records
+        .iter()
+        .find(|record| record.cursor.sequence == actual.sequence)
+        .ok_or("original invocation activity missing")?;
+    assert_eq!(record.content_hash, actual.content_hash);
+    assert_eq!(record.event_id, actual.event_id);
+    assert_eq!(
+        record.scope.conversation_id.as_deref(),
+        Some("conversation")
+    );
+    assert_eq!(record.scope.root_turn_id, "turn");
+    let NativePresentationPayload::Subagent { event } = &record.payload else {
+        return Err("ordinary invocation payload missing".into());
+    };
+    let metadata = event
+        .framework_event
+        .as_ref()
+        .ok_or("record lost original witness")?;
+    assert_eq!(metadata, &expected);
+    assert_eq!(
+        metadata.parent_event_id.as_deref(),
+        Some(parent_event.event_id.as_str())
+    );
+    assert_eq!(
+        metadata.parent_execution_id.as_deref(),
+        Some("main-execution")
+    );
+    assert_eq!(metadata.agent_session_id.as_deref(), Some("child-session"));
+    assert_eq!(
+        metadata.child_conversation_id.as_deref(),
+        Some("child-conversation")
+    );
+    assert_eq!(metadata.child_turn_id.as_deref(), Some("child-turn"));
+    assert_eq!(metadata.child_message_id.as_deref(), Some("child-message"));
+    let wire = serde_json::to_value(event).map_err(|error| error.to_string())?;
+    assert!(wire.get("task_id").is_none());
+    assert!(wire.get("subagent_run_id").is_none());
+    assert!(wire.pointer("/framework_event/plan_revision").is_none());
+    assert_eq!(
+        wire.get("execution_id").and_then(serde_json::Value::as_str),
+        Some("child-execution")
     );
     Ok(())
 }
