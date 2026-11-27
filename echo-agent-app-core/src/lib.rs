@@ -4,6 +4,7 @@ pub(crate) mod agent_pool;
 pub(crate) mod agent_router;
 pub(crate) mod analysis;
 pub(crate) mod analysis_runtime;
+pub(crate) mod application_backup;
 pub(crate) mod attachments;
 pub(crate) mod auto_memory;
 pub(crate) mod channel_delivery;

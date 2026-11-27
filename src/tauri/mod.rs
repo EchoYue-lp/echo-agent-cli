@@ -88,6 +88,8 @@ pub fn build_tauri_app(
             commands::workspace::switch_workspace,
             commands::workspace::exit_workspace,
             commands::workspace::link_project,
+            commands::application_backup::create_application_backup,
+            commands::application_backup::restore_application_backup,
             // Session
             commands::session::get_session,
             commands::session::reset_session,

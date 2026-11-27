@@ -3051,6 +3051,59 @@ pub(crate) const CHAT_CONTROL_CHANNEL_DELIVERY: &str = "channel_delivery";
 pub(crate) const CHAT_CONTROL_NATIVE_CHECKPOINT: &str = "native_checkpoint";
 const CHAT_CONTROL_FACT_RECEIPT: &str = "command_fact";
 
+pub(crate) fn visit_snapshot_command_cells(
+    connection: &echo_agent::sqlite::rusqlite::Connection,
+    mut visit: impl FnMut(&crate::tasks::task_runtime::types::BackgroundCellState) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut statement = connection.prepare(
+        "SELECT control_id, workspace_id, conversation_id, turn_id, control_kind,
+                status, revision, position, payload_content_id
+         FROM echo_agent_chat_control
+         WHERE control_kind = ?1",
+    )?;
+    let mut rows = statement.query([CHAT_CONTROL_COMMAND_CELL])?;
+    while let Some(row) = rows.next()? {
+        let control = decode_control(connection, row)?;
+        let stored: PersistedCommandCell = serde_json::from_value(control.payload)?;
+        let expected_status = if stored.cell.is_active() {
+            "active"
+        } else {
+            "settled"
+        };
+        anyhow::ensure!(
+            stored.cell.cell_id == control.control_id && control.status == expected_status,
+            "snapshot command cell disagrees with its control row"
+        );
+        if !stored.cell.is_active() {
+            visit(&stored.cell)?;
+        }
+    }
+    let mut statement = connection.prepare(
+        "SELECT control_id, workspace_id, conversation_id, turn_id, control_kind,
+                status, revision, position, payload_content_id
+         FROM echo_agent_chat_control
+         WHERE control_kind = ?1 AND status = 'ready'",
+    )?;
+    let mut rows = statement.query([CHAT_CONTROL_COMMAND_WATCH])?;
+    while let Some(row) = rows.next()? {
+        let control = decode_control(connection, row)?;
+        let PersistedCommandWatch::Ready { result } = serde_json::from_value(control.payload)?
+        else {
+            anyhow::bail!("snapshot command watch disagrees with its ready control row");
+        };
+        anyhow::ensure!(
+            command_cell_watch_receipt_key(&result.receipt) == control.control_id
+                && result.receipt.workspace_id == control.workspace_id
+                && result.receipt.conversation_id == control.conversation_id
+                && result.receipt.cell_id == result.cell.cell_id
+                && !result.cell.is_active(),
+            "snapshot command watch disagrees with its ready control row"
+        );
+        visit(&result.cell)?;
+    }
+    Ok(())
+}
+
 fn read_changes_in_connection(
     connection: &echo_agent::sqlite::rusqlite::Connection,
     workspace_id: &str,

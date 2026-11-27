@@ -40,6 +40,9 @@ pub mod analysis_runtime {
 pub mod attachments {
     pub use crate::attachments::*;
 }
+pub mod application_backup {
+    pub use crate::application_backup::*;
+}
 pub mod auto_memory {
     pub use crate::auto_memory::*;
 }

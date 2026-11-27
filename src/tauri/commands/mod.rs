@@ -7,6 +7,7 @@
 //! - Return DTOs
 
 pub mod analysis;
+pub mod application_backup;
 pub mod channels;
 pub mod chat;
 pub mod config;
