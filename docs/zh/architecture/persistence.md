@@ -134,6 +134,8 @@ EKO 既有 conversation visibility 文件保存归档选择，以及按 conversa
 正式任务的 Task DAG 和生命周期仍由 TaskRuntime Journal 拥有，不能塞进 `AgentCheckpoint`。
 Managed transcript 替换先导入可见前缀并建立投影 generation，再用 CAS 写入匹配的 Agent checkpoint。若两次提交之间崩溃，EKO 只凭精确导入回执恢复，不通过旧 `load_messages` 绕过 Managed 权威。
 
+在 Unix 上，应用备份和恢复目录从创建时起限制为所有者访问，发布时沿用该权限。macOS 在创建暂存目录时阻止继承父目录的 ACL。
+
 ## Trace：诊断，不是恢复权威
 
 EKO 为 Agent 配置 `RunStore` 后，会保存 invocation Trace，并通过 `/trace`、`/runs` 和 observability panel 展示：

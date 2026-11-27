@@ -1724,7 +1724,8 @@ struct StagingDirectory {
 impl StagingDirectory {
     fn create(parent: &Path, name: &str) -> anyhow::Result<Self> {
         let path = parent.join(format!(".{name}.staging-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path)?;
+        // The published bundle keeps the staging directory's permissions.
+        echo_agent::utils::fs::create_private_directory(&path)?;
         Ok(Self {
             path,
             published: false,
