@@ -1,73 +1,39 @@
-# EKO 架构说明
+# Echo 架构说明
 
-本文区分 `echo-agent-cli` 当前生产架构与 [ADR 0050](../adr/0050-gui-product-convergence.md)
-已批准的收敛目标。ReAct、tool、memory、MCP、workflow 等通用机制归框架；EKO 的 LSP 消费路径已移除；框架 A2A/LSP API 仍保留，等待两个消费者验收。框架公开合同继续由 `echo-agent` 自身维护。
+2026-11-18 当前执行合同：Echo 采用已确认的个人桌面轻量设计。主 Agent 根据真实结果判断完成，取消通用 Goal/Review/产物证明门禁；原执行路径保存 Run/ToolCall/子调用结果，UI、Trace、异步通知不拥有终态。Todo 按 conversation 共享跨 Run，同一会话新 Run 可继续更新；失去 owner 的旧活动运行标 Interrupted，新 Run 接续，不重发未知写入。保权限、角色/深度、HITL、实际 EOF、原 scope/数据库/产品代际、raw/approved、opaque/native 与必要入口去重。默认备份只含 SQLite 和应用托管文件，外部项目/用户库/远端为依赖。包在恢复安装时完整校验；安装后普通可写根不对照旧快照 SHA、不新增全量启动扫描，历史文件按清单在读取时校验。Framework 独立可选 DAG/存储合同保留。源码与验收仍进行中，旧段落中的通用证明/精确续跑要求及旧通过数字仅保历史切点。详见[ADR 0072](../adr/0072-personal-desktop-lightweight-execution.md)。
+
+本文说明当前SQLite业务表源码和正在实施的GUI/IM/cron统一运行上下文。通用ReAct、模型、工具、DAG/Subagent、存储trait等由echo-agent维护；产品scope、HITL策略、路径根、界面、投递与生命周期由app-core装配。当前新源尚待统一编译、生产链路与性能验收，本文不把设计方向或旧局部通过写成完成。
+
+2026-11-16 最新确认：Echo 退出应用通用 DAG，以主 Agent、普通 Todo、按需委派和真实目标验收组织工作。此为当前实施目标，图专用工具、schema/IPC/UI及恢复退役尚在功能开发；Framework独立可选DAG继续保留，旧图通过不能签新应用资格。见[ADR 0071](../adr/0071-main-agent-without-app-dag.md)。
 
 ## 产品边界
 
-EKO 是运行在用户机器上的本地个人助理。已批准目标只有 GUI 产品主入口，继续保留 IM 消息与
+Echo 是运行在用户机器上的本地个人助理。已批准目标只有 GUI 产品主入口，继续保留 IM 消息与
 cron 后台触发。GUI 内置终端、Agent shell、桌面启动参数和独立 SDK Host stdio 均继续保留。
 
-当前基线仍包含 TUI、REPL、CLI/JSONL 和 channel 适配。IM handler、session coordinator
-与 input pump 已归 app-core `channel_runtime`，GUI 与保留的 channel bin 入口复用同一
-`ApplicationServices`、ChannelRuntime 和生命周期 owner；`src/cli/channels.rs` 仅转发。
-旧的终端入口持续扩张与对等目标已被替代。实际删除终端入口仍须保留路径的完整结果与
-生命周期验收，包括 IM/cron、隐藏窗口、真正退出和共享恢复；源码接管不等于原生验收。
-本次文档改动不删除运行入口或协议。
+当前维护的任务触发面是GUI、IM与cron。独立TUI/REPL/CLI/JSONL产品入口不属于保留目标；GUI内置终端、Agent shell、桌面启动和独立SDK Host stdio继续保留。历史入口材料不能反向要求三套任务状态权威。
 
-| 层                           | 职责                                                                                                            |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `echo-agent`                 | ReAct、模型协议、tools、DAG、Subagent、memory/store trait、MCP/LSP、workflow 通用机制                           |
-| `echo-agent-app-core`        | EKO runtime、workspace、conversation、TaskRuntime 文件投影、AgentPool、HITL、Plugin、分析/研究产品策略 |
-| `src/cli` / `src/tui`        | 当前待退役的终端适配；IM 转发到 app-core 原 owner，桌面共享依赖继续保留                                                                 |
-| `src/tauri` / `web-frontend` | typed Tauri IPC、GUI 状态投影和交互                                                                             |
-| `src-tauri`                  | 桌面进程入口、窗口和平台能力                                                                                    |
+| 层 | 职责 |
+| --- | --- |
+| echo-agent | AgentTurnDriver、ReAct、模型协议、tools、通用DAG/Subagent、memory/store trait、MCP/workflow |
+| echo-agent-app-core | TaskRuntime、ConversationInput/occurrence接纳、workspace运行owner、HITL/投递/恢复、产品SQLite装配 |
+| src/tauri 与 web-frontend | typed IPC、GUI输入/流式展示和交互投影；不自行推断执行成功 |
+| src-tauri | 桌面进程、窗口和平台生命周期 |
 
-EKO 专属的 workspace identity、GUI 投影、worktree、review policy、资源预算和删除策略
-留在应用层。可以跨产品复用的 task graph、状态迁移、模型协议和 tool contract 留在框架。
+产品scope、review/worktree策略与数据根留应用；通用机制按独立复用语义放框架，不因只有一个外部消费者而复制。
 
-## R4 App-Core Modules and Facade
+## App-Core模块与Facade
 
-R4 keeps the framework/app split above and makes it auditable in the physical
-tree. `echo-agent-app-core::api` is the supported import boundary for CLI, TUI,
-Tauri, channel, examples and integration tests. It is a re-export facade only;
-it does not introduce a second runtime, store, DAG traversal, retry loop,
-terminal reducer or publication registry. Implementation modules are
-crate-private; callers use the facade rather than relying on internal paths.
+echo-agent-app-core::api是Tauri、渠道、示例和集成测试的受控导入边界，负责re-export，不另建runtime/store/DAG/retry/terminal owner。state/workspace/infra分别保原应用聚合、固定scope资源与factory；TaskRuntime store/SQL adapter拥有轻量运行与调用当前记录，执行适配只复用原driver和产品策略；图专用adapter按本轮目标退役。AgentRouter、ChatEventLog、工具repo与Trace各保其事实边界。
 
-The former aggregate files are now directory facades with authority-oriented
-source files. `state` owns configuration, connection/storage DTOs,
-workspace/delivery scope and the `AppState` aggregate. `tasks::task_runtime::store`
-owns the EKO file journal, plan/run projections, recovery and workspace
-supervisor; `tasks::task_runtime::executor` owns only resource, dispatch,
-review, unattended and event adapters around framework
-`RuntimeTaskService`/`RuntimeDagController`. `agent_router`, `chat_event_log`,
-`agent_pool`, `extension_control`, `plugin_runtime` and `infra` follow the same
-address/inbox, journal/projection, admission/generation, policy/publication and
-factory/store/diagnostic boundaries.
-
-AgentPool admission is now backed by the framework
-`echo_agent::agent::admission::KeyedExecutionAdmission`, which owns opaque-key
-leases, per-key process permits, retirement fences, close and idle waits. EKO
-retains Agent creation, capacity classes, cache eviction, workspace generation,
-ToolControl, Plugin/MCP/model publication and product receipt mapping.
-
-The split is namespace-preserving and item-boundary based, so JSON/JSONL,
-serde/TS bindings, file layout, error codes and five-surface behavior do not
-change during that split; this is not a requirement to expand retired product targets. A product-neutral framework primitive does not wait for a second
-consumer; placement is decided by standalone semantics, dependency direction,
-and independent framework tests, examples, and documentation. A separate EKO
-contracts/domain/runtime crate remains a distinct packaging decision and is
-created only when dependency isolation, compile measurements, and multiple EKO
-consumers justify it. See [ADR 0025](../adr/0025-app-core-global-modularization.md)
-and the cross-repository [framework capability placement audit](../../../../docs/2026-08-30-framework-capability-placement-audit.md).
+AgentPool继续复用Framework KeyedExecutionAdmission的keyed lease、并发与retirement；应用补原workspace generation、Agent创建和产品回执。文件/内存存储是Framework合理公开选项，Echo正常装配明确注入SQLite，不能借默认构造留下JSONL回退。
 
 ## 运行时所有权
 
-当前实现（终端入口在完成迁移前仍存在）：
+三种触发共享原执行链；下图是收敛后的职责关系，当前源码接线仍在Build：
 
 ```text
-GUI / TUI / CLI / JSONL / Channel
+GUI / IM / cron
                   |
                   v
        echo-agent-app-core services
@@ -81,8 +47,7 @@ GUI / TUI / CLI / JSONL / Channel
 ### 进程级所有者
 
 `AgentRuntime::bootstrap` 建立所有 surface 共享的模型、HITL、prompt、MCP、Plugin、
-基础 Agent 资源。GUI 通过 `AppState` 持有这些资源；TUI、CLI 和 channel
-使用同一 app-core 类型与 shutdown 顺序。
+基础Agent资源。GUI/IM/cron沿原app-core owner和shutdown顺序；各入口不维护第二份恢复资源清单。
 
 `ApplicationLifecycleOwner` 在 runtime bootstrap 成功后立即接管进程资源。关闭先同步停止
 所有 admission 并广播取消，再等待已接受的 foreground、TaskRun、Agent delivery、pool 和后台
@@ -96,28 +61,23 @@ GUI / TUI / CLI / JSONL / Channel
 - `AgentRouter`：跨 workspace/conversation endpoint、durable inbox 和 Agent group。
 - `AgentControlService`：模型协作的 routing service。它只接受带 discriminator 的
   `ConversationTarget` / `TaskSubagentTarget`，把 message/follow-up/wait/interrupt 分别
-  交给 AgentRouter、事件 journal 或 SubagentControlService；不拥有 mailbox、TaskRun
+  交给AgentRouter、Task当前控制或SubagentControlService；不拥有 mailbox、TaskRun
   graph、重试循环或终态 reducer。六个 `agent_*` 工具由 `AppState` 在共享 ToolManager
-  上一次绑定，因而 GUI/TUI/CLI/channel 使用同一 schema、authority 和 fail-closed 校验。
-- `PluginRuntimeService`：保存 framework `PreparedPluginSet` 与 apply receipt，负责 EKO
+  上一次绑定，因而GUI/IM/cron使用同一schema、authority和真实身份校验。
+- `PluginRuntimeService`：保存 framework `PreparedPluginSet` 与 apply receipt，负责 Echo
   Subagent/monitor/theme/style policy、target publication 和偏好持久化；portable component
   的解析、apply 与 rollback 只走 framework authority。
 - `McpConfigRuntime`：用户 `mcp.json` 的唯一写入与连接 reconciliation。
 - `ExtensionControlService`：在当前 workspace generation 上协调 Skills、Hooks、MCP、
-  Plugin，是所有产品 surface 共享的 EKO mutation admission。
-- `WorkflowService` / `StructuredExtractionService`：EKO catalog、显式 runtime address、
-  typed outcome 与 surface command adapter；Graph/`extract_json` 执行仍由 framework 拥有。
+  Plugin，是所有产品 surface 共享的 Echo mutation admission。
+- `StructuredExtractionService`：沿原显式 runtime address 调用框架 `extract_json`，保原工具、模型与 typed outcome。应用 Workflow catalog、图执行、IPC 和工作台入口已退出；Framework 独立 Graph 不受影响。
 
-启动恢复只有两个互斥的产品 owner：AppState 恢复普通 conversation continuation，
-`BackgroundTaskService` 恢复 global background run。TaskRuntime 文件恢复通过同一个 store-scoped
-reconciler 的 owned singleflight 执行并只缓存成功结果；首个 caller 退出不取消恢复。普通 Chat 和
-TaskRun 的 command-cell Started 事实都会在 boot 被闭合为 typed Interrupted terminal。
+启动恢复复用AppState的conversation continuation、BackgroundTaskService的后台run和原scope owner；归属由捕获的context固定，producer lease与原互斥规则不分叉。TaskRuntime当前表恢复通过同一个store-scoped
+reconciler 的 owned singleflight 执行并只缓存成功结果；首个 caller 退出不取消恢复。普通Chat/TaskRun的恢复先核原physical owner intent与process epoch；同epoch未ACK或另一handle仍持原执行时保护其事实，不能仅以本handle空active集合关掉原等待。真正owner loss再沿各领域原恢复合同记Interrupted/Unknown，不重派结果未知效果。
 
 跨会话 live delivery 与 CommandCellWatch handoff 都使用 framework tracked steer receipt。mailbox acceptance
 不是消费完成。副作用前先写 DeliveryStarted/EffectStarted，receipt 到达 Accepted/Drained 后分别写
-MailboxAccepted/Drained；owner loss 没有 typed terminal 时禁止重放。Agent inbox 使用 framework
-segmented journal + checkpointed reducer 作为唯一 sequence/append/projection authority，保留持久化
-FIFO frontier、typed durability 与 prepared-batch reconciliation。Conversation/workspace 删除通过
+MailboxAccepted/Drained；owner loss 没有 typed terminal 时禁止重放。Agent inbox使用SQL delivery/attempt当前行和稳定FIFO/claim/attempt，未知效果由原回执观察，不从分段文件重建。Conversation/workspace 删除通过
 retirement guard 清理对应 inbox。完整取舍见
 [ADR 0011](../adr/0011-boot-inbox-recovery-authority.md)。
 
@@ -131,18 +91,19 @@ snapshot/live owner 窗口，不重跑 cell，也不从 active set 反推 termin
 
 ### Workspace runtime
 
-`WorkspaceRuntimeRegistry` 是已加载 workspace host 的唯一进程级 owner。每个
-`WorkspaceRuntimeHost` 绑定不可变 workspace ID 和根目录，并准备一组一致的文件资源：
+WorkspaceRuntimeRegistry拥有已加载host；每个host绑定原workspace incarnation和不可变产品根。WorkspaceResources构造一个businessDB，注入SqliteConversationStore、SqliteRuntimeStateStore、SqliteMemoryKv、TaskRuntimeStore、ChatEventLog、ToolExecutionRepository、SqliteRunStore与删除协调。producer lease早于恢复，基础reader/backup仍shared。
 
-- `FileConversationStore`
-- `FileRuntimeStateStore`
-- `FileStore` memory
-- `ConversationDeletionService`
-- workspace `TaskRuntimeStore`
+ScopedChatRuntime把原DB/代际、conversation/runtime/task、工具、Chat、Trace、artifact配置和product_data_root传到GUI/IM/cron。product_data_root与工具cwd/SSH位置分别表达；原文/上传/产物经captured路径API，不由入口拼接或随UI焦点改投。retaining只共享Chat cache/广播和原DB能力，I/O receipt保到真实操作结束，cache不能永久占请求guard。
 
-`WorkspaceExecutionRuntime` 在 host 内惰性创建，持有该 workspace 的 primary Agent、
-`AgentPool`、TaskRuntime、ReviewIntegration、Plugin/MCP receipts。切换 GUI focus 不会重绑
-已经接受的运行。
+WorkspaceExecutionRuntime在host内持primary Agent/Pool、TaskRuntime和Review等原资源。后台global服务继续使用固定原global context，不需要跟随前台选择。
+
+command-cell默认资源从已注入conversation数据库取原owner；W日志的for_chat_events是薄绑定，保原kernel/cancel/watch/shutdown。AppState装配返回Result并按same_owner物理Arc核验，失败沿compose回滚，不另建command执行owner。
+
+HITL缓存只持最小ChannelHitlContext（id/generation、tools、base log）；不强持State、pool、primary或永久请求lease。common Agent只装turn-owned弱HLP，当前ChatResources/实际请求持原provider到结算；普通async日志读取仍retaining原IOreceipt，GUI cleanup empty保原语义。store-backed ChatCompleted在Task结果/终态提交且原Completed确认后才发Webhook；可选确认读取失败不发hook，不更改已提交执行结果。这些短后继尚待本轮类型与运行验证。
+
+HITL等待直接存当前SQL行并真实FK保留原source，sealed receipt绑定原scope/generation/pair。GUI重新展示的操作资格来自SQL pending与原sender/expiry交集，先小metadata页、再显式原source详情；历史replay不能造活按钮，Unknown只读。None清理不等于完成，Some原owner选答不被后续观察失败撤回。Task snapshot原bodyFK/独立revision witness丢失明确拒绝，Task进度读current索引，不靠历史修复。
+
+后台读取冷工作区或离线SSH工作区的已接纳输入，只打开本机已有产品库并验证Core/Chat当前表与索引，不加载Pool、MCP、Review或SSH执行；缺坏状态不补建为空。薄日志保原I/O/数据库lease，publication锁限定在scope捕获及实际blocking open。provider稳定input ID直接点查current；显式Task run ID用小header定位唯一原scope/conversation后，才捕获完整上下文并核current执行条件。无ID沿原捕获上下文，未绑定时固定global。registry发现保留completeness，已知manifest缺坏或读取失败不能作为输入不存在的证明，也不授予执行权。
 
 ### Memory generation 与模型 safe point
 
@@ -157,7 +118,7 @@ write 成功但 projection 失败时不回滚事实；下一次 settlement 修�
 turn admission 前完成初始发布，workspace retirement 会清空 targets 并 fence 旧 lease。
 
 `/reflect`、remember/forget、evidence、TaskRuntime、Dreaming 与模型工具写入都复用同一个
-manager/service；CLI、TUI、GUI、JSONL 和 channel 只是输入与 typed receipt 适配层。完整取舍见
+manager/service；GUI/IM/cron只作触发和typed receipt适配层。完整取舍见
 [ADR 0024](../adr/0024-generation-bound-hot-memory-projection.md)。
 
 当前 runtime reliability 工作正在把剩余 Tauri 查询、控制、事件、恢复和删除路径都
@@ -169,8 +130,7 @@ manager/service；CLI、TUI、GUI、JSONL 和 channel 只是输入与 typed rece
 文件、研究和分析入口都显式携带 `workspace_id` 与由 workspace `created_at`、
 `project_root_revision` 组成的 generation，
 并通过 `ScopedWorkspaceControl` 固定同一个 host incarnation 到操作 settlement。研究和
-分析使用 `execution_scope.root` 作为 EKO data root；文件浏览器使用 control 解析后的
-`project_root`，因此 linked project 不会改变 EKO 自有数据位置。
+分析/原文/附件/产物按captured product_data_root与artifact配置取根；工具和文件浏览经原execution target/project_root。不能将cwd、global执行根与产品存储根合成一个字段，linked/SSH项目也不移动本机产品资料。
 
 同步文件 I/O 统一进入 `AgentRuntime` 创建并由 `ApplicationLifecycleOwner` 关闭/等待的
 per-application `ProductDataIoService`，不占用 Tokio async executor thread。进程级 semaphore
@@ -178,145 +138,64 @@ per-application `ProductDataIoService`，不占用 Tokio async executor thread�
 多阶段 producer 通过 shared flow receipt 继续 nested safe-point I/O。caller drop 后既有 owner 仍由
 对应 AppState generation 等待到稳定 settlement。
 分析运行由 app-owned supervisor 持有 exact workspace receipt；`run` admission 不阻塞
-CLI/TUI/channel event loop，`wait/cancel` 使用同一 receipt 完成 framework draining 与 join。
+GUI/channel event loop，`wait/cancel` 使用同一 receipt 完成 framework draining 与 join。
 cleanup 失败时 owner 不释放，因此任何 surface 的删除都会一致地返回 busy。
 详细方案与取舍见
 [Workspace-scoped product-data I/O ADR](../adr/0006-scoped-product-data-io.md)。
 
-## 对话数据流
+## 三种触发的共同执行链
 
-所有 surface 最终进入 `drive_chat`/`drive_chat_turn`：
+| 入口 | 当前复用链 | 入口差异 |
+| --- | --- | --- |
+| GUI | send_chat→ConversationInput→foreground owner→chat_driver→AgentTurnDriver | 输入/流式展示、HITL/steer/stop交互 |
+| IM | channel消息identity→ConversationInput/原渠道接纳→同foreground driver→AgentTurnDriver | 认证、收发/送达、session连接与重连 |
+| cron | definition/occurrence admit+claim→受监督TaskRun→unattended owner→同AgentTurnDriver | 计划时间/missed-run、后台策略与按需通知；不复制GUI队列 |
 
-```text
-input
-  -> PreparedUserTurn (附件/长文本规范化)
-  -> ForegroundTurnControl admission
-  -> workspace runtime snapshot
-  -> AgentPool conversation Agent
-  -> framework streaming execution
-  -> ChatSink typed events
-  -> transcript/checkpoint/tool projection
-  -> TurnOutcome settlement
-```
+共同运行上下文是原owner的载体，不是第二执行器。输入/occurrence、run/turn、attempt与delivery各保原身份；映射原RunTurnBinder后执行。有人值守与无人值守策略可不同，状态权威、取消和恢复合同不分叉。
 
-关键约束：
+正常流程是接纳与最小登记→取得执行权/按需排队→Agent即时stream→微批与关键保存→提交结果/Task终态→发布完成/按需delivery。恢复是中断分支，stop/cancel可在执行中发生，重连只属渠道；设置和历史浏览不是新任务。原TurnReceipt的真实outcome必须检查，不能将Ok(Failed)忽略后归因为“没有工具投影”。
 
-1. 同一 workspace conversation 同时最多一个用户 foreground turn。
-2. surface 是来源和渲染元数据，不是并发隔离维度。
-3. accepted turn 使用一次解析得到的 workspace runtime，不能在执行中再次读取 UI focus。
-4. framework `ConversationStore` transcript 与 incarnation-scoped runtime checkpoint 各自权威；
-   前端 store 只维护可重建投影。
-5. terminal settlement 由 app-core 产生，文本事件或组件卸载不能提前释放 busy 状态。
-6. 长程 TaskRun 的多个有限 RunTurn 共享一个 foreground root owner；active turn id 可推进，
-   root id、cancel token 和最终 settlement authority 保持不变。完整决策见
-   [Foreground continuation ADR](../adr/0005-foreground-continuation-owner.md)。
-7. Channel 以 `(channel, conversation, sender)` 生成稳定 product conversation，供 ChatEventLog、
-   TaskRun、UI 和 foreground 使用；framework session incarnation 再派生 AgentPool、checkpoint 与
-   cache key。timeout/reset 先关闭旧 key admission、等待 foreground/lease settlement 并精确 retire，
-   再精确删除旧 runtime lineage 并允许新模型上下文。稳定 transcript 通过 generation ordinal 幂等
-   追加，不会注入新模型；产品删除通过 framework lineage helper 回收全部 incarnation 后删除稳定
-   transcript。
-   完整决策见 [Channel scope parity ADR](../adr/0010-channel-scope-parity.md)。
+共享ChatJournalSession正在落64条/256KiB/首条16ms微批上限，尚待实测；只有普通未complete assistant增量批写，工具关键结果/HITL/暂停/terminal要求flush确认。Task原Note/native_fact按同组先提交，再按原事务提交Chat batch，分别确认、不伪称两个事务原子。原5000条、顺序/来源/SHA/大结果与时间预算保持。结果和Task terminal原同事务提交后才发布任务完成；delivery重试不能重跑执行。
 
 ### Tool result 与 artifact 投影
 
 Framework `ToolResult` 是 tool terminal 的唯一事实，完整 spill 输出通过类型化
-`ToolResult.artifact` 传递。EKO 的 `ToolExecutionRepository` 无损持久化 invocation/result，
+`ToolResult.artifact` 传递。Echo 的 `ToolExecutionRepository` 无损持久化 invocation/result，
 并在读取或向 channel 暴露 artifact 前验证 registered root、retention、文件身份、大小与摘要。
-GUI detail cursor 和 retention/cleanup 仍属于应用策略。GUI、TUI、CLI/JSONL 与 channel 不从
+GUI detail cursor 和 retention/cleanup 仍属于应用策略。GUI/IM/cron不从
 metadata 重建 artifact，也不以本地路径存在性推断另一个 terminal 状态。详细取舍见
 [Typed tool artifact projection ADR](../adr/0018-typed-tool-artifact-projection.md)。
 
-## TaskRun 数据流
+## 主 Agent 与轻量 TaskRun 数据流
 
-产品模型固定为：
+GUI/IM/cron 经原共享接纳、轻量 TaskRun 和 AgentTurnDriver 运行。主模型理解目标、维护可选方案/Todo、自行调用工具或按需委派，读取真实结果后改变安排；Todo 不要求依赖、执行者、节点或 claim。一项 Todo 可由多个调用完成，同一子会话可跨父 Turn 继续。
 
-```text
-TaskRun -> PlanTask -> SubagentRun
-```
+TaskRuntimeStore 保留轻量 Run、Goal/要求/证据、continuation、调用/消息与原操作回执；Echo 退役 PlanTask、依赖、正式 SubagentRun、图 claim/plan revision和节点自动重试/按图恢复。Framework 的 TaskSpec/TaskExecution/TaskClaim 和原 DAG 内核只供独立消费者，不由应用默认初始化或隐藏开关重新调用。
 
-`PlanRevision` 是可编辑、版本化的 TaskPlan artifact；framework `TaskStatus` 是唯一任务执行
-状态。`TodoItem` 只在查询边界由 canonical execution 投影，不能反向写入 task graph，也不拥有
-独立 store、reducer 或执行器。完整决策见
-[Task graph status authority ADR](../adr/0015-task-graph-status-authority.md)。framework 提供
-`task_create/task_update/task_list` 和通用 DAG 机制，EKO 增加
-`task_execute`、文件投影、workspace policy、review、worktree 和 surface 控制。
+Todo 当前值、session/invocation、Turn、TaskRun、Goal 与 delivery 分别表达事实。主 Agent 依据目标和真实结果判断完成；明确要求的测试或 Review 仍实际执行并保留原结果。取消通用 Goal completion gate、Review/head 封存和产物来源 pin，已知失败、未运行检查或 UNKNOWN 如实报告；模型可能误判，不宣称机器证明全部要求满足。
 
-`TaskRuntimeStore` 以 `events.jsonl` 为权威事件账本，run/plan/todo/outcome/checkpoint 是
-可恢复投影。claim、revision、attempt 和 Subagent outcome 都带稳定 identity。所有 async 文件
-Todo/latest summary/completion 等有界热状态进入 checkpoint；无限增长的 Artifact/Review 历史
-由同一 `RunAuthority` 增量投影到 Artifact segment 和安全编码的 per-task Review segment，segment
-与 cursor 均可删除后从 journal 重建，不形成第二 authority。
-操作必须通过 store-owned operation supervisor 进入 bounded async/blocking 边界；Application
-shutdown 与 workspace eviction 都会等待已接受 operation，不由 surface caller future 决定其
-寿命。operation admission seal 与 reservation 注册线性化，command manager 在 phase one 先关闭
-admission并取消进程，terminal projection repair 有界且以 typed debt 报告。执行前必须通过
-claim，旧 attempt 不得覆盖新 revision。TUI/CLI resume surface 不预判 journal sequence，统一由
-store 原子 resume authority 处理 diagnostic suffix 与 ABA。
-Workspace shutdown 越过 idle proof 后保持 Closing，唯一 settlement 被缓存；degraded generation
-不会重新开放。所有异步 ChatEvent safe point 都通过 bounded operation boundary，并把 exact workspace I/O
-receipt 捕获进 blocking closure，保证 caller drop 与 workspace delete 的顺序。
+后台调用先 accepted，消息在原安全边界消费；入队不等于已读或立即中断工具。原 scope/数据库/ToolRepo/Trace/可信根/模型/HITL/lifecycle一次捕获，子调用使用自己的窗口和请求身份，运行中不追随 GUI 焦点。恢复直接读取 SQLite 当前值和窗口，由主模型安排后续工作，不重放已完成效果或自动把未知调用当空闲。
 
-production DAG 只通过 framework `RuntimeTaskService` 驱动；EKO adapter 只提供产品 policy、
-类型转换与 file-journal transaction。完整决策见
-[RuntimeTaskService 适配决策](./runtime.md)和
-[TaskRuntime async I/O 与 typed IPC ADR](../adr/0009-taskruntime-async-io-and-ipc-boundary.md)。
+原长程 RunTurn、budget、provider retry、boot admission、后台 command cell与 ForegroundTurnLease 继续按真实非图用途保留。outer operation settlement、active/root控制身份、暂停取消、物理 EOF和未结算资源保活不因去图被删除。
 
-Store、Journal、Checkpoint、Trace 的产品边界和完整权威矩阵见
-[EKO 持久化概念](./persistence.md)。
+详细表/字段退役与当前权威见[持久化说明](./persistence.md)和[ADR0071](../adr/0071-main-agent-without-app-dag.md)。图专用旧源码/测试/失败保全，仍成立的数据/来源/HTTP/HITL/only-once/规模与预算映射到无图真实载体；当前实现、固定源统一功能、备份和性能分别取证，不据文档标完成。
 
-长程任务在同一 TaskRun 上增加 RunTurn continuation、Goal/Requirement/Evidence、budget、
-provider retry 和 boot admission，不建立第二套 task graph。后台 command cell 也只作为
-TaskRun 外部命令的 durable owner，不替代 PlanTask/Subagent。
+## SQLite业务存储与文件职责
 
-一个用户可见的长程 operation 只由外层 `ForegroundTurnLease` settlement。后续 RunTurn
-通过不可 settlement 的 progress handle 更新 current active id，并由 continuation completion
-receipt 把 Deferred/Stop 反馈给外层 owner；surface cancel 使用 root id，steer 使用 active id。
+Echo正常内部结构化业务只采用当前SQLite业务表，使用原Scope/代际/CAS和内容引用；当前格式8required memory_kv_head是当前键语义代际权威，旧7/6先拒、不迁用户数据。通用journal是Framework独立可选能力，不是应用全部存储的父契约。
 
-## 文件持久化
+默认用户根与工作区根按最新AGENTS及原路径API解析，EKO_DATA_DIR保留技术覆盖。原文/附件/产物从原runtime的product_data_root/artifact配置取根；项目代码/工具cwd和SSH执行位置分别管理。可信源文件、配置、凭据、普通日志和大型产物继续文件职责，用户自有JSONL及外部stdio协议不属于内部状态后端。
 
-EKO 启动时把 framework 用户数据根设置为 `~/.eclip`，也可用 `EKO_DATA_DIR` 覆盖。
-应用不启用 SQLite。
-
-```text
-~/.eclip/
-  config.yaml
-  mcp.json
-  hooks.yaml
-  skills/
-  enabled-skills.json
-  plugins/
-  workspaces/
-    <workspace-id>/
-      .eclip/
-        workspace.json
-        sessions/
-        conversations/
-        memory/
-        evolution/
-        tasks/
-        traces/
-        artifacts/
-          user-input/
-        uploads/
-        data/
-        papers/
-        logs/
-```
-
-所有 path 都应通过 `echo_agent::paths` 或 `WorkspaceLayout` 解析。EKO 不扫描或导入
-`~/.echo-agent`，也不得给应用引入 `SqliteStore`/`SqliteConversationStore`。
-`.eclip/workspace.json` 是唯一可读取 workspace manifest。root `.workspace.json` 只在创建时
-用于防止误覆盖目录，不会被解析或迁移。
+数据根/旧用户数据采用与GUI自动操作不由本轮装配简化授权。初始化失败不从旧JSONL或换扩展名日志恢复；备份/外部资源和新根性能分别实际验收，不能从索引或helper推断完成。
 
 ## 扩展与专业能力
 
 - Provider/模型：Provider 保存连接与认证，模型保存协议、输入模态和上下文参数。
 - MCP：用户配置与 Plugin receipt 共享 name ownership，用户配置优先。
-- Plugin：framework 从根 `plugin.json` 和固定组件目录生成不可变 prepared generation；EKO
+- Plugin：framework 从根 `plugin.json` 和固定组件目录生成不可变 prepared generation；Echo
   在 captured workspace target 上补充产品组件，完整验证后才替换 live generation。rollback
   使用 exact apply receipt，不重读旧文件。
-- Skill：用户安装、当前项目 `.eclip/skills/` 与 Plugin generation 提供的外部 Skill 都通过
+- Skill：用户安装、当前项目 `.echo/skills/` 与 Plugin generation 提供的外部 Skill 都通过
   framework loader；SkillsHub 负责用户 artifact 的 discovery/install/sync，不拥有第二份
   live registry。
 - 分析/研究：计划、脚本、数据、source/evidence/review/report 都保存为可检查 artifact。
@@ -333,7 +212,7 @@ EKO 启动时把 framework 用户数据根设置为 `~/.eclip`，也可用 `EKO_
 | ------------------ | ------------------------------------------------------------------------------------ |
 | framework          | Skill/Hook registry、MCP/LSP 协议与通用 manager                                      |
 | specialist runtime | Plugin scan/wiring、MCP reconcile、Hook/Browser 实际执行                         |
-| EKO app-core       | workspace generation capture、mutation admission、配置文件、生命周期和 typed receipt |
+| Echo app-core       | workspace generation capture、mutation admission、配置文件、生命周期和 typed receipt |
 | surface            | 参数转换和 receipt 渲染                                                              |
 
 `enabled-skills.json` 是外部 Skill 启停的唯一持久事实，version 3 只保存 `{enabled}` flat
@@ -343,7 +222,7 @@ typed `Degraded` receipt，不回滚已经提交的配置，也不保留 generat
 identity 或 repair debt。
 
 配置损坏或不可读时回退空集合。文件已写但运行时未同步完成的窗口，由下一次 Skill 操作、
-restart 或 workspace load 重新读取 flat policy 并收敛。EKO 不再扫描源码树内置目录、加载
+restart 或 workspace load 重新读取 flat policy 并收敛。Echo 不再扫描源码树内置目录、加载
 Tauri Skill resource、生成默认启用集或注入方法论 baseline。install/uninstall/sync 的 artifact
 结果与 runtime settlement 保持分离，surface 不私下重试。
 
@@ -357,9 +236,7 @@ delivery recovery 前调用 on-load reconcile，workspace create/switch settleme
 收敛路径。
 
 `ExtensionCommandDispatcher` 提供 Skills/Plugins/MCP/Hooks/Browser 的 surface-neutral
-request/receipt。GUI 使用 typed Tauri IPC；JSONL 把 typed `ExtensionReceipt` 写入 canonical
-journal/event stream且不进入模型；CLI、TUI、channel 通过同一 app-core service 做文本适配和
-terminal settlement。MCP health 按 authority scope 保存，Hook 使用 captured project root，
+request/receipt。GUI使用typed Tauri IPC；IM/后台适配使用同一app-core service的typed receipt和原terminal settlement，不恢复退役的JSONL产品入口。MCP health 按 authority scope 保存，Hook 使用 captured project root，
 Browser 继续通过现有入口共用该实现；LSP 消费已退出，不要求扩张待退役终端入口。
 
 Plugin 与 MCP mutation 在 admission 时一次捕获 global seed 和全部 loaded workspace target；
@@ -370,30 +247,29 @@ generation/revision 起步，再加入该 target 的 Project/Local overlay；mon
 target scope。旧 `.lsp.yaml` 仅保留退休诊断，不触发语言服务或 Plugin 重载。
 详见 [ADR 0022](../adr/0022-framework-prepared-plugin-generations.md)。
 
-普通 Chat 的 framework envelope 由 app-core sink 做 durable journal 与 surface 投影，
+普通Chat的Framework envelope由app-core共享sink/Session做SQLite持久化与surface投影，
 但通用 turn summary 不在应用重复折叠。`AgentTurnDriver` 返回的 `TurnReceipt` 是 typed
 terminal、provider usage、context compaction 次数、final answer/message identity、sequence
-和 elapsed time 的唯一权威，并贯穿 chat、continuation 与 TaskRuntime lifecycle；EKO 不再
+和 elapsed time 的唯一权威，并贯穿 chat、continuation 与 TaskRuntime lifecycle；Echo 不再
 定义 `ChatTurnOutcome` 包装，Task/Webhook 只在最终边界读取所需字段。
 `ChatEventLog` 继续只拥有 workspace stream identity、语义 retention pin 与产品恢复事实，
-底层 sequence、segment、integrity、durability 和 pruning 复用 framework journal。
+sequence/来源与保留沿业务表当前记录和原内容合同；不再依赖Framework file journal/segment恢复。
 
 ## 不变量
 
-- 目标入口为 GUI，IM/cron 共享既有核心能力；当前终端入口待迁移验收后退役，不再扩张。
+- GUI为产品主入口，IM/cron共享原核心；独立终端产品入口不在保留目标，合法GUI终端/Agent shell/SDK stdio职责保持。
 - plan approval 不进入 TaskRun 状态机；plan 是 artifact，批准由 prompt/permission 驱动。
 - current workspace 只表示 UI focus，不是已接受 operation 的路由依据。
-- Task DAG、重试、取消、revision 语义只能有一个权威实现。
+- Framework 独立 Task DAG 保持唯一内核；Echo 不消费图。保留的调用重试、取消、实体 revision 仍各只有原权威，不重建应用调度器。
 - 通用 turn terminal 与 accounting 只能来自 framework `TurnReceipt`，surface/event sink 不重复推断。
-- EKO 使用文件/内存持久化，不启用 SQLite。
+- Echo内部业务明确注入SQLite；Framework合理文件/内存选项独立保留。
 - 只有 Subagent 术语，不建立第二种执行角色概念。
 
 
 ## 产品收敛边界
 
 目标数据流为 GUI / IM / cron 进入既有 app-core 服务和 framework Agent / Task / Subagent。
-`ConversationStore` 与 TaskRuntime journal 分别拥有会话和任务事实，前端只做投影。
-EKO 使用文件/内存，不引入 SQLite；独立框架消费者的存储选项另行判断。
+ConversationStore与TaskRuntime当前表分别拥有会话和任务状态，前端只做投影；Echo默认同owner SQLite，独立Framework消费者按业务trait选择其它后端。
 
 GUI 保留 Side Conversation 导航与并行面板。IM 保留普通 conversation、Subagent 和已有 fork
 行为，不新增 Side Conversation 专用 wire contract。终端专属命令可以随入口退出，共享语义
@@ -403,8 +279,8 @@ GUI 保留 Side Conversation 导航与并行面板。IM 保留普通 conversatio
 cron occurrence 和 TaskRuntime 恢复规则处理，不重放结果未知的副作用，不承诺进程退出后继续
 运行。GUI 管理和原生生命周期验收仍是后续工作，见[源码处置清单](./runtime.md#产品收敛处置清单)。
 
-撤销 A2A/LSP 必须先让 EKO/SDK 消费者解除依赖，再删框架；新增通用 API 仍先交付框架。
-EKO CI 跟踪 framework main，SDK Host 独立精确 pin 不由顶层 gitlink 替代。
+撤销 A2A/LSP 必须先让 Echo/SDK 消费者解除依赖，再删框架；新增通用 API 仍先交付框架。
+Echo CI 跟踪 framework main，SDK Host 独立精确 pin 不由顶层 gitlink 替代。
 MCP、其它合法插件组件、本地终端控制与 SDK Host stdio 保留。此次具名能力退役不授权按应用
 调用数量随意删除框架公开 API。
 
@@ -439,7 +315,7 @@ MCP ownership token、生命周期 rollback、monitor 替换和 parked cleanup r
 混合 prepared generation 只对已退役 LSP 组件诊断容忍，其它组件失败仍按原策略拒绝。
 reload 收据报告退役组件，合法 Skill/MCP/Subagent/monitor/theme/style 继续处理。
 完整通用冻结诊断（含 Warning）在既有收据文案中保留原严重程度与来源身份；
-EKO 不依赖 LSP 专属 document、字段或方法。晚到文件变化不改变已准备代的收据，
+Echo 不依赖 LSP 专属 document、字段或方法。晚到文件变化不改变已准备代的收据，
 cache invalidate 仍由原框架 integrator 拥有。
 旧配置识别仅供诊断；设置保留 lazy 与局部 ErrorBoundary，旧 `overview` 或未知 `lsp` 键回到模型页，旧 typed/invoke
 请求通过既有 unsupported/serde 边界明确失败。
@@ -464,3 +340,16 @@ product-data generation。创建成功但进入失败时仅保留清单事实，
 “任务运行”打开当前 Workspace 的原上下文面板与正式执行历史，区别于侧栏普通“新建任务/最近任务”会话。历史行选中精确持久 run，包括同会话中的较旧运行；“当前会话运行”显式返回跟随该会话。状态筛选的有限页、可见读取错误、原任务详情与类型化操作回执共用 TaskRuntime 事实，下一页或未读事件尾部不会被说成完整清单。
 
 选择历史不改变当前聊天的进度、失败或消息关联；详情控制作用于正在显示的 run，待回答的聊天 Continue 仍绑定原运行。
+
+
+## 当前源码与验收切点
+
+本轮共享上下文/Chat日志/Trace/根配置、runtime cron、Session微批和Task direct_result/nativepoint仍在Build。此页更新架构事实与已确认合同，没有运行或签新增编译/三入口/A2/5000条/HTTP/HITL/once/性能通过。既有夹具首先必须符合真实producer/owner/FK/输入来源，任何失败分别归因，原SHA/来源/预算不放宽。旧通过/失败按其source保留；五计划ready、最终新根/备份/性能/精确依赖/Review和人工GUI/Provider/手机/mainCI/发布仍独立。
+
+当前State sqlite完整lib566项通过、0失败（含已有库12项），原raw无warning；TS current九文件216项通过、类型检查/lint自然0，均只签各自受测切点。Core lib+tests检查自然0/1 warning后，production lib后继自然0且无warning，新NoRun仍在进行，不能推定应用运行通过。原A2压力、cron/cell和旧编译失败保留待复验；真实RPC/wire、GUI、新根/一致备份独立进程、代表性能、完整门禁及正式依赖仍未取得。source审查与本次文档同步不代替上述资格，五计划保持ready。
+
+## 当前预览装配与资格（2026-11-16）
+
+GUI可选typed临时preview已在源码接入原producer/driver、journal观察与foreground取消包装，经过独立非持久`chat://preview`进入ephemeral视图。scope/代际/数据库与execution/request/block取原上下文；原Task resume/retry的日志也取captured runtime。Tauri活surface持AppHandle，producer emitter只弱持；optional预算或UI发送失败不阻canonical。每request锁native/legacy单一稳定文本来源，非空Guard、JSON、opaque/signed/redacted或工具/隐藏/未知内容不提前显示；观察退役与同源canonical替换防晚片段复活，不改变SQL批准、HLPReady/HITL、恢复或TaskCompleted。Review manager缺原EvolutionStore在cache前失败，不进入文件默认，两正常bootstrap保持原SQL。
+
+Framework10/echo_core3、TS r71六focused237/lint0与r72受影响42/tsc0各保原切点。r76显式AppCore opt1候选非pressure31项通过，含Review正1/负2、Hub9/event1/foreground2/terminal SQL15及默认2MiB managed1；候选20s压力父仍101，Cargo/profile未采用，不泛签默认opt0。r77默认Root GUI lib+tests只取得type0/无warning（含Fresh真实Tauri测试依赖）；r78 Chat计时两文件Source已应用但未typed/run、无性能收益，不能续r77票。Review两方与TS Source PASS0不代表真实链路，App/GUI/9wire/全文npm及34项最终门禁/默认压力/精确风险仍待。r65旧f43a源的新根、备份/独立恢复与100k五重复性能通过，P95 n5、准备约1434s和DB/WAL空间见持久化说明，不续新preview；r68 type0、r70/r73失败保留，人工GUI/Provider/SDK/mainCI/Git等资格独立，五计划ready。
