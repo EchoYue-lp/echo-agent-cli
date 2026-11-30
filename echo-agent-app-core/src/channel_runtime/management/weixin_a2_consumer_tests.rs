@@ -2413,6 +2413,9 @@ async fn public_delivery_pressure_case() -> anyhow::Result<()> {
     runtime.weixin_fixture_address = Some(provider.address);
     let channels = Arc::new(runtime);
     lifecycle.bind_channel_runtime(channels.clone());
+    // Sample settlement without continuously competing with the SQLite writer.
+    // The provider still holds the original HTTP response through both turns and readback.
+    let settlement_sample_interval = Duration::from_millis(10);
     let observed = async {
         let revision = state.config.configuration_snapshot().await.1;
         state.update_channels_config_owned(revision, move |config| { config.weixin.enabled = true; config.weixin.account = Some(account); Ok(()) }).await?;
@@ -2425,7 +2428,7 @@ async fn public_delivery_pressure_case() -> anyhow::Result<()> {
                     anyhow::ensure!(first.receipt.outcome == Some(ConversationInputOutcome::Completed), "original first execution failed: {:?}", first.receipt);
                     break Ok::<_, anyhow::Error>(());
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(settlement_sample_interval).await;
             }
         }).await??;
         anyhow::ensure!(captured.borrow().is_some(), "no real HTTP request entered provider");
@@ -2439,7 +2442,7 @@ async fn public_delivery_pressure_case() -> anyhow::Result<()> {
                     anyhow::ensure!(next.receipt.outcome == Some(ConversationInputOutcome::Completed), "next execution failed");
                     break Ok::<_, anyhow::Error>(());
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(settlement_sample_interval).await;
             }
         }).await??;
         anyhow::ensure!(mock.call_count() == 9, "network backlog blocked the next original model execution");
