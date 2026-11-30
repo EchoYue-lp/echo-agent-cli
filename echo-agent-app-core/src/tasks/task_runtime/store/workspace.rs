@@ -52,6 +52,7 @@ pub struct TaskRuntimeStore {
     >,
     command_cell_runtime:
         std::sync::RwLock<Option<std::sync::Weak<super::command_cells::CommandCellRuntimeService>>>,
+    command_cell_owner_id: uuid::Uuid,
     #[cfg(test)]
     run_driver_shutdown_started: tokio::sync::Notify,
     #[cfg(test)]

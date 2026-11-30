@@ -817,7 +817,7 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
                 .unwrap_or_else(|| std::path::PathBuf::from(".")),
         )
     });
-    let command_cells = command_cell_runtime.scoped_with_executor(
+    let command_cells = command_cell_runtime.scoped_for_agent(
         execution_scope.clone(),
         params.task_runtime_store.clone(),
         sandbox_manager.clone(),
@@ -1143,7 +1143,6 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
     .await;
     crate::tasks::task_runtime::command_cells::install_watch_cell_tool(
         &mut agent,
-        command_cells,
         command_cell_runtime.clone(),
         execution_scope,
     );
