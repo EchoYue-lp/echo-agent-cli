@@ -120,7 +120,6 @@ vi.mock('./components/analysis/AnalysisPanel', () => ({
   default: () => <div>分析工作台内容</div>,
 }));
 vi.mock('./components/papers/PaperPanel', () => ({ PaperPanel: () => null }));
-vi.mock('./components/workflow/WorkflowPanel', () => ({ WorkflowPanel: () => null }));
 vi.mock('./components/extract/ExtractPanel', () => ({ ExtractPanel: () => null }));
 vi.mock('./components/common/CommandPalette', () => ({
   default: ({
@@ -251,6 +250,7 @@ describe('real task and workbench navigation callbacks', () => {
     fireEvent.click(await view.findByRole('button', { name: '打开任务 任务 A，Workspace A' }));
     await waitFor(() => expect(mocks.get).toHaveBeenCalled());
     fireEvent.click(view.getByRole('button', { name: '打开工作台菜单' }));
+    expect(view.queryByRole('menuitem', { name: '工作流' })).toBeNull();
     fireEvent.click(view.getByRole('menuitem', { name: '分析' }));
     expect(useWorkspaceViewStore.getState().activeView).toBe('analysis');
     await act(async () =>

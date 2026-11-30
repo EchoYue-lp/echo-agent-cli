@@ -303,7 +303,7 @@ describe('task and workspace navigation', () => {
       goal: `运行 ${id}`,
       goal_revision: 1,
       goal_sha256: `goal-${id}`,
-      plan_id: null,
+
       route: 'agent_task_plan',
       attended_mode: 'attended',
       created_at: '2026-10-31T15:17:00Z',
@@ -554,6 +554,24 @@ describe('task and workspace navigation', () => {
       false,
       expect.any(Function)
     );
+  });
+  it('shows an Interrupted TaskRun as terminal recent history without offering resume there', async () => {
+    const interrupted = {
+      ...run('interrupted-recent', 'channel:sha256:interrupted'),
+      status: 'interrupted' as const,
+    };
+    mocks.list.mockResolvedValue([]);
+    mocks.listRuns.mockImplementation(async (scope: { workspaceId: string }) => ({
+      items: scope.workspaceId === 'a' ? [interrupted] : [],
+      next_continuation: null,
+    }));
+
+    const view = render(<LeftSidebar onNewTask={vi.fn()} />);
+    const item = await view.findByRole('button', {
+      name: '打开任务 运行 interrupted-recent，a',
+    });
+    expect(item.textContent).toContain('IM · 已中断');
+    expect(view.queryByRole('button', { name: '继续执行原运行' })).toBeNull();
   });
   it('rejects a delayed run page after its workspace generation has changed', async () => {
     mocks.list.mockResolvedValue([]);

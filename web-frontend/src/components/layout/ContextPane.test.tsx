@@ -163,9 +163,7 @@ function subagentRun(subagentRunId: string): SubagentRunState {
     subagentRunId,
     runId: 'run-1',
     workspaceId: 'workspace-1',
-    taskId: 'task-1',
-    planRevision: 1,
-    attempt: subagentRunId === 'subagent-a' ? 1 : 2,
+
     agent: 'explorer',
     status: 'running',
     startedAt: 1,

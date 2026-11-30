@@ -3,10 +3,9 @@ import { AlertCircle, ListTodo, RefreshCw } from 'lucide-react';
 import { useTaskRuntimeStore, taskRuntimePresentation } from '../../stores/taskRuntimeStore';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
 import { useConversationStore } from '../../stores/conversationStore';
-import { productDataScope, sameProductDataScope } from '../../lib/productDataScope';
-import { useContextPaneStore } from '../../stores/contextPaneStore';
+import { productDataScope } from '../../lib/productDataScope';
 import { TaskRuntimePanel } from '../task/TaskRuntimePanel';
-import { taskTimestamp } from '../task/TaskRuntimeList';
+import { taskTimestamp } from '../task/TaskRuntimePanel';
 import type { TaskRun } from '../../generated';
 import { taskRunSourceLabel } from '../../lib/taskRunPresentation';
 
@@ -14,6 +13,7 @@ const STATUS: Record<TaskRun['status'], string> = {
   pending: '待执行',
   running: '执行中',
   paused: '已暂停',
+  interrupted: '已中断',
   cancelled: '已取消',
   failed: '失败',
   completed: '已完成',
@@ -24,8 +24,6 @@ export function RightRail() {
   const conversationId = useConversationStore((state) => state.activeId);
   const scope = useMemo(() => productDataScope(workspace), [workspace]);
   const state = useTaskRuntimeStore();
-  const paneTarget = useContextPaneStore((store) => store.target);
-  const taskFocus = paneTarget?.kind === 'tasks' ? (paneTarget.focus ?? null) : null;
   const { activeRun, error } = taskRuntimePresentation(state);
   const {
     selectedRunId,
@@ -50,23 +48,14 @@ export function RightRail() {
     }
   }, [scope, conversationId, bindScope, loadRuns]);
 
-  useEffect(() => {
-    if (!taskFocus || !sameProductDataScope(taskFocus, scope)) return;
-    const current = useTaskRuntimeStore.getState();
-    if (taskRuntimePresentation(current).activeRun?.run_id === taskFocus.runId) return;
-    // 定位先经原有精确 run 查询切换右栏；读取完成后，任务列表再消费一次性选择。
-    // loadByRun 自带 generation 防护和失败反馈，不借历史面板的 run 身份。
-    void current.loadByRun(scope, taskFocus.runId);
-  }, [taskFocus, scope]);
-
   return (
     // 让绝对定位的读屏标签也归属内部滚动区域，避免撑出整个三栏布局的滚动范围。
     <div className="relative h-full min-h-0 overflow-y-auto">
-      <section className="eko-task-history" aria-label="正式任务运行历史">
+      <section className="eko-task-history" aria-label="目标运行历史">
         <header>
           <div>
             <h2>运行历史</h2>
-            <p>当前工作空间的正式任务</p>
+            <p>当前工作空间的目标运行</p>
           </div>
           <button
             type="button"
@@ -159,8 +148,6 @@ export function RightRail() {
       ) : activeRun ? (
         <TaskRuntimePanel
           key={`${scope.workspaceId}:${scope.workspaceGeneration}:${activeRun.run_id}`}
-          focus={taskFocus}
-          onFocusHandled={() => useContextPaneStore.getState().consumeTaskFocus()}
         />
       ) : (
         <div className="flex min-h-40 flex-col items-center justify-center gap-2 px-8 py-8 text-center text-[var(--text-tertiary)]">

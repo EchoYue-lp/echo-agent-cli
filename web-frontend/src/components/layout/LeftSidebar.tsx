@@ -52,6 +52,7 @@ const RUN_STATUS_LABEL: Record<TaskRun['status'], string> = {
   pending: '待执行',
   running: '运行中',
   paused: '已暂停',
+  interrupted: '已中断',
   completed: '已完成',
   failed: '失败',
   cancelled: '已取消',
@@ -678,9 +679,9 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
           <BrandIcon size="md" />
           <span
             className="text-sm font-semibold tracking-tight text-[var(--text-primary)]"
-            title="Eclip /ˈɛk.lɪp/"
+            title="Echo /ˈɛk.oʊ/"
           >
-            Eclip
+            Echo
           </span>
         </div>
         <button

@@ -15,7 +15,6 @@ function handlers() {
     analysis: vi.fn(),
     research: vi.fn(),
     files: vi.fn(),
-    workflows: vi.fn(),
     extract: vi.fn(),
   } satisfies GuiSlashHandlers;
 }
@@ -34,6 +33,16 @@ describe('GUI slash command registry', () => {
     expect(filterCommands('/git')).toEqual([]);
     await expect(dispatchGuiSlashCommand('/unknown', handlers())).resolves.toBe(false);
   });
+
+  it.each(['/workflow', '/workflows run old-id', '/WORKFLOW create 名称\n节点'])(
+    'rejects the retired graph command %s without invoking a handler',
+    async (input) => {
+      const commandHandlers = handlers();
+      expect(filterCommands('/workflow')).toEqual([]);
+      await expect(dispatchGuiSlashCommand(input, commandHandlers)).rejects.toThrow('已退役');
+      for (const handler of Object.values(commandHandlers)) expect(handler).not.toHaveBeenCalled();
+    }
+  );
 
   it('dispatches aliases to the same handler', async () => {
     const commandHandlers = handlers();

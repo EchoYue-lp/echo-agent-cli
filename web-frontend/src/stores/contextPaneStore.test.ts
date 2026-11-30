@@ -63,35 +63,7 @@ describe('任务定位请求', () => {
     useContextPaneStore.setState({ target: null, returnTarget: null, width: 520 });
   });
 
-  it('携带范围绑定身份打开任务面板', () => {
-    const focus = {
-      workspaceId: 'ws',
-      workspaceGeneration: 'gen-1',
-      runId: 'run-1',
-      taskId: 'task-2',
-    };
-    useContextPaneStore.getState().openTask(focus);
-    expect(useContextPaneStore.getState().target).toEqual({ kind: 'tasks', focus });
-  });
-
-  it('消费后保留面板只清掉一次性请求', () => {
-    useContextPaneStore.getState().openTask({
-      workspaceId: 'ws',
-      workspaceGeneration: 'gen-1',
-      runId: 'run-1',
-      taskId: 'task-2',
-    });
-    useContextPaneStore.getState().consumeTaskFocus();
-    expect(useContextPaneStore.getState().target).toEqual({ kind: 'tasks', focus: null });
-  });
-
-  it('从侧栏打开任务面板时不带旧定位', () => {
-    useContextPaneStore.getState().openTask({
-      workspaceId: 'ws',
-      workspaceGeneration: 'gen-1',
-      runId: 'run-1',
-      taskId: 'task-2',
-    });
+  it('从侧栏打开运行面板不保留已退役节点定位', () => {
     useContextPaneStore.getState().openTasks();
     expect(useContextPaneStore.getState().target).toEqual({ kind: 'tasks' });
   });

@@ -17,6 +17,7 @@ import { useWorkspaceStore } from './stores/workspaceStore';
 import { useTaskRuntimeStore } from './stores/taskRuntimeStore';
 import { RequireAuth } from './components/Auth/RequireAuth';
 import { workspaceIdForView } from './lib/viewAddress';
+import { productDataScope } from './lib/productDataScope';
 import { useContextPaneStore } from './stores/contextPaneStore';
 import { useWorkspaceViewStore } from './stores/workspaceViewStore';
 import { useToastStore } from './stores/toastStore';
@@ -37,7 +38,7 @@ function App() {
   const openTasks = useContextPaneStore((s) => s.openTasks);
   const openFiles = useContextPaneStore((s) => s.openFiles);
   const openPrimaryWorkbench = useCallback(
-    (view: 'analysis' | 'research' | 'workflow' | 'extract') => {
+    (view: 'analysis' | 'research' | 'extract') => {
       useUiStore.getState().beginNavigation();
       useContextPaneStore.getState().reset();
       openWorkspaceView(view);
@@ -75,11 +76,12 @@ function App() {
   // (Previously this was triggered by the now-removed TaskRuntimePanel.)
   useEffect(() => {
     if (activeId) {
+      useTaskRuntimeStore.getState().bindScope(productDataScope(currentWorkspace));
       void loadTaskRun(currentWorkspaceId, activeId);
     } else {
       useTaskRuntimeStore.getState().reset();
     }
-  }, [activeId, currentWorkspaceId, loadTaskRun]);
+  }, [activeId, currentWorkspace, currentWorkspaceId, loadTaskRun]);
 
   const handleNewTask = useCallback(() => {
     if (useWorkspaceStore.getState().isLoading) {
@@ -233,13 +235,6 @@ function App() {
         label: '文件',
         description: '在右侧打开文件与 Diff',
         action: openFiles,
-        category: '工作台',
-      },
-      {
-        id: 'open-workflow',
-        label: '工作流',
-        description: '打开工作流工作台',
-        action: () => openPrimaryWorkbench('workflow'),
         category: '工作台',
       },
       {
