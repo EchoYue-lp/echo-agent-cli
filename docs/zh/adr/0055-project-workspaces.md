@@ -85,7 +85,7 @@ TaskRun 在原 `RunCreated`/目标版本中绑定经验证的位置 identity 和
 
 ## 2026-11-06：免安装 SSH 运维的应用策略
 
-日常运维沿既有 SSH Workspace、shell、文件与 command cell 完成，不新增远端 Eclip 服务、专用运维工具或任务状态机。SSH 运维要求与项目结构共用原 `eko:project-context` 投影，由初始工厂和 invocation 准备调用同一应用私有组装函数；`PreparedProjectContext` 保留本轮值，在 Execute/reset 后沿原 projector 发布。下一次本地绑定用同一投影槽替换或清除 SSH 内容，不把远端策略留在其它会话或全局静态前缀。
+日常运维沿既有 SSH Workspace、shell、文件与 command cell 完成，不新增远端 Echo 服务、专用运维工具或任务状态机。SSH 运维要求与项目结构共用原 `eko:project-context` 投影，由初始工厂和 invocation 准备调用同一应用私有组装函数；`PreparedProjectContext` 保留本轮值，在 Execute/reset 后沿原 projector 发布。下一次本地绑定用同一投影槽替换或清除 SSH 内容，不把远端策略留在其它会话或全局静态前缀。
 
 executor 的 `ssh` 名称仅选择模型行为要求，不证明认证、主机身份、权限或实际执行结果；这些继续由原 Workspace generation、位置校验、文件/命令适配器、权限和 TaskRuntime 负责。普通聊天不因此增加远端探测。原本地 refresh 的本地合同继续保留，真实 SSH 主路径使用既有可失败的文件提供者准备入口。完整初始化快照供 reflection 等消费者读取，不等同于一次模型准入；产品首轮应沿 factory→drive_chat 验证，不能以绕过 turn registration 的裸 chat 代替。
 

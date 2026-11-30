@@ -14,7 +14,7 @@ export function WelcomeScreen() {
           把想法变成成果
         </h1>
         <p className="mt-1 text-sm text-[var(--text-tertiary)]" aria-label="品牌读音">
-          Eclip /ˈɛk.lɪp/
+          Echo /ˈɛk.oʊ/
         </p>
         <p
           className="animate-slide-up mt-2 text-sm text-[var(--text-secondary)]"

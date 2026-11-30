@@ -9,6 +9,7 @@ web-frontend/*
 **/dist/
 # 本地运行数据与工程证据也不是Rust输入。
 .echo-semantic/
+.echo/
 .eclip/
 .eko/
 target/

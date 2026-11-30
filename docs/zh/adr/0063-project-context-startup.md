@@ -20,8 +20,8 @@ SSH 首次输入出现 32.499 秒才产生首个 Agent 状态事件。工厂和 
 
 关键指令每次 invocation 准备都通过所选文件提供者读取并校验 UTF-8；不使用 mtime/size 或本机短期窗口复用上一轮正文。外部编辑器可能保留旧 mtime 和长度，依赖这些属性会静默注入过期指令。性能收益来自阶段内共用传输和同轮复用 `PreparedProjectContext`，不以跨轮正文陈旧换取。
 
-- 通用机制：framework `FileSystem` 增加可选只读会话接缝，默认没有资源或缓存；不依赖 SSH、Workspace 或 Eclip。属于产品无关的传输批次机制。
-- Eclip 策略：何时准备、哪些指令、目录和 Subagent 来源，以及 pool admission 继续留应用。
+- 通用机制：framework `FileSystem` 增加可选只读会话接缝，默认没有资源或缓存；不依赖 SSH、Workspace 或 Echo。属于产品无关的传输批次机制。
+- Echo 策略：何时准备、哪些指令、目录和 Subagent 来源，以及 pool admission 继续留应用。
 - 适配边界：现有 `ProjectSshFileSystem` 在准备作用域内复用原 SFTP 客户端，关闭时沿原 channel 的 close/child/reader/resource 结算。不自建协议或第二个连接 owner。
 
 沿用 `PreparedProjectContext`、`InstructionProjectionSnapshot`、turn registration、原目录/规则加载器和 `openssh-sftp-client`。没有新任务状态、规则存储或调度器。
@@ -42,7 +42,7 @@ Agent 构造使用独立互斥，远程 I/O 期间释放实例表写锁。已有
 
 ## 外部依据与取舍
 
-[VS Code Remote SSH](https://code.visualstudio.com/docs/remote/ssh)通过远端 Server 执行工作，减少跨网络碎片访问；Eclip 保留既定本地主循环和标准 SFTP，用阶段内复用降低往返。[TRAMP 连接缓存说明](https://raw.githubusercontent.com/emacs-mirror/emacs/master/doc/misc/tramp.texi)强调复用及失效；本次只复用当前阶段传输，不长期缓存规则。[标准 SFTP 客户端](https://docs.rs/openssh-sftp-client/0.15.10/openssh_sftp_client/)本身支持请求缓冲，取消 future 不撤回已发操作，因此必须保留物理结算。
+[VS Code Remote SSH](https://code.visualstudio.com/docs/remote/ssh)通过远端 Server 执行工作，减少跨网络碎片访问；Echo 保留既定本地主循环和标准 SFTP，用阶段内复用降低往返。[TRAMP 连接缓存说明](https://raw.githubusercontent.com/emacs-mirror/emacs/master/doc/misc/tramp.texi)强调复用及失效；本次只复用当前阶段传输，不长期缓存规则。[标准 SFTP 客户端](https://docs.rs/openssh-sftp-client/0.15.10/openssh_sftp_client/)本身支持请求缓冲，取消 future 不撤回已发操作，因此必须保留物理结算。
 
 ## 验收与同步范围
 

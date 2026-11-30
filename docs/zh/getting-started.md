@@ -32,7 +32,7 @@ GUI 用户在“设置 -> 模型 Provider”中：
 3. 为每个模型明确选择 `chat_completions`、`responses` 或 `anthropic`。
 4. 选择输入能力并设为默认模型。
 
-也可在原配置位置准备 `./eko.yaml` 或 `~/.eclip/config.yaml`。最小示例：
+也可在原配置位置准备 `./eko.yaml` 或 `~/.echo/config.yaml`。最小示例：
 
 ```yaml
 model:
@@ -104,7 +104,7 @@ GUI 中的工作空间就是项目。“新建任务”在所选工作空间打�
 最后会话。多任务并行时，从侧栏选择明确的任务继续；普通会话记录、按所选会话恢复和
 工作空间切换仍使用原入口，不由首页替用户选择“上次”。普通对话分叉从已完成回复下方
 进入，顶部不再重复提供“新建支线对话”按钮。首页与侧栏的品牌图标沿用同一
-Eclip 素材。源码更新需要后续前端/桌面构建加载，不表示正在运行的旧窗口已采用新界面。
+Echo 素材。源码更新需要后续前端/桌面构建加载，不表示正在运行的旧窗口已采用新界面。
 
 对话运行时仍可追加输入。“已收到”表示输入已保存，输入框会清除本次仍未改动的文字
 和附件，不必等待模型或工具；它不表示输入已经执行或任务已经完成。准备或准入失败
@@ -119,7 +119,7 @@ Plugin、Skill、Memory、附件与共享恢复；隐藏窗口不停止这些后
 
 ## MCP 与 Browser
 
-默认 MCP 文件是 `~/.eclip/mcp.json`：
+默认 MCP 文件是 `~/.echo/mcp.json`：
 
 ```json
 {
@@ -134,15 +134,15 @@ Plugin、Skill、Memory、附件与共享恢复；隐藏窗口不停止这些后
 ```
 
 优先级为 `--mcp-config`、YAML `mcp.config_path`、`MCP_CONFIG_PATH`、
-`~/.eclip/mcp.json`。
+`~/.echo/mcp.json`。
 
 浏览器自动化由用户自行配置 MCP 服务提供，应用不会内置或自动启动 Playwright。
 详见[配置指南](./configuration.md)。
 
 ## 数据位置
 
-EKO 默认使用 `~/.eclip/`，可通过 `EKO_DATA_DIR` 覆盖。每个 workspace 的会话、任务、
-记忆、artifact 和 trace 位于 workspace 根的 `.eclip/` 下。EKO 不使用 SQLite。
+EKO 默认使用 `~/.echo/`，可通过 `EKO_DATA_DIR` 覆盖。每个 workspace 的会话、任务、
+记忆、artifact 和 trace 位于 workspace 根的 `.echo/` 下。EKO 不使用 SQLite。
 
 ## 下一步
 

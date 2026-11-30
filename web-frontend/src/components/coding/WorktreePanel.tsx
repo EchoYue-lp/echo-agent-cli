@@ -336,7 +336,7 @@ export function WorktreePanel() {
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                Eclip review queue
+                Echo review queue
               </h3>
               <span className="text-xs text-[var(--text-tertiary)]">
                 {visibleUnattended.length}
@@ -564,9 +564,7 @@ export function WorktreePanel() {
                     </span>
                     {isMain && <span className="text-[10px] text-[var(--accent)]">main</span>}
                     {isSubagent && (
-                      <span className="text-[10px] text-[var(--color-success)]">
-                        Eclip Subagent
-                      </span>
+                      <span className="text-[10px] text-[var(--color-success)]">Echo Subagent</span>
                     )}
                   </div>
                   <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[var(--text-tertiary)]">

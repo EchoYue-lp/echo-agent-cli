@@ -104,7 +104,7 @@ Remaining project status and release residuals are recorded in
 
 EKO no longer bundles Skills or owns a default active set, methodology
 baseline, or built-in catalog. SkillsHub manages independently installed
-Skills under `~/.eclip/skills/`; the current project's `<project>/.eclip/skills/`
+Skills under `~/.echo/skills/`; the current project's `<project>/.echo/skills/`
 is discovered by its project runtime; plugin Skills come from plugin
 generations. `enabled-skills.json` records only user Skill enablement, and disabled
 entries do not register progressive activation or IntentRouter candidates.

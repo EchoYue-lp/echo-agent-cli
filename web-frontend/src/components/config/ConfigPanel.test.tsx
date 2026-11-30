@@ -28,7 +28,7 @@ function fullConfig(depth: number = 1) {
   };
 }
 
-describe('EKO subagent depth configuration', () => {
+describe('Echo subagent depth configuration', () => {
   afterEach(cleanup);
   beforeEach(() => {
     vi.clearAllMocks();

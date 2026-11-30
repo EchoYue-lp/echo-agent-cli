@@ -1,6 +1,6 @@
 //! 独立 Skill 的启用状态管理。
 //!
-//! EKO 不再携带内置 Skill。`~/.eclip/enabled-skills.json` 只保存用户安装
+//! EKO 不再携带内置 Skill。`~/.echo/enabled-skills.json` 只保存用户安装
 //! Skill 的启用选择；Skill 内容、分类和来源仍由各自 `SKILL.md` 与安装记录负责。
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ pub struct SkillEnableEntry {
     pub enabled: bool,
 }
 
-/// `~/.eclip/enabled-skills.json` 的根对象。
+/// `~/.echo/enabled-skills.json` 的根对象。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnabledSkillsConfig {
     #[serde(default = "default_version")]

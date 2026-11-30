@@ -31,9 +31,9 @@ export function LoginForm() {
           <div className="mb-4">
             <BrandIcon size="lg" />
           </div>
-          <h1 className="text-xl font-semibold tracking-tight text-[var(--text-primary)]">Eclip</h1>
+          <h1 className="text-xl font-semibold tracking-tight text-[var(--text-primary)]">Echo</h1>
           <p className="mt-1 text-sm text-[var(--text-tertiary)]" aria-label="品牌读音">
-            /ˈɛk.lɪp/
+            /ˈɛk.oʊ/
           </p>
           <p className="mt-2 text-sm text-[var(--text-secondary)]">听见你的声音，让想法飞跃。</p>
           <p className="mt-1 text-sm text-[var(--text-secondary)]">登录以继续使用</p>

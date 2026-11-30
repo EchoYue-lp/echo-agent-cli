@@ -1,20 +1,20 @@
-# Eclip /ˈɛk.lɪp/
+# Echo /ˈɛk.oʊ/
 
 **听见你的声音，让想法飞跃。**
 
-读作 **EK-lip**，两个音节，重音在前。品牌延续 Echo 的初衷：让 AI 听见用户的声音、理解诉求、产生共鸣并解决问题。图标与使用规范见 [品牌说明](design/branding/README.md)。
+读作 **EK-oh**，两个音节，重音在前。品牌延续 Echo 的初衷：让 AI 听见用户的声音、理解诉求、产生共鸣并解决问题。图标与使用规范见 [品牌说明](design/branding/README.md)。
 
 > 一个基于 [echo-agent](https://github.com/EchoYue-lp/echo-agent) 的通用 AI Agent 产品，支持 Coding、数据分析和学术研究三大核心能力。
 
 框架的跨语言 SDK 产品（Rust Host/Protocol、TypeScript、Python、Java 以及版本化合同）维护在独立的
-[echo-agent-sdk](https://github.com/EchoYue-lp/echo-agent-sdk) 仓库；Eclip 只负责应用层组合与产品策略。
+[echo-agent-sdk](https://github.com/EchoYue-lp/echo-agent-sdk) 仓库；Echo 只负责应用层组合与产品策略。
 
 [![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange.svg)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/license/mit)
 
 ## 📋 项目简介
 
-Eclip 是一个生产级的通用 Agent 产品，基于 Rust 生态构建，以 **GUI（桌面应用）** 为唯一产品主入口，继续接收 IM 和 cron 后台输入，专注于以下核心场景：
+Echo 是一个生产级的通用 Agent 产品，基于 Rust 生态构建，以 **GUI（桌面应用）** 为唯一产品主入口，继续接收 IM 和 cron 后台输入，专注于以下核心场景：
 
 - **💻 Coding** — 代码生成、审查、重构、调试、测试
 - **📊 数据分析** — 结构化数据分析、统计、可视化、报告生成
@@ -24,7 +24,7 @@ Eclip 是一个生产级的通用 Agent 产品，基于 Rust 生态构建，以 
 ### 核心特性
 
 - 🤖 **桌面主入口**：Tauri GUI；IM 收发和 cron 继续沿共享 app-core 运行
-- 🔄 **长程任务支持**：断点续传、进度追踪、人机协作检查点
+- 🔄 **长程任务支持**：保存记录、进度追踪与人机协作；进程中断后以新 Run 接续
 - 🧩 **可扩展架构**：MCP 服务器、插件系统（PluginRegistry）、技能管理
 - 📡 **IM 通道集成**：支持 QQ Bot、飞书（飞书 webhook/long_poll 模式）
 - 🔗 **Hooks 系统**：可配置的事件钩子，支持自定义工作流
@@ -100,15 +100,15 @@ GUI、IM 与 cron 共享 `model_providers`、`configured_models` 和 `default_mo
 
 #### 配置文件位置
 
-Eclip 按以下优先级查找配置文件：
+Echo 按以下优先级查找配置文件：
 
 1. 命令行参数: `--config <path>`
 2. 环境变量: `EKO_CONFIG`
 3. 当前目录: `./eko.yaml`
-4. 用户目录: `~/.eclip/config.yaml`
+4. 用户目录: `~/.echo/config.yaml`
 
 MCP 配置优先级：`--mcp-config` → YAML `mcp.config_path` →
-`MCP_CONFIG_PATH` → `~/.eclip/mcp.json`
+`MCP_CONFIG_PATH` → `~/.echo/mcp.json`
 
 ---
 
@@ -165,12 +165,12 @@ cargo tauri build
 
 | 平台    | 产物                                                         |
 | ------- | ------------------------------------------------------------ |
-| macOS   | `target/release/bundle/macos/Eclip.app`                      |
-|         | `target/release/bundle/dmg/Eclip_*.dmg`                      |
+| macOS   | `target/release/bundle/macos/Echo.app`                      |
+|         | `target/release/bundle/dmg/Echo_*.dmg`                      |
 | Linux   | `target/release/bundle/deb/echo-agent-tauri_*.deb`           |
 |         | `target/release/bundle/appimage/echo-agent-tauri_*.AppImage` |
-| Windows | `target/release/bundle/msi/Eclip_*.msi`                      |
-|         | `target/release/bundle/nsis/Eclip_*.exe`                     |
+| Windows | `target/release/bundle/msi/Echo_*.msi`                      |
+|         | `target/release/bundle/nsis/Echo_*.exe`                     |
 
 > **注意**：不要只把 `target/release/echo-agent-tauri` 复制进 `.app` 目录来当作安装包；那只是裸后端二进制，可能缺少前端资源、图标和平台元数据。
 
@@ -195,7 +195,7 @@ cargo gui-run
 
 `Cargo.toml` 的 `default-run` 与唯一产品 `[[bin]]` 均为 `echo-agent-tauri`，
 Tauri runner 与 `mainBinaryName` 继续选择同一二进制。独立 `echo-agent-cli` binary 已移除；
-包名和 `com.eko.desktop` identifier 保持技术标识；默认用户数据根为 `~/.eclip`，workspace 状态位于 `.eclip/`。
+包名和 `com.eko.desktop` identifier 保持技术标识；默认用户数据根为 `~/.echo`，workspace 状态位于 `.echo/`。
 
 新包须实际构建并核对 `Info.plist` 的 `CFBundleExecutable`、包内二进制和内嵌前端资源。入口配置修正后，仍须对每个实际新包分别完成打包结果和原生运行验收；旧裸 binary 和单独静态页面不作为新包已通过的证据。
 
@@ -207,9 +207,7 @@ Tauri runner 与 `mainBinaryName` 继续选择同一二进制。独立 `echo-age
 
 GUI 已接真实 Tauri 后端的聊天/会话、一级 Side Conversation、TaskRuntime/Subagent、记忆/自进化、工具、
 MCP、技能、Plugin、模型供应商、权限/审计、压缩、定时任务、Trace、Terminal、
-Browser、Sandbox、数据分析和论文/系统综述工作台。Workflow 和通用结构化抽取的后端
-已存在，但 React panel 尚未接入生产导航，不能算 GUI 完成。当前代码依据与尚在收口的
-缺口见 [功能总览](docs/zh/features.md)。
+Browser、Sandbox、数据分析、论文/系统综述与结构化提取工作台。Echo 已退出应用 DAG 和 Workflow 图执行，普通工作由主 Agent、会话 Todo 和按需委派组织；Framework 独立可选图能力保留。当前源码、功能验证与人工 GUI 资格分别说明，见 [功能总览](docs/zh/features.md)及 [个人桌面执行合同](docs/zh/adr/0072-personal-desktop-lightweight-execution.md)。
 
 完成回复下方的“分叉会话”可复制至该回合的完整上下文并打开一个普通新会话；原会话与
 带 `(branch)` 标题的新会话都保留在当前工作区会话列表，Fork 不会自动重发问题。
@@ -245,7 +243,7 @@ echo-agent-cli 启用以下 echo-agent 框架 features：
 | `web` / `media` / `chart` | Web、多模态与图表工具 |
 | `research` / `rag`        | 学术研究与检索能力    |
 
-Eclip 不启用 framework `sqlite` feature；会话、runtime、memory 和 TaskRun 使用文件存储。
+Echo App Core 启用 Framework 的 `sqlite` feature。Echo 的会话、运行状态、记忆和 TaskRun 由应用所属的 SQLite 数据库持久化。Framework 的独立消费者仍可按需选择 File、InMemory 或 SQLite。
 
 ---
 
@@ -302,7 +300,7 @@ CI 只由 `main` 推送触发；任务分支先按 [AGENTS.md](AGENTS.md) 完成
 framework `scripts/generate-vendored-media-audit-lock.py` 与其 `vendor/registry-origins.toml`，
 以 `--lockfile` 指向本仓库锁、`--output` 指向新的临时文件，追加同一官方 scanner 审计。
 临时视图只恢复三个 bundled parent 的原 registry source/checksum 归属，保留真实锁的其它节点和依赖边，
-实际构建锁保持原样。Python 3.11+ 仅用于这项开发审计工具，不是 Eclip 运行依赖。
+实际构建锁保持原样。Python 3.11+ 仅用于这项开发审计工具，不是 Echo 运行依赖。
 
 原交付按[人的精确风险决定](docs/supreme/specs/cancellation-observation-consumer/dependency-risk-decision.md)
 曾接受 glib 0.18.5、proc-macro-error 1.0.4、bincode 1.3.3；本次源码退役后的最终锁、consumer范围与诊断须重新逐项核验，不自动继承或续写摘要。
@@ -382,33 +380,29 @@ ExecutionStatus与原EOF；整个TaskRun／Goal是否完成继续由应用原权
 
 ### 后台任务
 
-支持多种任务类型（`BackgroundTaskKind`）：
+后台工作继续复用原 TaskRun、AgentTurnDriver 与捕获的 scope/数据库。普通提示可直接提交；研究、研究到写作、数据分析与写作任务只提供工作目标，不自动形成执行图。cron 由原调度器按 occurrence 接纳，不通过 Workflow 或另一后台调度器运行。
 
-- `AgentChat` — 单次对话
-- `Cron` — 定时任务
-- `Workflow` — 工作流编排
-- `Research` — 学术研究流水线（论文检索 → 综合 → 撰写）
-- `ResearchToWriting` — 研究到写作端到端流水线
-- `DataPipeline` — 数据处理流水线（加载 → 分析 → 可视化 → 总结）
-- `Writing` — 文档写作流水线
+主 Agent 根据真实结果判断目标是否完成。工具终态、Todo 进度、运行结束与渠道送达分别表达事实；原执行直接保存结果，UI/Trace 缺席不阻塞结算。崩溃后旧活动 Run 标为中断，读取已存会话与结果后以新 Run 继续，效果未知的写入不自动重发。
+
+默认备份包含一致 SQLite 快照和应用托管附件、工具输出及简单清单；外部项目、用户数据库与远程环境仅列依赖。恢复不运行模型、工具或投递，不要求重新证明历史 Goal。当前源码统一功能、性能和人工验收仍分别取得，不由文档更新宣称完成。
 
 ### 统一记忆系统
 
 三层记忆架构：
 
-- **User** — 全局用户偏好和指令（`~/.eclip/`）
-- **Project** — 项目级上下文和规则（`.eclip/`）
+- **User** — 全局用户偏好和指令（`~/.echo/`）
+- **Project** — 项目级上下文和规则（`.echo/`）
 - **Local** — 本地开发环境特定配置
 
 项目根到当前工作目录的 `AGENTS.md` / `AGENTS.override.md` 会统一进入项目指令投影；
-项目 `.eclip/skills/` 中的 Skill 会在运行时自动发现。相同名称按项目 Skill、Plugin Skill、
+项目 `.echo/skills/` 中的 Skill 会在运行时自动发现。相同名称按项目 Skill、Plugin Skill、
 用户 Skill 的顺序优先，项目 Skill 不写入全局启停文件。
 
 GUI沿原自动记忆开关与提取入口生成带证据候选，统一进入Review Inbox；按原策略采纳后才写入长期记忆。独立console的`/auto-memory`不再是当前操作入口。
 
 ### 退役的语言服务
 
-Eclip 不再请求 framework `lsp` feature，不注册语言服务工具，也不提供 `/lsp`、LSP 设置页或 IPC。
+Echo 不再请求 framework `lsp` feature，不注册语言服务工具，也不提供 `/lsp`、LSP 设置页或 IPC。
 旧 `.lsp.yaml` 与插件 `lsp.yaml` 只产生明确退休诊断，用户文件保持原样；混合插件仍处理合法组件。
 Framework 的具名物理撤销与 SDK 正式采用分别由各自精确源码和门禁承担，应用去依赖不替代其资格。
 独立 TUI、REPL、CLI/JSONL 产品入口已退出；GUI、IM、cron、内置终端及其它共享 Agent 能力继续保留。
@@ -417,12 +411,12 @@ Framework 的具名物理撤销与 SDK 正式采用分别由各自精确源码�
 
 ## 📁 工作区
 
-工作区存储在 `~/.eclip/workspaces/` 下，包含：
+工作区存储在 `~/.echo/workspaces/` 下，包含：
 
 ```
 workspaces/
 ├── {workspace-id}/
-│   └── .eclip/
+│   └── .echo/
 │       ├── conversations/    # 文件化对话记录与搜索
 │       ├── memory/            # 记忆存储
 │       ├── tasks/             # 任务状态
@@ -443,7 +437,7 @@ workspaces/
 详细文档请参阅 `docs/` 目录：
 
 - [文档入口](docs/README.md) — `zh` 主源、`en` 审阅翻译和迁移状态
-- [中文文档](docs/zh/README.md) — Eclip 长期文档主源（迁移完成后承载全部页面）
+- [中文文档](docs/zh/README.md) — Echo 长期文档主源（迁移完成后承载全部页面）
 - [English documentation](docs/en/README.md) — reviewed English release tree
 - [文档 parity gate](scripts/check-docs-parity.mjs) — 发布前的 fail-closed 检查
 

@@ -66,7 +66,7 @@ pub async fn test_hook(
 ///
 /// This reuses the shared `HookConfigLoader::load_merged_from_disk` path that
 /// the CLI `/hooks reload` uses, so both surfaces apply the exact same merge
-/// semantics (eko.yaml inline + ~/.eclip/hooks.yaml + .eclip/hooks.yaml).
+/// semantics (eko.yaml inline + ~/.echo/hooks.yaml + .echo/hooks.yaml).
 /// Only user-config hooks are replaced (`clear_user_hooks` +
 /// `register_user_hooks`); skill/plugin-sourced hooks are left intact.
 #[tauri::command]

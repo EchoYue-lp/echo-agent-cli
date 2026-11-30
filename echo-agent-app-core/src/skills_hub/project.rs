@@ -1,7 +1,7 @@
 //! Project-local Skill loading.
 //!
 //! Project Skills are external application content under
-//! `<project-root>/.eclip/skills/`. They are distinct from the user Skill hub:
+//! `<project-root>/.echo/skills/`. They are distinct from the user Skill hub:
 //! the user enablement file never owns their lifecycle or uninstall path.
 
 use std::path::Path;
@@ -18,7 +18,7 @@ pub(crate) async fn load_project_skills(
     let Some(project_root) = project_root else {
         return Ok(Vec::new());
     };
-    let skills_root = project_root.join(".eclip").join("skills");
+    let skills_root = project_root.join(".echo").join("skills");
     let (files, executor) = agent
         .read(|agent| {
             (
@@ -85,7 +85,7 @@ mod tests {
     async fn loads_and_tags_project_local_skill() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let project_root = temp.path().join("project");
-        let skill_dir = project_root.join(".eclip/skills/project-review");
+        let skill_dir = project_root.join(".echo/skills/project-review");
         std::fs::create_dir_all(&skill_dir).map_err(|error| error.to_string())?;
         std::fs::write(
             skill_dir.join("SKILL.md"),

@@ -2,13 +2,13 @@
 //!
 //! Loads five tiers of instruction Markdown files and
 //! concatenates them as a system-prompt suffix:
-//! - `~/.eclip/user.md`              — user-level (cross-project)
+//! - `~/.echo/user.md`              — user-level (cross-project)
 //! - `<root..cwd>/AGENTS[.override].md` — repository-standard chain
-//! - `<project-root>/.eclip/project.md` — project-level
-//! - `<project-root>/.eclip/learned-rules.md` — auto-promoted rules (evolution)
-//! - `<cwd>/.eclip/local.md`         — local directory
+//! - `<project-root>/.echo/project.md` — project-level
+//! - `<project-root>/.echo/learned-rules.md` — auto-promoted rules (evolution)
+//! - `<cwd>/.echo/local.md`         — local directory
 //!
-//! Also loads hot-layer memory from `.eclip/MEMORY.md`.
+//! Also loads hot-layer memory from `.echo/MEMORY.md`.
 //!
 //! Static, file-only loader: no DB, no embeddings, no recall. Query-dependent
 //! dynamic memories are handled separately by the layered memory store.
@@ -63,13 +63,13 @@ impl InstructionProvider {
         let project_level = project_optional_text(
             files,
             project_root
-                .map(|root| root.join(".eclip/project.md"))
+                .map(|root| root.join(".echo/project.md"))
                 .as_deref(),
         )?;
         let local_level = project_optional_text(
             files,
             working_dir
-                .map(|root| root.join(".eclip/local.md"))
+                .map(|root| root.join(".echo/local.md"))
                 .as_deref(),
         )?;
         let repository_level =
@@ -159,7 +159,7 @@ impl InstructionProvider {
         let project_level = strict_optional_text(
             project_root
                 .as_deref()
-                .map(|root| root.join(".eclip").join("project.md"))
+                .map(|root| root.join(".echo").join("project.md"))
                 .as_deref(),
         )?;
         let user_path = crate::data_root::user_data_path("user.md");
@@ -168,7 +168,7 @@ impl InstructionProvider {
             strict_repository_instructions(working_dir, project_root.as_deref())?;
         let local_level = strict_optional_text(
             working_dir
-                .map(|root| root.join(".eclip").join("local.md"))
+                .map(|root| root.join(".echo").join("local.md"))
                 .as_deref(),
         )?;
         let agents_level = match state_dir {
@@ -184,7 +184,7 @@ impl InstructionProvider {
             }
         } else {
             match project_root.as_deref() {
-                Some(root) => strict_optional_text(Some(&root.join(".eclip").join("MEMORY.md")))?,
+                Some(root) => strict_optional_text(Some(&root.join(".echo").join("MEMORY.md")))?,
                 None => strict_optional_text(Some(&global_memory))?,
             }
         }
@@ -261,15 +261,15 @@ impl InstructionProvider {
             .map(|hot| format!("## Active Memories (Hot Layer)\n{}", hot))
     }
 
-    /// Load project-level instructions from `<project-root>/.eclip/project.md`.
+    /// Load project-level instructions from `<project-root>/.echo/project.md`.
     fn load_project_instructions(project_root: Option<&Path>) -> Option<String> {
         project_root
-            .map(|root| root.join(".eclip").join("project.md"))
+            .map(|root| root.join(".echo").join("project.md"))
             .filter(|path| path.exists())
             .and_then(|path| std::fs::read_to_string(path).ok())
     }
 
-    /// Load user-level instructions from `~/.eclip/user.md`.
+    /// Load user-level instructions from `~/.echo/user.md`.
     fn load_user_instructions() -> Option<String> {
         Some(crate::data_root::user_data_path("user.md"))
             .filter(|path| path.exists())
@@ -294,14 +294,14 @@ impl InstructionProvider {
         resolved.annotated()
     }
 
-    /// Load local-directory instructions from `<cwd>/.eclip/local.md`.
+    /// Load local-directory instructions from `<cwd>/.echo/local.md`.
     fn load_local_instructions(root: Option<&Path>) -> Option<String> {
-        root.map(|path| path.join(".eclip").join("local.md"))
+        root.map(|path| path.join(".echo").join("local.md"))
             .filter(|path| path.exists())
             .and_then(|path| std::fs::read_to_string(path).ok())
     }
 
-    /// Save project-level instructions to `<cwd>/.eclip/project.md`.
+    /// Save project-level instructions to `<cwd>/.echo/project.md`.
     pub fn save_project_instructions(content: &str) -> std::io::Result<()> {
         let path = Self::project_instructions_path();
         if let Some(parent) = path.parent() {
@@ -310,7 +310,7 @@ impl InstructionProvider {
         std::fs::write(path, content)
     }
 
-    /// Save user-level instructions to `~/.eclip/user.md`.
+    /// Save user-level instructions to `~/.echo/user.md`.
     pub fn save_user_instructions(content: &str) -> std::io::Result<()> {
         let path = Self::user_instructions_path();
         if let Some(parent) = path.parent() {
@@ -324,7 +324,7 @@ impl InstructionProvider {
         let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         crate::utils::find_project_root(&working_dir)
             .unwrap_or(working_dir)
-            .join(".eclip")
+            .join(".echo")
             .join("project.md")
     }
 
@@ -333,11 +333,11 @@ impl InstructionProvider {
         crate::data_root::user_data_path("user.md")
     }
 
-    /// Load hot-layer memory content from `.eclip/MEMORY.md`.
+    /// Load hot-layer memory content from `.echo/MEMORY.md`.
     ///
     /// Returns the body (frontmatter stripped) so it can be included in the system prompt.
     fn load_hot_memory(project_root: Option<&Path>) -> Option<String> {
-        let project_path = project_root.map(|root| root.join(".eclip").join("MEMORY.md"));
+        let project_path = project_root.map(|root| root.join(".echo").join("MEMORY.md"));
         let path = project_path
             .filter(|path| path.exists())
             .unwrap_or_else(|| crate::data_root::user_data_path("MEMORY.md"));
@@ -346,13 +346,13 @@ impl InstructionProvider {
         Some(crate::utils::strip_yaml_frontmatter(&raw))
     }
 
-    /// Load auto-promoted rules from `<project-root>/.eclip/learned-rules.md`.
+    /// Load auto-promoted rules from `<project-root>/.echo/learned-rules.md`.
     ///
     /// Contains rules that were automatically promoted from high-confidence
     /// memories by the evolution system's `RulePromoter`.
     fn load_agents_instructions(project_root: Option<&Path>) -> Option<String> {
         let root = project_root?;
-        let path = root.join(".eclip").join(LEARNED_RULES_FILE);
+        let path = root.join(".echo").join(LEARNED_RULES_FILE);
         let raw = std::fs::read_to_string(path).ok()?;
         Some(crate::utils::strip_yaml_frontmatter(&raw))
     }
@@ -360,14 +360,14 @@ impl InstructionProvider {
     /// Path to the learned-rules file (auto-promoted rules written by `RulePromoter`).
     ///
     /// Resolves the project root via marker-based discovery. Returns a relative
-    /// `.eclip/learned-rules.md` path when no project root is found so callers get
+    /// `.echo/learned-rules.md` path when no project root is found so callers get
     /// a deterministic write target.
     pub fn agents_instructions_path() -> PathBuf {
         std::env::current_dir()
             .ok()
             .and_then(|pwd| crate::utils::find_project_root(&pwd))
-            .map(|root| root.join(".eclip").join(LEARNED_RULES_FILE))
-            .unwrap_or_else(|| std::path::PathBuf::from(".eclip").join(LEARNED_RULES_FILE))
+            .map(|root| root.join(".echo").join(LEARNED_RULES_FILE))
+            .unwrap_or_else(|| std::path::PathBuf::from(".echo").join(LEARNED_RULES_FILE))
     }
 
     /// Save auto-promoted rules to the learned-rules file.
@@ -407,7 +407,7 @@ fn strict_learned_rules(project_root: Option<&Path>) -> std::io::Result<Option<S
     let Some(root) = project_root else {
         return Ok(None);
     };
-    let current = root.join(".eclip").join(LEARNED_RULES_FILE);
+    let current = root.join(".echo").join(LEARNED_RULES_FILE);
     strict_optional_text(Some(&current))
 }
 
@@ -890,7 +890,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("repo");
         std::fs::create_dir_all(root.join(".git"))?;
-        std::fs::create_dir_all(root.join(".eclip"))?;
+        std::fs::create_dir_all(root.join(".echo"))?;
         std::fs::write(root.join("AGENTS.md"), "ROOT_RULE")?;
         std::fs::write(root.join("AGENTS.override.md"), "OVERRIDE_RULE")?;
         let files = FingerprintFiles::new(Some(fixture_namespace(&temp)));
@@ -941,7 +941,7 @@ mod tests {
     fn load_agents_instructions_reads_new_name() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
-        let eko = root.join(".eclip");
+        let eko = root.join(".echo");
         std::fs::create_dir_all(&eko)?;
         std::fs::create_dir(root.join(".git"))?;
         assert_eq!(crate::utils::find_project_root(root).as_deref(), Some(root));
@@ -955,7 +955,7 @@ mod tests {
     #[test]
     fn learned_rules_do_not_interpret_eko_agents_file() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;
-        let eko = temp.path().join(".eclip");
+        let eko = temp.path().join(".echo");
         std::fs::create_dir_all(&eko)?;
         std::fs::write(eko.join("AGENTS.md"), "NOT_LEARNED_RULES")?;
 
@@ -989,9 +989,9 @@ mod tests {
     fn strict_loader_keeps_project_agents_and_eko_state_rules_distinct() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;
         let project = temp.path().join("project");
-        let state = temp.path().join("state/.eclip");
+        let state = temp.path().join("state/.echo");
         std::fs::create_dir_all(project.join(".git"))?;
-        std::fs::create_dir_all(project.join(".eclip"))?;
+        std::fs::create_dir_all(project.join(".echo"))?;
         std::fs::create_dir_all(&state)?;
         std::fs::write(project.join("AGENTS.md"), "PROJECT_AGENT_RULE")?;
         std::fs::write(state.join("learned-rules.md"), "STATE_LEARNED_RULE")?;
@@ -1009,12 +1009,12 @@ mod tests {
     fn strict_loader_does_not_fallback_to_project_state_files() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;
         let project = temp.path().join("project");
-        let state = temp.path().join("state/.eclip");
+        let state = temp.path().join("state/.echo");
         std::fs::create_dir_all(project.join(".git"))?;
-        std::fs::create_dir_all(project.join(".eclip"))?;
+        std::fs::create_dir_all(project.join(".echo"))?;
         std::fs::create_dir_all(&state)?;
-        std::fs::write(project.join(".eclip/learned-rules.md"), "PROJECT_LEARNED")?;
-        std::fs::write(project.join(".eclip/MEMORY.md"), "PROJECT_MEMORY")?;
+        std::fs::write(project.join(".echo/learned-rules.md"), "PROJECT_LEARNED")?;
+        std::fs::write(project.join(".echo/MEMORY.md"), "PROJECT_MEMORY")?;
 
         let provider =
             InstructionProvider::load_for_strict_with_state(Some(&project), Some(&state))?;
@@ -1034,8 +1034,8 @@ mod tests {
         let root = temp.path().join("repo");
         let child = root.join("src");
         std::fs::create_dir_all(root.join(".git"))?;
-        std::fs::create_dir_all(child.join(".eclip"))?;
-        std::fs::write(child.join(".eclip/local.md"), "LOCAL_CHILD_RULE")?;
+        std::fs::create_dir_all(child.join(".echo"))?;
+        std::fs::write(child.join(".echo/local.md"), "LOCAL_CHILD_RULE")?;
 
         let provider = InstructionProvider::load_for(Some(&child));
         assert_eq!(provider.local_level.as_deref(), Some("LOCAL_CHILD_RULE"));
@@ -1047,8 +1047,8 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("repo");
         std::fs::create_dir_all(root.join(".git"))?;
-        std::fs::create_dir_all(root.join(".eclip"))?;
-        std::fs::write(root.join(".eclip/learned-rules.md"), [0xff, 0xfe])?;
+        std::fs::create_dir_all(root.join(".echo"))?;
+        std::fs::write(root.join(".echo/learned-rules.md"), [0xff, 0xfe])?;
 
         assert!(InstructionProvider::load_for_strict(Some(&root)).is_err());
         Ok(())
@@ -1060,10 +1060,10 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("repo");
         std::fs::create_dir_all(root.join(".git"))?;
-        std::fs::create_dir_all(root.join(".eclip"))?;
+        std::fs::create_dir_all(root.join(".echo"))?;
         let outside = temp.path().join("outside.md");
         std::fs::write(&outside, "outside")?;
-        std::os::unix::fs::symlink(&outside, root.join(".eclip/learned-rules.md"))?;
+        std::os::unix::fs::symlink(&outside, root.join(".echo/learned-rules.md"))?;
 
         assert!(InstructionProvider::load_for_strict(Some(&root)).is_err());
         Ok(())

@@ -163,7 +163,7 @@ pub fn init_logging_with_target(level: &str, target: LogTarget) {
 
             // Dual sink: keep the stderr console output (visible in the
             // `cargo tauri dev` terminal) AND mirror to a rotating-ish
-            // file at ~/.eclip/logs/app.log so issues can be
+            // file at ~/.echo/logs/app.log so issues can be
             // diagnosed after the fact without re-running. Append mode
             // so restarts don't wipe the log.
             let registry = tracing_subscriber::registry().with(env_filter());
@@ -189,7 +189,7 @@ pub fn init_logging_with_target(level: &str, target: LogTarget) {
     });
 }
 
-/// Open the shared GUI app log file for appending: `~/.eclip/logs/app.log`.
+/// Open the shared GUI app log file for appending: `~/.echo/logs/app.log`.
 ///
 /// Used by the Stderr log target as a second sink so that `cargo tauri dev`
 /// output is also persisted to disk (the stderr stream itself is lost once the

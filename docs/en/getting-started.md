@@ -22,7 +22,7 @@ TUI and JSONL users can skip frontend dependencies.
 ## Configure a Model
 
 Create a provider and model in the GUI, or prepare `./eko.yaml` or
-`~/.eclip/config.yaml`:
+`~/.echo/config.yaml`:
 
 ```yaml
 model:
@@ -99,10 +99,10 @@ files for script-friendly consumption.
 
 ## MCP, Browser, and Data
 
-MCP defaults to `~/.eclip/mcp.json`; precedence is `--mcp-config`, YAML
+MCP defaults to `~/.echo/mcp.json`; precedence is `--mcp-config`, YAML
 `mcp.config_path`, `MCP_CONFIG_PATH`, then the default file. Managed Browser
 uses `@playwright/mcp` and requires Node/npm/npx. EKO stores conversations,
-tasks, memory, artifacts, and traces under `~/.eclip/` or the `EKO_DATA_DIR`
+tasks, memory, artifacts, and traces under `~/.echo/` or the `EKO_DATA_DIR`
 override. The application does not use SQLite.
 
 ## Next Steps

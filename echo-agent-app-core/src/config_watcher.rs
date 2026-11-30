@@ -489,7 +489,7 @@ async fn register_workspace_target(
     }
     let roots = context.registered_roots.read().await.clone();
 
-    let workspace_hook = root.join(".eclip").join("hooks.yaml");
+    let workspace_hook = root.join(".echo").join("hooks.yaml");
     let reload = match new_target.agent() {
         Some(agent) => {
             context
@@ -585,7 +585,7 @@ fn reconcile_watched_directories(
     for directory in removals {
         if let Err(error) = watcher.unwatch(&directory) {
             if matches!(error.kind, notify::ErrorKind::WatchNotFound) {
-                // 被 watch 的目录被外部删除时(例如用户删掉自己的 .eclip),
+                // 被 watch 的目录被外部删除时(例如用户删掉自己的 .echo),
                 // Linux inotify 会自动摘除 watch,notify 的映射里已没有它。
                 // "已经不 watch" 正是本轮要收敛到的目标状态,静默对齐即可,
                 // 不能当作错误回滚。
@@ -680,7 +680,7 @@ fn config_watch_targets<'a>(
     targets.extend(
         workspace_roots
             .into_iter()
-            .map(|root| root.join(".eclip").join("hooks.yaml")),
+            .map(|root| root.join(".echo").join("hooks.yaml")),
     );
     targets.sort();
     targets.dedup();
@@ -786,7 +786,7 @@ mod tests {
         assert!(targets.contains(&app));
         assert!(targets.contains(&crate::data_root::user_data_path("hooks.yaml")));
         assert!(!targets.contains(&crate::data_root::user_data_path(".lsp.yaml")));
-        assert!(targets.contains(&current.join(".eclip/hooks.yaml")));
+        assert!(targets.contains(&current.join(".echo/hooks.yaml")));
         assert!(!targets.contains(&current.join(".lsp.yaml")));
         Ok(())
     }
@@ -838,7 +838,7 @@ mod tests {
             (&second, "workspace-b"),
             (&third, "workspace-c"),
         ] {
-            let hooks_dir = root.join(".eclip");
+            let hooks_dir = root.join(".echo");
             std::fs::create_dir_all(&hooks_dir).map_err(|error| error.to_string())?;
             std::fs::write(
                 hooks_dir.join("hooks.yaml"),
@@ -848,9 +848,9 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
         }
-        std::fs::create_dir_all(malformed.join(".eclip")).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(malformed.join(".echo")).map_err(|error| error.to_string())?;
         std::fs::write(
-            malformed.join(".eclip/hooks.yaml"),
+            malformed.join(".echo/hooks.yaml"),
             "SessionStart: [not-a-hook-rule]\n",
         )
         .map_err(|error| error.to_string())?;
@@ -895,7 +895,7 @@ mod tests {
         assert_eq!(hook_match_count(&third_agent, "workspace-c").await, 1);
 
         std::fs::write(
-            first.join(".eclip/hooks.yaml"),
+            first.join(".echo/hooks.yaml"),
             "SessionStart:\n  - matcher: \"workspace-a2\"\n    hooks:\n      - type: prompt\n        prompt: \"workspace-a2\"\n",
         )
         .map_err(|error| error.to_string())?;
@@ -938,11 +938,9 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let bootstrap_root = temp.path().join("bootstrap");
         let workspace_root = temp.path().join("same-root");
-        std::fs::create_dir_all(bootstrap_root.join(".eclip"))
-            .map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(workspace_root.join(".eclip"))
-            .map_err(|error| error.to_string())?;
-        let hook_path = workspace_root.join(".eclip/hooks.yaml");
+        std::fs::create_dir_all(bootstrap_root.join(".echo")).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(workspace_root.join(".echo")).map_err(|error| error.to_string())?;
+        let hook_path = workspace_root.join(".echo/hooks.yaml");
         write_test_hook(&hook_path, "old-generation")?;
 
         let bootstrap = test_agent()?;

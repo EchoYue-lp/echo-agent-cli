@@ -16,6 +16,8 @@ use tokio::sync::RwLock;
 
 use super::events::{WebhookEvent, WebhookPayload};
 
+const APPLICATION_USER_AGENT: &str = concat!("Echo/", env!("CARGO_PKG_VERSION"));
+
 /// 单个 Webhook 端点配置
 #[derive(Debug, Clone)]
 pub struct WebhookEndpoint {
@@ -46,6 +48,7 @@ impl WebhookEmitter {
         Self {
             endpoints: Arc::new(RwLock::new(Vec::new())),
             client: reqwest::Client::builder()
+                .user_agent(APPLICATION_USER_AGENT)
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
                 .unwrap_or_default(),
@@ -57,6 +60,7 @@ impl WebhookEmitter {
         Self {
             endpoints: Arc::new(RwLock::new(endpoints)),
             client: reqwest::Client::builder()
+                .user_agent(APPLICATION_USER_AGENT)
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
                 .unwrap_or_default(),
@@ -192,6 +196,7 @@ async fn deliver(
 ) -> Result<(), String> {
     let mut req = client
         .post(url)
+        .header(reqwest::header::USER_AGENT, APPLICATION_USER_AGENT)
         .header("Content-Type", "application/json")
         .body(body.to_vec());
 
@@ -218,6 +223,67 @@ async fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn application_webhook_clients_send_echo_identity_over_real_http() -> Result<(), String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|error| error.to_string())?;
+        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let endpoint = WebhookEndpoint {
+            url: format!("http://{address}/events"),
+            events: Vec::new(),
+            secret: None,
+        };
+        let configured = WebhookEmitter::with_endpoints(vec![endpoint.clone()]);
+        let empty = WebhookEmitter::new();
+        let configured_client = configured.client.clone();
+        let empty_client = empty.client.clone();
+        let url = endpoint.url.clone();
+        let requests = tokio::spawn(async move {
+            deliver(&configured_client, &url, &None, b"{}").await?;
+            deliver(&empty_client, &url, &None, b"{}").await?;
+            Ok::<_, String>(())
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.map_err(|error| error.to_string())?;
+                let mut header = Vec::new();
+                while !header.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let mut bytes = [0; 1024];
+                    let read = stream
+                        .read(&mut bytes)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if read == 0 {
+                        return Err("webhook request ended before headers".to_string());
+                    }
+                    header.extend_from_slice(&bytes[..read]);
+                    if header.len() > 16 * 1024 {
+                        return Err("webhook headers exceeded fixture bound".to_string());
+                    }
+                }
+                let header = String::from_utf8(header).map_err(|error| error.to_string())?;
+                let expected = format!("user-agent: {APPLICATION_USER_AGENT}");
+                assert!(
+                    header
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case(&expected)),
+                    "actual webhook omitted Echo identity"
+                );
+                assert!(header.starts_with("POST /events HTTP/1.1\r\n"));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            requests.await.map_err(|error| error.to_string())?
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
 
     #[test]
     fn webhook_payload_redacts_secrets_and_bounds_errors() -> Result<(), String> {
