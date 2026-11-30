@@ -264,7 +264,6 @@ pub(crate) struct EnvironmentFixture {
     pub(crate) data_root: PathBuf,
     pub(crate) read_requests: Arc<Mutex<Vec<usize>>>,
     pub(crate) reject_whole_reads: Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) fail_after: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) fail_metadata: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -313,7 +312,6 @@ impl EnvironmentFixture {
             data_root,
             read_requests,
             reject_whole_reads,
-            fail_after,
             fail_metadata,
         })
     }
@@ -358,9 +356,7 @@ async fn run_created_reopen_rejects_same_path_on_another_host_without_events()
             "verify location",
             "test",
             AttendedMode::Attended,
-            super::types::TaskRunExecutionProfile::orchestrated(
-                super::types::RunPlanPolicy::AllowDirect,
-            ),
+            super::types::TaskRunExecutionProfile::long_running(),
         )
         .map_err(|error| error.to_string())?;
     store

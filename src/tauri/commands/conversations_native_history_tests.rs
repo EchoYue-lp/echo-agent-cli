@@ -473,6 +473,13 @@ async fn imported_native_history_survives_source_close_and_target_cold_load() ->
 // 由EKO同一target在新的F发布读窗运行，本文件本身不授权冻结F读取/Cargo。
 mod resource_chain_acceptance {
     use super::*;
+    mod bounded_history_acceptance {
+        use super::*;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/tauri/commands/conversations_history_app_tests.rs"
+        ));
+    }
     use anyhow::Context as _;
     use base64::Engine as _;
     use echo_agent::llm::types::{ChatCompletionResponse, ContentPart, MessageContent};
@@ -485,6 +492,42 @@ mod resource_chain_acceptance {
     use std::path::{Path, PathBuf};
 
     type Expected = BTreeMap<String, Vec<u8>>;
+
+    // The composed GUI Host opens this same workspace incarnation. Framework
+    // File stores remain covered by the standalone serialization tests above.
+    fn workspace_database(
+        workspace: &core::workspace::Workspace,
+    ) -> anyhow::Result<echo_agent::sqlite::SqliteDatabase> {
+        let state = core::workspace::layout::WorkspaceLayout::state_dir(&workspace.root);
+        std::fs::create_dir_all(&state)?;
+        Ok(echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+            state.join("state.sqlite"),
+            workspace
+                .created_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            workspace.id.as_str(),
+        )?)
+    }
+
+    fn workspace_store(
+        workspace: &core::workspace::Workspace,
+    ) -> anyhow::Result<Arc<echo_agent::memory::SqliteConversationStore>> {
+        Ok(Arc::new(
+            echo_agent::memory::SqliteConversationStore::from_database(workspace_database(
+                workspace,
+            )?)?,
+        ))
+    }
+
+    fn workspace_chat_log(
+        workspace: &core::workspace::Workspace,
+        retention: ChatEventRetention,
+    ) -> anyhow::Result<ChatEventLog> {
+        Ok(ChatEventLog::from_database_with_retention(
+            workspace_database(workspace)?,
+            retention,
+        )?)
+    }
 
     // 与原性能runner共用seed/validate/sample，不启动App或增加产品入口。
     mod performance_baseline {
@@ -852,6 +895,7 @@ mod resource_chain_acceptance {
         conversation: String,
         root: String,
         surface: Option<Arc<dyn core::chat_driver::ChatSink>>,
+        capture_producer: Option<Arc<ToolCaptureProducer>>,
     }
     #[async_trait::async_trait]
     impl EventSink for PublicationSink {
@@ -860,10 +904,29 @@ mod resource_chain_acceptance {
             event: echo_agent::agent::EventEnvelope,
         ) -> echo_agent::error::Result<SinkControl> {
             if let Some(surface) = self.surface.as_ref() {
+                if let Some(producer) = self.capture_producer.as_ref()
+                    && let Err(error) = producer.record_invocation(&event)
+                {
+                    producer.observation_failed(error.to_string());
+                    return Err(error);
+                }
+                let tool_call = matches!(
+                    &event.payload,
+                    echo_agent::agent::AgentEvent::ToolCall { .. }
+                );
                 if !surface.on_event(ChatDriverEvent::Agent(Box::new(event))) {
+                    if let Some(producer) = self.capture_producer.as_ref() {
+                        producer.observation_failed(format!(
+                            "original surface rejected event: {:?}",
+                            surface.rejection_failure()
+                        ));
+                    }
                     return Err(echo_agent::error::ReactError::Other(
                         "原GUI journal/tool projection或捕获consumer拒绝事件".into(),
                     ));
+                }
+                if tool_call && let Some(producer) = self.capture_producer.as_ref() {
+                    producer.observed_call();
                 }
                 return Ok(SinkControl::Continue);
             }
@@ -1079,9 +1142,7 @@ mod resource_chain_acceptance {
         conversation: &str,
         seed: &Seed,
     ) -> anyhow::Result<()> {
-        let source = FileConversationStore::new(
-            core::workspace::layout::WorkspaceLayout::state_dir(&workspace.root),
-        )?;
+        let source = workspace_store(workspace)?;
         let rows = source.get_messages(conversation).await?;
         drop(source);
         assert_untouched_producer_rows(&rows, &seed.producer_rows, &seed.producer_rows_sha256)
@@ -1587,28 +1648,56 @@ mod resource_chain_acceptance {
                 turn_id: Some(&turn_id),
             })?;
         let input = turn.to_message()?;
-        let store = Arc::new(FileConversationStore::new(WorkspaceLayout::state_dir(
-            &workspace.root,
-        ))?);
+        let fixture_root = log_path.parent().context("source fixture root missing")?;
+        let registry = Arc::new(core::workspace::registry::WorkspaceRegistry::with_base_dir(
+            fixture_root.join("registry"),
+        )?);
+        let project = if fixture_root.join("source-code/.git").is_dir() {
+            fixture_root.join("source-code").canonicalize()?
+        } else {
+            code_fixture(fixture_root)?
+        };
+        let app = AppFixture::open_sqlite(fixture_root, registry, log_path, &project).await?;
+        let control = app
+            .app
+            .workspace_control_for_scope(workspace.id.as_str())
+            .await?;
+        let runtime = control.runtime();
+        let store = runtime
+            .conversation_store()
+            .context("source store missing")?;
         let weak = Arc::downgrade(&store);
-        let log = Arc::new(ChatEventLog::open(log_path, ChatEventRetention::default())?);
+        let log = runtime.chat_events();
         let log_weak = Arc::downgrade(&log);
+        let artifact_config = runtime.artifact_config().threshold_bytes(1);
+        assert_eq!(artifact_config.root_dir, artifacts);
         let model = Arc::new(ResourceChainModel(AtomicUsize::new(0), mode));
+        let capture_gate = capture_renderer
+            .as_ref()
+            .map(|_| ToolCaptureResultGate::new());
+        let capture_gate_owner = capture_gate.clone().map(ToolCaptureGateOwner);
+        let original_tool = echo_agent::testing::MockTool::new(TOOL).with_response(&output);
+        let tool: Box<dyn echo_agent::tools::Tool> = if let Some(gate) = capture_gate.as_ref() {
+            Box::new(ToolCaptureMockTool {
+                inner: original_tool,
+                gate: gate.clone(),
+            })
+        } else {
+            Box::new(original_tool)
+        };
         let mut builder = ReactAgentBuilder::new()
             .llm_client(model.clone())
             .model_streaming(model_streaming)
             .auto_project_rules(false)
             .conversation_id(conversation)
             .conversation_store(store.clone())
-            .state_store(Arc::new(echo_agent::state::FileRuntimeStateStore::new(
-                WorkspaceLayout::sessions(&workspace.root),
-            )?))
-            .tool_output_artifacts(
-                ToolOutputArtifactConfig::new(&artifacts, "conversation_or_30d").threshold_bytes(1),
+            .state_store(
+                runtime
+                    .runtime_state_store()
+                    .context("source runtime state missing")?,
             )
-            .tool(Box::new(
-                echo_agent::testing::MockTool::new(TOOL).with_response(&output),
-            ))
+            .tool_output_artifacts(artifact_config)
+            .tool(tool)
             .max_iterations(4);
         let guard_calls = Arc::new(AtomicUsize::new(0));
         if matches!(
@@ -1618,14 +1707,12 @@ mod resource_chain_acceptance {
             builder = builder.guard(Arc::new(TransformOriginalUnknown(guard_calls.clone())));
         }
         let agent = builder.build()?;
+        let capture_repository = capture_renderer.as_ref().map(|_| runtime.tool_executions());
         let surface = if let Some(renderer) = capture_renderer {
-            let tools = Arc::new(core::tool_execution::ToolExecutionRepository::open(
-                workspace.root.join("capture-tool-detail"),
-            )?);
-            tools.register_artifact_config(ToolOutputArtifactConfig::new(
-                &artifacts,
-                "conversation_or_30d",
-            ));
+            let tools = capture_repository
+                .as_ref()
+                .context("capture original repository missing")?
+                .clone();
             Some(core::chat_event_log::bind_surface_chat_sink(
                 core::chat_event_log::ChatSurface::Gui,
                 renderer,
@@ -1638,17 +1725,29 @@ mod resource_chain_acceptance {
         } else {
             None
         };
+        let identity =
+            EventIdentity::for_chat(Some(conversation.into()), &turn_id, &turn_id, None)?
+                .with_execution_id(execution_id.clone())?;
+        let capture_producer =
+            if let (Some(repository), Some(gate)) = (&capture_repository, &capture_gate) {
+                Some(ToolCaptureProducer::capture(
+                    runtime,
+                    repository.clone(),
+                    identity.clone(),
+                    gate.clone(),
+                )?)
+            } else {
+                None
+            };
         let sink = PublicationSink {
             log: log.clone(),
             workspace: workspace.id.to_string(),
             conversation: conversation.into(),
             root: turn_id.clone(),
             surface,
+            capture_producer: capture_producer.clone(),
         };
-        let identity =
-            EventIdentity::for_chat(Some(conversation.into()), &turn_id, &turn_id, None)?
-                .with_execution_id(execution_id.clone())?;
-        let invocation = AgentInvocationContext {
+        let mut invocation = AgentInvocationContext {
             runtime: Some(echo_agent::tools::ExternalRunContext {
                 conversation_id: Some(conversation.into()),
                 turn_id: Some(turn_id.clone()),
@@ -1656,8 +1755,13 @@ mod resource_chain_acceptance {
                 execution_id: Some(execution_id.clone()),
                 ..Default::default()
             }),
+            resource_guards: runtime.workspace_io_invocation().resource_guards(),
             ..Default::default()
         };
+        if let Some(producer) = capture_producer.as_ref() {
+            invocation.resource_guards.push(producer.identity_guard());
+            invocation.tool_execution_scope = Some(producer.clone());
+        }
         let receipt = AgentTurnDriver
             .drive(
                 &agent,
@@ -1666,12 +1770,38 @@ mod resource_chain_acceptance {
                     .invocation(invocation),
                 &sink,
             )
-            .await?;
+            .await;
+        let capture_diagnostics = if let Some(producer) = capture_producer.as_ref() {
+            eprintln!("EKO_NATIVE_TOOL_CAPTURE_DRIVER_RECEIPT:{receipt:?}");
+            Some(
+                producer.write_diagnostics(
+                    fixture_root,
+                    &receipt,
+                    sink.surface
+                        .as_ref()
+                        .context("capture surface missing")?
+                        .as_ref(),
+                ),
+            )
+        } else {
+            None
+        };
+        let receipt = receipt?;
         anyhow::ensure!(
             matches!(receipt.outcome, TurnOutcome::Completed),
             "资源fixture真实driver未完成: {:?}",
             receipt.outcome
         );
+        if let Some(diagnostics) = capture_diagnostics {
+            diagnostics?;
+        }
+        if let Some(gate) = capture_gate.as_ref() {
+            assert_eq!(
+                gate.inner_results.load(Ordering::SeqCst),
+                1,
+                "capture must execute its original MockTool exactly once"
+            );
+        }
         assert_eq!(model.0.load(Ordering::SeqCst), 2);
         if matches!(
             mode,
@@ -1737,12 +1867,18 @@ mod resource_chain_acceptance {
         drop(log);
         drop(model);
         drop(turn);
+        drop(capture_producer);
+        drop(capture_repository);
+        drop(capture_gate_owner);
+        drop(capture_gate);
+        drop(control);
+        app.close().await?;
         anyhow::ensure!(
             weak.upgrade().is_none(),
-            "不能把仍有Agent持有的FileStore当cold关闭"
+            "不能把仍有Agent持有的SQLiteStore当cold关闭"
         );
         anyhow::ensure!(log_weak.upgrade().is_none(), "原事件log仍由producer持有");
-        let reopened_log = ChatEventLog::open(log_path, ChatEventRetention::default())?;
+        let reopened_log = workspace_chat_log(workspace, ChatEventRetention::default())?;
         let cold_publications = reopened_log
             .replay(workspace.id.as_str(), Some(conversation), &turn_id, 0)?
             .events;
@@ -1752,7 +1888,7 @@ mod resource_chain_acceptance {
             "原journal cold后publication身份/时间/序列/原块不得变化"
         );
         drop(reopened_log);
-        let reopened = FileConversationStore::new(WorkspaceLayout::state_dir(&workspace.root))?;
+        let reopened = workspace_store(workspace)?;
         let mut rows = reopened.get_messages(conversation).await?;
         assert_eq!(rows, producer_rows, "物理关闭/重开不得改Frame原始rows");
         assert_eq!(sha(&serde_json::to_vec(&rows)?), producer_rows_sha256);
@@ -1944,11 +2080,47 @@ mod resource_chain_acceptance {
         owner: core::runtime::ApplicationLifecycleOwner,
     }
     impl AppFixture {
-        async fn open(
+        fn open<'a>(
+            root: &'a Path,
+            registry: Arc<core::workspace::registry::WorkspaceRegistry>,
+            log_path: &'a Path,
+            project: &'a Path,
+        ) -> futures::future::LocalBoxFuture<'a, anyhow::Result<Self>> {
+            Self::open_sqlite(root, registry, log_path, project)
+        }
+
+        fn open_sqlite<'a>(
+            root: &'a Path,
+            registry: Arc<core::workspace::registry::WorkspaceRegistry>,
+            log_path: &'a Path,
+            project: &'a Path,
+        ) -> futures::future::LocalBoxFuture<'a, anyhow::Result<Self>> {
+            // Keep the existing future on this task while callers hold only its
+            // pointer; debug poll frames must not inline every bootstrap state.
+            Box::pin(async move {
+                // 同一真实产品factory根同时绑定模型恢复和历史IPC；不自行创建schema。
+                let base = root.join("global");
+                let conversations = core::infra::create_conversation_store_in(&base)?;
+                let runtime_state = core::infra::create_runtime_state_store_in(&base)?;
+                Self::open_with_stores(
+                    root,
+                    registry,
+                    log_path,
+                    project,
+                    Some(conversations),
+                    Some(runtime_state),
+                )
+                .await
+            })
+        }
+
+        async fn open_with_stores(
             root: &Path,
             registry: Arc<core::workspace::registry::WorkspaceRegistry>,
-            log_path: &Path,
+            _log_path: &Path,
             project: &Path,
+            conversation_store: Option<Arc<dyn ConversationStore>>,
+            runtime_state_store: Option<Arc<dyn echo_agent::state::RuntimeStateStore>>,
         ) -> anyhow::Result<Self> {
             // 必须由runner设置隔离EKO_DATA_DIR；不在共享进程中修改环境变量/用户数据根。
             let isolated = std::env::var_os("EKO_DATA_DIR")
@@ -1981,12 +2153,16 @@ mod resource_chain_acceptance {
                 core::infra::AgentCreateParams {
                     working_dir: Some(project.into()),
                     workspace_data_root: Some(root.join("global")),
+                    state_store: runtime_state_store,
+                    conversation_store: conversation_store.clone(),
                     ..Default::default()
                 },
                 root.join("empty-mcp.json"),
             )
             .await?;
             let mut owner = runtime.lifecycle_owner(tokio_util::sync::CancellationToken::new())?;
+            // Pool从primary提取共享store，必须先注入，避免真实执行与IPC分离。
+            core::infra::inject_conversation_store(&runtime.agent_handle, &conversation_store);
             let pool = runtime
                 .init_pool(
                     core::agent_pool::PoolConfig {
@@ -2000,18 +2176,16 @@ mod resource_chain_acceptance {
                 runtime.agent_handle.clone(),
                 Some(runtime.model_consumers.clone()),
                 runtime.hitl_dispatcher.clone(),
-                None,
+                conversation_store,
                 runtime.state_store.clone(),
                 config,
                 runtime.mcp_config_runtime.clone(),
                 runtime.product_data_io.clone(),
             )?
             .with_config_path(root.join("eko.yaml"))
-            .with_command_cell_runtime(runtime.command_cell_runtime.clone());
+            .with_command_cell_runtime(runtime.command_cell_runtime.clone())?;
             state.workspace.registry = registry;
             state.workspace.global_execution_root = project.into();
-            state.storage.chat_events =
-                Arc::new(ChatEventLog::open(log_path, ChatEventRetention::default())?);
             state.set_pool(pool.clone());
             let app = Arc::new(state);
             owner.bind_app_state(app.clone());
@@ -2140,75 +2314,119 @@ mod resource_chain_acceptance {
         Ok(repo.canonicalize()?)
     }
 
-    async fn fork_request(
-        app: &Arc<core::AppState>,
-        workspace: &str,
-        conversation: &str,
+    fn fork_request<'a>(
+        app: &'a Arc<core::AppState>,
+        workspace: &'a str,
+        conversation: &'a str,
         destination: ReplyForkDestination,
-    ) -> anyhow::Result<ReplyForkRequest> {
-        fork_request_with_rows(app, workspace, conversation, destination, None).await
+    ) -> futures::future::LocalBoxFuture<'a, anyhow::Result<ReplyForkRequest>> {
+        fork_request_with_rows(app, workspace, conversation, destination, None)
     }
-    async fn fork_request_with_rows(
-        app: &Arc<core::AppState>,
-        workspace: &str,
-        conversation: &str,
+    fn fork_request_with_rows<'a>(
+        app: &'a Arc<core::AppState>,
+        workspace: &'a str,
+        conversation: &'a str,
         destination: ReplyForkDestination,
-        original_rows: Option<&[StoredMessage]>,
-    ) -> anyhow::Result<ReplyForkRequest> {
-        let control = app.workspace_control_for_scope(workspace).await?;
-        let generation = control.generation();
-        let prefix = if let Some(rows) = original_rows {
-            // 仅重用原token结构；owned execute仍重读source并完整核验publication。
-            // 不让preparation提前挡住对真实owned入口的验收，不跳过生产准入。
-            branch_prefix(rows, 0, "reply-fork-prefix", true)?
-        } else {
-            let (_, prefix, _) =
-                reply_fork_prefix(app, control.runtime(), conversation, 0, "reply-fork-prefix")
-                    .await?;
-            prefix
-        };
-        let id = uuid::Uuid::new_v4().to_string();
-        let branch = format!("eko/fork-{id}");
-        let mut worktree = ReplyForkWorktreePreparation {
-            available: false,
-            reason: None,
-            repo_root: None,
-            head: None,
-            branch: branch.clone(),
-            path: None,
-            project_location: core::workspace::ProjectLocation::Local {
-                path: control.project_root(),
-            },
-            ssh_target: None,
-            source_connection_generation: None,
-            draft_connection_id: None,
-        };
-        if destination == ReplyForkDestination::NewWorktree {
-            let (repo, head, path) = crate::tauri::commands::panels::prepare_reply_worktree(
+        original_rows: Option<&'a [StoredMessage]>,
+    ) -> futures::future::LocalBoxFuture<'a, anyhow::Result<ReplyForkRequest>> {
+        // The aggregate lifecycle fixture keeps the original task and order;
+        // only this private child future's storage moves off its poll frame.
+        Box::pin(async move {
+            let control = app.workspace_control_for_scope(workspace).await?;
+            let generation = control.generation();
+            let prefix = if let Some(rows) = original_rows {
+                // 仅重用原token结构；owned execute仍重读source并完整核验publication。
+                // 不让preparation提前挡住对真实owned入口的验收，不跳过生产准入。
+                branch_prefix(rows, 0, "reply-fork-prefix", true)?
+            } else {
+                let (_, prefix, _) = reply_fork_prefix_at_snapshot(
+                    app,
+                    control.runtime(),
+                    conversation,
+                    0,
+                    "reply-fork-prefix",
+                    None,
+                )
+                .await?;
+                prefix
+            };
+            // This is a restored history operation. A publication is not required
+            // to invent a live GUI message ID: use the original Store page anchor,
+            // as the current product does for non-streaming/empty-approved rows.
+            let page = history::load_page(
                 app,
                 workspace,
                 &generation,
-                branch,
+                conversation,
+                None,
+                None,
+                Some(50),
             )
             .await?;
-            worktree.available = true;
-            worktree.repo_root = Some(repo);
-            worktree.head = Some(head);
-            worktree.path = Some(path);
-        }
-        Ok(ReplyForkRequest {
-            preparation: ReplyForkPreparation {
-                request_id: id,
-                workspace_id: workspace.into(),
-                workspace_generation: generation,
-                source_id: conversation.into(),
-                user_turn_index: 0,
-                message_count: prefix.len(),
-                prefix_sha256: reply_fork_prefix_digest(&prefix)?,
-                worktree,
-            },
-            destination,
-            ssh_connection_id: None,
+            let user = page
+                .get("messages")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|messages| {
+                    messages.iter().find(|message| {
+                        message.get("role").and_then(serde_json::Value::as_str) == Some("user")
+                    })
+                })
+                .context("原历史页未提供用户行身份")?;
+            let anchor = ConversationOperationAnchor::History {
+                snapshot_id: page
+                    .get("snapshot_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("原历史页缺少snapshot")?
+                    .into(),
+                history_message_id: user
+                    .get("history_message_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("原历史用户行缺少stableID")?
+                    .into(),
+            };
+            let id = uuid::Uuid::new_v4().to_string();
+            let branch = format!("eko/fork-{id}");
+            let mut worktree = ReplyForkWorktreePreparation {
+                available: false,
+                reason: None,
+                repo_root: None,
+                head: None,
+                branch: branch.clone(),
+                path: None,
+                project_location: core::workspace::ProjectLocation::Local {
+                    path: control.project_root(),
+                },
+                ssh_target: None,
+                source_connection_generation: None,
+                draft_connection_id: None,
+            };
+            if destination == ReplyForkDestination::NewWorktree {
+                let (repo, head, path) = crate::tauri::commands::panels::prepare_reply_worktree(
+                    app,
+                    workspace,
+                    &generation,
+                    branch,
+                )
+                .await?;
+                worktree.available = true;
+                worktree.repo_root = Some(repo);
+                worktree.head = Some(head);
+                worktree.path = Some(path);
+            }
+            Ok(ReplyForkRequest {
+                preparation: ReplyForkPreparation {
+                    request_id: id,
+                    workspace_id: workspace.into(),
+                    workspace_generation: generation,
+                    source_id: conversation.into(),
+                    anchor,
+                    message_count: prefix.len(),
+                    prefix_sha256: reply_fork_prefix_digest(&prefix)?,
+                    worktree,
+                },
+                destination,
+                ssh_connection_id: None,
+            })
         })
     }
 
@@ -2262,8 +2480,8 @@ mod resource_chain_acceptance {
             );
         }
         assert!(
-            app.storage
-                .chat_events
+            runtime
+                .chat_events()
                 .replay(workspace, Some(conversation), conversation, 0)?
                 .events
                 .is_empty(),
@@ -2608,13 +2826,13 @@ mod resource_chain_acceptance {
         destination: ReplyForkDestination,
         mode: NativeFixtureMode,
         source_rows: SourceRows,
-        unprojected_history_records: Option<u64>,
+        unrelated_history_records: Option<u64>,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> {
         complete_chain_with_model_mode(
             destination,
             mode,
             source_rows,
-            unprojected_history_records,
+            unrelated_history_records,
             true,
         )
     }
@@ -2623,7 +2841,7 @@ mod resource_chain_acceptance {
         destination: ReplyForkDestination,
         mode: NativeFixtureMode,
         source_rows: SourceRows,
-        unprojected_history_records: Option<u64>,
+        unrelated_history_records: Option<u64>,
         model_streaming: bool,
     ) -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -2648,13 +2866,8 @@ mod resource_chain_acceptance {
             model_streaming,
         )
         .await?;
-        if let Some(records) = unprojected_history_records {
-            prepare_unprojected_cold_history_fixture(
-                &log_path,
-                source.id.as_str(),
-                source_id,
-                records,
-            )?;
+        if let Some(records) = unrelated_history_records {
+            prepare_current_cold_history_fixture(&source, source_id, records)?;
         }
         let original_status = serde_json::to_value(
             &echo_agent::memory::restore_message(
@@ -2729,7 +2942,7 @@ mod resource_chain_acceptance {
             app.app.clone(),
             source.id.to_string(),
             source_id.into(),
-            0,
+            request.preparation.anchor.clone(),
             request,
         )
         .await;
@@ -2818,9 +3031,7 @@ mod resource_chain_acceptance {
                 Some("fixture:resource-chain")
             );
         }
-        let source_read = FileConversationStore::new(
-            core::workspace::layout::WorkspaceLayout::state_dir(&source.root),
-        )?;
+        let source_read = workspace_store(&source)?;
         assert_eq!(
             source_read.get_messages(source_id).await?,
             seed.rows,
@@ -2836,11 +3047,9 @@ mod resource_chain_acceptance {
         app.close().await?;
         anyhow::ensure!(
             target_store_weak.upgrade().is_none(),
-            "target FileStore旧holder未释放"
+            "target SQLiteStore旧holder未释放"
         );
-        let reopened = FileConversationStore::new(
-            core::workspace::layout::WorkspaceLayout::state_dir(&target.root),
-        )?;
+        let reopened = workspace_store(&target)?;
         let cold_rows = reopened.get_messages(&target_id).await?;
         drop(reopened);
         assert_reader(&cold_rows, &config, &seed.expected, &seed.image)?;
@@ -2875,9 +3084,14 @@ mod resource_chain_acceptance {
             ReplyForkDestination::CurrentWorkspace,
         )
         .await?;
-        let second =
-            run_reply_fork_owned(app.app.clone(), target.id.to_string(), target_id, 0, second)
-                .await?;
+        let second = run_reply_fork_owned(
+            app.app.clone(),
+            target.id.to_string(),
+            target_id,
+            second.preparation.anchor.clone(),
+            second,
+        )
+        .await?;
         let (last, last_rows, last_config) =
             target_facts(&app.app, &second, &original_status).await?;
         assert_actual_import_binding(
@@ -2902,11 +3116,9 @@ mod resource_chain_acceptance {
         app.close().await?;
         anyhow::ensure!(
             last_store_weak.upgrade().is_none(),
-            "refork FileStore旧holder未释放"
+            "refork SQLiteStore旧holder未释放"
         );
-        let final_store = FileConversationStore::new(
-            core::workspace::layout::WorkspaceLayout::state_dir(&last.root),
-        )?;
+        let final_store = workspace_store(&last)?;
         let final_rows = final_store.get_messages(&final_id).await?;
         assert_reader(&final_rows, &last_config, &seed.expected, &seed.image)?;
         assert_actual_import_binding(
@@ -2923,7 +3135,7 @@ mod resource_chain_acceptance {
         Ok(())
     }
 
-    // 全部反控复用ProgressSigned真实执行、冷FileStore及原journal；只变异内存副本。
+    // 全部反控复用ProgressSigned真实执行、冷SQLiteStore及原publication；只变异内存副本。
     struct StatuslessPublicationFixture {
         _root: tempfile::TempDir,
         workspace: core::workspace::Workspace,
@@ -2973,7 +3185,7 @@ mod resource_chain_acceptance {
             }
             let (row, message) = found.context("真实source缺statusless进度")?;
             assert_eq!(seed.producer_progress_events.len(), 2);
-            let log = ChatEventLog::open(&log_path, ChatEventRetention::default())?;
+            let log = workspace_chat_log(&workspace, ChatEventRetention::default())?;
             let journal = log
                 .replay(workspace.id.as_str(), Some(conversation), conversation, 0)?
                 .events;
@@ -3035,13 +3247,16 @@ mod resource_chain_acceptance {
         ) -> anyhow::Result<(StoredMessage, NativeHistoryImport)> {
             let import = self.import(message, events)?;
             let mut row = echo_agent::memory::project_message("statusless-import-target", message)?;
-            attach_native_history_import(&mut row, import.clone())?;
+            // Deliberately exercise untrusted imported wire at the consumer
+            // boundary; the production receipt builder rejects these negative
+            // fixtures before it can issue any approved display witness.
+            attach_native_product_import(&mut row, "native_history_import", &import)?;
             Ok((row, import))
         }
 
         async fn assert_unchanged(&self) -> anyhow::Result<()> {
             assert_source_still_original(&self.workspace, self.conversation, &self.seed).await?;
-            let log = ChatEventLog::open(&self.log_path, ChatEventRetention::default())?;
+            let log = workspace_chat_log(&self.workspace, ChatEventRetention::default())?;
             let actual = log
                 .replay(
                     self.workspace.id.as_str(),
@@ -3088,7 +3303,8 @@ mod resource_chain_acceptance {
             fixture.conversation,
             &events,
         );
-        let (target_row, import) = fixture.imported_row(&fixture.message, events.clone())?;
+        let (mut target_row, import) = fixture.imported_row(&fixture.message, events.clone())?;
+        attach_native_history_import(&mut target_row, import.clone())?;
         let verified = verify_native_history_import(&fixture.message, &import);
         let source_view = project_stored_message_with_publications(
             fixture.row.clone(),
@@ -3309,7 +3525,7 @@ mod resource_chain_acceptance {
             .last()
             .context("原source journal为空")?
             .sequence;
-        let log = ChatEventLog::open(&fixture.log_path, ChatEventRetention::default())?;
+        let log = workspace_chat_log(&fixture.workspace, ChatEventRetention::default())?;
         let authority =
             log.conversation_usage(fixture.workspace.id.as_str(), fixture.conversation)?;
         assert_eq!(authority.workspace_id, source.workspace_id);
@@ -3359,8 +3575,8 @@ mod resource_chain_acceptance {
         label: &str,
     ) -> anyhow::Result<()> {
         // 与get_conversation相同的真实批量consumer接线，不手动绕过05整合hunk。
-        let log = Arc::new(ChatEventLog::open(
-            &fixture.log_path,
+        let log = Arc::new(workspace_chat_log(
+            &fixture.workspace,
             ChatEventRetention::default(),
         )?);
         let read_cancel = echo_agent::agent::CancellationToken::new();
@@ -3491,7 +3707,7 @@ mod resource_chain_acceptance {
         let (final_row, baseline_progress, baseline_final) =
             source_retention_loader_baseline(&fixture)?;
         let retention = ChatEventRetention::default();
-        let log = ChatEventLog::open(&fixture.log_path, retention)?;
+        let log = workspace_chat_log(&fixture.workspace, retention)?;
         for _ in 0..retention.max_replay_events {
             // 合法后继过程日志仅Flush，无新terminal/safe-point，不触发物理prune。
             log.append(
@@ -3534,71 +3750,41 @@ mod resource_chain_acceptance {
     }
 
     #[tokio::test]
-    async fn unpinned_native_source_history_survives_default_segment_prune() -> anyhow::Result<()> {
+    async fn native_source_current_authority_survives_default_change_row_prune()
+    -> anyhow::Result<()> {
         let fixture = StatuslessPublicationFixture::real_source().await?;
         let (final_row, baseline_progress, baseline_final) =
             source_retention_loader_baseline(&fixture)?;
         let retention = ChatEventRetention::default();
-        let log = ChatEventLog::open(&fixture.log_path, retention)?;
+        let log = workspace_chat_log(&fixture.workspace, retention)?;
         let original_last = fixture.journal.last().context("原journal空")?.sequence;
-        let identity = EventIdentity::for_chat(
-            Some(fixture.conversation.into()),
-            "retention-load-root",
-            "retention-load-root",
-            None,
-        )?
-        .with_execution_id("retention-load-execution")?;
-        // 短于4096条但自然超过8个1MiB段，隔离物理prune而非回放条数限制。
-        let bytes_per_event = usize::try_from(retention.segment_rollover_bytes)
-            .context("默认segment size无法转换")?
-            .checked_div(2)
-            .context("默认segment size不可分")?;
-        let load = "x".repeat(bytes_per_event);
-        let batches = retention
+        // The current SQLite policy retains max_segments*max_replay_events
+        // change rows. Grow unrelated observations beyond that exact default,
+        // then use the real configuration safe point to prune the old tail.
+        let retained_rows = retention
             .max_segments
-            .checked_add(3)
-            .context("fixture batch overflow")?;
-        let mut sequence = 0_u64;
-        for _ in 0..batches {
-            for _ in 0..3 {
-                sequence = sequence.checked_add(1).context("fixture event序号溢出")?;
-                let event = echo_agent::agent::EventEnvelope::new(
-                    &identity,
-                    sequence,
-                    None,
-                    echo_agent::agent::AgentEvent::AssistantMessage {
-                        block: echo_agent::agent::AssistantMessageBlock {
-                            provider_source: None,
-                            block_id: format!("retention-load-{sequence}"),
-                            request_id: "retention-load-request".to_string(),
-                            sequence,
-                            phase: echo_agent::agent::AssistantPhase::Commentary,
-                            delta: load.clone(),
-                            complete: false,
-                            provider: Some("eko-native-test-fixture".to_string()),
-                            reasoning: None,
-                        },
-                    },
-                )?;
-                log.append(
-                    fixture.workspace.id.as_str(),
-                    Some(fixture.conversation),
-                    "retention-load-root",
-                    ChatDriverEvent::Agent(Box::new(event)),
-                )?;
-            }
-            // 复用既有SyncData配置safe-point触发默认maintain_retention；不是补造完成。
+            .checked_mul(retention.max_replay_events)
+            .context("default change retention overflow")?;
+        for _ in 0..retained_rows + 1 {
             log.append(
                 fixture.workspace.id.as_str(),
                 Some(fixture.conversation),
                 "retention-load-root",
-                ChatDriverEvent::TurnConfiguration {
-                    permission_mode: "default".into(),
-                    approval_policy: "on-request".into(),
-                    attachments: Vec::new(),
+                ChatDriverEvent::TurnStatus {
+                    status: "running".into(),
                 },
             )?;
         }
+        log.append(
+            fixture.workspace.id.as_str(),
+            Some(fixture.conversation),
+            "retention-load-root",
+            ChatDriverEvent::TurnConfiguration {
+                permission_mode: "default".into(),
+                approval_policy: "on-request".into(),
+                attachments: Vec::new(),
+            },
+        )?;
         let replay = log.replay(
             fixture.workspace.id.as_str(),
             Some(fixture.conversation),
@@ -3606,15 +3792,15 @@ mod resource_chain_acceptance {
             0,
         )?;
         assert!(
-            replay.latest_cursor
-                < u64::try_from(retention.max_replay_events).context("cap conversion")?
+            replay.latest_cursor > u64::try_from(retained_rows).context("retention conversion")?
         );
         assert!(
             replay
                 .retained_earliest_cursor
                 .is_some_and(|floor| floor > original_last),
-            "反控必须证明原native事实已由默认safe-point实际prune，不直接删events"
+            "原变更前缀必须由默认safe-point实际裁剪；当前publication/source仍由业务表引用保留"
         );
+        assert_eq!(replay.events.len(), retention.max_replay_events);
         assert!(replay.truncated);
         drop(log);
         assert_source_history_after_default_replay(
@@ -3622,28 +3808,29 @@ mod resource_chain_acceptance {
             final_row,
             baseline_progress,
             baseline_final,
-            "默认8段保留，未持有其它input/cell pin的原native source",
+            "默认SQLite变更行保留裁剪后，当前原native source仍可独立读取",
         )
         .await
     }
 
-    fn prepare_unprojected_cold_history_fixture(
-        log_path: &Path,
-        workspace: &str,
+    fn prepare_current_cold_history_fixture(
+        workspace: &core::workspace::Workspace,
         conversation: &str,
         target_records: u64,
     ) -> anyhow::Result<()> {
-        let log = ChatEventLog::open(log_path, ChatEventRetention::default())?;
-        // 只在追加unprojected tail之前物化原producer基点；随后仍真实删除派生目录。
-        log.conversation_usage(workspace, conversation)?;
-        let before = log.replay(workspace, Some(conversation), conversation, 0)?;
+        let log = workspace_chat_log(workspace, ChatEventRetention::default())?;
+        let workspace_id = workspace.id.as_str();
+        // Original append already atomically materializes current authority.
+        // The large unrelated change tail cannot become its replay authority.
+        log.conversation_usage(workspace_id, conversation)?;
+        let before = log.replay(workspace_id, Some(conversation), conversation, 0)?;
         anyhow::ensure!(
             before.latest_cursor < target_records,
             "冷采用负载不小于原source前缀"
         );
         for _ in before.latest_cursor..target_records {
             log.append(
-                workspace,
+                workspace_id,
                 Some(conversation),
                 "later-cold-history-root",
                 ChatDriverEvent::TurnStatus {
@@ -3651,28 +3838,20 @@ mod resource_chain_acceptance {
                 },
             )?;
         }
-        let after = log.replay(workspace, Some(conversation), conversation, 0)?;
+        let after = log.replay(workspace_id, Some(conversation), conversation, 0)?;
         assert_eq!(after.latest_cursor, target_records);
         assert_eq!(after.retained_earliest_cursor, Some(1));
         drop(log);
-        // 模拟升级前从未生成投影：只移除本fresh fixture的派生目录，绝不删除原records/store。
-        let mut removed = 0_u64;
-        for entry in std::fs::read_dir(log_path)? {
-            let path = entry?.path().join("native-publications");
-            if path.is_dir() {
-                std::fs::remove_dir_all(path)?;
-                removed = removed.saturating_add(1);
-            }
-        }
-        anyhow::ensure!(
-            removed > 0,
-            "真实producer新投影不存在，fixture模拟升级前缺投影失败"
+        assert!(
+            after.truncated
+                && after.events.len() <= ChatEventRetention::default().max_replay_events
         );
+        assert!(workspace_database(workspace)?.path().is_file());
         Ok(())
     }
 
     #[tokio::test]
-    async fn native_history_gui_first_load_automatically_restores_4097_and_8193_unprojected_records()
+    async fn native_history_gui_first_load_reads_current_authority_after_4097_and_8193_changes()
     -> anyhow::Result<()> {
         for count in [4097_u64, 8193_u64] {
             let fixture = StatuslessPublicationFixture::real_source().await?;
@@ -3692,18 +3871,13 @@ mod resource_chain_acceptance {
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            prepare_unprojected_cold_history_fixture(
-                &fixture.log_path,
-                fixture.workspace.id.as_str(),
-                fixture.conversation,
-                count,
-            )?;
-            let log = Arc::new(ChatEventLog::open(
-                &fixture.log_path,
+            prepare_current_cold_history_fixture(&fixture.workspace, fixture.conversation, count)?;
+            let log = Arc::new(workspace_chat_log(
+                &fixture.workspace,
                 ChatEventRetention::default(),
             )?);
             let cancel = echo_agent::agent::CancellationToken::new();
-            // head来自原journal而非被测响应；这里只replay，不在缺投影输入上预热native reader。
+            // Only obtain the change head; do not warm the native reader.
             let fixed = log.replay(
                 fixture.workspace.id.as_str(),
                 Some(fixture.conversation),
@@ -3744,7 +3918,7 @@ mod resource_chain_acceptance {
             assert_eq!(
                 serde_json::to_value(actual)?,
                 serde_json::to_value(baseline)?,
-                "首个普通冷载请求必须自动完成整个旧前缀并保原全部视图"
+                "首个普通冷载请求须沿当前权威保原全部视图，无需重放大历史前缀"
             );
             assert_source_still_original(&fixture.workspace, fixture.conversation, &fixture.seed)
                 .await?;
@@ -3753,8 +3927,8 @@ mod resource_chain_acceptance {
     }
 
     #[tokio::test]
-    async fn native_history_fork_first_use_automatically_restores_4097_unprojected_records()
-    -> anyhow::Result<()> {
+    async fn native_history_fork_reads_current_authority_after_4097_changes() -> anyhow::Result<()>
+    {
         complete_chain_with_source(
             ReplyForkDestination::CurrentWorkspace,
             NativeFixtureMode::ProgressSigned,
@@ -3765,8 +3939,8 @@ mod resource_chain_acceptance {
     }
 
     #[tokio::test]
-    async fn native_history_fork_first_use_automatically_restores_8193_unprojected_records()
-    -> anyhow::Result<()> {
+    async fn native_history_fork_reads_current_authority_after_8193_changes() -> anyhow::Result<()>
+    {
         complete_chain_with_source(
             ReplyForkDestination::CurrentWorkspace,
             NativeFixtureMode::ProgressSigned,
@@ -4490,7 +4664,13 @@ fn assert_native_import_refused(
 ) -> anyhow::Result<()> {
     assert!(verify_native_history_import(message, import).is_err());
     let mut row = echo_agent::memory::project_message("annotation-target", message)?;
-    attach_native_history_import(&mut row, import.clone())?;
+    assert!(
+        attach_native_history_import(&mut row.clone(), import.clone()).is_err(),
+        "production receipt writer accepted an invalid original import"
+    );
+    // A corrupt persisted carrier must also fail at the real reader. No
+    // display receipt is forged merely to get past the writer's earlier check.
+    attach_native_product_import(&mut row, "native_history_import", import)?;
     assert!(
         project_stored_message_with_publications(
             row,

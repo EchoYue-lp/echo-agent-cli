@@ -13,16 +13,50 @@ pub type ChannelGuiHitlFactory = Arc<
     dyn Fn(
             HitlRequestScope,
             HitlScopeResolver,
+            Option<ChannelHitlContext>,
         ) -> Result<Arc<dyn PairedHumanLoopProvider>, ReactError>
         + Send
         + Sync,
 >;
 pub type ChannelGuiHitlFactorySlot = Arc<Mutex<Option<ChannelGuiHitlFactory>>>;
 
+/// The original storage handles needed by a paired observer. This value has no
+/// AppState, Agent, pool or permanent invocation/workspace receipt.
+#[derive(Clone)]
+pub struct ChannelHitlContext {
+    workspace_id: String,
+    workspace_generation: String,
+    tools: Arc<crate::tool_execution::ToolExecutionRepository>,
+    log: Arc<crate::chat_event_log::ChatEventLog>,
+}
+impl ChannelHitlContext {
+    pub fn from_runtime(runtime: &crate::state::ScopedChatRuntime) -> Self {
+        Self {
+            workspace_id: runtime.execution_scope().workspace_id().into(),
+            workspace_generation: runtime.workspace_host_generation().into(),
+            tools: runtime.tool_executions(),
+            log: runtime.hitl_chat_events(),
+        }
+    }
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+    pub fn workspace_generation(&self) -> &str {
+        &self.workspace_generation
+    }
+    pub fn tool_executions(&self) -> Arc<crate::tool_execution::ToolExecutionRepository> {
+        self.tools.clone()
+    }
+    pub fn chat_events(&self) -> Arc<crate::chat_event_log::ChatEventLog> {
+        self.log.clone()
+    }
+}
+
 pub struct ChannelHumanLoopEntry {
     channel: Arc<ChannelHumanLoopProvider>,
     gui: ChannelGuiHitlFactorySlot,
     scope: HitlScopeResolver,
+    runtime: Option<ChannelHitlContext>,
 }
 impl ChannelHumanLoopEntry {
     pub fn new(
@@ -34,12 +68,21 @@ impl ChannelHumanLoopEntry {
             channel,
             gui,
             scope,
+            runtime: None,
         }
+    }
+
+    pub fn with_runtime(mut self, runtime: crate::state::ScopedChatRuntime) -> Self {
+        self.runtime = Some(ChannelHitlContext::from_runtime(&runtime));
+        self
     }
 }
 struct GuiPairedEntry {
     factory: ChannelGuiHitlFactory,
     scope: HitlScopeResolver,
+    runtime: Option<ChannelHitlContext>,
+    original_provider:
+        Mutex<Option<(super::HitlRequestIdentity, Arc<dyn PairedHumanLoopProvider>)>>,
 }
 impl PairedHumanLoopProvider for GuiPairedEntry {
     fn request_paired(
@@ -54,11 +97,22 @@ impl PairedHumanLoopProvider for GuiPairedEntry {
         paired: PairedHumanLoopRequest,
     ) -> BoxFuture<'_, super::ObservedHumanLoopResult> {
         Box::pin(async move {
-            let provider = paired
-                .validate()
-                .and_then(|()| (self.factory)(paired.identity.scope.clone(), self.scope.clone()));
+            let provider = paired.validate().and_then(|()| {
+                (self.factory)(
+                    paired.identity.scope.clone(),
+                    self.scope.clone(),
+                    self.runtime.clone(),
+                )
+            });
             match provider {
-                Ok(provider) => provider.request_observed(paired).await,
+                Ok(provider) => {
+                    *self
+                        .original_provider
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) =
+                        Some((paired.identity.clone(), provider.clone()));
+                    provider.request_observed(paired).await
+                }
                 Err(error) => super::ObservedHumanLoopResult::new(Err(error), false),
             }
         })
@@ -70,8 +124,17 @@ impl PairedHumanLoopProvider for GuiPairedEntry {
         outcome: super::HitlRequestOutcome,
     ) -> echo_agent::error::Result<bool> {
         // Use the original paired scope even if the active foreground has advanced.
-        let observer = (self.factory)(identity.scope.clone(), self.scope.clone())?;
-        observer.observe_outcome(identity, outcome)
+        let original = self
+            .original_provider
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .filter(|(original, _)| original == identity)
+            .map(|(_, provider)| provider.clone());
+        match original {
+            Some(observer) => observer.observe_outcome(identity, outcome),
+            None => Ok(false),
+        }
     }
 }
 impl HumanLoopProvider for ChannelHumanLoopEntry {
@@ -101,6 +164,8 @@ impl HumanLoopProvider for ChannelHumanLoopEntry {
                     Arc::new(GuiPairedEntry {
                         factory,
                         scope: self.scope.clone(),
+                        runtime: self.runtime.clone(),
+                        original_provider: Mutex::new(None),
                     }),
                 )
                 .await;
@@ -179,7 +244,12 @@ mod tests {
         let (deliver, mut gui_deliveries) = mpsc::unbounded_channel();
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let observer = Arc::new(GuiObserver(deliver, outcomes.clone()));
-        let factory: ChannelGuiHitlFactory = Arc::new(move |_, _| Ok(observer.clone()));
+        let factory_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = factory_calls.clone();
+        let factory: ChannelGuiHitlFactory = Arc::new(move |_, _, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(observer.clone())
+        });
         let entry = Arc::new(ChannelHumanLoopEntry::new(
             channel.clone(),
             Arc::new(Mutex::new(Some(factory))),
@@ -313,6 +383,57 @@ mod tests {
                 while prompts.try_recv().is_ok() {}
             }
         }
+        assert_eq!(
+            factory_calls.load(std::sync::atomic::Ordering::SeqCst),
+            9,
+            "outcome observation must reuse the original admitted GUI provider, not resolve another instance"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gui_outcome_reuses_the_original_provider_when_embedding_has_no_journal()
+    -> anyhow::Result<()> {
+        let channel = Arc::new(ChannelHumanLoopProvider::new());
+        let (deliver, mut received) = mpsc::unbounded_channel();
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let original = Arc::new(GuiObserver(deliver, outcomes.clone()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let factory: ChannelGuiHitlFactory = Arc::new(move |_, _, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(original.clone())
+        });
+        let entry = Arc::new(ChannelHumanLoopEntry::new(
+            channel,
+            Arc::new(Mutex::new(Some(factory))),
+            Arc::new(|| Ok(Default::default())),
+        ));
+        let actor = entry.clone();
+        let task = tokio::spawn(async move {
+            actor
+                .request(HumanLoopRequest::input("original GUI reply"))
+                .await
+        });
+        let (paired, answer) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), received.recv())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("original GUI provider did not receive pair"))?;
+        answer
+            .send(HumanLoopResponse::Text("original GUI answer".into()))
+            .map_err(|_| anyhow::anyhow!("original GUI response owner disappeared"))?;
+        assert!(
+            matches!(task.await??,HumanLoopResponse::Text(text) if text=="original GUI answer")
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "outcome must not create another GUI provider or choose a new scope"
+        );
+        assert_eq!(
+            *outcomes.lock().unwrap_or_else(|error| error.into_inner()),
+            vec![(paired.identity, super::super::HitlRequestOutcome::Answered)]
+        );
         Ok(())
     }
 

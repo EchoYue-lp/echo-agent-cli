@@ -86,7 +86,7 @@ pub(crate) struct ChannelDeliveryState {
 }
 
 #[cfg(any(feature = "channels", test))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ChannelDeliveryNamespace {
     Bound {
         channel: String,

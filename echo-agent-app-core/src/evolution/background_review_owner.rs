@@ -1,43 +1,25 @@
 //! EKO's durable admission and settlement owner for lazy framework reviews.
+//!
+//! Receipts are current-state rows in `echo_agent_review_operation` on the
+//! shared workspace/user `SqliteDatabase` ([`EvolutionStore`]). Admission writes
+//! one `prepared` row, the terminal result turns it `settled`, and restart
+//! recovery reads the unfinished rows directly — there is no journal replay and
+//! no `background-review.jsonl`.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(test)]
-use std::{
-    path::PathBuf,
-    sync::{Mutex, OnceLock},
-};
+use std::sync::{Mutex, OnceLock};
 
 use echo_agent::evolution::{MemoryLayerManager, ReviewIdentity, ReviewOutcome};
-use echo_agent::state::journal::{EventJournal, FileEventJournal, JournalDurabilityStatus};
-use echo_agent::utils::fs::FileDurability;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::evidence::{EvidenceCandidate, EvidenceStore, capture_review_outcome};
+use super::sqlite_ops::{EvolutionStore, REVIEW_STATUS_PREPARED, REVIEW_STATUS_SETTLED};
 
 const MEMORY_FACT_FINGERPRINT: &str = "memory-fact-v1:";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum ReviewEvent {
-    Admitted {
-        operation_id: String,
-        identity: ReviewIdentity,
-        authority_scope: String,
-        workspace_generation: String,
-        memory_before: Option<String>,
-    },
-    Outcome {
-        operation_id: String,
-        outcome_json: String,
-    },
-    Terminal {
-        operation_id: String,
-        result: ReviewTerminal,
-    },
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -81,11 +63,27 @@ struct ReviewRecord {
     terminal: Option<ReviewTerminal>,
 }
 
+/// Current-state payload of one `echo_agent_review_operation` row.
+///
+/// The review outcome is kept as the original JSON string because the framework
+/// serializes the f32 confidence itself; re-encoding a `serde_json::Value` would
+/// change its number representation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredReviewOperation {
+    identity: ReviewIdentity,
+    authority_scope: String,
+    workspace_generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcome_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<ReviewTerminal>,
+}
+
 #[derive(Clone)]
 pub struct ReviewReceiptStore {
-    journal: Arc<FileEventJournal<ReviewEvent>>,
-    #[cfg(test)]
-    path: PathBuf,
+    store: Arc<EvolutionStore>,
 }
 
 #[cfg(test)]
@@ -96,62 +94,93 @@ pub(crate) enum ReviewAppendFault {
 }
 
 #[cfg(test)]
-fn append_faults() -> &'static Mutex<HashMap<PathBuf, ReviewAppendFault>> {
-    static FAULTS: OnceLock<Mutex<HashMap<PathBuf, ReviewAppendFault>>> = OnceLock::new();
+fn append_faults() -> &'static Mutex<HashMap<String, ReviewAppendFault>> {
+    static FAULTS: OnceLock<Mutex<HashMap<String, ReviewAppendFault>>> = OnceLock::new();
     FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The error every file-backed construction path now reports.
+pub(crate) const UNWIRED_REVIEW_ERROR: &str = "background review receipts require an injected EvolutionStore (shared SQLite database \
+     owner); the retired background-review.jsonl file journal no longer exists";
+
 impl ReviewReceiptStore {
-    pub fn open(echo_agent_dir: &Path) -> Result<Self, String> {
-        let path = echo_agent_dir
-            .join("evolution")
-            .join("background-review.jsonl");
-        let journal = FileEventJournal::open(path.clone(), FileDurability::SyncData)
-            .map_err(|error| error.to_string())?;
-        Ok(Self {
-            journal: Arc::new(journal),
-            #[cfg(test)]
-            path,
-        })
+    /// Retired file-journal constructor.
+    ///
+    /// The `background-review.jsonl` journal is gone, so this fails explicitly
+    /// instead of opening a second authority. Callers must build the store from
+    /// the shared owner with [`Self::with_sqlite`] /
+    /// [`crate::evolution::ReviewIntegration::with_evolution_store`].
+    pub fn open(_echo_agent_dir: &Path) -> Result<Self, String> {
+        Err(UNWIRED_REVIEW_ERROR.to_string())
     }
 
+    /// SQLite-backed current state on the shared database owner.
+    pub fn with_sqlite(store: Arc<EvolutionStore>) -> Self {
+        Self { store }
+    }
+
+    /// Open the receipts on the workspace database living at
+    /// `<state_root>/state.sqlite` for one workspace identity.
+    ///
+    /// Recovery callers that know the workspace but do not hold the running
+    /// owner use this instead of a path-based journal: it binds the exact same
+    /// `echo_agent_review_operation` rows the host writes.
+    pub fn open_in_workspace_root(
+        state_root: &Path,
+        workspace: &crate::workspace::Workspace,
+    ) -> Result<Self, String> {
+        let identity = crate::workspace::WorkspaceIoIdentity::workspace(workspace);
+        Self::open_in_identity(state_root, &identity)
+    }
+
+    /// Open the receipts on the global (non-workspace) database of one data root.
+    pub fn open_in_global_root(state_root: &Path) -> Result<Self, String> {
+        let identity = crate::workspace::WorkspaceIoIdentity::global(state_root);
+        Self::open_in_identity(state_root, &identity)
+    }
+
+    fn open_in_identity(
+        state_root: &Path,
+        identity: &crate::workspace::WorkspaceIoIdentity,
+    ) -> Result<Self, String> {
+        let database = crate::state::sqlite::open_workspace_database_in(state_root, identity)
+            .map_err(|error| error.to_string())?;
+        let scope = crate::state::business_schema::business_scope_id(&database);
+        let store = EvolutionStore::new(database, scope).map_err(|error| error.to_string())?;
+        Ok(Self::with_sqlite(Arc::new(store)))
+    }
+
+    /// Whether receipts are stored in the shared SQLite database.
+    ///
+    /// Every constructible store is SQLite-backed; the accessor remains so a
+    /// caller can assert the authority it got.
+    pub fn is_sqlite(&self) -> bool {
+        true
+    }
+
+    /// Arm one injected failure for the operation's next receipt write.
+    ///
+    /// Keyed by the operation identity so concurrent tests on the same
+    /// database owner cannot interfere with each other.
     #[cfg(test)]
-    pub(crate) fn fail_next_append_for_test(echo_agent_dir: &Path, fault: ReviewAppendFault) {
-        let path = echo_agent_dir
-            .join("evolution")
-            .join("background-review.jsonl");
+    pub(crate) fn fail_next_append_for_test(operation_id: &str, fault: ReviewAppendFault) {
         let mut faults = append_faults()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        faults.insert(path, fault);
+        faults.insert(operation_id.to_string(), fault);
     }
 
-    fn append(&self, event: ReviewEvent) -> Result<(), String> {
-        #[cfg(test)]
-        {
-            let kind = match &event {
-                ReviewEvent::Outcome { .. } => Some(ReviewAppendFault::Outcome),
-                ReviewEvent::Terminal { .. } => Some(ReviewAppendFault::Terminal),
-                ReviewEvent::Admitted { .. } => None,
-            };
-            let mut faults = append_faults()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if kind.is_some_and(|kind| faults.get(&self.path) == Some(&kind)) {
-                faults.remove(&self.path);
-                return Err("injected background review receipt append failure".to_string());
-            }
+    /// Consume an armed failure for this write, if any.
+    #[cfg(test)]
+    fn take_injected_fault(operation_id: &str, fault: ReviewAppendFault) -> bool {
+        let mut faults = append_faults()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if faults.get(operation_id) == Some(&fault) {
+            faults.remove(operation_id);
+            return true;
         }
-        let receipt = self
-            .journal
-            .append(event)
-            .map_err(|error| error.to_string())?;
-        match receipt.durability {
-            JournalDurabilityStatus::Confirmed => Ok(()),
-            other => Err(format!(
-                "background review receipt was not durably confirmed: {other:?}"
-            )),
-        }
+        false
     }
 
     pub fn admit(
@@ -165,97 +194,109 @@ impl ReviewReceiptStore {
         if authority_scope.is_empty() || workspace_generation.is_empty() {
             return Err("background review admission requires workspace identity".to_string());
         }
-        self.append(ReviewEvent::Admitted {
-            operation_id,
-            identity,
-            authority_scope: authority_scope.to_string(),
-            workspace_generation: workspace_generation.to_string(),
-            memory_before,
-        })
+        self.store
+            .mutate_review_operation::<StoredReviewOperation, _>(&operation_id, |current| {
+                if current.is_some() {
+                    return Err(format!(
+                        "duplicate background review admission {operation_id}"
+                    ));
+                }
+                Ok((
+                    (),
+                    Some((
+                        REVIEW_STATUS_PREPARED,
+                        StoredReviewOperation {
+                            identity,
+                            authority_scope: authority_scope.to_string(),
+                            workspace_generation: workspace_generation.to_string(),
+                            memory_before,
+                            outcome_json: None,
+                            terminal: None,
+                        },
+                    )),
+                ))
+            })
     }
 
     pub fn record_outcome(&self, operation_id: &str, outcome: ReviewOutcome) -> Result<(), String> {
-        // The framework journal canonicalizes generic serde Values. Keep the
-        // f32 confidence inside a JSON string so replay preserves its number
-        // representation under serde_json's arbitrary-precision feature.
+        // Keep the framework's own f32 confidence inside a JSON string so the
+        // stored bytes survive serde_json's arbitrary-precision feature, the
+        // same reason the file journal stored the string.
         let outcome_json = serde_json::to_string(&outcome).map_err(|error| error.to_string())?;
-        self.append(ReviewEvent::Outcome {
-            operation_id: operation_id.to_string(),
-            outcome_json,
-        })
+        #[cfg(test)]
+        if Self::take_injected_fault(operation_id, ReviewAppendFault::Outcome) {
+            return Err("injected background review receipt append failure".to_string());
+        }
+        self.store
+            .mutate_review_operation::<StoredReviewOperation, _>(operation_id, |current| {
+                let mut payload = current
+                    .ok_or_else(|| {
+                        format!("background review {operation_id} has no durable admission")
+                    })?
+                    .payload;
+                if payload.terminal.is_some() {
+                    if payload.outcome_json.as_ref() == Some(&outcome_json) {
+                        return Ok(((), None));
+                    }
+                    return Err(format!(
+                        "background review {operation_id} is already settled"
+                    ));
+                }
+                if let Some(existing) = payload.outcome_json.as_ref() {
+                    if existing != &outcome_json {
+                        return Err(format!(
+                            "background review {operation_id} outcome identity conflict"
+                        ));
+                    }
+                    return Ok(((), None));
+                }
+                payload.outcome_json = Some(outcome_json);
+                Ok(((), Some((REVIEW_STATUS_PREPARED, payload))))
+            })
     }
 
     pub fn settle(&self, operation_id: &str, result: ReviewTerminal) -> Result<(), String> {
-        self.append(ReviewEvent::Terminal {
-            operation_id: operation_id.to_string(),
-            result,
-        })
+        #[cfg(test)]
+        if Self::take_injected_fault(operation_id, ReviewAppendFault::Terminal) {
+            return Err("injected background review receipt append failure".to_string());
+        }
+        self.store
+            .mutate_review_operation::<StoredReviewOperation, _>(operation_id, |current| {
+                let mut payload = current
+                    .ok_or_else(|| {
+                        format!("background review {operation_id} has no durable admission")
+                    })?
+                    .payload;
+                if let Some(existing) = payload.terminal.as_ref() {
+                    if serde_json::to_value(existing).map_err(|e| e.to_string())?
+                        == serde_json::to_value(&result).map_err(|e| e.to_string())?
+                    {
+                        return Ok(((), None));
+                    }
+                    return Err(format!(
+                        "background review {operation_id} terminal identity conflict"
+                    ));
+                }
+                payload.terminal = Some(result);
+                Ok(((), Some((REVIEW_STATUS_SETTLED, payload))))
+            })
     }
 
     fn records(&self) -> Result<HashMap<String, ReviewRecord>, String> {
-        let mut records: HashMap<String, ReviewRecord> = HashMap::new();
-        let mut cursor = 0;
-        loop {
-            let events = self
-                .journal
-                .replay_after(cursor, 256)
-                .map_err(|error| error.to_string())?;
-            if events.is_empty() {
-                break;
-            }
-            for record in events {
-                cursor = record.sequence;
-                match record.event.as_ref() {
-                    ReviewEvent::Admitted {
-                        operation_id,
-                        identity,
-                        authority_scope,
-                        workspace_generation,
-                        memory_before,
-                    } => {
-                        let state = records.entry(operation_id.clone()).or_default();
-                        if state.identity.is_some() {
-                            return Err(format!(
-                                "duplicate background review admission {operation_id}"
-                            ));
-                        }
-                        state.identity = Some(identity.clone());
-                        state.authority_scope = Some(authority_scope.clone());
-                        state.workspace_generation = Some(workspace_generation.clone());
-                        state.memory_before = memory_before.clone();
-                    }
-                    ReviewEvent::Outcome {
-                        operation_id,
-                        outcome_json,
-                    } => {
-                        let state = records.get_mut(operation_id).ok_or_else(|| {
-                            format!("background review outcome has no admission {operation_id}")
-                        })?;
-                        state.outcome =
-                            Some(serde_json::from_str(outcome_json).map_err(|error| {
-                                format!("invalid persisted review outcome: {error}")
-                            })?);
-                    }
-                    ReviewEvent::Terminal {
-                        operation_id,
-                        result,
-                    } => {
-                        let state = records.get_mut(operation_id).ok_or_else(|| {
-                            format!("background review terminal has no admission {operation_id}")
-                        })?;
-                        state.terminal = Some(result.clone());
-                    }
-                }
-            }
-        }
-        Ok(records)
+        records_from_sqlite(&self.store)
     }
 
     pub fn receipt(&self, operation_id: &str) -> Result<Option<BackgroundReviewReceipt>, String> {
-        let mut records = self.records()?;
-        let Some(record) = records.remove(operation_id) else {
+        let Some(row) = self
+            .store
+            .read_review_operation::<StoredReviewOperation>(operation_id)?
+        else {
             return Ok(None);
         };
+        let mut records = records_from_rows(vec![row])?;
+        let record = records
+            .remove(operation_id)
+            .ok_or_else(|| "review receipt disappeared".to_string())?;
         Ok(Some(BackgroundReviewReceipt {
             operation_id: operation_id.to_string(),
             identity: record.identity.ok_or_else(|| {
@@ -377,6 +418,42 @@ impl ReviewReceiptStore {
     }
 }
 
+fn records_from_sqlite(store: &EvolutionStore) -> Result<HashMap<String, ReviewRecord>, String> {
+    let rows =
+        store.read_review_operations::<StoredReviewOperation>(Some(REVIEW_STATUS_PREPARED))?;
+    records_from_rows(rows)
+}
+
+fn records_from_rows(
+    rows: Vec<super::sqlite_ops::StoredEvolutionRow<StoredReviewOperation>>,
+) -> Result<HashMap<String, ReviewRecord>, String> {
+    let mut records: HashMap<String, ReviewRecord> = HashMap::new();
+    for row in rows {
+        if records.contains_key(&row.id) {
+            return Err(format!("duplicate background review operation {}", row.id));
+        }
+        let outcome = match row.payload.outcome_json.as_deref() {
+            Some(outcome_json) => Some(
+                serde_json::from_str(outcome_json)
+                    .map_err(|error| format!("invalid persisted review outcome: {error}"))?,
+            ),
+            None => None,
+        };
+        records.insert(
+            row.id,
+            ReviewRecord {
+                identity: Some(row.payload.identity),
+                authority_scope: Some(row.payload.authority_scope),
+                workspace_generation: Some(row.payload.workspace_generation),
+                memory_before: row.payload.memory_before,
+                outcome,
+                terminal: row.payload.terminal,
+            },
+        );
+    }
+    Ok(records)
+}
+
 pub async fn memory_fingerprint(
     manager: &MemoryLayerManager,
     key: &str,
@@ -413,12 +490,44 @@ pub fn evidence_terminal(candidate: &Option<EvidenceCandidate>) -> ReviewTermina
 mod tests {
     use super::*;
     use echo_agent::evolution::{
-        MemoryRuntimeIntegrationBuilder, ReviewCandidate, ReviewCandidateKind,
+        ChangeLog, MemoryRuntimeIntegrationBuilder, ReviewCandidate, ReviewCandidateKind,
+        SqliteChangeLog,
     };
     use echo_agent::memory::{InMemoryStore, MemoryMeta, MemorySource, MemoryType, Store};
+    use echo_agent::sqlite::SqliteDatabase;
+
+    fn test_database(root: &Path) -> Result<SqliteDatabase, String> {
+        SqliteDatabase::open_workspace(
+            root.join("workspace.db"),
+            "test-generation",
+            "workspace-test",
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn test_receipts(root: &Path) -> Result<ReviewReceiptStore, String> {
+        let evolution = Arc::new(
+            EvolutionStore::new(test_database(root)?, "workspace-test")
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(ReviewReceiptStore::with_sqlite(evolution))
+    }
+
+    fn test_evidence(root: &Path) -> Result<EvidenceStore, String> {
+        let evolution = Arc::new(
+            EvolutionStore::new(test_database(root)?, "workspace-test")
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(EvidenceStore::with_sqlite(evolution, root))
+    }
 
     fn manager(echo_agent_dir: &Path, store: Arc<dyn Store>) -> Result<MemoryLayerManager, String> {
+        let change_log: Arc<dyn ChangeLog> = Arc::new(
+            SqliteChangeLog::new(test_database(echo_agent_dir)?, "workspace-test")
+                .map_err(|error| error.to_string())?,
+        );
         MemoryRuntimeIntegrationBuilder::new(echo_agent_dir.to_path_buf(), store)
+            .change_log(change_log)
             .build_layer_manager()
             .map_err(|error| error.to_string())
     }
@@ -426,10 +535,10 @@ mod tests {
     #[tokio::test]
     async fn recovery_replays_outcome_into_inbox_once() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join(".eclip");
+        let root = temp.path().join(".echo");
         let store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
         let manager = manager(&root, store)?;
-        let receipts = ReviewReceiptStore::open(&root)?;
+        let receipts = test_receipts(&root)?;
         let identity = ReviewIdentity::for_run("review-replay");
         receipts.admit(
             "operation-a".to_string(),
@@ -454,8 +563,8 @@ mod tests {
                 error: None,
             },
         )?;
-        let inbox = EvidenceStore::new(root.clone());
-        let reopened = ReviewReceiptStore::open(&root)?;
+        let inbox = test_evidence(&root)?;
+        let reopened = test_receipts(&root)?;
         let recovered = reopened
             .recover(&manager, &inbox, "scope-a", "generation-a")
             .await?;
@@ -475,13 +584,131 @@ mod tests {
         Ok(())
     }
 
+    /// One admission per operation, one durable terminal, and recovery that
+    /// only settles rows still in `prepared`.
+    #[tokio::test]
+    async fn settle_is_idempotent_and_recovery_only_settles_unfinished_rows() -> Result<(), String>
+    {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path().join(".echo");
+        let store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
+        let manager = manager(&root, store)?;
+        let evolution = Arc::new(
+            EvolutionStore::new(test_database(&root)?, "workspace-test")
+                .map_err(|error| error.to_string())?,
+        );
+        let receipts = ReviewReceiptStore::with_sqlite(Arc::clone(&evolution));
+        let identity = ReviewIdentity::for_run("review-idempotent");
+        receipts.admit(
+            "settled-operation".to_string(),
+            identity.clone(),
+            "scope-idempotent",
+            "generation-idempotent",
+            None,
+        )?;
+        assert!(
+            receipts
+                .admit(
+                    "settled-operation".to_string(),
+                    identity.clone(),
+                    "scope-idempotent",
+                    "generation-idempotent",
+                    None,
+                )
+                .is_err(),
+            "a second admission for one operation must fail closed"
+        );
+        receipts.settle(
+            "settled-operation",
+            ReviewTerminal::Interrupted {
+                memory_persisted: Some(false),
+                reason: "settled before restart".to_string(),
+            },
+        )?;
+        let prepared = evolution
+            .read_review_operations::<StoredReviewOperation>(Some(REVIEW_STATUS_PREPARED))?;
+        assert!(
+            prepared.is_empty(),
+            "a settled operation must not stay prepared"
+        );
+        let settled = evolution
+            .read_review_operations::<StoredReviewOperation>(Some(REVIEW_STATUS_SETTLED))?;
+        assert_eq!(settled.len(), 1);
+        assert_eq!(
+            settled.first().map(|row| row.id.as_str()),
+            Some("settled-operation")
+        );
+
+        // Restart: an already settled row is never settled twice.
+        let reopened = ReviewReceiptStore::with_sqlite(Arc::clone(&evolution));
+        let reopened_evidence = EvidenceStore::with_sqlite(Arc::clone(&evolution), &root);
+        assert!(
+            reopened
+                .recover(
+                    &manager,
+                    &reopened_evidence,
+                    "scope-idempotent",
+                    "generation-idempotent"
+                )
+                .await?
+                .is_empty()
+        );
+
+        // An admission without a terminal is the only crash residue recovery
+        // settles, and it settles exactly once.
+        receipts.admit(
+            "unfinished-operation".to_string(),
+            ReviewIdentity::for_run("review-unfinished"),
+            "scope-idempotent",
+            "generation-idempotent",
+            None,
+        )?;
+        let reopened = ReviewReceiptStore::with_sqlite(Arc::clone(&evolution));
+        let recovered = reopened
+            .recover(
+                &manager,
+                &reopened_evidence,
+                "scope-idempotent",
+                "generation-idempotent",
+            )
+            .await?;
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(
+            recovered.first().map(|item| item.operation_id.as_str()),
+            Some("unfinished-operation")
+        );
+        assert!(matches!(
+            recovered.first().map(|item| &item.result),
+            Some(ReviewTerminal::Interrupted {
+                memory_persisted: Some(false),
+                ..
+            })
+        ));
+        assert!(
+            reopened
+                .recover(
+                    &manager,
+                    &reopened_evidence,
+                    "scope-idempotent",
+                    "generation-idempotent"
+                )
+                .await?
+                .is_empty(),
+            "recovery must not replay a settled operation"
+        );
+        let prepared = evolution
+            .read_review_operations::<StoredReviewOperation>(Some(REVIEW_STATUS_PREPARED))?;
+        assert!(prepared.is_empty(), "no operation may remain prepared");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn recovery_exposes_persisted_memory_without_inventing_outcome() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join(".eclip");
+        let root = temp.path().join(".echo");
         let store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
         let manager = manager(&root, store)?;
-        let receipts = ReviewReceiptStore::open(&root)?;
+        let receipts = test_receipts(&root)?;
         let identity = ReviewIdentity::for_run("review-interrupted");
         receipts.admit(
             "operation-b".to_string(),
@@ -502,8 +729,8 @@ mod tests {
             )
             .await
             .map_err(|error| error.to_string())?;
-        let inbox = EvidenceStore::new(root.clone());
-        let reopened = ReviewReceiptStore::open(&root)?;
+        let inbox = test_evidence(&root)?;
+        let reopened = test_receipts(&root)?;
         assert!(
             reopened
                 .recover(&manager, &inbox, "scope-b", "generation-other")
@@ -535,7 +762,7 @@ mod tests {
     async fn preexisting_run_memory_is_not_attributed_to_interrupted_review() -> Result<(), String>
     {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join(".eclip");
+        let root = temp.path().join(".echo");
         let manager = manager(&root, Arc::new(InMemoryStore::new()))?;
         let identity = ReviewIdentity::for_run("review-repeated");
         manager
@@ -551,7 +778,7 @@ mod tests {
             .await
             .map_err(|error| error.to_string())?;
         let before = memory_fingerprint(&manager, &identity.persistence_key).await?;
-        let receipts = ReviewReceiptStore::open(&root)?;
+        let receipts = test_receipts(&root)?;
         receipts.admit(
             "operation-repeat".to_string(),
             identity,
@@ -559,10 +786,10 @@ mod tests {
             "generation-repeat",
             before,
         )?;
-        let recovered = ReviewReceiptStore::open(&root)?
+        let recovered = test_receipts(&root)?
             .recover(
                 &manager,
-                &EvidenceStore::new(root),
+                &test_evidence(&root)?,
                 "scope-repeat",
                 "generation-repeat",
             )
@@ -582,7 +809,7 @@ mod tests {
         use echo_agent::memory::TypedMemoryStore;
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join(".eclip");
+        let root = temp.path().join(".echo");
         let store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
         let manager = manager(&root, store.clone())?;
         let identity = ReviewIdentity::for_run("recall-only");
@@ -615,7 +842,7 @@ mod tests {
             )
             .await
             .map_err(|error| error.to_string())?;
-        let receipts = ReviewReceiptStore::open(&root)?;
+        let receipts = test_receipts(&root)?;
         receipts.admit(
             "recall-operation".into(),
             identity.clone(),
@@ -645,7 +872,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_fingerprint_cannot_confirm_a_new_memory_write() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join(".eclip");
+        let root = temp.path().join(".echo");
         let manager = manager(&root, Arc::new(InMemoryStore::new()))?;
         let identity = ReviewIdentity::for_run("legacy-receipt");
         manager
@@ -683,7 +910,7 @@ mod tests {
             )
             .await
             .map_err(|error| error.to_string())?;
-        let receipts = ReviewReceiptStore::open(&root)?;
+        let receipts = test_receipts(&root)?;
         receipts.admit(
             "legacy-operation".into(),
             identity.clone(),
@@ -707,6 +934,95 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
+    }
+    #[test]
+    fn concurrent_admissions_have_one_winner_and_terminal_cannot_regress() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let receipts = test_receipts(root.path())?;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let owner = receipts.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                owner.admit(
+                    "same-operation".into(),
+                    ReviewIdentity::for_run("same-run"),
+                    "scope",
+                    "generation",
+                    None,
+                )
+            }));
+        }
+        let results = handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| "admission thread panicked".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        let terminal = ReviewTerminal::Interrupted {
+            memory_persisted: Some(false),
+            reason: "settled".into(),
+        };
+        receipts.settle("same-operation", terminal.clone())?;
+        assert!(
+            receipts
+                .record_outcome(
+                    "same-operation",
+                    ReviewOutcome {
+                        run_id: "same-run".into(),
+                        actions: Vec::new(),
+                        nothing_to_save: true,
+                        candidate: None,
+                        error: None
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(
+            receipts.receipt("same-operation")?.and_then(|r| r.terminal),
+            Some(terminal)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_queries_only_pending_review_rows() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let database = test_database(root.path())?;
+        let evolution =
+            Arc::new(EvolutionStore::new(database, "workspace-test").map_err(|e| e.to_string())?);
+        evolution.write_review_operation(
+            "terminal-with-bad-payload",
+            REVIEW_STATUS_SETTLED,
+            1,
+            chrono::Utc::now(),
+            &serde_json::json!({"invalid":"terminal payload is not read by recovery"}),
+        )?;
+        let receipts = ReviewReceiptStore::with_sqlite(evolution);
+        receipts.admit(
+            "pending".into(),
+            ReviewIdentity::for_run("pending-run"),
+            "scope",
+            "generation",
+            None,
+        )?;
+        let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+        let manager = manager(root.path(), store)?;
+        let evidence = test_evidence(root.path())?;
+        assert_eq!(
+            receipts
+                .recover(&manager, &evidence, "scope", "generation")
+                .await?
+                .len(),
+            1
+        );
+        assert!(receipts.receipt("terminal-with-bad-payload").is_err());
         Ok(())
     }
 }

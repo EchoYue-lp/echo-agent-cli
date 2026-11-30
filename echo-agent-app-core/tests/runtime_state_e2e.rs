@@ -2,7 +2,7 @@
 //!
 //! These tests guard against regressions of the review findings:
 //!
-//! 1. `infra::create_runtime_state_store_in` actually creates a (file-backed)
+//! 1. `infra::create_runtime_state_store_in` actually creates a SQLite
 //!    runtime_state directory.
 //! 2. `AgentCreateParams::state_store + conversation_id` flow through the
 //!    builder so `agent.state_store()` is `Some` and `agent.conversation_id()`
@@ -44,17 +44,38 @@ fn make_app_config() -> EkoConfig {
 }
 
 #[tokio::test]
-async fn create_runtime_state_store_creates_file_dir() -> Result<(), String> {
-    // Use the explicit base-dir entrypoint. Mutating HOME is process-global and
-    // races other integration tests that initialize the cached user data path.
+async fn create_runtime_state_store_creates_sqlite_database() -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let base_dir = tmp.path().join(".echo-agent");
-    let _store = infra::create_runtime_state_store_in(&base_dir)
-        .ok_or_else(|| "create_runtime_state_store_in should succeed".to_string())?;
-
-    let dir = base_dir.join("runtime_state");
-    if !dir.is_dir() {
-        return Err("runtime_state/ dir must be created under the requested base path".to_string());
+    let base_dir = tmp.path().join(".echo");
+    let store = infra::create_runtime_state_store_in(&base_dir)
+        .map_err(|error| format!("runtime state factory: {error}"))?;
+    let checkpoint = echo_agent::state::AgentCheckpoint::new("default-store-probe");
+    store
+        .save_checkpoint(&checkpoint)
+        .await
+        .map_err(|error| error.to_string())?;
+    let database_path = base_dir.join("state.sqlite");
+    if !database_path.is_file() {
+        return Err("default runtime factory did not create SQLite state.sqlite".into());
+    }
+    if base_dir.join("runtime_state").exists() {
+        return Err("default runtime factory still published a file checkpoint authority".into());
+    }
+    drop(store);
+    // The product opens the business/core scope: a reopened database must not
+    // require (or create) the optional generic journal tables.
+    let database =
+        echo_agent::sqlite::SqliteDatabase::open_workspace_core(&database_path, "global", "global")
+            .map_err(|error| error.to_string())?;
+    let reopened = echo_agent::state::SqliteRuntimeStateStore::from_database(database)
+        .map_err(|error| error.to_string())?;
+    if reopened
+        .get_checkpoint("default-store-probe")
+        .await
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        return Err("default SQLite checkpoint did not survive reopening".into());
     }
     Ok(())
 }

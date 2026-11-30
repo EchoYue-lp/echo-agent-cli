@@ -1,10 +1,7 @@
 #[cfg(test)]
 mod tests {
     use super::*;
-    use echo_agent::state::journal::EventReducer;
-    use echo_agent::delivery::{
-        DeliveryEnvelope, DeliveryLedgerProjection,
-    };
+    use echo_agent::delivery::DeliveryEnvelope;
 
     fn address() -> AgentAddress {
         AgentAddress::new(WorkspaceId::from_name("workspace-b"), "conversation-b")
@@ -57,13 +54,8 @@ mod tests {
         user.message_id = "stable-user".to_string();
         user.correlation_id = Some("correlation".to_string());
         user.causation_id = Some("causation".to_string());
-        let reply = AgentMessage::agent_reply(
-            target.clone(),
-            source,
-            "answer",
-            "correlation",
-            "causation",
-        );
+        let reply =
+            AgentMessage::agent_reply(target.clone(), source, "answer", "correlation", "causation");
         for (message, wake_delivery) in [(user, false), (reply, true)] {
             let expected = message.clone();
             let envelope = envelope_from_message(&message, wake_delivery)?;
@@ -76,19 +68,35 @@ mod tests {
     }
 
     #[test]
-    fn task_subagent_target_remains_outside_conversation_delivery_envelope() {
-        let target = crate::agent_control::AgentTarget::TaskSubagent {
-            target: crate::agent_control::TaskSubagentTarget {
-                workspace_id: "workspace-b".to_string(),
-                run_id: "run-1".to_string(),
-                task_id: "task-1".to_string(),
-                plan_revision: 2,
-                execution_id: "execution-1".to_string(),
-                attempt: 1,
-                workspace_generation: Some("generation-1".to_string()),
+    fn ordinary_invocation_target_remains_outside_conversation_delivery_envelope()
+    -> Result<(), String> {
+        let target = crate::agent_control::AgentTarget::AgentInvocation {
+            target: crate::agent_control::OrdinaryInvocationTarget {
+                workspace_id: "workspace-b".into(),
+                parent_run_id: "run-1".into(),
+                session_id: "original-session".into(),
+                execution_id: "execution-1".into(),
+                scope_generation: "original-product-generation".into(),
             },
         };
-        assert!(matches!(target, crate::agent_control::AgentTarget::TaskSubagent { .. }));
+        assert!(matches!(
+            &target,
+            crate::agent_control::AgentTarget::AgentInvocation { .. }
+        ));
+        let wire = serde_json::to_value(&target).map_err(|error| error.to_string())?;
+        assert_eq!(
+            wire.get("type").and_then(serde_json::Value::as_str),
+            Some("agent_invocation")
+        );
+        assert!(
+            wire.get("conversation_id").is_none(),
+            "a session identity cannot become a Conversation inbox address"
+        );
+        assert!(
+            serde_json::from_value::<AgentAddress>(wire).is_err(),
+            "ordinary invocation control cannot be routed as Conversation delivery"
+        );
+        Ok(())
     }
 
     async fn mark_completed(
@@ -260,7 +268,30 @@ mod tests {
         let guard = router
             .begin_target_retirement(target.clone())
             .map_err(|error| error.to_string())?;
-        assert!(inbox_dir(temp.path(), &target).exists());
+        // The retirement cut closes mutation first; it must retain the SQL
+        // address and the accepted delivery until the explicit purge. Inbox
+        // directories are no longer a storage authority and are never created.
+        assert!(
+            router
+                .target_exists(&target)
+                .await
+                .map_err(|error| error.to_string())?
+        );
+        let metadata = router
+            .delivery
+            .metadata()
+            .map_err(|error| error.to_string())?;
+        let retained_count = || -> Result<i64, String> {
+            metadata.read(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM echo_agent_delivery WHERE scope_id = ?1 AND target_key = ?2",
+                    routing_params![metadata.scope_id, agent_address_key(&target)],
+                    |row| row.get(0),
+                ).map_err(routing_failure)
+            }).map_err(|error| error.to_string())
+        };
+        assert_eq!(retained_count()?, 1);
+        assert!(!inbox_dir(temp.path(), &target).exists());
         assert!(matches!(
             router
                 .enqueue(AgentMessage::user_text(
@@ -276,6 +307,13 @@ mod tests {
             Err(AgentRouterError::Retiring { .. })
         ));
         guard.purge().await.map_err(|error| error.to_string())?;
+        assert!(
+            !router
+                .target_exists(&target)
+                .await
+                .map_err(|error| error.to_string())?
+        );
+        assert_eq!(retained_count()?, 0);
         assert!(!inbox_dir(temp.path(), &target).exists());
         drop(guard);
         assert!(
@@ -488,20 +526,6 @@ mod tests {
         Ok(())
     }
 
-    async fn drain_inbox(root: PathBuf, target: AgentAddress) -> Result<usize, String> {
-        let router = AgentRouter::new(root);
-        let mut delivered = 0usize;
-        while let Some(claim) = router
-            .claim_next(&target)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            mark_completed(&router, &claim, &claim.payload.delivery_turn_id()).await?;
-            delivered = delivered.saturating_add(1);
-        }
-        Ok(delivered)
-    }
-
     #[tokio::test]
     async fn groups_persist_update_and_delete_without_runtime_state() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
@@ -599,205 +623,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persisted_message_survives_restart_and_duplicate_retry() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let router = AgentRouter::new(temp.path().to_path_buf());
-        let mut message = AgentMessage::user_text(None, address(), "question");
-        message.message_id = "stable-message".to_string();
-
-        let first = router
-            .enqueue(message.clone())
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(!first.duplicate);
-        assert_eq!(first.durability, AgentDeliveryDurability::Confirmed);
-        drop(router);
-
-        let restarted = AgentRouter::new(temp.path().to_path_buf());
-        let duplicate = restarted
-            .enqueue(message.clone())
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(duplicate.duplicate);
-        assert_eq!(duplicate.durability, AgentDeliveryDurability::Unconfirmed);
-        assert_eq!(duplicate.persisted_at, first.persisted_at);
-        let mut later_retry = message.clone();
-        later_retry.created_at += chrono::Duration::seconds(30);
-        let later_duplicate = restarted
-            .enqueue(later_retry)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(later_duplicate.duplicate);
-        assert_eq!(
-            restarted
-                .pending(&address())
-                .await
-                .map_err(|e| e.to_string())?,
-            vec![message]
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn typed_inbox_replay_uses_framework_ledger_directly() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let target = address();
-        let message = AgentMessage::user_text(None, target.clone(), "typed message");
-        let directory = inbox_dir(temp.path(), &target).join("journal");
-        let journal = SegmentedFileEventJournal::<FrameworkDeliveryEvent>::open(
-            &directory,
-            INBOX_SEGMENT_BYTES,
-            FileDurability::SyncData,
-        )
-        .map_err(|error| error.to_string())?;
-        journal
-            .append(DeliveryEvent::Persisted {
-                envelope: DeliveryEnvelope::new(
-                    message.message_id.clone(),
-                    target.clone(),
-                    message.clone(),
-                ),
-                persisted_at: message.created_at,
-            })
-            .map_err(|error| error.to_string())?;
-        assert_eq!(journal.last_sequence(), 1);
-
-        let router = AgentRouter::new(temp.path().to_path_buf());
-        let records = router
-            .records(&target)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].payload, message);
-
-        let before_sequence = journal.last_sequence();
-        let mut fresh = AgentMessage::user_text(None, target.clone(), "framework message");
-        fresh.message_id = "framework-message".to_string();
-        router
-            .enqueue(fresh)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(journal.last_sequence(), before_sequence + 1);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn typed_lifecycle_replay_preserves_framework_phase_history() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let target = address();
-        let mut message = AgentMessage::user_text(None, target.clone(), "typed lifecycle");
-        message.message_id = "typed-lifecycle".to_string();
-        let timestamp = message.created_at;
-        let directory = inbox_dir(temp.path(), &target).join("journal");
-        let journal = SegmentedFileEventJournal::<FrameworkDeliveryEvent>::open(
-            &directory,
-            INBOX_SEGMENT_BYTES,
-            FileDurability::SyncData,
-        )
-        .map_err(|error| error.to_string())?;
-        let append = |event| {
-            journal
-                .append(event)
-                .map(|_| ())
-                .map_err(|error| error.to_string())
-        };
-        append(DeliveryEvent::Persisted {
-            envelope: DeliveryEnvelope::new(
-                message.message_id.clone(),
-                target.clone(),
-                message,
-            ),
-            persisted_at: timestamp,
-        })?;
-        append(DeliveryEvent::Claimed {
-            message_id: "typed-lifecycle".to_string(),
-            attempt_id: "typed-attempt".to_string(),
-            attempt: 1,
-            claimed_at: timestamp,
-        })?;
-        append(DeliveryEvent::EffectStarted {
-            message_id: "typed-lifecycle".to_string(),
-            attempt_id: "typed-attempt".to_string(),
-            started_at: timestamp,
-            turn_id: "typed-turn".to_string(),
-            replacement_payload: None,
-        })?;
-        append(DeliveryEvent::MailboxAccepted {
-            message_id: "typed-lifecycle".to_string(),
-            attempt_id: "typed-attempt".to_string(),
-            accepted_at: timestamp,
-            turn_id: "typed-turn".to_string(),
-        })?;
-        append(DeliveryEvent::Drained {
-            message_id: "typed-lifecycle".to_string(),
-            attempt_id: "typed-attempt".to_string(),
-            drained_at: timestamp,
-            turn_id: "typed-turn".to_string(),
-        })?;
-        append(DeliveryEvent::TurnSettled {
-            message_id: "typed-lifecycle".to_string(),
-            attempt_id: "typed-attempt".to_string(),
-            settled_at: timestamp,
-            turn_id: Some("typed-turn".to_string()),
-            outcome: AgentDeliveryOutcome::Completed,
-            drained: Some(true),
-            reason: None,
-            retryable: false,
-            next_attempt_at: None,
-            reply_message_id: Some("typed-reply".to_string()),
-        })?;
-
-        let router = AgentRouter::new(temp.path().to_path_buf());
-        let record = router
-            .records(&target)
-            .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .next()
-            .ok_or_else(|| "typed lifecycle record missing".to_string())?;
-        assert_eq!(record.payload.message_id, "typed-lifecycle");
-        assert_eq!(record.phase, AgentDeliveryPhase::TurnSettled);
-        assert_eq!(record.outcome, Some(AgentDeliveryOutcome::Completed));
-        assert_eq!(record.reply_message_id.as_deref(), Some("typed-reply"));
-        assert_eq!(
-            router
-                .event_phases_for_test(&target, "typed-lifecycle")
-                .await
-                .map_err(|error| error.to_string())?,
-            vec![
-                "persisted",
-                "claimed",
-                "effect_started",
-                "mailbox_accepted",
-                "drained",
-                "turn_settled"
-            ]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn typed_checkpoint_rehydrates_framework_projection() -> Result<(), String> {
-        let target = address();
-        let mut message = AgentMessage::user_text(None, target.clone(), "checkpointed typed");
-        message.message_id = "checkpointed-typed".to_string();
-        let timestamp = message.created_at;
-        let mut projection = DeliveryLedgerProjection::<AgentAddress, AgentMessage>::default();
-        projection.apply(&DeliveryEvent::Persisted {
-            envelope: DeliveryEnvelope::new(message.message_id.clone(), target, message),
-            persisted_at: timestamp,
-        });
-        assert_eq!(
-            projection
-                .frontier()
-                .next()
-                .map(|record| record.message_id.as_str()),
-            Some("checkpointed-typed")
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn reply_identity_is_stable_for_one_causal_message() -> Result<(), String> {
         let source = AgentAddress::new(WorkspaceId::from_name("source"), "source-conversation");
         let target = address();
@@ -842,108 +667,240 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn same_id_with_different_content_fails_closed() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let router = AgentRouter::new(temp.path().to_path_buf());
-        let mut first = AgentMessage::user_text(None, address(), "first");
-        first.message_id = "collision".to_string();
-        router
-            .enqueue(first.clone())
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut second = first;
-        second.payload = AgentMessagePayload::Text {
-            text: "second".to_string(),
-        };
+    fn workspace_database() -> Result<echo_agent::sqlite::SqliteDatabase, String> {
+        echo_agent::sqlite::SqliteDatabase::open_in_memory(
+            echo_agent::sqlite::DatabaseKind::Workspace,
+            "agent-router-tests",
+            Some("workspace-b"),
+        )
+        .map_err(|error| error.to_string())
+    }
 
-        assert!(matches!(
-            router.enqueue(second).await,
-            Err(AgentRouterError::IdCollision { .. })
-        ));
-        Ok(())
+    fn user_text(message_id: &str, target: &AgentAddress, text: &str) -> AgentMessage {
+        let mut message = AgentMessage::user_text(None, target.clone(), text);
+        message.message_id = message_id.to_string();
+        message
     }
 
     #[tokio::test]
-    async fn corrupt_inbox_is_never_silently_replaced() -> Result<(), String> {
+    async fn injected_database_claims_settles_and_reopens_by_query() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let database = workspace_database()?;
         let target = address();
-        let path = inbox_dir(temp.path(), &target).join("journal");
-        let journal =
-            SegmentedFileEventJournal::open(&path, INBOX_SEGMENT_BYTES, FileDurability::SyncData)
-                .map_err(|error| error.to_string())?;
-        let message = AgentMessage::user_text(None, target.clone(), "persisted");
-        journal
-            .append(DeliveryEvent::Persisted {
-                envelope: DeliveryEnvelope::new(
-                    message.message_id.clone(),
-                    target.clone(),
-                    message,
-                ),
-                persisted_at: Utc::now(),
-            })
+        let router = AgentRouter::with_database(temp.path().join("manifests"), database.clone())
             .map_err(|error| error.to_string())?;
-        let segment = journal
-            .segments()
-            .into_iter()
-            .find(|segment| segment.active)
-            .map(|segment| segment.path)
-            .ok_or_else(|| "active Agent inbox segment missing".to_string())?;
-        drop(journal);
-        use std::io::Write as _;
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(&segment)
+        let message = user_text("delivery-1", &target, "persist across restart");
+        router
+            .enqueue(message.clone())
+            .await
             .map_err(|error| error.to_string())?;
-        file.write_all(b"{broken}\n")
+        let claim = router
+            .claim_next(&target)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "claim is missing".to_string())?;
+        assert_eq!(claim.attempt, 1);
+        mark_completed(&router, &claim, &message.delivery_turn_id()).await?;
+        let before_restart = router
+            .records(&target)
+            .await
             .map_err(|error| error.to_string())?;
-        file.sync_data().map_err(|error| error.to_string())?;
-        let router = AgentRouter::new(temp.path().to_path_buf());
+        assert_eq!(before_restart.len(), 1);
+        let settled = before_restart
+            .first()
+            .ok_or_else(|| "settled record is missing".to_string())?;
+        assert_eq!(settled.phase, AgentDeliveryPhase::TurnSettled);
+        assert_eq!(settled.outcome, Some(AgentDeliveryOutcome::Completed));
+        assert!(settled.terminal);
+        let cursor_before = router
+            .event_cursor(&target)
+            .await
+            .map_err(|error| error.to_string())?;
+        drop(router);
 
-        assert!(matches!(
-            router.pending(&target).await,
-            Err(AgentRouterError::Corrupt { .. })
-        ));
-        assert!(
-            std::fs::read_to_string(segment)
-                .map_err(|error| error.to_string())?
-                .ends_with("{broken}\n")
+        // Recovery over the same database reads the current row; no replay.
+        let restarted =
+            AgentRouter::with_database(temp.path().join("manifests-restarted"), database.clone())
+                .map_err(|error| error.to_string())?;
+        let after_restart = restarted
+            .records(&target)
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(after_restart.len(), 1);
+        let record = after_restart
+            .first()
+            .ok_or_else(|| "record is missing after restart".to_string())?;
+        assert_eq!(record.phase, AgentDeliveryPhase::TurnSettled);
+        assert_eq!(record.attempt, 1);
+        assert_eq!(
+            restarted
+                .event_cursor(&target)
+                .await
+                .map_err(|error| error.to_string())?,
+            cursor_before,
+            "a restart must not invent delivery facts"
         );
+        assert!(
+            restarted
+                .pending(&target)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        assert!(
+            restarted
+                .claim_next(&target)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_none()
+        );
+        assert!(
+            restarted
+                .in_flight_claim(&target)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_none()
+        );
+
+        // Idempotent admission keeps the settled identity.
+        let duplicate = restarted
+            .enqueue(message)
+            .await
+            .map_err(|error| error.to_string())?;
+        assert!(duplicate.duplicate);
+        assert_eq!(duplicate.phase, AgentDeliveryPhase::TurnSettled);
         Ok(())
     }
 
     #[tokio::test]
-    async fn claims_are_fifo_deferred_and_terminally_settled() -> Result<(), String> {
+    async fn fifo_claims_block_on_started_effects_and_resume_after_settlement() -> Result<(), String>
+    {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let router = AgentRouter::new(temp.path().to_path_buf());
-        let mut first = AgentMessage::user_text(None, address(), "first");
-        first.message_id = "first".to_string();
-        let mut second = AgentMessage::user_text(None, address(), "second");
-        second.message_id = "second".to_string();
+        let target = address();
+        for message_id in ["fifo-1", "fifo-2"] {
+            router
+                .enqueue(user_text(message_id, &target, message_id))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let first = router
+            .claim_next(&target)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "first claim is missing".to_string())?;
+        assert_eq!(first.message_id, "fifo-1");
         router
-            .enqueue(first.clone())
+            .begin_injection(&first, "turn-fifo-1")
             .await
             .map_err(|error| error.to_string())?;
+        assert!(
+            router
+                .claim_next(&target)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_none(),
+            "a started effect must block the next delivery"
+        );
         router
-            .enqueue(second.clone())
+            .turn_settled(
+                &first,
+                Some("turn-fifo-1".to_string()),
+                AgentDeliveryOutcome::Completed,
+                true,
+                None,
+                false,
+                None,
+            )
             .await
             .map_err(|error| error.to_string())?;
+        let second = router
+            .claim_next(&target)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "second claim is missing".to_string())?;
+        assert_eq!(second.message_id, "fifo-2");
+        Ok(())
+    }
 
-        let first_claim = router
-            .claim_next(&address())
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "first claim missing".to_string())?;
-        assert_eq!(first_claim.payload, first);
+    #[tokio::test]
+    async fn deferred_delivery_waits_for_its_deadline_then_retries() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let router = AgentRouter::new(temp.path().to_path_buf());
+        let target = address();
         router
-            .defer(&first_claim, "busy")
+            .enqueue(user_text("deferred-1", &target, "retry me"))
             .await
             .map_err(|error| error.to_string())?;
-        let deadline = router
-            .next_attempt_at(&address())
+        let claim = router
+            .claim_next(&target)
             .await
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| "deferred claim lost its retry deadline".to_string())?;
+            .ok_or_else(|| "claim is missing".to_string())?;
+        router
+            .defer(&claim, "mailbox busy")
+            .await
+            .map_err(|error| error.to_string())?;
+        assert!(
+            router
+                .claim_next(&target)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_none(),
+            "a deferred delivery must not be claimed before its deadline"
+        );
+        let deadline = router
+            .next_attempt_at(&target)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "deferred delivery has no deadline".to_string())?;
+        assert!(deadline > Utc::now(), "the retry deadline is in the future");
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let retry = loop {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if let Some(claim) = router
+                .claim_next(&target)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                break claim;
+            }
+            assert!(
+                std::time::Instant::now() < give_up,
+                "deferred delivery never became claimable"
+            );
+        };
+        assert_eq!(retry.attempt, 2);
+        assert_eq!(retry.message_id, "deferred-1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_rejects_late_attempts_and_keeps_unknown_effect_unconfirmed()
+    -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let router = AgentRouter::new(temp.path().to_path_buf());
+        let target = address();
+        router
+            .enqueue(user_text("late-1", &target, "external effect"))
+            .await
+            .map_err(|error| error.to_string())?;
+        let first = router
+            .claim_next(&target)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "claim is missing".to_string())?;
+        router
+            .defer(&first, "retry later")
+            .await
+            .map_err(|error| error.to_string())?;
+        // A deferred delivery owns the frontier until its retry deadline, so the
+        // replacement attempt only exists after that deadline has passed.
+        let deadline = router
+            .next_attempt_at(&target)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "deferred delivery has no deadline".to_string())?;
         let delay = deadline
             .signed_duration_since(Utc::now())
             .to_std()
@@ -951,97 +908,17 @@ mod tests {
         if !delay.is_zero() {
             tokio::time::sleep(delay.saturating_add(std::time::Duration::from_millis(5))).await;
         }
-        let retry = router
-            .claim_next(&address())
+        let second = router
+            .claim_next(&target)
             .await
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| "deferred claim missing".to_string())?;
-        assert_eq!(retry.payload.message_id, "first");
-        assert_eq!(retry.attempt, 2);
-        mark_completed(&router, &retry, "turn-first").await?;
-        let second_claim = router
-            .claim_next(&address())
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "second claim missing".to_string())?;
-        assert_eq!(second_claim.payload, second);
-        router
-            .turn_settled(
-                &second_claim,
-                None,
-                AgentDeliveryOutcome::Failed,
-                false,
-                Some("permanent".to_string()),
-                false,
-                None,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(
-            router
-                .pending(&address())
-                .await
-                .map_err(|error| error.to_string())?
-                .is_empty()
-        );
-        let records = router
-            .records(&address())
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(records.len(), 2);
-        assert_eq!(
-            records
-                .first()
-                .map(|record| (record.phase, record.outcome, record.drained)),
-            Some((
-                AgentDeliveryPhase::TurnSettled,
-                Some(AgentDeliveryOutcome::Completed),
-                true,
-            ))
-        );
-        assert_eq!(
-            records
-                .get(1)
-                .map(|record| (record.phase, record.outcome, record.drained)),
-            Some((
-                AgentDeliveryPhase::TurnSettled,
-                Some(AgentDeliveryOutcome::Failed),
-                false,
-            ))
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn restart_reclaims_incomplete_attempt_and_rejects_stale_settlement() -> Result<(), String>
-    {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let router = AgentRouter::new(temp.path().to_path_buf());
-        let mut message = AgentMessage::user_text(None, address(), "recover");
-        message.message_id = "recover".to_string();
-        router
-            .enqueue(message)
-            .await
-            .map_err(|error| error.to_string())?;
-        let abandoned = router
-            .claim_next(&address())
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "abandoned claim missing".to_string())?;
-        drop(router);
-
-        let restarted = AgentRouter::new(temp.path().to_path_buf());
-        let recovered = restarted
-            .claim_next(&address())
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "recovered claim missing".to_string())?;
-        assert_eq!(recovered.attempt, 2);
+            .ok_or_else(|| "second claim is missing".to_string())?;
+        assert!(second.attempt > first.attempt);
         assert!(matches!(
-            restarted
+            router
                 .turn_settled(
-                    &abandoned,
-                    Some("stale".to_string()),
+                    &first,
+                    None,
                     AgentDeliveryOutcome::Completed,
                     true,
                     None,
@@ -1051,382 +928,586 @@ mod tests {
                 .await,
             Err(AgentRouterError::StaleClaim { .. })
         ));
-        mark_completed(&restarted, &recovered, "recovered").await?;
-        let duplicate = restarted
-            .enqueue(recovered.payload)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(duplicate.duplicate);
-        assert_eq!(duplicate.phase, AgentDeliveryPhase::TurnSettled);
-        assert_eq!(duplicate.outcome, Some(AgentDeliveryOutcome::Completed));
-        assert!(duplicate.drained);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn restart_never_reclaims_a_drained_attempt() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let target = address();
-        let router = AgentRouter::new(temp.path().to_path_buf());
-        let mut message = AgentMessage::user_text(None, target.clone(), "do not replay");
-        message.message_id = "drained-before-restart".to_string();
         router
-            .enqueue(message)
-            .await
-            .map_err(|error| error.to_string())?;
-        let claim = router
-            .claim_next(&target)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "claim missing".to_string())?;
-        router
-            .begin_injection(&claim, "turn-before-restart")
-            .await
-            .map_err(|error| error.to_string())?;
-        router
-            .mailbox_accepted(&claim, "turn-before-restart")
-            .await
-            .map_err(|error| error.to_string())?;
-        router
-            .drained(&claim, "turn-before-restart")
+            .begin_injection(&second, "turn-late-2")
             .await
             .map_err(|error| error.to_string())?;
         drop(router);
 
         let restarted = AgentRouter::new(temp.path().to_path_buf());
-        assert!(
-            restarted
-                .claim_next(&target)
-                .await
-                .map_err(|error| error.to_string())?
-                .is_none()
-        );
-        let recovered = restarted
-            .in_flight_claim(&target)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "drained recovery identity missing".to_string())?;
-        assert_eq!(recovered.claim.attempt_id, claim.attempt_id);
-        assert_eq!(recovered.claim.attempt, claim.attempt);
-        assert_eq!(recovered.phase, AgentDeliveryPhase::Drained);
-        assert_eq!(recovered.turn_id, "turn-before-restart");
-        restarted
-            .turn_settled(
-                &recovered.claim,
-                Some(recovered.turn_id.clone()),
-                AgentDeliveryOutcome::OutcomeUnknown,
-                true,
-                Some("outcome indeterminate".to_string()),
-                false,
-                None,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(
-            restarted
-                .in_flight_claim(&target)
-                .await
-                .map_err(|error| error.to_string())?
-                .is_none()
-        );
-        assert_eq!(
-            restarted
-                .records(&target)
-                .await
-                .map_err(|error| error.to_string())?
-                .first()
-                .map(|record| (record.phase, record.outcome, record.attempt)),
-            Some((
-                AgentDeliveryPhase::TurnSettled,
-                Some(AgentDeliveryOutcome::OutcomeUnknown),
-                1,
-            ))
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn effect_started_crash_preserves_attempt_and_actual_turn_without_replay()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let target = address();
-        let router = AgentRouter::new(temp.path().to_path_buf());
-        let mut message = AgentMessage::user_text(None, target.clone(), "started crash");
-        message.message_id = "started-before-crash".to_string();
-        router
-            .enqueue(message)
-            .await
-            .map_err(|error| error.to_string())?;
-        let claim = router
-            .claim_next(&target)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "claim missing".to_string())?;
-        router
-            .begin_injection(&claim, "actual-active-turn")
-            .await
-            .map_err(|error| error.to_string())?;
-        drop(router);
-
-        let restarted = AgentRouter::new(temp.path().to_path_buf());
-        assert!(
-            restarted
-                .claim_next(&target)
-                .await
-                .map_err(|error| error.to_string())?
-                .is_none()
-        );
         let in_flight = restarted
             .in_flight_claim(&target)
             .await
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| "started recovery missing".to_string())?;
-        assert_eq!(in_flight.claim.attempt_id, claim.attempt_id);
-        assert_eq!(in_flight.phase, AgentDeliveryPhase::EffectStarted);
+            .ok_or_else(|| "in-flight attempt must survive the restart".to_string())?;
+        assert_eq!(in_flight.claim.attempt_id, second.attempt_id);
         assert!(in_flight.effect_started);
-        assert_eq!(in_flight.turn_id, "actual-active-turn");
+        assert_eq!(in_flight.phase, AgentDeliveryPhase::EffectStarted);
+        assert!(
+            restarted
+                .claim_next(&target)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_none(),
+            "an unconfirmed external effect must not be re-claimed"
+        );
+        // The unknown effect stays owned by the pending frontier (so a cold host
+        // reconciles it) even though it must never be claimed again.
+        let pending = restarted
+            .pending(&target)
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            pending.len(),
+            1,
+            "the unconfirmed delivery is still pending"
+        );
+        assert_eq!(
+            pending.first().map(|message| message.message_id.as_str()),
+            Some("late-1")
+        );
         restarted
             .turn_settled(
                 &in_flight.claim,
-                Some(in_flight.turn_id.clone()),
+                Some(in_flight.turn_id),
                 AgentDeliveryOutcome::OutcomeUnknown,
-                false,
-                Some("outcome unknown".to_string()),
+                true,
+                Some("external effect outcome is unknown".to_string()),
                 false,
                 None,
             )
             .await
             .map_err(|error| error.to_string())?;
-        let record = restarted
+        let settled = restarted
             .records(&target)
             .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .next()
-            .ok_or_else(|| "terminal record missing".to_string())?;
+            .map_err(|error| error.to_string())?;
+        let record = settled
+            .first()
+            .ok_or_else(|| "settled record is missing".to_string())?;
         assert_eq!(record.phase, AgentDeliveryPhase::TurnSettled);
         assert_eq!(record.outcome, Some(AgentDeliveryOutcome::OutcomeUnknown));
-        assert!(!record.drained);
-        assert_eq!(record.attempt, 1);
-        assert_eq!(record.turn_id.as_deref(), Some("actual-active-turn"));
         Ok(())
     }
 
     #[tokio::test]
-    async fn checkpointed_inbox_restarts_from_projection_and_retirement_forgets_history()
-    -> Result<(), String> {
+    async fn lifecycle_phases_report_the_retained_provable_path() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let target = address();
         let router = AgentRouter::new(temp.path().to_path_buf());
-        for index in 0..70 {
-            let mut message = AgentMessage::user_text(
+        let target = address();
+        router
+            .enqueue(user_text("phases-drained", &target, "drain me"))
+            .await
+            .map_err(|error| error.to_string())?;
+        let claim = router
+            .claim_next(&target)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "claim is missing".to_string())?;
+        mark_completed(&router, &claim, "turn-drained").await?;
+        assert_eq!(
+            router
+                .event_phases_for_test(&target, "phases-drained")
+                .await
+                .map_err(|error| error.to_string())?,
+            vec![
+                AgentDeliveryPhase::Persisted.as_str(),
+                AgentDeliveryPhase::Claimed.as_str(),
+                AgentDeliveryPhase::EffectStarted.as_str(),
+                AgentDeliveryPhase::MailboxAccepted.as_str(),
+                AgentDeliveryPhase::Drained.as_str(),
+                AgentDeliveryPhase::TurnSettled.as_str(),
+            ]
+        );
+
+        router
+            .enqueue(user_text("phases-rejected", &target, "reject me"))
+            .await
+            .map_err(|error| error.to_string())?;
+        let claim = router
+            .claim_next(&target)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "claim is missing".to_string())?;
+        router
+            .begin_injection(&claim, "turn-rejected")
+            .await
+            .map_err(|error| error.to_string())?;
+        router
+            .turn_settled(
+                &claim,
+                Some("turn-rejected".to_string()),
+                AgentDeliveryOutcome::Failed,
+                false,
+                Some("target turn failed".to_string()),
+                false,
                 None,
-                target.clone(),
-                format!("checkpointed message {index}"),
-            );
-            message.message_id = format!("checkpointed-{index}");
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            router
+                .event_phases_for_test(&target, "phases-rejected")
+                .await
+                .map_err(|error| error.to_string())?,
+            vec![
+                AgentDeliveryPhase::Persisted.as_str(),
+                AgentDeliveryPhase::Claimed.as_str(),
+                AgentDeliveryPhase::EffectStarted.as_str(),
+                AgentDeliveryPhase::TurnSettled.as_str(),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn target_and_workspace_retirement_forget_only_that_scope() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let database = workspace_database()?;
+        let router = AgentRouter::with_database(temp.path().to_path_buf(), database)
+            .map_err(|error| error.to_string())?;
+        let retired = AgentAddress::new(WorkspaceId::from_name("workspace-b"), "retired");
+        let sibling = AgentAddress::new(WorkspaceId::from_name("workspace-b"), "sibling");
+        let other = AgentAddress::new(WorkspaceId::from_name("workspace-other"), "other");
+        // `echo_agent_delivery` identifies a delivery by `(scope_id,
+        // delivery_id)`, so one database scope admits each id exactly once even
+        // when different inboxes share it. The fixture therefore gives every
+        // target its own id; retirement only has to forget one target's rows.
+        for (target, message_id) in [
+            (&retired, "retirement-message"),
+            (&sibling, "sibling-message"),
+            (&other, "other-message"),
+        ] {
+            let message = user_text(message_id, target, "forget me");
             router
                 .enqueue(message)
                 .await
                 .map_err(|error| error.to_string())?;
+            let claim = router
+                .claim_next(target)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "claim is missing".to_string())?;
+            mark_completed(&router, &claim, &claim.payload.delivery_turn_id()).await?;
         }
-        let checkpoint = inbox_dir(temp.path(), &target).join("projection.checkpoint.json");
-        let frame = FileCheckpointStore::<DeliveryLedgerProjection<AgentAddress, AgentMessage>>::open(&checkpoint)
-            .load()
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "Delivery ledger checkpoint was not compounded".to_string())?;
-        assert_eq!(frame.sequence, INBOX_CHECKPOINT_EVERY);
-        assert!(frame.sequence < 70);
-        assert!(
-            !inbox_dir(temp.path(), &target)
-                .join("events.jsonl")
-                .exists()
+        drop(
+            router
+                .retire_target(retired.clone())
+                .await
+                .map_err(|error| error.to_string())?,
         );
-        drop(router);
+        assert!(
+            router
+                .records(&retired)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        // The identity was purged, so the same id is admitted again rather than
+        // reported as a duplicate.
+        let readmitted = router
+            .enqueue(user_text("retirement-message", &retired, "forget me"))
+            .await
+            .map_err(|error| error.to_string())?;
+        assert!(!readmitted.duplicate);
 
-        let restarted = AgentRouter::new(temp.path().to_path_buf());
-        assert_eq!(
-            restarted
-                .records(&target)
-                .await
-                .map_err(|error| error.to_string())?
-                .len(),
-            70
-        );
-        let retirement = restarted
-            .retire_target(target.clone())
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(matches!(
-            restarted.records(&target).await,
-            Err(AgentRouterError::Retiring { .. })
-        ));
-        drop(retirement);
-        assert!(
-            restarted
-                .records(&target)
-                .await
-                .map_err(|error| error.to_string())?
-                .is_empty()
-        );
-        let mut rebuilt = AgentMessage::user_text(None, target.clone(), "fresh generation");
-        rebuilt.message_id = "fresh-generation".to_string();
-        restarted
-            .enqueue(rebuilt)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(
-            restarted
-                .records(&target)
-                .await
-                .map_err(|error| error.to_string())?
-                .len(),
-            1
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn workspace_retirement_forgets_only_that_workspace() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let router = AgentRouter::new(temp.path().to_path_buf());
-        let first = AgentAddress::new(WorkspaceId::from_name("retired"), "first");
-        let second = AgentAddress::new(WorkspaceId::from_name("retired"), "second");
-        let retained = AgentAddress::new(WorkspaceId::from_name("retained"), "third");
-        for target in [&first, &second, &retained] {
+        drop(
             router
-                .enqueue(AgentMessage::user_text(
-                    None,
-                    target.clone(),
-                    "workspace retirement fixture",
-                ))
+                .retire_workspace(WorkspaceId::from_name("workspace-b"))
                 .await
-                .map_err(|error| error.to_string())?;
-        }
-        let retirement = router
-            .retire_workspace(first.workspace_id.clone())
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(matches!(
-            router.records(&first).await,
-            Err(AgentRouterError::Retiring { .. })
-        ));
-        assert_eq!(
-            router
-                .records(&retained)
-                .await
-                .map_err(|error| error.to_string())?
-                .len(),
-            1
-        );
-        drop(retirement);
-        assert!(
-            router
-                .records(&first)
-                .await
-                .map_err(|error| error.to_string())?
-                .is_empty()
+                .map_err(|error| error.to_string())?,
         );
         assert!(
             router
-                .records(&second)
+                .records(&sibling)
                 .await
                 .map_err(|error| error.to_string())?
                 .is_empty()
         );
         assert_eq!(
             router
-                .records(&retained)
+                .records(&other)
                 .await
                 .map_err(|error| error.to_string())?
                 .len(),
-            1
+            1,
+            "another workspace keeps its delivery history"
         );
         Ok(())
     }
 
     #[tokio::test]
     async fn three_workspace_inboxes_survive_restart_and_concurrent_drain() -> Result<(), String> {
-        const MESSAGES_PER_WORKSPACE: usize = 32;
-
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = temp.path().to_path_buf();
-        let targets = ["alpha", "beta", "gamma"]
-            .into_iter()
-            .map(|name| {
-                AgentAddress::new(WorkspaceId::from_name(name), format!("{name}-conversation"))
-            })
-            .collect::<Vec<_>>();
+        let targets = [
+            AgentAddress::new(WorkspaceId::from_name("workspace-a"), "conversation-a"),
+            AgentAddress::new(WorkspaceId::from_name("workspace-b"), "conversation-b"),
+            AgentAddress::new(WorkspaceId::from_name("workspace-c"), "conversation-c"),
+        ];
         let router = AgentRouter::new(root.clone());
-        let mut messages = Vec::new();
-        for target in &targets {
-            for offset in 0..MESSAGES_PER_WORKSPACE {
-                let mut message =
-                    AgentMessage::user_text(None, target.clone(), format!("message {offset}"));
-                message.message_id = format!("{}-{offset}", target.workspace_id);
+        for (index, target) in targets.iter().enumerate() {
+            for message in 0..3 {
                 router
-                    .enqueue(message.clone())
+                    .enqueue(user_text(
+                        &format!("restart-{index}-{message}"),
+                        target,
+                        "survive",
+                    ))
                     .await
                     .map_err(|error| error.to_string())?;
-                messages.push(message);
             }
-            let abandoned = router
-                .claim_next(target)
-                .await
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| format!("{} first claim missing", target.workspace_id))?;
-            assert_eq!(abandoned.attempt, 1);
         }
         drop(router);
 
-        let alpha = targets
-            .first()
-            .cloned()
-            .ok_or_else(|| "alpha target missing".to_string())?;
-        let beta = targets
-            .get(1)
-            .cloned()
-            .ok_or_else(|| "beta target missing".to_string())?;
-        let gamma = targets
-            .get(2)
-            .cloned()
-            .ok_or_else(|| "gamma target missing".to_string())?;
-        let (alpha_count, beta_count, gamma_count) = tokio::try_join!(
-            drain_inbox(root.clone(), alpha),
-            drain_inbox(root.clone(), beta),
-            drain_inbox(root.clone(), gamma),
-        )?;
-        assert_eq!(alpha_count, MESSAGES_PER_WORKSPACE);
-        assert_eq!(beta_count, MESSAGES_PER_WORKSPACE);
-        assert_eq!(gamma_count, MESSAGES_PER_WORKSPACE);
-
-        let restarted = AgentRouter::new(root);
-        for target in &targets {
-            let records = restarted
-                .records(target)
-                .await
-                .map_err(|error| error.to_string())?;
-            assert_eq!(records.len(), MESSAGES_PER_WORKSPACE);
-            assert!(records.iter().all(|record| {
-                record.phase == AgentDeliveryPhase::TurnSettled
-                    && record.outcome == Some(AgentDeliveryOutcome::Completed)
-                    && record.drained
+        let restarted = Arc::new(AgentRouter::new(root));
+        let mut drains = Vec::new();
+        for target in targets {
+            let router = Arc::clone(&restarted);
+            drains.push(tokio::spawn(async move {
+                let mut delivered = 0_usize;
+                while let Some(claim) = router
+                    .claim_next(&target)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    mark_completed(&router, &claim, &claim.payload.delivery_turn_id()).await?;
+                    delivered = delivered.saturating_add(1);
+                }
+                Ok::<usize, String>(delivered)
             }));
-            assert_eq!(
-                records.iter().filter(|record| record.attempt == 2).count(),
-                1
-            );
         }
-        for message in messages {
-            let duplicate = restarted
-                .enqueue(message)
+        for drain in drains {
+            let delivered = drain.await.map_err(|error| error.to_string())??;
+            assert_eq!(delivered, 3);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_and_claims_follow_admission_order_not_message_id() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let router = AgentRouter::new(temp.path().to_path_buf());
+        let target = address();
+        // The ids deliberately sort in the opposite order of admission, so any
+        // id-based tie-break would deliver the newest turn first.
+        for (message_id, text) in [
+            ("z-first", "first"),
+            ("m-second", "second"),
+            ("a-third", "third"),
+        ] {
+            router
+                .enqueue(user_text(message_id, &target, text))
                 .await
                 .map_err(|error| error.to_string())?;
-            assert!(duplicate.duplicate);
-            assert_eq!(duplicate.phase, AgentDeliveryPhase::TurnSettled);
-            assert_eq!(duplicate.outcome, Some(AgentDeliveryOutcome::Completed));
-            assert!(duplicate.drained);
         }
+        let pending = router
+            .pending(&target)
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            pending
+                .iter()
+                .map(|message| message.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["z-first", "m-second", "a-third"],
+            "pending keeps the FIFO admission order"
+        );
+
+        let first = router
+            .claim_next(&target)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "first claim is missing".to_string())?;
+        assert_eq!(first.message_id, "z-first");
+        let turn_id = "turn-fifo-order".to_string();
+        router
+            .begin_injection(&first, turn_id.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        router
+            .mailbox_accepted(&first, turn_id.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        // An attempt that already started an effect still owns a pending
+        // delivery (a cold host must reconcile it) and still blocks newer work.
+        let pending = router
+            .pending(&target)
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            pending
+                .iter()
+                .map(|message| message.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["z-first", "m-second", "a-third"]
+        );
+        assert!(
+            router
+                .claim_next(&target)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_none(),
+            "the in-flight head must block the next delivery"
+        );
+
+        // The head already started its effect, so settlement continues from the
+        // accepted mailbox instead of re-injecting it.
+        router
+            .drained(&first, turn_id.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        router
+            .turn_settled(
+                &first,
+                Some(turn_id),
+                AgentDeliveryOutcome::Completed,
+                true,
+                None,
+                false,
+                None,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let second = router
+            .claim_next(&target)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "second claim is missing".to_string())?;
+        assert_eq!(second.message_id, "m-second");
+        mark_completed(&router, &second, &second.payload.delivery_turn_id()).await?;
+        let third = router
+            .claim_next(&target)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "third claim is missing".to_string())?;
+        assert_eq!(third.message_id, "a-third");
+        mark_completed(&router, &third, &third.payload.delivery_turn_id()).await?;
+        assert!(
+            router
+                .pending(&target)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn address_and_group_discovery_reopens_from_sql_without_any_sidecar() -> Result<(), String>
+    {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let database = workspace_database()?;
+        let root = temp.path().join("never-created-router-root");
+        let router = AgentRouter::with_database(root.clone(), database.clone())
+            .map_err(|error| error.to_string())?;
+        let target = address();
+        assert!(
+            !router
+                .target_exists(&target)
+                .await
+                .map_err(|error| error.to_string())?
+        );
+        assert!(
+            router
+                .list_targets()
+                .await
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        router
+            .enqueue(user_text("sql-discovery", &target, "one inbox"))
+            .await
+            .map_err(|error| error.to_string())?;
+        let group = router
+            .create_group(
+                "SQL discovery group",
+                AgentAddress::new(WorkspaceId::from_name("leader"), "leader"),
+                vec![group_member("explorer")],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        assert!(
+            !root.exists(),
+            "the injected router must not create a metadata directory"
+        );
+        drop(router);
+
+        let restarted_root = temp.path().join("another-uncreated-root");
+        let restarted = AgentRouter::with_database(restarted_root.clone(), database)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            restarted
+                .list_targets()
+                .await
+                .map_err(|error| error.to_string())?,
+            vec![target.clone()]
+        );
+        assert!(
+            restarted
+                .target_exists(&target)
+                .await
+                .map_err(|error| error.to_string())?
+        );
+        assert_eq!(
+            restarted
+                .list_groups()
+                .await
+                .map_err(|error| error.to_string())?,
+            vec![group]
+        );
+        assert!(
+            !restarted_root.exists(),
+            "cold discovery must use SQL rather than sidecars"
+        );
+        let retirement = restarted
+            .retire_target(target.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        assert!(
+            !restarted
+                .target_exists(&target)
+                .await
+                .map_err(|error| error.to_string())?
+        );
+        assert!(
+            restarted
+                .list_targets()
+                .await
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        drop(retirement);
+        assert!(!restarted_root.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn target_retirement_rolls_back_delivery_when_metadata_delete_fails() -> Result<(), String>
+    {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let database = workspace_database()?;
+        let router = AgentRouter::with_database(temp.path().join("router"), database.clone())
+            .map_err(|error| error.to_string())?;
+        let target = address();
+        router
+            .enqueue(user_text(
+                "rollback-retirement",
+                &target,
+                "keep current delivery",
+            ))
+            .await
+            .map_err(|error| error.to_string())?;
+        database.transaction_blocking(None, |transaction| {
+            transaction.execute_batch(
+                "CREATE TEMP TRIGGER fail_agent_target_delete BEFORE DELETE ON echo_agent_agent_inbox_target
+                 BEGIN SELECT RAISE(ABORT, 'injected target retirement fault'); END;"
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+        }).map_err(|error| error.to_string())?;
+        assert!(router.retire_target(target.clone()).await.is_err());
+        assert!(
+            router
+                .target_exists(&target)
+                .await
+                .map_err(|error| error.to_string())?
+        );
+        let records = router
+            .records(&target)
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            records.len(),
+            1,
+            "delivery deletion must roll back with discovery deletion"
+        );
+        assert_eq!(
+            records.first().map(|record| record.phase),
+            Some(AgentDeliveryPhase::Persisted)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn group_mutations_serialize_and_failed_write_keeps_old_current_content()
+    -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let database = workspace_database()?;
+        let first = AgentRouter::with_database(temp.path().join("first"), database.clone())
+            .map_err(|error| error.to_string())?;
+        let second = AgentRouter::with_database(temp.path().join("second"), database.clone())
+            .map_err(|error| error.to_string())?;
+        let group = first
+            .create_group(
+                "group",
+                AgentAddress::new(WorkspaceId::from_name("leader"), "leader"),
+                vec![group_member("explorer")],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let (a, b) = tokio::join!(
+            first.mutate_group_record(group.group_id.clone(), |group| {
+                group.name.push('a');
+                Ok(())
+            }),
+            second.mutate_group_record(group.group_id.clone(), |group| {
+                group.name.push('b');
+                Ok(())
+            }),
+        );
+        a.map_err(|error| error.to_string())?;
+        b.map_err(|error| error.to_string())?;
+        let current = first
+            .list_groups()
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "missing current group".to_string())?;
+        assert!(matches!(current.name.as_str(), "groupab" | "groupba"));
+        let before: i64 = database
+            .read_blocking(None, |connection| {
+                connection
+                    .query_row("SELECT COUNT(*) FROM echo_agent_content_blob", [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+            })
+            .map_err(|error| error.to_string())?;
+        database.transaction_blocking(None, |transaction| {
+            transaction.execute_batch(
+                "CREATE TEMP TRIGGER fail_agent_group_update BEFORE UPDATE ON echo_agent_agent_group
+                 WHEN NEW.name = 'reject' BEGIN SELECT RAISE(ABORT, 'injected group write fault'); END;"
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+        }).map_err(|error| error.to_string())?;
+        assert!(
+            first
+                .mutate_group_record(group.group_id, |group| {
+                    group.name = "reject".into();
+                    Ok(())
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            second
+                .list_groups()
+                .await
+                .map_err(|error| error.to_string())?,
+            vec![current]
+        );
+        let after: i64 = database
+            .read_blocking(None, |connection| {
+                connection
+                    .query_row("SELECT COUNT(*) FROM echo_agent_content_blob", [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+            })
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            before, after,
+            "a failed current-row update must not leak committed content"
+        );
         Ok(())
     }
 }

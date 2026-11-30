@@ -4,9 +4,13 @@
 #[path = "conversations_native_history_tests.rs"]
 mod native_history_tests;
 
+#[path = "conversations_history.rs"]
+mod history;
+use history::ConversationOperationAnchor;
+
 use crate::tauri::error::IpcError;
 use crate::tauri::state::TauriState;
-use echo_agent::memory::{NewConversation, StoredMessage};
+use echo_agent::memory::{ConversationStore, NewConversation, StoredMessage};
 use echo_agent_app_core::api::chat_driver::ChatDriverEvent;
 use echo_agent_app_core::api::chat_event_log::ChatEventEnvelope;
 use echo_agent_app_core::api::conversation_projection::{
@@ -48,6 +52,11 @@ async fn known_side_first_turn(
     conversation_id: &str,
     message_key: &str,
 ) -> Result<Option<serde_json::Value>, IpcError> {
+    let control = state
+        .app_state
+        .workspace_control_for_scope(workspace_id)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
     let active = state
         .app_state
         .session
@@ -64,12 +73,20 @@ async fn known_side_first_turn(
             "root_turn_id": message_key,
         })));
     }
-    let replay = state
-        .app_state
-        .storage
-        .chat_events
-        .replay(workspace_id, Some(conversation_id), message_key, 0)
-        .map_err(|error| IpcError::Internal(error.to_string()))?;
+    let read_workspace = workspace_id.to_owned();
+    let read_conversation = conversation_id.to_owned();
+    let read_message = message_key.to_owned();
+    let replay = tokio::task::spawn_blocking(move || {
+        control.runtime().chat_events().replay(
+            &read_workspace,
+            Some(&read_conversation),
+            &read_message,
+            0,
+        )
+    })
+    .await
+    .map_err(|error| IpcError::Internal(error.to_string()))?
+    .map_err(|error| IpcError::Internal(error.to_string()))?;
     let terminal = replay
         .events
         .iter()
@@ -223,6 +240,14 @@ async fn scoped_store(
         .await?
         .conversation_store()
         .ok_or_else(|| IpcError::Internal("Conversation store not available".to_string()))
+}
+
+fn store_for_runtime(
+    runtime: &ScopedChatRuntime,
+) -> Result<Arc<dyn echo_agent::memory::ConversationStore>, IpcError> {
+    runtime
+        .conversation_store()
+        .ok_or_else(|| IpcError::Internal("Conversation store not available".into()))
 }
 
 #[cfg(test)]
@@ -487,6 +512,7 @@ async fn load_agent_transcript(
     runtime: &ScopedChatRuntime,
     foreground_turns: &echo_agent_app_core::api::foreground_turn::ForegroundTurnControl,
     conversation_id: &str,
+    expected_snapshot: &str,
 ) -> Result<usize, IpcError> {
     let _admission = runtime
         .begin_managed_replacement(foreground_turns, conversation_id)
@@ -498,19 +524,48 @@ async fn load_agent_transcript(
     let runtime_state = runtime
         .runtime_state_store()
         .ok_or_else(|| IpcError::Internal("Runtime state store not available".to_string()))?;
+    // The replacement admission excludes another model owner, while this
+    // original Store snapshot excludes a same-ID conversation incarnation.
+    store
+        .validate_history_snapshot(history::read_context()?, conversation_id, expected_snapshot)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
     let agent_execution = runtime
         .agent_for(conversation_id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     let agent = agent_execution.agent();
-    echo_agent_app_core::api::managed_conversation::resume_or_import(
+    let count = echo_agent_app_core::api::managed_conversation::resume_or_import(
         store.as_ref(),
         runtime_state.as_ref(),
         &agent,
         conversation_id,
     )
     .await
-    .map_err(|error| IpcError::Internal(error.to_string()))
+    .map_err(|error| IpcError::Internal(error.to_string()))?;
+    store
+        .validate_history_snapshot(history::read_context()?, conversation_id, expected_snapshot)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    Ok(count)
+}
+
+const TOOL_DETAIL_IMPORT_MARKERS: [&str; 4] = [
+    "native_history_import",
+    "native_presentation_import",
+    "native_display_activity_import",
+    "native_display_import",
+];
+
+fn canonical_tool_detail_available(message: &StoredMessage) -> Result<bool, IpcError> {
+    let Some(raw) = message.attachments_json.as_deref() else {
+        return Ok(true);
+    };
+    let metadata: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| IpcError::Internal(error.to_string()))?;
+    Ok(!TOOL_DETAIL_IMPORT_MARKERS
+        .iter()
+        .any(|key| metadata.get(*key).is_some_and(|value| !value.is_null())))
 }
 
 fn project_stored_message(message: StoredMessage) -> Result<SavedMessage, IpcError> {
@@ -568,6 +623,32 @@ fn project_stored_message_with_publications(
     };
     let agent_input = echo_agent_app_core::api::prepared_turn::persisted_agent_input(&restored)
         .map_err(|error| IpcError::Internal(error.to_string()))?;
+    let activity_presentation = if let Some(raw) = message.attachments_json.as_deref() {
+        let metadata: serde_json::Value =
+            serde_json::from_str(raw).map_err(|error| IpcError::Internal(error.to_string()))?;
+        if let Some(value) = metadata.get("native_display_activity_import") {
+            use echo_agent_app_core::api::chat_event_log as chat;
+            let receipt: chat::NativeDisplayActivityImportReceipt =
+                serde_json::from_value(value.clone())
+                    .map_err(|error| IpcError::Validation(error.to_string()))?;
+            let import = attachment_payload
+                .as_ref()
+                .and_then(|payload| payload.native_history_import.as_ref())
+                .ok_or_else(|| IpcError::Validation("活动导入缺少原publication证明".into()))?;
+            chat::verify_native_display_activity_import_receipt(&restored, import, &receipt)
+                .map_err(IpcError::Validation)?;
+            receipt
+                .bundle
+                .as_ref()
+                .map(chat::presentation_from_native_activity_import_bundle)
+                .transpose()
+                .map_err(IpcError::Validation)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let stored_native_blocks = restored
         .assistant_blocks
         .filter(|blocks| !blocks.is_empty())
@@ -584,9 +665,11 @@ fn project_stored_message_with_publications(
         || echo_agent_app_core::api::side_conversation::is_internal_agent_message(
             message.attachments_json.as_deref(),
         );
-    let presentation_import = attachment_payload
-        .as_ref()
-        .and_then(|payload| payload.native_presentation_import.clone());
+    let presentation_import = activity_presentation.or_else(|| {
+        attachment_payload
+            .as_ref()
+            .and_then(|payload| payload.native_presentation_import.clone())
+    });
     let (message_id, display_content, mut execution_steps, attachments) = attachment_payload
         .map(|payload| {
             let execution_steps =
@@ -679,12 +762,12 @@ async fn project_conversation_messages_with_native_history(
 ) -> Result<Vec<SavedMessage>, IpcError> {
     let projection_started = std::time::Instant::now();
     let diagnostics =
-        cfg!(debug_assertions) && std::env::var_os("ECLIP_HISTORY_DIAGNOSTICS").is_some();
+        cfg!(debug_assertions) && std::env::var_os("ECHO_HISTORY_DIAGNOSTICS").is_some();
     let request = uuid::Uuid::new_v4();
     let observe = |stage: &str, count: usize| {
         if diagnostics {
             eprintln!(
-                "ECLIP_HISTORY_DIAG request={} command=history_projection stage={} elapsed_ms={} count={}",
+                "ECHO_HISTORY_DIAG request={} command=history_projection stage={} elapsed_ms={} count={}",
                 request,
                 stage,
                 projection_started.elapsed().as_millis(),
@@ -1105,7 +1188,7 @@ mod tests {
             (40, 2),
             "目标原请求正常累计，不能因继承前缀就忽略目标费用"
         );
-        if let Some(output) = std::env::var_os("ECLIP_UI_CONFLICT_FIXTURE_OUT") {
+        if let Some(output) = std::env::var_os("ECHO_UI_CONFLICT_FIXTURE_OUT") {
             std::fs::write(
                 output,
                 serde_json::to_vec_pretty(&serde_json::json!({
@@ -1972,6 +2055,7 @@ pub async fn list_conversations(
     let archived_ids = state
         .app_state
         .archived_conversation_ids(&workspace_id)
+        .await
         .map_err(IpcError::Internal)?;
     let archived_ids: std::collections::HashSet<&str> =
         archived_ids.iter().map(String::as_str).collect();
@@ -2026,7 +2110,7 @@ pub async fn create_conversation(
         ConversationCreateRequest::Primary { id, title } => {
             let runtime = scoped_runtime(&state, &workspace_id).await?;
             let conversation = runtime
-                .ensure_conversation(NewConversation {
+                .create_conversation(NewConversation {
                     conversation_id: id,
                     user_id: "default".to_string(),
                     agent_type: None,
@@ -2082,6 +2166,7 @@ pub async fn set_conversation_archived(
     state
         .app_state
         .set_conversation_archived(&workspace_id, &id, archived)
+        .await
         .map_err(IpcError::Internal)?;
     Ok(serde_json::json!({
         "success": true,
@@ -2095,110 +2180,68 @@ pub async fn get_conversation(
     state: tauri::State<'_, TauriState>,
     workspace_id: String,
     id: String,
+    limit: Option<usize>,
+    workspace_generation: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
-    let read_started = std::time::Instant::now();
-    let read_diagnostics =
-        cfg!(debug_assertions) && std::env::var_os("ECLIP_HISTORY_DIAGNOSTICS").is_some();
-    let read_request = uuid::Uuid::new_v4();
-    let observe_read = |stage: &str, count: usize| {
-        if read_diagnostics {
-            eprintln!(
-                "ECLIP_HISTORY_DIAG request={} command=get_conversation stage={} elapsed_ms={} count={}",
-                read_request,
-                stage,
-                read_started.elapsed().as_millis(),
-                count
-            );
-        }
-    };
-    observe_read("begin", 0);
+    get_conversation_inner(
+        &state.app_state,
+        workspace_id,
+        id,
+        limit,
+        workspace_generation,
+        std::future::ready(Ok(())),
+    )
+    .await
+}
 
-    let control = state
-        .app_state
-        .workspace_control_for_scope(&workspace_id)
-        .await
-        .map_err(|error| IpcError::Validation(error.to_string()))?;
-    let workspace_generation = control.generation();
+// 只读首屏的受控竞态测试缝；生产传入ready，不拥有新的操作状态或存储。
+async fn get_conversation_inner<F>(
+    state: &echo_agent_app_core::api::AppState,
+    workspace_id: String,
+    id: String,
+    limit: Option<usize>,
+    workspace_generation: Option<String>,
+    after_metadata: F,
+) -> Result<serde_json::Value, IpcError>
+where
+    F: std::future::Future<Output = Result<(), IpcError>> + Send,
+{
+    let control = match workspace_generation.as_deref() {
+        Some(generation) => {
+            state
+                .workspace_control_for_generation(&workspace_id, generation)
+                .await
+        }
+        None => state.workspace_control_for_scope(&workspace_id).await,
+    }
+    .map_err(|error| IpcError::Validation(error.to_string()))?;
+    let generation = control.generation();
     let store = control
         .runtime()
         .conversation_store()
         .ok_or_else(|| IpcError::Internal("Conversation store not available".into()))?;
-
+    // 原强快照必须早于独立metadata读取；只取一次有界页，之后沿同一S投影。
+    let read =
+        history::read_page(state, &workspace_id, &generation, &id, None, None, limit).await?;
     let conv = store
         .get_conversation(&id)
         .await
-        .map_err(|e| IpcError::Internal(e.to_string()))?
-        .ok_or_else(|| IpcError::NotFound(format!("Conversation '{}' not found", id)))?;
-
-    let mut stored = store
-        .get_messages(&conv.conversation_id)
-        .await
-        .map_err(|e| IpcError::Internal(e.to_string()))?;
-    observe_read("canonical_rows", stored.len());
-    let side_conversations =
-        echo_agent_app_core::api::side_conversation::SideConversationService::new(Arc::clone(
-            &state.app_state.agent_router,
-        ));
-    let side_relation = side_conversations
-        .relation_for_child(Arc::clone(&store), &workspace_id, &id)
-        .await
-        .map_err(|error| IpcError::Internal(error.to_string()))?;
-    let internal_message_ids = state
-        .app_state
-        .internal_message_ids_scoped(&workspace_id, &id)
-        .await
-        .map_err(IpcError::Internal)?
-        .into_iter()
-        .collect::<std::collections::HashSet<_>>();
-    if side_relation.is_none() {
-        retain_gui_messages(&mut stored, &internal_message_ids)?;
-    } else {
-        state
-            .app_state
-            .mark_side_conversation_viewed(&workspace_id, &id)
-            .await
-            .map_err(IpcError::Internal)?;
-    }
-
-    // Convert canonical StoredMessage values into the GUI-only projection.
-    let side_initial_identity = match side_relation {
-        Some(entry) => Some((
-            entry.snapshot_message_count,
-            format!("side-start:{}", entry.group_id),
-            side_conversations
-                .initial_prompt_for_child(&workspace_id, &id)
-                .await
-                .map_err(|error| IpcError::Internal(error.to_string()))?,
-        )),
-        None => None,
-    };
-    let read_cancel = state.app_state.tasks.cancel_token.clone();
-    let messages = project_conversation_messages_with_native_history(
-        stored,
-        side_initial_identity,
-        &internal_message_ids,
-        &workspace_id,
-        &id,
-        &state.app_state.storage.chat_events,
-        &read_cancel,
-    )
-    .await?;
-    observe_read("publication_projection", messages.len());
-    let (usage, usage_error) = match state
-        .app_state
-        .storage
-        .chat_events
-        .conversation_usage_async(&workspace_id, &id, &read_cancel)
+        .map_err(|error| IpcError::Internal(error.to_string()))?
+        .ok_or_else(|| IpcError::NotFound(format!("Conversation '{id}' not found")))?;
+    after_metadata.await?;
+    let page = history::project_page(state, &workspace_id, &generation, &id, read).await?;
+    let cancel = &state.tasks.cancel_token;
+    let (usage, usage_error) = match control
+        .runtime()
+        .chat_events()
+        .conversation_usage_async(&workspace_id, &id, cancel)
         .await
     {
         Ok(usage) => (Some(usage), None),
         Err(error) => (None, Some(error.to_string())),
     };
-    observe_read("usage_projection", messages.len());
-    // 原workspace/control和conversation创建身份fence；前端loadGeneration/canProject继续挡旧视图。
-    let _same_workspace = state
-        .app_state
-        .workspace_control_for_generation(&workspace_id, &workspace_generation)
+    state
+        .workspace_control_for_generation(&workspace_id, &generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     let current = store
@@ -2206,21 +2249,255 @@ pub async fn get_conversation(
         .await
         .map_err(|error| IpcError::Internal(error.to_string()))?
         .ok_or_else(|| IpcError::NotFound("历史读取期间原会话已删除".into()))?;
-    if current.id != conv.id || current.created_at != conv.created_at {
+    ensure_conversation_identity(&conv, &current)?;
+    let snapshot_id = page
+        .get("snapshot_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| IpcError::Internal("历史页缺少快照身份".into()))?;
+    let snapshot: history::ScopedSnapshot = history::decode_token(snapshot_id)?;
+    store
+        .validate_history_snapshot(history::read_context()?, &id, &snapshot.store_snapshot)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    if cancel.is_cancelled() {
+        return Err(IpcError::Validation("会话历史读取已取消".into()));
+    }
+    let response = serde_json::json!({
+        "id":conv.id.to_string(), "conversation_id":conv.conversation_id, "title":conv.title,
+        "workspace_id":workspace_id, "workspace_generation":generation,
+        "database_id":page.get("database_id").and_then(serde_json::Value::as_str).ok_or_else(||IpcError::Internal("历史页缺少原物理数据库身份".into()))?,
+        "messages":page.get("messages"), "tool_summaries":page.get("tool_summaries"),
+        "created_at":conv.created_at, "updated_at":conv.updated_at,
+        "usage":usage, "usage_error":usage_error,
+        "history": {
+            "snapshot_id":snapshot_id,"frozen_message_count":page.get("frozen_message_count"), "has_more":page.get("has_more"),
+            "next_before_id":page.get("next_before_id"),
+            "presentation_complete":page.get("presentation_complete"),
+            "pending_detail_count":page.get("pending_detail_count"),
+        },
+    });
+    history::ensure_response_budget(&response)?;
+    Ok(response)
+}
+
+fn ensure_conversation_identity(
+    original: &echo_agent::memory::Conversation,
+    current: &echo_agent::memory::Conversation,
+) -> Result<(), IpcError> {
+    if original.id != current.id || original.created_at != current.created_at {
         return Err(IpcError::Validation("历史读取期间会话身份已变更".into()));
     }
+    Ok(())
+}
 
-    observe_read("ready", messages.len());
-    Ok(serde_json::json!({
-        "id": conv.id,
-        "conversation_id": conv.conversation_id,
-        "title": conv.title,
-        "messages": messages,
-        "created_at": conv.created_at,
-        "updated_at": conv.updated_at,
-        "usage": usage,
-        "usage_error": usage_error,
-    }))
+#[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the existing Tauri IPC fields"
+)]
+pub async fn get_conversation_native_display_page(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    id: String,
+    snapshot_id: String,
+    history_message_id: String,
+    display_ref: String,
+    cursor: Option<String>,
+) -> Result<serde_json::Value, IpcError> {
+    history::display::load_display_page(
+        &state.app_state,
+        &workspace_id,
+        &workspace_generation,
+        history::display::NativeDisplayRequest {
+            conversation_id: &id,
+            snapshot_id: &snapshot_id,
+            history_message_id: &history_message_id,
+            display_ref: &display_ref,
+            cursor,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the existing Tauri IPC fields"
+)]
+pub async fn read_conversation_native_activity_body(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    id: String,
+    snapshot_id: String,
+    history_message_id: String,
+    display_ref: String,
+    reference: String,
+    cursor: Option<String>,
+) -> Result<serde_json::Value, IpcError> {
+    history::display::read_activity_body(
+        &state.app_state,
+        &workspace_id,
+        &workspace_generation,
+        history::display::NativeDisplayRequest {
+            conversation_id: &id,
+            snapshot_id: &snapshot_id,
+            history_message_id: &history_message_id,
+            display_ref: &display_ref,
+            cursor,
+        },
+        &reference,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_conversation_history_page(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    conversation_id: String,
+    snapshot_id: String,
+    before: String,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, IpcError> {
+    history::load_page(
+        &state.app_state,
+        &workspace_id,
+        &workspace_generation,
+        &conversation_id,
+        Some(snapshot_id),
+        Some(before),
+        limit,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn read_conversation_history_content(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    conversation_id: String,
+    r#ref: String,
+    cursor: Option<String>,
+) -> Result<serde_json::Value, IpcError> {
+    history::read_content(
+        &state.app_state,
+        &workspace_id,
+        &workspace_generation,
+        &conversation_id,
+        &r#ref,
+        cursor,
+    )
+    .await
+}
+
+#[tauri::command]
+// 独立workspace/snapshot与视图游标均是IPC归属参数，不能省略以缩减参数数。
+#[allow(clippy::too_many_arguments)]
+pub async fn get_conversation_history_part_page(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    conversation_id: String,
+    snapshot_id: String,
+    view_ref: String,
+    after: Option<String>,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, IpcError> {
+    history::native::load_view_page(
+        &state.app_state,
+        &workspace_id,
+        &workspace_generation,
+        history::native::ViewPageRequest {
+            conversation_id: &conversation_id,
+            snapshot_id: &snapshot_id,
+            view_ref: &view_ref,
+            after,
+            limit,
+            parts: true,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn get_conversation_history_tool_call_page(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    conversation_id: String,
+    snapshot_id: String,
+    view_ref: String,
+    after: Option<String>,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, IpcError> {
+    history::native::load_view_page(
+        &state.app_state,
+        &workspace_id,
+        &workspace_generation,
+        history::native::ViewPageRequest {
+            conversation_id: &conversation_id,
+            snapshot_id: &snapshot_id,
+            view_ref: &view_ref,
+            after,
+            limit,
+            parts: false,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_conversation_history_metadata_nodes(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    conversation_id: String,
+    snapshot_id: String,
+    selectors: Vec<history::metadata::MetadataSelector>,
+) -> Result<serde_json::Value, IpcError> {
+    history::metadata::read_nodes(
+        &state.app_state,
+        &workspace_id,
+        &workspace_generation,
+        history::metadata::NodesRequest {
+            conversation_id: &conversation_id,
+            snapshot_id: &snapshot_id,
+            selectors,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn get_conversation_history_metadata_page(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    conversation_id: String,
+    snapshot_id: String,
+    view_ref: String,
+    after: Option<String>,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, IpcError> {
+    history::metadata::read_page(
+        &state.app_state,
+        &workspace_id,
+        &workspace_generation,
+        history::metadata::PageRequest {
+            conversation_id: &conversation_id,
+            snapshot_id: &snapshot_id,
+            view_ref: &view_ref,
+            after,
+            limit,
+        },
+    )
+    .await
 }
 
 /// 只读统计查询复用原 control/conversation 身份栅栏；不恢复上下文或改变当前视图。
@@ -2245,10 +2522,9 @@ pub async fn get_conversation_usage(
         .await
         .map_err(|error| IpcError::Internal(error.to_string()))?
         .ok_or_else(|| IpcError::NotFound("会话不存在".into()))?;
-    let result = state
-        .app_state
-        .storage
-        .chat_events
+    let result = control
+        .runtime()
+        .chat_events()
         .conversation_usage_async(&workspace_id, &id, &state.app_state.tasks.cancel_token)
         .await
         .map_err(|error| IpcError::Internal(error.to_string()))?;
@@ -2381,7 +2657,7 @@ pub struct ReplyForkPreparation {
     pub workspace_id: String,
     pub workspace_generation: String,
     pub source_id: String,
-    pub user_turn_index: usize,
+    pub anchor: ConversationOperationAnchor,
     pub prefix_sha256: String,
     pub message_count: usize,
     pub worktree: ReplyForkWorktreePreparation,
@@ -2498,7 +2774,14 @@ fn attach_native_history_import(
     message: &mut StoredMessage,
     import: NativeHistoryImport,
 ) -> Result<(), IpcError> {
-    attach_native_product_import(message, "native_history_import", &import)
+    let canonical = echo_agent::memory::restore_message(message)
+        .map_err(|error| IpcError::Internal(error.to_string()))?;
+    let display = echo_agent_app_core::api::chat_event_log::build_native_display_import_receipt(
+        &canonical, &import,
+    )
+    .map_err(IpcError::Validation)?;
+    attach_native_product_import(message, "native_history_import", &import)?;
+    attach_native_product_import(message, "native_display_import", &display)
 }
 
 fn attach_native_product_import<T: serde::Serialize>(
@@ -2525,13 +2808,54 @@ fn attach_native_product_import<T: serde::Serialize>(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep the captured storage owners and import selection explicit"
+)]
 async fn capture_native_presentation_import(
     app_state: &echo_agent_app_core::api::AppState,
+    chat_events: &Arc<echo_agent_app_core::api::chat_event_log::ChatEventLog>,
+    source_store: &dyn ConversationStore,
+    source_conversation: &str,
+    source_snapshot: &str,
     message: &mut StoredMessage,
     source: NativeTurnSource,
-    seen: &mut std::collections::HashSet<NativeTurnSource>,
+    seen: &mut std::collections::HashMap<
+        NativeTurnSource,
+        echo_agent_app_core::api::chat_event_log::NativeDisplayActivityImportReceipt,
+    >,
 ) -> Result<(), IpcError> {
-    if !seen.insert(source.clone()) {
+    use echo_agent_app_core::api::chat_event_log as chat;
+    let canonical = echo_agent::memory::restore_message(message)
+        .map_err(|error| IpcError::Internal(error.to_string()))?;
+    let metadata: serde_json::Value = serde_json::from_str(
+        message
+            .attachments_json
+            .as_deref()
+            .ok_or_else(|| IpcError::Internal("native history metadata is missing".into()))?,
+    )
+    .map_err(|error| IpcError::Internal(error.to_string()))?;
+    let import: NativeHistoryImport = serde_json::from_value(
+        metadata
+            .get("native_history_import")
+            .cloned()
+            .ok_or_else(|| IpcError::Internal("native history import is missing".into()))?,
+    )
+    .map_err(|error| IpcError::Internal(error.to_string()))?;
+    let existing: Option<chat::NativeDisplayActivityImportReceipt> = metadata
+        .get("native_display_activity_import")
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    if let Some(first) = seen.get(&source) {
+        let mut receipt =
+            chat::build_native_display_activity_import_locator(&canonical, &import, first)
+                .map_err(IpcError::Validation)?;
+        // One original source owns one body bundle in the imported prefix.
+        // Every other message retains its own verifier-bound small locator.
+        receipt.bundle = None;
+        attach_native_product_import(message, "native_display_activity_import", &receipt)?;
+        remove_native_product_import(message, "native_presentation_import")?;
         return Ok(());
     }
     let imported = message
@@ -2540,12 +2864,26 @@ async fn capture_native_presentation_import(
         .and_then(AttachmentsPayload::parse)
         .and_then(|payload| payload.native_presentation_import)
         .filter(|value| value.source == source);
-    let presentation = if let Some(value) = imported {
+    let mut resolved_bundle = None;
+    let presentation = if let Some(receipt) = existing.as_ref() {
+        let bundle = chat::read_native_activity_import_bundle_full(
+            source_store,
+            history::read_context()?,
+            source_conversation,
+            source_snapshot,
+            receipt,
+            &app_state.tasks.cancel_token,
+        )
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+        let presentation = chat::presentation_from_native_activity_import_bundle(&bundle)
+            .map_err(IpcError::Validation)?;
+        resolved_bundle = Some(bundle);
+        Some(presentation)
+    } else if let Some(value) = imported {
         Some(value)
     } else {
-        match app_state
-            .storage
-            .chat_events
+        match chat_events
             .native_presentation_async(&source, &app_state.tasks.cancel_token)
             .await
         {
@@ -2560,8 +2898,41 @@ async fn capture_native_presentation_import(
         }
     };
     if let Some(presentation) = presentation {
-        attach_native_product_import(message, "native_presentation_import", &presentation)?;
+        let mut receipt = chat::build_native_display_activity_import_receipt(
+            chat_events,
+            &canonical,
+            &import,
+            &presentation,
+            existing.as_ref(),
+            resolved_bundle.as_ref(),
+        )
+        .await
+        .map_err(IpcError::Validation)?;
+        if receipt.bundle.is_none() {
+            receipt.bundle = resolved_bundle;
+        }
+        attach_native_product_import(message, "native_display_activity_import", &receipt)?;
+        remove_native_product_import(message, "native_presentation_import")?;
+        seen.insert(source, receipt);
     }
+    Ok(())
+}
+
+fn remove_native_product_import(message: &mut StoredMessage, key: &str) -> Result<(), IpcError> {
+    let mut metadata: serde_json::Value = serde_json::from_str(
+        message
+            .attachments_json
+            .as_deref()
+            .ok_or_else(|| IpcError::Internal("native history metadata is missing".into()))?,
+    )
+    .map_err(|error| IpcError::Internal(error.to_string()))?;
+    metadata
+        .as_object_mut()
+        .ok_or_else(|| IpcError::Internal("native history metadata must be an object".into()))?
+        .remove(key);
+    message.attachments_json = Some(
+        serde_json::to_string(&metadata).map_err(|error| IpcError::Internal(error.to_string()))?,
+    );
     Ok(())
 }
 
@@ -2569,87 +2940,8 @@ fn verify_native_history_import(
     message: &echo_agent::llm::types::Message,
     import: &NativeHistoryImport,
 ) -> Result<(), IpcError> {
-    use sha2::{Digest as _, Sha256};
-    let digest = hex::encode(Sha256::digest(
-        serde_json::to_vec(message).map_err(|error| IpcError::Internal(error.to_string()))?,
-    ));
-    if digest != import.message_content_sha256 {
-        return Err(IpcError::Internal(
-            "导入 native 历史的 canonical Message SHA 不匹配".into(),
-        ));
-    }
-    if let Some(status) = message.execution_status.as_ref() {
-        if status.execution_id != import.execution_id {
-            return Err(IpcError::Internal(
-                "导入 native 历史 execution 身份不匹配".into(),
-            ));
-        }
-    } else {
-        let progress =
-            echo_agent_app_core::api::conversation_projection::native_progress_publication_events(
-                message,
-                &import.source_workspace_id,
-                &import.source_conversation_id,
-                &import.events,
-            )
-            .map_err(IpcError::Internal)?;
-        let original_records = progress
-            .iter()
-            .map(echo_agent::utils::canonical_json::canonical_json_bytes)
-            .collect::<Result<std::collections::HashSet<_>, _>>()
-            .map_err(|error| IpcError::Internal(error.to_string()))?;
-        let imported_records = import
-            .events
-            .iter()
-            .map(echo_agent::utils::canonical_json::canonical_json_bytes)
-            .collect::<Result<std::collections::HashSet<_>, _>>()
-            .map_err(|error| IpcError::Internal(error.to_string()))?;
-        // 仅允许完整原中间块的幂等重放，额外事件或最终授权仍须拒绝。
-        if original_records.is_empty() || original_records != imported_records {
-            return Err(IpcError::Internal(
-                "导入普通进度包含非进度事件或缺少批准记录".into(),
-            ));
-        }
-    }
-    let mut agent_seen = false;
-    for event in &import.events {
-        if event.workspace_id != import.source_workspace_id
-            || event.conversation_id.as_deref() != Some(import.source_conversation_id.as_str())
-            || event.root_turn_id != import.source_root_turn_id
-            || event.turn_id != import.source_turn_id
-            || event.message_id != import.source_message_id
-        {
-            return Err(IpcError::Internal(
-                "导入 native 历史 source scope 不匹配".into(),
-            ));
-        }
-        match &event.payload {
-            ChatDriverEvent::Agent(agent) => {
-                if !agent
-                    .execution_id
-                    .as_ref()
-                    .is_some_and(|value| value.as_str() == import.execution_id)
-                {
-                    return Err(IpcError::Internal(
-                        "导入 native 历史 Agent execution 身份不匹配".into(),
-                    ));
-                }
-                agent_seen = true;
-            }
-            ChatDriverEvent::TurnStatus { .. } => {}
-            _ => {
-                return Err(IpcError::Internal(
-                    "导入 native 历史包含未批准的事件类型".into(),
-                ));
-            }
-        }
-    }
-    if !agent_seen {
-        return Err(IpcError::Internal(
-            "导入 native 历史缺少 Agent publication".into(),
-        ));
-    }
-    Ok(())
+    echo_agent_app_core::api::conversation_projection::verify_native_history_import(message, import)
+        .map_err(IpcError::Internal)
 }
 
 async fn attach_reply_fork_native_history_imports(
@@ -2659,7 +2951,23 @@ async fn attach_reply_fork_native_history_imports(
     prefix: &mut [StoredMessage],
 ) -> Result<(), IpcError> {
     let workspace_id = runtime.execution_scope().workspace_id().to_string();
-    let mut presentation_seen = std::collections::HashSet::new();
+    let chat_events = runtime.chat_events();
+    let mut presentation_seen = std::collections::HashMap::new();
+    let source_store = store_for_runtime(runtime)?;
+    let source_snapshot = source_store
+        .get_history_page(
+            history::read_context()?,
+            echo_agent::memory::StoreHistoryPageRequest {
+                conversation_id: source_id.into(),
+                snapshot: None,
+                before: None,
+                limit: 1,
+                byte_budget: history::RESPONSE_BYTE_BUDGET / 2,
+            },
+        )
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?
+        .snapshot;
     let last_assistant = prefix
         .iter()
         .rposition(|message| message.role == "assistant");
@@ -2684,9 +2992,7 @@ async fn attach_reply_fork_native_history_imports(
                     import.events.as_slice(),
                 )
             } else {
-                source_publications = app_state
-                    .storage
-                    .chat_events
+                source_publications = chat_events
                     .native_history_publications_async(
                         &workspace_id,
                         source_id,
@@ -2759,6 +3065,10 @@ async fn attach_reply_fork_native_history_imports(
                 )?;
                 capture_native_presentation_import(
                     app_state,
+                    &chat_events,
+                    source_store.as_ref(),
+                    source_id,
+                    &source_snapshot.snapshot_id,
                     message,
                     presentation_source,
                     &mut presentation_seen,
@@ -2882,6 +3192,10 @@ async fn attach_reply_fork_native_history_imports(
         )?;
         capture_native_presentation_import(
             app_state,
+            &chat_events,
+            source_store.as_ref(),
+            source_id,
+            &source_snapshot.snapshot_id,
             message,
             presentation_source,
             &mut presentation_seen,
@@ -2925,9 +3239,8 @@ async fn validate_reply_fork_publication(
             &import.events,
         )?;
     } else {
-        let events = app_state
-            .storage
-            .chat_events
+        let events = runtime
+            .chat_events()
             .native_history_publications_async(
                 &workspace_id,
                 source_id,
@@ -2942,12 +3255,33 @@ async fn validate_reply_fork_publication(
     Ok(())
 }
 
+// 原共享性能夹具显式读取完整 transcript；该测试缝不作为历史 IPC 的分页/冻结回退。
+#[cfg(test)]
 async fn reply_fork_prefix(
     app_state: &echo_agent_app_core::api::AppState,
     runtime: &ScopedChatRuntime,
     source_id: &str,
     user_turn_index: usize,
     branch_id: &str,
+) -> Result<(echo_agent::memory::Conversation, Vec<StoredMessage>, String), IpcError> {
+    reply_fork_prefix_at_snapshot(
+        app_state,
+        runtime,
+        source_id,
+        user_turn_index,
+        branch_id,
+        None,
+    )
+    .await
+}
+
+async fn reply_fork_prefix_at_snapshot(
+    app_state: &echo_agent_app_core::api::AppState,
+    runtime: &ScopedChatRuntime,
+    source_id: &str,
+    user_turn_index: usize,
+    branch_id: &str,
+    frozen_prefix: Option<history::FrozenHistoryPrefix>,
 ) -> Result<(echo_agent::memory::Conversation, Vec<StoredMessage>, String), IpcError> {
     let store = runtime
         .conversation_store()
@@ -2961,6 +3295,7 @@ async fn reply_fork_prefix(
         .get_messages(source_id)
         .await
         .map_err(|error| IpcError::Internal(error.to_string()))?;
+    history::retain_frozen_rows(&mut messages, frozen_prefix)?;
     let internal = app_state
         .internal_message_ids_scoped(runtime.execution_scope().workspace_id(), source_id)
         .await
@@ -2997,7 +3332,7 @@ pub async fn prepare_conversation_fork(
     workspace_id: String,
     workspace_generation: String,
     id: String,
-    user_turn_index: usize,
+    anchor: ConversationOperationAnchor,
     request_id: String,
 ) -> Result<ReplyForkPreparation, IpcError> {
     let request_id = uuid::Uuid::parse_str(&request_id)
@@ -3013,12 +3348,29 @@ pub async fn prepare_conversation_fork(
         .begin_managed_replacement(&state.app_state.session.foreground_turns, &id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
-    let (_, prefix, _) = reply_fork_prefix(
+    let user_turn_index = history::resolve_current_operation_turn(
+        &state.app_state,
+        runtime,
+        &workspace_generation,
+        &id,
+        &anchor,
+    )
+    .await?;
+    let frozen_prefix = history::operation_snapshot_prefix(
+        store_for_runtime(runtime)?.as_ref(),
+        &workspace_id,
+        &workspace_generation,
+        &id,
+        &anchor,
+    )
+    .await?;
+    let (_, prefix, _) = reply_fork_prefix_at_snapshot(
         &state.app_state,
         runtime,
         &id,
         user_turn_index,
         "reply-fork-prefix",
+        frozen_prefix,
     )
     .await?;
     let location = if workspace_id == "global" {
@@ -3103,12 +3455,25 @@ pub async fn prepare_conversation_fork(
             ))
         }
     }
+    history::validate_operation_snapshot(
+        store_for_runtime(runtime)?.as_ref(),
+        &workspace_id,
+        &workspace_generation,
+        &id,
+        &anchor,
+    )
+    .await?;
+    state
+        .app_state
+        .workspace_control_for_generation(&workspace_id, &workspace_generation)
+        .await
+        .map_err(IpcError::from)?;
     Ok(ReplyForkPreparation {
         request_id,
         workspace_id,
         workspace_generation,
         source_id: id,
-        user_turn_index,
+        anchor,
         prefix_sha256: reply_fork_prefix_digest(&prefix)?,
         message_count: prefix.len(),
         worktree,
@@ -3119,14 +3484,14 @@ async fn run_reply_fork_owned(
     app_state: Arc<echo_agent_app_core::api::AppState>,
     workspace_id: String,
     source_id: String,
-    user_turn_index: usize,
+    anchor: ConversationOperationAnchor,
     request: ReplyForkRequest,
 ) -> Result<serde_json::Value, IpcError> {
     let io = app_state.session.product_data_io.clone();
     run_reply_fork_composition_owned(io, async move {
         let cleanup = if request.preparation.workspace_id == workspace_id
             && request.preparation.source_id == source_id
-            && request.preparation.user_turn_index == user_turn_index
+            && request.preparation.anchor == anchor
         {
             reply_fork_independent_draft(&app_state, &workspace_id, &request).await?
         } else {
@@ -3136,7 +3501,7 @@ async fn run_reply_fork_owned(
             Arc::clone(&app_state),
             workspace_id,
             source_id,
-            user_turn_index,
+            anchor,
             request,
         )
         .await;
@@ -3263,7 +3628,7 @@ async fn execute_reply_fork(
     app_state: Arc<echo_agent_app_core::api::AppState>,
     workspace_id: String,
     source_id: String,
-    user_turn_index: usize,
+    anchor: ConversationOperationAnchor,
     request: ReplyForkRequest,
 ) -> Result<serde_json::Value, IpcError> {
     use echo_agent_app_core::api::workspace::{
@@ -3275,7 +3640,7 @@ async fn execute_reply_fork(
         .to_string();
     if prepared.workspace_id != workspace_id
         || prepared.source_id != source_id
-        || prepared.user_turn_index != user_turn_index
+        || prepared.anchor != anchor
     {
         return Err(IpcError::Validation("分叉请求与原来源身份不匹配".into()));
     }
@@ -3294,12 +3659,29 @@ async fn execute_reply_fork(
     if branch_id == source_id {
         return Err(IpcError::Validation("分叉请求 ID 已属于来源会话".into()));
     }
-    let (source, mut prefix, target_content) = reply_fork_prefix(
+    let user_turn_index = history::resolve_current_operation_turn(
+        &app_state,
+        source_runtime,
+        &prepared.workspace_generation,
+        &source_id,
+        &anchor,
+    )
+    .await?;
+    let frozen_prefix = history::operation_snapshot_prefix(
+        store_for_runtime(source_runtime)?.as_ref(),
+        &workspace_id,
+        &prepared.workspace_generation,
+        &source_id,
+        &anchor,
+    )
+    .await?;
+    let (source, mut prefix, target_content) = reply_fork_prefix_at_snapshot(
         &app_state,
         source_runtime,
         &source_id,
         user_turn_index,
         &branch_id,
+        frozen_prefix,
     )
     .await?;
     if prefix.len() != prepared.message_count
@@ -3309,6 +3691,14 @@ async fn execute_reply_fork(
             "来源完整回合已改变，请重新选择回复".into(),
         ));
     }
+    history::validate_operation_snapshot(
+        store_for_runtime(source_runtime)?.as_ref(),
+        &workspace_id,
+        &prepared.workspace_generation,
+        &source_id,
+        &anchor,
+    )
+    .await?;
     attach_reply_fork_native_history_imports(&app_state, source_runtime, &source_id, &mut prefix)
         .await?;
     // 此处构造且独占一个 JSON object；后续键写入不接受外部 Value 容器。
@@ -3698,11 +4088,15 @@ pub async fn branch_conversation(
     state: tauri::State<'_, TauriState>,
     workspace_id: String,
     id: String,
-    user_turn_index: usize,
+    workspace_generation: String,
+    anchor: ConversationOperationAnchor,
     include_turn: Option<bool>,
     fork: Option<ReplyForkRequest>,
 ) -> Result<serde_json::Value, IpcError> {
     if let Some(request) = fork {
+        if request.preparation.workspace_generation != workspace_generation {
+            return Err(IpcError::Validation("分叉请求不属于当前工作区代次".into()));
+        }
         if include_turn != Some(true) {
             return Err(IpcError::Validation("回复分叉必须包含完整回合".into()));
         }
@@ -3710,12 +4104,17 @@ pub async fn branch_conversation(
             Arc::clone(&state.app_state),
             workspace_id,
             id,
-            user_turn_index,
+            anchor,
             request,
         )
         .await;
     }
-    let runtime = scoped_runtime(&state, &workspace_id).await?;
+    let control = state
+        .app_state
+        .workspace_control_for_generation(&workspace_id, &workspace_generation)
+        .await
+        .map_err(IpcError::from)?;
+    let runtime = control.runtime().clone();
     let _source_admission = runtime
         .begin_managed_replacement(&state.app_state.session.foreground_turns, &id)
         .await
@@ -3723,6 +4122,14 @@ pub async fn branch_conversation(
     let store = runtime
         .conversation_store()
         .ok_or_else(|| IpcError::Internal("Conversation store not available".to_string()))?;
+    history::validate_operation_snapshot(
+        store.as_ref(),
+        &workspace_id,
+        &workspace_generation,
+        &id,
+        &anchor,
+    )
+    .await?;
     let source = store
         .get_conversation(&id)
         .await
@@ -3732,6 +4139,15 @@ pub async fn branch_conversation(
         .get_messages(&source.conversation_id)
         .await
         .map_err(|error| IpcError::Internal(error.to_string()))?;
+    let frozen_prefix = history::operation_snapshot_prefix(
+        store.as_ref(),
+        &workspace_id,
+        &workspace_generation,
+        &id,
+        &anchor,
+    )
+    .await?;
+    history::retain_frozen_rows(&mut stored, frozen_prefix)?;
     // GUI turn ordinals count visible prompts. Keep internal delivery rows out of
     // the ordinary fork so they cannot become user-authored messages in its list.
     let internal_ids = state
@@ -3742,6 +4158,27 @@ pub async fn branch_conversation(
         .into_iter()
         .collect();
     retain_public_messages(&mut stored, &internal_ids)?;
+    let user_turn_index = history::resolve_current_operation_turn(
+        &state.app_state,
+        &runtime,
+        &workspace_generation,
+        &id,
+        &anchor,
+    )
+    .await?;
+    history::validate_operation_snapshot(
+        store.as_ref(),
+        &workspace_id,
+        &workspace_generation,
+        &id,
+        &anchor,
+    )
+    .await?;
+    state
+        .app_state
+        .workspace_control_for_generation(&workspace_id, &workspace_generation)
+        .await
+        .map_err(IpcError::from)?;
     let target = human_message_positions(&stored)?
         .get(user_turn_index)
         .and_then(|index| stored.get(*index))
@@ -3841,6 +4278,7 @@ pub async fn delete_conversation(
     if let Err(error) = state
         .app_state
         .set_conversation_archived(&workspace_id, &id, false)
+        .await
     {
         // Transcript deletion already committed. A stale archive marker is
         // harmless and will be ignored when the conversation is listed.
@@ -3894,15 +4332,41 @@ pub async fn restore_conversation(
     state: tauri::State<'_, TauriState>,
     workspace_id: String,
     id: String,
+    workspace_generation: String,
+    snapshot_id: String,
 ) -> Result<serde_json::Value, IpcError> {
+    restore_conversation_inner(
+        &state.app_state,
+        workspace_id,
+        workspace_generation,
+        id,
+        snapshot_id,
+        std::future::ready(Ok(())),
+    )
+    .await
+}
+
+// A test may pause after the original page identity was checked, before any
+// model preparation/admission. Production supplies ready and owns no new job.
+async fn restore_conversation_inner<F>(
+    state: &echo_agent_app_core::api::AppState,
+    workspace_id: String,
+    workspace_generation: String,
+    id: String,
+    snapshot_id: String,
+    before_admission: F,
+) -> Result<serde_json::Value, IpcError>
+where
+    F: std::future::Future<Output = Result<(), IpcError>> + Send,
+{
     let read_started = std::time::Instant::now();
     let read_diagnostics =
-        cfg!(debug_assertions) && std::env::var_os("ECLIP_HISTORY_DIAGNOSTICS").is_some();
+        cfg!(debug_assertions) && std::env::var_os("ECHO_HISTORY_DIAGNOSTICS").is_some();
     let read_request = uuid::Uuid::new_v4();
     let observe_read = |stage: &str, count: usize| {
         if read_diagnostics {
             eprintln!(
-                "ECLIP_HISTORY_DIAG request={} command=restore_conversation stage={} elapsed_ms={} count={}",
+                "ECHO_HISTORY_DIAG request={} command=restore_conversation stage={} elapsed_ms={} count={}",
                 read_request,
                 stage,
                 read_started.elapsed().as_millis(),
@@ -3912,16 +4376,32 @@ pub async fn restore_conversation(
     };
     observe_read("begin", 0);
 
+    let snapshot: history::ScopedSnapshot = history::decode_token(&snapshot_id)?;
+    snapshot.validate_scope(&workspace_id, &workspace_generation, &id)?;
+    let control = state
+        .workspace_control_for_generation(&workspace_id, &workspace_generation)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    let runtime = control.runtime();
+    let store = store_for_runtime(runtime)?;
+    let validated = store
+        .validate_history_snapshot(history::read_context()?, &id, &snapshot.store_snapshot)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    before_admission.await?;
+    if state.tasks.cancel_token.is_cancelled() {
+        return Err(IpcError::Validation("会话恢复已取消".into()));
+    }
+    // Recheck before model selection so the pause above cannot move this
+    // request to a replacement conversation with the same public ID.
+    store
+        .validate_history_snapshot(history::read_context()?, &id, &snapshot.store_snapshot)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
     state
-        .app_state
         .prepare_side_conversation_model(&workspace_id, &id)
         .await
         .map_err(IpcError::Validation)?;
-    let runtime = scoped_runtime(&state, &workspace_id).await?;
-    let store = runtime
-        .conversation_store()
-        .ok_or_else(|| IpcError::Internal("Conversation store not available".to_string()))?;
-
     let conv = store
         .get_conversation(&id)
         .await
@@ -3929,24 +4409,40 @@ pub async fn restore_conversation(
         .ok_or_else(|| IpcError::NotFound(format!("Conversation '{}' not found", id)))?;
 
     let active = state
-        .app_state
         .session
         .foreground_turns
         .snapshots_for_conversation_scoped(&workspace_id, &id)
         .map_err(|error| IpcError::Internal(error.to_string()))?;
     let (message_count, readiness) = if active.is_empty() {
         (
-            load_agent_transcript(&runtime, &state.app_state.session.foreground_turns, &id).await?,
+            load_agent_transcript(
+                runtime,
+                &state.session.foreground_turns,
+                &id,
+                &snapshot.store_snapshot,
+            )
+            .await?,
             "ready",
         )
     } else {
-        let stored = store
-            .get_messages(&conv.conversation_id)
-            .await
-            .map_err(|error| IpcError::Internal(error.to_string()))?;
-        observe_read("canonical_rows", stored.len());
-        (stored.len(), "active")
+        let count = validated
+            .frozen_message_count
+            .parse::<usize>()
+            .map_err(|_| IpcError::Validation("冻结消息数量无效".into()))?;
+        (count, "active")
     };
+
+    store
+        .validate_history_snapshot(history::read_context()?, &id, &snapshot.store_snapshot)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    state
+        .workspace_control_for_generation(&workspace_id, &workspace_generation)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    if state.tasks.cancel_token.is_cancelled() {
+        return Err(IpcError::Validation("会话恢复已取消".into()));
+    }
 
     observe_read("agent_context_ready", message_count);
     Ok(serde_json::json!({
@@ -3954,6 +4450,8 @@ pub async fn restore_conversation(
         "message_count": message_count,
         "conversation_id": conv.conversation_id,
         "workspace_id": workspace_id,
+        "workspace_generation": workspace_generation,
+        "snapshot_id": snapshot_id,
         "readiness": readiness,
         "active_turn": active.first(),
     }))
@@ -3979,6 +4477,7 @@ pub async fn search_conversations(
     let archived_ids = state
         .app_state
         .archived_conversation_ids(&workspace_id)
+        .await
         .map_err(IpcError::Internal)?;
     let archived_ids: std::collections::HashSet<&str> =
         archived_ids.iter().map(String::as_str).collect();

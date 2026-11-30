@@ -2,22 +2,10 @@ use std::sync::{Arc, Weak};
 
 use tokio::sync::Mutex;
 
-use super::{
-    BootAutoResumeDecision, BootAutoResumeOutcome, TaskRun, TaskRunStatus, TaskRuntimeStore,
-};
+use super::TaskRuntimeStore;
 
-#[derive(Debug, Clone)]
-pub enum TaskRunBootOutcome {
-    Resumed(Box<TaskRun>),
-    Blocked(Vec<super::store::BootAutoResumeBlocker>),
-    Cancelled,
-}
-
-/// Store-scoped authority for crash recovery and boot auto-resume admission.
-///
-/// Product adapters prepare an exact launcher, then call [`Self::resume`].
-/// This owner performs recovery once and centralizes policy/deadline handling;
-/// it does not own an Agent, renderer, or second TaskRun executor.
+/// Store-scoped cold interruption. Original live owners keep their physical
+/// lifetime; a later user/model decision enters through a new Run.
 pub struct TaskRunBootReconciler {
     store: Weak<TaskRuntimeStore>,
     recovered: Mutex<BootRecoveryState>,
@@ -131,99 +119,12 @@ impl TaskRunBootReconciler {
         });
         (entered_rx, release_tx)
     }
-
-    pub async fn paused_candidates(self: &Arc<Self>) -> Result<Vec<TaskRun>, String> {
-        self.recover_once().await?;
-        let store = self
-            .store
-            .upgrade()
-            .ok_or_else(|| "TaskRuntimeStore was released before candidate listing".to_string())?;
-        super::TaskRuntimeOperation::new(store)
-            .run_store("list boot recovery candidates", |store| {
-                store.list_runs_in(&[TaskRunStatus::Paused])
-            })
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    pub async fn decision(
-        self: &Arc<Self>,
-        run_id: &str,
-        launcher_ready: bool,
-        interactive_owner_ready: bool,
-    ) -> Result<BootAutoResumeDecision, String> {
-        self.recover_once().await?;
-        let store = self
-            .store
-            .upgrade()
-            .ok_or_else(|| "TaskRuntimeStore was released before boot admission".to_string())?;
-        let run_id = run_id.to_string();
-        super::TaskRuntimeOperation::new(store)
-            .run_store("decide boot auto-resume admission", move |store| {
-                store.boot_auto_resume_decision(&run_id, launcher_ready, interactive_owner_ready)
-            })
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    pub async fn resume(
-        self: &Arc<Self>,
-        run_id: &str,
-        launcher_ready: bool,
-        interactive_owner_ready: bool,
-        cancel: &echo_agent::agent::CancellationToken,
-    ) -> Result<TaskRunBootOutcome, String> {
-        self.recover_once().await?;
-        let store = self
-            .store
-            .upgrade()
-            .ok_or_else(|| "TaskRuntimeStore was released before boot admission".to_string())?;
-        match self
-            .decision(run_id, launcher_ready, interactive_owner_ready)
-            .await?
-        {
-            BootAutoResumeDecision::Blocked(blockers) => {
-                return Ok(TaskRunBootOutcome::Blocked(blockers));
-            }
-            BootAutoResumeDecision::Ready {
-                retry_not_before: Some(deadline),
-            } => {
-                let delay = (deadline - chrono::Utc::now()).to_std().unwrap_or_default();
-                tokio::select! {
-                    _ = cancel.cancelled() => return Ok(TaskRunBootOutcome::Cancelled),
-                    _ = tokio::time::sleep(delay) => {}
-                }
-            }
-            BootAutoResumeDecision::Ready { .. } => {}
-        }
-        let run_id = run_id.to_string();
-        let admitted_run_id = run_id.clone();
-        let outcome = super::TaskRuntimeOperation::new(store)
-            .run_store("commit boot auto-resume admission", move |store| {
-                store.resume_task_run_after_boot(
-                    &admitted_run_id,
-                    launcher_ready,
-                    interactive_owner_ready,
-                )
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        match outcome {
-            BootAutoResumeOutcome::Resumed(run) => Ok(TaskRunBootOutcome::Resumed(run)),
-            BootAutoResumeOutcome::Blocked(blockers) => Ok(TaskRunBootOutcome::Blocked(blockers)),
-            BootAutoResumeOutcome::WaitingUntil(_) => Err(format!(
-                "provider retry deadline changed while admitting boot resume for {run_id}"
-            )),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tasks::task_runtime::{
-        AttendedMode, DomainProfile, ExecutionMode, PlanTask, TaskPlan,
-    };
+    use crate::tasks::task_runtime::{AttendedMode, DomainProfile, TaskRunStatus};
 
     fn recoverable_store(attended_mode: AttendedMode) -> Result<Arc<TaskRuntimeStore>, String> {
         let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
@@ -241,26 +142,6 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
         store
-            .attach_plan_for_test(&TaskPlan {
-                domain_binding: None,
-
-                plan_id: "ordinary-plan".to_string(),
-                run_id: "ordinary-run".to_string(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: crate::tasks::task_runtime::task_goal_sha256("ordinary long task"),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: "ordinary-task".to_string(),
-                    title: "Resume ordinary work".to_string(),
-                    ..Default::default()
-                }],
-            })
-            .map_err(|error| error.to_string())?;
-        store
             .transition_run("ordinary-run", TaskRunStatus::Running)
             .map_err(|error| error.to_string())?;
         store
@@ -270,59 +151,121 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_unattended_conversation_auto_resumes_after_recovery() -> Result<(), String> {
+    async fn cold_run_is_interrupted_and_new_run_can_continue_same_conversation()
+    -> Result<(), String> {
         let store = recoverable_store(AttendedMode::Unattended)?;
         let reconciler = TaskRunBootReconciler::for_store(&store);
         assert_eq!(reconciler.recover_once().await?, 1);
-        let candidates = reconciler.paused_candidates().await?;
+        let old = store
+            .get_run("ordinary-run")
+            .map_err(|error| error.to_string())?
+            .ok_or("old run disappeared")?;
+        assert_eq!(old.status, TaskRunStatus::Interrupted);
+        assert!(store.resume_task_run("ordinary-run").is_err());
+        store
+            .create_run(
+                "next-run",
+                &store.active_workspace_id(),
+                "ordinary-conversation",
+                "next-message",
+                DomainProfile::General,
+                "continue from saved results",
+                "task",
+                AttendedMode::Attended,
+            )
+            .map_err(|error| error.to_string())?;
+        store
+            .transition_run("next-run", TaskRunStatus::Running)
+            .map_err(|error| error.to_string())?;
         assert_eq!(
-            candidates
-                .iter()
-                .map(|run| run.conversation_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["ordinary-conversation"]
+            store
+                .get_run("ordinary-run")
+                .map_err(|error| error.to_string())?
+                .map(|run| run.status),
+            Some(TaskRunStatus::Interrupted)
         );
-        assert!(matches!(
-            reconciler
-                .resume(
-                    "ordinary-run",
-                    true,
-                    false,
-                    &echo_agent::agent::CancellationToken::new(),
-                )
-                .await?,
-            TaskRunBootOutcome::Resumed(run)
-                if run.status == TaskRunStatus::Running
-                    && run.conversation_id == "ordinary-conversation"
-        ));
+        assert_eq!(
+            store
+                .get_run("next-run")
+                .map_err(|error| error.to_string())?
+                .map(|run| run.status),
+            Some(TaskRunStatus::Running)
+        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn attended_conversation_waits_for_exact_interactive_owner() -> Result<(), String> {
+    async fn cold_attended_run_is_terminal_without_borrowing_an_interactive_owner()
+    -> Result<(), String> {
         let store = recoverable_store(AttendedMode::Attended)?;
         let reconciler = TaskRunBootReconciler::for_store(&store);
         assert_eq!(reconciler.recover_once().await?, 1);
-        assert!(matches!(
-            reconciler
-                .resume(
-                    "ordinary-run",
-                    true,
-                    false,
-                    &echo_agent::agent::CancellationToken::new(),
-                )
-                .await?,
-            TaskRunBootOutcome::Blocked(blockers)
-                if blockers.contains(
-                    &super::super::store::BootAutoResumeBlocker::InteractiveOwnerUnavailable
-                )
-        ));
+        assert_eq!(
+            store
+                .get_run("ordinary-run")
+                .map_err(|error| error.to_string())?
+                .map(|run| run.status),
+            Some(TaskRunStatus::Interrupted)
+        );
+        assert!(store.resume_task_run("ordinary-run").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deliberate_pause_without_unsettled_work_survives_cold_start() -> Result<(), String> {
+        let store = recoverable_store(AttendedMode::Attended)?;
+        store
+            .transition_run("ordinary-run", TaskRunStatus::Paused)
+            .map_err(|error| error.to_string())?;
+        let reconciler = TaskRunBootReconciler::for_store(&store);
+        assert_eq!(reconciler.recover_once().await?, 0);
         assert_eq!(
             store
                 .get_run("ordinary-run")
                 .map_err(|error| error.to_string())?
                 .map(|run| run.status),
             Some(TaskRunStatus::Paused)
+        );
+        assert_eq!(
+            store
+                .resume_task_run("ordinary-run")
+                .map_err(|error| error.to_string())?
+                .status,
+            TaskRunStatus::Running
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn accepted_pending_run_without_an_execution_owner_is_interrupted() -> Result<(), String>
+    {
+        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
+        let workspace_id = store.active_workspace_id();
+        store
+            .create_run(
+                "accepted-run",
+                &workspace_id,
+                "ordinary-conversation",
+                "accepted-message",
+                DomainProfile::General,
+                "accepted work",
+                "task",
+                AttendedMode::Attended,
+            )
+            .map_err(|error| error.to_string())?;
+        let reconciler = TaskRunBootReconciler::for_store(&store);
+        assert_eq!(reconciler.recover_once().await?, 1);
+        assert_eq!(
+            store
+                .get_run("accepted-run")
+                .map_err(|error| error.to_string())?
+                .map(|run| run.status),
+            Some(TaskRunStatus::Interrupted)
+        );
+        assert!(
+            store
+                .transition_run("accepted-run", TaskRunStatus::Running)
+                .is_err()
         );
         Ok(())
     }
@@ -359,7 +302,7 @@ mod tests {
                 .get_run("ordinary-run")
                 .map_err(|error| error.to_string())?
                 .map(|run| run.status),
-            Some(TaskRunStatus::Paused)
+            Some(TaskRunStatus::Interrupted)
         );
         Ok(())
     }

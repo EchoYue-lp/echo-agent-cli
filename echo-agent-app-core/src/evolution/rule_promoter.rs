@@ -9,20 +9,17 @@ use echo_agent::evolution::{
     ChangeEntry, ChangeLog, ChangeType, EntityType, EvolutionSecurityGuard, InputTrustLevel,
     layer::WARM_NAMESPACE,
 };
+use echo_agent::evolution::{MutationOperationStore, MutationPhase, mutation_payload_digest};
 use echo_agent::memory::{
     MemoryFilter, MemoryStatus, MemoryType, Store, TypedMemoryEntry, TypedMemoryStore,
 };
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const PROMOTION_RECEIPT_VERSION: u32 = 1;
-const MAX_PROMOTION_RECEIPTS: usize = 4096;
-const MAX_PROMOTION_RECEIPT_BYTES: u64 = 64 * 1024;
-const PROMOTION_LOCK_ATTEMPTS: usize = 100;
-const PROMOTION_LOCK_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+const PROMOTION_KIND: &str = "rule_promotion";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,6 +183,7 @@ pub struct RulePromoter {
     security_guard: EvolutionSecurityGuard,
     criteria: PromotionCriteria,
     rules_path: PathBuf,
+    operations: Option<Arc<dyn MutationOperationStore>>,
     #[cfg(test)]
     fault: Option<PromotionFault>,
 }
@@ -200,6 +198,7 @@ impl RulePromoter {
             ),
             criteria: PromotionCriteria::default(),
             rules_path: InstructionProvider::agents_instructions_path(),
+            operations: None,
             #[cfg(test)]
             fault: None,
         }
@@ -214,6 +213,7 @@ impl RulePromoter {
             ),
             criteria,
             rules_path: InstructionProvider::agents_instructions_path(),
+            operations: None,
             #[cfg(test)]
             fault: None,
         }
@@ -223,6 +223,23 @@ impl RulePromoter {
     pub fn with_rules_path(mut self, rules_path: PathBuf) -> Self {
         self.rules_path = rules_path;
         self
+    }
+
+    /// Inject business operation persistence; Echo passes its shared SQL owner.
+    pub fn with_promotion_operations(
+        mut self,
+        operations: Arc<dyn MutationOperationStore>,
+    ) -> Self {
+        self.operations = Some(operations);
+        self
+    }
+
+    fn operation_store(&self) -> Result<&dyn MutationOperationStore, RulePromotionError> {
+        self.operations.as_deref().ok_or_else(|| {
+            RulePromotionError::Memory(
+                "rule promotion requires injected business operation storage".to_string(),
+            )
+        })
     }
 
     /// Scan memories and generate rule promotion proposals.
@@ -322,7 +339,8 @@ impl RulePromoter {
                     .unwrap_or_else(|| "unknown reason".to_string()),
             ));
         }
-        let _lock = self.acquire_transaction_lock().await?;
+        let serial = self.transaction_lock()?;
+        let _lock = serial.lock().await;
         self.reconcile_pending_locked(change_log).await?;
         let typed_store = TypedMemoryStore::new(self.store.clone());
         let namespace_refs: Vec<&str> = proposal.namespace.iter().map(|s| s.as_str()).collect();
@@ -360,36 +378,36 @@ impl RulePromoter {
                 reason: "source memory is marked by a different promotion".to_string(),
             });
         }
-        let receipt_path = self.receipt_path(&promotion_id);
-        let mut receipt = if receipt_path.exists() {
-            let existing = read_receipt(&receipt_path)?;
-            validate_receipt(&receipt_path, &existing)?;
-            if existing.namespace != proposal.namespace
-                || existing.memory_key != proposal.memory_key
-                || existing.source_sha256 != source_sha256
-                || existing.rule_sha256 != rule_sha256
-            {
-                return Err(RulePromotionError::Conflict {
-                    promotion_id,
-                    reason: "stable receipt identity resolves to different content".to_string(),
-                });
-            }
-            existing
-        } else {
-            let prepared = RulePromotionReceipt {
-                version: PROMOTION_RECEIPT_VERSION,
-                promotion_id,
-                namespace: proposal.namespace.clone(),
-                memory_key: proposal.memory_key.clone(),
-                source_sha256,
-                rule_sha256,
-                prepared_at: Utc::now(),
-                phase: RulePromotionPhase::Prepared,
-            };
-            write_receipt(&receipt_path, &prepared)?;
-            self.inject_fault(PromotionFault::Prepared)?;
-            prepared
+        let operations = self.operation_store()?;
+        let prepared = RulePromotionReceipt {
+            version: PROMOTION_RECEIPT_VERSION,
+            promotion_id: promotion_id.clone(),
+            namespace: proposal.namespace.clone(),
+            memory_key: proposal.memory_key.clone(),
+            source_sha256,
+            rule_sha256,
+            prepared_at: Utc::now(),
+            phase: RulePromotionPhase::Prepared,
         };
+        // The request identity excludes observation time; retries recover the
+        // original preparation timestamp and phase rather than replacing them.
+        let digest = mutation_payload_digest(&serde_json::json!({"namespace":prepared.namespace,"key":prepared.memory_key,"source":prepared.source_sha256,"rule":prepared.rule_sha256}))
+            .map_err(|e|RulePromotionError::Memory(e.to_string()))?;
+        let target = serde_json::to_string(&(
+            self.rules_path.clone(),
+            &prepared.namespace,
+            &prepared.memory_key,
+        ))
+        .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
+        let payload = serde_json::to_value(&prepared)
+            .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
+        let admitted = operations
+            .claim(&promotion_id, PROMOTION_KIND, &target, digest, &payload)
+            .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
+        let mut receipt = self.decode_receipt(admitted.record())?;
+        if admitted.is_claimed() {
+            self.inject_fault(PromotionFault::Prepared)?;
+        }
         if receipt.phase == RulePromotionPhase::Prepared {
             self.reconcile_receipt(&mut receipt, change_log).await?;
         }
@@ -405,7 +423,8 @@ impl RulePromoter {
         &self,
         change_log: &dyn ChangeLog,
     ) -> Result<Vec<RulePromotionReceipt>, RulePromotionError> {
-        let _lock = self.acquire_transaction_lock().await?;
+        let serial = self.transaction_lock()?;
+        let _lock = serial.lock().await;
         self.reconcile_pending_locked(change_log).await
     }
 
@@ -490,7 +509,11 @@ impl RulePromoter {
         record_promotion_audit(change_log, receipt)?;
         self.inject_fault(PromotionFault::Audit)?;
         receipt.phase = RulePromotionPhase::EffectsApplied;
-        write_receipt(&self.receipt_path(&receipt.promotion_id), receipt)
+        self.advance_receipt(
+            receipt,
+            MutationPhase::Prepared,
+            MutationPhase::EffectsApplied,
+        )
     }
 
     /// Mark one promotion complete only after the application projection
@@ -499,10 +522,11 @@ impl RulePromoter {
         &self,
         expected: &RulePromotionReceipt,
     ) -> Result<RulePromotionReceipt, RulePromotionError> {
-        let _lock = self.acquire_transaction_lock().await?;
-        let path = self.receipt_path(&expected.promotion_id);
-        let mut receipt = read_receipt(&path)?;
-        validate_receipt(&path, &receipt)?;
+        let serial = self.transaction_lock()?;
+        let _lock = serial.lock().await;
+        let mut receipt = self.read_receipt(&expected.promotion_id)?.ok_or_else(|| {
+            RulePromotionError::Memory("projection receipt has no durable admission".into())
+        })?;
         if receipt.namespace != expected.namespace
             || receipt.memory_key != expected.memory_key
             || receipt.source_sha256 != expected.source_sha256
@@ -521,7 +545,11 @@ impl RulePromoter {
             }),
             RulePromotionPhase::EffectsApplied => {
                 receipt.phase = RulePromotionPhase::Committed;
-                write_receipt(&path, &receipt)?;
+                self.advance_receipt(
+                    &receipt,
+                    MutationPhase::EffectsApplied,
+                    MutationPhase::Committed,
+                )?;
                 Ok(receipt)
             }
             RulePromotionPhase::Committed => Ok(receipt),
@@ -581,104 +609,120 @@ impl RulePromoter {
     }
 
     fn load_receipts(&self) -> Result<Vec<RulePromotionReceipt>, RulePromotionError> {
-        let dir = self.receipts_dir();
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => {
-                return Err(RulePromotionError::Io {
-                    operation: "read directory",
-                    path: dir,
-                    reason: error.to_string(),
-                });
-            }
-        };
-        let mut paths = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|error| RulePromotionError::Io {
-                operation: "read directory entry",
-                path: dir.clone(),
-                reason: error.to_string(),
-            })?;
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            paths.push(path);
-            if paths.len() > MAX_PROMOTION_RECEIPTS {
-                return Err(RulePromotionError::CorruptReceipt {
-                    path: dir,
-                    reason: format!(
-                        "receipt count exceeds the bounded limit of {MAX_PROMOTION_RECEIPTS}"
-                    ),
-                });
-            }
-        }
-        paths.sort();
-        let mut receipts = Vec::with_capacity(paths.len());
-        for path in paths {
-            let receipt = read_receipt(&path)?;
-            validate_receipt(&path, &receipt)?;
-            receipts.push(receipt);
-        }
-        Ok(receipts)
+        self.operation_store()?
+            .incomplete(PROMOTION_KIND)
+            .map_err(|e| RulePromotionError::Memory(e.to_string()))?
+            .iter()
+            .map(|row| self.decode_receipt(row))
+            .collect()
     }
 
-    async fn acquire_transaction_lock(&self) -> Result<std::fs::File, RulePromotionError> {
-        let lock_path = self.receipts_dir().join("promotion.lock");
-        if let Some(parent) = lock_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| RulePromotionError::Io {
-                operation: "create directory",
-                path: parent.to_path_buf(),
-                reason: error.to_string(),
-            })?;
+    fn decode_receipt(
+        &self,
+        row: &echo_agent::evolution::MutationOperationRecord,
+    ) -> Result<RulePromotionReceipt, RulePromotionError> {
+        if row.mutation_kind != PROMOTION_KIND {
+            return Err(RulePromotionError::Memory(
+                "foreign promotion operation kind".into(),
+            ));
         }
-        if std::fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(RulePromotionError::Io {
-                operation: "open lock",
-                path: lock_path,
-                reason: "lock path is a symlink".to_string(),
+        let mut receipt: RulePromotionReceipt = serde_json::from_value(row.payload.clone())
+            .map_err(|e| RulePromotionError::CorruptReceipt {
+                path: PathBuf::from(&row.operation_id),
+                reason: e.to_string(),
+            })?;
+        validate_receipt(
+            &PathBuf::from(format!("{}.json", row.operation_id)),
+            &receipt,
+        )?;
+        let expected_target = serde_json::to_string(&(
+            self.rules_path.clone(),
+            &receipt.namespace,
+            &receipt.memory_key,
+        ))
+        .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
+        let expected_digest=mutation_payload_digest(&serde_json::json!({"namespace":receipt.namespace,"key":receipt.memory_key,"source":receipt.source_sha256,"rule":receipt.rule_sha256})).map_err(|e|RulePromotionError::Memory(e.to_string()))?;
+        if row.target_key != expected_target || row.request_digest != expected_digest {
+            return Err(RulePromotionError::Conflict {
+                promotion_id: receipt.promotion_id,
+                reason: "promotion operation target or request digest disagrees with its owner"
+                    .into(),
             });
         }
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|error| RulePromotionError::Io {
-                operation: "open lock",
-                path: lock_path.clone(),
-                reason: error.to_string(),
-            })?;
-        for _ in 0..PROMOTION_LOCK_ATTEMPTS {
-            match lock.try_lock_exclusive() {
-                Ok(()) => return Ok(lock),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    tokio::time::sleep(PROMOTION_LOCK_BACKOFF).await;
-                }
-                Err(error) => {
-                    return Err(RulePromotionError::Io {
-                        operation: "lock",
-                        path: lock_path,
-                        reason: error.to_string(),
-                    });
-                }
+        receipt.phase = match row.phase {
+            MutationPhase::Prepared => RulePromotionPhase::Prepared,
+            MutationPhase::EffectsApplied => RulePromotionPhase::EffectsApplied,
+            MutationPhase::Committed => RulePromotionPhase::Committed,
+            MutationPhase::Settled => {
+                return Err(RulePromotionError::Memory(
+                    "invalid promotion operation phase".into(),
+                ));
+            }
+        };
+        Ok(receipt)
+    }
+
+    fn read_receipt(&self, id: &str) -> Result<Option<RulePromotionReceipt>, RulePromotionError> {
+        self.operation_store()?
+            .record(id)
+            .map_err(|e| RulePromotionError::Memory(e.to_string()))?
+            .as_ref()
+            .map(|row| self.decode_receipt(row))
+            .transpose()
+    }
+
+    fn advance_receipt(
+        &self,
+        receipt: &RulePromotionReceipt,
+        expected: MutationPhase,
+        next: MutationPhase,
+    ) -> Result<(), RulePromotionError> {
+        let operations = self.operation_store()?;
+        if !operations
+            .advance_phase(&receipt.promotion_id, expected, next)
+            .map_err(|e| RulePromotionError::Memory(e.to_string()))?
+        {
+            let row = operations
+                .record(&receipt.promotion_id)
+                .map_err(|e| RulePromotionError::Memory(e.to_string()))?
+                .ok_or_else(|| {
+                    RulePromotionError::Memory("promotion operation disappeared".into())
+                })?;
+            if row.phase != next {
+                return Err(RulePromotionError::Conflict {
+                    promotion_id: receipt.promotion_id.clone(),
+                    reason: "promotion phase changed before settlement".into(),
+                });
             }
         }
-        Err(RulePromotionError::LockTimeout(lock_path))
+        Ok(())
     }
 
-    fn receipts_dir(&self) -> PathBuf {
-        self.rules_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("evolution")
-            .join("rule-promotions")
-    }
-
-    fn receipt_path(&self, promotion_id: &str) -> PathBuf {
-        self.receipts_dir().join(format!("{promotion_id}.json"))
+    fn transaction_lock(&self) -> Result<Arc<tokio::sync::Mutex<()>>, RulePromotionError> {
+        // SQL owns target admission. The local lock also serializes separate
+        // rule targets that update the same external learned-rules.md file.
+        static LOCKS: std::sync::OnceLock<
+            std::sync::Mutex<
+                std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
+            >,
+        > = std::sync::OnceLock::new();
+        let key = format!(
+            "{}:{}",
+            self.operation_store()?.durable_destination_identity(),
+            self.rules_path.display()
+        );
+        let mut locks = LOCKS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
+        Ok(locks
+            .get(&key)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(key, Arc::downgrade(&lock));
+                lock
+            }))
     }
 
     fn format_rule_text_from_parts(&self, content: &str, memory_type: MemoryType) -> String {
@@ -841,35 +885,6 @@ fn read_optional_text(path: &Path) -> Result<String, RulePromotionError> {
     })
 }
 
-fn read_receipt(path: &Path) -> Result<RulePromotionReceipt, RulePromotionError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| RulePromotionError::Io {
-        operation: "inspect",
-        path: path.to_path_buf(),
-        reason: error.to_string(),
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(RulePromotionError::CorruptReceipt {
-            path: path.to_path_buf(),
-            reason: "receipt is not a regular file".to_string(),
-        });
-    }
-    if metadata.len() > MAX_PROMOTION_RECEIPT_BYTES {
-        return Err(RulePromotionError::CorruptReceipt {
-            path: path.to_path_buf(),
-            reason: format!("receipt exceeds {MAX_PROMOTION_RECEIPT_BYTES} bytes"),
-        });
-    }
-    let bytes = std::fs::read(path).map_err(|error| RulePromotionError::Io {
-        operation: "read",
-        path: path.to_path_buf(),
-        reason: error.to_string(),
-    })?;
-    serde_json::from_slice(&bytes).map_err(|error| RulePromotionError::CorruptReceipt {
-        path: path.to_path_buf(),
-        reason: error.to_string(),
-    })
-}
-
 fn validate_receipt(path: &Path, receipt: &RulePromotionReceipt) -> Result<(), RulePromotionError> {
     if receipt.version != PROMOTION_RECEIPT_VERSION {
         return Err(RulePromotionError::CorruptReceipt {
@@ -893,19 +908,6 @@ fn validate_receipt(path: &Path, receipt: &RulePromotionReceipt) -> Result<(), R
         });
     }
     Ok(())
-}
-
-fn write_receipt(path: &Path, receipt: &RulePromotionReceipt) -> Result<(), RulePromotionError> {
-    let bytes =
-        serde_json::to_vec_pretty(receipt).map_err(|error| RulePromotionError::CorruptReceipt {
-            path: path.to_path_buf(),
-            reason: error.to_string(),
-        })?;
-    echo_agent::utils::fs::atomic_write(path, &bytes).map_err(|error| RulePromotionError::Io {
-        operation: "write",
-        path: path.to_path_buf(),
-        reason: error.to_string(),
-    })
 }
 
 fn record_promotion_audit(
@@ -1029,6 +1031,21 @@ mod tests {
     }
 
     fn test_promoter(store: Arc<dyn Store>, rules_path: PathBuf) -> RulePromoter {
+        static OWNERS: std::sync::OnceLock<
+            std::sync::Mutex<
+                std::collections::HashMap<
+                    PathBuf,
+                    Arc<echo_agent::evolution::InMemoryMutationOperations>,
+                >,
+            >,
+        > = std::sync::OnceLock::new();
+        let operations = OWNERS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(rules_path.clone())
+            .or_insert_with(|| Arc::new(echo_agent::evolution::InMemoryMutationOperations::new()))
+            .clone();
         RulePromoter::with_criteria(
             store,
             PromotionCriteria {
@@ -1038,6 +1055,7 @@ mod tests {
             },
         )
         .with_rules_path(rules_path)
+        .with_promotion_operations(operations)
     }
 
     async fn only_proposal(promoter: &RulePromoter) -> Result<RuleProposal, String> {
@@ -1264,8 +1282,17 @@ mod tests {
         let log = RecordingChangeLog::default();
         let failed = test_promoter(store, rules_path.clone()).with_fault(PromotionFault::Prepared);
         assert!(failed.promote_rule(&proposal, &log).await.is_err());
-        let corrupt = promoter.receipts_dir().join("bad.json");
-        std::fs::write(&corrupt, b"{not-json").map_err(|error| error.to_string())?;
+        promoter
+            .operation_store()
+            .map_err(|e| e.to_string())?
+            .prepare(
+                "bad",
+                PROMOTION_KIND,
+                "bad-target",
+                [0; 32],
+                &serde_json::json!({"invalid":"receipt"}),
+            )
+            .map_err(|e| e.to_string())?;
 
         let error = promoter
             .reconcile_pending(&log)
@@ -1284,7 +1311,7 @@ mod tests {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let outside = dir.path().join("outside-rules.md");
         std::fs::write(&outside, "outside authority").map_err(|error| error.to_string())?;
-        let rules_path = dir.path().join("workspace/.eclip/learned-rules.md");
+        let rules_path = dir.path().join("workspace/.echo/learned-rules.md");
         let rules_parent = rules_path
             .parent()
             .ok_or_else(|| "rules path has no parent".to_string())?;
@@ -1344,8 +1371,8 @@ mod tests {
         let store_b: Arc<dyn Store> = Arc::new(InMemoryStore::new());
         seed_memory(store_a.clone(), "a", "workspace a").await?;
         seed_memory(store_b.clone(), "b", "workspace b").await?;
-        let rules_a = dir.path().join("a/.eclip/learned-rules.md");
-        let rules_b = dir.path().join("b/.eclip/learned-rules.md");
+        let rules_a = dir.path().join("a/.echo/learned-rules.md");
+        let rules_b = dir.path().join("b/.echo/learned-rules.md");
         let promoter_a = test_promoter(store_a.clone(), rules_a.clone());
         let promoter_b = test_promoter(store_b.clone(), rules_b.clone());
         let proposal_a = only_proposal(&promoter_a).await?;
@@ -1390,12 +1417,77 @@ mod tests {
             .promote_rule(&proposal, &log)
             .await
             .map_err(|error| error.to_string())?;
-        let receipt_text = std::fs::read_to_string(promoter.receipt_path(&receipt.promotion_id))
-            .map_err(|error| error.to_string())?;
+        let stored = promoter
+            .read_receipt(&receipt.promotion_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "receipt disappeared".to_string())?;
+        let receipt_text = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
         assert!(!receipt_text.contains(secret));
         assert!(!receipt_text.contains(&proposal.rule_text));
         assert!(receipt_text.contains(&receipt.source_sha256));
         assert!(receipt_text.contains(&receipt.rule_sha256));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn shared_operations_cannot_recover_another_rules_path_or_wrong_digest()
+    -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path_a = temp.path().join("a/learned-rules.md");
+        let path_b = temp.path().join("b/learned-rules.md");
+        let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+        seed_memory(store.clone(), "rule", "unchanged source").await?;
+        let promoter = test_promoter(store.clone(), path_a.clone());
+        let proposal = only_proposal(&promoter).await?;
+        let log = RecordingChangeLog::default();
+        assert!(
+            test_promoter(store.clone(), path_a.clone())
+                .with_fault(PromotionFault::Prepared)
+                .promote_rule(&proposal, &log)
+                .await
+                .is_err()
+        );
+        let operations = promoter
+            .operations
+            .clone()
+            .ok_or_else(|| "test operation owner missing".to_string())?;
+        let foreign = test_promoter(store.clone(), path_b.clone())
+            .with_promotion_operations(operations.clone());
+        assert!(foreign.reconcile_pending(&log).await.is_err());
+        assert!(!path_a.exists() && !path_b.exists());
+        assert_eq!(log.len(), 0);
+        let row = operations
+            .incomplete(PROMOTION_KIND)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "pending promotion missing".to_string())?;
+        let wrong = Arc::new(echo_agent::evolution::InMemoryMutationOperations::new());
+        wrong
+            .prepare(
+                &row.operation_id,
+                PROMOTION_KIND,
+                &row.target_key,
+                [0; 32],
+                &row.payload,
+            )
+            .map_err(|e| e.to_string())?;
+        assert!(
+            test_promoter(store, path_a.clone())
+                .with_promotion_operations(wrong)
+                .reconcile_pending(&log)
+                .await
+                .is_err()
+        );
+        assert!(!path_a.exists());
+        assert_eq!(log.len(), 0);
+        assert_eq!(
+            promoter
+                .reconcile_pending(&log)
+                .await
+                .map_err(|e| e.to_string())?
+                .len(),
+            1
+        );
         Ok(())
     }
 }

@@ -56,7 +56,8 @@ const FILE_TOOLS: &[&str] = &["read_file", "read_artifact", "apply_patch", "grep
 const DIRECTORY_TOOLS: &[&str] = &["list_dir"];
 const EXECUTION_TOOLS: &[&str] = &["shell"];
 const CODE_EXECUTION_TOOLS: &[&str] = &["run_code"];
-const TASK_TOOLS: &[&str] = &["task_create", "task_update", "task_list", "task_execute"];
+const WORK_ARRANGEMENT_TOOLS: &[&str] = &["todo_update", "todo_list"];
+const RUN_CONTROL_TOOLS: &[&str] = &["check_run_status", "cancel_run"];
 // Background command cells: long-poll primitives for commands started with
 // shell(background=true). They share the foreground shell safety classifier
 // and are not a second task API.
@@ -79,7 +80,8 @@ fn initial_groups() -> &'static [&'static [&'static str]] {
         DIRECTORY_TOOLS,
         EXECUTION_TOOLS,
         CELL_TOOLS,
-        TASK_TOOLS,
+        WORK_ARRANGEMENT_TOOLS,
+        RUN_CONTROL_TOOLS,
         WEB_SEARCH_TOOLS,
         WEB_FETCH_TOOLS,
         REPOSITORY_INSPECTION_TOOLS,
@@ -95,7 +97,8 @@ fn task_run_groups() -> &'static [&'static [&'static str]] {
         EXECUTION_TOOLS,
         CODE_EXECUTION_TOOLS,
         CELL_TOOLS,
-        TASK_TOOLS,
+        WORK_ARRANGEMENT_TOOLS,
+        RUN_CONTROL_TOOLS,
         WEB_SEARCH_TOOLS,
         REPOSITORY_INSPECTION_TOOLS,
     ];
@@ -159,7 +162,8 @@ mod tests {
             DIRECTORY_TOOLS,
             EXECUTION_TOOLS,
             CELL_TOOLS,
-            TASK_TOOLS,
+            WORK_ARRANGEMENT_TOOLS,
+            RUN_CONTROL_TOOLS,
             WEB_SEARCH_TOOLS,
             WEB_FETCH_TOOLS,
             REPOSITORY_INSPECTION_TOOLS,
@@ -185,6 +189,8 @@ mod tests {
             sorted_visible(),
             vec![
                 "apply_patch",
+                "cancel_run",
+                "check_run_status",
                 "diff",
                 "glob",
                 "grep",
@@ -197,10 +203,8 @@ mod tests {
                 "search_memory",
                 "shell",
                 "stop_cell",
-                "task_create",
-                "task_execute",
-                "task_list",
-                "task_update",
+                "todo_list",
+                "todo_update",
                 "tool_search",
                 "wait",
                 "watch_cell",
@@ -259,17 +263,26 @@ mod tests {
         let agent = crate::agent_handle::AgentHandle::new(agent);
         let task_store =
             std::sync::Arc::new(crate::tasks::task_runtime::store::TaskRuntimeStore::new()?);
-        crate::tasks::task_runtime::register_task_tools_on_agent(
-            &agent,
-            task_store,
-            crate::tasks::task_runtime::default_subagent_catalog(),
-        )
-        .await;
+        crate::tasks::task_runtime::register_run_tools_on_agent(&agent, task_store).await;
         let (definitions, registered) = agent
             .read(|agent| (Agent::tool_definitions(agent), agent.tool_names()))
             .await;
         eprintln!("registered built-in tool catalog: {}", registered.len());
 
+        for retired in [
+            "goal_check",
+            "goal_complete",
+            "task_create",
+            "task_update",
+            "task_list",
+            "task_execute",
+            "create_complex_task",
+        ] {
+            assert!(
+                !registered.iter().any(|name| name == retired),
+                "retired graph schema remains discoverable: {retired}"
+            );
+        }
         assert!(registered.contains(&"apply_patch".to_string()));
         assert!(registered.contains(&"view_image".to_string()));
         for superseded in [
@@ -346,13 +359,25 @@ mod tests {
     }
 
     #[test]
-    fn invocation_keeps_the_authoritative_task_graph_tools_visible() {
+    fn invocation_exposes_work_and_run_control_without_graph_tools() {
         let registered = policy_tool_names();
         let visible = initial_visible_tools(&registered);
         let disabled = disabled_tools();
-        for tool in ["task_create", "task_update", "task_list", "task_execute"] {
+        for tool in ["todo_update", "todo_list", "check_run_status", "cancel_run"] {
             assert!(visible.contains(tool));
             assert!(!disabled.contains(tool));
+        }
+        for retired in [
+            "goal_check",
+            "goal_complete",
+            "task_create",
+            "task_update",
+            "task_list",
+            "task_execute",
+            "create_complex_task",
+        ] {
+            assert!(!registered.iter().any(|tool| tool == retired));
+            assert!(!visible.contains(retired));
         }
     }
 

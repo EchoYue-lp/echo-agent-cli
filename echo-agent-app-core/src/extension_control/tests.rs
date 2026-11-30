@@ -14,9 +14,16 @@ mod tests {
             SkillMutationRequest,
         };
 
+        // The mutation audit is a business table on the shared owner; the test
+        // directory supplies an isolated state root, never a JSONL file.
+        let database = crate::state::sqlite::open_global_database_in(echo_agent_dir)
+            .map_err(|error| error.to_string())?;
         let authority =
-            crate::evolution::review_integration::skill_mutation_authority(echo_agent_dir)
-                .map_err(|error| error.to_string())?;
+            crate::evolution::review_integration::skill_mutation_authority_with_database(
+                &database,
+                echo_agent_dir,
+            )
+            .map_err(|e| e.to_string())?;
         let before = authority
             .curator()
             .load_state()
@@ -94,6 +101,18 @@ mod tests {
         workspaces: Vec<crate::workspace::Workspace>,
     }
 
+    impl FanoutFixture {
+        async fn finish(&self) -> Result<(), String> {
+            self.state
+                .shutdown_workspace_runtimes()
+                .await
+                .map_err(|error| error.to_string())?;
+            self.seed_pool.shutdown().await?;
+            self.state.shutdown_command_cells().await?;
+            self.state.session.product_data_io.join_shutdown().await
+        }
+    }
+
     async fn fanout_fixture(workspace_count: usize) -> Result<FanoutFixture, String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let skill_root = temp.path().join("skills");
@@ -125,8 +144,38 @@ mod tests {
         )
         .await
         .map_err(|error| error.to_string())?;
+        let conversation_store =
+            crate::infra::create_conversation_store_in(temp.path().join("global-state"))
+                .map_err(|e| e.to_string())?;
+        let mut state = AppState::from_shared(
+            primary.clone(),
+            None,
+            Arc::new(crate::hitl::HitlDispatcher::new()),
+            Some(conversation_store.clone()),
+            None,
+            Default::default(),
+            mcp,
+            crate::product_data_io::ProductDataIoService::new(),
+        )
+        .map_err(|error| error.to_string())?
+        .with_plugin_runtime(Some(plugin_runtime.clone()));
+        let command_cells =
+            crate::tasks::task_runtime::command_cells::CommandCellRuntimeService::new(
+                Arc::new(echo_agent::sandbox::SandboxManager::local_sandbox()),
+                state.storage.chat_events.clone(),
+                state.session.product_data_io.clone(),
+            )?;
+        state = state
+            .with_command_cell_runtime(command_cells.clone())
+            .map_err(|error| error.to_string())?;
         let seed_pool = Arc::new(
-            crate::agent_pool::AgentPool::new_for_test(primary.clone(), None, None, 8, false).await,
+            crate::agent_pool::AgentPool::new_for_test(primary, None, None, 8, false)
+                .await
+                .with_workspace_fork_services_for_test(
+                    command_cells,
+                    state.session.product_data_io.clone(),
+                )
+                .map_err(|error| error.to_string())?,
         );
         seed_pool
             .update_mcp_config_snapshot(Default::default())
@@ -135,18 +184,7 @@ mod tests {
             .bind_agent_pool(Arc::downgrade(&seed_pool))
             .await
             .map_err(|error| error.to_string())?;
-        let mut state = AppState::from_shared(
-            primary,
-            None,
-            Arc::new(crate::hitl::HitlDispatcher::new()),
-            None,
-            None,
-            Default::default(),
-            mcp,
-            crate::product_data_io::ProductDataIoService::new(),
-        )
-        .map_err(|error| error.to_string())?
-        .with_plugin_runtime(Some(plugin_runtime));
+        seed_pool.apply_conversation_store(conversation_store).await;
         state.set_pool(seed_pool.clone());
         state.skills_hub = Arc::new(tokio::sync::RwLock::new(SkillsHub::with_root(
             skill_root.clone(),
@@ -175,19 +213,6 @@ mod tests {
             );
         }
         state.workspace.registry = registry;
-        state.storage.chat_events = Arc::new(
-            crate::chat_event_log::ChatEventLog::open(
-                temp.path().join("chat-events"),
-                crate::chat_event_log::ChatEventRetention::default(),
-            )
-            .map_err(|error| error.to_string())?,
-        );
-        state.storage.tool_executions = Arc::new(
-            crate::tool_execution::ToolExecutionRepository::open(
-                temp.path().join("tool-executions"),
-            )
-            .map_err(|error| error.to_string())?,
-        );
         let state = Arc::new(state);
         for workspace in &workspaces {
             state
@@ -209,6 +234,7 @@ mod tests {
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
+        state.shutdown_command_cells().await?;
         state.session.product_data_io.begin_shutdown()?;
         let product_data_io = state.session.product_data_io.clone();
         let shutdown = tokio::spawn(async move { product_data_io.join_shutdown().await });
@@ -397,6 +423,7 @@ mod tests {
             matches.first().map(|item| item.source.as_str()),
             Some("skill:scoped-test-b")
         );
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -462,6 +489,7 @@ mod tests {
                 Some(source)
             );
         }
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -505,6 +533,7 @@ mod tests {
             matches.first().map(|item| item.source.as_str()),
             Some("skill:scoped-test-b")
         );
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -519,7 +548,7 @@ mod tests {
     #[tokio::test]
     async fn curated_skill_artifact_and_lifecycle_commit_are_idempotent() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_agent_dir = temp.path().join(".eclip");
+        let echo_agent_dir = temp.path().join(".echo");
         let draft_path = echo_agent_dir.join("skills/_drafts/curated-fixture/SKILL.md");
         let draft_parent = draft_path
             .parent()
@@ -554,7 +583,7 @@ mod tests {
     #[tokio::test]
     async fn caller_drop_does_not_cancel_curated_skill_promotion() -> Result<(), String> {
         let fixture = fanout_fixture(0).await?;
-        let echo_agent_dir = fixture.temp.path().join("curated-workspace/.eclip");
+        let echo_agent_dir = fixture.temp.path().join("curated-workspace/.echo");
         let draft_path = echo_agent_dir.join("skills/_drafts/curated-drop/SKILL.md");
         let draft_parent = draft_path
             .parent()
@@ -567,13 +596,23 @@ mod tests {
         .map_err(|error| error.to_string())?;
         seed_curated_draft(&echo_agent_dir, "curated-drop", &draft_path).await?;
         let curator = crate::evolution::workspace_curator(&echo_agent_dir);
-        let store = Arc::new(echo_agent::memory::InMemoryStore::new())
-            as Arc<dyn echo_agent::memory::Store>;
+        let database = crate::state::sqlite::open_global_database_in(&echo_agent_dir)
+            .map_err(|e| e.to_string())?;
+        let scope = crate::state::business_schema::business_scope_id(&database);
+        let store = Arc::new(
+            echo_agent::memory::SqliteMemoryKv::new(database.clone(), scope.clone())
+                .map_err(|e| e.to_string())?,
+        ) as Arc<dyn echo_agent::memory::Store>;
+        let evolution = Arc::new(
+            crate::evolution::sqlite_ops::EvolutionStore::new(database, scope)
+                .map_err(|e| e.to_string())?,
+        );
         let integration = crate::evolution::ReviewIntegration::new(
             echo_agent::evolution::ReviewConfig::default(),
             echo_agent_dir,
             store,
-        );
+        )
+        .with_evolution_store(evolution);
         let generation = integration
             .lease_generation()
             .map_err(|error| error.to_string())?;
@@ -598,6 +637,7 @@ mod tests {
         release_tx
             .send(())
             .map_err(|_| "curated promotion barrier owner was dropped".to_string())?;
+        fixture.state.shutdown_command_cells().await?;
         fixture
             .state
             .extension_control
@@ -619,6 +659,7 @@ mod tests {
         assert!(
             skill_source_present(&primary, "curated-drop", "eko:curated-skill:curated-drop").await
         );
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -725,7 +766,7 @@ mod tests {
             .state
             .delete_workspace_owned(&workspace.id)
             .await
-            .map_err(|error| format!("delete workspace before ABA: {error}"))?;
+            .map_err(|error|format!("delete workspace before ABA: {error}; retired owner counts: host={}, pool={}, agent={}, review={}, memory={}",retired_host.strong_count(),retired_pool.as_ref().map_or(0,std::sync::Weak::strong_count),retired_agent.strong_count(),retired_review.strong_count(),retired_memory.strong_count()))?;
         if let Some(old_manager) = retired_memory.upgrade() {
             let projection = if let Some(review) = retired_review.upgrade() {
                 Some(review.settle_hot_memory_projection().await)
@@ -821,6 +862,7 @@ mod tests {
             current_server.error.as_deref(),
             Some("new-generation-health")
         );
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -951,6 +993,7 @@ mod tests {
                 .read(|agent| agent.has_skill("fanout-skill"))
                 .await
         );
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -969,6 +1012,7 @@ mod tests {
         assert_eq!(receipt.status, SkillSettlementStatus::Settled);
         let config = EnabledSkillsConfig::load(&config_path).map_err(|error| error.to_string())?;
         assert!(config.is_enabled("fanout-skill"));
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -994,6 +1038,7 @@ mod tests {
                 .iter()
                 .any(|name| name == "fanout-skill")
         }));
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -1017,6 +1062,7 @@ mod tests {
             .find(|entry| entry.catalog.name == "fanout-skill")
             .ok_or_else(|| "fanout-skill was absent from Extension projection".to_string())?;
         assert!(projected.loaded);
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -1091,6 +1137,7 @@ mod tests {
             !skill_projection_present(&fixture.state.connection.primary_agent(), "fanout-skill")
                 .await
         );
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -1143,6 +1190,7 @@ mod tests {
                 .read(|agent| agent.has_skill("alpha") && agent.has_skill("beta"))
                 .await
         );
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -1202,6 +1250,7 @@ mod tests {
 
         assert!(authority.generation_for_test().await > authority_before);
         assert!(follower.generation_for_test().await > follower_before);
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -1253,6 +1302,7 @@ mod tests {
                 .ok_or_else(|| format!("{} pool MCP snapshot missing", target.scope()))?;
             assert!(pool_snapshot.mcp_servers.contains_key("caller-drop-mcp"));
         }
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -1264,7 +1314,7 @@ mod tests {
             .current_extension_control()
             .await
             .map_err(|error| error.to_string())?;
-        let hook_dir = control.project_root().join(".eclip");
+        let hook_dir = control.project_root().join(".echo");
         std::fs::create_dir_all(&hook_dir).map_err(|error| error.to_string())?;
         std::fs::write(
             hook_dir.join("hooks.yaml"),
@@ -1297,6 +1347,7 @@ mod tests {
                 .iter()
                 .any(|(source, rules)| source == "user_config" && *rules > 0)
         );
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -1343,6 +1394,7 @@ mod tests {
                 .await
             );
         }
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -1384,6 +1436,7 @@ mod tests {
         cli.await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -1428,6 +1481,7 @@ mod tests {
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -1471,6 +1525,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         assert_eq!(snapshot.authority_scope, expected);
         let _eviction = evict.await.map_err(|error| error.to_string())?;
+        fixture.finish().await?;
         Ok(())
     }
 
@@ -1524,6 +1579,7 @@ mod tests {
             assert_eq!(target.status, PluginTargetSettlementStatus::Settled);
             assert!(target.diagnostics.is_empty());
         }
+        fixture.finish().await?;
         Ok(())
     }
 }

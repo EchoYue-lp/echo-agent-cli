@@ -1,13 +1,6 @@
-// File-backed canonical store for the TaskRuntime.
-//
-// The file system (`events.jsonl` plus deterministic `plan.json` and
-// `run-state.json` projections) is the source of truth for task/plan data and
-// runtime usage. Conversation-replay events remain in memory. No SQLite
-// dependency.
-//
-// Every state mutation appends a [`RuntimeTaskEvent`] to `events.jsonl` and
-// refreshes only the affected projection through the shared checkpoint-aware
-// event fold.
+// Canonical TaskRuntime owner over current SQLite business rows. Necessary
+// event history is written with the same transaction and never rebuilds current
+// state. The retired file adapter is compiled only for isolated mechanism tests.
 
 use std::path::PathBuf;
 
@@ -26,10 +19,6 @@ use super::types::*;
 pub enum StoreError {
     #[error("run not found: {0}")]
     RunNotFound(String),
-    #[error("plan not found for run: {0}")]
-    PlanNotFound(String),
-    #[error("task not found: {0}")]
-    TaskNotFound(String),
     #[error("illegal transition {from} -> {to} for run {run_id}")]
     IllegalTransition {
         run_id: String,
@@ -42,18 +31,12 @@ pub enum StoreError {
         "task runtime workspace transition admission is busy ({active_operations} active operations)"
     )]
     WorkspaceTransitionBusy { active_operations: usize },
+    #[error(transparent)]
+    React(#[from] echo_agent::error::ReactError),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("invalid plan: {0}")]
     InvalidPlan(String),
-    #[error("runtime task mutation: {0}")]
-    RuntimeTaskMutation(#[from] echo_agent::tasks::RuntimeTaskMutationError),
-    #[error("plan revision conflict for run {run_id}: expected {expected}, current {current}")]
-    PlanConflict {
-        run_id: String,
-        expected: u64,
-        current: u64,
-    },
     #[error("goal revision conflict for run {run_id}: expected {expected}, current {current}")]
     GoalConflict {
         run_id: String,
@@ -64,15 +47,6 @@ pub enum StoreError {
     GoalUpdateRejected { run_id: String, reason: String },
     #[error("requirement skip rejected for run {run_id}: {reason}")]
     RequirementSkipRejected { run_id: String, reason: String },
-    #[error(
-        "plan revision {plan_revision} for run {run_id} is bound to goal revision {plan_goal_revision}, current goal revision is {run_goal_revision}"
-    )]
-    PlanGoalMismatch {
-        run_id: String,
-        plan_revision: u64,
-        plan_goal_revision: u64,
-        run_goal_revision: u64,
-    },
     #[error("file shadow: {0}")]
     Shadow(#[from] super::file_shadow::ShadowError),
     #[error("run {run_id} has unresolved recovery barriers: {details}")]
@@ -118,31 +92,12 @@ impl RuntimeEventQuery {
     }
 }
 
-/// One exact Subagent attempt plus the event metadata required by bounded
-/// Agent-control projections. The `run` fields are reconstructed without
-/// dropping usage or terminal result data.
-#[derive(Debug, Clone)]
-pub struct SubagentRunSnapshot {
-    pub run: SubagentRun,
-    pub plan_revision: Option<u64>,
-    pub latest_event: RuntimeTaskEvent,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectionCommitReceipt {
     Durable { seq: i64 },
     CommittedProjectionDegraded { seq: i64, detail: String },
 }
 
-/// Canonical result of preparing a user-requested task retry while one
-/// TaskRuntime generation is pinned by the accepted driver registration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskRetryPreparation {
-    Acceptance { next_attempt: u32 },
-    Recovery,
-}
-
-/// Result of the event-sourced start-if-idle continuation claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunTurnClaimOutcome {
     Started(RunTurnSummary),
@@ -183,8 +138,6 @@ pub enum BootAutoResumeBlocker {
     LauncherUnavailable,
     InteractiveOwnerUnavailable,
     WorkspaceMismatch,
-    PlanUnavailable,
-    GoalPlanMismatch,
     TokenBudgetExhausted,
     TimeBudgetExhausted,
     ActiveRunTurn,
@@ -203,8 +156,6 @@ impl BootAutoResumeBlocker {
             Self::LauncherUnavailable => "launcher_unavailable",
             Self::InteractiveOwnerUnavailable => "interactive_owner_unavailable",
             Self::WorkspaceMismatch => "workspace_mismatch",
-            Self::PlanUnavailable => "plan_unavailable",
-            Self::GoalPlanMismatch => "goal_plan_mismatch",
             Self::TokenBudgetExhausted => "token_budget_exhausted",
             Self::TimeBudgetExhausted => "time_budget_exhausted",
             Self::ActiveRunTurn => "active_run_turn",
@@ -230,14 +181,6 @@ pub enum BootAutoResumeOutcome {
     Blocked(Vec<BootAutoResumeBlocker>),
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct InitialRunTriggerMetadata {
-    pub source: String,
-    pub kind: String,
-    pub prompt: String,
-    pub priority: u8,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn new_pending_run(
     run_id: &str,
@@ -261,193 +204,12 @@ fn new_pending_run(
         goal: goal.to_string(),
         goal_revision: 1,
         goal_sha256: task_goal_sha256(goal),
-        plan_id: None,
         route: route.to_string(),
         attended_mode,
         attachments: Vec::new(),
         created_at: now,
         updated_at: now,
     }
-}
-
-struct PreparedRevisionCommit {
-    next: echo_agent::tasks::RevisionedTaskGraph,
-    plan: PlanRevision,
-    payload: serde_json::Value,
-}
-
-fn prepare_revisioned_graph_commit(
-    run_id: &str,
-    run: &TaskRun,
-    current: Option<&echo_agent::tasks::RevisionedTaskGraph>,
-    commit: echo_agent::tasks::TaskGraphCommit,
-) -> Result<PreparedRevisionCommit, StoreError> {
-    let echo_agent::tasks::TaskGraphCommit {
-        expected_revision,
-        expected_executions,
-        mut next,
-        reason,
-        effects,
-    } = commit;
-    let current_revision = current.map(|graph| graph.snapshot.revision);
-    if current_revision != expected_revision {
-        return Err(StoreError::PlanConflict {
-            run_id: run_id.to_string(),
-            expected: expected_revision.unwrap_or_default(),
-            current: current_revision.unwrap_or_default(),
-        });
-    }
-    if let Some(expected_executions) = expected_executions {
-        let current_executions = current
-            .map(|graph| {
-                graph
-                    .snapshot
-                    .tasks
-                    .iter()
-                    .map(|task| (task.spec.id.clone(), task.execution.clone()))
-                    .collect::<std::collections::BTreeMap<_, _>>()
-            })
-            .unwrap_or_default();
-        if current_executions != expected_executions {
-            return Err(StoreError::PlanConflict {
-                run_id: run_id.to_string(),
-                expected: expected_revision.unwrap_or_default(),
-                current: current_revision.unwrap_or_default(),
-            });
-        }
-    }
-    let next_revision = expected_revision
-        .unwrap_or_default()
-        .checked_add(1)
-        .ok_or_else(|| StoreError::InvalidPlan("plan revision overflow".to_string()))?;
-    if next.snapshot.revision != next_revision {
-        return Err(StoreError::InvalidPlan(format!(
-            "invalid next plan revision: expected {next_revision}, got {}",
-            next.snapshot.revision
-        )));
-    }
-    let previous_task_ids = current
-        .map(|graph| {
-            graph
-                .snapshot
-                .tasks
-                .iter()
-                .map(|task| task.spec.id.as_str())
-                .collect::<std::collections::HashSet<_>>()
-        })
-        .unwrap_or_default();
-    let plan_metadata: EkoPlanMetadata = serde_json::from_value(next.context.metadata.clone())?;
-    if plan_metadata.domain_binding != run.domain_binding {
-        return Err(StoreError::InvalidPlan(
-            "TaskPlan cannot change its TaskRun domain binding".to_string(),
-        ));
-    }
-    if next.context.goal != run.goal {
-        return Err(StoreError::GoalUpdateRejected {
-            run_id: run_id.to_string(),
-            reason: "TaskPlan cannot modify the authoritative TaskRun Goal".to_string(),
-        });
-    }
-    if let Some(current) = current {
-        let current_metadata: EkoPlanMetadata =
-            serde_json::from_value(current.context.metadata.clone())?;
-        if plan_metadata.goal_revision != current_metadata.goal_revision
-            || plan_metadata.goal_sha256 != current_metadata.goal_sha256
-        {
-            return Err(StoreError::GoalUpdateRejected {
-                run_id: run_id.to_string(),
-                reason: "TaskPlan Goal binding can only advance through update_run_goal"
-                    .to_string(),
-            });
-        }
-    } else if plan_metadata.goal_revision != run.goal_revision
-        || plan_metadata.goal_sha256 != run.goal_sha256
-    {
-        return Err(StoreError::GoalUpdateRejected {
-            run_id: run_id.to_string(),
-            reason: "initial TaskPlan Goal binding does not match TaskRun".to_string(),
-        });
-    }
-    if effects.reordered {
-        for (position, task) in next.snapshot.tasks.iter_mut().enumerate() {
-            let mut extension: EkoTaskExtension =
-                task.spec.extension_as().map_err(StoreError::InvalidPlan)?;
-            extension.sort_order = i64::try_from(position).unwrap_or(i64::MAX);
-            task.spec = task
-                .spec
-                .clone()
-                .with_extension(extension)
-                .map_err(|error| {
-                    StoreError::InvalidPlan(format!("task extension update failed: {error}"))
-                })?;
-        }
-    }
-    let mut specifications = Vec::with_capacity(next.snapshot.tasks.len());
-    for task in &next.snapshot.tasks {
-        if task.spec.id != task.execution.task_id {
-            return Err(StoreError::InvalidPlan(format!(
-                "task spec id '{}' does not match execution id '{}'",
-                task.spec.id, task.execution.task_id
-            )));
-        }
-        let specification =
-            EkoTaskSpec::try_from(task.spec.clone()).map_err(StoreError::InvalidPlan)?;
-        if specification.domain_binding != run.domain_binding {
-            return Err(StoreError::InvalidPlan(format!(
-                "task '{}' changed its TaskRun domain binding",
-                specification.id
-            )));
-        }
-        specifications.push(specification);
-    }
-    if expected_revision.is_none()
-        && next.snapshot.tasks.iter().any(|task| {
-            task.execution.status != echo_agent::tasks::TaskStatus::Pending
-                || task.execution.retry_count != 0
-                || task.execution.failure_fingerprint.is_some()
-                || task.execution.claim.is_some()
-        })
-    {
-        return Err(StoreError::InvalidPlan(
-            "initial plan tasks must have pending execution state".to_string(),
-        ));
-    }
-    let plan = PlanRevision {
-        plan_id: plan_metadata.plan_id,
-        run_id: run_id.to_string(),
-        revision: next.snapshot.revision,
-        domain_profile: plan_metadata.domain_profile,
-        domain_binding: run.domain_binding.clone(),
-        goal_revision: run.goal_revision,
-        goal_sha256: run.goal_sha256.clone(),
-        assumptions: next.context.assumptions.clone(),
-        risks: next.context.risks.clone(),
-        execution_mode: match next.context.execution_mode {
-            echo_agent::tasks::TaskGraphExecutionMode::Sequential => ExecutionMode::Sequential,
-            echo_agent::tasks::TaskGraphExecutionMode::Parallel => ExecutionMode::Parallel,
-        },
-        tasks: specifications,
-    };
-    let created_task_ids = plan
-        .tasks
-        .iter()
-        .filter(|task| !previous_task_ids.contains(task.id.as_str()))
-        .map(|task| task.id.clone())
-        .collect::<Vec<_>>();
-    let payload = serde_json::json!({
-        "base_revision": expected_revision.unwrap_or_default(),
-        "reason": reason,
-        "skipped_task_ids": effects.skipped_task_ids,
-        "reset_task_ids": effects.reset_task_ids,
-        "created_task_ids": created_task_ids,
-        "plan": &plan,
-        "executions": next.snapshot.tasks.iter().map(|task| &task.execution).collect::<Vec<_>>(),
-    });
-    Ok(PreparedRevisionCommit {
-        next,
-        plan,
-        payload,
-    })
 }
 
 /// Bounded control-plane facts produced by one finite primary-Agent turn.
@@ -483,7 +245,7 @@ fn stable_provider_retry_delay_millis(
     sample % ceiling + 1
 }
 
-fn is_run_progress_event(event: &RuntimeTaskEvent) -> bool {
+pub(crate) fn is_run_progress_event(event: &RuntimeTaskEvent) -> bool {
     // Original-owner admission/completion/ack facts are lifecycle bookkeeping,
     // not task progress. Counting them resets every no-progress turn budget.
     // Ordinary task recovery continues to advance the same business frontier.
@@ -496,29 +258,18 @@ fn is_run_progress_event(event: &RuntimeTaskEvent) -> bool {
     }
     matches!(
         event.event_type,
-        RuntimeEventKind::PlanRevisionCommitted
-            | RuntimeEventKind::TaskStarted
-            | RuntimeEventKind::TaskCompleted
-            | RuntimeEventKind::TaskFailed
-            | RuntimeEventKind::TaskCancelled
-            | RuntimeEventKind::TaskTimedOut
-            | RuntimeEventKind::TaskSkipped
-            | RuntimeEventKind::TaskBlocked
-            | RuntimeEventKind::TaskStatusChanged
+        RuntimeEventKind::RunGoalUpdated
+            | RuntimeEventKind::GoalEvidenceRecorded
+            | RuntimeEventKind::GoalRequirementRecorded
+            | RuntimeEventKind::ToolCompleted
             | RuntimeEventKind::ArtifactProduced
-            | RuntimeEventKind::MergeStarted
-            | RuntimeEventKind::MergeCompleted
-            | RuntimeEventKind::MergeFailed
             | RuntimeEventKind::ReviewPassed
-            | RuntimeEventKind::ReviewNeedsFix
-            | RuntimeEventKind::ReviewBlocked
-            | RuntimeEventKind::RecoveryBlocked
-            | RuntimeEventKind::RecoveryResolved
-            | RuntimeEventKind::BackgroundCellStarted
             | RuntimeEventKind::BackgroundCellFinished
+            | RuntimeEventKind::SubagentReleased
     )
 }
 
+#[cfg(test)]
 fn run_progress_fingerprint(events: &[RuntimeTaskEvent]) -> String {
     events
         .iter()
@@ -528,6 +279,7 @@ fn run_progress_fingerprint(events: &[RuntimeTaskEvent]) -> String {
         .unwrap_or_else(|| "no-task-progress".to_string())
 }
 
+#[cfg(test)]
 fn run_turn_made_progress(events: &[RuntimeTaskEvent], turn_id: &str) -> bool {
     let Some(start_seq) = events.iter().rev().find_map(|event| {
         (event.event_type == RuntimeEventKind::RunTurnStarted
@@ -558,4 +310,35 @@ fn blocker_fingerprint(error_fingerprint: Option<&str>, progress_fingerprint: &s
             format!("error:{}", bounded.to_ascii_lowercase())
         })
         .unwrap_or_else(|| format!("stalled:{progress_fingerprint}"))
+}
+
+/// 原主Agent producer的不可变坐标见证，不保存运行状态或工具结果。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativePrimaryBinding {
+    id: String,
+    turn_id: String,
+    conversation_id: String,
+    message_id: Option<String>,
+    execution_id: Option<String>,
+    process_epoch: String,
+}
+impl super::work_arrangement::CurrentWorkValue for NativePrimaryBinding {
+    fn record_id(&self) -> &str {
+        &self.id
+    }
+    fn status(&self) -> &str {
+        "bound"
+    }
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.id.is_empty() && !self.turn_id.is_empty() && !self.conversation_id.is_empty(),
+            "native primary binding identity is incomplete"
+        );
+        uuid::Uuid::parse_str(&self.process_epoch)?;
+        Ok(())
+    }
+}
+fn native_primary_binding_id(turn_id: &str) -> String {
+    hex::encode(Sha256::digest(turn_id.as_bytes()))
 }

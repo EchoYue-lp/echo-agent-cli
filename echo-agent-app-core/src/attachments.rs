@@ -89,9 +89,9 @@ type Result<T> = std::result::Result<T, AttachmentError>;
 
 /// Resolve the uploads directory for the active workspace.
 ///
-/// Prefers `{workspace_root}/.eclip/uploads/` (per-workspace isolation). When no
+/// Prefers `{workspace_root}/.echo/uploads/` (per-workspace isolation). When no
 /// workspace is active (first-turn, global chats), falls back to the global
-/// `~/.eclip/uploads/`.
+/// `~/.echo/uploads/`.
 pub fn resolve_uploads_dir(workspace_root: Option<&Path>) -> PathBuf {
     if let Some(root) = workspace_root {
         crate::workspace::layout::WorkspaceLayout::uploads(root)
@@ -457,7 +457,7 @@ fn validated_staged_path(path: &Path) -> std::result::Result<Option<PathBuf>, St
     let owner = parent.parent();
     let owned_namespace = parent.file_name().and_then(|name| name.to_str()) == Some("uploads")
         && owner.is_some_and(|owner| {
-            owner.file_name().and_then(|name| name.to_str()) == Some(".eclip")
+            owner.file_name().and_then(|name| name.to_str()) == Some(".echo")
                 || owner == crate::data_root::user_data_dir()
         });
     let owned_name = path
@@ -1057,10 +1057,10 @@ mod tests {
     #[test]
     fn staged_retirement_restores_prior_items_and_can_retry() -> std::result::Result<(), String> {
         let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let uploads = temporary.path().join(".eclip/uploads");
+        let uploads = temporary.path().join(".echo/uploads");
         let scoped = temporary
             .path()
-            .join(".eclip/artifacts/user-input/conversation/turn");
+            .join(".echo/artifacts/user-input/conversation/turn");
         std::fs::create_dir_all(&uploads).map_err(|error| error.to_string())?;
         std::fs::create_dir_all(&scoped).map_err(|error| error.to_string())?;
         let first_staged = uploads.join(format!("{}_first.txt", uuid::Uuid::new_v4()));
@@ -1111,7 +1111,7 @@ mod tests {
     #[test]
     fn discard_only_removes_owned_flat_staging_files() -> std::result::Result<(), String> {
         let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let uploads = temporary.path().join(".eclip/uploads");
+        let uploads = temporary.path().join(".echo/uploads");
         std::fs::create_dir_all(&uploads).map_err(|error| error.to_string())?;
         let staged = uploads.join(format!("{}_selected.txt", uuid::Uuid::new_v4()));
         let arbitrary = uploads.join("notes.txt");

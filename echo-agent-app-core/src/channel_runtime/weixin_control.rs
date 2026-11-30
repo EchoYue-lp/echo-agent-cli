@@ -331,7 +331,17 @@ impl AppChannelMessageHandler {
         let Some(root) = receipt.turn_id.as_ref() else {
             return Ok(());
         };
-        let log = self.app_state.storage.chat_events.clone();
+        let (_publication, original) = self
+            .app_state
+            .channel_control_for_generation(
+                &receipt.identity.address.workspace_id,
+                &binding.workspace_generation,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let runtime = original.runtime().clone();
+        drop(_publication);
+        let log = runtime.chat_events();
         let identity = receipt.identity.clone();
         let owner_root = root.clone();
         let owns_output = tokio::task::spawn_blocking(move || {
@@ -358,12 +368,13 @@ impl AppChannelMessageHandler {
                 &binding.workspace_generation,
             ));
         let (publication, control) = control.await.map_err(|error| error.to_string())?;
-        let workspace_io = control.runtime().workspace_io_receipt();
+        let _control = control;
+        let workspace_io = runtime.workspace_io_receipt();
         drop(publication);
         let scope = delivery::DeliveryScope {
             origin: Arc::new(std::sync::OnceLock::new()),
             workspace_io,
-            log: self.app_state.storage.chat_events.clone(),
+            log: runtime.chat_events(),
             workspace: receipt.identity.address.workspace_id.clone(),
             conversation: receipt.identity.address.conversation_id.clone(),
             root: root.clone(),
@@ -483,7 +494,7 @@ impl AppChannelMessageHandler {
                     "weixin".into(),
                     template.to.clone(),
                     template.chat_type,
-                    self.app_state.storage.tool_executions.clone(),
+                    _control.runtime().tool_executions(),
                     Some(cancel.clone()),
                 )
                 .await,
@@ -507,7 +518,7 @@ impl AppChannelMessageHandler {
             template,
             client_id_prefix: format!("eko-input:{}", receipt.identity.input_id),
         };
-        let tools = self.app_state.storage.tool_executions.clone();
+        let tools = _control.runtime().tool_executions();
         self.session_coordinator
             .input_pump_tasks
             .lock()
@@ -564,16 +575,28 @@ impl AppChannelMessageHandler {
             let conv = Self::conversation_id("weixin", msg.conversation_id(), &msg.sender_id);
             // Provider identity is resolved before any workspace-specific setup.
             // This full original query is not the GUI focus or the stream cache.
-            let (inventory, inventory_complete) = self
-                .app_state
-                .storage
-                .chat_events
-                .channel_input_bindings()
-                .await
-                .map_err(|error| fail(error.to_string()))?;
+            let (saved, inventory_complete) = super::channel_provider_input(
+                &self.app_state,
+                &self.captured_runtime(),
+                &conv,
+                account_id,
+                generation,
+                &target.peer,
+                &msg.message_id,
+            )
+            .await
+            .map_err(fail)?;
+            let (inventory, recovery_complete) =
+                super::channel_input_inventory(&self.app_state, &self.captured_runtime(), true)
+                    .await
+                    .map_err(fail)?;
+            let inventory = inventory
+                .into_iter()
+                .map(|(_, input)| input)
+                .collect::<Vec<_>>();
             // A new input may wake earlier unattempted replies through their original
             // recovery route. Never replay business work or an Unknown network attempt.
-            if inventory_complete {
+            if recovery_complete {
                 for input in &inventory {
                     let Some(original) = input.payload.channel_binding.as_ref() else {
                         continue;
@@ -609,28 +632,6 @@ impl AppChannelMessageHandler {
                     }
                 }
             }
-            let saved = inventory
-                .into_iter()
-                .filter(|input| {
-                    input
-                        .payload
-                        .channel_binding
-                        .as_ref()
-                        .is_some_and(|binding| {
-                            binding.channel_id == "weixin"
-                                && &binding.account_id == account_id
-                                && &binding.credential_generation == generation
-                                && binding.peer_id == target.peer
-                                && binding.provider_message_id == msg.message_id
-                        })
-                })
-                .collect::<Vec<_>>();
-            if saved.len() > 1 {
-                return Err(fail(
-                    "provider message has ambiguous original input identities".to_string(),
-                ));
-            }
-            let saved = saved.into_iter().next();
             if saved.is_none() && !inventory_complete {
                 return Err(fail(
                     "original provider history discovery is incomplete".to_string(),
@@ -673,6 +674,7 @@ impl AppChannelMessageHandler {
                     self.bound_workspace_generation.as_deref().ok_or_else(|| {
                         fail("default Weixin workspace generation unavailable".to_string())
                     })?;
+                let mut selected_generation = original_generation.to_string();
                 control
                     .validate_generation(original_generation)
                     .map_err(|error| fail(error.to_string()))?;
@@ -685,6 +687,26 @@ impl AppChannelMessageHandler {
                             continuation_enabled,
                             runtime,
                         }) => {
+                            let (scopes, complete) = super::channel_input_scopes(
+                                &self.app_state,
+                                &self.captured_runtime(),
+                            )
+                            .await
+                            .map_err(fail)?;
+                            if !complete {
+                                return Err(fail(
+                                    "original TaskRun scope discovery is incomplete".into(),
+                                ));
+                            }
+                            selected_generation = scopes
+                                .into_iter()
+                                .find(|scope| {
+                                    scope.workspace_id == runtime.execution_scope().workspace_id()
+                                })
+                                .ok_or_else(|| {
+                                    fail("original TaskRun storage scope unavailable".into())
+                                })?
+                                .workspace_generation;
                             address.workspace_id =
                                 runtime.execution_scope().workspace_id().to_string();
                             if expected.workspace_id != address.workspace_id
@@ -710,7 +732,7 @@ impl AppChannelMessageHandler {
                     .await
                     .map_err(|error| fail(error.to_string()))?;
                 control
-                    .validate_generation(original_generation)
+                    .validate_generation(&selected_generation)
                     .map_err(|error| fail(error.to_string()))?;
                 let context = delivery
                     .capture_message_context(msg.reply_target(), &msg.message_id)
@@ -773,8 +795,7 @@ impl AppChannelMessageHandler {
                 .input_pump
                 .begin_reply_admission()
                 .map_err(|error| fail(error.to_string()))?;
-            let submitted = self
-                .app_state
+            let submitted = runtime
                 .conversation_inputs()
                 .submit_channel(
                     address.clone(),
@@ -810,19 +831,16 @@ impl AppChannelMessageHandler {
                 return Ok(());
             }
             if saved.is_some()
-                && let Err(error) = self
-                    .app_state
-                    .storage
-                    .chat_events
+                && let Err(error) = runtime
+                    .chat_events()
                     .prove_unclaimed_channel_input(submitted.identity.clone())
                     .await
             {
                 // Preserve attempted/effect/send uncertainty. Never convert it
                 // into cancellation or a fresh chat to make recovery look green.
                 if submitted.blocks_replay() || submitted.is_dispatchable() {
-                    self.app_state
-                        .storage
-                        .chat_events
+                    runtime
+                        .chat_events()
                         .mark_channel_input_uncertain_checked(
                             submitted.identity.clone(),
                             Some(submitted.queue_revision),
@@ -975,33 +993,33 @@ impl AppChannelMessageHandler {
             receipt.publish(ChannelIngressDisposition::TerminalRejected);
             return Ok(());
         }
-        if let Some((account, generation)) = self.weixin_identity.as_ref() {
-            let target = echo_agent::channels::weixin::decode_target(msg.reply_target())?;
-            let (inputs, _) = self
-                .app_state
-                .storage
-                .chat_events
-                .channel_input_bindings()
-                .await
-                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
-            if inputs.iter().any(|input| {
-                input
-                    .payload
-                    .channel_binding
-                    .as_ref()
-                    .is_some_and(|binding| {
-                        &binding.account_id == account
-                            && &binding.credential_generation == generation
-                            && binding.peer_id == target.peer
-                            && binding.provider_message_id == msg.message_id
-                    })
-            }) {
-                return self.admit_weixin_data(msg, service, receipt).await;
-            }
-        }
         let token = msg.text.split_whitespace().next().unwrap_or_default();
         if !token.starts_with('/') || token == "/steer" || is_resume_control(&msg.text) {
             return self.admit_weixin_data(msg, service, receipt).await;
+        }
+        if let Some((account, generation)) = self.weixin_identity.as_ref() {
+            let target = echo_agent::channels::weixin::decode_target(msg.reply_target())?;
+            let conversation =
+                Self::conversation_id("weixin", msg.conversation_id(), &msg.sender_id);
+            let (saved, complete) = super::channel_provider_input(
+                &self.app_state,
+                &self.captured_runtime(),
+                &conversation,
+                account,
+                generation,
+                &target.peer,
+                &msg.message_id,
+            )
+            .await
+            .map_err(echo_agent::error::ReactError::Other)?;
+            if saved.is_some() {
+                return self.admit_weixin_data(msg, service, receipt).await;
+            }
+            if !complete {
+                return Err(echo_agent::error::ReactError::Other(
+                    "original provider history discovery is incomplete".into(),
+                ));
+            }
         }
         let generation = self
             .weixin_identity
@@ -1056,10 +1074,8 @@ impl AppChannelMessageHandler {
         } else {
             None
         };
-        let admission = self
-            .app_state
-            .storage
-            .chat_events
+        let admission = runtime
+            .chat_events()
             .claim_weixin_control(
                 runtime.execution_scope().workspace_id(),
                 &conversation,

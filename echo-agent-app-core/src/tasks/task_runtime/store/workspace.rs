@@ -10,17 +10,6 @@ pub struct TaskRuntimeStore {
     /// Only the new-run default is shared with config; existing run bindings
     /// are immutable values in the original RunCreated journal.
     subagent_depth_defaults: std::sync::Arc<crate::subagent_policy::SubagentDepthDefaults>,
-    /// Per-task cancellation tokens (in-memory runtime state, not persisted).
-    /// Key = `"{run_id}::{task_id}"`. `execute_task` registers a token when a
-    /// task starts and removes it on completion; runtime control actions use
-    /// the token to stop that Subagent promptly.
-    task_cancel_tokens:
-        std::sync::Mutex<std::collections::HashMap<String, echo_agent::agent::CancellationToken>>,
-    /// Exact execution-to-framework routing only. Durable commands and their
-    /// outcomes remain in events.jsonl; no message is stored in this map.
-    pub(super) active_subagent_controls: std::sync::Mutex<
-        std::collections::HashMap<String, super::subagent_control::ActiveSubagentControlTarget>,
-    >,
     /// Active TaskRun driver tokens. Every entry point registers here so pause
     /// and cancel target the real executor instead of a surface-local map.
     run_cancel_tokens: std::sync::Mutex<
@@ -44,12 +33,6 @@ pub struct TaskRuntimeStore {
         std::sync::OnceLock<std::sync::Arc<super::continuation::TaskContinuationRuntime>>,
     pub(super) boot_reconciler:
         std::sync::OnceLock<std::sync::Arc<super::boot_reconciler::TaskRunBootReconciler>>,
-    /// Process routing adapter for optional cross-workspace PlanTask targets.
-    /// The adapter owns no task state and is intentionally absent in tests or
-    /// embedding applications that only execute local tasks.
-    execution_target_resolver: std::sync::RwLock<
-        Option<std::sync::Arc<dyn super::execution_target::TaskExecutionTargetResolver>>,
-    >,
     command_cell_runtime:
         std::sync::RwLock<Option<std::sync::Weak<super::command_cells::CommandCellRuntimeService>>>,
     command_cell_owner_id: uuid::Uuid,
@@ -67,6 +50,8 @@ pub struct TaskRuntimeStore {
     #[cfg(test)]
     fail_next_recovery_commit: std::sync::atomic::AtomicBool,
     #[cfg(test)]
+    fail_next_input_acceptance_commit: std::sync::Mutex<std::collections::HashSet<String>>,
+    #[cfg(test)]
     fail_next_recovery_projection: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     fail_next_cell_started: std::sync::atomic::AtomicBool,
@@ -76,12 +61,20 @@ pub struct TaskRuntimeStore {
     fail_next_runtime_mutation_projection: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     fail_cell_terminal_remaining: std::sync::atomic::AtomicUsize,
-    /// File-backed event authority and deterministic projections.
-    pub(super) shadow: std::sync::Arc<super::file_shadow::FileTaskShadow>,
+    /// Run-scoped persistence authority: the file journal/projections or the
+    /// SQLite business rows, behind one port (see [`super::TaskRuntimeShadow`]).
+    pub(super) shadow: std::sync::Arc<dyn TaskRuntimeShadow>,
     shadow_generation: std::sync::Mutex<ShadowGeneration>,
-    /// Owns the bounded task/subagent hook consumer so shutdown can drain it.
-    hook_event_dispatcher:
-        std::sync::Mutex<Option<super::hook_event_dispatcher::HookEventDispatcher>>,
+    /// Inbox provider of the framework delivery contract for IM notifications.
+    ///
+    /// Delivery is its own business authority, so the run journal never carries
+    /// notification frames and this store never opens a second journal for them.
+    /// The SQLite authority installs `SqliteWeixinDeliveryInboxes` itself; a
+    /// file or test host injects its own provider (or stays without one, in
+    /// which case an IM notification fails closed instead of inventing rows).
+    pub(super) weixin_delivery_inboxes: std::sync::RwLock<
+        Option<std::sync::Arc<dyn super::weixin_delivery::WeixinDeliveryInboxes>>,
+    >,
     /// Per-run plan/state 写互斥锁 (F2-1 / F3-3 / F3-4)。
     ///
     /// revision compare-and-commit / transition_run 都是
@@ -277,51 +270,6 @@ impl TaskRuntimeStore {
         self.project_environment
             .get()
             .map(|environment| environment.files.clone())
-    }
-
-    pub(crate) fn task_project_environment(
-        &self,
-        task: &super::types::PlanTask,
-    ) -> Result<Option<ProjectExecutionEnvironment>, StoreError> {
-        let Some(target) = task.execution_target.as_ref() else {
-            return Ok(self.project_environment());
-        };
-        let Some(resolver) = self.execution_target_resolver() else {
-            if target.project_binding.is_none() && self.project_environment.get().is_none() {
-                return Ok(None);
-            }
-            return Err(StoreError::InvalidPlan(
-                "target project resolver is unavailable for artifact verification".to_string(),
-            ));
-        };
-        let runtime = self
-            .project_environment
-            .get()
-            .and_then(|environment| environment.runtime.clone())
-            .or_else(|| tokio::runtime::Handle::try_current().ok())
-            .ok_or_else(|| {
-                StoreError::InvalidPlan(
-                    "target artifact verification requires the original application runtime"
-                        .to_string(),
-                )
-            })?;
-        let environment = std::thread::scope(|scope| {
-            scope
-                .spawn(|| runtime.block_on(resolver.project_environment(target)))
-                .join()
-        })
-        .map_err(|_| {
-            StoreError::InvalidPlan("target artifact verification bridge failed".to_string())
-        })?
-        .map_err(StoreError::InvalidPlan)?;
-        if environment.as_ref().map(|environment| &environment.binding)
-            != target.project_binding.as_ref()
-        {
-            return Err(StoreError::InvalidPlan(
-                "artifact target location differs from the accepted PlanTask revision".to_string(),
-            ));
-        }
-        Ok(environment)
     }
 
     /// No field from today's sidebar or manifest may fill a historical run.
@@ -918,60 +866,26 @@ impl Default for RunDriverSupervisor {
 /// Exclusive workspace-generation transition. New operations receive a typed
 /// busy error until this guard is dropped.
 #[must_use]
+#[cfg(test)]
 pub(crate) struct TaskRuntimeWorkspaceTransition<'a> {
     store: &'a TaskRuntimeStore,
     active: bool,
 }
 
+#[cfg(test)]
 impl TaskRuntimeWorkspaceTransition<'_> {
     #[cfg(test)]
     pub(crate) fn list_runs_in(
         &self,
         statuses: &[TaskRunStatus],
     ) -> Result<Vec<TaskRun>, StoreError> {
-        super::file_store::FileTaskStore::from_root(self.store.shadow.root())
-            .map_err(|error| StoreError::InvalidPlan(format!("file read: {error}")))?
+        super::file_store::FileTaskStore::from_shadow(self.store.shadow.clone())
             .list_runs_in(statuses)
             .map_err(|error| StoreError::InvalidPlan(format!("file read: {error}")))
     }
-
-    pub(crate) fn rebind_shadow_root(
-        &self,
-        root: impl Into<PathBuf>,
-        workspace_id: impl Into<String>,
-    ) -> Result<(), StoreError> {
-        let root = root.into();
-        echo_agent::utils::fs::create_dir_all_durable(&root)
-            .map_err(|error| super::file_shadow::ShadowError::Io(error.to_string()))?;
-        let mut generation = self
-            .store
-            .shadow_generation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !generation.transitioning || generation.active_operations != 0 {
-            return Err(StoreError::InvalidPlan(
-                "task runtime workspace transition lost exclusive admission".to_string(),
-            ));
-        }
-        self.store.shadow.rebind_root(root)?;
-        let previous_workspace_id = generation.workspace_id.clone();
-        let workspace_id = workspace_id.into();
-        generation.workspace_id = workspace_id.clone();
-        drop(generation);
-        if let Some(runtime) = self
-            .store
-            .command_cell_runtime
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-        {
-            runtime.rebind_store_workspace(&previous_workspace_id, &workspace_id);
-        }
-        Ok(())
-    }
 }
 
+#[cfg(test)]
 impl Drop for TaskRuntimeWorkspaceTransition<'_> {
     fn drop(&mut self) {
         if !self.active {
@@ -1030,233 +944,6 @@ pub struct RunCancellationRegistration {
     store: std::sync::Weak<TaskRuntimeStore>,
     run_id: String,
     registration_id: u64,
-}
-
-#[cfg(test)]
-fn validate_runtime_plan(tasks: &[PlanTask]) -> Result<(), StoreError> {
-    let runtime_tasks = tasks
-        .iter()
-        .map(echo_agent::tasks::Task::try_from)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(StoreError::InvalidPlan)?;
-    echo_agent::tasks::PlanValidator::default()
-        .validate_task_snapshot(&runtime_tasks)
-        .map_err(|errors| StoreError::InvalidPlan(errors.join("; ")))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RecoverableSubagentOutcome {
-    pub(crate) outcome: SubagentOutcome,
-    pub(crate) full_output: String,
-}
-
-struct TaskStatusEvent<'a> {
-    run_id: &'a str,
-    task_id: &'a str,
-    task_subject: &'a str,
-    status: echo_agent::tasks::TaskStatus,
-    owner_agent: Option<&'a str>,
-    summary: Option<&'a str>,
-    claim: Option<&'a echo_agent::tasks::TaskClaim>,
-}
-
-fn review_runtime_event(
-    review: &ReviewResult,
-    claim: Option<&echo_agent::tasks::TaskClaim>,
-) -> RuntimeJournalEvent {
-    let kind = match review.outcome {
-        ReviewOutcome::Pass => RuntimeEventKind::ReviewPassed,
-        ReviewOutcome::NeedsFix => RuntimeEventKind::ReviewNeedsFix,
-        ReviewOutcome::Blocked => RuntimeEventKind::ReviewBlocked,
-    };
-    RuntimeJournalEvent::for_append(
-        review.run_id.as_str(),
-        Some(review.task_id.as_str()),
-        None,
-        kind,
-        serde_json::json!({
-            "review_id": review.id,
-            "reviewer": review.reviewer_agent,
-            "outcome": review.outcome.as_str(),
-            "issues": review.issues,
-            "failure_fingerprint": review.failure_fingerprint,
-            "created_fix_task_id": review.created_fix_task_id,
-            "created_at": echo_agent::utils::time::to_local(review.created_at).to_rfc3339(),
-            "claim_id": claim.map(|claim| claim.claim_id.as_str()),
-            "plan_revision": claim.map(|claim| claim.revision),
-            "attempt": claim.map(|claim| claim.attempt),
-            "spec_hash": claim.map(|claim| claim.spec_hash.as_str()),
-        }),
-    )
-}
-
-fn task_status_wire(status: &echo_agent::tasks::TaskStatus) -> (&'static str, Option<&str>) {
-    match status {
-        echo_agent::tasks::TaskStatus::Pending => ("pending", None),
-        echo_agent::tasks::TaskStatus::Running => ("running", None),
-        echo_agent::tasks::TaskStatus::Blocked(detail) => ("blocked", Some(detail.as_str())),
-        echo_agent::tasks::TaskStatus::Completed => ("completed", None),
-        echo_agent::tasks::TaskStatus::Failed(detail) => ("failed", Some(detail.as_str())),
-        echo_agent::tasks::TaskStatus::Skipped => ("skipped", None),
-        echo_agent::tasks::TaskStatus::Cancelled => ("cancelled", None),
-        echo_agent::tasks::TaskStatus::TimedOut { error } => ("timed_out", Some(error.as_str())),
-        echo_agent::tasks::TaskStatus::Retrying { last_error, .. } => {
-            ("retrying", Some(last_error.as_str()))
-        }
-        echo_agent::tasks::TaskStatus::Paused(detail) => ("paused", Some(detail.as_str())),
-    }
-}
-
-fn runtime_task_event_kind(status: &echo_agent::tasks::TaskStatus) -> RuntimeEventKind {
-    match status {
-        echo_agent::tasks::TaskStatus::Running => RuntimeEventKind::TaskStarted,
-        echo_agent::tasks::TaskStatus::Completed => RuntimeEventKind::TaskCompleted,
-        echo_agent::tasks::TaskStatus::Failed(_) => RuntimeEventKind::TaskFailed,
-        echo_agent::tasks::TaskStatus::Cancelled => RuntimeEventKind::TaskCancelled,
-        echo_agent::tasks::TaskStatus::TimedOut { .. } => RuntimeEventKind::TaskTimedOut,
-        echo_agent::tasks::TaskStatus::Skipped => RuntimeEventKind::TaskSkipped,
-        echo_agent::tasks::TaskStatus::Blocked(_) => RuntimeEventKind::TaskBlocked,
-        echo_agent::tasks::TaskStatus::Pending
-        | echo_agent::tasks::TaskStatus::Retrying { .. }
-        | echo_agent::tasks::TaskStatus::Paused(_) => RuntimeEventKind::TaskStatusChanged,
-    }
-}
-
-fn runtime_execution_change_event(
-    run_id: &str,
-    before: &echo_agent::tasks::Task,
-    after: &echo_agent::tasks::Task,
-    summary: Option<&str>,
-) -> Result<Option<RuntimeJournalEvent>, StoreError> {
-    if before.execution == after.execution {
-        return Ok(None);
-    }
-    if before.spec != after.spec {
-        return Err(StoreError::InvalidPlan(format!(
-            "runtime mutation changed task specification '{}'",
-            after.spec.id
-        )));
-    }
-    let extension: EkoTaskSpec = after
-        .spec
-        .clone()
-        .try_into()
-        .map_err(StoreError::InvalidPlan)?;
-    let (status, status_detail) = task_status_wire(&after.execution.status);
-    let now = echo_agent::utils::time::now_local().to_rfc3339();
-    let started = matches!(
-        after.execution.status,
-        echo_agent::tasks::TaskStatus::Running | echo_agent::tasks::TaskStatus::Retrying { .. }
-    );
-    let finished = after.execution.status.is_terminal();
-    Ok(Some(RuntimeJournalEvent::for_append(
-        run_id,
-        Some(&after.spec.id),
-        None,
-        runtime_task_event_kind(&after.execution.status),
-        serde_json::json!({
-            "status": status,
-            "status_detail": status_detail,
-            "claim": after.execution.claim,
-            // Store the canonical execution as one lossless internal fact.
-            "execution": &after.execution,
-            "execution_id": after
-                .execution
-                .claim
-                .as_ref()
-                .map(|claim| claim.execution_id(run_id, &after.spec.id)),
-            "retry_count": after.execution.retry_count,
-            "failure_fingerprint": after.execution.failure_fingerprint,
-            "owner_agent": extension.agent_role,
-            "title": after.spec.title,
-            "summary": summary,
-            "started_at": if started { Some(now.as_str()) } else { None },
-            "completed_at": if finished { Some(now.as_str()) } else { None },
-        }),
-    )))
-}
-
-fn runtime_execution_change_events(
-    run_id: &str,
-    before: &echo_agent::tasks::RuntimePlanSnapshot,
-    after: &echo_agent::tasks::RuntimePlanSnapshot,
-    summary: Option<&str>,
-) -> Result<Vec<RuntimeJournalEvent>, StoreError> {
-    if before.tasks.len() != after.tasks.len() {
-        return Err(StoreError::InvalidPlan(
-            "execution diff changed the revisioned task graph shape".to_string(),
-        ));
-    }
-    let mut events = Vec::new();
-    for after_task in &after.tasks {
-        let before_task = before
-            .tasks
-            .iter()
-            .find(|task| task.spec.id == after_task.spec.id)
-            .ok_or_else(|| {
-                StoreError::InvalidPlan(format!(
-                    "runtime mutation introduced task '{}'",
-                    after_task.spec.id
-                ))
-            })?;
-        if let Some(event) =
-            runtime_execution_change_event(run_id, before_task, after_task, summary)?
-        {
-            events.push(event);
-        }
-    }
-    Ok(events)
-}
-
-pub(crate) struct SubagentReleaseRecord<'a> {
-    pub run_id: &'a str,
-    pub task_id: &'a str,
-    pub execution_id: &'a str,
-    pub agent_name: &'a str,
-    pub task_subject: &'a str,
-    pub plan_revision: u64,
-    pub attempt: u32,
-    pub status: &'a str,
-    pub outcome: Option<&'a SubagentOutcome>,
-    pub full_output: Option<&'a str>,
-    pub usage: Option<&'a ExecutionUsage>,
-    pub dispatch_hook: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct RuntimeTaskProductSettlement {
-    pub summary: Option<String>,
-    pub execution_summary: Option<TaskExecutionSummary>,
-    pub review: Option<ReviewResult>,
-    pub diagnostic_note: Option<String>,
-    pub typed_terminal: Option<echo_agent::error::AgentFailure>,
-}
-
-/// Durable result of one dispatch resolution.
-///
-/// The live event stream projects this receipt instead of the staged attempt
-/// payload, so rejected success evidence can never surface as a completed task
-/// while the journal records an interruption.
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeTaskResolutionReceipt {
-    /// Framework resolution committed by the canonical graph.
-    pub resolution: echo_agent::tasks::RuntimeTaskResolution,
-    /// Interruption-first classification of the attempted evidence.
-    pub settlement: SuccessEvidenceSettlement,
-    /// Final acceptance of the attempt's execution-success evidence.
-    ///
-    /// This is the last word, decided after the canonical settlement ran:
-    /// `settlement` can still report `Committed` when a durable claim
-    /// interruption kept the run `Running`, or when a non-success attempt
-    /// (review `NeedsFix`/`Blocked`) reached settlement after its run/claim was
-    /// interrupted. Consumers project the live payload from this fact.
-    pub acceptance: SuccessEvidenceAcceptance,
-    /// Summary text actually committed to the task projection, if any.
-    pub committed_summary: Option<String>,
-    /// Task status read back from the committed graph. For `Superseded` this
-    /// belongs to the current claim and grants no authority to publish an
-    /// event for the refused claim.
-    pub committed_status: Option<echo_agent::tasks::TaskStatus>,
 }
 
 enum RunTurnClaimPreparation {

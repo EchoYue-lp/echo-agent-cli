@@ -1,4 +1,4 @@
-//! Eclip 对原 ChannelManager 与会话/消息泵 owner 的应用控制。
+//! Echo 对原 ChannelManager 与会话/消息泵 owner 的应用控制。
 //! Configuration publication remains ConfigState-owned. Transport observations
 //! are projections; neither a closed watch nor a discarded waiter settles work.
 
@@ -427,7 +427,11 @@ impl ChannelRuntime {
             .state
             .upgrade()
             .ok_or_else(|| "Channel runtime owner unavailable".to_string())?;
-        let service = state.conversation_inputs();
+        let runtime = state
+            .chat_runtime_for_scope(&identity.address.workspace_id)
+            .await
+            .map_err(|_| "原工作空间代次已变化或不可用；保留原输入，未执行放弃".to_string())?;
+        let service = runtime.conversation_inputs();
         let snapshot = service
             .list(&identity.address)
             .await
@@ -439,9 +443,8 @@ impl ChannelRuntime {
         else {
             // frontier 不包含已取消项；重复动作只观察原日志的准确终态，
             // 不因其它队列项变化再次取消，也不借当前账户改写原绑定。
-            let (inputs, _) = state
-                .storage
-                .chat_events
+            let (inputs, _) = runtime
+                .chat_events()
                 .channel_input_bindings()
                 .await
                 .map_err(|error| error.to_string())?;
@@ -577,7 +580,13 @@ impl ChannelRuntime {
         state: Arc<AppState>,
         id: &str,
         timeout: u64,
-    ) -> Result<(Arc<dyn MessageHandler>, Option<String>), String> {
+    ) -> Result<
+        (
+            Arc<dyn MessageHandler>,
+            Option<crate::state::ScopedChatRuntime>,
+        ),
+        String,
+    > {
         let existing = self
             .coordinators
             .lock()
@@ -611,9 +620,17 @@ impl ChannelRuntime {
         // Bind the original workspace/runtime once per transport instance.
         // GUI project selection must not retarget later messages or HITL.
         let bound_product_data = if id == "weixin" {
+            let global_runtime = state.global_chat_runtime();
+            let global_generation = global_runtime
+                .workspace_io_receipt()
+                .host_generation()
+                .to_owned();
             Some(
                 state
-                    .current_product_data()
+                    .product_data_for_scope(
+                        global_runtime.execution_scope().workspace_id(),
+                        &global_generation,
+                    )
                     .await
                     .map_err(|error| error.to_string())?,
             )
@@ -625,9 +642,7 @@ impl ChannelRuntime {
             .map(|scope| scope.runtime().clone());
         let bound_workspace_generation =
             bound_product_data.as_ref().map(|scope| scope.generation());
-        let bound_workspace = bound_runtime
-            .as_ref()
-            .map(|runtime| runtime.execution_scope().workspace_id().to_string());
+        let factory_runtime = bound_runtime.clone();
         let weixin_identity = weixin_account
             .as_ref()
             .map(|account| (account.account_id.clone(), account.generation.clone()));
@@ -647,12 +662,12 @@ impl ChannelRuntime {
                     instance.clone(),
                     coordinator.clone(),
                 )
-                .with_admission_gate(admission.clone())
-                .with_gui_hitl_factory(gui_hitl.clone());
-                if let Some(runtime) = bound_runtime.as_ref() {
+                .with_admission_gate(admission.clone());
+                if let Some(runtime) = factory_runtime.as_ref() {
                     handler = handler.with_bound_control_runtime(runtime.clone());
                     handler.bound_workspace_generation = bound_workspace_generation.clone();
                 }
+                handler = handler.with_gui_hitl_factory(gui_hitl.clone());
                 if let Some(delivery) = weixin_delivery.as_ref() {
                     handler = handler.with_weixin_delivery(delivery.clone());
                     if let Some((account, generation)) = weixin_identity.as_ref() {
@@ -674,10 +689,10 @@ impl ChannelRuntime {
                     weixin_auth::ScannerHandler::new(handler, account)
                         .with_coordinator(recovery_coordinator),
                 ),
-                bound_workspace,
+                bound_runtime,
             ));
         }
-        Ok((handler, bound_workspace))
+        Ok((handler, bound_runtime))
     }
     async fn stop_selected(&self, handle: &ChannelHandle) -> Result<Vec<String>, String> {
         self.stop_selected_with_pending(handle, false).await
@@ -696,6 +711,7 @@ impl ChannelRuntime {
             .unwrap_or_default();
         // Freeze original runtime scopes before session-end removes their wake handles.
         let mut output_scopes = Vec::new();
+        let mut output_runtimes = std::collections::BTreeMap::new();
         if suppress_pending {
             for coordinator in &coordinators {
                 for wake in coordinator
@@ -708,6 +724,10 @@ impl ChannelRuntime {
                         &wake.wiring.session_instance,
                         &wake.wiring.bound_control_runtime,
                     ) {
+                        output_runtimes.insert(
+                            runtime.execution_scope().workspace_id().to_string(),
+                            runtime.clone(),
+                        );
                         output_scopes.push((
                             runtime.execution_scope().workspace_id().to_string(),
                             super::AppChannelMessageHandler::conversation_id(
@@ -756,17 +776,32 @@ impl ChannelRuntime {
         let state = self.state()?;
         let mut output_capabilities = Vec::new();
         if suppress_pending {
-            let log = state.storage.chat_events.clone();
+            for (workspace, _, _) in &output_scopes {
+                if !output_runtimes.contains_key(workspace) {
+                    let runtime = state
+                        .chat_runtime_for_scope(workspace)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    output_runtimes.insert(workspace.clone(), runtime);
+                }
+            }
+            let runtimes = output_runtimes.clone();
             let scopes = output_scopes.clone();
             output_capabilities = crate::chat_event_log::channel_io(move || {
                 let mut captured = Vec::new();
                 for (workspace, conversation, root) in scopes {
+                    let runtime = runtimes.get(&workspace).ok_or(
+                        crate::chat_event_log::ChatEventLogError::NativeHistoryReadChanged,
+                    )?;
+                    let log = runtime.chat_events();
                     match log.channel_existing_origin(
                         &workspace,
                         &conversation,
                         root.as_deref().unwrap_or("channel-stop"),
                     ) {
-                        Ok(origin) => captured.push((workspace, conversation, root, origin)),
+                        Ok(origin) => {
+                            captured.push((workspace, conversation, root, runtime.clone(), origin))
+                        }
                         Err(crate::chat_event_log::ChatEventLogError::NativeHistoryReadChanged) => {
                         }
                         Err(error) => return Err(error),
@@ -797,19 +832,16 @@ impl ChannelRuntime {
         if suppress_pending && unknown.is_empty() {
             let state = self.state()?;
             if let Some((account, generation)) = original_account {
-                let (inputs, complete) = state
-                    .storage
-                    .chat_events
-                    .channel_input_bindings()
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let (inputs, complete) =
+                    super::channel_input_inventory(&state, &state.global_chat_runtime(), true)
+                        .await?;
                 if !complete {
                     return Err(
                         "Original channel output inventory is incomplete after physical Stop"
                             .into(),
                     );
                 }
-                for input in inputs {
+                for (_, input) in inputs {
                     if input
                         .payload
                         .channel_binding
@@ -828,13 +860,21 @@ impl ChannelRuntime {
                     }
                 }
             }
-            let log = state.storage.chat_events.clone();
+            for (workspace, _, _) in &output_scopes {
+                if !output_runtimes.contains_key(workspace) {
+                    let runtime = state
+                        .chat_runtime_for_scope(workspace)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    output_runtimes.insert(workspace.clone(), runtime);
+                }
+            }
             crate::chat_event_log::channel_io(move || {
                 // Inventory-only roots were already closed before restart; bind
                 // their still-existing namespace, without a create fallback.
                 for (workspace, conversation, root) in output_scopes {
                     if output_capabilities.iter().any(
-                        |(known_workspace, known_conversation, known_root, _)| {
+                        |(known_workspace, known_conversation, known_root, _, _)| {
                             known_workspace == &workspace
                                 && known_conversation == &conversation
                                 && (known_root.is_none() || known_root == &root)
@@ -842,20 +882,29 @@ impl ChannelRuntime {
                     ) {
                         continue;
                     }
+                    let runtime = output_runtimes.get(&workspace).ok_or(
+                        crate::chat_event_log::ChatEventLogError::NativeHistoryReadChanged,
+                    )?;
+                    let log = runtime.chat_events();
                     match log.channel_existing_origin(
                         &workspace,
                         &conversation,
                         root.as_deref().unwrap_or("channel-stop"),
                     ) {
-                        Ok(origin) => {
-                            output_capabilities.push((workspace, conversation, root, origin))
-                        }
+                        Ok(origin) => output_capabilities.push((
+                            workspace,
+                            conversation,
+                            root,
+                            runtime.clone(),
+                            origin,
+                        )),
                         Err(crate::chat_event_log::ChatEventLogError::NativeHistoryReadChanged) => {
                         }
                         Err(error) => return Err(error),
                     }
                 }
-                for (workspace, conversation, root, origin) in output_capabilities {
+                for (workspace, conversation, root, runtime, origin) in output_capabilities {
+                    let log = runtime.chat_events();
                     log.suppress_pending_channel_output(
                         &workspace,
                         &conversation,
@@ -1000,7 +1049,7 @@ impl ChannelRuntime {
         let handle = self
             .handle(id)?
             .ok_or_else(|| "Original channel registration missing".to_string())?;
-        let (handler, bound_workspace) = self
+        let (handler, bound_runtime) = self
             .handler(state.clone(), id, config.channels.session.timeout_minutes)
             .await?;
         let started = handle.start(handler.clone()).await;
@@ -1009,7 +1058,9 @@ impl ChannelRuntime {
                 .weixin_workspace
                 .lock()
                 .map_err(|_| "Weixin original workspace binding unavailable".to_string())? =
-                bound_workspace;
+                bound_runtime
+                    .as_ref()
+                    .map(|runtime| runtime.execution_scope().workspace_id().into());
         }
         self.watch_original_transport(&handle).await?;
         started.map_err(|error| error.to_string())?;
@@ -1024,7 +1075,9 @@ impl ChannelRuntime {
                 .cloned()
                 .ok_or_else(|| "original channel coordinator missing".to_string())?;
             coordinator.start_channel_recovery_initialization(
-                state,
+                state.clone(),
+                bound_runtime
+                    .ok_or_else(|| "original Weixin global runtime unavailable".to_string())?,
                 handler,
                 handle.clone(),
                 account.account_id,
@@ -1991,9 +2044,12 @@ mod tests {
         Ok(())
     }
     async fn state(temp: &std::path::Path) -> anyhow::Result<Arc<AppState>> {
+        let (conversations, runtime_state) = crate::channel_runtime::test_channel_stores(temp)?;
         let agent = crate::agent_handle::AgentHandle::new(
             echo_agent::agent::ReactAgentBuilder::new()
                 .llm_client(Arc::new(echo_agent::testing::MockLlmClient::new()))
+                .conversation_store(conversations.clone())
+                .state_store(runtime_state.clone())
                 .build()?,
         );
         Ok(Arc::new(
@@ -2001,8 +2057,8 @@ mod tests {
                 agent,
                 None,
                 Arc::new(crate::hitl::HitlDispatcher::new()),
-                None,
-                None,
+                Some(conversations),
+                Some(runtime_state),
                 Default::default(),
                 Arc::new(crate::mcp_config_runtime::McpConfigRuntime::from_snapshot(
                     temp.join("mcp.json"),

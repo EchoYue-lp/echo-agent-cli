@@ -67,12 +67,33 @@ pub struct AppState {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    // Last to drop: ordinary product stores close before this producer admission.
+    _business_runtime_authority: crate::state::business_authority::BusinessRuntimeAuthority,
+}
+
+fn capture_verified_application_files(
+    product_data_root: &std::path::Path,
+    database: &echo_agent::sqlite::SqliteDatabase,
+    expected_scope: &str,
+) -> Result<Option<Arc<dyn crate::application_backup::VerifiedApplicationFileResolver>>, String> {
+    let Some(backup) = crate::application_backup::VerifiedApplicationBackup::capture_managed_files(
+        product_data_root,
+        database,
+    )
+    .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    if backup.scope_id().map_err(|error| error.to_string())? != expected_scope {
+        return Err("verified application file package belongs to another scope".into());
+    }
+    let resolver: Arc<dyn crate::application_backup::VerifiedApplicationFileResolver> = backup;
+    Ok(Some(resolver))
 }
 
 impl AppState {
-    /// Construct the stateless conversation-input adapter over the currently
-    /// bound ChatEventLog authority. Tests and workspace transitions may
-    /// replace that authority, so the service is intentionally not cached.
+    /// Global input authority for process-level services and explicit embeddings.
+    /// Workspace turns use their captured `ScopedChatRuntime` input adapter.
     pub fn conversation_inputs(&self) -> crate::conversation_input::ConversationInputService {
         crate::conversation_input::ConversationInputService::new(self.storage.chat_events.clone())
     }
@@ -137,16 +158,81 @@ impl AppState {
             .map(|model| model.id.clone())
             .unwrap_or_default();
         let webhook_emitter = Arc::new(crate::webhook::WebhookEmitter::from_config(&app_config));
+        // Bootstrap/global stores share this exact conversation database.
+        // Workspace resources construct their own fixed stores; captured
+        // runtimes keep those owners after focus changes. Test compositions with
+        // a file/memory conversation store get a private in-memory core database
+        // instead of a file journal.
+        let business_database =
+            crate::state::business_schema::shared_business_database(conversation_store.as_ref())?;
+        let business_runtime_authority =
+            crate::state::business_authority::BusinessRuntimeAuthority::acquire(
+                &business_database,
+                &crate::state::business_schema::business_scope_id(&business_database),
+            )?;
+        let product_data_root = business_database
+            .path()
+            .parent()
+            .filter(|root| root.is_absolute())
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| {
+                initial_tool_output_artifacts
+                    .root_dir
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+            })
+            .unwrap_or_else(crate::data_root::user_data_dir);
+        let verified_application_files =
+            capture_verified_application_files(&product_data_root, &business_database, "global");
+        let mut initial_tool_output_artifacts = initial_tool_output_artifacts;
+        initial_tool_output_artifacts.root_dir = product_data_root.join("artifacts");
+        initial_tool_output_artifacts.max_age_secs = None;
+        agent
+            .try_write(|guard| {
+                guard.set_tool_output_artifacts(Some(initial_tool_output_artifacts.clone()));
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("initial Agent is busy while binding product storage")
+            })?;
+        let trace_store = agent
+            .try_write(|guard| guard.run_store().cloned())
+            .flatten()
+            .map(Ok)
+            .unwrap_or_else(|| {
+                echo_agent::trace::SqliteRunStore::for_database(business_database.clone())
+                    .map(|store| Arc::new(store) as Arc<dyn echo_agent::trace::RunStore>)
+            })?;
+        let task_runtime = Arc::new(
+            crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace_sqlite(
+                business_database.clone(),
+                crate::state::business_schema::business_scope_id(&business_database),
+            )?
+            .with_subagent_depth_defaults(subagent_depth_defaults.clone()),
+        );
         let global_conversation = ConversationStorageBinding {
             store: conversation_store,
             runtime_state: runtime_state_store,
             deletions: Arc::new(
-                crate::conversation_deletion::ConversationDeletionService::at_default_root_with_product_data_io(
+                crate::conversation_deletion::ConversationDeletionService::from_database(
+                    business_database.clone(),
                     product_data_io.clone(),
-                ),
+                )?,
             ),
         };
         let conversation_binding = Arc::new(RwLock::new(global_conversation.clone()));
+        let conversation_archive = match global_conversation
+            .store
+            .as_ref()
+            .and_then(|store| store.transaction_participant())
+            .and_then(|value| value.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
+            .filter(|store| store.database().workspace_id() == Some("global"))
+        {
+            Some(store) => crate::conversation_archive::ConversationArchiveStore::from_database(
+                store.database().clone(),
+            ),
+            None => crate::conversation_archive::ConversationArchiveStore::at_default_path(),
+        }
+        .map_err(anyhow::Error::msg)?;
         let terminal = crate::terminal::TerminalService::new();
         let scheduler_cancel_token = CancellationToken::new();
         #[cfg(feature = "channels")]
@@ -155,6 +241,7 @@ impl AppState {
         ));
 
         Ok(Self {
+            _business_runtime_authority: business_runtime_authority,
             connection: ConnectionState {
                 agent,
                 model_consumers,
@@ -187,45 +274,30 @@ impl AppState {
                 mcp_health: RwLock::new(HashMap::new()),
             },
             storage: StorageState {
+                business_database: business_database.clone(),
+                product_data_root,
+                verified_application_files,
+                artifact_config: initial_tool_output_artifacts.clone(),
+                trace_store,
                 conversation: conversation_binding,
-                conversation_archive: Arc::new(
-                    crate::conversation_archive::ConversationArchiveStore::at_default_path()
-                        .map_err(anyhow::Error::msg)?,
-                ),
+                conversation_archive: Arc::new(conversation_archive),
                 tool_executions: {
-                    let root = crate::tool_execution::ToolExecutionRepository::default_root();
-                    let repository =
-                        crate::tool_execution::ToolExecutionRepository::open(root.clone())
-                            .or_else(|error| {
-                                tracing::warn!(
-                                    path = %root.display(),
-                                    %error,
-                                    "Failed to open tool execution repository; using temporary storage"
-                                );
-                                let fallback = std::env::temp_dir().join("eko-tool-executions");
-                                crate::tool_execution::ToolExecutionRepository::open(fallback.clone())
-                                    .map_err(|fallback_error| {
-                                        tracing::warn!(
-                                            path = %fallback.display(),
-                                            error = %fallback_error,
-                                            "Failed to open fallback tool execution repository"
-                                        );
-                                        fallback
-                                    })
-                            })
-                            .unwrap_or_else(|fallback| {
-                                crate::tool_execution::ToolExecutionRepository::without_initialization(
-                                    fallback,
-                                )
-                            });
-                    repository.register_artifact_config(initial_tool_output_artifacts);
+                    let repository = crate::tool_execution::ToolExecutionRepository::from_database(
+                        business_database.clone(),
+                    )
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                    repository.recover_running_after_owner_admission()
+                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                    repository.register_artifact_config(initial_tool_output_artifacts.clone());
                     Arc::new(repository)
                 },
-                chat_events: Arc::new(crate::chat_event_log::ChatEventLog::at_default_root()),
+                chat_events: Arc::new(
+                    crate::chat_event_log::ChatEventLog::from_database(business_database.clone())
+                        .map_err(|error| anyhow::anyhow!(error.to_string()))?,
+                ),
             },
             history: HistoryState {
                 audit_logs: RwLock::new(Vec::new()),
-                workflows: Arc::new(crate::workflow_service::WorkflowService::at_default_path()),
                 structured_extraction: Arc::new(
                     crate::structured_extraction::StructuredExtractionService,
                 ),
@@ -240,10 +312,7 @@ impl AppState {
             tasks: TaskState {
                 service: None,
                 cancel_token: CancellationToken::new(),
-                runtime: Some(Arc::new(
-                    crate::tasks::task_runtime::TaskRuntimeStore::new()?
-                        .with_subagent_depth_defaults(subagent_depth_defaults.clone()),
-                )),
+                runtime: Some(task_runtime),
             },
             webhook: WebhookState {
                 emitter: webhook_emitter,
@@ -294,7 +363,9 @@ impl AppState {
             config_watcher: None,
             command_cell_runtime: None,
             terminal,
-            agent_router: crate::agent_router::AgentRouter::at_default_root(),
+            agent_router: crate::agent_router::AgentRouter::at_default_root_with_database(
+                business_database.clone(),
+            )?,
             agent_control_wake: Arc::new(std::sync::OnceLock::new()),
             agent_control_ops: Arc::new(std::sync::OnceLock::new()),
             agent_control_binding: crate::agent_control::AgentControlBindingSlot::new(),
@@ -749,14 +820,20 @@ impl AppState {
     pub fn with_command_cell_runtime(
         mut self,
         runtime: Arc<crate::tasks::task_runtime::command_cells::CommandCellRuntimeService>,
-    ) -> Self {
-        self.storage.chat_events = runtime.chat_events();
+    ) -> anyhow::Result<Self> {
+        let log = runtime.chat_events();
+        anyhow::ensure!(
+            log.sqlite_database()?
+                .same_owner(&self.storage.business_database),
+            "command cells and application storage have different original SQLite owners"
+        );
+        self.storage.chat_events = log;
         if let Some(store) = self.tasks.runtime.as_ref() {
             runtime.bind_store(store);
         }
         runtime.bind_foreground_turns(self.session.foreground_turns.clone());
         self.command_cell_runtime = Some(runtime);
-        self
+        Ok(self)
     }
 
     pub fn with_workspace_delete_hook(mut self, hook: Arc<dyn WorkspaceDeleteHook>) -> Self {
@@ -795,8 +872,62 @@ impl AppState {
     }
 
     /// Return archived conversation ids for one workspace projection.
-    pub fn archived_conversation_ids(&self, workspace_id: &str) -> Result<Vec<String>, String> {
-        self.storage.conversation_archive.archived_ids(workspace_id)
+    pub async fn archived_conversation_ids(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<String>, String> {
+        let runtime = self
+            .chat_runtime_for_scope(workspace_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        runtime
+            .conversation_visibility()?
+            .archived_ids(workspace_id)
+            .await
+    }
+
+    /// Page-local visibility lookup. It never runs transcript settlement or
+    /// scans the conversation; unresolved provenance stays an explicit error.
+    pub async fn internal_message_ids_for_history_page(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+        expected_epoch: Option<u64>,
+        page_message_ids: &[i64],
+    ) -> Result<std::collections::BTreeSet<i64>, String> {
+        let runtime = self
+            .chat_runtime_for_scope(workspace_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let store = runtime
+            .conversation_store()
+            .ok_or_else(|| "conversation store is unavailable".to_string())?;
+        let epoch = store
+            .get_projection_authority(conversation_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .map(|authority| authority.epoch);
+        if epoch != expected_epoch {
+            return Err("history visibility epoch changed before classification".into());
+        }
+        let ids = runtime
+            .conversation_visibility()?
+            .internal_message_ids_for_page(
+                workspace_id,
+                conversation_id,
+                expected_epoch,
+                page_message_ids,
+            )
+            .await?;
+        let after = store
+            .get_projection_authority(conversation_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .map(|authority| authority.epoch);
+        if after != expected_epoch {
+            return Err("history visibility epoch changed during classification".into());
+        }
+        Ok(ids)
     }
 
     pub async fn internal_message_ids_scoped(
@@ -816,15 +947,14 @@ impl AppState {
             .await
             .map_err(|error| error.to_string())?
             .map(|authority| authority.epoch);
-        self.storage.conversation_archive.ensure_internal_epoch(
-            workspace_id,
-            conversation_id,
-            epoch,
-        )?;
-        if self
-            .storage
-            .conversation_archive
-            .pending_visibility_transfer(workspace_id, conversation_id)?
+        runtime
+            .conversation_visibility()?
+            .ensure_internal_epoch(workspace_id, conversation_id, epoch)
+            .await?;
+        if runtime
+            .conversation_visibility()?
+            .pending_visibility_transfer(workspace_id, conversation_id)
+            .await?
             .is_some()
         {
             let committed_epoch = epoch.ok_or_else(|| {
@@ -834,19 +964,15 @@ impl AppState {
                 .get_messages(conversation_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            self.storage
-                .conversation_archive
-                .settle_visibility_transfer(
-                    workspace_id,
-                    conversation_id,
-                    committed_epoch,
-                    &rows,
-                )?;
+            runtime
+                .conversation_visibility()?
+                .settle_visibility_transfer(workspace_id, conversation_id, committed_epoch, &rows)
+                .await?;
         }
-        let pending = self
-            .storage
-            .conversation_archive
-            .pending_internal_turns(workspace_id, conversation_id)?;
+        let pending = runtime
+            .conversation_visibility()?
+            .pending_internal_turns(workspace_id, conversation_id)
+            .await?;
         if !pending.is_empty() {
             let messages = store
                 .get_messages(conversation_id)
@@ -877,19 +1003,22 @@ impl AppState {
                     cutoff,
                 )?;
                 match (record.drained, committed) {
-                    (true, Some(ids)) => self.storage.conversation_archive.settle_internal_turn(
-                        workspace_id,
-                        conversation_id,
-                        &delivery_id,
-                        ids,
-                    )?,
+                    (true, Some(ids)) => {
+                        runtime
+                            .conversation_visibility()?
+                            .settle_internal_turn(workspace_id, conversation_id, &delivery_id, ids)
+                            .await?
+                    }
                     (false, None) if record.terminal => {
-                        self.storage.conversation_archive.settle_internal_turn(
-                            workspace_id,
-                            conversation_id,
-                            &delivery_id,
-                            std::collections::BTreeSet::new(),
-                        )?
+                        runtime
+                            .conversation_visibility()?
+                            .settle_internal_turn(
+                                workspace_id,
+                                conversation_id,
+                                &delivery_id,
+                                std::collections::BTreeSet::new(),
+                            )
+                            .await?
                     }
                     (_, None) if !record.terminal => continue,
                     _ => {
@@ -900,21 +1029,27 @@ impl AppState {
                 }
             }
         }
-        self.storage
-            .conversation_archive
+        runtime
+            .conversation_visibility()?
             .internal_message_ids(workspace_id, conversation_id)
+            .await
     }
 
     /// Update one conversation's EKO visibility projection.
-    pub fn set_conversation_archived(
+    pub async fn set_conversation_archived(
         &self,
         workspace_id: &str,
         conversation_id: &str,
         archived: bool,
     ) -> Result<(), String> {
-        self.storage
-            .conversation_archive
+        let runtime = self
+            .chat_runtime_for_scope(workspace_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        runtime
+            .conversation_visibility()?
             .set_archived(workspace_id, conversation_id, archived)
+            .await
     }
 
     pub async fn list_side_conversations_scoped(
@@ -945,9 +1080,8 @@ impl AppState {
                 entry.status = crate::side_conversation::SideConversationStatus::Running;
                 continue;
             }
-            let replay = self
-                .storage
-                .chat_events
+            let replay = runtime
+                .chat_events()
                 .replay(workspace_id, Some(&entry.conversation_id), "side-status", 0)
                 .map_err(|error| error.to_string())?;
             if let Some((_, status)) = replay
@@ -1052,10 +1186,10 @@ impl AppState {
             let hidden_before = self
                 .internal_message_ids_scoped(&request.workspace_id, &request.parent_conversation_id)
                 .await?;
-            let pending_before = self
-                .storage
-                .conversation_archive
-                .pending_internal_turns(&request.workspace_id, &request.parent_conversation_id)?;
+            let pending_before = runtime
+                .conversation_visibility()?
+                .pending_internal_turns(&request.workspace_id, &request.parent_conversation_id)
+                .await?;
             #[cfg(test)]
             if let Some((entered, release)) = self.side_snapshot_barrier.lock().await.take() {
                 let _ = entered.send(());
@@ -1068,10 +1202,10 @@ impl AppState {
             let hidden_after = self
                 .internal_message_ids_scoped(&request.workspace_id, &request.parent_conversation_id)
                 .await?;
-            let pending_after = self
-                .storage
-                .conversation_archive
-                .pending_internal_turns(&request.workspace_id, &request.parent_conversation_id)?;
+            let pending_after = runtime
+                .conversation_visibility()?
+                .pending_internal_turns(&request.workspace_id, &request.parent_conversation_id)
+                .await?;
             let after = store
                 .get_projection_authority(&request.parent_conversation_id)
                 .await
@@ -1245,6 +1379,7 @@ impl AppState {
                 turn_id,
             )
             .map_err(crate::conversation_deletion::ConversationDeletionError::Foreground)?;
+        runtime.bind_tool_projection_owner(&lease)?;
         Ok(lease)
     }
 
@@ -1365,7 +1500,7 @@ impl AppState {
                 error.to_string(),
             )
         })?;
-        runtime
+        let lease = runtime
             .deletions
             .begin_foreground_turn_scoped(
                 &self.session.foreground_turns,
@@ -1375,7 +1510,9 @@ impl AppState {
                 turn_id,
                 Some(runtime.workspace_io_receipt()),
             )
-            .await
+            .await?;
+        runtime.bind_tool_projection_owner(&lease)?;
+        Ok(lease)
     }
 
     /// Delete every application-owned projection before retiring transcript authority.
@@ -1456,7 +1593,7 @@ impl AppState {
             && self
                 .storage
                 .conversation_archive
-                .has_pending_handoff_for(workspace_id, conversation_id)
+                .has_pending_handoff_for(workspace_id, conversation_id, runtime.sqlite_database().map_err(crate::conversation_deletion::ConversationDeletionError::ConversationStore)?.database_id()).await
                 .map_err(
                     crate::conversation_deletion::ConversationDeletionError::ConversationStore,
                 )?
@@ -1478,7 +1615,7 @@ impl AppState {
         if relation.as_ref().is_some_and(|entry| entry.degraded) {
             self.cancel_conversation_turn_for_delete(workspace_id, conversation_id)
                 .await?;
-            self.delete_degraded_side_relation(&service, workspace_id, conversation_id)
+            self.delete_degraded_side_relation(runtime, &service, workspace_id, conversation_id)
                 .await?;
             return Ok(crate::conversation_deletion::ConversationDeletionReceipt {
                 conversation_id: conversation_id.to_string(),
@@ -1532,8 +1669,13 @@ impl AppState {
                 })?
                 .is_some();
             if !child_exists {
-                self.delete_degraded_side_relation(&service, workspace_id, &child.conversation_id)
-                    .await?;
+                self.delete_degraded_side_relation(
+                    runtime,
+                    &service,
+                    workspace_id,
+                    &child.conversation_id,
+                )
+                .await?;
                 drop(child_identity);
                 continue;
             }
@@ -1573,6 +1715,7 @@ impl AppState {
 
     async fn delete_degraded_side_relation(
         &self,
+        runtime: &ScopedChatRuntime,
         service: &crate::side_conversation::SideConversationService,
         workspace_id: &str,
         conversation_id: &str,
@@ -1609,9 +1752,11 @@ impl AppState {
                     error.to_string(),
                 )
             })?;
-        self.storage
-            .conversation_archive
+        runtime
+            .conversation_visibility()
+            .map_err(crate::conversation_deletion::ConversationDeletionError::ConversationStore)?
             .remove(workspace_id, conversation_id)
+            .await
             .map_err(crate::conversation_deletion::ConversationDeletionError::ConversationStore)?;
         drop(delivery_retirement);
         drop(router_retirement);
@@ -1673,8 +1818,8 @@ impl AppState {
                 runtime.conversation_store(),
                 runtime.pool(),
                 runtime.task_runtime(),
-                self.storage.tool_executions.clone(),
-                self.storage.chat_events.clone(),
+                runtime.tool_executions(),
+                runtime.chat_events(),
                 runtime.runtime_state_store(),
                 &self.session.foreground_turns,
                 Arc::clone(&self.agent_router),
@@ -1683,9 +1828,11 @@ impl AppState {
                 runtime.workspace_io_receipt(),
             )
             .await?;
-        self.storage
-            .conversation_archive
+        runtime
+            .conversation_visibility()
+            .map_err(crate::conversation_deletion::ConversationDeletionError::ConversationStore)?
             .remove(runtime.execution_scope().workspace_id(), conversation_id)
+            .await
             .map_err(crate::conversation_deletion::ConversationDeletionError::ConversationStore)?;
         Ok(receipt)
     }
@@ -1719,8 +1866,8 @@ impl AppState {
                     runtime_state: runtime.runtime_state_store(),
                     agent_pool: runtime.pool(),
                     task_runtime: runtime.task_runtime(),
-                    tool_executions: self.storage.tool_executions.clone(),
-                    chat_events: self.storage.chat_events.clone(),
+                    tool_executions: runtime.tool_executions(),
+                    chat_events: runtime.chat_events(),
                     foreground_turns: self.session.foreground_turns.clone(),
                     artifact_config,
                     workspace_io_receipt: runtime.workspace_io_receipt(),
@@ -1730,12 +1877,16 @@ impl AppState {
             )
             .await?;
         for receipt in &receipts {
-            self.storage
-                .conversation_archive
+            runtime
+                .conversation_visibility()
+                .map_err(
+                    crate::conversation_deletion::ConversationDeletionError::ConversationStore,
+                )?
                 .remove(
                     runtime.execution_scope().workspace_id(),
                     &receipt.conversation_id,
                 )
+                .await
                 .map_err(
                     crate::conversation_deletion::ConversationDeletionError::ConversationStore,
                 )?;
@@ -1744,7 +1895,7 @@ impl AppState {
     }
 
     pub async fn recover_pending_conversation_handoffs(self: &Arc<Self>) -> Result<(), String> {
-        let pending = self.storage.conversation_archive.pending_handoffs()?;
+        let pending = self.storage.conversation_archive.pending_handoffs().await?;
         for intent in pending {
             let operation_id = intent.operation_id.clone();
             let request = crate::agent_control::AgentHandoffRequest {
@@ -1762,7 +1913,8 @@ impl AppState {
                 && self
                     .storage
                     .conversation_archive
-                    .handoff(&operation_id)?
+                    .handoff(&operation_id)
+                    .await?
                     .is_some()
             {
                 return Err(format!("handoff {operation_id} recovery failed: {error}"));
@@ -1775,26 +1927,8 @@ impl AppState {
     ///
     /// Call this **before** wrapping in `Arc`.
     pub fn set_pool(&mut self, pool: Arc<crate::agent_pool::AgentPool>) {
-        if let Some(store) = self.tasks.runtime.as_ref() {
-            self.attach_task_execution_target_resolver(store, &pool);
-        }
         self.tool_control = pool.tool_control();
         self.connection.pool = Some(pool);
-    }
-
-    fn attach_task_execution_target_resolver(
-        &self,
-        store: &Arc<crate::tasks::task_runtime::TaskRuntimeStore>,
-        seed_pool: &Arc<crate::agent_pool::AgentPool>,
-    ) {
-        let resolver: Arc<dyn crate::tasks::task_runtime::TaskExecutionTargetResolver> =
-            Arc::new(WorkspaceTaskExecutionTargetResolver {
-                workspace_registry: Arc::clone(&self.workspace.registry),
-                runtimes: Arc::downgrade(&self.workspace.runtimes),
-                seed_pool: Arc::downgrade(seed_pool),
-                agent_router: Arc::clone(&self.agent_router),
-            });
-        store.attach_execution_target_resolver(resolver);
     }
 
     /// 启动定时任务调度器，可选 Store 后端。
@@ -1809,41 +1943,46 @@ impl AppState {
         if self.scheduler.runner.is_some() {
             return Ok(());
         }
-        let path = crate::data_root::user_data_path("scheduler/tasks.json");
-        let store = match backend {
-            Some(b) => crate::scheduler::CronTaskStore::with_store(b).await?,
-            None => crate::scheduler::CronTaskStore::new(),
-        }
-        .with_path(path);
+        // Preserve the original global owner regardless of GUI focus. Definition,
+        // occurrence and execution stores join this same local database owner.
+        let original_runtime = Arc::new(self.global_chat_runtime());
+        let schedule_database = original_runtime.business_database();
+        let schedule_store: Arc<dyn echo_agent::scheduler::ScheduleStore> = Arc::new(
+            crate::scheduler::open_business_schedule_store(&schedule_database)
+                .map(|store| store.with_authoritative_definitions())
+                .map_err(|error| {
+                    echo_agent::error::ReactError::Other(format!(
+                        "open scheduler business store: {error}"
+                    ))
+                })?,
+        );
+        let backend = match backend {
+            Some(backend) => backend,
+            None => Arc::new(crate::scheduler::SqliteCronDefinitionStore::for_database(
+                schedule_database.clone(),
+            )?) as Arc<dyn echo_agent::memory::Store>,
+        };
+        // Explicit new-format composition never invokes file migration. The
+        // database path is only the shared mutation-owner anchor, never a file backend.
+        let store = crate::scheduler::CronTaskStore::from_store(backend)
+            .with_path(schedule_database.path().to_path_buf());
         // Phase C: pass the agent pool so each cron run acquires its OWN
         // per-run agent (worktree working_dir binding is per-run, fixing the
         // latent override bug where overlapping cron runs clobbered the shared
         // agent's working_dir). Falls back to the shared primary agent when no
         // pool is configured.
         #[cfg(feature = "channels")]
-        let runner = crate::scheduler::runner::new_scheduler_runner_with_weixin(
-            store,
-            self.scheduler.cancel_token.clone(),
-            self.connection.agent.clone(),
-            self.tasks.runtime.clone(),
-            self.connection.pool.clone(),
-            Some(self.webhook.emitter.clone()),
-            self.review_integration.clone(),
-            Some(self.scheduler.weixin_notifications.clone()),
-        )
-        .await?;
+        let notifications = Some(self.scheduler.weixin_notifications.clone()
+            as Arc<dyn crate::tasks::task_runtime::weixin_delivery::WeixinCronDelivery>);
         #[cfg(not(feature = "channels"))]
-        let runner = crate::scheduler::new_scheduler_runner(
+        let notifications = None;
+        let runner = crate::scheduler::runner::new_scheduler_runner_for_runtime(
             store,
             self.scheduler.cancel_token.clone(),
-            self.connection.agent.clone(),
-            self.tasks.runtime.clone(),
-            self.connection.pool.clone(),
-            // Share the AppState's webhook emitter so cron runs emit
-            // CronTaskCompleted on the same endpoint set as chat. `emit`
-            // cheaply no-ops when no endpoints are registered.
+            original_runtime,
             Some(self.webhook.emitter.clone()),
-            self.review_integration.clone(),
+            notifications,
+            schedule_store,
         )
         .await?;
         let runner = Arc::new(runner);
@@ -1866,10 +2005,9 @@ impl AppState {
     ///
     /// The fallible scheduler starts before TaskRun recovery is admitted, then
     /// the background task service and pool monitor start only after both
-    /// owners exist. This order is load-bearing: cron delivery keeps its owning
-    /// occurrence, and ordinary recovery must never resume a cron-owned run
-    /// (see [`is_cron_owned_task_run`]). Swapping the two steps needs
-    /// deterministic evidence and is not a cleanup.
+    /// owners exist. Cron delivery retains its original occurrence owner;
+    /// boot reconciliation marks ownerless active runs interrupted and never
+    /// resumes their old calls. The startup order remains unchanged.
     ///
     /// TaskRun recovery converges on [`Self::reconcile_task_runs_at_boot`],
     /// which delegates to the per-store [`TaskRunBootReconciler`] singleflight —
@@ -2020,6 +2158,125 @@ impl AppState {
         report
     }
 
+    async fn reconcile_hitl_scope(
+        &self,
+        workspace_id: &str,
+        log: Arc<crate::chat_event_log::ChatEventLog>,
+        store: Arc<crate::tasks::task_runtime::TaskRuntimeStore>,
+        report: &mut TaskRunBootReport,
+    ) {
+        let Some(database) = store.sqlite_database() else {
+            return;
+        };
+        let workspace = workspace_id.to_owned();
+        let foreground = self.session.foreground_turns.clone();
+        let recovered = self
+            .session
+            .product_data_io
+            .run("recover original pending HITL requests", move || {
+                if !database.same_owner(&log.sqlite_database().map_err(|error| error.to_string())?)
+                {
+                    return Err(
+                        "HITL recovery and task runtime have different original SQLite owners"
+                            .to_owned(),
+                    );
+                }
+                let mut scope_cursor = None::<String>;
+                let mut changed = 0usize;
+                loop {
+                    let scopes = log
+                        .active_hitl_scopes(&workspace, scope_cursor.as_deref(), 512)
+                        .map_err(|error| error.to_string())?;
+                    for conversation in scopes.conversations {
+                        let mut cursor = None::<String>;
+                        loop {
+                            let page = log
+                                .active_hitl_requests(
+                                    &workspace,
+                                    &conversation,
+                                    cursor.as_deref(),
+                                    512,
+                                )
+                                .map_err(|error| error.to_string())?;
+                            for request in page.requests {
+                                if request.status
+                                    != crate::chat_event_log::HitlRequestStatus::Pending
+                                {
+                                    continue;
+                                }
+                                let identity = &request.receipt.identity;
+                                // Standalone transports without an application run retain
+                                // their explicit recovery contract; a cold log never guesses.
+                                let Some(run_id) = identity.scope.run_id.as_deref() else {
+                                    continue;
+                                };
+                                if store
+                                    .has_current_process_unsettled_owner(run_id)
+                                    .map_err(|error| error.to_string())?
+                                {
+                                    continue;
+                                }
+                                let live = foreground
+                                    .snapshots_for_conversation_scoped(&workspace, &conversation)
+                                    .map_err(|error| error.to_string())?
+                                    .iter()
+                                    .any(|turn| {
+                                        turn.run_id.as_deref() == Some(run_id)
+                                            && identity.scope.turn_id.as_deref()
+                                                == Some(turn.active_turn_id.as_str())
+                                    });
+                                if live {
+                                    continue;
+                                }
+                                if log
+                                    .mark_hitl_request_unknown(&request.receipt, request.revision)
+                                    .map_err(|error| error.to_string())?
+                                {
+                                    changed = changed.saturating_add(1);
+                                }
+                            }
+                            if !page.has_more {
+                                break;
+                            }
+                            let next = page.next_after.ok_or_else(|| {
+                                "pending HITL page has no progress cursor".to_owned()
+                            })?;
+                            if cursor.as_ref() == Some(&next) {
+                                return Err("pending HITL page did not advance".into());
+                            }
+                            cursor = Some(next);
+                        }
+                    }
+                    if !scopes.has_more {
+                        break;
+                    }
+                    let next = scopes
+                        .next_after
+                        .ok_or_else(|| "active HITL scopes have no progress cursor".to_owned())?;
+                    if scope_cursor.as_ref() == Some(&next) {
+                        return Err("active HITL scopes did not advance".into());
+                    }
+                    scope_cursor = Some(next);
+                }
+                Ok::<_, String>(changed)
+            })
+            .await;
+        match recovered {
+            Ok(Ok(recovered)) if recovered > 0 => tracing::info!(
+                workspace_id,
+                recovered,
+                "lost original HITL waiters retained as unknown; no request was replayed"
+            ),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => report.failed_scopes.push(format!(
+                "workspace {workspace_id} HITL current recovery: {error}"
+            )),
+            Err(error) => report.failed_scopes.push(format!(
+                "workspace {workspace_id} HITL recovery owner: {error}"
+            )),
+        }
+    }
+
     async fn reconcile_task_runs_at_boot(&self) -> TaskRunBootReport {
         let mut report = TaskRunBootReport::default();
         let chat_events = Arc::clone(&self.storage.chat_events);
@@ -2095,6 +2352,13 @@ impl AppState {
                 .push(format!("global conversation deletions: {error}"));
         }
         if let Some(store) = self.tasks.runtime.clone() {
+            self.reconcile_hitl_scope(
+                "global",
+                global_runtime.chat_events(),
+                store.clone(),
+                &mut report,
+            )
+            .await;
             self.reconcile_task_run_scope("global", store, false, &mut report)
                 .await;
         }
@@ -2154,6 +2418,7 @@ impl AppState {
         let workspace_receipt = ScopedWorkspaceIoReceipt {
             _lifetime: Some(control_lease.io_lifetime()),
             identity: host.workspace_io_identity(),
+            verified_application_files: Ok(host.resources().verified_application_file_resolver()),
         };
         let store = match host.task_runtime().await {
             Ok(store) => store,
@@ -2174,13 +2439,13 @@ impl AppState {
                     runtime_state: Some(host.resources().runtime_state_store()),
                     agent_pool: None,
                     task_runtime: Some(store.clone()),
-                    tool_executions: self.storage.tool_executions.clone(),
-                    chat_events: self.storage.chat_events.clone(),
+                    tool_executions: host.resources().tool_executions(),
+                    chat_events: host.resources().chat_events(),
                     foreground_turns: self.session.foreground_turns.clone(),
                     artifact_config: Some(crate::infra::tool_output_artifact_config(Some(
                         host.root(),
                     ))),
-                    workspace_io_receipt: workspace_receipt,
+                    workspace_io_receipt: workspace_receipt.clone(),
                     agent_router: Arc::clone(&self.agent_router),
                     agent_deliveries: Arc::clone(&self.agent_deliveries),
                 },
@@ -2191,6 +2456,9 @@ impl AppState {
                 "workspace {workspace_id} conversation deletions: {error}"
             ));
         }
+        let hitl_log = Arc::new(host.resources().chat_events().retaining(workspace_receipt));
+        self.reconcile_hitl_scope(&workspace_id, hitl_log, store.clone(), report)
+            .await;
         self.reconcile_task_run_scope(&workspace_id, store, activation, report)
             .await;
     }
@@ -2257,142 +2525,8 @@ impl AppState {
         }
         self.record_unsettled_task_runs(workspace_id, &store, activation, report)
             .await;
-        let candidates = match reconciler.paused_candidates().await {
-            Ok(candidates) => candidates,
-            Err(error) => {
-                report
-                    .failed_scopes
-                    .push(format!("{workspace_id}: {error}"));
-                return;
-            }
-        };
-        for run in candidates {
-            // Cron slots are owned by their durable occurrence admission. The
-            // scheduler starts before this recovery, so resuming a cron run
-            // here would take it away from the delivery that owns it (and could
-            // execute the prompt twice). Leave the run untouched and count it as
-            // blocked instead of silently dropping it.
-            if is_cron_owned_task_run(&run) {
-                tracing::warn!(
-                    workspace_id = %workspace_id,
-                    run_id = %run.run_id,
-                    "cron-owned TaskRun is not resumed by ordinary boot recovery"
-                );
-                report.blocked = report.blocked.saturating_add(1);
-                continue;
-            }
-            // BackgroundTaskService is the sole launcher owner for global
-            // background runs. AppState owns ordinary continuation recovery.
-            if workspace_id == "global" && run.conversation_id.starts_with("background:") {
-                continue;
-            }
-            if run.attended_mode == crate::tasks::task_runtime::AttendedMode::Attended {
-                report.blocked = report.blocked.saturating_add(1);
-                continue;
-            }
-            match reconciler.decision(&run.run_id, true, false).await {
-                Ok(crate::tasks::task_runtime::BootAutoResumeDecision::Blocked(_)) => {
-                    report.blocked = report.blocked.saturating_add(1);
-                    continue;
-                }
-                Ok(crate::tasks::task_runtime::BootAutoResumeDecision::Ready { .. }) => {}
-                Err(error) => {
-                    report
-                        .failed_scopes
-                        .push(format!("{workspace_id}/{} admission: {error}", run.run_id));
-                    continue;
-                }
-            }
-            let runtime = match self.chat_runtime_for_scope_locked(workspace_id).await {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    report
-                        .failed_scopes
-                        .push(format!("{workspace_id}/{} runtime: {error}", run.run_id));
-                    continue;
-                }
-            };
-            let sink = crate::chat_event_log::bind_boot_recovery_chat_sink(
-                self.storage.chat_events.clone(),
-                self.storage.tool_executions.clone(),
-                workspace_id.to_string(),
-                run.conversation_id.clone(),
-                run.root_message_id.clone(),
-            );
-            let resources = Arc::new(crate::chat_resources::ChatResources {
-                execution_scope: runtime.execution_scope().clone(),
-                workspace_io_receipt: Some(runtime.workspace_io_receipt()),
-                pool: runtime.pool(),
-                store: Some(store.clone()),
-                sink,
-                webhook_emitter: Some(self.webhook.emitter.clone()),
-                conv_id: Some(run.conversation_id.clone()),
-                root_message_id: run.root_message_id.clone(),
-                attachments: Vec::new(),
-                cancel: CancellationToken::new(),
-                review_integration: runtime.review_integration(),
-                memory_generation: None,
-                human_loop_provider: None,
-            });
-            crate::tasks::task_runtime::continuation::register_launcher(
-                &store,
-                &run.run_id,
-                runtime.primary_agent(),
-                resources,
-                run.root_message_id.clone(),
-                None,
-            );
-            match reconciler
-                .resume(&run.run_id, true, false, &self.tasks.cancel_token)
-                .await
-            {
-                Ok(crate::tasks::task_runtime::TaskRunBootOutcome::Resumed(_)) => {
-                    match crate::tasks::task_runtime::continuation::request_continue(
-                        &store,
-                        &run.run_id,
-                        crate::tasks::task_runtime::RunTurnOrigin::Recovery,
-                    ) {
-                        crate::tasks::task_runtime::continuation::ContinueRequestOutcome::Running(_) => {
-                            report.resumed = report.resumed.saturating_add(1);
-                        }
-                        outcome => {
-                            crate::tasks::task_runtime::continuation::clear_launcher(
-                                &store,
-                                &run.run_id,
-                            );
-                            report.failed_scopes.push(format!(
-                                "{workspace_id}/{} launcher: {outcome:?}",
-                                run.run_id
-                            ));
-                        }
-                    }
-                }
-                Ok(crate::tasks::task_runtime::TaskRunBootOutcome::Blocked(_)) => {
-                    crate::tasks::task_runtime::continuation::clear_launcher(
-                        &store,
-                        &run.run_id,
-                    );
-                    report.blocked = report.blocked.saturating_add(1);
-                }
-                Ok(crate::tasks::task_runtime::TaskRunBootOutcome::Cancelled) => {
-                    crate::tasks::task_runtime::continuation::clear_launcher(
-                        &store,
-                        &run.run_id,
-                    );
-                    return;
-                }
-                Err(error) => {
-                    crate::tasks::task_runtime::continuation::clear_launcher(
-                        &store,
-                        &run.run_id,
-                    );
-                    report.failed_scopes.push(format!(
-                        "{workspace_id}/{} resume: {error}",
-                        run.run_id
-                    ));
-                }
-            }
-        }
+        // Cold owner loss is terminal for that Run. A follow-up message uses
+        // the ordinary admission path and a new Run in the original session.
     }
 
     /// Count TaskRuns that are still `Running` after the recovery scan.
@@ -2482,6 +2616,8 @@ impl AppState {
             .await
         };
 
+        let service_result = service_result
+            .and_then(|service| service.with_runtime_context(Arc::new(self.global_chat_runtime())));
         match service_result {
             Ok(service) => {
                 let service =
@@ -3180,6 +3316,7 @@ impl AppState {
         {
             self.exit_workspace_inner_locked().await?;
         }
+        drop(current);
         // The watcher acknowledgement is a drain boundary for earlier file
         // events. Remove the exact generation before specialist teardown so a
         // delayed event cannot race host shutdown or same-id recreation.
@@ -3200,12 +3337,10 @@ impl AppState {
             hook.remove_workspace(workspace_id.as_str()).await?;
         }
         let chat_events = Arc::clone(&self.storage.chat_events);
-        let tool_executions = Arc::clone(&self.storage.tool_executions);
         let registry = Arc::clone(&self.workspace.registry);
         let workspace_id = workspace_id.clone();
         tokio::task::spawn_blocking(move || {
             chat_events.remove_workspace(workspace_id.as_str())?;
-            tool_executions.remove_workspace(workspace_id.as_str())?;
             registry.delete(&workspace_id).map_err(anyhow::Error::msg)
         })
         .await
@@ -3528,13 +3663,11 @@ impl AppState {
                     if let Some(ops) = app_ops {
                         service = service.with_app_ops(ops);
                     }
-                    Ok(
-                        crate::agent_control::register_agent_control_tools_on_agent(
-                            agent,
-                            Arc::new(service),
-                        )
-                        .await,
+                    Ok(crate::agent_control::register_agent_control_tools_on_agent(
+                        agent,
+                        Arc::new(service),
                     )
+                    .await)
                 }
             })
             .await;
@@ -3675,6 +3808,99 @@ impl AppState {
                 store: host.resources().conversation_store(),
             },
         )))
+    }
+
+    /// Read current local channel storage without loading project executors,
+    /// AgentPool, plugins or Review. A missing current database is distinct
+    /// from an unreadable/foreign scope and never creates a replacement file.
+    #[cfg(feature = "channels")]
+    pub(crate) async fn channel_chat_events_for_generation(
+        &self,
+        workspace_id: &str,
+        expected_generation: &str,
+    ) -> anyhow::Result<Option<Arc<crate::chat_event_log::ChatEventLog>>> {
+        let publication = self.workspace.transition.clone().read_owned().await;
+        if workspace_id == "global" {
+            validate_workspace_product_data_generation(None, expected_generation)
+                .map_err(anyhow::Error::msg)?;
+            drop(publication);
+            return Ok(Some(self.storage.chat_events.clone()));
+        }
+        let id = crate::workspace::WorkspaceId::from_raw(workspace_id.to_owned());
+        let registry = self.workspace.registry.clone();
+        let inspect_id = id.clone();
+        let workspace = self
+            .session
+            .product_data_io
+            .run("inspect original channel storage scope", move || {
+                registry.inspect(&inspect_id).map_err(anyhow::Error::msg)
+            })
+            .await
+            .map_err(anyhow::Error::msg)??;
+        anyhow::ensure!(
+            workspace.id == id,
+            "channel storage manifest belongs to another registered identity"
+        );
+        validate_workspace_product_data_generation(Some(&workspace), expected_generation)
+            .map_err(anyhow::Error::msg)?;
+        if let Some(host) = self.workspace.runtimes.loaded_host(&id).await {
+            let lease = self
+                .workspace
+                .runtimes
+                .acquire_control_for_host(&host)
+                .await?;
+            let original = host.workspace().await;
+            anyhow::ensure!(
+                original.id == workspace.id
+                    && original.opaque_product_data_generation()
+                        == workspace.opaque_product_data_generation(),
+                "channel storage belongs to a replaced workspace generation"
+            );
+            let log = host
+                .resources()
+                .chat_events()
+                .retaining(lease.io_lifetime());
+            // Thin scope inventory later captures execution with a fresh
+            // generation check. Holding this read lock across that await (or
+            // the next scope) would deadlock behind a queued writer.
+            drop(publication);
+            return Ok(Some(Arc::new(log)));
+        }
+        // The local workspace root names product storage even when its project
+        // cwd is SSH. No remote adapter or host execution is involved here.
+        self.session
+            .product_data_io
+            .run("read existing local channel database", move || {
+                let root = workspace.root.canonicalize()?;
+                anyhow::ensure!(root.is_dir(), "channel workspace root is not a directory");
+                let identity = crate::workspace::WorkspaceIoIdentity::workspace(&workspace);
+                let path = crate::workspace::layout::WorkspaceLayout::state_dir(&root)
+                    .join("state.sqlite");
+                let Some(database) =
+                    echo_agent::sqlite::SqliteDatabase::open_existing_workspace_core(
+                        path,
+                        identity.host_generation(),
+                        identity.workspace_id(),
+                    )?
+                else {
+                    return Ok(None);
+                };
+                let authority =
+                    crate::state::business_authority::BusinessRuntimeAuthority::acquire(
+                        &database,
+                        &crate::state::business_schema::business_scope_id(&database),
+                    )?;
+                // No business recovery runs in this discovery path. The original
+                // producer and publication lease only protect this accepted read.
+                let log = crate::chat_event_log::ChatEventLog::from_existing_database(
+                    database.retaining(authority),
+                )
+                .map_err(anyhow::Error::msg)?;
+                drop(publication);
+                Ok::<_, anyhow::Error>(Some(Arc::new(log)))
+            })
+            .await
+            .map_err(anyhow::Error::msg)?
     }
 
     /// Channel effects validate the current registry manifest under the same
@@ -3907,7 +4133,7 @@ impl AppState {
         self.chat_runtime_for_workspace_locked(workspace).await
     }
 
-    fn global_chat_runtime(&self) -> ScopedChatRuntime {
+    pub(crate) fn global_chat_runtime(&self) -> ScopedChatRuntime {
         let binding = &self.workspace.global_conversation;
         ScopedChatRuntime {
             _lifetime: ScopedRuntimeLifetime::Global,
@@ -3917,10 +4143,18 @@ impl AppState {
             workspace_io_identity: crate::workspace::WorkspaceIoIdentity::global(
                 self.workspace.global_execution_root.clone(),
             ),
+            workspace_generation: "global".to_string(),
             primary_agent: self.connection.primary_agent(),
+            tool_executions: self.storage.tool_executions.clone(),
+            chat_events: self.storage.chat_events.clone(),
+            business_database: self.storage.business_database.clone(),
+            trace_store: self.storage.trace_store.clone(),
+            product_data_root: self.storage.product_data_root.clone(),
+            artifact_config: self.storage.artifact_config.clone(),
             pool: self.connection.pool.clone(),
             task_runtime: self.tasks.runtime.clone(),
             review_integration: self.review_integration.clone(),
+            verified_application_files: self.storage.verified_application_files.clone(),
             conversation_store: binding.store.clone(),
             runtime_state_store: binding.runtime_state.clone(),
             deletions: binding.deletions.clone(),
@@ -3956,17 +4190,24 @@ impl AppState {
             )
             .await;
         }
-        self.attach_task_execution_target_resolver(&task_runtime, seed_pool);
         Ok(ScopedChatRuntime {
             _lifetime: ScopedRuntimeLifetime::Workspace {
                 _lease: control_lease,
             },
             execution_scope: host.execution_scope(),
             workspace_io_identity: host.workspace_io_identity(),
+            workspace_generation: host.workspace().await.opaque_product_data_generation(),
             primary_agent: execution.primary_agent(),
+            tool_executions: host.resources().tool_executions(),
+            chat_events: host.resources().chat_events(),
+            business_database: host.resources().business_database(),
+            trace_store: host.resources().trace_store(),
+            product_data_root: host.resources().state_dir().to_path_buf(),
+            artifact_config: host.resources().artifact_config(),
             pool: Some(execution.pool()),
             task_runtime: Some(task_runtime),
             review_integration: Some(execution.review_integration()),
+            verified_application_files: Ok(host.resources().verified_application_file_resolver()),
             conversation_store: Some(host.resources().conversation_store()),
             runtime_state_store: Some(host.resources().runtime_state_store()),
             deletions: host.resources().deletion_service(),
@@ -4322,15 +4563,16 @@ impl AppState {
     ) -> Result<(), AgentMessageSendError> {
         let workspace_id = target.workspace_id.as_str();
         let conversation_id = &target.conversation_id;
-        let pending = self
-            .storage
-            .conversation_archive
+        let runtime = self.chat_runtime_for_agent(target).await?;
+        let pending = runtime
+            .conversation_visibility()
+            .map_err(AgentMessageSendError::Conversation)?
             .pending_internal_turns(workspace_id, conversation_id)
+            .await
             .map_err(AgentMessageSendError::Conversation)?;
         let Some(intent) = pending.get(&payload.message_id) else {
             return Ok(());
         };
-        let runtime = self.chat_runtime_for_agent(target).await?;
         let instruction = render_agent_delivery_instruction(payload);
         self.settle_internal_delivery_visibility(
             &runtime,
@@ -4417,9 +4659,7 @@ impl AppState {
             }
         };
         let input = (|| -> std::io::Result<echo_agent::llm::types::Message> {
-            let spill_dir = crate::prepared_turn::resolve_user_input_spill_dir(Some(
-                runtime.execution_scope().root(),
-            ));
+            let spill_dir = runtime.user_input_spill_dir();
             let mut prepared =
                 crate::prepared_turn::PreparedUserTurn::runtime_instruction(instruction.clone());
             prepared.bind_agent_input(
@@ -4567,6 +4807,7 @@ impl AppState {
     /// 沿原输入日志固定唯一任务去向；此成功不代表TaskRuntime、mailbox或Applied。
     pub(crate) async fn bind_user_input_target(
         &self,
+        runtime: &ScopedChatRuntime,
         source: crate::conversation_input::ConversationInputSource,
         projection: &crate::conversation_input::ConversationInputProjection,
         run_id: &str,
@@ -4599,7 +4840,11 @@ impl AppState {
             payload: projection.payload.clone(),
         };
         input.validate()?;
-        self.conversation_inputs()
+        if runtime.execution_scope().workspace_id() != receipt.identity.address.workspace_id {
+            return Err("原输入与捕获的运行上下文不匹配，未投递".to_string());
+        }
+        runtime
+            .conversation_inputs()
             .bind_task_target(attempt.clone(), run_id.to_string())
             .await
             .map_err(|error| error.to_string())?;
@@ -4616,6 +4861,7 @@ impl AppState {
     /// 首轮沿既有RunTurnBinding传递原文；不把PreparedUserTurn引用预览当作完整Goal。
     pub async fn bind_initial_user_input(
         &self,
+        runtime: &ScopedChatRuntime,
         source: crate::conversation_input::ConversationInputSource,
         projection: &crate::conversation_input::ConversationInputProjection,
         binding: Option<crate::tasks::task_runtime::RunTurnBinding>,
@@ -4645,7 +4891,7 @@ impl AppState {
         });
         binding.run_id = Some(run_id.clone());
         let input = self
-            .bind_user_input_target(source, projection, &run_id, &binding.turn_id)
+            .bind_user_input_target(runtime, source, projection, &run_id, &binding.turn_id)
             .await?;
         Ok((binding, input))
     }
@@ -4681,7 +4927,7 @@ impl AppState {
             .task_runtime()
             .ok_or_else(|| "原输入的TaskRuntime不可用，未投递".to_string())?;
         let input = self
-            .bind_user_input_target(source, projection, &run_id, &attempt.turn_id)
+            .bind_user_input_target(&runtime, source, projection, &run_id, &attempt.turn_id)
             .await?;
         let turn_id = attempt.turn_id.clone();
         crate::tasks::task_runtime::TaskRuntimeOperation::new(store)
@@ -4881,8 +5127,9 @@ impl AppState {
                     )
                 })?
                 .epoch;
-            self.storage
-                .conversation_archive
+            runtime
+                .conversation_visibility()
+                .map_err(AgentMessageSendError::Conversation)?
                 .prepare_internal_turn(
                     target.workspace_id.as_str(),
                     &target.conversation_id,
@@ -4891,6 +5138,7 @@ impl AppState {
                     start_index,
                     &instruction,
                 )
+                .await
                 .map_err(AgentMessageSendError::Conversation)?;
         }
         let execution = match runtime.agent_for(&target.conversation_id).await {
@@ -4921,29 +5169,32 @@ impl AppState {
                 return Ok(true);
             }
         };
-        let spill_dir = crate::prepared_turn::resolve_user_input_spill_dir(Some(
-            runtime.execution_scope().root(),
-        ));
-        let mut turn = match crate::prepared_turn::PreparedUserTurn::build(
-            crate::prepared_turn::UserTurnInput {
-                text: &instruction,
-                attachments: &[],
-                spill_dir: &spill_dir,
-                conversation_id: Some(&target.conversation_id),
-                turn_id: Some(&root_turn_id),
-            },
-        )
-        .map_err(|error| error.to_string())
-        .and_then(|mut turn| {
-            turn.bind_agent_input(
-                &claim.payload,
-                &spill_dir,
-                &target.conversation_id,
-                &root_turn_id,
-            )
-            .map_err(|error| error.to_string())?;
-            Ok(turn)
-        }) {
+        let spill_dir = runtime.user_input_spill_dir();
+        let mut turn = match runtime
+            .verified_application_file_resolver()
+            .and_then(|resolver| {
+                crate::prepared_turn::PreparedUserTurn::build_with_resolver(
+                    crate::prepared_turn::UserTurnInput {
+                        text: &instruction,
+                        attachments: &[],
+                        spill_dir: &spill_dir,
+                        conversation_id: Some(&target.conversation_id),
+                        turn_id: Some(&root_turn_id),
+                    },
+                    resolver.as_deref(),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .and_then(|mut turn| {
+                turn.bind_agent_input(
+                    &claim.payload,
+                    &spill_dir,
+                    &target.conversation_id,
+                    &root_turn_id,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(turn)
+            }) {
             Ok(turn) => turn,
             Err(error) => {
                 let detail = format!("Agent message preparation failed: {error}");
@@ -4984,8 +5235,8 @@ impl AppState {
             crate::chat_event_log::bind_surface_chat_sink(
                 crate::chat_event_log::ChatSurface::Agent,
                 capture.clone(),
-                Arc::clone(&self.storage.chat_events),
-                Arc::clone(&self.storage.tool_executions),
+                runtime.chat_events(),
+                runtime.tool_executions(),
                 target.workspace_id.to_string(),
                 Some(target.conversation_id.clone()),
                 root_turn_id.clone(),
@@ -5276,18 +5527,20 @@ impl AppState {
         };
         let workspace_id = target.workspace_id.as_str();
         let conversation_id = &target.conversation_id;
-        if self
-            .storage
-            .conversation_archive
+        if runtime
+            .conversation_visibility()
+            .map_err(AgentMessageSendError::Conversation)?
             .internal_turn_is_settled(workspace_id, conversation_id, delivery_id)
+            .await
             .map_err(AgentMessageSendError::Conversation)?
         {
             return Ok(());
         }
-        let intent = self
-            .storage
-            .conversation_archive
+        let intent = runtime
+            .conversation_visibility()
+            .map_err(AgentMessageSendError::Conversation)?
             .pending_internal_turns(workspace_id, conversation_id)
+            .await
             .map_err(AgentMessageSendError::Conversation)?
             .remove(delivery_id)
             .ok_or_else(|| {
@@ -5325,9 +5578,11 @@ impl AppState {
                 ));
             }
         };
-        self.storage
-            .conversation_archive
+        runtime
+            .conversation_visibility()
+            .map_err(AgentMessageSendError::Conversation)?
             .settle_internal_turn(workspace_id, conversation_id, delivery_id, ids)
+            .await
             .map_err(AgentMessageSendError::Conversation)
     }
 
@@ -5620,10 +5875,20 @@ impl AppState {
                     },
                     execution_scope: host.execution_scope(),
                     workspace_io_identity: host.workspace_io_identity(),
+                    workspace_generation: host.workspace().await.opaque_product_data_generation(),
                     primary_agent: execution.primary_agent(),
+                    tool_executions: host.resources().tool_executions(),
+                    chat_events: host.resources().chat_events(),
+                    business_database: host.resources().business_database(),
+                    trace_store: host.resources().trace_store(),
+                    product_data_root: host.resources().state_dir().to_path_buf(),
+                    artifact_config: host.resources().artifact_config(),
                     pool: Some(execution.pool()),
                     task_runtime: Some(execution.task_runtime()),
                     review_integration: Some(execution.review_integration()),
+                    verified_application_files: Ok(host
+                        .resources()
+                        .verified_application_file_resolver()),
                     conversation_store: Some(resources.conversation_store()),
                     runtime_state_store: Some(resources.runtime_state_store()),
                     deletions: resources.deletion_service(),
@@ -5899,17 +6164,26 @@ impl AppState {
                 })?;
                 let execution = host.get_or_open_execution(seed_pool).await?;
                 let task_runtime = execution.task_runtime();
-                self.attach_task_execution_target_resolver(&task_runtime, seed_pool);
                 Ok(ScopedChatRuntime {
                     _lifetime: ScopedRuntimeLifetime::Workspace {
                         _lease: control_lease,
                     },
                     execution_scope: host.execution_scope(),
                     workspace_io_identity: host.workspace_io_identity(),
+                    workspace_generation: host.workspace().await.opaque_product_data_generation(),
                     primary_agent: execution.primary_agent(),
+                    tool_executions: host.resources().tool_executions(),
+                    chat_events: host.resources().chat_events(),
+                    business_database: host.resources().business_database(),
+                    trace_store: host.resources().trace_store(),
+                    product_data_root: host.resources().state_dir().to_path_buf(),
+                    artifact_config: host.resources().artifact_config(),
                     pool: Some(execution.pool()),
                     task_runtime: Some(task_runtime),
                     review_integration: Some(execution.review_integration()),
+                    verified_application_files: Ok(host
+                        .resources()
+                        .verified_application_file_resolver()),
                     conversation_store: Some(host.resources().conversation_store()),
                     runtime_state_store: Some(host.resources().runtime_state_store()),
                     deletions: host.resources().deletion_service(),
@@ -5926,10 +6200,18 @@ impl AppState {
                     workspace_io_identity: crate::workspace::WorkspaceIoIdentity::global(
                         self.workspace.global_execution_root.clone(),
                     ),
+                    workspace_generation: "global".to_string(),
                     primary_agent: self.connection.primary_agent(),
+                    tool_executions: self.storage.tool_executions.clone(),
+                    chat_events: self.storage.chat_events.clone(),
+                    business_database: self.storage.business_database.clone(),
+                    trace_store: self.storage.trace_store.clone(),
+                    product_data_root: self.storage.product_data_root.clone(),
+                    artifact_config: self.storage.artifact_config.clone(),
                     pool: self.connection.pool.clone(),
                     task_runtime: self.tasks.runtime.clone(),
                     review_integration: self.review_integration.clone(),
+                    verified_application_files: self.storage.verified_application_files.clone(),
                     conversation_store: binding.store.clone(),
                     runtime_state_store: binding.runtime_state.clone(),
                     deletions: binding.deletions.clone(),
@@ -6573,11 +6855,6 @@ impl AppState {
             Some(seed_pool) => Some(host.get_or_open_execution(seed_pool).await?),
             None => None,
         };
-        if let (Some(seed_pool), Some(execution)) =
-            (self.connection.pool.as_ref(), execution.as_ref())
-        {
-            self.attach_task_execution_target_resolver(&execution.task_runtime(), seed_pool);
-        }
         if let Some(execution) = execution.as_ref() {
             let conversation_id = uuid::Uuid::new_v4().to_string();
             execution
@@ -6601,7 +6878,7 @@ impl AppState {
                 deletions: resources.deletion_service(),
             };
         }
-        self.storage.tool_executions.register_artifact_config(
+        resources.tool_executions().register_artifact_config(
             crate::infra::tool_output_artifact_config(Some(&workspace.root)),
         );
         *self.workspace.current.write().await = Some(host);
@@ -7011,24 +7288,23 @@ impl AppStateAgentControlOps {
         request: &crate::agent_control::AgentHandoffRequest,
         operation_id: &str,
         message_count: usize,
+        catalog: &crate::conversation_archive::ConversationArchiveStore,
     ) -> Result<serde_json::Value, crate::agent_control::AgentControlError> {
-        let intent = state
-            .storage
-            .conversation_archive
+        let intent = catalog
             .handoff(operation_id)
+            .await
             .map_err(crate::agent_control::AgentControlError::Runtime)?
             .ok_or_else(|| {
                 crate::agent_control::AgentControlError::Runtime(
                     "handoff completion lost its durable intent".to_string(),
                 )
             })?;
-        state
-            .storage
-            .conversation_archive
+        catalog
             .advance_handoff(
                 operation_id,
                 crate::conversation_archive::ConversationHandoffPhase::SourceRetired,
             )
+            .await
             .map_err(crate::agent_control::AgentControlError::Runtime)?;
         let mut follow_up_delivered = false;
         if let Some(text) = request.follow_up.as_deref() {
@@ -7050,14 +7326,15 @@ impl AppStateAgentControlOps {
         let completed = crate::conversation_archive::CompletedConversationHandoff {
             operation_id: operation_id.to_string(),
             source_epoch: intent.source_epoch,
+            source_database_id: intent.source_database_id,
+            destination_database_id: intent.destination_database_id,
             follow_up: request.follow_up.clone(),
             message_count,
             follow_up_delivered,
         };
-        state
-            .storage
-            .conversation_archive
+        catalog
             .finish_handoff(completed.clone())
+            .await
             .map_err(crate::agent_control::AgentControlError::Runtime)?;
         Ok(Self::handoff_result(request, &completed))
     }
@@ -7202,17 +7479,6 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                         )
                     })?;
                     let probe_run_id = run_id.clone();
-                    let pool = runtime.pool().ok_or_else(|| {
-                        crate::agent_control::AgentControlError::Runtime(
-                            "workspace has no AgentPool".to_string(),
-                        )
-                    })?;
-                    let pool_execution =
-                        pool.acquire(&request.conversation_id)
-                            .await
-                            .map_err(|error| {
-                                crate::agent_control::AgentControlError::Runtime(error.to_string())
-                            })?;
                     let run_state =
                         crate::tasks::task_runtime::executor::TaskRuntimeOperation::new(
                             Arc::clone(&store),
@@ -7229,10 +7495,68 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                                 "run {run_id} not found"
                             ))
                         })?;
+                    if run_state.run.conversation_id != request.conversation_id {
+                        return Err(crate::agent_control::AgentControlError::Invalid(
+                            "task_run continuation belongs to another conversation".to_string(),
+                        ));
+                    }
+                    if run_state.run.status
+                        == crate::tasks::task_runtime::TaskRunStatus::Interrupted
+                    {
+                        // The router hydrates the original saved session; no old ToolCall
+                        // command or old invocation identity is copied into this input.
+                        let text = request.text.unwrap_or_else(|| format!(
+                            "先读取本会话已保存的消息、Todo和真实结果，再继续之前的工作：{}。上次运行已中断；效果不明的写操作先检查，不自动重发。",
+                            run_state.run.goal,
+                        ));
+                        let mut message = crate::agent_router::AgentMessage::agent_text(
+                            None,
+                            address,
+                            text.clone(),
+                        );
+                        message.message_id =
+                            crate::agent_control::interrupted_run_resume_message_id(
+                                &request.workspace_id,
+                                &request.conversation_id,
+                                &run_id,
+                                &text,
+                            );
+                        let receipt =
+                            state
+                                .send_agent_message_owned(message)
+                                .await
+                                .map_err(|error| {
+                                    crate::agent_control::AgentControlError::Runtime(
+                                        error.to_string(),
+                                    )
+                                })?;
+                        return Ok(serde_json::json!({
+                            "workspace_id": request.workspace_id,
+                            "conversation_id": request.conversation_id,
+                            "previous_run_id": run_id,
+                            "policy": "followup",
+                            "queue_receipt": receipt,
+                        }));
+                    }
+                    let pool = runtime.pool().ok_or_else(|| {
+                        crate::agent_control::AgentControlError::Runtime(
+                            "workspace has no AgentPool".to_string(),
+                        )
+                    })?;
+                    let pool_execution =
+                        pool.acquire(&request.conversation_id)
+                            .await
+                            .map_err(|error| {
+                                crate::agent_control::AgentControlError::Runtime(error.to_string())
+                            })?;
                     let expected =
                         crate::tasks::task_runtime::types::TaskRunResumeIdentity::capture(
                             &run_state,
                         );
+                    let resume_cancel = echo_agent::agent::CancellationToken::new();
+                    let delegation_scope = crate::tasks::task_runtime::task_delegation_scope::capture_task_execution_host(
+                        &runtime, &run_id, resume_cancel.clone(), None,
+                    ).await.map_err(|error| crate::agent_control::AgentControlError::Runtime(error.to_string()))?;
                     let launch = crate::tasks::task_runtime::launch_task_run_resume(
                         store,
                         expected,
@@ -7240,8 +7564,9 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                         Some(pool_execution),
                         runtime.review_integration(),
                         None,
-                        echo_agent::agent::CancellationToken::new(),
-                        None,
+                        resume_cancel,
+                        Some(runtime.workspace_io_invocation()),
+                        Some(delegation_scope),
                     )
                     .await
                     .map_err(|error| {
@@ -7295,6 +7620,7 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                 .storage
                 .conversation_archive
                 .completed_handoff(&handoff_operation_id)
+                .await
                 .map_err(crate::agent_control::AgentControlError::Runtime)?;
             if let Some(completed) = completed_handoff.as_ref()
                 && completed.follow_up != request.follow_up
@@ -7307,6 +7633,7 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                 .storage
                 .conversation_archive
                 .handoff(&handoff_operation_id)
+                .await
                 .map_err(crate::agent_control::AgentControlError::Runtime)?;
             if existing_handoff
                 .as_ref()
@@ -7327,6 +7654,42 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                     "source conversation store is unavailable".to_string(),
                 )
             })?;
+            let destination_runtime = state
+                .chat_runtime_for_scope(&request.destination_workspace_id)
+                .await
+                .map_err(|error| {
+                    crate::agent_control::AgentControlError::Runtime(error.to_string())
+                })?;
+            let destination_store = destination_runtime.conversation_store().ok_or_else(|| {
+                crate::agent_control::AgentControlError::Runtime(
+                    "destination conversation store is unavailable".to_string(),
+                )
+            })?;
+            let source_database_id = source_runtime
+                .sqlite_database()
+                .map_err(crate::agent_control::AgentControlError::Runtime)?
+                .database_id()
+                .to_string();
+            let destination_database_id = destination_runtime
+                .sqlite_database()
+                .map_err(crate::agent_control::AgentControlError::Runtime)?
+                .database_id()
+                .to_string();
+            if completed_handoff.as_ref().is_some_and(|receipt| {
+                receipt.source_database_id != source_database_id
+                    || receipt.destination_database_id != destination_database_id
+            }) || existing_handoff.as_ref().is_some_and(|intent| {
+                intent.source_database_id != source_database_id
+                    || intent.destination_database_id != destination_database_id
+            }) {
+                return Err(crate::agent_control::AgentControlError::Invalid(
+                    "handoff database incarnation changed".into(),
+                ));
+            }
+            let catalog = state.storage.conversation_archive.retaining((
+                source_runtime.workspace_io_receipt(),
+                destination_runtime.workspace_io_receipt(),
+            ));
             if let Some(completed) = completed_handoff.as_ref() {
                 let _source_identity = source_runtime
                     .deletions
@@ -7350,17 +7713,6 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                 }
                 return Ok(Self::handoff_result(&request, completed));
             }
-            let destination_runtime = state
-                .chat_runtime_for_scope(&request.destination_workspace_id)
-                .await
-                .map_err(|error| {
-                    crate::agent_control::AgentControlError::Runtime(error.to_string())
-                })?;
-            let destination_store = destination_runtime.conversation_store().ok_or_else(|| {
-                crate::agent_control::AgentControlError::Runtime(
-                    "destination conversation store is unavailable".to_string(),
-                )
-            })?;
             let (source_admission, destination_admission) =
                 if request.workspace_id < request.destination_workspace_id {
                     let source = if existing_handoff.is_some() {
@@ -7518,6 +7870,7 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                     &request,
                     &handoff_operation_id,
                     message_count,
+                    &catalog,
                 )
                 .await;
             };
@@ -7588,10 +7941,9 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                             && authority.epoch >= intent.target_base_epoch
                     })
             }) {
-                state
-                    .storage
-                    .conversation_archive
+                catalog
                     .abandon_handoff(&handoff_operation_id)
+                    .await
                     .map_err(crate::agent_control::AgentControlError::Runtime)?;
                 return Err(crate::agent_control::AgentControlError::Invalid(
                     "previous handoff attempt rolled back; submit a new request".to_string(),
@@ -7600,26 +7952,48 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
             let target_base_epoch = existing_handoff
                 .as_ref()
                 .map_or(1, |intent| intent.target_base_epoch);
+            if target_existing.is_none()
+                && crate::managed_runtime_identity::is_reserved_ordinary_runtime_id(
+                    &conversation.conversation_id,
+                )
+            {
+                if target_authority.is_none()
+                    && existing_handoff.as_ref().is_some_and(|intent| {
+                        intent.phase
+                            == crate::conversation_archive::ConversationHandoffPhase::Prepared
+                    })
+                {
+                    // Nothing was created. Release the legacy intent's admission fence.
+                    catalog
+                        .abandon_handoff(&handoff_operation_id)
+                        .await
+                        .map_err(crate::agent_control::AgentControlError::Runtime)?;
+                }
+                return Err(crate::agent_control::AgentControlError::Invalid(
+                    crate::managed_runtime_identity::RESERVED_CONVERSATION_ID.into(),
+                ));
+            }
             if existing_handoff.is_none() {
                 if target_existing.is_some() || target_authority.is_some() {
                     return Err(crate::agent_control::AgentControlError::Invalid(
                         "handoff destination conversation already exists".to_string(),
                     ));
                 }
-                state
-                    .storage
-                    .conversation_archive
+                catalog
                     .prepare_handoff(crate::conversation_archive::ConversationHandoffIntent {
                         operation_id: handoff_operation_id.clone(),
                         source_workspace_id: request.workspace_id.clone(),
                         destination_workspace_id: request.destination_workspace_id.clone(),
                         conversation_id: request.conversation_id.clone(),
                         source_epoch,
+                        source_database_id: source_database_id.clone(),
+                        destination_database_id: destination_database_id.clone(),
                         target_base_epoch,
                         source_fingerprint,
                         follow_up: request.follow_up.clone(),
                         phase: crate::conversation_archive::ConversationHandoffPhase::Prepared,
                     })
+                    .await
                     .map_err(crate::agent_control::AgentControlError::Runtime)?;
             }
             let target_created_here = target_existing.is_none();
@@ -7673,9 +8047,9 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                             "prepared handoff destination has unexpected transcript state"
                         );
                     }
-                    state
-                        .storage
-                        .conversation_archive
+                    destination_runtime
+                        .conversation_visibility()
+                        .map_err(anyhow::Error::msg)?
                         .prepare_visibility_transfer(
                             &request.destination_workspace_id,
                             &conversation.conversation_id,
@@ -7684,6 +8058,7 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                                 hidden_rows: hidden_rows.clone(),
                             },
                         )
+                        .await
                         .map_err(anyhow::Error::msg)?;
                 } else if acquired.epoch == imported_epoch {
                     let locator = destination_store
@@ -7781,10 +8156,9 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                     return Err(crate::agent_control::AgentControlError::Runtime(
                         match rollback {
                             Ok(_) => {
-                                state
-                                    .storage
-                                    .conversation_archive
+                                catalog
                                     .abandon_handoff(&handoff_operation_id)
+                                    .await
                                     .map_err(crate::agent_control::AgentControlError::Runtime)?;
                                 format!("destination import failed: {error}")
                             }
@@ -7799,13 +8173,12 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                     "destination import recovery failed: {error}; handoff debt retained"
                 )));
             }
-            state
-                .storage
-                .conversation_archive
+            catalog
                 .advance_handoff(
                     &handoff_operation_id,
                     crate::conversation_archive::ConversationHandoffPhase::TargetImported,
                 )
+                .await
                 .map_err(crate::agent_control::AgentControlError::Runtime)?;
             // 3. Aggregate deletion retires the source Agent and transcript.
             if let Err(error) = state
@@ -7844,10 +8217,9 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                     return Err(crate::agent_control::AgentControlError::Runtime(
                         match rollback {
                             Ok(_) => {
-                                state
-                                    .storage
-                                    .conversation_archive
+                                catalog
                                     .abandon_handoff(&handoff_operation_id)
+                                    .await
                                     .map_err(crate::agent_control::AgentControlError::Runtime)?;
                                 format!("source conversation retirement failed: {error}")
                             }
@@ -7863,7 +8235,14 @@ impl crate::agent_control::AgentControlAppOps for AppStateAgentControlOps {
                 )));
             }
             drop(destination_admission);
-            Self::finish_handoff(&state, &request, &handoff_operation_id, messages.len()).await
+            Self::finish_handoff(
+                &state,
+                &request,
+                &handoff_operation_id,
+                messages.len(),
+                &catalog,
+            )
+            .await
         })
     }
 }

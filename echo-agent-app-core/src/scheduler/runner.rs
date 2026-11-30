@@ -7,9 +7,7 @@
 //!
 //! All cron tasks route through the unified TaskRuntime executor
 //! (`drive_existing_cron_run`). Prompts are passed through unchanged; simple
-//! prompts are answered directly by the agent and materialized as a one-task
-//! Plan with completion evidence, while complex prompts drive task creation and
-//! execution.
+//! prompts由主Agent直接执行或按需委派，不创建应用DAG；目标证据规则保留。
 //!
 //! # Idempotent occurrences
 //!
@@ -34,7 +32,7 @@ use crate::tasks::task_runtime::executor::{
 use crate::tasks::task_runtime::store::RunDriverFailure;
 use crate::tasks::task_runtime::weixin_delivery::WeixinCronDelivery;
 use crate::tasks::task_runtime::{
-    AttendedMode, DomainProfile, OccurrenceIdentity, OccurrenceRunRequest, RunPlanPolicy, TaskRun,
+    AttendedMode, DomainProfile, OccurrenceIdentity, OccurrenceRunRequest, TaskRun,
     TaskRunExecutionProfile, TaskRunStatus, TaskRuntimeStore,
 };
 use echo_agent::agent::CancellationToken;
@@ -52,7 +50,7 @@ pub type SchedulerRunner = FrameworkSchedulerRunner;
 /// All cron prompts route through the unified supervised TaskRuntime executor
 /// in unattended mode. Simple prompts are answered directly by the agent
 /// and materialized as a one-task Plan with completion evidence; complex prompts
-/// drive task_create + task_execute.
+/// drive the original AgentTurnDriver without application graph tools.
 ///
 /// `AppState` provides the required `TaskRuntimeStore`. When an `AgentPool` is
 /// available, each cron run acquires its own Agent so worktree state cannot be
@@ -105,6 +103,29 @@ fn build_occurrence_fire_fn_with_cancel(
     scheduler_cancel: CancellationToken,
     notifications: Option<Arc<dyn WeixinCronDelivery>>,
 ) -> OccurrenceFireFn {
+    build_occurrence_fire_fn_with_runtime(
+        agent,
+        task_runtime_store,
+        pool,
+        webhook_emitter,
+        review_integration,
+        scheduler_cancel,
+        notifications,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_occurrence_fire_fn_with_runtime(
+    agent: AgentHandle,
+    task_runtime_store: Option<Arc<TaskRuntimeStore>>,
+    pool: Option<Arc<AgentPool>>,
+    webhook_emitter: Option<Arc<crate::webhook::WebhookEmitter>>,
+    review_integration: Option<Arc<crate::evolution::ReviewIntegration>>,
+    scheduler_cancel: CancellationToken,
+    notifications: Option<Arc<dyn WeixinCronDelivery>>,
+    original: Option<Arc<crate::state::ScopedChatRuntime>>,
+) -> OccurrenceFireFn {
     Arc::new(move |invocation: SchedulerInvocation| {
         let fallback_agent = agent.clone();
         let runtime_store = task_runtime_store.clone();
@@ -113,6 +134,7 @@ fn build_occurrence_fire_fn_with_cancel(
         let review_integration = review_integration.clone();
         let scheduler_cancel = scheduler_cancel.clone();
         let notifications = notifications.clone();
+        let original = original.clone();
         Box::pin(async move {
             let store = runtime_store.ok_or_else(|| {
                 echo_agent::error::ReactError::Other(
@@ -270,6 +292,9 @@ fn build_occurrence_fire_fn_with_cancel(
             #[cfg(feature = "channels")]
             let owned_identity = identity.clone();
             let waiter = registration.start(move |mut receipt_owner| async move {
+                if let Some(original) = original.as_ref() {
+                    receipt_owner.retain(original.as_ref().clone())?;
+                }
                 // The exact driver owns memory settlement before pool
                 // admission. A configured integration never falls back
                 // to an unpinned manager while a rebind is in progress.
@@ -300,7 +325,6 @@ fn build_occurrence_fire_fn_with_cancel(
                             .map_err(|error| format!("cron pool acquire failed: {error}"))?;
                         let agent = acquired.agent();
                         receipt_owner.retain(pool.retain_for_supervised_run(run_key, acquired))?;
-                        register_task_execute_on_agent(&agent, owned_store.clone()).await;
                         agent
                     }
                     None => fallback_agent,
@@ -313,16 +337,30 @@ fn build_occurrence_fire_fn_with_cancel(
                             format!("cron memory layer installation failed: {error}")
                         })?;
                 }
-                let result = drive_existing_cron_run(
-                    owned_store.clone(),
-                    run_agent,
-                    owned_run_id.clone(),
-                    &owned_task.id,
-                    &owned_fire_id,
-                    &owned_prompt,
-                    owned_cancel,
-                )
-                .await
+                let result = if let Some(original) = original {
+                    crate::tasks::task_runtime::executor::drive_existing_cron_run_with_runtime(
+                        owned_store.clone(),
+                        run_agent,
+                        owned_run_id.clone(),
+                        &owned_task.id,
+                        &owned_fire_id,
+                        &owned_prompt,
+                        owned_cancel,
+                        original,
+                    )
+                    .await
+                } else {
+                    drive_existing_cron_run(
+                        owned_store.clone(),
+                        run_agent,
+                        owned_run_id.clone(),
+                        &owned_task.id,
+                        &owned_fire_id,
+                        &owned_prompt,
+                        owned_cancel,
+                    )
+                    .await
+                }
                 .map_err(cron_execution_error);
                 let settled_run_id = result?;
                 #[cfg(feature = "channels")]
@@ -377,7 +415,7 @@ fn cron_occurrence_request(
         goal: prompt.to_string(),
         route: "parallel_readonly_delegation".to_string(),
         attended_mode: AttendedMode::Unattended,
-        execution_profile: TaskRunExecutionProfile::orchestrated(RunPlanPolicy::AllowDirect),
+        execution_profile: TaskRunExecutionProfile::long_running(),
     }
 }
 
@@ -428,6 +466,17 @@ fn duplicate_occurrence_outcome(
                 run.run_id
             )))
         }
+        TaskRunStatus::Interrupted => {
+            tracing::warn!(
+                occurrence_id = %occurrence_id,
+                run_id = %run.run_id,
+                "cron occurrence re-delivered after its original owner was interrupted; refusing to fire again"
+            );
+            Err(echo_agent::error::ReactError::Other(format!(
+                "cron occurrence {occurrence_id} belongs to interrupted run {}; duplicate delivery never fires a new attempt",
+                run.run_id
+            )))
+        }
         TaskRunStatus::Pending | TaskRunStatus::Running | TaskRunStatus::Paused => {
             tracing::warn!(
                 occurrence_id = %occurrence_id,
@@ -454,29 +503,28 @@ fn cron_execution_error(error: ExecError) -> RunDriverFailure {
     }
 }
 
-/// Register `task_execute` on a cron run's pool-acquired Agent. The normal
-/// shared pool registry already contains a conversation-aware tool; this fills
-/// the gap for standalone runners.
-async fn register_task_execute_on_agent(agent_handle: &AgentHandle, store: Arc<TaskRuntimeStore>) {
-    use crate::tasks::task_runtime::ExecuteTaskTool;
-    if agent_handle
-        .read(|agent| agent.tool_names().iter().any(|name| name == "task_execute"))
-        .await
-    {
-        return;
-    }
-    let tool = ExecuteTaskTool::new(store, agent_handle.clone());
-    let added = agent_handle
-        .write(|agent| {
-            agent.add_tool(Box::new(tool));
-            true
-        })
-        .await;
-    if added {
-        tracing::debug!("Registered task_execute tool on cron run agent");
-    } else {
-        tracing::warn!("Failed to register task_execute on cron run agent (write lock poisoned)");
-    }
+/// Production captures the original global or workspace context once. The
+/// scheduler owns occurrence policy; Agent execution uses the shared owner.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn new_scheduler_runner_for_runtime(
+    store: CronTaskStore,
+    cancel: CancellationToken,
+    original: Arc<crate::state::ScopedChatRuntime>,
+    webhook_emitter: Option<Arc<crate::webhook::WebhookEmitter>>,
+    notifications: Option<Arc<dyn WeixinCronDelivery>>,
+    schedule_store: Arc<dyn echo_agent::scheduler::ScheduleStore>,
+) -> echo_agent::error::Result<SchedulerRunner> {
+    let fire_fn = build_occurrence_fire_fn_with_runtime(
+        original.primary_agent(),
+        original.task_runtime(),
+        original.pool(),
+        webhook_emitter,
+        original.review_integration(),
+        cancel.clone(),
+        notifications,
+        Some(original),
+    );
+    SchedulerRunner::new_with_schedule_store(store, cancel, fire_fn, schedule_store).await
 }
 
 /// Convenience constructor: build a `SchedulerRunner` with the CLI's
@@ -494,6 +542,38 @@ pub async fn new_scheduler_runner(
     webhook_emitter: Option<Arc<crate::webhook::WebhookEmitter>>,
     review_integration: Option<Arc<crate::evolution::ReviewIntegration>>,
 ) -> echo_agent::error::Result<SchedulerRunner> {
+    let schedule_store: Arc<dyn echo_agent::scheduler::ScheduleStore> =
+        Arc::new(echo_agent::scheduler::InMemoryScheduleStore::new());
+    new_scheduler_runner_with_schedule_store(
+        store,
+        cancel,
+        agent,
+        task_runtime_store,
+        pool,
+        webhook_emitter,
+        review_integration,
+        schedule_store,
+    )
+    .await
+}
+
+/// Convenience constructor with an explicit occurrence business store.
+///
+/// Production wiring (the application owner) passes
+/// [`crate::scheduler::open_business_schedule_store`] so cron occurrences and
+/// their attempts live in the application database; the task-only variant above
+/// keeps occurrences process-local for embeddings and tests.
+#[allow(clippy::too_many_arguments)]
+pub async fn new_scheduler_runner_with_schedule_store(
+    store: CronTaskStore,
+    cancel: echo_agent::agent::CancellationToken,
+    agent: AgentHandle,
+    task_runtime_store: Option<Arc<TaskRuntimeStore>>,
+    pool: Option<Arc<AgentPool>>,
+    webhook_emitter: Option<Arc<crate::webhook::WebhookEmitter>>,
+    review_integration: Option<Arc<crate::evolution::ReviewIntegration>>,
+    schedule_store: Arc<dyn echo_agent::scheduler::ScheduleStore>,
+) -> echo_agent::error::Result<SchedulerRunner> {
     let fire_fn = build_occurrence_fire_fn_with_cancel(
         agent,
         task_runtime_store,
@@ -506,7 +586,7 @@ pub async fn new_scheduler_runner(
     // Occurrence-aware constructor: the callback receives the durable
     // occurrence identity (not just the mutable task), which is what makes the
     // TaskRun admission idempotent across retries.
-    SchedulerRunner::new_with_occurrence_context(store, cancel, fire_fn).await
+    SchedulerRunner::new_with_schedule_store(store, cancel, fire_fn, schedule_store).await
 }
 
 /// GUI background composition uses the same scheduler cancellation owner.
@@ -521,6 +601,35 @@ pub async fn new_scheduler_runner_with_weixin(
     review_integration: Option<Arc<crate::evolution::ReviewIntegration>>,
     notifications: Option<Arc<dyn WeixinCronDelivery>>,
 ) -> echo_agent::error::Result<SchedulerRunner> {
+    let schedule_store: Arc<dyn echo_agent::scheduler::ScheduleStore> =
+        Arc::new(echo_agent::scheduler::InMemoryScheduleStore::new());
+    new_scheduler_runner_with_weixin_and_schedule_store(
+        store,
+        cancel,
+        agent,
+        task_runtime_store,
+        pool,
+        webhook_emitter,
+        review_integration,
+        notifications,
+        schedule_store,
+    )
+    .await
+}
+
+/// GUI composition with an explicit occurrence business store.
+#[allow(clippy::too_many_arguments)]
+pub async fn new_scheduler_runner_with_weixin_and_schedule_store(
+    store: CronTaskStore,
+    cancel: CancellationToken,
+    agent: AgentHandle,
+    task_runtime_store: Option<Arc<TaskRuntimeStore>>,
+    pool: Option<Arc<AgentPool>>,
+    webhook_emitter: Option<Arc<crate::webhook::WebhookEmitter>>,
+    review_integration: Option<Arc<crate::evolution::ReviewIntegration>>,
+    notifications: Option<Arc<dyn WeixinCronDelivery>>,
+    schedule_store: Arc<dyn echo_agent::scheduler::ScheduleStore>,
+) -> echo_agent::error::Result<SchedulerRunner> {
     let fire_fn = build_occurrence_fire_fn_with_cancel(
         agent,
         task_runtime_store,
@@ -530,12 +639,12 @@ pub async fn new_scheduler_runner_with_weixin(
         cancel.clone(),
         notifications,
     );
-    SchedulerRunner::new_with_occurrence_context(store, cancel, fire_fn).await
+    SchedulerRunner::new_with_schedule_store(store, cancel, fire_fn, schedule_store).await
 }
 
 #[cfg(feature = "channels")]
 async fn deliver_weixin_without_changing_run(
-    store: &TaskRuntimeStore,
+    store: &Arc<TaskRuntimeStore>,
     identity: &OccurrenceIdentity,
     sender: Option<&dyn WeixinCronDelivery>,
 ) {
@@ -563,6 +672,133 @@ mod tests {
             chrono::Utc::now(),
             echo_agent::scheduler::SchedulerTrigger::Scheduled,
         )
+    }
+
+    /// Runner-level integration: the admission, the physical attempt and the
+    /// terminal receipt of one cron occurrence all live in the injected SQLite
+    /// business store, and a settled slot is never delivered twice.
+    #[tokio::test]
+    async fn sqlite_schedule_occurrence_and_delivery_settle_once_across_restart()
+    -> anyhow::Result<()> {
+        use echo_agent::scheduler::{ScheduleOccurrenceStatus, ScheduleStore};
+        use echo_agent::sqlite::rusqlite::params;
+        use echo_agent::sqlite::{DatabaseKind, SqliteDatabase};
+
+        let directory = tempfile::tempdir()?;
+        let database = SqliteDatabase::open_in_memory(
+            DatabaseKind::User,
+            "scheduler-runner-integration",
+            None,
+        )?;
+        let schedule_store = Arc::new(crate::scheduler::open_schedule_store(&database, "user")?);
+        let task_database = SqliteDatabase::open_workspace_core(
+            directory.path().join("task-state.sqlite"),
+            "cron-integration-fixture",
+            "cron-integration",
+        )?;
+        let store = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+            task_database,
+            "cron-integration",
+        )?);
+        let _original_resource_root = store.test_resource_scope();
+        let llm = Arc::new(MockLlmClient::new().with_response("integrated answer"));
+        let calls = llm.clone();
+        let agent = AgentHandle::new(
+            ReactAgentBuilder::new()
+                .llm_client(llm)
+                .system_prompt("integration")
+                .build()?,
+        );
+        let fire_fn = build_occurrence_fire_fn(agent, Some(store.clone()), None, None, None);
+        let runner = FrameworkSchedulerRunner::new_with_schedule_store(
+            CronTaskStore::new().with_path(directory.path().join("tasks.json")),
+            CancellationToken::new(),
+            fire_fn,
+            schedule_store.clone(),
+        )
+        .await?;
+        let task = CronTask::new("integration", "*/5 * * * *", "run the integration prompt");
+        let task_id = task.id.clone();
+        runner.add_task(task).await?;
+
+        let receipt = runner.run_once_with_receipt(&task_id).await?;
+        let occurrence_id = receipt.occurrence.occurrence_id.clone();
+        assert_eq!(
+            receipt.terminal_receipt.status,
+            ScheduleOccurrenceStatus::Settled
+        );
+        assert_eq!(receipt.terminal_receipt.occurrence_id, occurrence_id);
+        assert_eq!(
+            receipt.terminal_receipt.store_identity,
+            schedule_store.store_identity()
+        );
+
+        // The occurrence row and its internal delivery row are in the same
+        // database, and the delivery attempt is terminal.
+        let occurrence = schedule_store
+            .load_occurrence(&occurrence_id)?
+            .ok_or_else(|| anyhow::anyhow!("stored occurrence missing"))?;
+        assert_eq!(occurrence.status, ScheduleOccurrenceStatus::Settled);
+        assert_eq!(
+            occurrence.delivery_id.as_deref(),
+            Some(occurrence_id.as_str()),
+            "the occurrence owns its same-database delivery record"
+        );
+        let delivery_status: String = database.read_blocking(None, |connection| {
+            connection
+                .query_row(
+                    "SELECT status FROM echo_agent_delivery
+                      WHERE scope_id = ?1 AND delivery_id = ?2",
+                    params!["user", occurrence_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+        })?;
+        assert_eq!(delivery_status, "turn_settled");
+        assert!(schedule_store.unsettled_occurrences(8)?.is_empty());
+        assert_eq!(calls.call_count(), 1);
+
+        // Restart: release the definition owner, then reopen against the same
+        // schedule store. The settled occurrence must not be delivered again.
+        drop(runner);
+        let reopened_agent = AgentHandle::new(
+            ReactAgentBuilder::new()
+                .llm_client(calls.clone())
+                .system_prompt("integration")
+                .build()?,
+        );
+        let reopened_fire =
+            build_occurrence_fire_fn(reopened_agent, Some(store.clone()), None, None, None);
+        let reopened = FrameworkSchedulerRunner::new_with_schedule_store(
+            CronTaskStore::new().with_path(directory.path().join("tasks.json")),
+            CancellationToken::new(),
+            reopened_fire,
+            schedule_store.clone(),
+        )
+        .await?;
+        assert!(schedule_store.unsettled_occurrences(8)?.is_empty());
+        assert_eq!(
+            schedule_store
+                .load_occurrence(&occurrence_id)?
+                .map(|stored| stored.status),
+            Some(ScheduleOccurrenceStatus::Settled),
+            "the settled slot survives the restart unchanged"
+        );
+        let completed = store.list_runs_in(&[TaskRunStatus::Completed])?;
+        assert_eq!(completed.len(), 1, "one settled occurrence owns one run");
+        assert_eq!(
+            schedule_store
+                .load_occurrence(&occurrence_id)?
+                .map(|stored| stored.status),
+            Some(ScheduleOccurrenceStatus::Settled),
+            "the original occurrence was not retriggered"
+        );
+        assert_eq!(
+            receipt.terminal_receipt.attempt, 1,
+            "the first physical attempt settled the slot"
+        );
+        let _ = reopened;
+        Ok(())
     }
 
     #[test]
@@ -595,13 +831,18 @@ mod tests {
             .build()
             .map_err(|error| error.to_string())?;
         let handle = AgentHandle::new(agent);
-        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
-        let _resource_scope = store.test_resource_scope();
         let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
-        store
-            .rebind_shadow_root(workspace.path().join("tasks"), "cron-workspace")
-            .await
-            .map_err(|error| error.to_string())?;
+        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+            workspace.path().join("task-state.sqlite"),
+            "cron-workspace-fixture",
+            "cron-workspace",
+        )
+        .map_err(|error| error.to_string())?;
+        let store = Arc::new(
+            TaskRuntimeStore::open_for_workspace_sqlite(database, "cron-workspace")
+                .map_err(|error| error.to_string())?,
+        );
+        let _resource_scope = store.test_resource_scope();
 
         // runtime_store 接管所有 prompt，并统一进入 supervised driver。
         let fire_fn = build_occurrence_fire_fn(handle, Some(store.clone()), None, None, None);
@@ -870,13 +1111,18 @@ mod tests {
             .system_prompt("test")
             .build()
             .map_err(|error| error.to_string())?;
-        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
-        let _resource_scope = store.test_resource_scope();
         let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
-        store
-            .rebind_shadow_root(workspace.path().join("tasks"), "cron-workspace")
-            .await
-            .map_err(|error| error.to_string())?;
+        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+            workspace.path().join("task-state.sqlite"),
+            "cron-workspace-fixture",
+            "cron-workspace",
+        )
+        .map_err(|error| error.to_string())?;
+        let store = Arc::new(
+            TaskRuntimeStore::open_for_workspace_sqlite(database, "cron-workspace")
+                .map_err(|error| error.to_string())?,
+        );
+        let _resource_scope = store.test_resource_scope();
         let fire_fn = build_occurrence_fire_fn(
             AgentHandle::new(agent),
             Some(store.clone()),
@@ -1006,13 +1252,18 @@ mod tests {
             .system_prompt("test")
             .build()
             .map_err(|error| error.to_string())?;
-        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
-        let _resource_scope = store.test_resource_scope();
         let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
-        store
-            .rebind_shadow_root(workspace.path().join("tasks"), "cron-workspace")
-            .await
-            .map_err(|error| error.to_string())?;
+        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+            workspace.path().join("task-state.sqlite"),
+            "cron-workspace-fixture",
+            "cron-workspace",
+        )
+        .map_err(|error| error.to_string())?;
+        let store = Arc::new(
+            TaskRuntimeStore::open_for_workspace_sqlite(database, "cron-workspace")
+                .map_err(|error| error.to_string())?,
+        );
+        let _resource_scope = store.test_resource_scope();
 
         let task = CronTask::new("paused", "*/5 * * * *", "paused slot");
         let scheduled_at = chrono::Utc::now();
@@ -1100,395 +1351,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_scheduler_fire_fn_keeps_task_unknown_and_original_occurrence_nonterminal()
-    -> anyhow::Result<()> {
-        use echo_agent::delivery::{DeliveryEvent, DeliveryOutcome};
-        use echo_agent::error::ReactError;
-        use echo_agent::llm::{ChatChunk, ChatRequest, ChatResponse, LlmClient};
-        use futures::future::BoxFuture;
-        use futures::stream::BoxStream;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use tokio::sync::Notify;
-
-        // The gate is in the real Agent's provider call, not around FireFn.
-        // The backend is test-owned async work; it is not an OS-process proof.
-        struct ProviderGate {
-            store: std::sync::Weak<TaskRuntimeStore>,
-            unknown: bool,
-            entered: Notify,
-            output: Notify,
-            physical_release: Arc<Notify>,
-            backend: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-            capacity: Arc<tokio::sync::Semaphore>,
-            physical_closed: Arc<AtomicBool>,
-            calls: AtomicUsize,
-            identity: std::sync::Mutex<Option<(String, Option<String>)>>,
-        }
-
-        impl ProviderGate {
-            async fn admitted_identity(
-                &self,
-            ) -> echo_agent::error::Result<(String, Option<String>)> {
-                if self.calls.fetch_add(1, Ordering::SeqCst) != 0 {
-                    return Err(ReactError::Other("unexpected second provider call".into()));
-                }
-                let store = self
-                    .store
-                    .upgrade()
-                    .ok_or_else(|| ReactError::Other("original store lost".into()))?;
-                let runs = store
-                    .list_runs_in(&[
-                        TaskRunStatus::Pending,
-                        TaskRunStatus::Running,
-                        TaskRunStatus::Paused,
-                        TaskRunStatus::Completed,
-                        TaskRunStatus::Failed,
-                        TaskRunStatus::Cancelled,
-                    ])
-                    .map_err(|error| ReactError::Other(error.to_string()))?;
-                if runs.len() != 1 {
-                    return Err(ReactError::Other(
-                        "provider did not receive exactly one original TaskRun".into(),
-                    ));
-                }
-                let run = runs
-                    .first()
-                    .ok_or_else(|| ReactError::Other("original TaskRun absent".into()))?;
-                let snapshot = store
-                    .get_run_state(&run.run_id)
-                    .map_err(|error| ReactError::Other(error.to_string()))?
-                    .ok_or_else(|| ReactError::Other("original Run state absent".into()))?;
-                if snapshot.event_index.physical_owner_intents.len() != 1 {
-                    return Err(ReactError::Other(
-                        "provider started without its original durable intent".into(),
-                    ));
-                }
-                let intent = snapshot
-                    .event_index
-                    .physical_owner_intents
-                    .first()
-                    .ok_or_else(|| ReactError::Other("original intent absent".into()))?;
-                if intent.run_id != run.run_id || intent.physical_terminal_observed {
-                    return Err(ReactError::Other(
-                        "provider intent identity/finality mismatch".into(),
-                    ));
-                }
-                let identity = (intent.run_id.clone(), intent.execution_id.clone());
-                *self
-                    .identity
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(identity.clone());
-                let permit = self
-                    .capacity
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|error| ReactError::Other(error.to_string()))?;
-                let release = self.physical_release.clone();
-                let closed = self.physical_closed.clone();
-                let (started, ready) = tokio::sync::oneshot::channel();
-                let backend = tokio::spawn(async move {
-                    let _original_permit = permit;
-                    let _ = started.send(());
-                    release.notified().await;
-                    closed.store(true, Ordering::SeqCst);
-                });
-                *self
-                    .backend
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(backend);
-                ready
-                    .await
-                    .map_err(|error| ReactError::Other(error.to_string()))?;
-                self.entered.notify_one();
-                self.output.notified().await;
-                Ok(identity)
-            }
-
-            fn response(&self, identity: (String, Option<String>)) -> MockLlmClient {
-                if self.unknown {
-                    MockLlmClient::new().with_error(ReactError::ExecutionNotSettled {
-                        run_id: identity.0,
-                        execution_id: identity.1,
-                    })
-                } else {
-                    MockLlmClient::new().with_response("normal cron physical result")
-                }
-            }
-
-            async fn finish_backend(&self) -> anyhow::Result<()> {
-                self.physical_release.notify_one();
-                let backend = self
-                    .backend
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .take()
-                    .ok_or_else(|| anyhow::anyhow!("original provider backend absent"))?;
-                tokio::time::timeout(std::time::Duration::from_secs(10), backend).await??;
-                Ok(())
-            }
-        }
-
-        impl LlmClient for ProviderGate {
-            fn chat(
-                &self,
-                request: ChatRequest,
-            ) -> BoxFuture<'_, echo_agent::error::Result<ChatResponse>> {
-                Box::pin(async move {
-                    let identity = self.admitted_identity().await?;
-                    self.response(identity).chat(request).await
-                })
-            }
-            fn chat_stream(
-                &self,
-                request: ChatRequest,
-            ) -> BoxFuture<
-                '_,
-                echo_agent::error::Result<BoxStream<'static, echo_agent::error::Result<ChatChunk>>>,
-            > {
-                Box::pin(async move {
-                    let identity = self.admitted_identity().await?;
-                    self.response(identity).chat_stream(request).await
-                })
-            }
-            fn model_name(&self) -> &str {
-                "mock-model"
-            }
-        }
-
-        struct ReleaseOnError(Arc<ProviderGate>);
-        impl Drop for ReleaseOnError {
-            fn drop(&mut self) {
-                self.0.output.notify_one();
-                self.0.physical_release.notify_one();
-            }
-        }
-
-        type Event = DeliveryEvent<String, serde_json::Value>;
-        fn original_events(path: &std::path::Path) -> anyhow::Result<Vec<Event>> {
-            // Read only the real writer's batch records using its public Event
-            // DTO. Opening a second FileEventJournal with a different payload
-            // TypeId would replace the original authority and is not allowed.
-            let mut events = Vec::new();
-            for line in std::fs::read_to_string(path)?.lines() {
-                let frame: serde_json::Value = serde_json::from_str(line)?;
-                let records = frame
-                    .get("records")
-                    .and_then(serde_json::Value::as_array)
-                    .ok_or_else(|| anyhow::anyhow!("original journal batch records absent"))?;
-                for record in records {
-                    let event = record
-                        .get("event")
-                        .ok_or_else(|| anyhow::anyhow!("original record event absent"))?;
-                    events.push(serde_json::from_value(event.clone())?);
-                }
-            }
-            Ok(events)
-        }
-
-        for unknown in [false, true] {
-            let directory = tempfile::tempdir()?;
-            let store = Arc::new(TaskRuntimeStore::new_in_memory()?);
-            let _original_resource_root = store.test_resource_scope();
+    async fn interrupted_occurrence_is_not_refired_as_a_new_cron_attempt() -> Result<(), String> {
+        let llm = Arc::new(MockLlmClient::new().with_response("must not run"));
+        let agent = ReactAgentBuilder::new()
+            .llm_client(llm.clone())
+            .system_prompt("test")
+            .build()
+            .map_err(|error| error.to_string())?;
+        let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+            workspace.path().join("task-state.sqlite"),
+            "cron-interrupted-fixture",
+            "cron-interrupted",
+        )
+        .map_err(|error| error.to_string())?;
+        let store = Arc::new(
+            TaskRuntimeStore::open_for_workspace_sqlite(database, "cron-interrupted")
+                .map_err(|error| error.to_string())?,
+        );
+        let _resource_scope = store.test_resource_scope();
+        let task = CronTask::new(
+            "interrupted",
+            "*/5 * * * *",
+            "preserve the original occurrence",
+        );
+        let scheduled_at = chrono::Utc::now();
+        let invocation = SchedulerInvocation::new(
+            "cron-scheduled:interrupted",
+            task.clone(),
+            scheduled_at,
+            echo_agent::scheduler::SchedulerTrigger::Scheduled,
+        );
+        let identity =
+            OccurrenceIdentity::from_scheduler_invocation(store.active_workspace_id(), &invocation);
+        let request = cron_occurrence_request(&identity, &task, task.prompt.as_str());
+        let (run, created) = store
+            .get_or_create_occurrence_run(&request)
+            .map_err(|error| error.to_string())?;
+        assert!(created);
+        store
+            .transition_run(&run.run_id, TaskRunStatus::Running)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
             store
-                .rebind_shadow_root(directory.path().join("TaskRun"), "cron-real-chain")
-                .await?;
-            let gate = Arc::new(ProviderGate {
-                store: Arc::downgrade(&store),
-                unknown,
-                entered: Notify::new(),
-                output: Notify::new(),
-                physical_release: Arc::new(Notify::new()),
-                backend: std::sync::Mutex::new(None),
-                capacity: Arc::new(tokio::sync::Semaphore::new(1)),
-                physical_closed: Arc::new(AtomicBool::new(false)),
-                calls: AtomicUsize::new(0),
-                identity: std::sync::Mutex::new(None),
-            });
-            let _release_on_error = ReleaseOnError(gate.clone());
-            let agent = AgentHandle::new(
-                ReactAgentBuilder::new()
-                    .llm_client(gate.clone())
-                    .system_prompt("test")
-                    .build()?,
-            );
-            let cancel = CancellationToken::new();
-            let definition = directory.path().join("tasks.json");
-            // CronTaskStore::occurrence_paths appends this suffix to the full
-            // selected definition filename; the test does not invent a store.
-            let journal = directory.path().join("tasks.json.occurrences.jsonl");
-            let runner = Arc::new(
-                new_scheduler_runner(
-                    CronTaskStore::new().with_path(definition),
-                    cancel,
-                    agent,
-                    Some(store.clone()),
-                    None,
-                    None,
-                    None,
-                )
-                .await?,
-            );
-            let task = CronTask::new("real consumer chain", "* * * * *", "read-only answer");
-            let task_id = task.id.clone();
-            runner.add_task(task).await?;
-            let original_runner = runner.clone();
-            let original_task_id = task_id.clone();
-            let manual =
-                tokio::spawn(async move { original_runner.run_once(&original_task_id).await });
-            tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
-                .await?;
-            let provider_identity = gate
-                .identity
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("actual provider identity absent"))?;
-            let before = store
-                .get_run_state(&provider_identity.0)?
-                .ok_or_else(|| anyhow::anyhow!("original run snapshot absent"))?;
-            let before_run = store
-                .get_run(&provider_identity.0)?
-                .ok_or_else(|| anyhow::anyhow!("original run absent"))?;
-            let entered_events = original_events(&journal)?;
-            let claims: Vec<_> = entered_events
-                .iter()
-                .filter_map(|event| match event {
-                    Event::Claimed {
-                        message_id,
-                        attempt_id,
-                        ..
-                    } => Some((message_id.clone(), attempt_id.clone())),
-                    _ => None,
-                })
-                .collect();
-            let original_claim = claims
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("actual scheduler claim absent"))?;
-            let held = !manual.is_finished()
-                && gate.capacity.available_permits() == 0
-                && !gate.physical_closed.load(Ordering::SeqCst);
-            if !unknown {
-                gate.finish_backend().await?;
-            }
-            gate.output.notify_one();
-            let result = tokio::time::timeout(std::time::Duration::from_secs(10), manual).await??;
-            let after_run = store
-                .get_run(&provider_identity.0)?
-                .ok_or_else(|| anyhow::anyhow!("original run disappeared"))?;
-            let after = store
-                .get_run_state(&provider_identity.0)?
-                .ok_or_else(|| anyhow::anyhow!("original state disappeared"))?;
-            let task_events = store.list_events(&provider_identity.0, 0)?;
-            let same_run_rejected = unknown
-                && store
-                    .reserve_run_driver_admission(
-                        provider_identity.0.clone(),
-                        CancellationToken::new(),
-                    )
-                    .is_err();
-            let mut handle = runner.clone().spawn();
-            let shutdown =
-                tokio::time::timeout(std::time::Duration::from_secs(10), handle.shutdown()).await?;
-            let repeated =
-                tokio::time::timeout(std::time::Duration::from_secs(10), handle.join()).await?;
-            let final_events = original_events(&journal)?;
-            let final_tasks = runner.list_tasks().await;
-            let final_task = final_tasks
-                .iter()
-                .find(|task| task.id == task_id)
-                .ok_or_else(|| anyhow::anyhow!("original cron definition disappeared"))?;
-            let callback_held_after_observation = gate.capacity.available_permits() == 0
-                && !gate.physical_closed.load(Ordering::SeqCst);
-            if unknown {
-                gate.finish_backend().await?;
-            }
-            let original_backend_joined = gate.capacity.available_permits() == 1
-                && gate.physical_closed.load(Ordering::SeqCst);
-            // No store/occurrence terminal acknowledgement is fabricated from
-            // the test's physical join. Unknown with no late source stays so.
-            assert!(held && original_backend_joined);
-            assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
-            assert_eq!(claims.len(), 1);
-            let final_claims: Vec<_> = final_events
-                .iter()
-                .filter_map(|event| match event {
-                    Event::Claimed {
-                        message_id,
-                        attempt_id,
-                        ..
-                    } => Some((message_id.clone(), attempt_id.clone())),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(final_claims, claims);
-            assert_eq!(final_events.iter().filter(|event| matches!(event, Event::EffectStarted { message_id, attempt_id, .. } if message_id == &original_claim.0 && attempt_id == &original_claim.1)).count(), 1);
-            let all_runs = store.list_runs_in(&[
-                TaskRunStatus::Pending,
-                TaskRunStatus::Running,
-                TaskRunStatus::Paused,
-                TaskRunStatus::Completed,
-                TaskRunStatus::Failed,
-                TaskRunStatus::Cancelled,
-            ])?;
-            assert_eq!(all_runs.len(), 1);
-            if unknown {
-                assert!(
-                    matches!(result, Err(ReactError::ExecutionNotSettled { run_id, execution_id }) if run_id == provider_identity.0 && execution_id == provider_identity.1)
-                );
-                assert_eq!(after_run.status, before_run.status);
-                assert!(!matches!(
-                    after_run.status,
-                    TaskRunStatus::Completed | TaskRunStatus::Failed | TaskRunStatus::Cancelled
-                ));
-                assert_eq!(
-                    after.event_index.physical_owner_intents,
-                    before.event_index.physical_owner_intents
-                );
-                assert!(store.has_unsettled_driver_resources() && same_run_rejected);
-                assert!(callback_held_after_observation);
-                assert!(!task_events.iter().any(|event| matches!(
-                    event.event_type,
-                    crate::tasks::task_runtime::RuntimeEventKind::RunCompleted
-                        | crate::tasks::task_runtime::RuntimeEventKind::RunFailed
-                        | crate::tasks::task_runtime::RuntimeEventKind::RunCancelled
-                )));
-                let exact_occurrence = |error: &echo_agent::error::Result<()>| {
-                    matches!(error,
-                    Err(ReactError::ExecutionNotSettled { run_id, execution_id: Some(attempt) })
-                    if run_id == &original_claim.0 && attempt == &original_claim.1)
-                };
-                assert!(exact_occurrence(&shutdown) && exact_occurrence(&repeated));
-                assert!(final_task.last_result.is_none() && final_task.last_run_at.is_none());
-                assert!(
-                    !final_events
-                        .iter()
-                        .any(|event| matches!(event, Event::TurnSettled { .. }))
-                );
-            } else {
-                let answer = result?;
-                assert_eq!(after_run.status, TaskRunStatus::Completed);
-                assert!(after.event_index.physical_owner_intents.is_empty());
-                assert!(!store.has_unsettled_driver_resources());
-                assert_eq!(final_task.last_result.as_deref(), Some(answer.as_str()));
-                assert!(final_task.last_run_at.is_some());
-                assert!(shutdown.is_ok() && repeated.is_ok());
-                assert_eq!(
-                    final_events
-                        .iter()
-                        .filter(|event| matches!(event, Event::TurnSettled {
-                    message_id, attempt_id, outcome: DeliveryOutcome::Completed, ..
-                } if message_id == &original_claim.0 && attempt_id == &original_claim.1))
-                        .count(),
-                    1
-                );
-            }
-            // Spawning and immediately cancelling the loop is not claimed to
-            // exercise recovery/replay; that remains the framework's own proof.
-            // This composition proves the existing claim and callback count
-            // survive real shutdown/re-observation without false settlement.
-        }
+                .recover_incomplete()
+                .map_err(|error| error.to_string())?,
+            1
+        );
+        let before = store
+            .get_run_state(&run.run_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("interrupted cron Run disappeared")?;
+        assert_eq!(before.run.status, TaskRunStatus::Interrupted);
+
+        let fire = build_occurrence_fire_fn(
+            AgentHandle::new(agent),
+            Some(store.clone()),
+            None,
+            None,
+            None,
+        );
+        let retry = SchedulerInvocation::new(
+            "cron-scheduled:interrupted",
+            task,
+            scheduled_at,
+            echo_agent::scheduler::SchedulerTrigger::Scheduled,
+        );
+        let error = fire(retry)
+            .await
+            .err()
+            .ok_or_else(|| "interrupted occurrence was reported as successful".to_string())?
+            .to_string();
+        assert!(error.contains("interrupted"), "{error}");
+        assert_eq!(
+            llm.call_count(),
+            0,
+            "duplicate occurrence must not call the model"
+        );
+        let after = store
+            .get_run_state(&run.run_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("interrupted cron Run disappeared after duplicate")?;
+        assert_eq!(after.run.status, TaskRunStatus::Interrupted);
+        assert_eq!(after.journal_sequence, before.journal_sequence);
         Ok(())
     }
 
@@ -1779,15 +1724,45 @@ mod tests {
     }
 
     /// This starts with the REAL Framework run_once owner. Its callback and
-    /// occurrence both complete despite a failed notification journal append.
+    /// occurrence both complete despite a failed notification SQL phase commit.
     /// New stores and the SAME public after-channel-start recovery entry must
     /// recover that obligation without invoking an Agent or scheduler fire.
     #[cfg(feature = "channels")]
     #[tokio::test]
     async fn completed_framework_occurrence_recovers_original_notification_debt_after_restart()
     -> anyhow::Result<()> {
-        use echo_agent::delivery::{DeliveryEvent, DeliveryOutcome, DeliveryPhase};
+        use echo_agent::delivery::{DeliveryOutcome, DeliveryPhase};
+        use echo_agent::scheduler::ScheduleOccurrenceStatus;
+        use echo_agent::scheduler::ScheduleStore;
+        use echo_agent::sqlite::{DatabaseKind, SqliteDatabase};
         use std::sync::atomic::{AtomicUsize, Ordering};
+        fn install_phase_failure(
+            database: &SqliteDatabase,
+            phase: DeliveryPhase,
+        ) -> anyhow::Result<()> {
+            let operation = if phase == DeliveryPhase::Persisted {
+                "INSERT"
+            } else {
+                "UPDATE OF status"
+            };
+            let sql = format!("CREATE TRIGGER weixin_notification_phase_failure BEFORE {operation} ON echo_agent_delivery
+                WHEN NEW.target_key LIKE 'weixin:%' AND NEW.status='{}'
+                BEGIN SELECT RAISE(ABORT, 'injected original Weixin phase SQL commit refusal'); END;", phase.as_str());
+            database.transaction_blocking(None, |transaction| {
+                transaction
+                    .execute_batch(&sql)
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+            })?;
+            Ok(())
+        }
+        fn remove_phase_failure(database: &SqliteDatabase) -> anyhow::Result<()> {
+            database.transaction_blocking(None, |transaction| {
+                transaction
+                    .execute_batch("DROP TRIGGER IF EXISTS weixin_notification_phase_failure")
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+            })?;
+            Ok(())
+        }
         let cases = [
             (Some(DeliveryPhase::Persisted), false),
             (Some(DeliveryPhase::Claimed), false),
@@ -1807,7 +1782,7 @@ mod tests {
             // Alternate global and cold stored workspace scopes. Recovery
             // cannot depend on the GUI's currently selected workspace.
             let workspace_scope = index % 2 == 1;
-            let (tasks_root, workspace_id) = if workspace_scope {
+            let (state_root, workspace_id) = if workspace_scope {
                 let path = root.path().join("original-workspace");
                 let workspace = registry.create_at(
                     "original",
@@ -1815,11 +1790,23 @@ mod tests {
                     path.clone(),
                 )?;
                 (
-                    crate::workspace::layout::WorkspaceLayout::tasks(&path),
+                    crate::workspace::layout::WorkspaceLayout::state_dir(&path),
                     workspace.id.to_string(),
                 )
             } else {
-                (root.path().join("global-tasks"), "global".to_string())
+                (root.path().join("global-state"), "global".to_string())
+            };
+            let open_task_database = || -> anyhow::Result<SqliteDatabase> {
+                if workspace_scope {
+                    let workspace =
+                        registry.open(&crate::workspace::WorkspaceId::from_name("original"))?;
+                    crate::state::sqlite::open_workspace_database_in(
+                        &state_root,
+                        &crate::workspace::WorkspaceIoIdentity::workspace(&workspace),
+                    )
+                } else {
+                    crate::state::sqlite::open_global_database_in(&state_root)
+                }
             };
             let llm =
                 Arc::new(MockLlmClient::new().with_response("original completed answer 中文🌱"));
@@ -1829,9 +1816,18 @@ mod tests {
                 send_calls: AtomicUsize::new(0),
             });
             let definition = root.path().join("tasks.json");
+            let schedule_store = Arc::new(crate::scheduler::open_schedule_store(
+                &SqliteDatabase::open_in_memory(
+                    DatabaseKind::User,
+                    "scheduler-notification-debt",
+                    None,
+                )?,
+                "user",
+            )?);
             let (run_id, occurrence_id, original_identity) = {
-                let store = Arc::new(TaskRuntimeStore::open_for_workspace(
-                    &tasks_root,
+                let task_database = open_task_database()?;
+                let store = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+                    task_database.clone(),
                     &workspace_id,
                 )?);
                 let resource_root = store.test_resource_scope();
@@ -1849,24 +1845,15 @@ mod tests {
                     None,
                     Some(sender.clone()),
                 );
-                let fault_store = store.clone();
-                let fire: OccurrenceFireFn = Arc::new(move |invocation| {
-                    if let Some(phase) = fault {
-                        let identity = OccurrenceIdentity::from_scheduler_invocation(
-                            fault_store.active_workspace_id(),
-                            &invocation,
-                        );
-                        TaskRuntimeStore::fail_weixin_phase_before_append_for_test(
-                            &identity.run_id(),
-                            phase,
-                        );
-                    }
-                    original(invocation)
-                });
-                let runner = FrameworkSchedulerRunner::new_with_occurrence_context(
+                if let Some(phase) = fault {
+                    install_phase_failure(&task_database, phase)?;
+                }
+                let fire = original;
+                let runner = FrameworkSchedulerRunner::new_with_schedule_store(
                     CronTaskStore::new().with_path(definition.clone()),
                     CancellationToken::new(),
                     fire,
+                    schedule_store.clone(),
                 )
                 .await?;
                 let task = CronTask::new(
@@ -1887,10 +1874,14 @@ mod tests {
                     .frozen_weixin_occurrence(&run.run_id)?
                     .ok_or_else(|| anyhow::anyhow!("original frozen occurrence missing"))?;
                 assert_eq!(identity.occurrence_id, manual.occurrence.occurrence_id);
-                let history = runner.read_occurrence_history(None, Some(512))?;
-                assert!(history.events.iter().any(|record| matches!(&record.event,
-                    DeliveryEvent::TurnSettled { message_id, outcome: DeliveryOutcome::Completed, .. }
-                    if message_id == &manual.occurrence.occurrence_id)));
+                assert_eq!(
+                    runner
+                        .schedule_store()
+                        .load_occurrence(&manual.occurrence.occurrence_id)?
+                        .map(|occurrence| occurrence.status),
+                    Some(ScheduleOccurrenceStatus::Settled),
+                    "a completed callback settles the stored occurrence"
+                );
                 if matches!(
                     fault,
                     Some(
@@ -1906,6 +1897,30 @@ mod tests {
                             .is_some_and(|record| record.terminal)
                     );
                 }
+                if let Some(phase) = fault {
+                    let record = store.weixin_notification_status(&run.run_id)?;
+                    match phase {
+                        DeliveryPhase::Persisted => assert!(record.is_none()),
+                        DeliveryPhase::Claimed => assert_eq!(
+                            record.map(|value| value.phase),
+                            Some(DeliveryPhase::Persisted)
+                        ),
+                        DeliveryPhase::EffectStarted => assert_eq!(
+                            record.map(|value| value.phase),
+                            Some(DeliveryPhase::Claimed)
+                        ),
+                        DeliveryPhase::TurnSettled => assert_eq!(
+                            record.map(|value| value.phase),
+                            Some(DeliveryPhase::EffectStarted)
+                        ),
+                        _ => {
+                            return Err(anyhow::anyhow!(
+                                "unexpected notification phase failure control"
+                            ));
+                        }
+                    }
+                    remove_phase_failure(&task_database)?;
+                }
                 let result = (
                     run.run_id.clone(),
                     manual.occurrence.occurrence_id.clone(),
@@ -1918,11 +1933,28 @@ mod tests {
                 result
             };
             // Original stores have closed. Neither the new Agent nor current
-            // config has the old notification binding; only RunCreated does.
-            let reopened = Arc::new(TaskRuntimeStore::open_for_workspace(
-                &tasks_root,
+            // config has the old binding; the immutable current admission does.
+            let task_database = open_task_database()?;
+            // The current admission must survive removal of every display event.
+            // A cold notification owner cannot borrow RunCreated from history.
+            task_database.transaction_blocking(None, |transaction| {
+                transaction
+                    .execute(
+                        "DELETE FROM echo_agent_task_record WHERE record_kind='event'",
+                        [],
+                    )
+                    .map(|_| ())
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+            })?;
+            let reopened = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+                task_database.clone(),
                 &workspace_id,
             )?);
+            assert_eq!(
+                reopened.frozen_weixin_occurrence(&run_id)?,
+                Some(original_identity.clone())
+            );
+            assert!(reopened.list_events(&run_id, 0)?.is_empty());
             let resources = reopened.test_resource_scope();
             let agent = AgentHandle::new(
                 ReactAgentBuilder::new()
@@ -1951,8 +1983,11 @@ mod tests {
                 .runtimes
                 .bind_lifecycle_retention(&resources);
             state.tasks.runtime = if workspace_scope {
-                let global = Arc::new(TaskRuntimeStore::open_for_workspace(
-                    root.path().join("new-global-tasks"),
+                let global_database = crate::state::sqlite::open_global_database_in(
+                    root.path().join("new-global-state"),
+                )?;
+                let global = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+                    global_database,
                     "global",
                 )?);
                 global.bind_lifecycle_retention(&resources);
@@ -1961,7 +1996,7 @@ mod tests {
                 Some(reopened.clone())
             };
             let reopened_runner = Arc::new(
-                FrameworkSchedulerRunner::new_with_occurrence_context(
+                FrameworkSchedulerRunner::new_with_schedule_store(
                     CronTaskStore::new().with_path(definition),
                     CancellationToken::new(),
                     build_occurrence_fire_fn_with_weixin(
@@ -1972,21 +2007,22 @@ mod tests {
                         None,
                         Some(sender.clone()),
                     ),
+                    schedule_store.clone(),
                 )
                 .await?,
             );
-            let history = reopened_runner.read_occurrence_history(None, Some(512))?;
-            assert!(history.events.iter().any(|record| matches!(&record.event,
-                DeliveryEvent::TurnSettled { message_id, outcome: DeliveryOutcome::Completed, .. }
-                if message_id == &occurrence_id)));
+            assert_eq!(
+                schedule_store
+                    .load_occurrence(&occurrence_id)?
+                    .map(|occurrence| occurrence.status),
+                Some(ScheduleOccurrenceStatus::Settled),
+                "the settled occurrence survives the restart"
+            );
             state.scheduler.runner = Some(reopened_runner);
             if index == 0 {
                 // A second refusal during actual startup must be visible as
                 // durable debt, not a successful recovery or failed prompt.
-                TaskRuntimeStore::fail_weixin_phase_before_append_for_test(
-                    &run_id,
-                    DeliveryPhase::Persisted,
-                );
+                install_phase_failure(&task_database, DeliveryPhase::Persisted)?;
                 let pending = state
                     .recover_weixin_notifications_after_channel_start(
                         sender.clone(),
@@ -2009,6 +2045,7 @@ mod tests {
                     TaskRunStatus::Completed
                 );
             }
+            remove_phase_failure(&task_database)?;
             let report = state
                 .recover_weixin_notifications_after_channel_start(
                     sender.clone(),
@@ -2020,7 +2057,11 @@ mod tests {
                 "startup notification debt remains: {:?}",
                 report.pending
             );
-            assert_eq!(report.scanned, 1);
+            assert_eq!(
+                report.scanned,
+                usize::from(fault.is_some()),
+                "SQL recovery inventories only current unsettled notification obligations; already terminal attempts are not rescanned"
+            );
             assert_eq!(
                 llm.call_count(),
                 1,
@@ -2063,6 +2104,10 @@ mod tests {
                 )
                 .await;
             assert!(again.pending.is_empty());
+            assert_eq!(
+                again.scanned, 0,
+                "terminal delivery rows leave the pending inventory"
+            );
             assert_eq!(sender.send_calls.load(Ordering::SeqCst), 1);
             assert_eq!(llm.call_count(), 1);
             state.shutdown_workspace_runtimes().await?;
@@ -2508,7 +2553,7 @@ mod tests {
         }
         let root = tempfile::tempdir()?;
         let tasks_path = root.path().join("tasks.json");
-        let runtime_path = root.path().join("runs");
+        let runtime_path = root.path().join("runtime-state");
         let model = Arc::new(
             MockLlmClient::new()
                 .with_responses(["original pre-edit answer", "original post-edit answer"]),
@@ -2520,9 +2565,9 @@ mod tests {
         });
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (old_invocation, old_identity, original_route, edited_definition) = {
-            let store = Arc::new(TaskRuntimeStore::open_for_workspace(
-                &runtime_path,
-                "global",
+            let database = crate::state::sqlite::open_global_database_in(&runtime_path)?;
+            let store = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+                database, "global",
             )?);
             let resources = store.test_resource_scope();
             let runner = FrameworkSchedulerRunner::new_with_occurrence_context(
@@ -2638,9 +2683,9 @@ mod tests {
             drop(resources);
             (old_invocation, old_identity, original_route, edited)
         };
-        let reopened = Arc::new(TaskRuntimeStore::open_for_workspace(
-            &runtime_path,
-            "global",
+        let database = crate::state::sqlite::open_global_database_in(&runtime_path)?;
+        let reopened = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+            database, "global",
         )?);
         let _resources = reopened.test_resource_scope();
         let fire = callback(reopened.clone(), model.clone(), sender.clone(), captured)?;

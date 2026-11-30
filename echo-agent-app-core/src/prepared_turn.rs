@@ -19,7 +19,7 @@
 //!
 //! A user paste that exceeds [`SPILL_THRESHOLD_BYTES`] (32 KiB, aligned with
 //! the tool-output artifact threshold in `infra/factory.rs`) is written to
-//! `.eclip/artifacts/user-input/{conversation}/{turn}/...` and delivered to the
+//! `.echo/artifacts/user-input/{conversation}/{turn}/...` and delivered to the
 //! model as a lightweight reference (path + sha256 + preview) instead of the
 //! full text. The model recovers the content on demand via `grep` (once it
 //! can resolve the artifact root) and `read_artifact`. This mirrors how the
@@ -35,6 +35,7 @@
 //! hard constraint).
 
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
@@ -43,7 +44,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod provenance;
-pub use provenance::resource_history_display_text;
+pub(crate) use provenance::persisted_managed_artifacts;
+pub use provenance::{resource_history_display_parts, resource_history_display_text};
 
 use crate::attachments::{AttachmentRef, is_image_mime};
 use crate::types::AttachmentSource;
@@ -64,7 +66,6 @@ const BYTES_PER_TOKEN: usize = 4;
 /// Number of Unicode scalar values retained as a preview when a paste is
 /// spilled. The preview is UTF-8 safe (collected via `chars().take`).
 pub(crate) const PREVIEW_CHARS: usize = 400;
-const USER_INPUT_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Errors raised while preparing a user turn.
 #[derive(Debug, thiserror::Error)]
@@ -102,10 +103,10 @@ type Result<T> = std::result::Result<T, PreparedTurnError>;
 
 /// Resolve the user-input spill directory for the active workspace.
 ///
-/// Prefers `{workspace_root}/.eclip/artifacts/user-input/` (per-workspace
+/// Prefers `{workspace_root}/.echo/artifacts/user-input/` (per-workspace
 /// isolation, cleaned with the workspace). When no workspace is active
 /// (first-turn, global chats), falls back to the global
-/// `~/.eclip/artifacts/user-input/`. Mirrors
+/// `~/.echo/artifacts/user-input/`. Mirrors
 /// [`resolve_uploads_dir`](crate::attachments::resolve_uploads_dir).
 pub fn resolve_user_input_spill_dir(workspace_root: Option<&Path>) -> PathBuf {
     if let Some(root) = workspace_root {
@@ -117,7 +118,8 @@ pub fn resolve_user_input_spill_dir(workspace_root: Option<&Path>) -> PathBuf {
 
 /// Remove user-input files older than `max_age`, pruning empty directories.
 /// Symlinks are treated as files and never traversed.
-pub fn cleanup_user_input_older_than(spill_dir: &Path, max_age: Duration) -> std::io::Result<()> {
+#[cfg(test)]
+fn cleanup_user_input_older_than(spill_dir: &Path, max_age: Duration) -> std::io::Result<()> {
     if !spill_dir.exists() {
         return Ok(());
     }
@@ -128,6 +130,7 @@ pub fn cleanup_user_input_older_than(spill_dir: &Path, max_age: Duration) -> std
     Ok(())
 }
 
+#[cfg(test)]
 fn cleanup_expired_entries(directory: &Path, cutoff: SystemTime) -> std::io::Result<bool> {
     for entry_result in std::fs::read_dir(directory)? {
         let entry = entry_result?;
@@ -267,7 +270,7 @@ pub struct UserTurnInput<'a> {
     pub attachments: &'a [AttachmentRef],
     /// Where to spill long pastes. Resolved from the active workspace via
     /// [`crate::workspace::layout::WorkspaceLayout::user_input_artifacts`]
-    /// (workspace chats) or `~/.eclip/artifacts/user-input` (global chats).
+    /// (workspace chats) or `~/.echo/artifacts/user-input` (global chats).
     pub spill_dir: &'a Path,
     /// Conversation id used to namespace spilled artifacts. When `None`, a
     /// generic `unscoped` bucket is used.
@@ -287,15 +290,27 @@ impl PreparedUserTurn {
     /// error propagates — the caller must keep the user's draft and surface
     /// the error; we never silently fall back to full-text inline delivery.
     pub fn build(input: UserTurnInput) -> Result<Self> {
+        Self::build_with_resolver(input, None)
+    }
+
+    /// Build input through a resolver captured from the original product-data
+    /// owner. Only an exact, verified package mapping can replace a persisted
+    /// path; absence keeps ordinary source-path behavior.
+    pub fn build_with_resolver(
+        input: UserTurnInput,
+        resolver: Option<&dyn crate::application_backup::VerifiedApplicationFileResolver>,
+    ) -> Result<Self> {
         let mut resources = Vec::with_capacity(input.attachments.len().saturating_add(1));
         let mut resource_references = Vec::new();
         let mut created_artifacts = Vec::new();
+        let mut retire_original_staging = Vec::with_capacity(input.attachments.len());
         for attachment in input.attachments {
-            let resource = match prepare_attachment_resource(
+            let (resource, retire_staging) = match prepare_attachment_resource(
                 attachment,
                 input.spill_dir,
                 input.conversation_id,
                 input.turn_id,
+                resolver,
             ) {
                 Ok(resource) => resource,
                 Err(error) => {
@@ -306,6 +321,7 @@ impl PreparedUserTurn {
                     ));
                 }
             };
+            retire_original_staging.push(retire_staging);
             if resource.path != attachment.path {
                 created_artifacts.push(resource.path.clone());
             }
@@ -351,7 +367,9 @@ impl PreparedUserTurn {
             }
             instruction
         };
-        if let Err(error) = cleanup_staged_attachment_files(input.attachments, &resources) {
+        if let Err(error) =
+            cleanup_staged_attachment_files(input.attachments, &resources, &retire_original_staging)
+        {
             let rollback_artifacts = created_artifacts
                 .iter()
                 .filter(|path| !error.retained_scoped_paths().contains(path))
@@ -560,12 +578,14 @@ fn prune_empty_artifact_parents(
 fn cleanup_staged_attachment_files(
     attachments: &[AttachmentRef],
     resources: &[InputResourceRef],
+    retire_original_staging: &[bool],
 ) -> std::result::Result<(), crate::attachments::StagedAttachmentRetirementError> {
     let retirements = attachments
         .iter()
         .zip(resources.iter())
-        .filter(|(attachment, resource)| attachment.path != resource.path)
-        .map(|(attachment, resource)| {
+        .zip(retire_original_staging.iter())
+        .filter(|((attachment, resource), retire)| **retire && attachment.path != resource.path)
+        .map(|((attachment, resource), _)| {
             (
                 attachment,
                 resource.path.as_path(),
@@ -638,11 +658,55 @@ fn prepare_attachment_resource(
     spill_dir: &Path,
     conversation_id: Option<&str>,
     turn_id: Option<&str>,
-) -> Result<InputResourceRef> {
-    let bytes = std::fs::read(&attachment.path).map_err(|source| PreparedTurnError::Read {
+    resolver: Option<&dyn crate::application_backup::VerifiedApplicationFileResolver>,
+) -> Result<(InputResourceRef, bool)> {
+    let resolved = resolver
+        .map(|resolver| {
+            resolver
+                .resolve_declared(
+                    crate::application_backup::ManagedFileKind::Attachment,
+                    &attachment.path,
+                )
+                .map_err(|error| std::io::Error::other(error.to_string()))
+        })
+        .transpose()
+        .map_err(|source| PreparedTurnError::Read {
+            path: attachment.path.clone(),
+            source,
+        })?
+        .flatten();
+    if resolver.is_some() && resolved.is_none() {
+        return Err(PreparedTurnError::Read {
+            path: attachment.path.clone(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "attachment is not declared by the verified restored application package",
+            ),
+        });
+    }
+    let source_path = resolved
+        .as_ref()
+        .map_or(attachment.path.as_path(), |value| value.path.as_path());
+    let retire_staging = source_path == attachment.path;
+    let bytes = std::fs::read(source_path).map_err(|source| PreparedTurnError::Read {
         path: attachment.path.clone(),
         source,
     })?;
+    if let Some(resolved) = resolved.as_ref() {
+        let actual_bytes = u64::try_from(bytes.len()).map_err(|_| PreparedTurnError::Read {
+            path: attachment.path.clone(),
+            source: std::io::Error::other("restored attachment byte length overflow"),
+        })?;
+        let actual_sha = format!("{:x}", Sha256::digest(&bytes));
+        if actual_bytes != resolved.byte_length || actual_sha != resolved.sha256 {
+            return Err(PreparedTurnError::Read {
+                path: attachment.path.clone(),
+                source: std::io::Error::other(
+                    "verified restored attachment changed before it was read",
+                ),
+            });
+        }
+    }
     if is_image_mime(&attachment.mime_type) {
         return persist_inline_resource(
             &bytes,
@@ -653,7 +717,8 @@ fn prepare_attachment_resource(
             spill_dir,
             conversation_id,
             turn_id,
-        );
+        )
+        .map(|resource| (resource, retire_staging));
     }
 
     if is_text_resource(&attachment.name, &attachment.mime_type) {
@@ -669,7 +734,8 @@ fn prepare_attachment_resource(
                 turn_id,
                 &attachment.name,
                 attachment.source,
-            );
+            )
+            .map(|resource| (resource, retire_staging));
         }
         return persist_inline_resource(
             text.as_bytes(),
@@ -680,7 +746,8 @@ fn prepare_attachment_resource(
             spill_dir,
             conversation_id,
             turn_id,
-        );
+        )
+        .map(|resource| (resource, retire_staging));
     }
 
     persist_inline_resource(
@@ -693,6 +760,7 @@ fn prepare_attachment_resource(
         conversation_id,
         turn_id,
     )
+    .map(|resource| (resource, retire_staging))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -803,9 +871,6 @@ fn spill_to_artifact_at(
     let directory = spill_dir.join(&conv).join(&turn);
     let final_path = directory.join(file_name);
 
-    if let Err(error) = cleanup_user_input_older_than(spill_dir, USER_INPUT_MAX_AGE) {
-        tracing::warn!(path = %spill_dir.display(), %error, "failed to clean expired user-input artifacts");
-    }
     std::fs::create_dir_all(&directory).map_err(|source| PreparedTurnError::CreateDir {
         path: directory.clone(),
         source,
@@ -1205,6 +1270,120 @@ mod tests {
     use anyhow::Context as _;
     use echo_agent::llm::types::MessageContent;
 
+    struct ExactAttachmentResolver {
+        original: PathBuf,
+        file: crate::application_backup::VerifiedManagedFile,
+    }
+
+    impl crate::application_backup::VerifiedApplicationFileResolver for ExactAttachmentResolver {
+        fn resolve(
+            &self,
+            _kind: crate::application_backup::ManagedFileKind,
+            _path: &Path,
+            _bytes: u64,
+            _sha: &str,
+        ) -> anyhow::Result<Option<crate::application_backup::VerifiedManagedFile>> {
+            anyhow::bail!("attachment reader must use the declared-reference contract")
+        }
+
+        fn resolve_declared(
+            &self,
+            kind: crate::application_backup::ManagedFileKind,
+            path: &Path,
+        ) -> anyhow::Result<Option<crate::application_backup::VerifiedManagedFile>> {
+            anyhow::ensure!(kind == crate::application_backup::ManagedFileKind::Attachment);
+            Ok((path == self.original).then(|| self.file.clone()))
+        }
+
+        fn resolve_artifact_reference(
+            &self,
+            _path: &Path,
+            _sha: Option<&str>,
+        ) -> anyhow::Result<Option<crate::application_backup::VerifiedManagedFile>> {
+            anyhow::bail!("attachment reader must not use the artifact contract")
+        }
+    }
+
+    #[test]
+    fn restored_attachment_is_prepared_without_reading_or_retiring_its_source_alias()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let body = b"restored binary\0attachment";
+        let package = root.path().join("package");
+        std::fs::create_dir(&package)?;
+        let saved = package.join("attachment.bin");
+        std::fs::write(&saved, body)?;
+        let original = root
+            .path()
+            .join("gone/.echo/uploads")
+            .join(format!("{}_attachment.bin", uuid::Uuid::new_v4()));
+        let reference = AttachmentRef {
+            path: original.clone(),
+            name: "attachment.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            source: AttachmentSource::Upload,
+        };
+        let resolver = ExactAttachmentResolver {
+            original: original.clone(),
+            file: crate::application_backup::VerifiedManagedFile {
+                root: package,
+                path: saved.clone(),
+                byte_length: u64::try_from(body.len())?,
+                sha256: hex::encode(Sha256::digest(body)),
+            },
+        };
+        let spill = root.path().join("active/artifacts/user-input");
+        let turn = PreparedUserTurn::build_with_resolver(
+            UserTurnInput {
+                attachments: std::slice::from_ref(&reference),
+                ..make_turn_input("continue", &spill)
+            },
+            Some(&resolver),
+        )?;
+        assert!(!original.exists());
+        assert_eq!(std::fs::read(saved)?, body);
+        assert_eq!(reference.path, original);
+        let resource = turn
+            .resources
+            .first()
+            .context("prepared attachment missing")?;
+        assert!(resource.path.starts_with(&spill));
+        assert_eq!(std::fs::read(&resource.path)?, body);
+        let serialized = serde_json::to_value(turn.to_message()?)?;
+        assert!(
+            serialized
+                .to_string()
+                .contains(&base64::engine::general_purpose::STANDARD.encode(body))
+        );
+
+        // An undeclared path cannot fall back to an existing source file.
+        let undeclared_path = root.path().join("external.bin");
+        std::fs::write(&undeclared_path, b"unapproved fallback")?;
+        let undeclared = AttachmentRef {
+            path: undeclared_path,
+            ..reference.clone()
+        };
+        let refused = PreparedUserTurn::build_with_resolver(
+            UserTurnInput {
+                attachments: std::slice::from_ref(&undeclared),
+                ..make_turn_input("continue", &spill)
+            },
+            Some(&resolver),
+        );
+        assert!(matches!(refused, Err(PreparedTurnError::Read { .. })));
+
+        std::fs::write(&resolver.file.path, b"changed package bytes")?;
+        let changed = PreparedUserTurn::build_with_resolver(
+            UserTurnInput {
+                attachments: std::slice::from_ref(&reference),
+                ..make_turn_input("continue", &spill)
+            },
+            Some(&resolver),
+        );
+        assert!(matches!(changed, Err(PreparedTurnError::Read { .. })));
+        Ok(())
+    }
+
     fn make_turn_input<'a>(text: &'a str, spill_dir: &'a Path) -> UserTurnInput<'a> {
         UserTurnInput {
             text,
@@ -1216,7 +1395,7 @@ mod tests {
     }
 
     fn flat_staging_path(root: &Path, name: &str) -> anyhow::Result<PathBuf> {
-        let uploads = root.join(".eclip/uploads");
+        let uploads = root.join(".echo/uploads");
         std::fs::create_dir_all(&uploads)?;
         Ok(uploads.join(format!("{}_{}", uuid::Uuid::new_v4(), name)))
     }
@@ -1833,8 +2012,8 @@ mod tests {
     fn reply_fork_resources_remain_readable_after_source_cleanup() -> anyhow::Result<()> {
         use echo_agent::memory::project_message;
         let temporary = tempfile::tempdir()?;
-        let source_root = temporary.path().join("source/.eclip/artifacts");
-        let target_root = temporary.path().join("target/.eclip/artifacts");
+        let source_root = temporary.path().join("source/.echo/artifacts");
+        let target_root = temporary.path().join("target/.echo/artifacts");
         let raw = format!("{}\n完整尾部🙂", "原始输入中文🙂\n".repeat(5000));
         let original = spill_to_artifact(
             &raw,

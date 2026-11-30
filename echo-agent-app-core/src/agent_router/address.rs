@@ -5,23 +5,17 @@
 // delivery stages must invoke the existing chat driver for the target host.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
-use echo_agent::delivery::DeliveryEvent;
-use echo_agent::delivery::{DeliveryLedgerError, DeliverySettlement, DeliveryTransition};
-use echo_agent::retry::RetryPolicy;
-use echo_agent::state::journal::{
-    CheckpointApplyStatus, CheckpointStore, CheckpointedApplyError,
-    EventJournal, FileCheckpointStore, JournalBatchAppendError,
-    JournalBatchLookup, PreparedJournalBatch, SegmentedFileEventJournal,
+use echo_agent::delivery::{
+    DeliveryEnvelope, DeliveryLedgerConfig, DeliverySettlement, DeliveryStoreError,
+    DeliveryTransition,
 };
-use echo_agent::utils::fs::FileDurability;
-use fs2::FileExt;
+use echo_agent::retry::RetryPolicy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
@@ -31,12 +25,13 @@ use crate::workspace::WorkspaceId;
 const MAX_MESSAGE_ID_CHARS: usize = 128;
 const MAX_CONVERSATION_ID_CHARS: usize = 512;
 const MAX_TEXT_CHARS: usize = 100_000;
-const INBOX_SEGMENT_BYTES: u64 = 1024 * 1024;
-const INBOX_CHECKPOINT_EVERY: u64 = 64;
-const INBOX_MAX_SEGMENTS: usize = 8;
+/// Retained terminal window of one Agent inbox (records / bytes).
+///
+/// The window is enforced by the injected delivery store: terminal rows beyond
+/// it are evicted oldest-first, which is what lets a long-lived inbox keep
+/// answering duplicate admissions without unbounded growth.
 const INBOX_TERMINAL_RETENTION: usize = 256;
 const INBOX_TERMINAL_RETENTION_BYTES: usize = 256 * 1024;
-const MAX_INBOX_APPEND_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize, TS)]
 #[ts(export, rename = "AgentAddress")]
@@ -76,7 +71,8 @@ impl AgentAddress {
 
 impl echo_agent::delivery::DeliveryRoute for AgentAddress {
     fn validate(&self) -> echo_agent::error::Result<()> {
-        AgentAddress::validate(self).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+        AgentAddress::validate(self)
+            .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
     }
 }
 
@@ -392,13 +388,10 @@ pub struct AgentDeliveryReceipt {
     pub durability: AgentDeliveryDurability,
 }
 
-pub type AgentDeliveryClaim =
-    echo_agent::delivery::DeliveryClaim<AgentAddress, AgentMessage>;
-pub type AgentDeliveryInFlight =
-    echo_agent::delivery::DeliveryInFlight<AgentAddress, AgentMessage>;
+pub type AgentDeliveryClaim = echo_agent::delivery::DeliveryClaim<AgentAddress, AgentMessage>;
+pub type AgentDeliveryInFlight = echo_agent::delivery::DeliveryInFlight<AgentAddress, AgentMessage>;
 
-pub type AgentDeliveryRecord =
-    echo_agent::delivery::DeliveryRecord<AgentAddress, AgentMessage>;
+pub type AgentDeliveryRecord = echo_agent::delivery::DeliveryRecord<AgentAddress, AgentMessage>;
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AgentEndpoint {

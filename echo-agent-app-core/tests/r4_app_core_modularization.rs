@@ -8,34 +8,91 @@ use echo_agent_app_core::api::{
     AppState,
     agent_router::AgentAddress,
     chat_event_log::ChatEventRetention,
-    tasks::task_runtime::{DomainProfile, ExecutionMode, PlanTask, TaskPlan},
+    tasks::task_runtime::{
+        AttendedMode, DomainProfile, TaskRun, TaskRunStatus,
+        agent_invocation_store::{AgentInvocationInput, AgentInvocationStatus},
+        task_goal_sha256,
+        work_arrangement::{WorkRecordIdentity, WorkTodo, WorkTodoInput, WorkTodoStatus},
+    },
 };
 
 #[test]
-fn facade_exposes_each_app_authority_without_duplicate_types() {
+fn facade_exposes_each_app_authority_without_duplicate_types() -> Result<(), String> {
     let address = AgentAddress::new(
         echo_agent_app_core::api::workspace::WorkspaceId::from_name("r4-workspace"),
         "r4-conversation",
     );
     assert_eq!(address.conversation_id, "r4-conversation");
 
-    let plan = TaskPlan {
+    // Public wire fixtures only; these values do not register a runtime or
+    // manufacture SQL current records/live invocation authority.
+    let run = TaskRun {
         domain_binding: None,
-        plan_id: "plan:r4".to_string(),
         run_id: "run:r4".to_string(),
-        revision: 1,
+        workspace_id: "r4-workspace".to_string(),
+        conversation_id: "r4-conversation".to_string(),
+        root_message_id: "r4-message".to_string(),
         domain_profile: DomainProfile::General,
         goal_revision: 1,
-        goal_sha256: "r4-goal".to_string(),
-        assumptions: Vec::new(),
-        risks: Vec::new(),
-        execution_mode: ExecutionMode::Sequential,
-        tasks: vec![PlanTask::default()],
+        goal: "r4-goal".to_string(),
+        goal_sha256: task_goal_sha256("r4-goal"),
+        status: TaskRunStatus::Pending,
+        route: "agent_autonomous".to_string(),
+        attended_mode: AttendedMode::Attended,
+        attachments: Vec::new(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
     };
-    assert_eq!(plan.run_id, "run:r4");
+    assert_eq!(run.run_id, "run:r4");
+    let todo = WorkTodo {
+        owner: WorkRecordIdentity {
+            database_id: "r4-wire-db".into(),
+            product_data_generation: "r4-durable-generation".into(),
+            scope_id: run.workspace_id.clone(),
+            scope_generation: "r4-durable-generation".into(),
+            owner_run_id: run.run_id.clone(),
+            owner_conversation_id: run.conversation_id.clone(),
+        },
+        revision: 1,
+        item: WorkTodoInput {
+            todo_id: "r4-todo".into(),
+            content: "Inspect original boundary".into(),
+            status: WorkTodoStatus::Pending,
+        },
+    };
+    let call = AgentInvocationInput {
+        execution_id: "r4-execution".into(),
+        session_id: "r4-session".into(),
+        parent_run_id: run.run_id.clone(),
+        parent_execution_id: None,
+        turn_id: "r4-child-turn".into(),
+        status: AgentInvocationStatus::Accepted,
+        outcome: None,
+        result: None,
+    };
+    assert_eq!(todo.owner.owner_run_id, call.parent_run_id);
+    assert_ne!(todo.item.todo_id, call.execution_id);
+    let run_wire = serde_json::to_value(&run).map_err(|error| error.to_string())?;
+    assert!(run_wire.get("plan_id").is_none());
+    let restored: TaskRun =
+        serde_json::from_value(run_wire.clone()).map_err(|error| error.to_string())?;
+    assert_eq!(
+        serde_json::to_value(restored).map_err(|error| error.to_string())?,
+        run_wire
+    );
+    let todo_wire = serde_json::to_value(&todo).map_err(|error| error.to_string())?;
+    assert_eq!(todo_wire["revision"], "1");
+    for retired in ["task_id", "dependencies", "executor", "claim_id"] {
+        assert!(todo_wire.get(retired).is_none());
+    }
+    assert_eq!(
+        serde_json::from_value::<WorkTodo>(todo_wire).map_err(|error| error.to_string())?,
+        todo
+    );
 
     let _retention = ChatEventRetention::default();
     let _app_state: Option<AppState> = None;
+    Ok(())
 }
 
 #[test]
@@ -90,6 +147,23 @@ fn retention_wire_round_trip_stays_facade_compatible() -> Result<(), String> {
     let decoded: AgentAddress =
         serde_json::from_str(&encoded).map_err(|error| error.to_string())?;
     assert_eq!(decoded, address);
+    let call = AgentInvocationInput {
+        execution_id: "wire-execution".into(),
+        session_id: "wire-session".into(),
+        parent_run_id: "wire-run".into(),
+        parent_execution_id: None,
+        turn_id: "wire-child-turn".into(),
+        status: AgentInvocationStatus::Accepted,
+        outcome: None,
+        result: None,
+    };
+    let value = serde_json::to_value(&call).map_err(|error| error.to_string())?;
+    for retired in ["task_id", "attempt", "plan_revision", "claim_id"] {
+        assert!(value.get(retired).is_none());
+    }
+    let restored: AgentInvocationInput =
+        serde_json::from_value(value).map_err(|error| error.to_string())?;
+    assert_eq!(restored, call);
     let _retention = ChatEventRetention::default();
     Ok(())
 }

@@ -1,21 +1,4 @@
-/// Launch an unattended run through the unified TaskRuntime executor,
-/// bypassing the chat routing path. Generic over the source kind (cron /
-/// background AgentChat) and route.
-///
-/// Creates a run, then drives the agent's ReAct loop in the run's context so
-/// the agent itself calls `task_create` (to materialise the plan) and
-/// `task_execute` (which internally calls `execute_run`). Simple prompts that
-/// the agent answers directly (without `task_execute`) are materialized as a
-/// one-task Plan and must pass the same requirement/evidence completion gate.
-///
-/// **Why not call `execute_run` directly?** `execute_run` requires a plan to
-/// already exist (`store.get_plan → NoPlan` if absent). The plan is created
-/// by the agent during its ReAct loop via the `task_create` tool. Skipping
-/// the agent loop would leave the plan empty and the run would fail
-/// immediately. This mirrors how `launch_unified_run` (chat path) works.
-///
-/// The run is created with `attended_mode = Unattended` so the configured
-/// write preflight applies inside `task_execute` / `execute_task`.
+// 原共享RunTurn驱动：主Agent自行执行或普通委派，无图前置。
 #[allow(clippy::too_many_arguments)] // run identity + Agent + cancellation + write policy form the driver boundary
 #[cfg(test)]
 async fn launch_unattended_run(
@@ -26,7 +9,6 @@ async fn launch_unattended_run(
     fire_id: &str,
     prompt: &str,
     parent_cancel: CancellationToken,
-    write_mode: UnattendedWriteMode,
 ) -> Result<String, ExecError> {
     let run_id = uuid::Uuid::new_v4().to_string();
     create_unattended_run(&store, &run_id, source_kind, source_id, fire_id, prompt)?;
@@ -39,7 +21,6 @@ async fn launch_unattended_run(
         fire_id,
         prompt,
         parent_cancel,
-        write_mode,
         None,
     )
     .await
@@ -64,7 +45,7 @@ pub(crate) fn create_unattended_run(
         prompt,
         "parallel_readonly_delegation",
         AttendedMode::Unattended,
-        TaskRunExecutionProfile::orchestrated(RunPlanPolicy::AllowDirect),
+        TaskRunExecutionProfile::long_running(),
     )?;
     store.configure_run_continuation(run_id, true, true, None, None)?;
 
@@ -82,7 +63,6 @@ pub(crate) async fn drive_unattended_run(
     fire_id: &str,
     prompt: &str,
     parent_cancel: CancellationToken,
-    write_mode: UnattendedWriteMode,
     workspace_io: Option<crate::state::WorkspaceIoInvocation>,
 ) -> Result<String, ExecError> {
     drive_agent_run(
@@ -93,8 +73,6 @@ pub(crate) async fn drive_unattended_run(
         fire_id,
         prompt,
         parent_cancel,
-        write_mode,
-        RunPlanPolicy::AllowDirect,
         None,
         workspace_io,
     )
@@ -113,6 +91,8 @@ async fn drive_owned_agent_turn(
     trace_sink: Option<ExecSink>,
     workspace_io: Option<crate::state::WorkspaceIoInvocation>,
     invocation_resources: Vec<echo_agent::tools::InvocationResourceGuard>,
+    original: Option<Arc<crate::state::ScopedChatRuntime>>,
+    host_resources: Option<Arc<crate::chat_resources::ChatResources>>,
 ) -> Result<
     (
         TurnReceipt,
@@ -121,6 +101,39 @@ async fn drive_owned_agent_turn(
     ),
     ExecError,
 > {
+    let trace_sink = trace_sink.or_else(|| {
+        original.as_ref().map(|runtime| {
+            let runtime = runtime.clone();
+            let workspace = run.workspace_id.clone();
+            let conversation = run.conversation_id.clone();
+            let root = turn_id.to_string();
+            let blocking = blocking.clone();
+            Arc::new(move |event: ExecEvent| {
+                let log = runtime.chat_events();
+                let result = log
+                    .append(
+                        &workspace,
+                        Some(&conversation),
+                        &root,
+                        crate::chat_driver::ChatDriverEvent::Execution(Box::new(event)),
+                    )
+                    .map_err(|error| error.to_string());
+                match result {
+                    Ok(envelope) => {
+                        if !log.deliver_projected_event(&envelope, &[]) {
+                            tracing::warn!(
+                                "owned Task execution publication live delivery refused"
+                            );
+                        }
+                    }
+                    Err(error) => blocking.record_lifecycle_debt(
+                        "owned synchronous Task execution projection",
+                        &StoreError::InvalidPlan(error),
+                    ),
+                }
+            }) as ExecSink
+        })
+    });
     let run_id = run.run_id.clone();
     let conversation_id = run.conversation_id.clone();
     let turn_id = turn_id.to_string();
@@ -141,6 +154,22 @@ async fn drive_owned_agent_turn(
         .await
         .map_err(|error| ExecError::Other(error.to_string()))?;
     let delegation_policy = crate::subagent_policy::primary_policy_for_binding(binding);
+    let tool_resources = super::task_delegation_scope::task_chat_resources_for_turn(
+        blocking.store.clone(),
+        run,
+        &turn_id,
+        cancel.clone(),
+        original.as_deref(),
+        host_resources.as_ref(),
+    )
+    .map_err(|error| ExecError::Other(error.to_string()))?;
+    // Each finite turn captures its own binding only when the original host
+    // exists. Explicit minimal embeddings keep their original registry contract.
+    let turns = if tool_resources.is_some() {
+        Arc::new(crate::turn_context::TurnPromptContextRegistry::new())
+    } else {
+        crate::turn_context::turn_prompt_context_registry()
+    };
     let domain_run_id = run.run_id.clone();
     let domain_binding = blocking
         .run("read original primary domain rules", move |store| {
@@ -171,13 +200,12 @@ async fn drive_owned_agent_turn(
         blocking.project_environment(),
         working_dir.clone(),
         resource_guards.clone(),
+        tool_resources.as_deref(),
     )
     .await
     .map_err(ExecError::Other)?;
-    let _project_projection = prepared_project.map(|prepared| {
-        crate::turn_context::turn_prompt_context_registry()
-            .register_project_context(turn_id.clone(), prepared)
-    });
+    let _project_projection =
+        prepared_project.map(|prepared| turns.register_project_context(turn_id.clone(), prepared));
     super::task_tools::with_run_context(
         run_id.clone(),
         cancel.clone(),
@@ -193,14 +221,52 @@ async fn drive_owned_agent_turn(
                 .into_iter()
                 .filter(|name| tool_call_may_mutate_workspace(&agent, name))
                 .collect();
-            let mut disabled_tools = disabled_tools;
-            disabled_tools.extend(mutating_tools.iter().cloned());
+            // Capture the original finite turn's tool projection resources
+            // before any model or tool work. This is the same SQLite owner,
+            // not another database or a lookup through a transport registry.
+            let projection_owner = match (original.as_ref(), tool_resources.as_ref()) {
+                (Some(runtime), _) => Some(
+                    crate::tool_execution_projection::ToolProjectionOwner::capture(runtime)
+                        .map_err(|error| ExecError::Other(error.to_string()))?,
+                ),
+                (None, Some(resources)) => {
+                    let database = blocking.store.sqlite_database().ok_or_else(|| {
+                        ExecError::Other("captured run lost its original tool database".into())
+                    })?;
+                    let repository = Arc::new(
+                        crate::tool_execution::ToolExecutionRepository::from_database(
+                            database.clone(),
+                        )
+                        .map_err(|error| ExecError::Other(error.to_string()))?,
+                    );
+                    if let Some(config) = agent.tool_output_artifacts() {
+                        repository.register_artifact_config(config);
+                    }
+                    let log = Arc::new(
+                        crate::chat_event_log::ChatEventLog::from_database(database)
+                            .map_err(|error| ExecError::Other(error.to_string()))?,
+                    );
+                    Some(
+                        crate::tool_execution_projection::ToolProjectionOwner::retained(
+                            repository,
+                            Some(blocking.store.clone()),
+                            log,
+                            resources.workspace_io_receipt.clone(),
+                        ),
+                    )
+                }
+                // A deliberate minimal embedding has no product projection.
+                (None, None) => None,
+            };
+            // 主Agent直接工作；实际工具仍受原权限、只读角色和HITL约束。
             let runtime_state_id = agent.conversation_id().map(str::to_string);
             let transcript_generation_id = runtime_state_id
                 .as_ref()
                 .filter(|runtime_state_id| Some(*runtime_state_id) != Some(&conversation_id))
                 .cloned();
-            let invocation = echo_agent::agent::AgentInvocationContext {
+            let journal_guards = resource_guards.clone();
+            let mut invocation = echo_agent::agent::AgentInvocationContext {
+                tool_execution_scope: None,
                 allowed_tools,
                 tool_access: None,
                 history: None,
@@ -208,10 +274,16 @@ async fn drive_owned_agent_turn(
                 transcript_generation_id,
                 input_lifecycle: None,
                 runtime: Some(echo_agent::tools::ExternalRunContext {
+                    delegation_scope: None,
+                    agent_session_resume: false,
+                    agent_session_id: None,
+                    parent_conversation_id: None,
+                    parent_turn_id: None,
+                    parent_message_id: None,
                     conversation_id: Some(conversation_id),
                     run_id: Some(run_id.clone()),
                     turn_id: Some(turn_id.clone()),
-                    execution_id: None,
+                    execution_id: Some(turn_id.clone()),
                     isolation_id: None,
                     message_id,
                     cancel: Some(Arc::new(cancel.clone())),
@@ -232,22 +304,80 @@ async fn drive_owned_agent_turn(
                 .map_err(|error| {
                     ExecError::Other(format!("invalid run agent event identity: {error}"))
                 })?;
-            let sink = EkoAgentTurnSink::for_run(
+            if let Some(resources) = tool_resources.as_ref() {
+                let scope = crate::delegation_scope::AppDelegationScope::capture_for_turn(
+                    resources.clone(),
+                    turns.clone(),
+                    event_identity.clone(),
+                    Some(agent.subagent_executor().clone()),
+                )
+                .map_err(ExecError::from)?;
+                invocation
+                    .runtime
+                    .as_mut()
+                    .ok_or_else(|| {
+                        ExecError::Other("Root invocation lost its original runtime context".into())
+                    })?
+                    .delegation_scope = Some(scope);
+                invocation.tool_execution_scope = Some(
+                    crate::chat_resources::ChatToolExecutionScope::capture_root(
+                        resources.clone(),
+                        event_identity.clone(),
+                    )
+                    .map_err(ExecError::Other)?,
+                );
+            }
+            let native_source = blocking
+                .store
+                .bind_native_primary_source(&run_id, &event_identity)?;
+            let sink = EkoAgentTurnSink::for_run_scoped(
                 run,
                 &turn_id,
                 blocking,
                 mutating_tools,
                 trace_sink.clone(),
+                (
+                    original.clone(),
+                    projection_owner,
+                    cancel.clone(),
+                    journal_guards,
+                ),
+                (native_source, event_identity.clone()),
             );
             let request = TurnRequest::new(event_identity, prompt)
                 .mode(TurnMode::Execute)
                 .cancel(cancel)
                 .invocation(invocation);
-            let receipt = AgentTurnDriver
-                .drive(&*agent, request, &sink)
-                .await
-                .map_err(ExecError::from)?;
+            let driven = AgentTurnDriver.drive(&*agent, request, &sink).await;
             let publication = sink.run_turn.clone();
+            let mut receipt = match driven {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    if let Some(owner) = publication.as_ref() {
+                        let _ = owner.close().await;
+                    }
+                    return Err(ExecError::from(error));
+                }
+            };
+            if let Some(owner) = publication.as_ref()
+                && let Err(error) = owner.flush().await
+                && matches!(receipt.outcome, TurnOutcome::Completed)
+            {
+                receipt.outcome = TurnOutcome::Failed(
+                    owner
+                        .session
+                        .as_ref()
+                        .and_then(|session| session.failure())
+                        .unwrap_or_else(|| {
+                            echo_agent::error::AgentFailure::message(
+                                "owned_run_flush",
+                                error.to_string(),
+                            )
+                        }),
+                );
+                receipt.final_answer = None;
+                receipt.final_message_id = None;
+            }
             let observation = sink.finish(receipt.final_answer.as_deref());
             Ok((receipt, observation, publication))
         },
@@ -255,13 +385,8 @@ async fn drive_owned_agent_turn(
     .await
 }
 
-/// Drive an already-created Run through an independent primary Agent's ReAct
-/// loop. The Agent may materialize a plan through `task_create` +
-/// `task_execute`; direct completion is controlled by [`RunPlanPolicy`].
-///
-/// Unattended direct read-only work stays in the original checkout. Workspace
-/// mutation is routed through formal writer PlanTasks, whose existing Subagent
-/// integration path creates a worktree only when the writer is dispatched.
+/// 复用原主 Agent 的 ReAct 驱动已接纳 Run。主模型直接工作或普通委派，
+/// 原工具权限、只读角色和 HITL 继续生效；只有角色显式隔离才建立 worktree。
 #[allow(clippy::too_many_arguments)]
 pub async fn drive_agent_run(
     store: Arc<TaskRuntimeStore>,
@@ -271,8 +396,6 @@ pub async fn drive_agent_run(
     fire_id: &str,
     prompt: &str,
     parent_cancel: CancellationToken,
-    write_mode: UnattendedWriteMode,
-    plan_policy: RunPlanPolicy,
     trace_sink: Option<ExecSink>,
     workspace_io: Option<crate::state::WorkspaceIoInvocation>,
 ) -> Result<String, ExecError> {
@@ -284,11 +407,11 @@ pub async fn drive_agent_run(
         fire_id,
         prompt,
         parent_cancel,
-        write_mode,
-        plan_policy,
         trace_sink,
         workspace_io,
         Vec::new(),
+        None,
+        None,
     )
     .await
 }
@@ -302,11 +425,11 @@ pub(crate) async fn drive_agent_run_with_resources(
     fire_id: &str,
     prompt: &str,
     parent_cancel: CancellationToken,
-    write_mode: UnattendedWriteMode,
-    plan_policy: RunPlanPolicy,
     trace_sink: Option<ExecSink>,
     workspace_io: Option<crate::state::WorkspaceIoInvocation>,
     invocation_resources: Vec<echo_agent::tools::InvocationResourceGuard>,
+    original: Option<Arc<crate::state::ScopedChatRuntime>>,
+    host_resources: Option<Arc<crate::chat_resources::ChatResources>>,
 ) -> Result<String, ExecError> {
     let child_cancel = parent_cancel.child_token();
     let blocking = TaskRuntimeOperation::new(store.clone());
@@ -336,11 +459,10 @@ pub(crate) async fn drive_agent_run_with_resources(
     } else {
         None
     };
-    let attended_mode = run_for_scope.attended_mode;
-    let prompt = unattended_run_prompt(prompt, attended_mode, write_mode);
-    let mut disabled_tools =
-        direct_mutation_disabled_tools(attended_mode, write_mode).unwrap_or_default();
-    disabled_tools.extend(crate::tool_exposure::disabled_tools());
+    // 自动工具仍经过原ToolPermission、只读角色及本入口HITL策略。
+    // 已退役图的Worktree模式不再成为普通工作的执行前置。
+    let prompt = prompt.to_owned();
+    let disabled_tools = crate::tool_exposure::disabled_tools();
     let continuation_configured = blocking
         .run("validate agent-driven continuation", {
             let run_id = run_id.to_string();
@@ -360,23 +482,6 @@ pub(crate) async fn drive_agent_run_with_resources(
         )));
     }
 
-    if blocking
-        .run("check original run plan policy", {
-            let run_id = run_id.to_string();
-            move |store| {
-                Ok(store
-                    .get_run_state(&run_id)?
-                    .map(|state| state.execution_profile.plan_policy))
-            }
-        })
-        .await
-        .map_err(|error| ExecError::Other(error.to_string()))?
-        != Some(plan_policy)
-    {
-        return Err(ExecError::Other(
-            "Run driver plan policy differs from its original admission".to_string(),
-        ));
-    }
     let mut origin = RunTurnOrigin::User;
     loop {
         let turn_id = uuid::Uuid::new_v4().to_string();
@@ -412,51 +517,62 @@ pub(crate) async fn drive_agent_run_with_resources(
             trace_sink.clone(),
             workspace_io.clone(),
             invocation_resources.clone(),
+            original.clone(),
+            host_resources.clone(),
         )
         .await?;
-        finalize_direct_agent_observation(
-            &store,
-            run_id,
-            &mut turn_receipt,
-            turn_observation,
-            &child_cancel,
-        )
-        .await?;
-        let terminal = turn_receipt.outcome;
-        if let TurnOutcome::Failed(failure) = &terminal {
-            tracing::warn!(
-                source_id,
+        let settlement = async {
+            finalize_direct_agent_observation(
+                &store,
                 run_id,
-                failure_category = ?failure.category,
-                terminal_kind = ?failure.terminal_kind,
-                failure_code = %failure.code,
-                retryable = failure.retryable,
-                http_status = ?failure.http_status,
-                "Run agent emitted typed terminal failure"
-            );
+                &mut turn_receipt,
+                turn_observation,
+                &child_cancel,
+            )
+            .await?;
+            let terminal = turn_receipt.outcome;
+            if let TurnOutcome::Failed(failure) = &terminal {
+                tracing::warn!(
+                    source_id,
+                    run_id,
+                    failure_category = ?failure.category,
+                    terminal_kind = ?failure.terminal_kind,
+                    failure_code = %failure.code,
+                    retryable = failure.retryable,
+                    http_status = ?failure.http_status,
+                    "Run agent emitted typed terminal failure"
+                );
+            }
+            turn_receipt.outcome = terminal;
+            let persisted =
+                super::turn_lifecycle::persist_run_turn_terminal(&blocking, run_id, &turn_receipt)
+                    .await
+                    .map_err(ExecError::Other)?;
+            let decision = super::turn_lifecycle::decide_after_persisted_run_turn(
+                &blocking,
+                &store,
+                run_id,
+                &turn_receipt,
+                persisted,
+                trace_sink.as_ref(),
+            )
+            .await
+            .map_err(ExecError::Other)?;
+            if let Some(publication) = publication.as_ref() {
+                publication
+                    .publish_terminal(&turn_receipt)
+                    .await
+                    .map_err(ExecError::from)?;
+            }
+            Ok::<_, ExecError>(decision)
         }
-        turn_receipt.outcome = terminal;
-        let persisted =
-            super::turn_lifecycle::persist_run_turn_terminal(&blocking, run_id, &turn_receipt)
-                .await
-                .map_err(ExecError::Other)?;
-        let decision = super::turn_lifecycle::decide_after_persisted_run_turn(
-            &blocking,
-            &store,
-            run_id,
-            &turn_receipt,
-            persisted,
-            trace_sink.as_ref(),
-            super::turn_lifecycle::TurnEndPolicy::PolicyDriven,
-        )
-        .await
-        .map_err(ExecError::Other)?;
-        if let Some(publication) = publication {
-            publication
-                .publish_terminal(&turn_receipt)
-                .await
-                .map_err(ExecError::from)?;
-        }
+        .await;
+        let closed = match publication.as_ref() {
+            Some(owner) => owner.close().await,
+            None => Ok(()),
+        };
+        let decision = settlement?;
+        closed.map_err(ExecError::from)?;
         if decision == super::turn_lifecycle::RunTurnDecision::Stop {
             break;
         }
@@ -498,8 +614,7 @@ pub(crate) async fn drive_agent_run_with_resources(
         }
     }
 
-    // `task_execute`, direct completion, or the shared RunTurn lifecycle owns
-    // settlement. The driver only verifies the durable result.
+    // 原RunTurn生命周期拥有结算；driver核已经提交的真实结果。
     let final_run_id = run_id.to_string();
     let final_status = blocking
         .run("load agent-driven run outcome", move |store| {
@@ -519,13 +634,15 @@ pub(crate) async fn drive_agent_run_with_resources(
                 run_id = %run_id,
                 "Agent-driven run completed"
             );
-            // B5.1 design: cron/unattended runs use an Ephemeral/DirectReview
-            // memory policy — their results surface to the user via the kept
-            // worktree diff artifact (above), NOT via recall. So we deliberately
-            // do NOT write_memory_candidate here (cron has no recall closure;
-            // adding one would be a separate, scoped change). This is distinct
-            // from the autonomous chat path (create_complex_task), which DOES
-            // block-write its completion memory for recall.
+            // 后台结果沿原投递/当前结果边界呈现；此处不额外写回召回记忆。
+        }
+        TaskRunStatus::Interrupted => {
+            tracing::warn!(
+                source_id = %source_id,
+                fire_id = %fire_id,
+                run_id = %run_id,
+                "Agent-driven run was interrupted with its original owner process"
+            );
         }
         TaskRunStatus::Failed => {
             tracing::warn!(
@@ -572,6 +689,7 @@ pub(crate) async fn drive_agent_run_with_resources(
         TaskRunStatus::Completed
             | TaskRunStatus::Failed
             | TaskRunStatus::Cancelled
+            | TaskRunStatus::Interrupted
             | TaskRunStatus::Paused
     ) {
         return Err(ExecError::Other(format!(
@@ -583,120 +701,28 @@ pub(crate) async fn drive_agent_run_with_resources(
     Ok(run_id.to_string())
 }
 
-/// Both the foreground and background owners use the original single-Summary
-/// transaction, with evidence from the same real event collector.
+/// Direct observation preserves the typed outcome. The common
+/// RunTurn terminal transaction stores the actual result without a Plan.
 pub(crate) async fn finalize_direct_agent_observation(
     store: &Arc<TaskRuntimeStore>,
     run_id: &str,
     receipt: &mut TurnReceipt,
     observation: EkoAgentTurnObservation,
-    cancel: &CancellationToken,
+    _cancel: &CancellationToken,
 ) -> Result<(), ExecError> {
-    let owned = run_id.to_string();
-    let (plan_policy, plan_exists) = TaskRuntimeOperation::new(store.clone())
-        .run("inspect direct completion policy", move |store| {
-            let state = store
-                .get_run_state(&owned)?
-                .ok_or_else(|| StoreError::RunNotFound(owned.clone()))?;
-            Ok((
-                state.execution_profile.plan_policy,
-                store.get_plan(&owned)?.is_some(),
-            ))
-        })
-        .await
-        .map_err(|error| ExecError::Other(error.to_string()))?;
-    if matches!(&receipt.outcome, TurnOutcome::Completed)
-        && !cancel.is_cancelled()
-        && plan_policy == RunPlanPolicy::AllowDirect
-        && !plan_exists
-    {
-        if observation.mutating_tool_observed {
-            receipt.outcome = TurnOutcome::Failed(echo_agent::error::AgentFailure::message(
-                "direct_mutation_requires_plan",
-                "a mutating tool was attempted outside a materialized TaskPlan",
-            ));
-        } else if !observation.output.trim().is_empty()
-            && let Err(error) = materialize_direct_completion(store, run_id, observation).await
-        {
-            receipt.outcome = TurnOutcome::Failed(echo_agent::error::AgentFailure::message(
-                "direct_completion",
-                format!("failed to persist direct completion evidence: {error}"),
-            ));
-        }
+    let run = store
+        .get_run(run_id)?
+        .ok_or_else(|| ExecError::RunNotFound(run_id.to_owned()))?;
+    if run.workspace_id != store.active_workspace_id() {
+        return Err(ExecError::Other(
+            "Run observation belongs to another original scope".into(),
+        ));
     }
-    Ok(())
-}
-
-async fn materialize_direct_completion(
-    store: &Arc<TaskRuntimeStore>,
-    run_id: &str,
-    observation: EkoAgentTurnObservation,
-) -> Result<(), ExecError> {
-    let final_answer = observation.output;
-    let load_run_id = run_id.to_string();
-    let run = TaskRuntimeOperation::new(store.clone())
-        .run("load direct completion run", move |store| {
-            store
-                .get_run(&load_run_id)?
-                .ok_or(StoreError::RunNotFound(load_run_id))
-        })
-        .await
-        .map_err(|error| ExecError::Other(error.to_string()))?;
-    let title = {
-        let value = run.goal.chars().take(120).collect::<String>();
-        if value.trim().is_empty() {
-            "Complete the requested task".to_string()
-        } else {
-            value
-        }
-    };
-    let task_id = "direct-answer";
-    let plan = TaskPlan {
-        domain_binding: run.domain_binding.clone(),
-        plan_id: format!("plan:{run_id}"),
-        run_id: run_id.to_string(),
-        revision: 0,
-        domain_profile: run.domain_profile,
-        goal_revision: run.goal_revision,
-        goal_sha256: run.goal_sha256,
-        assumptions: Vec::new(),
-        risks: Vec::new(),
-        execution_mode: ExecutionMode::Sequential,
-        tasks: vec![PlanTask {
-            id: task_id.to_string(),
-            domain_binding: run.domain_binding.clone(),
-            title,
-            description: run.goal,
-            kind: PlanTaskKind::Summary,
-            agent_role: "primary-agent".to_string(),
-            domain_profile: run.domain_profile,
-            ..PlanTask::default()
-        }],
-    };
-    let mut framework_outcome = echo_agent::subagent::parse_subagent_outcome(
-        &final_answer,
-        echo_agent::subagent::SubagentStatus::Completed,
-        Some(&format!("{run_id}:direct-answer")),
-        None,
-    );
-    echo_agent::subagent::merge_observed_evidence(
-        &mut framework_outcome,
-        observation.observed_evidence,
-        observation.observed_artifacts,
-    );
-    let summary = TaskExecutionSummary {
-        run_id: run_id.to_string(),
-        task_id: task_id.to_string(),
-        subagent_name: "primary-agent".to_string(),
-        outcome: framework_outcome,
-        decisions: Vec::new(),
-        next_implications: Vec::new(),
-        suggested_tasks: Vec::new(),
-        created_at: chrono::Utc::now(),
-    };
-    super::revisioned_runtime::commit_direct_completion(store.clone(), plan, summary, final_answer)
-        .await
-        .map_err(|error| ExecError::Other(format!("commit direct TaskPlan: {error}")))?;
+    // 观察不能改写原typed outcome。实际工具结果由原ToolRepo路径直接保存，
+    // 原RunTurn事务随后保存真实结果；展示投影不授予完成资格。
+    tracing::debug!(run_id, original_turn=%receipt.turn_id.as_str(), observed_chars=observation.output.chars().count(),
+        observed_checks=observation.observed_evidence.len(),observed_artifacts=observation.observed_artifacts.len(),
+        mutating_tool_observed=observation.mutating_tool_observed,"captured original Run observation");
     Ok(())
 }
 
@@ -717,7 +743,6 @@ pub(crate) async fn drive_existing_cron_run(
         fire_id,
         prompt,
         parent_cancel,
-        UnattendedWriteMode::default(),
         None,
     )
     .await?;
@@ -733,6 +758,9 @@ pub(crate) async fn drive_existing_cron_run(
         .map_err(|error| ExecError::Other(error.to_string()))?;
     match status {
         TaskRunStatus::Completed => Ok(run_id),
+        TaskRunStatus::Interrupted => Err(ExecError::Other(format!(
+            "cron run {run_id} was interrupted with its original owner; keep the occurrence and continue in a new Run"
+        ))),
         TaskRunStatus::Failed => Err(ExecError::Other(format!(
             "cron run {run_id} finished with failed status"
         ))),
@@ -749,96 +777,91 @@ pub(crate) async fn drive_existing_cron_run(
     }
 }
 
-// ── Unattended preflight (dual-checkpoint, spec §4.2 v2) ───────────────
-
-/// Preflight error for unattended runs — terminal, never Paused.
-#[derive(Debug, Clone)]
-pub struct PreflightRejection {
-    pub reason: String,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the existing cron handoff binds admission, execution policy and captured host"
+)]
+pub(crate) async fn drive_existing_cron_run_with_runtime(
+    store: Arc<TaskRuntimeStore>,
+    primary_agent: crate::agent_handle::AgentHandle,
+    run_id: String,
+    cron_task_id: &str,
+    fire_id: &str,
+    prompt: &str,
+    parent_cancel: CancellationToken,
+    original: Arc<crate::state::ScopedChatRuntime>,
+) -> Result<String, ExecError> {
+    let bound = original
+        .task_runtime()
+        .ok_or_else(|| ExecError::Other("cron runtime has no original TaskStore".into()))?;
+    let actual = store
+        .sqlite_database()
+        .ok_or_else(|| ExecError::Other("cron TaskStore has no physical database owner".into()))?;
+    let runtime_database = original.business_database();
+    if !bound
+        .sqlite_database()
+        .is_some_and(|database| actual.same_owner(&database))
+        || !actual.same_owner(&runtime_database)
+        || store.active_workspace_id() != original.execution_scope().workspace_id()
+    {
+        return Err(ExecError::Other(
+            "cron TaskStore differs from its captured runtime owner".into(),
+        ));
+    }
+    let trace = original.trace_store();
+    let artifacts = original.artifact_config();
+    original
+        .tool_executions()
+        .register_artifact_config(artifacts.clone());
+    primary_agent
+        .write(move |agent| {
+            agent.set_run_store(trace);
+            agent.set_tool_output_artifacts(Some(artifacts));
+        })
+        .await;
+    drive_agent_run_with_resources(
+        store.clone(),
+        primary_agent,
+        &run_id,
+        cron_task_id,
+        fire_id,
+        prompt,
+        parent_cancel,
+        None,
+        Some(original.workspace_io_invocation()),
+        vec![echo_agent::tools::InvocationResourceGuard::new(
+            original.clone(),
+        )],
+        Some(original),
+        None,
+    )
+    .await?;
+    let original_run = run_id.clone();
+    let status = TaskRuntimeOperation::new(store)
+        .run("read owned cron terminal", move |store| {
+            store
+                .get_run(&original_run)?
+                .map(|run| run.status)
+                .ok_or(StoreError::RunNotFound(original_run))
+        })
+        .await
+        .map_err(ExecError::from)?;
+    if status != TaskRunStatus::Completed {
+        return Err(ExecError::Other(format!(
+            "cron run {run_id} ended in {}",
+            status.as_str()
+        )));
+    }
+    Ok(run_id)
 }
 
-/// Tool-name allowlist for unattended `ReadOnlyPlanNoShell` runs.
-///
-/// §A: A2 (allow network) — local read-only tools + readonly network tools.
-/// Write / execute / shell tools are NOT on this list.
-/// Tool names verified against actual `Tool::name()` registrations.
-const UNATTENDED_READONLY_TOOLS: &[&str] = &[
-    // Local read-only
-    "read_file",
-    "list_dir",
-    "grep",
-    "glob",
-    "code_search",
-    "task_list",
-    "task_execute", // plan materialisation trigger
-    // Read-only network (§A = A2)
-    "web_search",
-    "web_fetch",
-];
-
-/// Checkpoint A: scan the full plan after materialisation, before execution.
-///
-/// Returns `Ok(())` if every task in the plan passes the three-layer check:
-/// 1. task kind in `is_unattended_readonly_allowed()` whitelist
-/// 2. every `allowed_tools` entry is in `UNATTENDED_READONLY_TOOLS`
-/// 3. no shell/test commands (verification must be empty)
-///
-/// The three layers are enforced only when `mode` is [`UnattendedWriteMode::Disabled`]
-/// (D7 stage 2). Under `Worktree` / `InPlace` the safety comes from isolation
-/// rather than prohibition, so all layers are skipped.
-///
-/// On violation → `Err(PreflightRejection)` — terminal fail, never Paused.
-pub fn preflight_unattended_plan(
-    tasks: &[PlanTask],
-    mode: UnattendedWriteMode,
-) -> Result<(), PreflightRejection> {
-    // Under Worktree / InPlace, write safety is provided by the execution
-    // environment (isolated worktree or user consent), not by banning.
-    if mode.writes_allowed() {
-        return Ok(());
-    }
-    // Disabled: stage-1 read-only enforcement.
-    for t in tasks {
-        // Layer 1: task kind whitelist
-        if !t.kind.is_unattended_readonly_allowed() {
-            return Err(PreflightRejection {
-                reason: format!(
-                    "task kind '{}' is not allowed in unattended ReadOnlyPlanNoShell mode \
-                     (allowed: ReadOnlyReview, Investigation, Summary)",
-                    t.kind.as_str()
-                ),
-            });
-        }
-        // Layer 2: tool allowlist (only if the task declares tools)
-        for tool_name in &t.allowed_tools {
-            if !UNATTENDED_READONLY_TOOLS.contains(&tool_name.as_str()) {
-                return Err(PreflightRejection {
-                    reason: format!(
-                        "tool '{}' is not in the unattended readonly allowlist (task '{}')",
-                        tool_name, t.id
-                    ),
-                });
+// 原主 Agent 工具 trace 边界；子调用继续走原 SubagentEventBus。
+fn exec_trace_sink_to_core(trace_sink: Option<ExecSink>) -> Option<echo_agent::tools::TraceSinkFn> {
+    trace_sink.map(|sink| {
+        Arc::new(move |value: serde_json::Value| {
+            if let Ok(event) = serde_json::from_value::<ExecEvent>(value) {
+                sink(event);
             }
-        }
-        // Layer 3: no shell/test commands
-        if !t.execution_checks.is_empty() {
-            return Err(PreflightRejection {
-                reason: format!(
-                    "task '{}' declares execution_checks/shell commands — \
-                     shell is DisabledByDefault in unattended mode",
-                    t.id
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Checkpoint B: per-task preflight — same three layers, for a single task.
-/// Called before each task acquires its permit in `execute_task`.
-pub fn preflight_unattended_task(
-    task: &PlanTask,
-    mode: UnattendedWriteMode,
-) -> Result<(), PreflightRejection> {
-    preflight_unattended_plan(std::slice::from_ref(task), mode)
+        }) as echo_agent::tools::TraceSinkFn
+    })
 }

@@ -15,7 +15,9 @@
 
 pub use crate::tasks::task_runtime::store::RunDriverFailure as ChatTurnError;
 
-use echo_agent::agent::{Agent, AgentEvent, AgentHandle, EventEnvelope, EventIdentity};
+use echo_agent::agent::{
+    Agent, AgentEvent, AgentHandle, CancellationToken, EventEnvelope, EventIdentity,
+};
 use echo_agent::prelude::Message;
 use echo_agent::runtime::{
     AgentTurnDriver, EventSink, SinkControl, TurnMode, TurnReceipt, TurnRequest,
@@ -180,8 +182,22 @@ pub enum ChatDriverEvent {
 /// - TUI/CLI render the stream to the terminal.
 /// - channel aggregates by sentence + forwarding.
 pub trait ChatSink: Send + Sync + 'static {
+    /// Optional transient observer for this exact original invocation. It has
+    /// no durable-event or task-completion authority.
+    fn preview_sink(
+        &self,
+        _identity: &EventIdentity,
+    ) -> Option<echo_agent::agent::AssistantPreviewSink> {
+        None
+    }
+
     /// Return `false` to stop the current stream because the consumer closed.
     fn on_event(&self, event: ChatDriverEvent) -> bool;
+
+    /// Return only after the whole ordered batch is durably accepted.
+    fn on_events(&self, events: Vec<ChatDriverEvent>) -> bool {
+        events.into_iter().all(|event| self.on_event(event))
+    }
 
     /// Preserve a concrete durable-source rejection instead of guessing a disconnect.
     fn rejection_failure(&self) -> Option<echo_agent::error::AgentFailure> {
@@ -253,6 +269,7 @@ struct WebhookTurnObserver {
     emitter: Option<std::sync::Arc<crate::webhook::WebhookEmitter>>,
     model: String,
     tools: std::collections::HashMap<String, (String, String, std::time::Instant)>,
+    completion_deferred: bool,
 }
 
 impl WebhookTurnObserver {
@@ -261,6 +278,7 @@ impl WebhookTurnObserver {
             emitter,
             model,
             tools: std::collections::HashMap::new(),
+            completion_deferred: false,
         }
     }
 
@@ -326,7 +344,8 @@ impl WebhookTurnObserver {
     }
 
     fn finish(self, mut receipt: TurnReceipt, terminal: TurnOutcome) -> TurnReceipt {
-        if self.should_emit_chat_completed(&receipt, &terminal)
+        if !self.completion_deferred
+            && self.should_emit_chat_completed(&receipt, &terminal)
             && let Some(emitter) = self.emitter
         {
             emitter.emit(crate::webhook::WebhookEvent::ChatCompleted {
@@ -381,16 +400,9 @@ fn duration_seconds_rounded_up(duration: std::time::Duration) -> u64 {
 ///
 /// ## turn/run identity
 ///
-/// 普通 chat 轮次使用 `res.root_message_id` 作 turn_id,并从该 turn_id
-/// 派生 `taskrun:<turn_id>`。Task tools 在同一 run 内提交正式 plan。这样
-/// 主 agent 在 ReAct 循环里调
-/// `task_create` / `task_execute` / `create_complex_task` 等依赖
-/// `require_run_id()` 的工具时,能从 task_local 读到 run_id,不再被
-/// `"no active run — run_id not set in context"` 提前拒绝(对齐 Claude Code
-/// 的无门槛只读 dispatch)。
-///
-/// turn_id 与 exact run_id 一起进入 Agent ExternalRunContext。独立的
-/// `create_complex_task` 仍拥有自己的 orchestrated run_id。
+/// 普通 chat 从原 turn_id 派生轻量 `taskrun:<turn_id>`，Run 工具、普通 Todo
+/// 与按需委派共享该原归属；不创建应用图。turn_id 与确切 run_id 一起进入
+/// Agent ExternalRunContext，恢复和后续轮次保留各自的真实身份。
 pub async fn drive_chat(
     agent: &AgentHandle,
     turn: &crate::prepared_turn::PreparedUserTurn,
@@ -756,7 +768,7 @@ async fn prepare_chat_execution_with_source(
         }
     }
     // Scope a per-turn run_id so task tools (task_create /
-    // task_execute / create_complex_task) can read it via require_run_id().
+    // current Run tools) can read it via require_run_id().
     // Use root_message_id (unique per turn, set by all callers); fall back to
     // a fresh uuid if a caller forgot to set it (defensive, never panics).
     let default_turn_id = if res.root_message_id.trim().is_empty() {
@@ -1219,15 +1231,6 @@ async fn drive_prepared_chat(
             prepared.binding.origin,
             RunTurnOrigin::Continuation | RunTurnOrigin::Recovery
         );
-    if let Some(provider) = prepared.resources.human_loop_provider.clone() {
-        agent
-            .write_async(|agent| {
-                Box::pin(async move {
-                    agent.set_human_loop_provider_preserving_approvals(provider);
-                })
-            })
-            .await;
-    }
     let launcher_cut = if prepared.drives_task_run
         && !continuation_dispatch_owned
         && let Some(store) = prepared.store.as_ref()
@@ -1484,6 +1487,10 @@ struct RegisteredTurnDriver {
 async fn drive_registered_turn(
     mut driver: RegisteredTurnDriver,
 ) -> Result<TurnReceipt, ChatTurnError> {
+    let completion_model = driver
+        .agent
+        .read(|agent| agent.model_name().to_owned())
+        .await;
     if let Some(progress) = driver.foreground_progress.as_ref() {
         progress.bind_run_turn(&driver.run_id, &driver.binding.turn_id);
     }
@@ -1533,6 +1540,38 @@ async fn drive_registered_turn(
         Some(&driver.trace_sink),
     )
     .await?;
+    if let Ok(receipt) = result.as_ref()
+        && receipt.final_answer.is_some()
+        && receipt.outcome == TurnOutcome::Completed
+        && let Some(emitter) = driver.resources.webhook_emitter.as_ref()
+    {
+        let run_id = driver.run_id.clone();
+        let completed = match crate::tasks::task_runtime::TaskRuntimeOperation::new(
+            driver.store.clone(),
+        )
+        .run_store("confirm committed chat completion", move |store| {
+            Ok(store.get_run(&run_id)?.is_some_and(|run| {
+                run.status == crate::tasks::task_runtime::TaskRunStatus::Completed
+            }))
+        })
+        .await
+        {
+            Ok(completed) => completed,
+            Err(error) => {
+                tracing::warn!(%error, run_id = %driver.run_id,
+                        "chat completion webhook was not published; execution result remains committed");
+                false
+            }
+        };
+        if completed {
+            emitter.emit(crate::webhook::WebhookEvent::ChatCompleted {
+                model: completion_model,
+                input_tokens: usize::try_from(receipt.prompt_tokens).unwrap_or(usize::MAX),
+                output_tokens: usize::try_from(receipt.completion_tokens).unwrap_or(usize::MAX),
+                elapsed_ms: duration_millis(receipt.elapsed),
+            });
+        }
+    }
     result
 }
 
@@ -1631,15 +1670,7 @@ fn ensure_bound_task_run_with_domain_source(
                 goal,
                 selected_domain.map_or_else(
                     crate::tasks::task_runtime::TaskRunExecutionProfile::conversation_turn,
-                    |binding| {
-                        crate::tasks::task_runtime::TaskRunExecutionProfile::orchestrated(
-                            if binding.requires_plan() {
-                                crate::tasks::task_runtime::RunPlanPolicy::RequirePlan
-                            } else {
-                                crate::tasks::task_runtime::RunPlanPolicy::AllowDirect
-                            },
-                        )
-                    },
+                    |_| crate::tasks::task_runtime::TaskRunExecutionProfile::long_running(),
                 ),
             ),
         };
@@ -1702,34 +1733,8 @@ async fn finalize_run_turn(
     trace_sink: Option<&crate::tasks::task_runtime::task_tools::TraceSink>,
 ) -> Result<crate::tasks::task_runtime::turn_lifecycle::RunTurnDecision, String> {
     let blocking = crate::tasks::task_runtime::TaskRuntimeOperation::new(store.clone());
-    let policy_run_id = run_id.to_string();
-    let turn_end_policy = blocking
-        .run_store("load RunTurn end policy", move |store| {
-            let profile = store
-                .get_run_state(&policy_run_id)?
-                .map(|snapshot| snapshot.execution_profile)
-                .ok_or_else(|| {
-                    crate::tasks::task_runtime::StoreError::RunNotFound(policy_run_id.clone())
-                })?;
-            Ok(
-                if profile.provenance
-                    == crate::tasks::task_runtime::TaskRunProvenance::ConversationTurn
-                {
-                    crate::tasks::task_runtime::turn_lifecycle::TurnEndPolicy::ConversationTurn
-                } else {
-                    crate::tasks::task_runtime::turn_lifecycle::TurnEndPolicy::PolicyDriven
-                },
-            )
-        })
-        .await
-        .map_err(|error| error.to_string())?;
     crate::tasks::task_runtime::turn_lifecycle::finalize_run_turn(
-        &blocking,
-        store,
-        run_id,
-        outcome,
-        trace_sink,
-        turn_end_policy,
+        &blocking, store, run_id, outcome, trace_sink,
     )
     .await
 }
@@ -1799,9 +1804,15 @@ struct ChatTurnModelScope {
 struct EkoTurnEventSink {
     state: std::sync::Arc<std::sync::Mutex<EkoTurnEventSinkState>>,
     sender: tokio::sync::mpsc::Sender<EkoTurnProjectionRequest>,
-    _projector_task: tokio::task::JoinHandle<()>,
+    projector_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    journal: std::sync::Arc<crate::chat_event_log::ChatJournalSession>,
     domain_observation:
         Option<std::sync::Arc<crate::tasks::task_runtime::executor::EkoAgentTurnSink>>,
+    preview_renderer: std::sync::Arc<dyn ChatSink>,
+    preview_turn_id: String,
+    preview_visible: bool,
+    preview_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    active_preview: std::sync::Mutex<Option<echo_agent::agent::AssistantPreviewSink>>,
 }
 
 struct EkoTurnEventSinkState {
@@ -1811,18 +1822,93 @@ struct EkoTurnEventSinkState {
     progress_observer: Option<crate::turn_context::TurnProgressObserver>,
 }
 
+struct CommittedTurnObservationSink {
+    inner: std::sync::Arc<dyn ChatSink>,
+    state: std::sync::Arc<std::sync::Mutex<EkoTurnEventSinkState>>,
+    turns: std::sync::Arc<crate::turn_context::TurnPromptContextRegistry>,
+}
+
+impl ChatSink for CommittedTurnObservationSink {
+    fn preview_sink(
+        &self,
+        identity: &EventIdentity,
+    ) -> Option<echo_agent::agent::AssistantPreviewSink> {
+        self.inner.preview_sink(identity)
+    }
+
+    fn on_event(&self, event: ChatDriverEvent) -> bool {
+        self.on_events(vec![event])
+    }
+
+    fn on_events(&self, events: Vec<ChatDriverEvent>) -> bool {
+        let visible_report = events.iter().any(|event| match event {
+            ChatDriverEvent::Agent(envelope) => match &envelope.payload {
+                AgentEvent::AssistantMessage { block } => {
+                    matches!(
+                        block.phase,
+                        echo_agent::agent::AssistantPhase::Commentary
+                            | echo_agent::agent::AssistantPhase::PartialAnswer
+                            | echo_agent::agent::AssistantPhase::Unknown
+                    ) && !block.delta.trim().is_empty()
+                }
+                AgentEvent::FinalAnswer(text) => !text.trim().is_empty(),
+                _ => false,
+            },
+            _ => false,
+        });
+        let observations: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ChatDriverEvent::Agent(envelope)
+                    if matches!(
+                        &envelope.payload,
+                        AgentEvent::ToolCall { .. }
+                            | AgentEvent::ToolResult { .. }
+                            | AgentEvent::Error { .. }
+                    ) =>
+                {
+                    Some((**envelope).clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !crate::turn_context::with_captured_turn_prompt_context(&self.turns, || {
+            self.inner.on_events(events)
+        }) {
+            return false;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(observer) = state.webhook_observer.as_mut() {
+            for event in observations {
+                observer.observe(&event);
+            }
+        }
+        if visible_report && let Some(observer) = state.progress_observer.as_ref() {
+            observer.reported();
+        }
+        true
+    }
+
+    fn rejection_failure(&self) -> Option<echo_agent::error::AgentFailure> {
+        self.inner.rejection_failure()
+    }
+}
+
 enum EkoTurnProjectionRequest {
     Event {
         event: Box<EventEnvelope>,
         acknowledgement: tokio::sync::oneshot::Sender<echo_agent::error::Result<SinkControl>>,
     },
-    #[cfg(test)]
     Stop {
         acknowledgement: tokio::sync::oneshot::Sender<()>,
     },
 }
 
 impl EkoTurnEventSink {
+    #[cfg(test)]
     fn new(
         sink: std::sync::Arc<dyn ChatSink>,
         webhook_observer: WebhookTurnObserver,
@@ -1830,17 +1916,63 @@ impl EkoTurnEventSink {
         runtime_store: Option<std::sync::Arc<crate::tasks::task_runtime::TaskRuntimeStore>>,
         turn_id: String,
         transcript_visibility: TurnVisibility,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        Self::new_with_resources(
+            sink,
+            webhook_observer,
+            active_run_id,
+            runtime_store,
+            turn_id,
+            transcript_visibility,
+            Vec::new(),
+            CancellationToken::new(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_resources(
+        sink: std::sync::Arc<dyn ChatSink>,
+        webhook_observer: WebhookTurnObserver,
+        active_run_id: Option<String>,
+        runtime_store: Option<std::sync::Arc<crate::tasks::task_runtime::TaskRuntimeStore>>,
+        turn_id: String,
+        transcript_visibility: TurnVisibility,
+        guards: Vec<echo_agent::tools::InvocationResourceGuard>,
+        cancel: CancellationToken,
+        turns: Option<std::sync::Arc<crate::turn_context::TurnPromptContextRegistry>>,
+    ) -> Result<Self, String> {
+        let owner = runtime_store
+            .as_ref()
+            .map(|store| crate::tasks::task_runtime::TaskRuntimeOperation::new(store.clone()));
+        let reservation = owner
+            .as_ref()
+            .map(|owner| owner.reserve_settlement("drive EKO turn projector"))
+            .transpose()
+            .map_err(|error| error.to_string())?;
         let state = std::sync::Arc::new(std::sync::Mutex::new(EkoTurnEventSinkState {
             webhook_observer: Some(webhook_observer),
             expose_internal_synthesis: transcript_visibility == TurnVisibility::Visible,
             downstream_failure: None,
             progress_observer: None,
         }));
+        let preview_renderer = sink.clone();
+        let preview_turn_id = turn_id.clone();
+        let committed_sink: std::sync::Arc<dyn ChatSink> =
+            std::sync::Arc::new(CommittedTurnObservationSink {
+                inner: sink.clone(),
+                state: state.clone(),
+                turns: turns.unwrap_or_else(crate::turn_context::turn_prompt_context_registry),
+            });
+        let journal = std::sync::Arc::new(crate::chat_event_log::ChatJournalSession::new(
+            committed_sink,
+            guards,
+            cancel,
+        ));
+        let projector_journal = journal.clone();
         let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
         let projector_state = std::sync::Arc::clone(&state);
         let projector_store = runtime_store.clone();
-        let owner_store = runtime_store;
         let projector = async move {
             while let Some(request) = receiver.recv().await {
                 match request {
@@ -1850,6 +1982,7 @@ impl EkoTurnEventSink {
                     } => {
                         let result = project_eko_turn_event(
                             &sink,
+                            &projector_journal,
                             &projector_state,
                             active_run_id.as_deref(),
                             projector_store.as_ref(),
@@ -1859,26 +1992,35 @@ impl EkoTurnEventSink {
                         .await;
                         let _ = acknowledgement.send(result);
                     }
-                    #[cfg(test)]
                     EkoTurnProjectionRequest::Stop { acknowledgement } => {
                         let _ = acknowledgement.send(());
                         break;
                     }
                 }
             }
+            projector_journal.close().await.map_err(|error| {
+                crate::tasks::task_runtime::StoreError::InvalidPlan(format!(
+                    "chat journal owner did not settle: {error}"
+                ))
+            })?;
             Ok::<(), crate::tasks::task_runtime::StoreError>(())
         };
         let failure_state = std::sync::Arc::clone(&state);
-        let projector_task = if let Some(store) = owner_store {
+        let projector_task = if let (Some(owner), Some(reservation)) = (owner, reservation) {
+            let receipt =
+                owner.spawn_reserved_settlement("drive EKO turn projector", reservation, projector);
             tokio::spawn(async move {
-                if let Err(error) = crate::tasks::task_runtime::TaskRuntimeOperation::new(store)
-                    .run_async_owned("drive EKO turn projector", projector)
+                let result = receipt
                     .await
-                    && let Ok(mut state) = failure_state.lock()
-                {
-                    state.downstream_failure = Some(echo_agent::error::AgentFailure::message(
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result.map_err(|error| error.to_string()));
+                if let Err(error) = result {
+                    failure_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .downstream_failure = Some(echo_agent::error::AgentFailure::message(
                         "sink_projector_failed",
-                        error.to_string(),
+                        error,
                     ));
                 }
             })
@@ -1887,12 +2029,18 @@ impl EkoTurnEventSink {
                 let _ = projector.await;
             })
         };
-        Self {
+        Ok(Self {
             state,
             sender,
-            _projector_task: projector_task,
+            projector_task: tokio::sync::Mutex::new(Some(projector_task)),
+            journal,
             domain_observation: None,
-        }
+            preview_renderer,
+            preview_turn_id,
+            preview_visible: transcript_visibility == TurnVisibility::Visible,
+            preview_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            active_preview: std::sync::Mutex::new(None),
+        })
     }
 
     fn with_domain_observation(
@@ -1909,6 +2057,52 @@ impl EkoTurnEventSink {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .progress_observer = Some(observer);
         self
+    }
+
+    async fn close(&self) -> echo_agent::error::Result<()> {
+        self.close_preview(echo_agent::agent::AssistantPreviewResetReason::Finished);
+        // All accepted framework envelopes precede Stop in the original owner queue.
+        let (acknowledgement, receiver) = tokio::sync::oneshot::channel();
+        if self
+            .sender
+            .send(EkoTurnProjectionRequest::Stop { acknowledgement })
+            .await
+            .is_ok()
+        {
+            let _ = receiver.await;
+        }
+        let projector = self.projector_task.lock().await.take();
+        if let Some(projector) = projector {
+            projector.await.map_err(|error| {
+                self.record_projector_failure("sink_projector_join", error.to_string())
+            })?;
+        }
+        let result = self.journal.close().await;
+        if let Some(failure) = self.journal.failure() {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .downstream_failure = Some(failure);
+        }
+        result
+    }
+
+    fn close_preview(&self, reason: echo_agent::agent::AssistantPreviewResetReason) {
+        self.preview_live
+            .store(false, std::sync::atomic::Ordering::Release);
+        let observer = self
+            .active_preview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(observer) = observer {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer(echo_agent::agent::AssistantPreviewEvent::Reset {
+                    request: None,
+                    reason,
+                });
+            }));
+        }
     }
 
     fn finish(
@@ -1961,8 +2155,40 @@ impl EkoTurnEventSink {
     }
 }
 
+impl Drop for EkoTurnEventSink {
+    fn drop(&mut self) {
+        self.close_preview(echo_agent::agent::AssistantPreviewResetReason::ConsumerClosed);
+    }
+}
+
 #[async_trait::async_trait]
 impl EventSink for EkoTurnEventSink {
+    fn preview_sink(
+        &self,
+        identity: &EventIdentity,
+    ) -> Option<echo_agent::agent::AssistantPreviewSink> {
+        if !self.preview_visible
+            || identity.turn_id.as_str() != self.preview_turn_id
+            || !self.preview_live.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        let observer = self.preview_renderer.preview_sink(identity)?;
+        *self
+            .active_preview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer.clone());
+        let live = self.preview_live.clone();
+        Some(std::sync::Arc::new(move |event| {
+            if live.load(std::sync::atomic::Ordering::Acquire)
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer(event)))
+                    .is_err()
+            {
+                live.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }))
+    }
+
     async fn on_event(&self, event: EventEnvelope) -> echo_agent::error::Result<SinkControl> {
         if let Some(observation) = self.domain_observation.as_ref() {
             observation.on_event(event.clone()).await?;
@@ -1991,6 +2217,7 @@ impl EventSink for EkoTurnEventSink {
 
 async fn project_eko_turn_event(
     sink: &std::sync::Arc<dyn ChatSink>,
+    journal: &crate::chat_event_log::ChatJournalSession,
     state: &std::sync::Arc<std::sync::Mutex<EkoTurnEventSinkState>>,
     active_run_id: Option<&str>,
     runtime_store: Option<&std::sync::Arc<crate::tasks::task_runtime::TaskRuntimeStore>>,
@@ -2011,13 +2238,11 @@ async fn project_eko_turn_event(
             _ => None,
         };
         let compaction = matches!(&event.payload, AgentEvent::ContextCompressed { .. });
-        let reveal = matches!(
-            &event.payload,
-            AgentEvent::ToolResult { name, .. } if name == "task_execute"
-        ) || matches!(&event.payload, AgentEvent::FinalAnswer(_));
+        let reveal = matches!(&event.payload, AgentEvent::FinalAnswer(_));
         if usage.is_none() && !compaction && !reveal {
             false
         } else {
+            let required_write = usage.is_some() || compaction;
             let run_id = run_id.to_string();
             let diagnostic_run_id = run_id.clone();
             let turn_id = turn_id.to_string();
@@ -2057,7 +2282,21 @@ async fn project_eko_turn_event(
             {
                 Ok(reveal) => reveal,
                 Err(error) => {
-                    tracing::warn!(%error, active_run_id = diagnostic_run_id, "failed to project EKO turn TaskRuntime event");
+                    if required_write {
+                        let failure = echo_agent::error::AgentFailure::message(
+                            "task_event_persistence",
+                            error.to_string(),
+                        );
+                        state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .downstream_failure = Some(failure.clone());
+                        return Err(echo_agent::error::ReactError::Other(format!(
+                            "{}: {}",
+                            failure.code, failure.message
+                        )));
+                    }
+                    tracing::warn!(%error, active_run_id = diagnostic_run_id, "failed to inspect EKO turn display state");
                     false
                 }
             }
@@ -2066,62 +2305,50 @@ async fn project_eko_turn_event(
         false
     };
 
-    let mut state = state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    state.expose_internal_synthesis |= reveal_completed;
-
-    let observer = state.webhook_observer.as_mut().ok_or_else(|| {
-        echo_agent::error::ReactError::Other("EKO turn sink was already finalized".to_string())
-    })?;
-    observer.observe(&event);
-    if !state.expose_internal_synthesis
-        && matches!(
-            &event.payload,
-            AgentEvent::ToolResult { name, .. } if name == "task_execute"
-        )
     {
-        state.expose_internal_synthesis = reveal_completed;
-    }
-    if !state.expose_internal_synthesis && matches!(&event.payload, AgentEvent::FinalAnswer(_)) {
-        state.expose_internal_synthesis = reveal_completed;
-    }
-    // 内部续跑只扣住本轮最终综合；Framework已公开的阶段正文与独立Reasoning
-    // 仍按原phase发布，否则60秒报告计时和失败后可见发现都会丢失。
-    let suppress_internal_transcript = !state.expose_internal_synthesis
-        && (matches!(&event.payload, AgentEvent::FinalAnswer(_))
-            || matches!(&event.payload, AgentEvent::AssistantMessage { block }
+        let mut state_guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state_guard.expose_internal_synthesis |= reveal_completed;
+
+        state_guard.webhook_observer.as_ref().ok_or_else(|| {
+            echo_agent::error::ReactError::Other("EKO turn sink was already finalized".to_string())
+        })?;
+        if !state_guard.expose_internal_synthesis
+            && matches!(&event.payload, AgentEvent::FinalAnswer(_))
+        {
+            state_guard.expose_internal_synthesis = reveal_completed;
+        }
+        // 内部续跑只扣住本轮最终综合；Framework已公开的阶段正文与独立Reasoning
+        // 仍按原phase发布，否则60秒报告计时和失败后可见发现都会丢失。
+        let suppress_internal_transcript = !state_guard.expose_internal_synthesis
+            && (matches!(&event.payload, AgentEvent::FinalAnswer(_))
+                || matches!(&event.payload, AgentEvent::AssistantMessage { block }
                 if block.phase == echo_agent::agent::AssistantPhase::FinalAnswer));
-    if suppress_internal_transcript {
-        return Ok(SinkControl::Continue);
+        if suppress_internal_transcript {
+            return Ok(SinkControl::Continue);
+        }
     }
-    let visible_report = match &event.payload {
-        AgentEvent::AssistantMessage { block } => {
-            // 公开资格由Framework发布路径保证；合法Unknown正文保持原phase，也应计作报告。
-            matches!(
-                block.phase,
-                echo_agent::agent::AssistantPhase::Commentary
-                    | echo_agent::agent::AssistantPhase::PartialAnswer
-                    | echo_agent::agent::AssistantPhase::Unknown
-            ) && !block.delta.trim().is_empty()
-        }
-        AgentEvent::FinalAnswer(text) => !text.trim().is_empty(),
-        _ => false,
-    };
-    if sink.on_event(ChatDriverEvent::Agent(Box::new(event))) {
-        if visible_report && let Some(observer) = state.progress_observer.as_ref() {
-            observer.reported();
-        }
-        Ok(SinkControl::Continue)
+    let delivery = journal
+        .on_event(ChatDriverEvent::Agent(Box::new(event)))
+        .await;
+    if let Ok(control) = delivery {
+        Ok(control)
     } else {
-        let failure = sink.rejection_failure().unwrap_or_else(|| {
-            echo_agent::error::AgentFailure::message(
-                "downstream_disconnect",
-                "chat event consumer rejected an undelivered framework envelope",
-            )
-        });
+        let failure = journal
+            .failure()
+            .or_else(|| sink.rejection_failure())
+            .unwrap_or_else(|| {
+                echo_agent::error::AgentFailure::message(
+                    "downstream_disconnect",
+                    "chat event consumer rejected an undelivered framework envelope",
+                )
+            });
         let detail = format!("{}: {}", failure.code, failure.message);
-        state.downstream_failure = Some(failure);
+        state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .downstream_failure = Some(failure);
         Err(echo_agent::error::ReactError::Other(detail))
     }
 }
@@ -2150,8 +2377,14 @@ async fn drive_chat_inner(
     })?;
     let cancel = res.cancel.clone();
     let sink: std::sync::Arc<dyn ChatSink> = res.sink.clone();
-    let _turn_projection_registration = crate::turn_context::turn_prompt_context_registry()
-        .register(turn_id.clone(), origin, turn.authorship);
+    // Capture the context binding before starting the model producer. Minimal
+    // embeddings without a product host retain their explicit legacy registry.
+    let turns = if res.store.is_some() {
+        std::sync::Arc::new(crate::turn_context::TurnPromptContextRegistry::new())
+    } else {
+        crate::turn_context::turn_prompt_context_registry()
+    };
+    let _turn_projection_registration = turns.register(turn_id.clone(), origin, turn.authorship);
     let conversation_id = res.conv_id.clone();
     let webhook_emitter = res.webhook_emitter.clone();
     let runtime_store = res.store.clone();
@@ -2200,16 +2433,76 @@ async fn drive_chat_inner(
         .map(|binding| binding.effective_allowed_tools(&[]))
         .transpose()?
         .flatten();
+    let mut journal_guards = res
+        .workspace_io_receipt
+        .as_ref()
+        .map(|receipt| receipt.invocation().resource_guards())
+        .unwrap_or_default();
+    journal_guards.extend(invocation_resources.clone());
+    let model = agent.read(|agent| agent.model_name().to_owned()).await;
+    let mut webhook_observer = WebhookTurnObserver::new(webhook_emitter, model);
+    webhook_observer.completion_deferred = runtime_store.is_some() && active_run_id.is_some();
+    let eko_sink = EkoTurnEventSink::new_with_resources(
+        sink.clone(),
+        webhook_observer,
+        active_run_id.clone(),
+        runtime_store.clone(),
+        turn_id.clone(),
+        transcript_visibility,
+        journal_guards,
+        cancel.clone(),
+        Some(turns.clone()),
+    )
+    .map_err(ChatTurnError::from)?
+    .with_progress_observer(_turn_projection_registration.progress_observer());
+    if let Some(provider) = res.human_loop_provider.as_ref() {
+        let provider =
+            crate::hitl::turn_owned_human_loop_provider_with_journal(provider, &eko_sink.journal);
+        agent
+            .write_async(|agent| {
+                Box::pin(async move {
+                    agent.set_human_loop_provider_preserving_approvals(provider);
+                })
+            })
+            .await;
+    }
     // Scope the chat resources into a task_local so tools the agent calls
-    // mid-ReAct (create_complex_task / check_run_status / cancel_run, Phase B3)
+    // mid-ReAct (check_run_status / cancel_run)
     // can reach pool/store/sink via `current_chat_resources()`.
     crate::chat_resources::with_chat_resources(res.clone(), async move {
         // The RwLock read guard is held for the stream's lifetime because the
         // stream borrows the agent (same pattern as the GUI's normal chat path).
         let inner = agent.inner().clone();
+        let base_runtime_state_id = agent
+            .read(|agent| agent.conversation_id().map(str::to_string))
+            .await;
+        let runtime_state_id = match (base_runtime_state_id.as_deref(), conversation_id.as_deref()) {
+            (Some(base), Some(conversation)) if base == conversation => {
+                match res.store.as_ref().and_then(|store| store.sqlite_database()) {
+                    Some(database) => {
+                        let database = match res.workspace_io_receipt.as_ref() {
+                            Some(receipt) => database.retaining(receipt.clone()),
+                            None => database,
+                        };
+                        let conversations = echo_agent::memory::SqliteConversationStore::from_database(database.clone())
+                            .map_err(|error| ChatTurnError::from(error.to_string()))?;
+                        let state = echo_agent::state::SqliteRuntimeStateStore::from_database(database)
+                            .map_err(|error| ChatTurnError::from(error.to_string()))?;
+                        // Keep import recovery's future out of the hot driver
+                        // frame, which is nested inside several task locals.
+                        Some(Box::pin(
+                            crate::managed_conversation::prepare_ordinary_runtime_for_execution(
+                                &conversations, &state, agent, base,
+                            ),
+                        ).await.map_err(|error| ChatTurnError::from(error.to_string()))?)
+                    }
+                    None => base_runtime_state_id,
+                }
+            }
+            // Independent Task/long-Root producers retain their original ID.
+            _ => base_runtime_state_id,
+        };
         let guard = inner.read().await;
-        let webhook_observer =
-            WebhookTurnObserver::new(webhook_emitter, guard.model_name().to_string());
         let mut disabled = crate::tool_exposure::disabled_tools();
         if !delegation_policy.can_delegate() {
             disabled.insert("agent_tool".to_string());
@@ -2223,7 +2516,6 @@ async fn drive_chat_inner(
         };
         crate::tool_exposure::record_schema_budget(&guard.tool_definitions(), &visible_tools);
         let visible_tools = Some(visible_tools);
-        let runtime_state_id = guard.conversation_id().map(str::to_string);
         let transcript_generation_id = runtime_state_id
             .as_ref()
             .filter(|runtime_state_id| conversation_id.as_ref() != Some(runtime_state_id))
@@ -2240,6 +2532,12 @@ async fn drive_chat_inner(
             .unwrap_or_default();
 
         resource_guards.extend(invocation_resources);
+
+        if let Some(provider) = res.human_loop_provider.as_ref() {
+            // Only real invocation descendants retain the original transport.
+            // Agent/ToolManager caches keep the weak, call-scoped adapter.
+            resource_guards.push(echo_agent::tools::InvocationResourceGuard::new(provider.clone()));
+        }
 
         let project_environment = res
             .store
@@ -2301,7 +2599,7 @@ async fn drive_chat_inner(
         // forked subagent `tokio::spawn`; ExternalRunContext is the value-carried
         // channel that keeps Subagent tools and run_id on this same run. The
         // `trace_sink` here is the framework-Value form; `scoped_with_ctx_run_id`
-        // re-scopes it into `CURRENT_TRACE_SINK` for tools (e.g. task_execute)
+        // re-scopes it into `CURRENT_TRACE_SINK` for current Run tools
         // running inside the framework's spawned tool executor.
         if let Some(source_conversation) = res.conv_id.as_ref() {
             resource_guards.push(echo_agent::tools::InvocationResourceGuard::new_identified(
@@ -2328,7 +2626,20 @@ async fn drive_chat_inner(
                 .map_err(|error| error.to_string())?,
             None => event_identity,
         };
+        let invocation_message_id = event_identity
+            .message_id
+            .as_ref()
+            .map(|message| message.as_str().to_owned());
+        let tool_execution_scope = if res.store.is_some() {
+            Some(crate::chat_resources::ChatToolExecutionScope::capture_root(
+                res.clone(),
+                event_identity.clone(),
+            ).map_err(ChatTurnError::from)?)
+        } else {
+            None
+        };
         let invocation = echo_agent::agent::AgentInvocationContext {
+            tool_execution_scope,
             allowed_tools,
             tool_access: None,
             history: None,
@@ -2336,6 +2647,17 @@ async fn drive_chat_inner(
             transcript_generation_id,
             input_lifecycle: None,
             runtime: Some(echo_agent::tools::ExternalRunContext {
+                delegation_scope: if res.store.is_some() {
+                    Some(crate::delegation_scope::AppDelegationScope::capture_for_turn(
+                        res.clone(), turns.clone(), event_identity.clone(),
+                        Some(guard.subagent_executor().clone()),
+                    )?)
+                } else { None },
+                agent_session_resume: false,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
                 conversation_id,
                 // A real pre-created TaskRun is value-carried across framework
                 // spawns. Ordinary task tools derive their prospective
@@ -2344,7 +2666,7 @@ async fn drive_chat_inner(
                 turn_id: Some(turn_id.clone()),
                 execution_id: driver_execution_context,
                 isolation_id: None,
-                message_id: Some(turn_id.clone()),
+                message_id: invocation_message_id,
                 cancel: Some(std::sync::Arc::new(cancel.clone())),
                 trace_sink: Some(framework_trace_sink_for(&sink)),
                 delegation_policy: Some(delegation_policy),
@@ -2359,10 +2681,8 @@ async fn drive_chat_inner(
             run_budget: None,
             resource_guards,
         };
-        let domain_observation = domain_state
-            .as_ref()
-            .filter(|state| state.domain_binding.is_some())
-            .map(|state| {
+        let domain_observation = match (domain_state.as_ref(), runtime_store.as_ref()) {
+            (Some(state), Some(original_store)) => Some({
                 let mutating_tools = guard
                     .tool_names()
                     .into_iter()
@@ -2376,19 +2696,14 @@ async fn drive_chat_inner(
                     crate::tasks::task_runtime::executor::EkoAgentTurnSink::observe_chat(
                         &state.run,
                         mutating_tools,
-                    ),
+                        original_store.clone(),
+                        &event_identity,
+                    ).map_err(|error| error.to_string())?,
                 )
-            });
-        let eko_sink = EkoTurnEventSink::new(
-            sink,
-            webhook_observer,
-            active_run_id.clone(),
-            runtime_store.clone(),
-            turn_id.clone(),
-            transcript_visibility,
-        )
-        .with_domain_observation(domain_observation.clone())
-        .with_progress_observer(_turn_projection_registration.progress_observer());
+            }),
+            _ => None,
+        };
+        let eko_sink = eko_sink.with_domain_observation(domain_observation.clone());
         let request = TurnRequest::from_message(event_identity, msg)
             .mode(TurnMode::Execute)
             .cancel(cancel)
@@ -2404,9 +2719,16 @@ async fn drive_chat_inner(
                 Ok(()),
             )
         };
+        // A visible stream tail is not a terminal receipt. Drain the captured
+        // journal owner before committing a task result or publishing completion.
+        let journal_result = eko_sink.close().await;
         let mut receipt = receipt.map_err(ChatTurnError::from)?;
         receipt.outcome =
             effective_terminal_after_input_observer(receipt.outcome.clone(), observer_result);
+        if let Err(error) = journal_result {
+            receipt.outcome = TurnOutcome::Failed(eko_sink.journal.failure().unwrap_or_else(||
+                echo_agent::error::AgentFailure::message("chat_event_storage", error.to_string())));
+        }
         if let (Some(observation), Some(store), Some(run_id)) =
             (domain_observation, runtime_store, active_run_id)
         {
@@ -2460,11 +2782,9 @@ mod tests {
         use crate::tasks::task_runtime::continuation::{
             ContinuationCompletion, ContinuationCompletionReason,
         };
-        use crate::tasks::task_runtime::{
-            AttendedMode, DomainProfile, TaskRunExecutionProfile, TaskRuntimeStore,
-        };
+        use crate::tasks::task_runtime::{AttendedMode, DomainProfile, TaskRunExecutionProfile};
         use std::sync::Arc;
-        let store = TaskRuntimeStore::new_in_memory()?;
+        let store = scoped_test_runtime()?;
         let workspace = store.active_workspace_id();
         let mut run = store.create_run_with_profile(
             "projection-run",
@@ -2473,7 +2793,7 @@ mod tests {
             "formal-root",
             DomainProfile::General,
             "原Goal",
-            "agent_task_plan",
+            "agent_autonomous",
             AttendedMode::Attended,
             TaskRunExecutionProfile::conversation_turn(),
         )?;
@@ -2588,7 +2908,7 @@ mod tests {
     fn existing_run_continuation_preserves_identity_and_rejects_foreign_bindings()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::tasks::task_runtime::{
-            AttendedMode, DomainProfile, RunPlanPolicy, TaskRunExecutionProfile, TaskRuntimeStore,
+            AttendedMode, DomainProfile, TaskRunExecutionProfile, TaskRuntimeStore,
         };
         let directory = tempfile::tempdir()?;
         let store = TaskRuntimeStore::new_in_memory_with_shadow_root(directory.path())?;
@@ -2602,7 +2922,7 @@ mod tests {
             "original user Goal",
             "agent_autonomous",
             AttendedMode::Unattended,
-            TaskRunExecutionProfile::orchestrated(RunPlanPolicy::AllowDirect),
+            TaskRunExecutionProfile::long_running(),
         )?;
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<ExecEvent>::new()));
         let sink_events = events.clone();
@@ -2668,33 +2988,27 @@ mod tests {
             serde_json::to_value(store.list_events(&original.run_id, 0)?)?,
             before
         );
-        store.create_run_with_profile(
-            "foreign-workspace",
-            "another-workspace",
-            "original-conversation",
-            "original-root",
-            DomainProfile::DataAnalysis,
-            "foreign Goal",
-            "agent_autonomous",
-            AttendedMode::Unattended,
-            TaskRunExecutionProfile::orchestrated(RunPlanPolicy::AllowDirect),
-        )?;
-        let foreign_before = serde_json::to_value(store.list_events("foreign-workspace", 0)?)?;
+        // The original SQLite scope rejects foreign Run admission before a
+        // continuation can observe it; do not inject an impossible foreign row.
         assert!(
-            ensure_bound_task_run(
-                &store,
-                "foreign-workspace",
-                Some("original-conversation"),
-                "original-root",
-                "internal continuation instruction",
-                &[],
-                None
-            )
-            .is_err()
+            store
+                .create_run_with_profile(
+                    "foreign-workspace",
+                    "another-workspace",
+                    "original-conversation",
+                    "original-root",
+                    DomainProfile::DataAnalysis,
+                    "foreign Goal",
+                    "agent_autonomous",
+                    AttendedMode::Unattended,
+                    TaskRunExecutionProfile::long_running(),
+                )
+                .is_err()
         );
+        assert!(store.get_run("foreign-workspace")?.is_none());
         assert_eq!(
-            serde_json::to_value(store.list_events("foreign-workspace", 0)?)?,
-            foreign_before
+            serde_json::to_value(store.list_events(&original.run_id, 0)?)?,
+            before
         );
         Ok(())
     }
@@ -2731,11 +3045,10 @@ mod tests {
                 )
                 .map_err(|error| error.to_string())?,
             )),
-            ChatDriverEvent::Execution(Box::new(ExecEvent::subagent(
+            ChatDriverEvent::Execution(Box::new(ExecEvent::invocation(
                 "workspace-1",
                 "conversation-1",
                 "run-1",
-                "task-1",
                 "execution-1",
                 RuntimeEventKind::ArtifactProduced,
                 serde_json::json!({
@@ -2805,7 +3118,7 @@ mod tests {
             .ok_or_else(|| "execution event missing".to_string())?;
         for (pointer, expected) in [
             ("/event/run_id", "run-1"),
-            ("/event/task_id", "task-1"),
+            ("/event/execution_id", "execution-1"),
             ("/event/payload/artifact/path", "/tmp/full.log"),
             ("/event/payload/artifact/sha256", "abc123"),
         ] {
@@ -2816,7 +3129,228 @@ mod tests {
                 Some(expected)
             );
         }
+        assert!(
+            execution.pointer("/event/task_id").is_none(),
+            "ordinary invocation cannot manufacture a graph task identity"
+        );
         Ok(())
+    }
+
+    fn scoped_test_runtime() -> anyhow::Result<crate::tasks::task_runtime::TaskRuntimeStore> {
+        let database = echo_agent::sqlite::SqliteDatabase::open_in_memory_core(
+            echo_agent::sqlite::DatabaseKind::Workspace,
+            "test",
+            Some("test"),
+        )?;
+        crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace_sqlite(database, "test")
+    }
+
+    fn captured_test_artifact_root(
+        store: &crate::tasks::task_runtime::TaskRuntimeStore,
+    ) -> Result<std::path::PathBuf, String> {
+        let database = store
+            .sqlite_database()
+            .ok_or("original SQL owner missing")?;
+        database
+            .path()
+            .parent()
+            .map(|root| root.join("artifacts"))
+            .ok_or_else(|| "original SQL data root missing".to_string())
+    }
+
+    fn ordinary_arrangement_and_discovery(content: &str) -> Vec<echo_agent::llm::types::ToolCall> {
+        [
+            (
+                "arrange-work",
+                "todo_update",
+                serde_json::json!({
+                    "todo_id":"inspect", "content":content,
+                    "status":"in_progress", "expected_revision":"0",
+                })
+                .to_string(),
+            ),
+            (
+                "discover-delegate",
+                "tool_search",
+                r#"{"query":"agent_tool"}"#.to_string(),
+            ),
+        ]
+        .into_iter()
+        .map(|(id, name, arguments)| echo_agent::llm::types::ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: echo_agent::llm::types::FunctionCall {
+                name: name.to_string(),
+                arguments,
+            },
+            provider_source: None,
+        })
+        .collect()
+    }
+
+    fn assert_no_application_graph(
+        store: &crate::tasks::task_runtime::TaskRuntimeStore,
+    ) -> Result<(), String> {
+        let database = store
+            .sqlite_database()
+            .ok_or_else(|| "original SQLite owner missing".to_string())?;
+        let graph_tables: i64 = database.read_blocking(None, |connection| {
+            connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('echo_agent_plan_task','echo_agent_task_dependency','echo_agent_subagent_run')", [], |row| row.get(0))
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+        }).map_err(|error| error.to_string())?;
+        assert_eq!(
+            graph_tables, 0,
+            "Echo must not initialize application graph authorities"
+        );
+        Ok(())
+    }
+
+    struct OrdinaryDriverFixture {
+        root: tempfile::TempDir,
+        store: std::sync::Arc<crate::tasks::task_runtime::TaskRuntimeStore>,
+        agent: AgentHandle,
+        pool: std::sync::Arc<crate::agent_pool::AgentPool>,
+        cells: std::sync::Arc<crate::tasks::task_runtime::command_cells::CommandCellRuntimeService>,
+        log: std::sync::Arc<crate::chat_event_log::ChatEventLog>,
+        lifecycle: std::sync::Arc<crate::runtime::ApplicationLifecycleRetention>,
+    }
+    impl OrdinaryDriverFixture {
+        async fn new(
+            client: std::sync::Arc<echo_agent::testing::MockLlmClient>,
+        ) -> Result<Self, String> {
+            use std::sync::Arc;
+            let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let database = echo_agent::sqlite::SqliteDatabase::open_workspace(
+                root.path().join("state.sqlite"),
+                "ordinary-driver",
+                "global",
+            )
+            .map_err(|error| error.to_string())?;
+            crate::state::sqlite::ensure_workspace_schema(&database)
+                .map_err(|error| error.to_string())?;
+            let store = Arc::new(
+                crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace_sqlite(
+                    database.clone(),
+                    "global",
+                )
+                .map_err(|error| error.to_string())?,
+            );
+            let lifecycle = store.test_resource_scope();
+            let product_data_io = crate::product_data_io::ProductDataIoService::new();
+            product_data_io.bind_lifecycle_retention(&lifecycle);
+            let conversations = Arc::new(
+                echo_agent::memory::SqliteConversationStore::from_database(database.clone())
+                    .map_err(|error| error.to_string())?,
+            );
+            let runtime = Arc::new(
+                echo_agent::state::SqliteRuntimeStateStore::from_database(database.clone())
+                    .map_err(|error| error.to_string())?,
+            );
+            let mut agent = echo_agent::agent::ReactAgentBuilder::new()
+                .model("ordinary-driver")
+                .name("primary")
+                .auto_project_rules(false)
+                .file_system(Arc::new(echo_agent::tools::files::LocalFileSystem))
+                .working_dir(root.path())
+                .enable_tools()
+                .enable_subagent()
+                .register_agent_dispatch_tool()
+                .llm_client(client)
+                .tool_output_artifacts(crate::infra::tool_output_artifact_config(Some(root.path())))
+                .build()
+                .map_err(|error| error.to_string())?;
+            agent.set_conversation_store(conversations);
+            agent.set_state_store(runtime);
+            let agent = AgentHandle::new(agent);
+            crate::tasks::task_runtime::register_run_tools_on_agent(&agent, store.clone()).await;
+            let log = Arc::new(
+                crate::chat_event_log::ChatEventLog::from_database(database)
+                    .map_err(|error| error.to_string())?,
+            );
+            let cells = crate::tasks::task_runtime::command_cells::CommandCellRuntimeService::new(
+                Arc::new(echo_agent::sandbox::SandboxManager::local_sandbox()),
+                log.clone(),
+                product_data_io.clone(),
+            )?;
+            let scope = crate::workspace::WorkspaceExecutionScope::global(root.path());
+            let pool = Arc::new(
+                crate::agent_pool::AgentPool::new_for_test(agent.clone(), None, None, 3, false)
+                    .await
+                    .with_business_runtime_for_test(
+                        store.clone(),
+                        cells.clone(),
+                        scope,
+                        product_data_io,
+                    )
+                    .map_err(|error| error.to_string())?,
+            );
+            pool.bind_lifecycle_retention(&lifecycle);
+            pool.apply_working_dir(Some(root.path().to_path_buf()))
+                .await;
+            Ok(Self {
+                root,
+                store,
+                agent,
+                pool,
+                cells,
+                log,
+                lifecycle,
+            })
+        }
+        fn resources(
+            &self,
+            conversation: &str,
+            turn: &str,
+            sink: std::sync::Arc<dyn ChatSink>,
+        ) -> Result<std::sync::Arc<crate::chat_resources::ChatResources>, String> {
+            use std::sync::Arc;
+            let database = self
+                .store
+                .sqlite_database()
+                .ok_or("original SQL owner missing")?;
+            let tools = Arc::new(
+                crate::tool_execution::ToolExecutionRepository::from_database(database)
+                    .map_err(|error| error.to_string())?,
+            );
+            let sink = crate::chat_event_log::bind_surface_chat_sink(
+                crate::chat_event_log::ChatSurface::Channel,
+                sink,
+                self.log.clone(),
+                tools,
+                "global",
+                Some(conversation.to_owned()),
+                turn,
+            );
+            Ok(Arc::new(crate::chat_resources::ChatResources {
+                execution_scope: crate::workspace::WorkspaceExecutionScope::global(
+                    self.root.path(),
+                ),
+                workspace_io_receipt: Some(
+                    crate::state::ScopedWorkspaceIoReceipt::global_for_test(self.root.path()),
+                ),
+                pool: Some(self.pool.clone()),
+                store: Some(self.store.clone()),
+                sink,
+                webhook_emitter: None,
+                conv_id: Some(conversation.to_owned()),
+                root_message_id: turn.to_owned(),
+                attachments: Vec::new(),
+                cancel: echo_agent::agent::CancellationToken::new(),
+                review_integration: None,
+                memory_generation: None,
+                human_loop_provider: None,
+            }))
+        }
+        async fn shutdown(&self) -> Result<(), String> {
+            self.store
+                .shutdown_run_drivers()
+                .await
+                .map_err(|error| error.to_string())?;
+            self.cells.shutdown().await?;
+            self.pool.shutdown().await?;
+            let _retained = &self.lifecycle;
+            Ok(())
+        }
     }
 
     fn test_execution_scope() -> crate::workspace::WorkspaceExecutionScope {
@@ -2917,9 +3451,9 @@ mod tests {
             crate::prepared_turn::PreparedUserTurn::build(crate::prepared_turn::UserTurnInput {
                 text: &text,
                 attachments: &[],
-                spill_dir: &crate::workspace::layout::WorkspaceLayout::user_input_artifacts(
-                    directory.path(),
-                ),
+                spill_dir: &captured_test_artifact_root(&store)
+                    .map_err(anyhow::Error::msg)?
+                    .join("user-input"),
                 conversation_id: Some(&address.conversation_id),
                 turn_id: Some(turn_id),
             })?;
@@ -2929,9 +3463,9 @@ mod tests {
         let react_agent = echo_agent::agent::ReactAgentBuilder::new()
             .model("source-admission")
             .llm_client(llm.clone())
-            .tool_output_artifacts(crate::infra::tool_output_artifact_config(Some(
-                directory.path(),
-            )))
+            .tool_output_artifacts(crate::infra::tool_output_artifact_config_at(
+                captured_test_artifact_root(&store).map_err(anyhow::Error::msg)?,
+            ))
             .tool(Box::new(
                 echo_agent::tools::files::files::ReadFileTool::new(),
             ))
@@ -3147,9 +3681,16 @@ mod tests {
         use crate::tasks::task_runtime::{
             AttendedMode, DomainProfile, TaskRunResumeIdentity, TaskRunStatus, TaskRuntimeStore,
         };
-        use echo_agent::state::journal::{EventJournal, FileEventJournal};
-        use echo_agent::utils::fs::FileDurability;
         use std::sync::Arc;
+
+        struct OriginalToolPermit(tokio::sync::OwnedSemaphorePermit);
+        impl crate::tasks::task_runtime::store::RunDriverExecutionReceipt for OriginalToolPermit {
+            fn release(self: Box<Self>) -> futures::future::BoxFuture<'static, ()> {
+                Box::pin(async move {
+                    drop(self.0);
+                })
+            }
+        }
 
         for surface in [
             ForegroundTurnSurface::Gui,
@@ -3166,38 +3707,35 @@ mod tests {
                 "original-root",
                 DomainProfile::General,
                 "preserve original owner",
-                "agent_task_plan",
+                "agent_autonomous",
                 AttendedMode::Attended,
             )?;
             store.transition_run("shared-owner", TaskRunStatus::Running)?;
             store.transition_run("shared-owner", TaskRunStatus::Paused)?;
-            drop(store);
+            let original_owner = Arc::new(store);
+            let lifecycle = original_owner.test_resource_scope();
+            let admission = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = admission.clone().acquire_owned().await?;
+            // The original product producer persists its actual owner id and
+            // process epoch while retaining a real unreturned execution permit.
+            // A reopened wrapper must observe that same current SQL authority.
+            let intent = original_owner
+                .begin_run_tool_receipt("shared-owner", OriginalToolPermit(permit))?
+                .ok_or_else(|| anyhow::anyhow!("original standalone tool owner was not created"))?;
+            assert!(intent.process_epoch.is_some());
+            assert_eq!(admission.available_permits(), 0);
             let journal_path = directory.path().join("shared-owner/events.jsonl");
-            // Official durable original-owner intent followed by a fresh Store;
-            // no live driver or helper-injected observation masks admission.
-            let journal = FileEventJournal::<serde_json::Value>::open(
-                &journal_path,
-                FileDurability::SyncData,
-            )?;
-            journal
-                .append(serde_json::json!({
-                    "run_id":"shared-owner", "task_id":null, "step_id":"original-execution",
-                    "event_type":"recovery_blocked", "timestamp":chrono::Utc::now(),
-                    "payload":{"physical_owner_intent":{
-                        "run_id":"shared-owner", "owner_id":"original-owner",
-                        "execution_id":"original-execution", "workspace_id":"test",
-                        "physical_terminal_observed":false
-                    }}
-                }))
-                .map_err(|error| anyhow::anyhow!("persist original intent: {error:?}"))?;
-            drop(journal);
+            assert!(
+                !journal_path.exists(),
+                "SQL admission cannot create an internal JSONL authority"
+            );
             let store = Arc::new(TaskRuntimeStore::new_in_memory_with_shadow_root(
                 directory.path(),
             )?);
             let original = store
                 .get_run_state("shared-owner")?
                 .ok_or_else(|| anyhow::anyhow!("original run absent"))?;
-            let before_journal = std::fs::read(&journal_path)?;
+            let before_journal = serde_json::to_value(store.list_events("shared-owner", 0)?)?;
             let before_state = serde_json::to_value(&original)?;
             let llm = Arc::new(
                 echo_agent::testing::MockLlmClient::new()
@@ -3252,7 +3790,11 @@ mod tests {
             );
             assert_eq!(llm.call_count(), 0);
             assert_eq!(sink.event_count(), 0);
-            assert_eq!(std::fs::read(&journal_path)?, before_journal);
+            assert_eq!(
+                serde_json::to_value(store.list_events("shared-owner", 0)?)?,
+                before_journal
+            );
+            assert!(!journal_path.exists());
             assert_eq!(
                 serde_json::to_value(
                     store
@@ -3262,6 +3804,14 @@ mod tests {
                 before_state
             );
             assert!(!store.is_run_active("shared-owner"));
+            assert_eq!(
+                admission.available_permits(),
+                0,
+                "resume rejection cannot release the original physical owner"
+            );
+            original_owner.finish_run_tool_receipt(&intent).await?;
+            assert_eq!(admission.available_permits(), 1);
+            drop(lifecycle);
         }
         Ok(())
     }
@@ -3271,11 +3821,11 @@ mod tests {
     -> anyhow::Result<()> {
         use crate::foreground_turn::{ForegroundTurnControl, ForegroundTurnSurface};
         use crate::tasks::task_runtime::{
-            AttendedMode, DomainProfile, TaskRunResumeIdentity, TaskRunStatus, TaskRuntimeStore,
+            AttendedMode, DomainProfile, TaskRunResumeIdentity, TaskRunStatus,
         };
         use std::sync::Arc;
 
-        let store = Arc::new(TaskRuntimeStore::new_in_memory()?);
+        let store = Arc::new(scoped_test_runtime()?);
         let _original_resource_scope = store.test_resource_scope();
         store.create_run(
             "ordinary-resume",
@@ -3284,7 +3834,7 @@ mod tests {
             "original-root",
             DomainProfile::General,
             "preserve ordinary identity",
-            "agent_task_plan",
+            "agent_autonomous",
             AttendedMode::Attended,
         )?;
         store.transition_run("ordinary-resume", TaskRunStatus::Running)?;
@@ -3383,10 +3933,7 @@ mod tests {
     async fn completed_first_turn_retires_continuation_renderer() -> Result<(), String> {
         let turn_id = "first-turn-renderer-release";
         let run_id = crate::tasks::task_runtime::task_tools::formal_run_id_for_turn(turn_id);
-        let store = std::sync::Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
+        let store = std::sync::Arc::new(scoped_test_runtime().map_err(|error| error.to_string())?);
         let _resource_scope = store.test_resource_scope();
         let agent = AgentHandle::new(
             echo_agent::agent::ReactAgentBuilder::new()
@@ -3498,13 +4045,9 @@ mod tests {
         turn_id: &str,
     ) -> Result<std::sync::Arc<crate::tasks::task_runtime::TaskRuntimeStore>, String> {
         use crate::tasks::task_runtime::{
-            AttendedMode, DomainProfile, ExecutionMode, PlanTask, RunTurnOrigin, TaskPlan,
-            TaskRunStatus, TurnVisibility,
+            AttendedMode, DomainProfile, RunTurnOrigin, TaskRunStatus, TurnVisibility,
         };
-        let store = std::sync::Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
+        let store = std::sync::Arc::new(scoped_test_runtime().map_err(|error| error.to_string())?);
         let workspace_id = store.active_workspace_id();
         store
             .create_run(
@@ -3514,31 +4057,9 @@ mod tests {
                 "failure-root",
                 DomainProfile::General,
                 "survive provider failure",
-                "agent_task_plan",
+                "agent_autonomous",
                 AttendedMode::Attended,
             )
-            .map_err(|error| error.to_string())?;
-        store
-            .attach_plan_for_test(&TaskPlan {
-                domain_binding: None,
-
-                plan_id: format!("{run_id}-plan"),
-                run_id: run_id.to_string(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: crate::tasks::task_runtime::task_goal_sha256(
-                    "survive provider failure",
-                ),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: format!("{run_id}-task"),
-                    title: "Continue safely".to_string(),
-                    ..PlanTask::default()
-                }],
-            })
             .map_err(|error| error.to_string())?;
         store
             .transition_run(run_id, TaskRunStatus::Running)
@@ -3612,6 +4133,8 @@ mod tests {
         use std::sync::Arc;
 
         let store = prepare_run_turn_for_finalization("setup-retry", "setup-turn")?;
+        // Capture the finite execution independently from the reusable Run and Turn.
+        let execution_id = uuid::Uuid::new_v4().to_string();
         let mut raw_agent = echo_agent::agent::ReactAgent::new(
             echo_agent::agent::AgentConfig::minimal("setup-retry", "setup-retry")
                 .llm_max_retries(0),
@@ -3629,7 +4152,7 @@ mod tests {
             store: Some(store.clone()),
             sink: Arc::new(MockChatSink::default()),
             webhook_emitter: None,
-            conv_id: Some("setup-conversation".to_string()),
+            conv_id: Some("failure-conversation".to_string()),
             root_message_id: "setup-turn".to_string(),
             attachments: Vec::new(),
             cancel: echo_agent::agent::CancellationToken::new(),
@@ -3646,7 +4169,7 @@ mod tests {
                 context_initialization: None,
                 turn_id: "setup-turn".to_string(),
                 bound_run_id: Some("setup-retry".to_string()),
-                driver_execution_context: None,
+                driver_execution_context: Some(execution_id),
                 origin: crate::tasks::task_runtime::RunTurnOrigin::Continuation,
                 transcript_visibility: crate::tasks::task_runtime::TurnVisibility::Internal,
             },
@@ -4027,7 +4550,8 @@ mod tests {
             None,
             "progress-turn".to_string(),
             TurnVisibility::Internal,
-        );
+        )
+        .map_err(anyhow::Error::msg)?;
         let identity = EventIdentity::for_chat(
             Some("progress-conversation".to_string()),
             "progress-turn",
@@ -4125,10 +4649,7 @@ mod tests {
     #[tokio::test]
     async fn eko_turn_sink_preserves_product_receipt_fields() -> Result<(), String> {
         let sink = std::sync::Arc::new(MockChatSink::default());
-        let store = std::sync::Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
+        let store = std::sync::Arc::new(scoped_test_runtime().map_err(|error| error.to_string())?);
         let workspace_id = store.active_workspace_id();
         store
             .create_run(
@@ -4163,7 +4684,7 @@ mod tests {
             Some(store.clone()),
             "receipt-turn".to_string(),
             TurnVisibility::Visible,
-        );
+        )?;
         let identity = EventIdentity::for_chat(
             Some("receipt-conversation".to_string()),
             "receipt-turn",
@@ -4213,6 +4734,7 @@ mod tests {
             );
         }
 
+        adapter.close().await.map_err(|error| error.to_string())?;
         let mut receipt = test_turn_receipt("receipt-turn", TurnOutcome::Completed)?;
         receipt.final_answer = Some("finished".to_string());
         receipt.final_message_id = EventIdentity::for_chat(
@@ -4249,6 +4771,160 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn accepted_projector_drains_when_shutdown_precedes_its_first_poll() -> Result<(), String>
+    {
+        let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let database = crate::state::sqlite::open_global_database_in(temporary.path())
+            .map_err(|error| error.to_string())?;
+        let store = std::sync::Arc::new(
+            crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace_sqlite(
+                database, "global",
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let sink = std::sync::Arc::new(MockChatSink::default());
+        let adapter = EkoTurnEventSink::new(
+            sink.clone(),
+            WebhookTurnObserver::new(None, "owned-projector".into()),
+            None,
+            Some(store.clone()),
+            "accepted-turn".into(),
+            TurnVisibility::Visible,
+        )?;
+        // This current-thread test has not yielded since the constructor.
+        store.begin_operation_shutdown()?;
+        assert!(store.active_operation_count() > 0);
+        let identity = EventIdentity::new("accepted-stream", "accepted-turn")
+            .map_err(|error| error.to_string())?;
+        adapter
+            .on_event(
+                EventEnvelope::new(&identity, 1, None, AgentEvent::Cancelled)
+                    .map_err(|error| error.to_string())?,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        adapter.close().await.map_err(|error| error.to_string())?;
+        store.shutdown_operations().await?;
+        assert_eq!(store.active_operation_count(), 0);
+        assert_eq!(sink.event_count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_sql_usage_write_is_a_typed_failure_before_publication() -> Result<(), String>
+    {
+        let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let database = crate::state::sqlite::open_global_database_in(temporary.path())
+            .map_err(|error| error.to_string())?;
+        let store = std::sync::Arc::new(
+            crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace_sqlite(
+                database.clone(),
+                "global",
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        store
+            .create_run(
+                "usage-run",
+                "global",
+                "usage-conversation",
+                "usage-root",
+                crate::tasks::task_runtime::DomainProfile::General,
+                "preserve usage",
+                "test",
+                crate::tasks::task_runtime::AttendedMode::Attended,
+            )
+            .map_err(|error| error.to_string())?;
+        store
+            .configure_run_continuation("usage-run", true, false, None, None)
+            .map_err(|error| error.to_string())?;
+        store
+            .transition_run("usage-run", TaskRunStatus::Running)
+            .map_err(|error| error.to_string())?;
+        store
+            .claim_run_turn(
+                "usage-run",
+                "usage-turn",
+                RunTurnOrigin::User,
+                TurnVisibility::Visible,
+            )
+            .map_err(|error| error.to_string())?;
+        let before = store
+            .get_run_state("usage-run")
+            .map_err(|error| error.to_string())?
+            .and_then(|state| state.continuation)
+            .ok_or("continuation missing")?;
+        database.transaction_blocking(None, |transaction| {
+            transaction.execute_batch("CREATE TRIGGER reject_usage_current BEFORE INSERT ON echo_agent_task_record BEGIN SELECT RAISE(ABORT,'reject usage current write'); END;")
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+        }).map_err(|error| error.to_string())?;
+        let sink = std::sync::Arc::new(MockChatSink::default());
+        let adapter = EkoTurnEventSink::new(
+            sink.clone(),
+            WebhookTurnObserver::new(None, "usage".into()),
+            Some("usage-run".into()),
+            Some(store.clone()),
+            "usage-turn".into(),
+            TurnVisibility::Visible,
+        )?;
+        let identity = EventIdentity::for_chat(
+            Some("usage-conversation".into()),
+            "usage-turn",
+            "usage-root",
+            Some("usage-run".into()),
+        )
+        .map_err(|error| error.to_string())?;
+        let envelope = EventEnvelope::new(
+            &identity,
+            1,
+            None,
+            AgentEvent::LlmUsage {
+                model: "usage".into(),
+                prompt_tokens: 11,
+                completion_tokens: 7,
+                total_tokens: 18,
+                cached_prompt_tokens: 0,
+                cache_creation_prompt_tokens: 0,
+                usage_reported: true,
+                observation: None,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        assert!(
+            adapter
+                .on_event(envelope)
+                .await
+                .is_err_and(|error| error.to_string().contains("task_event_persistence"))
+        );
+        adapter.close().await.map_err(|error| error.to_string())?;
+        let receipt = adapter
+            .finish(
+                test_turn_receipt("usage-turn", TurnOutcome::Completed)?,
+                TurnOutcome::Completed,
+            )
+            .map_err(|error| error.to_string())?;
+        assert!(
+            matches!(receipt.outcome, TurnOutcome::Failed(ref failure) if failure.code == "task_event_persistence")
+        );
+        assert_eq!(sink.event_count(), 0);
+        let after = store
+            .get_run_state("usage-run")
+            .map_err(|error| error.to_string())?
+            .and_then(|state| state.continuation)
+            .ok_or("continuation disappeared")?;
+        assert_eq!(after.tokens_used, before.tokens_used);
+        assert_ne!(
+            store
+                .get_run("usage-run")
+                .map_err(|error| error.to_string())?
+                .ok_or("run disappeared")?
+                .status,
+            TaskRunStatus::Completed
+        );
+        Ok(())
+    }
+
     struct RejectingChatSink;
 
     impl ChatSink for RejectingChatSink {
@@ -4266,7 +4942,7 @@ mod tests {
             None,
             "rejected-turn".to_string(),
             TurnVisibility::Visible,
-        );
+        )?;
         let identity = EventIdentity::new("rejected-stream", "rejected-turn")
             .map_err(|error| error.to_string())?;
         let envelope = EventEnvelope::new(
@@ -4276,7 +4952,8 @@ mod tests {
             native_progress_fixture("undelivered", 1),
         )
         .map_err(|error| error.to_string())?;
-        let error = match adapter.on_event(envelope).await {
+        let admitted = adapter.on_event(envelope).await;
+        let error = match admitted.and(adapter.close().await.map(|()| SinkControl::Continue)) {
             Err(error) => error,
             Ok(control) => {
                 return Err(format!("rejected envelope was accepted with {control:?}"));
@@ -4292,6 +4969,166 @@ mod tests {
             outcome.outcome,
             TurnOutcome::Failed(ref failure) if failure.code == "downstream_disconnect"
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tool_detail_observer_failure_preserves_committed_chat_turn() -> anyhow::Result<()> {
+        use crate::chat_event_log::{ChatEventLog, ChatEventRetention, ChatSurface};
+        use crate::tool_execution::{
+            ToolExecutionOwner, ToolExecutionRepository, ToolExecutionStatus,
+        };
+        use crate::tool_execution_projection::ToolExecutionProjectionUpdate;
+        use echo_agent::agent::ToolInvocation;
+        use echo_agent::tools::ToolResult;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct RejectingToolDetailSink {
+            sequences: Mutex<Vec<u64>>,
+            detail_attempts: AtomicUsize,
+        }
+
+        impl ChatSink for RejectingToolDetailSink {
+            fn on_event(&self, _event: ChatDriverEvent) -> bool {
+                false
+            }
+
+            fn on_journaled_event(
+                &self,
+                envelope: crate::chat_event_log::ChatEventEnvelope,
+            ) -> bool {
+                self.sequences.lock().unwrap().push(envelope.sequence);
+                true
+            }
+
+            fn on_tool_execution_projection(&self, _: &ToolExecutionProjectionUpdate) -> bool {
+                self.detail_attempts.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+        }
+
+        let workspace = "workspace";
+        let conversation = "conversation";
+        let turn = "tool-observation";
+        let call_id = "call-1";
+        let owner = ToolExecutionOwner::Chat {
+            message_id: turn.into(),
+        };
+        let identity = EventIdentity::for_chat(Some(conversation.into()), turn, turn, None)?;
+
+        for observer_unavailable in [false, true] {
+            let root = tempfile::tempdir()?;
+            let log = Arc::new(ChatEventLog::open(
+                root.path().join("chat"),
+                ChatEventRetention::default(),
+            )?);
+            let tools = Arc::new(ToolExecutionRepository::open(root.path().join("tools"))?);
+            let invocation = ToolInvocation {
+                requested_name: "read_file".into(),
+                requested_args: serde_json::json!({"path": "example.txt"}),
+                name: "read_file".into(),
+                args: serde_json::json!({"path": "example.txt"}),
+                rewrites: Vec::new(),
+            };
+            tools.project_start(
+                workspace,
+                owner.clone(),
+                Some(conversation),
+                None,
+                call_id,
+                &invocation,
+            )?;
+            let original = ToolResult::success("original result");
+            tools.project_finish(workspace, &owner, call_id, &original)?;
+            let observer = if observer_unavailable {
+                let blocked = root.path().join("unavailable-observer");
+                std::fs::write(&blocked, b"file where a database directory is needed")?;
+                let unavailable = ToolExecutionRepository::without_initialization(blocked);
+                assert!(unavailable.database_id().is_err());
+                Arc::new(unavailable)
+            } else {
+                tools.clone()
+            };
+
+            let renderer = Arc::new(RejectingToolDetailSink::default());
+            let sink = crate::chat_event_log::bind_surface_chat_sink(
+                ChatSurface::Gui,
+                renderer.clone(),
+                log.clone(),
+                observer,
+                workspace,
+                Some(conversation.into()),
+                turn,
+            );
+            let cancel = CancellationToken::new();
+            let adapter = EkoTurnEventSink::new_with_resources(
+                sink,
+                WebhookTurnObserver::new(None, "test-model".into()),
+                None,
+                None,
+                turn.into(),
+                TurnVisibility::Visible,
+                Vec::new(),
+                cancel.clone(),
+                None,
+            )
+            .map_err(anyhow::Error::msg)?;
+            let result = EventEnvelope::new(
+                &identity,
+                1,
+                None,
+                AgentEvent::ToolResult {
+                    call_id: call_id.into(),
+                    name: invocation.name,
+                    result: original,
+                },
+            )?;
+            let continued = EventEnvelope::new(
+                &identity,
+                2,
+                None,
+                native_progress_fixture("after the tool result", 2),
+            )?;
+            assert!(matches!(
+                adapter.on_event(result).await?,
+                SinkControl::Continue
+            ));
+            assert!(matches!(
+                adapter.on_event(continued).await?,
+                SinkControl::Continue
+            ));
+            adapter.close().await?;
+            let receipt =
+                test_turn_receipt(turn, TurnOutcome::Completed).map_err(anyhow::Error::msg)?;
+            let receipt = adapter.finish(receipt, TurnOutcome::Completed)?;
+            assert!(matches!(receipt.outcome, TurnOutcome::Completed));
+            assert!(!cancel.is_cancelled());
+            assert_eq!(
+                renderer.detail_attempts.load(Ordering::SeqCst),
+                usize::from(!observer_unavailable),
+            );
+            assert_eq!(*renderer.sequences.lock().unwrap(), [1, 2]);
+
+            let replay = log.replay(workspace, Some(conversation), turn, 0)?;
+            assert_eq!(replay.events.len(), 2);
+            assert!(matches!(
+                &replay.events[0].payload,
+                ChatDriverEvent::Agent(envelope)
+                    if matches!(&envelope.payload, AgentEvent::ToolResult { result, .. }
+                        if result.success && result.output == "original result")
+            ));
+            let summaries = tools.checked_summaries_for_conversation(workspace, conversation)?;
+            assert_eq!(summaries.len(), 1);
+            assert_eq!(summaries[0].status, ToolExecutionStatus::Succeeded);
+            let detail = tools.detail_manifest(workspace, &summaries[0].detail_ref)?;
+            assert!(
+                detail
+                    .result
+                    .is_some_and(|result| result.success && result.output == "original result")
+            );
+        }
         Ok(())
     }
 
@@ -4325,7 +5162,7 @@ mod tests {
             None,
             "burst-turn".to_string(),
             TurnVisibility::Visible,
-        );
+        )?;
         let identity =
             EventIdentity::new("burst-stream", "burst-turn").map_err(|error| error.to_string())?;
         let mut deliveries = Vec::new();
@@ -4345,6 +5182,7 @@ mod tests {
                 .into_iter()
                 .all(|result| matches!(result, Ok(SinkControl::Continue)))
         );
+        adapter.close().await.map_err(|error| error.to_string())?;
         assert_eq!(
             *sink
                 .sequences
@@ -4364,7 +5202,7 @@ mod tests {
             None,
             "closed-projector-turn".to_string(),
             TurnVisibility::Visible,
-        );
+        )?;
         adapter.stop_projector_for_test().await?;
         let identity = EventIdentity::new("closed-projector-stream", "closed-projector-turn")
             .map_err(|error| error.to_string())?;
@@ -4465,7 +5303,7 @@ mod tests {
         use echo_agent::memory::{InMemoryStore, Store};
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let pinned_root = temp.path().join("pinned/.eclip");
+        let pinned_root = temp.path().join("pinned/.echo");
         let pinned_integration = crate::evolution::ReviewIntegration::new(
             ReviewConfig::default(),
             pinned_root.clone(),
@@ -4477,7 +5315,7 @@ mod tests {
 
         let live_integration = std::sync::Arc::new(crate::evolution::ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("live/.eclip"),
+            temp.path().join("live/.echo"),
             std::sync::Arc::new(InMemoryStore::new()) as std::sync::Arc<dyn Store>,
         ));
         let resources = crate::chat_resources::ChatResources {
@@ -4520,10 +5358,7 @@ mod tests {
         );
         let pool =
             Arc::new(crate::agent_pool::AgentPool::new_for_test(agent, None, None, 3, false).await);
-        let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
+        let store = Arc::new(scoped_test_runtime().map_err(|error| error.to_string())?);
         store
             .shutdown_run_drivers()
             .await
@@ -4586,10 +5421,7 @@ mod tests {
         );
         let pool =
             Arc::new(crate::agent_pool::AgentPool::new_for_test(agent, None, None, 3, false).await);
-        let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
+        let store = Arc::new(scoped_test_runtime().map_err(|error| error.to_string())?);
         let _resource_scope = store.test_resource_scope();
         store
             .create_run(
@@ -4599,7 +5431,7 @@ mod tests {
                 "pre-driver-cancel-root",
                 crate::tasks::task_runtime::DomainProfile::General,
                 "cancel this exact run",
-                "agent_task_plan",
+                "agent_autonomous",
                 crate::tasks::task_runtime::AttendedMode::Attended,
             )
             .map_err(|error| error.to_string())?;
@@ -4707,10 +5539,7 @@ mod tests {
         );
         let pool =
             Arc::new(crate::agent_pool::AgentPool::new_for_test(agent, None, None, 3, false).await);
-        let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
+        let store = Arc::new(scoped_test_runtime().map_err(|error| error.to_string())?);
         let _resource_scope = store.test_resource_scope();
         store
             .create_run(
@@ -4720,7 +5549,7 @@ mod tests {
                 "pre-driver-shutdown-root",
                 crate::tasks::task_runtime::DomainProfile::General,
                 "recover after shutdown",
-                "agent_task_plan",
+                "agent_autonomous",
                 crate::tasks::task_runtime::AttendedMode::Attended,
             )
             .map_err(|error| error.to_string())?;
@@ -4826,10 +5655,7 @@ mod tests {
                 .build()
                 .map_err(|error| error.to_string())?,
         );
-        let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
+        let store = Arc::new(scoped_test_runtime().map_err(|error| error.to_string())?);
         let _resource_scope = store.test_resource_scope();
         store
             .create_run_with_profile(
@@ -4839,7 +5665,7 @@ mod tests {
                 "claim-race-root",
                 crate::tasks::task_runtime::DomainProfile::General,
                 "preserve the winner",
-                "agent_task_plan",
+                "agent_autonomous",
                 crate::tasks::task_runtime::AttendedMode::Attended,
                 crate::tasks::task_runtime::TaskRunExecutionProfile::conversation_turn(),
             )
@@ -4936,9 +5762,7 @@ mod tests {
             .await
             .map_err(|error| format!("winner task failed: {error}"))?
             .map_err(|error| error.to_string())?;
-        // ADR 0037: a completed turn on a run that never committed a plan
-        // settles as Completed at turn end (previously it spun continuation
-        // turns until RepeatedBlocker paused the run).
+        // 原输入Turn结束后，轻量Run按实际结果结算；不创建或恢复图。
         wait_for_run_status(
             &store,
             "claim-race-run",
@@ -4949,50 +5773,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn continuation_drive_returns_deferred_when_task_activity_wins_claim()
+    async fn continuation_drive_returns_deferred_when_real_command_activity_wins_admission()
     -> Result<(), String> {
-        use echo_agent::agent::CancellationToken;
+        use echo_agent::tools::cell::{CommandCellOwner, CommandCellRequest};
         use std::sync::Arc;
-
-        let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
-        let _resource_scope = store.test_resource_scope();
+        let model = Arc::new(echo_agent::testing::MockLlmClient::new());
+        let fixture = OrdinaryDriverFixture::new(model.clone()).await?;
+        let store = fixture.store.clone();
         let run_id = "continuation-claim-activity";
         store
             .create_run(
                 run_id,
-                "test",
+                &store.active_workspace_id(),
                 "continuation-claim-conversation",
                 "continuation-claim-root",
                 crate::tasks::task_runtime::DomainProfile::General,
-                "continue after task activity",
-                "agent_task_plan",
+                "continue after actual command activity",
+                "main_agent",
                 crate::tasks::task_runtime::AttendedMode::Attended,
             )
-            .map_err(|error| error.to_string())?;
-        store
-            .attach_plan_for_test(&crate::tasks::task_runtime::TaskPlan {
-                domain_binding: None,
-
-                plan_id: "continuation-claim-plan".to_string(),
-                run_id: run_id.to_string(),
-                revision: 1,
-                domain_profile: crate::tasks::task_runtime::DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: crate::tasks::task_runtime::task_goal_sha256(
-                    "continue after task activity",
-                ),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: crate::tasks::task_runtime::ExecutionMode::Sequential,
-                tasks: vec![crate::tasks::task_runtime::PlanTask {
-                    id: "active-task".to_string(),
-                    title: "Active task".to_string(),
-                    ..Default::default()
-                }],
-            })
             .map_err(|error| error.to_string())?;
         store
             .transition_run(run_id, crate::tasks::task_runtime::TaskRunStatus::Running)
@@ -5000,55 +5799,47 @@ mod tests {
         store
             .configure_run_continuation(run_id, true, false, None, None)
             .map_err(|error| error.to_string())?;
-        store
-            .set_task_status(
-                run_id,
-                "active-task",
-                echo_agent::tasks::TaskStatus::Running,
-                None,
-                None,
-            )
-            .map_err(|error| error.to_string())?;
-        let resources = Arc::new(crate::chat_resources::ChatResources {
-            execution_scope: test_execution_scope(),
-            workspace_io_receipt: None,
-            pool: None,
-            store: Some(store.clone()),
-            sink: Arc::new(MockChatSink::default()),
-            webhook_emitter: None,
-            conv_id: Some("continuation-claim-conversation".to_string()),
-            root_message_id: "continuation-claim-turn".to_string(),
-            attachments: Vec::new(),
-            cancel: CancellationToken::new(),
-            review_integration: None,
-            memory_generation: None,
-            human_loop_provider: None,
-        });
-        let agent = AgentHandle::new(
-            echo_agent::agent::ReactAgentBuilder::new()
-                .llm_client(Arc::new(echo_agent::testing::MockLlmClient::new()))
-                .build()
-                .map_err(|error| error.to_string())?,
+        let cells = fixture.cells.scoped(
+            crate::workspace::WorkspaceExecutionScope::global(fixture.root.path()),
+            Some(store.clone()),
         );
-        let outcome = drive_chat_continuation_turn(
-            &agent,
+        let cell = cells
+            .launch(CommandCellRequest {
+                command: "exec sleep 30".into(),
+                working_dir: Some(fixture.root.path().to_string_lossy().into_owned()),
+                owner: CommandCellOwner {
+                    conversation_id: Some("continuation-claim-conversation".into()),
+                    run_id: Some(run_id.into()),
+                    turn_id: Some("original-command-turn".into()),
+                    message_id: Some("continuation-claim-root".into()),
+                    execution_id: Some("original-command-execution".into()),
+                    call_id: Some("original-command-call".into()),
+                },
+                ..Default::default()
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        let resources = fixture.resources(
+            "continuation-claim-conversation",
+            "continuation-claim-turn",
+            Arc::new(MockChatSink::default()),
+        )?;
+        let driven = drive_chat_continuation_turn(
+            &fixture.agent,
             &make_turn("continue"),
             resources,
             RunTurnBinding {
                 domain_plugin: None,
-
-                run_id: Some(run_id.to_string()),
-                turn_id: "continuation-claim-turn".to_string(),
-                root_message_id: "continuation-claim-root".to_string(),
+                run_id: Some(run_id.into()),
+                turn_id: "continuation-claim-turn".into(),
+                root_message_id: "continuation-claim-root".into(),
                 origin: RunTurnOrigin::Continuation,
                 transcript_visibility: TurnVisibility::Internal,
                 expected_resume: None,
             },
         )
-        .await
-        .map_err(|error| error.to_string())?;
-        assert!(matches!(outcome, RunTurnDriveOutcome::Deferred));
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        .await;
+        let idle = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 if store.active_run_driver_count().unwrap_or(usize::MAX) == 0
                     && store
@@ -5061,36 +5852,59 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .map_err(|_| "deferred continuation did not release driver admission".to_string())?;
+        .await;
         let snapshot = store
             .get_run_state(run_id)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "deferred continuation run disappeared".to_string())?;
+            .map_err(|error| error.to_string())?;
+        let calls = model.call_count();
+        // Always retire the real accepted producer before checking the fixture,
+        // preserving its physical stop/EOF rather than writing a fake current row.
+        store
+            .request_cancel(run_id)
+            .map_err(|error| error.to_string())?;
+        cells.stop(&cell.cell_id);
+        fixture.shutdown().await?;
+        assert!(matches!(
+            driven.map_err(|error| error.to_string())?,
+            RunTurnDriveOutcome::Deferred
+        ));
+        idle.map_err(|_| "deferred continuation did not release driver admission".to_string())?;
+        let snapshot = snapshot.ok_or("deferred continuation run disappeared")?;
         assert!(snapshot.continuation.is_some_and(
             |continuation| continuation.deferred && continuation.active_turn.is_none()
         ));
+        assert!(
+            snapshot
+                .background_cells
+                .iter()
+                .any(|current| current.cell_id == cell.cell_id && current.is_active())
+        );
+        assert_eq!(
+            calls, 0,
+            "a real active producer must defer before any model call"
+        );
+        assert_no_application_graph(&store)?;
         Ok(())
     }
 
-    struct TaskExecuteReceiptBarrierSink {
+    struct OrdinaryInvocationReceiptBarrierSink {
         reached: std::sync::mpsc::SyncSender<Box<EventEnvelope>>,
         release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
         parked: std::sync::atomic::AtomicBool,
     }
 
     // This remains a deadlock guard; synchronization is driven by the real
-    // task_execute ToolResult. Cold all-feature suites can take more than five
+    // ordinary agent_tool ToolResult. Cold all-feature suites can take more than five
     // seconds to reach that event under host load.
-    const TASK_EXECUTE_RECEIPT_TEST_TIMEOUT: std::time::Duration =
+    const ORDINARY_INVOCATION_RECEIPT_TEST_TIMEOUT: std::time::Duration =
         std::time::Duration::from_secs(30);
 
-    impl ChatSink for TaskExecuteReceiptBarrierSink {
+    impl ChatSink for OrdinaryInvocationReceiptBarrierSink {
         fn on_event(&self, event: ChatDriverEvent) -> bool {
             let ChatDriverEvent::Agent(envelope) = event else {
                 return true;
             };
-            if !matches!(&envelope.payload, AgentEvent::ToolResult { name, .. } if name == "task_execute")
+            if !matches!(&envelope.payload, AgentEvent::ToolResult { name, .. } if name == "agent_tool")
                 || self.parked.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 return true;
@@ -5101,7 +5915,7 @@ mod tests {
             self.release
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .recv_timeout(TASK_EXECUTE_RECEIPT_TEST_TIMEOUT)
+                .recv_timeout(ORDINARY_INVOCATION_RECEIPT_TEST_TIMEOUT)
                 .is_ok()
         }
     }
@@ -5114,19 +5928,16 @@ mod tests {
         let llm = Arc::new(
             echo_agent::testing::MockLlmClient::new()
                 .with_model_name("resume-test")
-                .with_responses(["resume pass one", "resume pass two", "resume pass three"]),
+                .with_response("resume pass one"),
         );
         let agent = AgentHandle::new(
             echo_agent::agent::ReactAgentBuilder::new()
                 .model("resume-test")
-                .llm_client(llm)
+                .llm_client(llm.clone())
                 .build()
                 .map_err(|error| error.to_string())?,
         );
-        let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
+        let store = Arc::new(scoped_test_runtime().map_err(|error| error.to_string())?);
         let _resource_scope = store.test_resource_scope();
         store
             .create_run(
@@ -5136,31 +5947,9 @@ mod tests {
                 "root-message",
                 crate::tasks::task_runtime::DomainProfile::General,
                 "preserve this exact goal",
-                "agent_task_plan",
+                "agent_autonomous",
                 crate::tasks::task_runtime::AttendedMode::Attended,
             )
-            .map_err(|error| error.to_string())?;
-        store
-            .attach_plan_for_test(&crate::tasks::task_runtime::TaskPlan {
-                domain_binding: None,
-
-                plan_id: "existing-goal-plan".to_string(),
-                run_id: "existing-goal".to_string(),
-                revision: 1,
-                domain_profile: crate::tasks::task_runtime::DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: crate::tasks::task_runtime::task_goal_sha256(
-                    "preserve this exact goal",
-                ),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: crate::tasks::task_runtime::ExecutionMode::Sequential,
-                tasks: vec![crate::tasks::task_runtime::PlanTask {
-                    id: "existing-goal-task".to_string(),
-                    title: "Continue the goal".to_string(),
-                    ..Default::default()
-                }],
-            })
             .map_err(|error| error.to_string())?;
         store
             .transition_run(
@@ -5184,7 +5973,7 @@ mod tests {
                 .ok_or_else(|| "paused TaskRun state disappeared".to_string())?,
         );
         store
-            .record_execution_path("existing-goal", "formal_plan")
+            .record_execution_path("existing-goal", "main_agent")
             .map_err(|error| error.to_string())?;
         let sink = Arc::new(MockChatSink::default());
         let resources = Arc::new(crate::chat_resources::ChatResources {
@@ -5217,14 +6006,14 @@ mod tests {
         let run = wait_for_run_status(
             &store,
             "existing-goal",
-            crate::tasks::task_runtime::TaskRunStatus::Paused,
+            crate::tasks::task_runtime::TaskRunStatus::Completed,
         )
         .await?;
         assert_eq!(run.goal, "preserve this exact goal");
         assert_eq!(run.root_message_id, "root-message");
         assert_eq!(
             run.status,
-            crate::tasks::task_runtime::TaskRunStatus::Paused
+            crate::tasks::task_runtime::TaskRunStatus::Completed
         );
         let starts = store
             .list_events("existing-goal", 0)
@@ -5232,7 +6021,20 @@ mod tests {
             .into_iter()
             .filter(|event| event.event_type == RuntimeEventKind::RunTurnStarted)
             .collect::<Vec<_>>();
-        assert_eq!(starts.len(), 3);
+        assert_eq!(starts.len(), 1);
+        let direct = store
+            .direct_result_for_turn("existing-goal", "resume-turn")
+            .map_err(|error| error.to_string())?
+            .ok_or("resumed direct result missing")?;
+        assert_eq!(direct.run_id, "existing-goal");
+        assert_eq!(direct.turn_id, "resume-turn");
+        assert_eq!(
+            direct.status,
+            crate::tasks::task_runtime::RunTurnStatus::Ended
+        );
+        assert_eq!(direct.final_answer.as_deref(), Some("resume pass one"));
+        assert_eq!(llm.call_count(), 1);
+        assert_eq!(llm.remaining(), 0);
         assert_eq!(
             starts
                 .first()
@@ -5295,12 +6097,10 @@ mod tests {
             .into_iter()
             .filter(|event| event.event_type == RuntimeEventKind::RunTurnStarted)
             .collect::<Vec<_>>();
-        assert_eq!(unchanged_starts.len(), 3);
+        assert_eq!(unchanged_starts.len(), 1);
         let auto_derived =
             crate::tasks::task_runtime::task_tools::formal_run_id_for_turn("auto-resume-message");
-        // ADR 0037: the ordinary turn now eagerly drives its own TaskRun and
-        // settles it Completed without a plan; the existing goal run above is
-        // untouched.
+        // 普通新输入使用自己的轻量Run，已有Goal的恢复身份保持不变。
         let auto_run = store
             .get_run(&auto_derived)
             .map_err(|error| error.to_string())?
@@ -5317,10 +6117,7 @@ mod tests {
     -> Result<(), String> {
         use std::sync::Arc;
 
-        let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
+        let store = Arc::new(scoped_test_runtime().map_err(|error| error.to_string())?);
         let _resource_scope = store.test_resource_scope();
         store
             .create_run(
@@ -5330,29 +6127,9 @@ mod tests {
                 "stale-root",
                 crate::tasks::task_runtime::DomainProfile::General,
                 "preserve replacement",
-                "agent_task_plan",
+                "agent_autonomous",
                 crate::tasks::task_runtime::AttendedMode::Attended,
             )
-            .map_err(|error| error.to_string())?;
-        store
-            .attach_plan_for_test(&crate::tasks::task_runtime::TaskPlan {
-                domain_binding: None,
-
-                plan_id: "stale-plan".to_string(),
-                run_id: "stale-resume".to_string(),
-                revision: 1,
-                domain_profile: crate::tasks::task_runtime::DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: crate::tasks::task_runtime::task_goal_sha256("preserve replacement"),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: crate::tasks::task_runtime::ExecutionMode::Sequential,
-                tasks: vec![crate::tasks::task_runtime::PlanTask {
-                    id: "stale-task".to_string(),
-                    title: "Keep state".to_string(),
-                    ..Default::default()
-                }],
-            })
             .map_err(|error| error.to_string())?;
         store
             .transition_run(
@@ -5459,266 +6236,185 @@ mod tests {
         Ok(())
     }
 
-    async fn drive_scripted_task_graph(turn_id: &str) -> Result<(), String> {
-        use echo_agent::agent::CancellationToken;
-        use echo_agent::subagent::SubagentDefinition;
+    async fn drive_scripted_ordinary_work(turn_id: &str) -> Result<(), String> {
         use std::sync::Arc;
-
         let llm = Arc::new(
             echo_agent::testing::MockLlmClient::new()
                 .with_model_name("task-path")
+                .then_tool_calls(ordinary_arrangement_and_discovery(
+                    "Inspect runtime and report evidence",
+                ))
                 .then_tool_call(
-                    "create-plan",
-                    "task_create",
-                    serde_json::json!({
-                        "tasks": [{
-                            "id": "inspect",
-                            "title": "Inspect runtime",
-                            "description": "Inspect the runtime and report evidence",
-                            "kind": "read_only_review",
-                            "subagent": "explorer"
-                        }]
-                    })
-                    .to_string(),
+                    "delegate-work",
+                    "agent_tool",
+                    r#"{"agent_name":"explorer","task":"Inspect runtime evidence"}"#,
                 )
-                .then_tool_call("execute-plan", "task_execute", r#"{"revision":1}"#)
-                .with_response("task graph finished"),
+                .with_response("ordinary work finished"),
         );
-        let mut react_agent = echo_agent::agent::ReactAgentBuilder::new()
-            .model("task-path")
-            .llm_client(llm.clone())
-            .build()
-            .map_err(|error| error.to_string())?;
-        react_agent.register_subagent_with_definition(
-            SubagentDefinition::new("explorer", "Inspect runtime evidence"),
-            Box::new(echo_agent::testing::MockAgent::new("explorer").with_response("inspected")),
-        );
-        let agent = AgentHandle::new(react_agent);
-        let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
-        let _resource_scope = store.test_resource_scope();
-        crate::tasks::task_runtime::register_task_tools_on_agent(
-            &agent,
-            store.clone(),
-            crate::tasks::task_runtime::default_subagent_catalog(),
+        let fixture = OrdinaryDriverFixture::new(llm.clone()).await?;
+        let child = echo_agent::testing::MockAgent::new("explorer").with_response("inspected");
+        let registered = child.clone();
+        fixture
+            .agent
+            .write(move |agent| {
+                agent.register_subagent_with_definition(
+                    echo_agent::subagent::SubagentDefinition::new(
+                        "explorer",
+                        "Inspect runtime evidence",
+                    ),
+                    Box::new(registered),
+                )
+            })
+            .await;
+        let sink = Arc::new(MockChatSink::default());
+        let resources = fixture.resources(&format!("{turn_id}-conversation"), turn_id, sink)?;
+        let outcome = drive_chat(
+            &fixture.agent,
+            &make_turn("arrange and inspect the runtime"),
+            resources,
         )
-        .await;
-        let sink: Arc<dyn ChatSink> = Arc::new(MockChatSink::default());
-        let resources = Arc::new(crate::chat_resources::ChatResources {
-            execution_scope: test_execution_scope(),
-            workspace_io_receipt: None,
-            pool: None,
-            store: Some(store.clone()),
-            sink,
-            webhook_emitter: None,
-            conv_id: Some(format!("{turn_id}-conversation")),
-            root_message_id: turn_id.to_string(),
-            attachments: Vec::new(),
-            cancel: CancellationToken::new(),
-            review_integration: None,
-            memory_generation: None,
-            human_loop_provider: None,
-        });
-        let outcome = drive_chat(&agent, &make_turn("run the task graph"), resources)
-            .await
-            .map_err(|error| error.to_string())?;
-        if outcome != TurnOutcome::Completed {
-            return Err(format!("task graph turn ended {outcome:?}"));
-        }
+        .await
+        .map_err(|error| error.to_string())?;
+        assert_eq!(outcome, TurnOutcome::Completed);
         let run_id = crate::tasks::task_runtime::task_tools::formal_run_id_for_turn(turn_id);
-        let run = store
+        fixture.store.wait_for_run_driver_idle(&run_id).await;
+        let run = fixture
+            .store
             .get_run(&run_id)
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| {
-                let observed_runs = store
-                    .list_runs_in(&[
-                        crate::tasks::task_runtime::TaskRunStatus::Pending,
-                        crate::tasks::task_runtime::TaskRunStatus::Running,
-                        crate::tasks::task_runtime::TaskRunStatus::Paused,
-                        crate::tasks::task_runtime::TaskRunStatus::Cancelled,
-                        crate::tasks::task_runtime::TaskRunStatus::Failed,
-                        crate::tasks::task_runtime::TaskRunStatus::Completed,
-                    ])
-                    .map(|runs| {
-                        runs.into_iter()
-                            .map(|run| run.run_id)
-                            .collect::<Vec<_>>()
-                    });
-                format!(
-                    "task_create did not create TaskRun {run_id} after {} LLM calls; observed runs: {observed_runs:?}; last request: {:?}",
-                    llm.call_count(),
-                    llm.last_messages()
-                )
-            })?;
+            .ok_or("original admitted TaskRun missing")?;
         assert_eq!(run.run_id, run_id);
-        if !matches!(
+        assert_eq!(
             run.status,
             crate::tasks::task_runtime::TaskRunStatus::Completed
-                | crate::tasks::task_runtime::TaskRunStatus::Failed
-                | crate::tasks::task_runtime::TaskRunStatus::Paused
-                | crate::tasks::task_runtime::TaskRunStatus::Cancelled
-        ) {
-            return Err(format!("task_execute left run {:?}", run.status));
-        }
-        let plan = store
-            .get_plan(&run_id)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "task_create did not persist a plan".to_string())?;
-        assert_eq!(plan.run_id, run_id);
-        assert_eq!(plan.tasks.len(), 1);
-        let task_status = plan.tasks.first().map(|task| task.status.clone());
-        assert_ne!(
-            task_status,
-            Some(echo_agent::tasks::TaskStatus::Pending),
-            "task_execute must advance the task created under outer run {run_id}"
         );
-        store
-            .shutdown_run_drivers()
-            .await
+        let todos = fixture
+            .store
+            .work_arrangement_page(&run_id, None, 10)
             .map_err(|error| error.to_string())?;
-        assert_eq!(store.active_run_driver_count()?, 0);
+        assert_eq!(todos.items.len(), 1);
+        assert_eq!(
+            todos.items.first().map(|todo| todo.item.status),
+            Some(crate::tasks::task_runtime::work_arrangement::WorkTodoStatus::InProgress)
+        );
+        let calls = fixture
+            .store
+            .agent_invocation_page(&run_id, None, 10)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(calls.items.len(), 1);
+        let call = calls.items.first().ok_or("ordinary call missing")?;
+        assert_eq!(call.invocation.parent_run_id, run_id);
+        assert_eq!(
+            call.invocation.status,
+            crate::tasks::task_runtime::agent_invocation_store::AgentInvocationStatus::Settled
+        );
+        assert_eq!(call.invocation.outcome,Some(crate::tasks::task_runtime::agent_invocation_store::AgentInvocationOutcome::Completed));
+        assert!(call.invocation.result.is_some());
+        assert_eq!(
+            child.call_count(),
+            1,
+            "one actual child invocation, no result replay"
+        );
+        assert_eq!(llm.call_count(), 3);
+        assert_eq!(llm.remaining(), 0);
+        assert_no_application_graph(&fixture.store)?;
+        fixture.shutdown().await?;
+        assert_eq!(fixture.store.active_run_driver_count()?, 0);
         Ok(())
     }
 
     #[tokio::test]
-    async fn task_create_and_execute_use_the_canonical_turn_driver() -> Result<(), String> {
-        drive_scripted_task_graph("task-graph").await
+    async fn todo_and_ordinary_delegation_use_the_canonical_turn_driver() -> Result<(), String> {
+        drive_scripted_ordinary_work("ordinary-work").await
     }
 
     // Tokio's fixed macro option names test harness threads, outside the
     // application's Subagent terminology.
     // `worker_threads` is a fixed Tokio attribute, not an EKO execution role.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn spawned_task_execute_retains_pool_receipt_until_outer_driver_settles()
+    async fn spawned_ordinary_invocation_retains_pool_receipt_until_outer_driver_settles()
     -> Result<(), String> {
-        use echo_agent::agent::CancellationToken;
         use echo_agent::subagent::SubagentDefinition;
         use std::sync::Arc;
 
         let llm = Arc::new(
             echo_agent::testing::MockLlmClient::new()
                 .with_model_name("task-pool-path")
-                // 原pool先由同一transport分类；不让分类消费主ReAct的task_create脚本。
+                // 原pool先由同一transport分类；不让分类消费主ReAct的todo_update脚本。
                 .with_response(r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#)
-                .then_tool_call(
-                    "create-plan",
-                    "task_create",
-                    serde_json::json!({
-                        "tasks": [{
-                            "id": "inspect",
-                            "title": "Inspect pooled runtime",
-                            "description": "Inspect the pooled runtime",
-                            "kind": "read_only_review",
-                            "subagent": "explorer"
-                        }]
-                    })
-                    .to_string(),
-                )
-                .then_tool_call("execute-plan", "task_execute", r#"{"revision":1}"#)
-                .with_response("pooled task graph finished")
+                .then_tool_calls(ordinary_arrangement_and_discovery("Inspect pooled runtime"))
+                .then_tool_call("delegate-work", "agent_tool", r#"{"agent_name":"explorer","task":"Inspect pooled runtime evidence"}"#)
+                .with_response("pooled ordinary work finished")
                 .with_response(r#"{"score":9.0,"passed":true,"feedback":"Exact pooled evidence inspected","suggestions":[]}"#),
         );
-        let mut react_agent = echo_agent::agent::ReactAgentBuilder::new()
-            .model("task-pool-path")
-            .llm_client(llm.clone())
-            .build()
-            .map_err(|error| error.to_string())?;
-        react_agent.register_subagent_with_definition(
-            SubagentDefinition::new("explorer", "Inspect pooled runtime evidence"),
-            Box::new(echo_agent::testing::MockAgent::new("explorer").with_response("inspected")),
-        );
-        let primary_agent = AgentHandle::new(react_agent);
-        let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
-        let _resource_scope = store.test_resource_scope();
-        crate::tasks::task_runtime::register_task_tools_on_agent(
-            &primary_agent,
-            store.clone(),
-            crate::tasks::task_runtime::default_subagent_catalog(),
-        )
-        .await;
-        let pool = Arc::new(
-            crate::agent_pool::AgentPool::new_for_test(primary_agent.clone(), None, None, 3, false)
-                .await,
-        );
-        // 复用原测试transport接缝，同步替换EKO-owned Critic；保留真实verifier与custom Critic边界。
+        let fixture = OrdinaryDriverFixture::new(llm.clone()).await?;
+        let store = fixture.store.clone();
+        let pool = fixture.pool.clone();
         pool.set_llm_client_override_for_test(llm.clone()).await;
-        crate::tasks::task_runtime::bind_task_execute_to_pool(&primary_agent, store.clone(), &pool)
-            .await;
-        let foreground_execution = pool
-            .acquire("pool-conversation")
-            .await
-            .map_err(|error| error.to_string())?;
-        let pooled_agent = foreground_execution.agent();
-        let pooled_llm = llm.clone();
-        pooled_agent
-            .write(move |agent| {
-                agent.set_llm_client(pooled_llm);
-                agent.register_subagent_with_definition(
-                    SubagentDefinition::new("explorer", "Inspect pooled runtime evidence"),
-                    Box::new(
-                        echo_agent::testing::MockAgent::new("explorer")
-                            .with_response("pooled inspection completed"),
-                    ),
-                );
-            })
-            .await;
-        let pooled_tools = pooled_agent.read(|agent| agent.tool_names()).await;
-        for required in ["task_create", "task_execute"] {
-            assert!(
-                pooled_tools.iter().any(|tool| tool == required),
-                "pooled agent is missing required tool {required}"
-            );
-        }
 
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-        let sink: Arc<dyn ChatSink> = Arc::new(TaskExecuteReceiptBarrierSink {
+        let sink: Arc<dyn ChatSink> = Arc::new(OrdinaryInvocationReceiptBarrierSink {
             reached: reached_tx,
             release: std::sync::Mutex::new(release_rx),
             parked: std::sync::atomic::AtomicBool::new(false),
         });
-        let resources = Arc::new(crate::chat_resources::ChatResources {
-            execution_scope: test_execution_scope(),
-            workspace_io_receipt: None,
-            pool: Some(pool.clone()),
-            store: Some(store.clone()),
-            sink,
-            webhook_emitter: None,
-            conv_id: Some("pool-conversation".to_string()),
-            root_message_id: "pool-task-turn".to_string(),
-            attachments: Vec::new(),
-            cancel: CancellationToken::new(),
-            review_integration: None,
-            memory_generation: None,
-            human_loop_provider: None,
-        });
+        let resources = fixture.resources("pool-conversation", "pool-task-turn", sink)?;
+        let drive_pool = pool.clone();
+        let pooled_llm = llm.clone();
         let drive = tokio::spawn(async move {
-            drive_chat(
-                &pooled_agent,
-                &make_turn("run the pooled task graph"),
+            // The production pooled entry transfers its actual admission lease
+            // to the canonical driver before the framework spawns child work.
+            drive_pooled_chat(
+                drive_pool,
+                "pool-conversation",
+                move |pooled_agent| async move {
+                    pooled_agent
+                        .write(move |agent| {
+                            agent.set_llm_client(pooled_llm);
+                            agent.register_subagent_with_definition(
+                                SubagentDefinition::new(
+                                    "explorer",
+                                    "Inspect pooled runtime evidence",
+                                ),
+                                Box::new(
+                                    echo_agent::testing::MockAgent::new("explorer")
+                                        .with_response("pooled inspection completed"),
+                                ),
+                            );
+                        })
+                        .await;
+                    let pooled_tools = pooled_agent.read(|agent| agent.tool_names()).await;
+                    for required in ["todo_update", "agent_tool"] {
+                        assert!(
+                            pooled_tools.iter().any(|tool| tool == required),
+                            "pooled agent is missing required tool {required}"
+                        );
+                    }
+                    Ok(())
+                },
+                &make_turn("arrange and delegate pooled work"),
                 resources,
             )
             .await
         });
         let barrier_result = tokio::task::spawn_blocking(move || {
             reached_rx
-                .recv_timeout(TASK_EXECUTE_RECEIPT_TEST_TIMEOUT)
-                .map_err(|error| format!("task_execute result barrier was not reached: {error}"))
+                .recv_timeout(ORDINARY_INVOCATION_RECEIPT_TEST_TIMEOUT)
+                .map_err(|error| {
+                    format!("ordinary agent_tool result barrier was not reached: {error}")
+                })
         })
         .await
         .map_err(|error| error.to_string())?;
         if let Err(error) = &barrier_result {
-            let early_outcome = tokio::time::timeout(TASK_EXECUTE_RECEIPT_TEST_TIMEOUT, drive)
-                .await
-                .map_err(|_| {
-                    "pooled chat driver did not settle after closing the barrier".to_string()
-                })?
-                .map_err(|error| error.to_string())?;
+            let early_outcome =
+                tokio::time::timeout(ORDINARY_INVOCATION_RECEIPT_TEST_TIMEOUT, drive)
+                    .await
+                    .map_err(|_| {
+                        "pooled chat driver did not settle after closing the barrier".to_string()
+                    })?
+                    .map_err(|error| error.to_string())?;
             return Err(format!(
                 "{error}; outer driver settled as {early_outcome:?} after {} LLM calls",
                 llm.call_count()
@@ -5730,7 +6426,7 @@ mod tests {
         };
         assert!(
             result.success,
-            "task_execute must succeed before observing its receipt: {result:?}"
+            "ordinary agent_tool must succeed before observing its receipt: {result:?}"
         );
         let requests = llm.all_calls();
         let classifier_request = requests
@@ -5746,26 +6442,31 @@ mod tests {
         let tool_counts = llm.all_tool_counts();
         assert_eq!(tool_counts.first().copied(), Some(0));
         assert!(tool_counts.get(1).is_some_and(|count| *count > 0));
-        assert!(
-            store
-                .get_plan(
-                    &crate::tasks::task_runtime::task_tools::formal_run_id_for_turn(
-                        "pool-task-turn"
-                    )
-                )
-                .map_err(|error| error.to_string())?
-                .is_some(),
-            "task_create must persist the original plan"
+        let run_id =
+            crate::tasks::task_runtime::task_tools::formal_run_id_for_turn("pool-task-turn");
+        let todos = store
+            .work_arrangement_page(&run_id, None, 10)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            todos.items.len(),
+            1,
+            "main Agent must persist its original work arrangement"
         );
+        let calls = store
+            .agent_invocation_page(&run_id, None, 10)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(calls.items.len(), 1);
+        assert_eq!(calls.items.first().and_then(|call| call.invocation.outcome), Some(crate::tasks::task_runtime::agent_invocation_store::AgentInvocationOutcome::Completed));
+        assert_no_application_graph(&store)?;
         assert_eq!(
             store.active_run_driver_receipt_count()?,
             1,
-            "the framework-spawned task_execute pool receipt must belong to the outer driver; original ToolResult: {result:?}"
+            "the framework-spawned ordinary agent_tool pool receipt must belong to the outer driver; original ToolResult: {result:?}"
         );
         release_tx
             .send(())
-            .map_err(|_| "task_execute result barrier receiver closed".to_string())?;
-        let outcome = tokio::time::timeout(TASK_EXECUTE_RECEIPT_TEST_TIMEOUT, drive)
+            .map_err(|_| "ordinary agent_tool result barrier receiver closed".to_string())?;
+        let outcome = tokio::time::timeout(ORDINARY_INVOCATION_RECEIPT_TEST_TIMEOUT, drive)
             .await
             .map_err(|_| "pooled chat driver did not settle".to_string())?
             .map_err(|error| error.to_string())?
@@ -5782,10 +6483,10 @@ mod tests {
             .shutdown_run_drivers()
             .await
             .map_err(|error| error.to_string())?;
-        drop(foreground_execution);
-        tokio::time::timeout(TASK_EXECUTE_RECEIPT_TEST_TIMEOUT, pool.shutdown())
+        tokio::time::timeout(ORDINARY_INVOCATION_RECEIPT_TEST_TIMEOUT, pool.shutdown())
             .await
             .map_err(|_| "pool shutdown timed out after outer settlement".to_string())??;
+        fixture.cells.shutdown().await?;
         Ok(())
     }
 
@@ -5800,7 +6501,7 @@ mod tests {
         use std::sync::Arc;
         let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
         let store = Arc::new(
-            TaskRuntimeStore::new_in_memory_with_shadow_root(temporary.path().join(".eclip/tasks"))
+            TaskRuntimeStore::new_in_memory_with_shadow_root(temporary.path().join(".echo/tasks"))
                 .map_err(|error| error.to_string())?,
         );
         let _resources = store.test_resource_scope();
@@ -5814,7 +6515,7 @@ mod tests {
                 turn_id,
                 DomainProfile::General,
                 "保持普通会话原Goal",
-                "agent_task_plan",
+                "agent_autonomous",
                 AttendedMode::Attended,
                 TaskRunExecutionProfile::conversation_turn(),
             )
@@ -5823,7 +6524,7 @@ mod tests {
         store
             .record_run_steer(&run_id, "original-steer", &original)
             .map_err(|error| error.to_string())?;
-        let artifacts = temporary.path().join(".eclip/artifacts");
+        let artifacts = captured_test_artifact_root(&store)?;
         std::fs::write(&artifacts, "阻断原产品数据artifact目录")
             .map_err(|error| error.to_string())?;
         let model =
@@ -5834,9 +6535,9 @@ mod tests {
             .auto_project_rules(false)
             .llm_client(model.clone())
             .token_limit(8_000)
-            .tool_output_artifacts(crate::infra::tool_output_artifact_config(Some(
-                temporary.path(),
-            )))
+            .tool_output_artifacts(crate::infra::tool_output_artifact_config_at(
+                artifacts.clone(),
+            ))
             .build()
             .map_err(|error| error.to_string())?;
         agent.set_pre_model_context_projector(Some(Arc::new(
@@ -5889,13 +6590,7 @@ mod tests {
                 .map(|pause| pause.reason),
             Some(crate::tasks::task_runtime::RunPauseReason::NeedsInput)
         );
-        assert!(
-            store
-                .get_plan(&run_id)
-                .map_err(|error| error.to_string())?
-                .is_none(),
-            "暂停不能强制普通聊天建图"
-        );
+        assert_no_application_graph(&store)?;
         let ended = store
             .list_events(&run_id, 0)
             .map_err(|error| error.to_string())?
@@ -5972,10 +6667,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let chat_sink = Arc::new(MockChatSink::default());
         let sink: Arc<dyn ChatSink> = chat_sink.clone();
-        let store = Arc::new(
-            crate::tasks::task_runtime::store::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
+        let store = Arc::new(scoped_test_runtime().map_err(|error| error.to_string())?);
         let _resource_scope = store.test_resource_scope();
         let turn_id = "stream-agent-events-contract-turn";
         let res = Arc::new(crate::chat_resources::ChatResources {
@@ -6011,9 +6703,7 @@ mod tests {
             ),
             "drive_chat should preserve version, identity, sequence, and exactly one terminal"
         );
-        // ADR 0037: an ordinary chat turn eagerly drives its own TaskRun and,
-        // with no plan revision ever committed, settles it as Completed at
-        // turn end instead of entering the continuation loop.
+        // 普通聊天由原共享运行时接纳并保存轻量Run；正常结果不要求计划。
         let formal_run_id = crate::tasks::task_runtime::task_tools::formal_run_id_for_turn(turn_id);
         let settled_run = store
             .get_run(&formal_run_id)
@@ -6023,13 +6713,7 @@ mod tests {
             settled_run.status,
             crate::tasks::task_runtime::types::TaskRunStatus::Completed
         );
-        assert!(
-            store
-                .get_plan(&formal_run_id)
-                .map_err(|error| error.to_string())?
-                .is_none(),
-            "ordinary chat must not synthesize a plan"
-        );
+        assert_no_application_graph(&store)?;
         let execution_profile = store
             .get_run_state(&formal_run_id)
             .map_err(|error| error.to_string())?
@@ -6181,9 +6865,7 @@ mod tests {
         use crate::tasks::task_runtime::compact_context::{
             RUNTIME_RECOVERY_MARKER, task_runtime_projection_registry,
         };
-        use crate::tasks::task_runtime::types::{
-            AttendedMode, DomainProfile, ExecutionMode, PlanTask, PlanTaskKind, TaskPlan,
-        };
+        use crate::tasks::task_runtime::types::{AttendedMode, DomainProfile};
         use crate::turn_context::{
             EkoContextProjector, TURN_CONTRACT_MARKER, turn_prompt_context_registry,
         };
@@ -6207,10 +6889,7 @@ mod tests {
             turn_prompt_context_registry(),
         ))));
         let agent = AgentHandle::new(react_agent);
-        let store = Arc::new(
-            crate::tasks::task_runtime::store::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
+        let store = Arc::new(scoped_test_runtime().map_err(|error| error.to_string())?);
         let _resource_scope = store.test_resource_scope();
         store
             .create_run_with_profile(
@@ -6220,32 +6899,13 @@ mod tests {
                 turn_id,
                 DomainProfile::General,
                 "boundary goal",
-                "agent_task_plan",
+                "agent_autonomous",
                 AttendedMode::Attended,
                 crate::tasks::task_runtime::TaskRunExecutionProfile::conversation_turn(),
             )
             .map_err(|error| error.to_string())?;
         store
-            .attach_plan_for_test(&TaskPlan {
-                domain_binding: None,
-
-                plan_id: "boundary-plan".to_string(),
-                run_id: run_id.clone(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: crate::tasks::task_runtime::task_goal_sha256("boundary goal"),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: "boundary-task".to_string(),
-                    title: "visible after spawn".to_string(),
-                    kind: PlanTaskKind::Investigation,
-                    agent_role: "explorer".to_string(),
-                    ..PlanTask::default()
-                }],
-            })
+            .record_run_steer(&run_id, "spawn-boundary-steer", "visible after spawn")
             .map_err(|error| error.to_string())?;
         let chat_sink = Arc::new(MockChatSink::default());
         let sink: Arc<dyn ChatSink> = chat_sink;
@@ -6265,10 +6925,7 @@ mod tests {
             human_loop_provider: None,
         });
 
-        // ADR 0037: the ordinary turn eagerly claims this pre-seeded run (its
-        // identity matches the turn-derived formal run) and drives it to a
-        // successful completion; the old "abandoned Pending run fails" path no
-        // longer exists because no turn executes outside the runtime.
+        // 原共享运行时接纳同一轻量Run；Goal要求随真实SQLite投影越过spawn边界。
         let outcome = drive_chat(&agent, &make_turn("continue"), res)
             .await
             .map_err(|error| error.to_string())?;
@@ -6343,10 +7000,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let chat_sink = Arc::new(MockChatSink::default());
         let sink: Arc<dyn ChatSink> = chat_sink.clone();
-        let store = Arc::new(
-            crate::tasks::task_runtime::store::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
+        let store = Arc::new(scoped_test_runtime().map_err(|error| error.to_string())?);
         let _resource_scope = store.test_resource_scope();
         let turn_id = "raw-user-text-contract-turn";
         let res = Arc::new(crate::chat_resources::ChatResources {
@@ -6356,7 +7010,7 @@ mod tests {
             store: Some(store),
             sink,
             webhook_emitter: None,
-            conv_id: None,
+            conv_id: Some("raw-user-text-conversation".to_string()),
             root_message_id: turn_id.to_string(),
             attachments: vec![],
             cancel,
@@ -6741,15 +7395,10 @@ mod tests {
     #[tokio::test]
     async fn resume_domain_conflict_rejects_before_claim_and_attachment_mutation()
     -> Result<(), String> {
-        use crate::tasks::task_runtime::{
-            AttendedMode, DomainProfile, RunPlanPolicy, TaskRunExecutionProfile,
-        };
+        use crate::tasks::task_runtime::{AttendedMode, DomainProfile, TaskRunExecutionProfile};
         use std::sync::Arc;
         for original_domain in [false, true] {
-            let store = Arc::new(
-                crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                    .map_err(|error| error.to_string())?,
-            );
+            let store = Arc::new(scoped_test_runtime().map_err(|error| error.to_string())?);
             let _resource_scope = store.test_resource_scope();
             let original = original_domain
                 .then(|| crate::domain_plugin::test_binding(false))
@@ -6761,9 +7410,9 @@ mod tests {
                     "root",
                     DomainProfile::General,
                     "original goal",
-                    "agent_task_plan",
+                    "agent_autonomous",
                     AttendedMode::Attended,
-                    TaskRunExecutionProfile::orchestrated(RunPlanPolicy::AllowDirect),
+                    TaskRunExecutionProfile::long_running(),
                     original.as_ref(),
                 )
                 .map_err(|error| error.to_string())?;

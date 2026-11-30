@@ -1,9 +1,7 @@
 //! Background task trigger adapter backed exclusively by EKO TaskRuntime.
 //!
-//! CLI, Tauri, cron-style background work and structured pipelines all create
-//! an EKO TaskRun and use the same product persistence, recovery, and terminal
-//! contracts. DAG execution itself is delegated to the framework's generic
-//! runtime executor.
+//! GUI/IM/cron后台工作共享轻量TaskRun、原监督者、AgentTurnDriver和SQLite。
+//! 主模型安排工作与委派；本适配器不创建或恢复应用DAG。
 
 use std::sync::Arc;
 
@@ -12,15 +10,12 @@ use echo_agent::agent::CancellationToken;
 use echo_agent::tasks::progress::TaskProgress;
 
 use super::background::BackgroundTaskKind;
+use super::task_runtime::work_arrangement::{WorkArrangementStore, WorkTodo, WorkTodoStatus};
 use super::task_runtime::{
-    AttendedMode, DomainProfile, ExecuteTaskTool, ExecutionMode, MemoryPolicy, PlanRevision,
-    PlanTask, RecoveryBlocker, RecoveryDecision, TaskPlan, TaskRetryPreparation, TaskRun,
-    TaskRunBootOutcome, TaskRunBootReconciler, TaskRunStatus, TaskRuntimeOperation,
-    TaskRuntimeStore, TodoItem, TodoStatus, UnattendedWriteMode,
+    AttendedMode, DomainProfile, RecoveryBlocker, TaskRun, TaskRunBootReconciler, TaskRunStatus,
+    TaskRuntimeOperation, TaskRuntimeStore,
 };
 use crate::agent_handle::AgentHandle;
-#[cfg(test)]
-use crate::tasks::task_runtime::BootAutoResumeDecision;
 
 #[derive(Debug, Clone)]
 pub struct BackgroundTaskServiceConfig {
@@ -183,6 +178,7 @@ pub struct BackgroundTaskService {
     run_semaphore: Arc<tokio::sync::Semaphore>,
     review_integration: Option<Arc<crate::evolution::ReviewIntegration>>,
     boot_reconciler: Arc<TaskRunBootReconciler>,
+    captured_runtime: Option<Arc<crate::state::ScopedChatRuntime>>,
 }
 
 impl BackgroundTaskService {
@@ -234,7 +230,23 @@ impl BackgroundTaskService {
             agent_provider,
             review_integration: None,
             boot_reconciler,
+            captured_runtime: None,
         })
+    }
+
+    pub fn with_runtime_context(
+        mut self,
+        runtime: Arc<crate::state::ScopedChatRuntime>,
+    ) -> anyhow::Result<Self> {
+        let database = self.task_runtime_store.sqlite_database().ok_or_else(|| {
+            anyhow::anyhow!("captured background execution requires its original SQLite task owner")
+        })?;
+        anyhow::ensure!(
+            database.same_owner(&runtime.business_database()),
+            "background execution and task storage have different original SQLite owners"
+        );
+        self.captured_runtime = Some(runtime);
+        Ok(self)
     }
 
     pub fn with_review_integration(
@@ -335,9 +347,7 @@ impl BackgroundTaskService {
                     &preparation_goal,
                     &preparation_kind,
                     AttendedMode::Unattended,
-                    super::task_runtime::TaskRunExecutionProfile::orchestrated(
-                        super::task_runtime::RunPlanPolicy::AllowDirect,
-                    ),
+                    super::task_runtime::TaskRunExecutionProfile::long_running(),
                 ) {
                     registration.fail_preparation(error.to_string());
                     return Err(error);
@@ -345,7 +355,7 @@ impl BackgroundTaskService {
                 if let Err(error) = preparation_store.configure_run_continuation(
                     &preparation_run_id,
                     true,
-                    true,
+                    false,
                     None,
                     None,
                 ) {
@@ -374,90 +384,6 @@ impl BackgroundTaskService {
         Ok(run_id)
     }
 
-    pub async fn submit_dag(
-        &self,
-        plan_tasks: Vec<PlanTask>,
-        description: &str,
-        source_kind: &str,
-        source_id: &str,
-    ) -> anyhow::Result<String> {
-        let run_id = uuid::Uuid::new_v4().to_string();
-        let cancel = self.cancel.child_token();
-        let admission = self
-            .task_runtime_store
-            .reserve_run_driver_admission(run_id.clone(), cancel.clone())?;
-        let generation_lease = self
-            .task_runtime_store
-            .lease_active_workspace_generation()?;
-        let registration = self
-            .task_runtime_store
-            .register_observed_run_driver::<()>(admission, generation_lease)?;
-        let conversation_id = format!("background:{source_id}:{}", uuid::Uuid::new_v4());
-        let goal = if description.trim().is_empty() {
-            "composite"
-        } else {
-            description
-        };
-        let task_kind = format!("bg:kind:{source_kind}_composite");
-        let preparation_store = self.task_runtime_store.clone();
-        let preparation_run_id = run_id.clone();
-        let preparation_conversation_id = conversation_id.clone();
-        let preparation_goal = goal.to_string();
-        let preparation_kind = task_kind.clone();
-        let (registration, run) = TaskRuntimeOperation::new(self.task_runtime_store.clone())
-            .run_owned("prepare background TaskRun DAG", move || {
-                let mut registration = registration;
-                registration.mark_preparation_started();
-                match preparation_store.prepare_run_for_active_workspace(
-                    &preparation_run_id,
-                    &preparation_conversation_id,
-                    "",
-                    DomainProfile::General,
-                    &preparation_goal,
-                    &preparation_kind,
-                    AttendedMode::Unattended,
-                ) {
-                    Ok(run) => Ok((registration, run)),
-                    Err(error) => {
-                        registration.reject(error.to_string());
-                        Err(error)
-                    }
-                }
-            })
-            .await?;
-        if let Err(error) = super::task_runtime::revisioned_runtime::publish_task_plan(
-            self.task_runtime_store.clone(),
-            run,
-            super::task_runtime::store::InitialRunTriggerMetadata {
-                source: source_id.to_string(),
-                kind: task_kind.clone(),
-                prompt: goal.to_string(),
-                priority: 5,
-            },
-            Some((true, true, None, None)),
-            TaskPlan {
-                domain_binding: None,
-                plan_id: uuid::Uuid::new_v4().to_string(),
-                run_id: run_id.clone(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: super::task_runtime::task_goal_sha256(goal),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::default(),
-                tasks: plan_tasks,
-            },
-        )
-        .await
-        {
-            registration.reject(error.to_string());
-            return Err(error.into());
-        }
-        self.start_run_driver(run_id.clone(), goal.to_string(), registration, cancel)?;
-        Ok(run_id)
-    }
-
     fn start_run_driver(
         &self,
         run_id: String,
@@ -471,6 +397,7 @@ impl BackgroundTaskService {
         let store = self.task_runtime_store.clone();
         let agent_provider = self.agent_provider.clone();
         let review_integration = self.review_integration.clone();
+        let captured_runtime = self.captured_runtime.clone();
         let run_semaphore = self.run_semaphore.clone();
         let result_waiter = registration.start(move |receipt_owner| {
             drive_background_run(
@@ -482,6 +409,7 @@ impl BackgroundTaskService {
                 prompt,
                 cancel,
                 receipt_owner,
+                captured_runtime,
             )
         });
         drop(result_waiter);
@@ -523,6 +451,7 @@ impl BackgroundTaskService {
         let store = self.task_runtime_store.clone();
         let agent_provider = self.agent_provider.clone();
         let review_integration = self.review_integration.clone();
+        let captured_runtime = self.captured_runtime.clone();
         let run_semaphore = self.run_semaphore.clone();
         TaskRuntimeOperation::new(store.clone())
             .run_owned("prepare exact background resume", move || {
@@ -564,6 +493,7 @@ impl BackgroundTaskService {
                         prompt,
                         cancel,
                         receipt_owner,
+                        captured_runtime,
                     )
                 });
                 drop(result_waiter);
@@ -581,75 +511,6 @@ impl BackgroundTaskService {
             })
             .await
             .map_err(Into::into)
-    }
-
-    pub async fn resolve_recovery_task(
-        &self,
-        id: &str,
-        task_id: &str,
-        decision: RecoveryDecision,
-    ) -> anyhow::Result<()> {
-        let run_id = id.to_string();
-        let task_id = task_id.to_string();
-        TaskRuntimeOperation::new(self.task_runtime_store.clone())
-            .run_store("resolve background recovery task", move |store| {
-                store.resolve_recovery_task(&run_id, &task_id, decision)
-            })
-            .await
-            .map_err(Into::into)
-    }
-
-    /// Atomically retry a Blocked/Failed task on a Paused/Failed run. Mirrors
-    /// the Tauri `retry_blocked_task` command and the GUI retry button so
-    /// CLI/TUI users get the same acceptance-retry semantics.
-    pub async fn retry_blocked_task(
-        &self,
-        run_id: &str,
-        task_id: &str,
-    ) -> anyhow::Result<TaskRetryPreparation> {
-        let cancel = self.cancel.child_token();
-        let store = self.task_runtime_store.clone();
-        let preflight_store = store.clone();
-        let preflight_run_id = run_id.to_string();
-        let agent_provider = self.agent_provider.clone();
-        let review_integration = self.review_integration.clone();
-        let run_semaphore = self.run_semaphore.clone();
-        let driver_store = store.clone();
-        let driver_run_id = run_id.to_string();
-        let driver_cancel = cancel.clone();
-        let (preparation, result_waiter) = store
-            .spawn_supervised_task_retry_async(
-                run_id.to_string(),
-                task_id.to_string(),
-                cancel,
-                move || {
-                    let run = preflight_store.get_run(&preflight_run_id)?.ok_or_else(|| {
-                        super::task_runtime::StoreError::RunNotFound(preflight_run_id.clone())
-                    })?;
-                    if !run.conversation_id.starts_with("background:") {
-                        return Err(super::task_runtime::StoreError::InvalidPlan(format!(
-                            "task run is not owned by the background service: {preflight_run_id}"
-                        )));
-                    }
-                    let metadata = trigger_metadata(&preflight_store, &preflight_run_id);
-                    Ok(metadata.prompt.unwrap_or(run.goal))
-                },
-                move |prompt, receipt_owner| {
-                    drive_background_run(
-                        driver_store,
-                        agent_provider,
-                        review_integration,
-                        run_semaphore,
-                        driver_run_id,
-                        prompt,
-                        driver_cancel,
-                        receipt_owner,
-                    )
-                },
-            )
-            .await?;
-        drop(result_waiter);
-        Ok(preparation)
     }
 
     pub async fn list_unified(&self, status_filter: Option<&str>) -> Vec<UnifiedTaskInfo> {
@@ -690,99 +551,55 @@ impl BackgroundTaskService {
         self.task_runtime_store.active_workspace_id()
     }
 
-    pub async fn get_task_plan(&self, run_id: &str) -> anyhow::Result<Option<PlanRevision>> {
-        let run_id = run_id.to_string();
-        TaskRuntimeOperation::new(self.task_runtime_store.clone())
-            .run_store("load background TaskRun plan", move |store| {
-                store.get_plan_revision(&run_id)
+    pub async fn list_task_todos(&self, run_id: &str) -> anyhow::Result<Vec<WorkTodo>> {
+        let runtime = self.task_runtime_store.clone();
+        let run_id = run_id.to_owned();
+        TaskRuntimeOperation::new(runtime.clone())
+            .run_store("list ordinary background work", move |_| {
+                let database = runtime.sqlite_database().ok_or_else(|| {
+                    super::task_runtime::StoreError::InvalidPlan(
+                        "original work owner unavailable".into(),
+                    )
+                })?;
+                let work = WorkArrangementStore::bind(
+                    runtime,
+                    &run_id,
+                    database.product_data_generation(),
+                )
+                .map_err(|error| super::task_runtime::StoreError::InvalidPlan(error.to_string()))?;
+                let mut items = Vec::new();
+                let mut after = None;
+                loop {
+                    let page = work.list(after.as_deref(), 256).map_err(|error| {
+                        super::task_runtime::StoreError::InvalidPlan(error.to_string())
+                    })?;
+                    items.extend(page.items);
+                    match page.next_after_id {
+                        Some(next) => after = Some(next),
+                        None => break,
+                    }
+                }
+                Ok(items)
             })
             .await
             .map_err(Into::into)
     }
 
-    pub async fn list_task_todos(&self, run_id: &str) -> anyhow::Result<Vec<TodoItem>> {
-        let run_id = run_id.to_string();
-        TaskRuntimeOperation::new(self.task_runtime_store.clone())
-            .run_store("list background TaskRun todos", move |store| {
-                store.list_todos(&run_id)
-            })
-            .await
-            .map_err(Into::into)
-    }
-
+    /// Reconcile startup records without restarting an old background future.
+    /// Explicit live pause/resume still uses `resume`; interrupted work needs a
+    /// fresh Run chosen from its saved results, not automatic prompt replay.
     pub async fn resume_pending(&self) -> anyhow::Result<usize> {
         self.boot_reconciler
             .recover_once()
             .await
-            .map_err(anyhow::Error::msg)?;
-        let mut runs = TaskRuntimeOperation::new(self.task_runtime_store.clone())
-            .run_store("load pending background TaskRuns", move |store| {
-                store
-                    .list_runs_in(&[TaskRunStatus::Pending, TaskRunStatus::Paused])
-                    .map(|runs| {
-                        runs.into_iter()
-                            .filter(|run| run.conversation_id.starts_with("background:"))
-                            .map(|run| {
-                                let metadata = trigger_metadata(&store, &run.run_id);
-                                (run, metadata)
-                            })
-                            .collect::<Vec<_>>()
-                    })
-            })
-            .await?;
-        runs.sort_by_key(|(run, _)| run.status == TaskRunStatus::Paused);
-        let mut resumed = 0usize;
-        for (run, metadata) in runs {
-            let cancel = self.cancel.child_token();
-            let admission = self
-                .task_runtime_store
-                .reserve_run_driver_admission(run.run_id.clone(), cancel.clone())?;
-            let generation_lease = self
-                .task_runtime_store
-                .lease_active_workspace_generation()?;
-            let mut registration = self
-                .task_runtime_store
-                .register_observed_run_driver::<()>(admission, generation_lease)?;
-            let prompt = metadata.prompt.unwrap_or(run.goal);
-            registration.mark_preparation_started();
-            if run.status == TaskRunStatus::Paused {
-                match self
-                    .boot_reconciler
-                    .resume(&run.run_id, true, false, &cancel)
-                    .await
-                    .map_err(anyhow::Error::msg)?
-                {
-                    TaskRunBootOutcome::Resumed(_) => {}
-                    TaskRunBootOutcome::Blocked(blockers) => {
-                        registration.reject(format!(
-                            "boot auto-resume rejected for {}: {}",
-                            run.run_id,
-                            blockers
-                                .iter()
-                                .map(|blocker| blocker.as_str())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        ));
-                        continue;
-                    }
-                    TaskRunBootOutcome::Cancelled => {
-                        registration
-                            .reject(format!("boot auto-resume cancelled for {}", run.run_id));
-                        return Ok(resumed);
-                    }
-                }
-            }
-            self.start_run_driver(run.run_id, prompt, registration, cancel)?;
-            resumed = resumed.saturating_add(1);
-        }
-        Ok(resumed)
+            .map_err(anyhow::Error::msg)
     }
 
     pub fn spawn(self: Arc<Self>) {
         tokio::spawn(async move {
             match self.resume_pending().await {
                 Ok(count) if count > 0 => {
-                    tracing::info!(count, "resumed background TaskRuntime runs")
+                    tracing::info!(count, "interrupted abandoned background TaskRuntime runs")
                 }
                 Ok(_) => {}
                 Err(error) => tracing::warn!(%error, "background run recovery failed"),
@@ -791,14 +608,13 @@ impl BackgroundTaskService {
     }
 
     pub async fn get_progress(&self, run_id: &str) -> Option<TaskProgress> {
-        let run_id = run_id.to_string();
+        let todos = self.list_task_todos(run_id).await.ok()?;
+        let id = run_id.to_owned();
         TaskRuntimeOperation::new(self.task_runtime_store.clone())
             .run_store("load background TaskRun progress", move |store| {
-                let Some(run) = store.get_run(&run_id)? else {
-                    return Ok(None);
-                };
-                let todos = store.list_todos(&run_id)?;
-                Ok(Some(task_progress(&run_id, run, todos)))
+                Ok(store
+                    .get_run(&id)?
+                    .map(|run| task_progress(&id, run, todos)))
             })
             .await
             .ok()
@@ -810,16 +626,11 @@ impl BackgroundTaskService {
     }
 }
 
-fn task_progress(run_id: &str, run: TaskRun, todos: Vec<TodoItem>) -> TaskProgress {
+fn task_progress(run_id: &str, run: TaskRun, todos: Vec<WorkTodo>) -> TaskProgress {
     let total = todos.len();
     let completed = todos
         .iter()
-        .filter(|todo| {
-            matches!(
-                todo.status,
-                TodoStatus::Completed | TodoStatus::Failed | TodoStatus::Skipped
-            )
-        })
+        .filter(|todo| matches!(todo.item.status, WorkTodoStatus::Completed))
         .count();
     let percentage = if total == 0 {
         if run.status == TaskRunStatus::Completed {
@@ -838,8 +649,8 @@ fn task_progress(run_id: &str, run: TaskRun, todos: Vec<TodoItem>) -> TaskProgre
         total_phases: total,
         message: todos
             .iter()
-            .find(|todo| todo.status == TodoStatus::Running)
-            .map(|todo| todo.title.clone()),
+            .find(|todo| todo.item.status == WorkTodoStatus::InProgress)
+            .map(|todo| todo.item.content.clone()),
         eta_secs: None,
         updated_at: run.updated_at,
     }
@@ -855,7 +666,11 @@ async fn drive_background_run(
     prompt: String,
     cancel: CancellationToken,
     mut receipt_owner: super::task_runtime::store::RunDriverReceiptOwner,
+    captured_runtime: Option<Arc<crate::state::ScopedChatRuntime>>,
 ) -> Result<(), super::task_runtime::store::RunDriverFailure> {
+    if let Some(runtime) = captured_runtime.as_ref() {
+        receipt_owner.retain(runtime.as_ref().clone())?;
+    }
     let blocking = TaskRuntimeOperation::new(store.clone());
     if cancel.is_cancelled() {
         let failure_run_id = run_id.clone();
@@ -991,48 +806,21 @@ async fn drive_background_run(
             .await
             .map_err(|error| error.to_string())?;
     }
-    let reviewer_llm = agent.read(|agent| agent.llm_client().cloned()).await;
-    let plan_run_id = run_id.clone();
-    let has_plan = blocking
-        .run_store("load background TaskRun plan", move |store| {
-            store.get_plan(&plan_run_id).map(|plan| plan.is_some())
-        })
-        .await
-        .map_err(|error| format!("read plan before background execution: {error}"))?;
-    let result = if has_plan {
-        super::task_runtime::executor::execute_run_with_resources(
-            store.clone(),
-            Some(agent),
-            reviewer_llm,
-            memory_generation,
-            None,
-            None,
-            &run_id,
-            cancel,
-            MemoryPolicy::None,
-            None,
-            invocation_resources,
-        )
-        .await
-        .map(|_| run_id.clone())
-    } else {
-        register_task_execute(&agent, store.clone()).await;
-        super::task_runtime::executor::drive_agent_run_with_resources(
-            store.clone(),
-            agent,
-            &run_id,
-            "background",
-            &run_id,
-            &prompt,
-            cancel,
-            UnattendedWriteMode::default(),
-            domain_state.execution_profile.plan_policy,
-            None,
-            None,
-            invocation_resources,
-        )
-        .await
-    };
+    let result = super::task_runtime::executor::drive_agent_run_with_resources(
+        store.clone(),
+        agent,
+        &run_id,
+        "background",
+        &run_id,
+        &prompt,
+        cancel,
+        None,
+        None,
+        invocation_resources,
+        captured_runtime,
+        None,
+    )
+    .await;
     if let Err(error) = result {
         if matches!(
             &error,
@@ -1099,17 +887,29 @@ fn trigger_metadata(store: &TaskRuntimeStore, run_id: &str) -> TriggerMetadata {
 
 fn run_to_unified(store: &TaskRuntimeStore, run: &TaskRun) -> UnifiedTaskInfo {
     let metadata = trigger_metadata(store, &run.run_id);
-    let todos = store.list_todos(&run.run_id).unwrap_or_default();
-    let summaries: Vec<String> = todos
-        .iter()
-        .filter_map(|todo| todo.summary.clone())
-        .filter(|summary| !summary.trim().is_empty())
-        .collect();
-    let result = (!summaries.is_empty()).then(|| summaries.join("\n"));
-    let error = todos
-        .iter()
-        .find(|todo| todo.status == TodoStatus::Failed)
-        .and_then(|todo| todo.summary.clone());
+    let direct = store.direct_run_result(&run.run_id).ok().flatten();
+    let result = direct
+        .as_ref()
+        .and_then(|result| result.final_answer.clone());
+    let error = (run.status == TaskRunStatus::Failed)
+        .then(|| {
+            store.list_events(&run.run_id, 0).ok().and_then(|events| {
+                events
+                    .into_iter()
+                    .rev()
+                    .find(|event| {
+                        event.event_type == super::task_runtime::RuntimeEventKind::RunFailed
+                    })
+                    .and_then(|event| {
+                        event
+                            .payload
+                            .get("error")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+            })
+        })
+        .flatten();
     UnifiedTaskInfo {
         id: run.run_id.clone(),
         description: run.goal.clone(),
@@ -1136,10 +936,11 @@ fn run_status_string(status: TaskRunStatus) -> &'static str {
         TaskRunStatus::Cancelled => "cancelled",
         TaskRunStatus::Failed => "failed",
         TaskRunStatus::Completed => "completed",
+        TaskRunStatus::Interrupted => "interrupted",
     }
 }
 
-fn all_run_statuses() -> [TaskRunStatus; 6] {
+fn all_run_statuses() -> [TaskRunStatus; 7] {
     [
         TaskRunStatus::Pending,
         TaskRunStatus::Running,
@@ -1147,6 +948,7 @@ fn all_run_statuses() -> [TaskRunStatus; 6] {
         TaskRunStatus::Cancelled,
         TaskRunStatus::Failed,
         TaskRunStatus::Completed,
+        TaskRunStatus::Interrupted,
     ]
 }
 
@@ -1156,12 +958,16 @@ fn transition_to_running(store: &TaskRuntimeStore, run_id: &str) -> Result<(), S
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("run not found: {run_id}"))?;
     match run.status {
-        TaskRunStatus::Pending | TaskRunStatus::Paused | TaskRunStatus::Failed => store
+        TaskRunStatus::Pending => store
             .transition_run(run_id, TaskRunStatus::Running)
             .map(|_| ())
             .map_err(|error| error.to_string()),
         TaskRunStatus::Running => Ok(()),
-        TaskRunStatus::Cancelled | TaskRunStatus::Completed => {
+        TaskRunStatus::Paused
+        | TaskRunStatus::Failed
+        | TaskRunStatus::Cancelled
+        | TaskRunStatus::Completed
+        | TaskRunStatus::Interrupted => {
             Err(format!("run {run_id} is already {}", run.status.as_str()))
         }
     }
@@ -1195,26 +1001,9 @@ fn finish_running_failure(
         .map_err(|settlement_error| settlement_error.to_string())
 }
 
-async fn register_task_execute(agent: &AgentHandle, store: Arc<TaskRuntimeStore>) {
-    if agent
-        .read(|inner| inner.tool_names().iter().any(|name| name == "task_execute"))
-        .await
-    {
-        return;
-    }
-    let tool = ExecuteTaskTool::new(store, agent.clone());
-    agent
-        .write(|agent| {
-            agent.add_tool(Box::new(tool));
-        })
-        .await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tasks::task_runtime::PlanTaskKind;
-
     fn test_agent() -> Result<AgentHandle, String> {
         let llm = Arc::new(
             echo_agent::testing::MockLlmClient::new()
@@ -1227,107 +1016,6 @@ mod tests {
             .build()
             .map(AgentHandle::new)
             .map_err(|error| error.to_string())
-    }
-
-    fn prepare_background_retry_run(
-        store: &TaskRuntimeStore,
-        run_id: &str,
-        task_id: &str,
-        recovery: bool,
-    ) -> Result<(), String> {
-        store
-            .create_run(
-                run_id,
-                "default",
-                &format!("background:test:{run_id}"),
-                "",
-                DomainProfile::General,
-                "retry run",
-                "bg:kind:test",
-                AttendedMode::Unattended,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .attach_plan_for_test(&TaskPlan {
-                domain_binding: None,
-                plan_id: format!("{run_id}-plan"),
-                run_id: run_id.to_string(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: crate::tasks::task_runtime::task_goal_sha256("retry run"),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: task_id.to_string(),
-                    title: "Retry task".to_string(),
-                    kind: PlanTaskKind::Investigation,
-                    agent_role: "researcher".to_string(),
-                    max_retries: 2,
-                    ..PlanTask::default()
-                }],
-            })
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run(run_id, TaskRunStatus::Running)
-            .map_err(|error| error.to_string())?;
-        let (task_status, summary, run_status) = if recovery {
-            (
-                echo_agent::tasks::TaskStatus::Blocked(
-                    "mutating side effect is indeterminate after restart".to_string(),
-                ),
-                "mutating side effect is indeterminate after restart",
-                TaskRunStatus::Paused,
-            )
-        } else {
-            (
-                echo_agent::tasks::TaskStatus::Failed("execution failed".to_string()),
-                "execution failed",
-                TaskRunStatus::Failed,
-            )
-        };
-        store
-            .set_task_status(
-                run_id,
-                task_id,
-                task_status,
-                Some("researcher"),
-                Some(summary),
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run(run_id, run_status)
-            .map_err(|error| error.to_string())?;
-        store
-            .record_trigger_metadata(run_id, "test", "research", "retry run", 5)
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    fn retry_snapshot(
-        store: &TaskRuntimeStore,
-        run_id: &str,
-    ) -> Result<(TaskRunStatus, TodoStatus, u32, usize), String> {
-        let run = store
-            .get_run(run_id)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("run missing: {run_id}"))?;
-        let task = store
-            .list_todos(run_id)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("task missing: {run_id}"))?;
-        Ok((
-            run.status,
-            task.status,
-            task.retry_count,
-            store
-                .list_events(run_id, 0)
-                .map_err(|error| error.to_string())?
-                .len(),
-        ))
     }
 
     #[tokio::test]
@@ -1365,369 +1053,26 @@ mod tests {
             .and_then(|snapshot| snapshot.continuation)
             .ok_or_else(|| "background continuation policy missing".to_string())?;
         assert!(continuation.enabled);
-        assert!(continuation.auto_resume_after_restart);
+        assert!(!continuation.auto_resume_after_restart);
         Ok(())
     }
 
     #[tokio::test]
-    async fn dag_submission_crash_before_publish_leaves_no_visible_run_or_driver()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join("tasks");
-        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-        let store = Arc::new(
-            TaskRuntimeStore::new_in_memory_with_shadow_root(root.clone())
-                .map_err(|error| error.to_string())?,
-        );
-        let _resource_scope = store.test_resource_scope();
-        store.fail_next_initial_publish_before_rename();
-        let service = BackgroundTaskService::new(
-            test_agent()?,
-            CancellationToken::new(),
-            Some(store.clone()),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-
-        let result = service
-            .submit_dag(
-                vec![PlanTask {
-                    id: "inspect".to_string(),
-                    title: "Inspect runtime".to_string(),
-                    kind: PlanTaskKind::Investigation,
-                    agent_role: "explorer".to_string(),
-                    ..PlanTask::default()
-                }],
-                "inspect runtime",
-                "test",
-                "atomic-publish",
-            )
-            .await;
-        assert!(result.is_err());
-        store
-            .clone()
-            .shutdown_run_drivers()
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(
-            store
-                .active_run_driver_count()
-                .map_err(|error| error.to_string())?,
-            0
-        );
-        let has_visible_run = std::fs::read_dir(&root)
-            .map_err(|error| error.to_string())?
-            .filter_map(Result::ok)
-            .any(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| !name.starts_with(".preparing-"))
-            });
-        assert!(!has_visible_run);
-        drop(service);
-        drop(store);
-
-        let restarted = Arc::new(
-            TaskRuntimeStore::new_in_memory_with_shadow_root(root.clone())
-                .map_err(|error| error.to_string())?,
-        );
-        assert!(
-            std::fs::read_dir(&root)
-                .map_err(|error| error.to_string())?
-                .filter_map(Result::ok)
-                .all(|entry| entry
-                    .file_name()
-                    .to_str()
-                    .is_none_or(|name| !name.starts_with(".preparing-")))
-        );
-        restarted
-            .shutdown_run_drivers()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn same_run_dependency_graph_is_the_only_background_dag() -> Result<(), String> {
+    async fn startup_interrupts_old_background_run_without_replaying_prompt() -> Result<(), String>
+    {
         let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
         let _resource_scope = store.test_resource_scope();
-        let service = BackgroundTaskService::new(
-            test_agent()?,
-            CancellationToken::new(),
-            Some(store.clone()),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        let run_id = service
-            .submit_dag(
-                vec![
-                    PlanTask {
-                        id: "inspect".to_string(),
-                        title: "Inspect".to_string(),
-                        kind: PlanTaskKind::Investigation,
-                        ..PlanTask::default()
-                    },
-                    PlanTask {
-                        id: "report".to_string(),
-                        title: "Report".to_string(),
-                        kind: PlanTaskKind::Investigation,
-                        depends_on: vec!["inspect".to_string()],
-                        ..PlanTask::default()
-                    },
-                ],
-                "same run graph",
-                "test",
-                "same-run-dag",
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        let plan = service
-            .get_task_plan(&run_id)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "same-run plan missing".to_string())?;
-        let report = plan
-            .tasks
-            .iter()
-            .find(|task| task.id == "report")
-            .ok_or_else(|| "dependent task missing".to_string())?;
-        assert_eq!(report.depends_on, vec!["inspect".to_string()]);
-        let trigger = store
-            .list_events(&run_id, 0)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|event| {
-                event
-                    .payload
-                    .get("kind")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("trigger_metadata")
-            })
-            .ok_or_else(|| "trigger metadata missing".to_string())?;
-        assert!(trigger.payload.get("dependencies").is_none());
-        assert_eq!(
-            service
-                .list_task_todos(&run_id)
-                .await
-                .map_err(|error| error.to_string())?
-                .len(),
-            2
-        );
-        store
-            .shutdown_run_drivers()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn retry_registers_driver_immediately_instead_of_leaving_fake_running()
-    -> Result<(), String> {
-        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
-        let _resource_scope = store.test_resource_scope();
-        store
-            .create_run(
-                "retry-run",
-                "default",
-                "background:test:retry-run",
-                "",
-                DomainProfile::General,
-                "retry run",
-                "bg:kind:test",
-                AttendedMode::Unattended,
-            )
-            .map_err(|error| error.to_string())?;
-        let task = PlanTask {
-            id: "retry-task".to_string(),
-            title: "Retry task".to_string(),
-            kind: PlanTaskKind::Investigation,
-            agent_role: "researcher".to_string(),
-            max_retries: 2,
-            ..PlanTask::default()
-        };
-        store
-            .attach_plan_for_test(&TaskPlan {
-                domain_binding: None,
-                plan_id: "retry-plan".to_string(),
-                run_id: "retry-run".to_string(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: crate::tasks::task_runtime::task_goal_sha256("retry run"),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![task],
-            })
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run("retry-run", TaskRunStatus::Running)
-            .map_err(|error| error.to_string())?;
-        store
-            .set_task_status(
-                "retry-run",
-                "retry-task",
-                echo_agent::tasks::TaskStatus::Failed(String::new()),
-                Some("researcher"),
-                Some("execution failed"),
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run("retry-run", TaskRunStatus::Failed)
-            .map_err(|error| error.to_string())?;
-        store
-            .record_trigger_metadata("retry-run", "test", "research", "retry run", 5)
-            .map_err(|error| error.to_string())?;
-
-        let service = BackgroundTaskService::new(
-            test_agent()?,
-            CancellationToken::new(),
-            Some(store.clone()),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        let preparation = service
-            .retry_blocked_task("retry-run", "retry-task")
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(
-            preparation,
-            TaskRetryPreparation::Acceptance { next_attempt: 1 }
-        );
-        assert_eq!(store.active_run_driver_count()?, 1);
-        store
-            .shutdown_run_drivers()
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(store.active_run_driver_count()?, 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn cli_retry_selects_recovery_without_acceptance_mutation() -> Result<(), String> {
-        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
-        let _resource_scope = store.test_resource_scope();
-        prepare_background_retry_run(&store, "recovery-run", "recovery-task", true)?;
-        let service = BackgroundTaskService::new(
-            test_agent()?,
-            CancellationToken::new(),
-            Some(store.clone()),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-
-        let preparation = service
-            .retry_blocked_task("recovery-run", "recovery-task")
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(preparation, TaskRetryPreparation::Recovery);
-        assert!(
-            store
-                .list_recovery_blockers("recovery-run")
-                .map_err(|error| error.to_string())?
-                .is_empty()
-        );
-        let plan = store
-            .get_plan("recovery-run")
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "recovery plan missing".to_string())?;
-        assert_eq!(
-            plan.tasks.first().map(|task| task.retry_count),
-            Some(1),
-            "recovery retry must apply the canonical framework retry exactly once"
-        );
-        assert_eq!(
-            store
-                .list_events("recovery-run", 0)
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .filter(|event| {
-                    event.event_type
-                        == crate::tasks::task_runtime::RuntimeEventKind::RecoveryResolved
-                })
-                .count(),
-            1,
-            "recovery retry must publish one resolution fact"
-        );
-        store
-            .shutdown_run_drivers()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn cli_retry_admission_and_registration_failures_do_not_mutate_runtime()
-    -> Result<(), String> {
-        for failure in ["closed-admission", "registration"] {
-            let store =
-                Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
-            let run_id = format!("{failure}-run");
-            prepare_background_retry_run(&store, &run_id, "retry-task", false)?;
-            let service = BackgroundTaskService::new(
-                test_agent()?,
-                CancellationToken::new(),
-                Some(store.clone()),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            let before = retry_snapshot(&store, &run_id)?;
-            if failure == "closed-admission" {
-                store
-                    .shutdown_run_drivers()
-                    .await
-                    .map_err(|error| error.to_string())?;
-            } else {
-                store.fail_next_run_driver_registration_for_test();
-            }
-
-            if service
-                .retry_blocked_task(&run_id, "retry-task")
-                .await
-                .is_ok()
-            {
-                return Err(format!("{failure} retry unexpectedly succeeded"));
-            }
-            assert_eq!(before, retry_snapshot(&store, &run_id)?);
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn auto_resume_only_accepts_boot_recovery_pause() -> Result<(), String> {
-        let store = TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?;
-        let workspace_id = store.active_workspace_id();
         store
             .create_run(
                 "run",
-                &workspace_id,
+                &store.active_workspace_id(),
                 "background:test:run",
-                "",
+                "root",
                 DomainProfile::General,
-                "goal",
+                "old prompt must not be replayed",
                 "bg:kind:test",
                 AttendedMode::Unattended,
             )
-            .map_err(|error| error.to_string())?;
-        store
-            .attach_plan_for_test(&TaskPlan {
-                domain_binding: None,
-                plan_id: "run-plan".to_string(),
-                run_id: "run".to_string(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: crate::tasks::task_runtime::task_goal_sha256("goal"),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: "run-task".to_string(),
-                    title: "Resume after recovery".to_string(),
-                    ..Default::default()
-                }],
-            })
             .map_err(|error| error.to_string())?;
         store
             .transition_run("run", TaskRunStatus::Running)
@@ -1735,34 +1080,13 @@ mod tests {
         store
             .configure_run_continuation("run", true, true, None, None)
             .map_err(|error| error.to_string())?;
+        // Live pause/resume still belongs to this execution before owner loss.
         store
             .transition_run("run", TaskRunStatus::Paused)
             .map_err(|error| error.to_string())?;
-        assert!(matches!(
-            store
-                .boot_auto_resume_decision("run", true, false)
-                .map_err(|error| error.to_string())?,
-            BootAutoResumeDecision::Blocked(blockers)
-                if blockers.contains(&crate::tasks::task_runtime::store::BootAutoResumeBlocker::NotBootRecovery)
-        ));
-
         store
             .resume_task_run("run")
             .map_err(|error| error.to_string())?;
-        assert_eq!(
-            store
-                .recover_incomplete()
-                .map_err(|error| error.to_string())?,
-            1
-        );
-        assert!(matches!(
-            store
-                .boot_auto_resume_decision("run", true, false)
-                .map_err(|error| error.to_string())?,
-            BootAutoResumeDecision::Ready { .. }
-        ));
-        let store = Arc::new(store);
-        let _resource_scope = store.test_resource_scope();
         let service = BackgroundTaskService::new(
             test_agent()?,
             CancellationToken::new(),
@@ -1777,10 +1101,139 @@ mod tests {
                 .map_err(|error| error.to_string())?,
             1
         );
+        assert_eq!(
+            store
+                .get_run("run")
+                .map_err(|error| error.to_string())?
+                .map(|run| run.status),
+            Some(TaskRunStatus::Interrupted)
+        );
+        assert!(!store.is_run_active("run"));
+        assert!(
+            !store
+                .get_run_state("run")
+                .map_err(|error| error.to_string())?
+                .and_then(|state| state.continuation)
+                .is_some_and(|state| state.active_turn.is_some())
+        );
+        assert!(
+            service.resume("run").await.is_err(),
+            "an interrupted original future cannot be resumed"
+        );
         store
             .shutdown_run_drivers()
             .await
             .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ordinary_progress_tests {
+    use super::super::task_runtime::work_arrangement::WorkTodoInput;
+    use super::*;
+
+    #[tokio::test]
+    async fn todo_progress_does_not_create_execution_success_or_run_completion()
+    -> anyhow::Result<()> {
+        let store = Arc::new(TaskRuntimeStore::new_in_memory()?);
+        let _scope = store.test_resource_scope();
+        let workspace = store.active_workspace_id();
+        store.create_run(
+            "progress-run",
+            &workspace,
+            "background:progress",
+            "root",
+            DomainProfile::General,
+            "必须真实完成",
+            "background",
+            AttendedMode::Unattended,
+        )?;
+        let db = store
+            .sqlite_database()
+            .ok_or_else(|| anyhow::anyhow!("original database absent"))?;
+        let work = WorkArrangementStore::bind(
+            store.clone(),
+            "progress-run",
+            db.product_data_generation(),
+        )?;
+        work.update(
+            WorkTodoInput {
+                todo_id: "one".into(),
+                content: "主模型安排".into(),
+                status: WorkTodoStatus::Completed,
+            },
+            0,
+        )?;
+        let run = store
+            .get_run("progress-run")?
+            .ok_or_else(|| anyhow::anyhow!("run absent"))?;
+        let page = work.list(None, 10)?;
+        let progress = task_progress("progress-run", run, page.items);
+        assert_eq!(progress.percentage, 100.0);
+        assert_eq!(progress.current_phase, "pending");
+        let unified = run_to_unified(
+            &store,
+            &store
+                .get_run("progress-run")?
+                .ok_or_else(|| anyhow::anyhow!("run absent"))?,
+        );
+        assert!(unified.result.is_none());
+        assert!(unified.error.is_none());
+        assert_eq!(
+            store.get_run("progress-run")?.map(|run| run.status),
+            Some(TaskRunStatus::Pending)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_background_driver_admission_does_not_change_original_run() -> anyhow::Result<()>
+    {
+        let store = Arc::new(TaskRuntimeStore::new_in_memory()?);
+        let _scope = store.test_resource_scope();
+        let workspace = store.active_workspace_id();
+        store.create_run(
+            "held-run",
+            &workspace,
+            "background:held",
+            "root",
+            DomainProfile::General,
+            "原目标",
+            "background",
+            AttendedMode::Unattended,
+        )?;
+        store.configure_run_continuation("held-run", true, true, None, None)?;
+        store.transition_run("held-run", TaskRunStatus::Running)?;
+        store.request_pause("held-run")?;
+        let before = store
+            .get_run_state("held-run")?
+            .ok_or_else(|| anyhow::anyhow!("run absent"))?;
+        // A pending reservation retains shutdown accounting, not a physical
+        // execution lock. Exercise an actual registration refusal instead.
+        store.fail_next_run_driver_registration_for_test();
+        let model =
+            Arc::new(echo_agent::testing::MockLlmClient::new().with_response("must not run"));
+        let agent = AgentHandle::new(
+            echo_agent::agent::ReactAgentBuilder::new()
+                .llm_client(model.clone())
+                .build()?,
+        );
+        let service =
+            BackgroundTaskService::new(agent, CancellationToken::new(), Some(store.clone()))
+                .await?;
+        assert!(service.resume("held-run").await.is_err());
+        let after = store
+            .get_run_state("held-run")?
+            .ok_or_else(|| anyhow::anyhow!("run absent"))?;
+        assert_eq!(serde_json::to_value(before)?, serde_json::to_value(after)?);
+        assert_eq!(model.call_count(), 0);
+        assert_eq!(
+            store
+                .active_run_driver_count()
+                .map_err(anyhow::Error::msg)?,
+            0
+        );
         Ok(())
     }
 }

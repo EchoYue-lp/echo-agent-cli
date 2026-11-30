@@ -264,25 +264,12 @@ enum ChannelTaskRunControl {
 }
 
 #[cfg(feature = "channels")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ChannelResumeDispatch {
-    Planned(crate::tasks::task_runtime::TaskRunResumeIdentity),
-    Continuation(crate::tasks::task_runtime::RunTurnBinding),
-}
-
-#[cfg(feature = "channels")]
 fn channel_resume_dispatch(
     expected: crate::tasks::task_runtime::TaskRunResumeIdentity,
-    continuation_enabled: bool,
+    _continuation_enabled: bool,
     turn_id: &str,
-) -> ChannelResumeDispatch {
-    if continuation_enabled && expected.uses_conversation_driver() {
-        ChannelResumeDispatch::Continuation(
-            crate::tasks::task_runtime::RunTurnBinding::resume_expected(expected, turn_id),
-        )
-    } else {
-        ChannelResumeDispatch::Planned(expected)
-    }
+) -> crate::tasks::task_runtime::RunTurnBinding {
+    crate::tasks::task_runtime::RunTurnBinding::resume_expected(expected, turn_id)
 }
 
 #[cfg(feature = "channels")]
@@ -798,6 +785,7 @@ impl ChannelSessionCoordinator {
     fn start_channel_recovery_initialization(
         &self,
         state: Arc<crate::state::AppState>,
+        runtime: crate::state::ScopedChatRuntime,
         handler: Arc<dyn echo_agent::channels::MessageHandler>,
         handle: echo_agent::channels::ChannelHandle,
         account_id: String,
@@ -836,8 +824,8 @@ impl ChannelSessionCoordinator {
                 }
             }
             if cancel.is_cancelled() || handle.management_snapshot().await.mutation_epoch != epoch { return Ok(()); }
-            let (candidates, inventory_complete) = state.storage.chat_events.channel_input_bindings().await.map_err(|error| error.to_string())?;
-            for input in candidates {
+            let (candidates, inventory_complete) = channel_input_inventory(&state,&runtime,true).await?;
+            for (runtime,input) in candidates {
                 if cancel.is_cancelled() { return Ok(()); }
                 let Some(binding) = input.payload.channel_binding.as_ref() else { continue; };
                 if binding.account_id != account_id || binding.credential_generation != generation { continue; }
@@ -851,7 +839,7 @@ impl ChannelSessionCoordinator {
                 // another recovery attempt. Preserve its original outcome.
                 if channel_input_has_terminal_fact(&input.receipt) {
                     let Some(root) = input.receipt.turn_id.as_deref() else { continue; };
-                    let log = state.storage.chat_events.clone();
+                    let log = runtime.chat_events();
                     let workspace = input.receipt.identity.address.workspace_id.clone();
                     let conversation = input.receipt.identity.address.conversation_id.clone();
                     let root = root.to_string();
@@ -875,7 +863,7 @@ impl ChannelSessionCoordinator {
                         tracing::warn!(%error,"original terminal reply recovery remains unconfirmed; business receipt retained");
                         continue;
                     }
-                    state.storage.chat_events.mark_channel_input_uncertain_checked(input.receipt.identity.clone(), Some(input.receipt.queue_revision),
+                    runtime.chat_events().mark_channel_input_uncertain_checked(input.receipt.identity.clone(), Some(input.receipt.queue_revision),
                         format!("original channel recovery route was not admitted: {error}")).await.map_err(|error| error.to_string())?;
                 }
                 drop(observed_receipt);
@@ -1509,9 +1497,8 @@ fn is_task_run_control_command(command: &str) -> bool {
         "/subagent-message"
             | "/subagent-followup"
             | "/subagent-interrupt"
+            | "/subagent-wait"
             | "/task-goal"
-            | "/task-requirements"
-            | "/task-requirement-skip"
             | "/task-run"
             | "/task-status"
             | "/task-pause"
@@ -1797,7 +1784,7 @@ async fn drive_weixin_reply_stream(
             .send_observer
             .as_ref()
             .and_then(|observer| observer.delivery_key())
-            .map(|key| format!("eclip:{}", hex::encode(Sha256::digest(key.as_bytes()))))
+            .map(|key| format!("echo:{}", hex::encode(Sha256::digest(key.as_bytes()))))
             .unwrap_or_else(|| format!("{client_id_prefix}:{ordinal}"));
         if scope.service_cancel.is_cancelled() {
             sending = false;
@@ -1873,11 +1860,11 @@ async fn drive_weixin_reply_stream(
     trace_channel_boundary("deferred-reply.stream-eof");
 }
 
-/// IM channel 消息处理器：每 `handle` 从 AppState 的 exact scoped runtime 取/复用 per-sender agent。
+/// IM channel 消息处理器：每次接纳固定原 scoped runtime，再取/复用 per-sender agent。
 ///
 /// IM channels drive chat through the shared foreground driver. Weixin pins
-/// its original workspace generation at transport start; existing platforms
-/// retain their original per-operation AppState resolution.
+/// its stable global generation at transport start; explicit embeddings may
+/// bind a different original runtime. GUI focus never chooses this context.
 /// Whether a complex run is warranted is decided by the agent itself, not
 /// pre-judged here.
 #[cfg(feature = "channels")]
@@ -1891,8 +1878,7 @@ pub struct AppChannelMessageHandler {
     app_state: Arc<crate::state::AppState>,
     webhook_emitter: Arc<crate::webhook::WebhookEmitter>,
     hitl: Arc<ChannelHumanLoopProvider>,
-    human_loop_provider: Arc<dyn echo_agent::human_loop::HumanLoopProvider>,
-    hitl_scope_resolver: crate::hitl::HitlScopeResolver,
+    gui_hitl_factory: Option<crate::hitl::ChannelGuiHitlFactorySlot>,
     foreground_turns: ForegroundTurnControl,
     session_instance: echo_agent::channels::ChannelSessionInstance,
     session_coordinator: Arc<ChannelSessionCoordinator>,
@@ -2181,7 +2167,301 @@ struct ChannelInputPumpAdapter {
     agent_conversation_id: String,
     cache_id: String,
     hitl: Arc<ChannelHumanLoopProvider>,
-    human_loop_provider: Arc<dyn echo_agent::human_loop::HumanLoopProvider>,
+    gui_hitl_factory: Option<crate::hitl::ChannelGuiHitlFactorySlot>,
+}
+
+#[cfg(feature = "channels")]
+fn channel_human_loop_for_runtime(
+    channel: &Arc<ChannelHumanLoopProvider>,
+    factory: Option<&crate::hitl::ChannelGuiHitlFactorySlot>,
+    runtime: &crate::state::ScopedChatRuntime,
+) -> Arc<dyn echo_agent::human_loop::HumanLoopProvider> {
+    let scoped = Arc::new(channel.journal_view(runtime.hitl_chat_events()));
+    match factory {
+        Some(factory) => Arc::new(
+            crate::hitl::ChannelHumanLoopEntry::new(
+                scoped.clone(),
+                factory.clone(),
+                scoped.entry_scope_resolver(),
+            )
+            .with_runtime(runtime.clone()),
+        ),
+        None => scoped,
+    }
+}
+
+#[cfg(feature = "channels")]
+impl ChannelInputPumpAdapter {
+    fn human_loop_for_runtime(
+        &self,
+        runtime: &crate::state::ScopedChatRuntime,
+    ) -> Arc<dyn echo_agent::human_loop::HumanLoopProvider> {
+        channel_human_loop_for_runtime(&self.hitl, self.gui_hitl_factory.as_ref(), runtime)
+    }
+    fn captured_runtime(&self) -> crate::state::ScopedChatRuntime {
+        self.bound_control_runtime
+            .clone()
+            .unwrap_or_else(|| self.app_state.global_chat_runtime())
+    }
+    async fn scope_for_address(
+        &self,
+        address: &crate::conversation_input::ConversationInputAddress,
+    ) -> Result<ChannelInputScope, String> {
+        let (scopes, _) = channel_input_scopes(&self.app_state, &self.captured_runtime()).await?;
+        scopes
+            .into_iter()
+            .find(|scope| scope.workspace_id == address.workspace_id)
+            .ok_or_else(|| "original channel input storage is unavailable".into())
+    }
+}
+
+/// Current local storage plus its immutable namespace. Scanning this capability
+/// does not require a project connection, primary Agent, pool, MCP or Review.
+#[cfg(feature = "channels")]
+#[derive(Clone)]
+struct ChannelInputScope {
+    workspace_id: String,
+    workspace_generation: String,
+    log: Arc<crate::chat_event_log::ChatEventLog>,
+}
+#[cfg(feature = "channels")]
+impl ChannelInputScope {
+    fn captured(runtime: &crate::state::ScopedChatRuntime) -> Self {
+        Self {
+            workspace_id: runtime.execution_scope().workspace_id().into(),
+            workspace_generation: runtime.workspace_host_generation().into(),
+            log: runtime.chat_events(),
+        }
+    }
+    fn chat_events(&self) -> Arc<crate::chat_event_log::ChatEventLog> {
+        self.log.clone()
+    }
+    fn conversation_inputs(&self) -> crate::conversation_input::ConversationInputService {
+        crate::conversation_input::ConversationInputService::for_workspace(
+            self.log.clone(),
+            self.workspace_id.clone(),
+        )
+    }
+}
+
+#[cfg(feature = "channels")]
+async fn channel_input_scopes(
+    state: &crate::state::AppState,
+    default: &crate::state::ScopedChatRuntime,
+) -> Result<(Vec<ChannelInputScope>, bool), String> {
+    let mut scopes = std::collections::BTreeMap::new();
+    let global = state.global_chat_runtime();
+    let global = if default.execution_scope().workspace_id() == "global" {
+        default
+    } else {
+        &global
+    };
+    scopes.insert("global".into(), ChannelInputScope::captured(global));
+    let registry = state.workspace.registry.clone();
+    let (listed, registry_complete) = state
+        .session
+        .product_data_io
+        .run("discover original channel storage scopes", move || {
+            registry.list_with_completeness()
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    let registered = listed
+        .iter()
+        .map(|workspace| workspace.id.to_string())
+        .collect::<std::collections::HashSet<_>>();
+    let mut complete = registry_complete;
+    for workspace in listed {
+        if scopes.contains_key(workspace.id.as_str()) {
+            continue;
+        }
+        let generation = workspace.opaque_product_data_generation();
+        match state
+            .channel_chat_events_for_generation(workspace.id.as_str(), &generation)
+            .await
+        {
+            Ok(Some(log)) => {
+                scopes.insert(
+                    workspace.id.to_string(),
+                    ChannelInputScope {
+                        workspace_id: workspace.id.to_string(),
+                        workspace_generation: generation,
+                        log,
+                    },
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                complete = false;
+                tracing::warn!(%error,"original channel local storage discovery remains incomplete");
+            }
+        }
+    }
+    // Registry list isolates missing/bad manifests. Include every already
+    // loaded basic Host to avoid mistaking its saved provider identity as new.
+    // This capability is readable, but a missing registration never grants a
+    // claim; the original registered generation is still required at execution.
+    for activity in state
+        .workspace
+        .runtimes
+        .activity_snapshot()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        if !registered.contains(activity.workspace_id.as_str()) {
+            complete = false;
+        }
+        if scopes.contains_key(activity.workspace_id.as_str()) {
+            continue;
+        }
+        if let Some(host) = state
+            .workspace
+            .runtimes
+            .loaded_host(&activity.workspace_id)
+            .await
+        {
+            match state
+                .workspace
+                .runtimes
+                .acquire_control_for_host(&host)
+                .await
+            {
+                Ok(lease) => {
+                    let workspace = host.workspace().await;
+                    let log = Arc::new(
+                        host.resources()
+                            .chat_events()
+                            .retaining(lease.io_lifetime()),
+                    );
+                    scopes.insert(
+                        activity.workspace_id.to_string(),
+                        ChannelInputScope {
+                            workspace_id: activity.workspace_id.to_string(),
+                            workspace_generation: workspace.opaque_product_data_generation(),
+                            log,
+                        },
+                    );
+                }
+                Err(error) => {
+                    complete = false;
+                    tracing::warn!(%error,"original loaded channel storage could not be retained");
+                }
+            }
+        } else {
+            complete = false;
+        }
+    }
+    Ok((scopes.into_values().collect(), complete))
+}
+
+/// Full operator/test inventory is explicit. Startup/pump/Stop use only the
+/// original current recovery rows, never all retained settled input bodies.
+#[cfg(feature = "channels")]
+async fn channel_input_inventory(
+    state: &crate::state::AppState,
+    default: &crate::state::ScopedChatRuntime,
+    recovery_only: bool,
+) -> Result<
+    (
+        Vec<(
+            ChannelInputScope,
+            crate::conversation_input::ConversationInputProjection,
+        )>,
+        bool,
+    ),
+    String,
+> {
+    let (scopes, mut complete) = channel_input_scopes(state, default).await?;
+    let mut inputs = Vec::new();
+    for scope in scopes {
+        let read = if recovery_only {
+            scope.log.channel_recovery_input_bindings().await
+        } else {
+            scope.log.channel_input_bindings().await
+        };
+        match read {
+            Ok((rows, scope_complete)) => {
+                complete &= scope_complete;
+                for row in rows {
+                    if row.receipt.identity.address.workspace_id == scope.workspace_id {
+                        inputs.push((scope.clone(), row));
+                    } else {
+                        complete = false;
+                    }
+                }
+            }
+            Err(error) => {
+                complete = false;
+                tracing::warn!(%error,"original channel current input discovery remains incomplete");
+            }
+        }
+    }
+    Ok((inputs, complete))
+}
+
+/// Provider dedup checks only the original stable ID in each current physical
+/// namespace. Neither a SQL failure nor a missing manifest is proof of absence.
+#[cfg(feature = "channels")]
+async fn channel_provider_input(
+    state: &crate::state::AppState,
+    default: &crate::state::ScopedChatRuntime,
+    conversation: &str,
+    account: &str,
+    generation: &str,
+    peer: &str,
+    provider: &str,
+) -> Result<
+    (
+        Option<crate::conversation_input::ConversationInputProjection>,
+        bool,
+    ),
+    String,
+> {
+    let (scopes, mut complete) = channel_input_scopes(state, default).await?;
+    let provider_identity = serde_json::to_string(&("weixin", account, generation, peer, provider))
+        .map_err(|error| error.to_string())?;
+    let mut selected = None;
+    for scope in scopes {
+        let address = channel_input_address(&scope.workspace_id, conversation);
+        let input_id = crate::conversation_input::stable_scoped_input_id(
+            &address,
+            crate::conversation_input::ConversationInputSource::Channel,
+            &provider_identity,
+        )
+        .map_err(|error| error.to_string())?;
+        match scope.log.channel_input_by_id(&address, &input_id).await {
+            Ok(Some(input)) => {
+                let binding = input.payload.channel_binding.as_ref().ok_or_else(|| {
+                    "saved provider input has no original channel binding".to_string()
+                })?;
+                if binding.channel_id != "weixin"
+                    || binding.account_id != account
+                    || binding.credential_generation != generation
+                    || binding.peer_id != peer
+                    || binding.provider_message_id != provider
+                {
+                    return Err(
+                        "saved provider input binding conflicts with its original stable ID".into(),
+                    );
+                }
+                input
+                    .payload
+                    .validate_channel_digest(&address)
+                    .map_err(|error| error.to_string())?;
+                if selected.is_some() {
+                    return Err("provider message has ambiguous original input identities".into());
+                }
+                selected = Some(input);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                complete = false;
+                tracing::warn!(%error,"original provider current point lookup remains incomplete");
+            }
+        }
+    }
+    Ok((selected, complete))
 }
 
 /// Everything the original handler needs to re-enter its own pump slot.
@@ -2208,7 +2488,7 @@ struct ChannelPumpWiring {
     app_state: std::sync::Weak<crate::state::AppState>,
     foreground_turns: ForegroundTurnControl,
     hitl: Arc<ChannelHumanLoopProvider>,
-    human_loop_provider: Arc<dyn echo_agent::human_loop::HumanLoopProvider>,
+    gui_hitl_factory: Option<crate::hitl::ChannelGuiHitlFactorySlot>,
 }
 
 #[cfg(feature = "channels")]
@@ -2240,7 +2520,7 @@ impl ChannelPumpWiring {
             agent_conversation_id,
             cache_id,
             hitl: Arc::clone(&self.hitl),
-            human_loop_provider: Arc::clone(&self.human_loop_provider),
+            gui_hitl_factory: self.gui_hitl_factory.clone(),
         })
     }
 }
@@ -2360,16 +2640,12 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
             if self.service_cancel.is_cancelled() {
                 return Ok(None);
             }
+            let runtime = self.captured_runtime();
             if self.surface_id.channel_id == "weixin" {
-                let (bindings, _inventory_complete) = self
-                    .app_state
-                    .storage
-                    .chat_events
-                    .channel_input_bindings()
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let (bindings, _inventory_complete) =
+                    channel_input_inventory(&self.app_state, &runtime, true).await?;
                 let mut addresses = Vec::new();
-                for input in bindings {
+                for (runtime, input) in bindings {
                     let Some(binding) = input.payload.channel_binding.as_ref() else {
                         continue;
                     };
@@ -2379,14 +2655,22 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                     )
                     .map_err(|error| error.to_string())?;
                     if target == self.surface_id.sender_id
-                        && !addresses.contains(&input.receipt.identity.address)
+                        && self
+                            .weixin_identity
+                            .as_ref()
+                            .is_some_and(|(account, generation)| {
+                                account == &binding.account_id
+                                    && generation == &binding.credential_generation
+                            })
+                        && !addresses
+                            .iter()
+                            .any(|(_, address)| address == &input.receipt.identity.address)
                     {
-                        addresses.push(input.receipt.identity.address);
+                        addresses.push((runtime, input.receipt.identity.address));
                     }
                 }
-                for address in addresses {
-                    let frontier = self
-                        .app_state
+                for (runtime, address) in addresses {
+                    let frontier = runtime
                         .conversation_inputs()
                         .list(&address)
                         .await
@@ -2406,7 +2690,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 }
                 return Ok(None);
             }
-            self.app_state
+            self.captured_runtime()
                 .conversation_inputs()
                 .list(&self.address)
                 .await
@@ -2425,16 +2709,15 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
         identity: &'a Self::Identity,
     ) -> futures::future::BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
+            let original_runtime = self.scope_for_address(&identity.address).await?;
             if self.surface_id.channel_id == "weixin" {
                 use crate::conversation_input::FrozenChannelContext;
                 let restored = async {
                     if self.service_cancel.is_cancelled() {
                         return Err("channel service closed during route recovery".to_string());
                     }
-                    let input = self
-                        .app_state
-                        .storage
-                        .chat_events
+                    let input = original_runtime
+                        .chat_events()
                         .prove_unclaimed_channel_input(identity.clone())
                         .await
                         .map_err(|error| error.to_string())?;
@@ -2540,9 +2823,8 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                     if self.service_cancel.is_cancelled() {
                         return Ok(());
                     }
-                    self.app_state
-                        .storage
-                        .chat_events
+                    original_runtime
+                        .chat_events()
                         .mark_channel_input_uncertain(identity.clone(), error.clone())
                         .await
                         .map_err(|error| error.to_string())?;
@@ -2553,16 +2835,14 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 }
                 return restored;
             }
-            match self
-                .app_state
+            match original_runtime
                 .conversation_inputs()
                 .cancel(identity.clone())
                 .await
             {
                 Ok(_) => Ok(()),
                 Err(error) => {
-                    let frontier = self
-                        .app_state
+                    let frontier = original_runtime
                         .conversation_inputs()
                         .list(&self.address)
                         .await
@@ -2586,8 +2866,8 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
         expected_identity: &'a Self::Identity,
     ) -> futures::future::BoxFuture<'a, Result<Option<Self::Item>, String>> {
         Box::pin(async move {
-            let frontier = self
-                .app_state
+            let captured_runtime = self.scope_for_address(&expected_identity.address).await?;
+            let frontier = captured_runtime
                 .conversation_inputs()
                 .list(&expected_identity.address)
                 .await
@@ -2603,6 +2883,12 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
             }
             let mut publication = None;
             let runtime = if let Some(binding) = next.payload.channel_binding.as_ref() {
+                if binding.workspace_generation != captured_runtime.workspace_generation {
+                    return Err(
+                        "saved channel workspace generation differs from original storage scope"
+                            .into(),
+                    );
+                }
                 if !self
                     .weixin_identity
                     .as_ref()
@@ -2647,16 +2933,12 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                     )
                     .await
                     .map_err(|error| error.to_string())?;
+                // The registry generation token was checked by this original
+                // control acquisition. Host I/O generation has a different
+                // representation and must not be compared to the opaque token.
                 control.runtime().clone()
             } else {
-                match &self.bound_control_runtime {
-                    Some(runtime) => runtime.clone(),
-                    None => self
-                        .app_state
-                        .chat_runtime_for_scope(&expected_identity.address.workspace_id)
-                        .await
-                        .map_err(|error| error.to_string())?,
-                }
+                self.captured_runtime()
             };
             if runtime.execution_scope().workspace_id() != expected_identity.address.workspace_id {
                 return Err("channel input workspace changed before claim".to_string());
@@ -2788,10 +3070,8 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 self.surface_id.clone(),
                 turn_id.clone(),
             ));
-            let projection = match self
-                .app_state
-                .storage
-                .chat_events
+            let projection = match runtime
+                .chat_events()
                 .start_selected_conversation_input_checked(
                     expected_identity.clone(),
                     frontier.queue_revision,
@@ -2907,7 +3187,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 crate::conversation_input::ChannelExecutionIntent::Resume { .. }
             ) {
                 let root = format!("weixin-resume:{}", item.attempt.identity.input_id);
-                let admission = self.app_state.storage.chat_events.claim_weixin_control(
+                let admission = item.runtime.chat_events().claim_weixin_control(
                     &item.attempt.identity.address.workspace_id,
                     &item.attempt.identity.address.conversation_id,
                     &root,
@@ -2941,22 +3221,8 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                     reply,
                 ));
             };
-            // 仅实际经过 conversation driver 的入口延后准备；Planned Resume
-            // 由计划执行器接管，保留完整初始化，不给持久会话留下未确认标记。
-            let prepare_in_driver = match &intent {
-                crate::conversation_input::ChannelExecutionIntent::Chat => true,
-                crate::conversation_input::ChannelExecutionIntent::Resume {
-                    expected,
-                    driver_continuation_enabled,
-                } => matches!(
-                    channel_resume_dispatch(
-                        expected.clone(),
-                        *driver_continuation_enabled,
-                        &item.attempt.turn_id
-                    ),
-                    ChannelResumeDispatch::Continuation(_)
-                ),
-            };
+            // 所有输入与恢复均由原共享conversation driver准备本次范围。
+            let prepare_in_driver = true;
             let admission = if prepare_in_driver {
                 pool.acquire_for_turn(&item.agent_conversation_id).await
             } else {
@@ -2972,7 +3238,8 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 }
             };
             let agent = execution.agent();
-            configure_channel_agent(&agent, &item.cache_id, self.human_loop_provider.clone()).await;
+            let operation_hitl = self.human_loop_for_runtime(&item.runtime);
+            configure_channel_agent(&agent, &item.cache_id, &operation_hitl, &item.runtime).await;
             let flow = match self
                 .app_state
                 .session
@@ -2990,7 +3257,8 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
             let turn = match prepare_channel_turn(
                 ChannelTurnPreparation {
                     attachments: item.projection.payload.attachments.clone(),
-                    execution_root: item.runtime.execution_scope().root().to_path_buf(),
+                    uploads_dir: item.runtime.uploads_dir(),
+                    user_input_spill_dir: item.runtime.user_input_spill_dir(),
                     text: channel_input_effective_text(&item.projection.payload),
                     conversation_id: item.attempt.identity.address.conversation_id.clone(),
                     turn_id: item.attempt.turn_id.clone(),
@@ -3022,23 +3290,6 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                     ));
                 }
             };
-            let lease = match item.lease.lock() {
-                Ok(mut lease) => match lease.take() {
-                    Some(lease) => lease,
-                    None => {
-                        return Err(input_pump::ChannelInputExecutionError::before_driver(
-                            "channel input lease was already consumed",
-                            reply,
-                        ));
-                    }
-                },
-                Err(_) => {
-                    return Err(input_pump::ChannelInputExecutionError::before_driver(
-                        "channel input lease is unavailable",
-                        reply,
-                    ));
-                }
-            };
             let mut reply = reply;
             *reply
                 .delivery_scope
@@ -3046,7 +3297,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 .unwrap_or_else(|error| error.into_inner()) = Some(delivery::DeliveryScope {
                 origin: Arc::new(std::sync::OnceLock::new()),
                 workspace_io: item.runtime.workspace_io_receipt(),
-                log: self.app_state.storage.chat_events.clone(),
+                log: item.runtime.chat_events(),
                 workspace: item.attempt.identity.address.workspace_id.clone(),
                 conversation: item.attempt.identity.address.conversation_id.clone(),
                 root: item.attempt.turn_id.clone(),
@@ -3075,7 +3326,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
             let prompts = self.hitl.subscribe_prompts();
             let (inner_sink, source_origin) = journal_stream::ChannelJournalSink::attach(
                 reply.render_tx,
-                self.app_state.storage.chat_events.clone(),
+                item.runtime.chat_events(),
                 &item.attempt.identity.address.workspace_id,
                 Some(&item.attempt.identity.address.conversation_id),
                 &item.attempt.turn_id,
@@ -3097,15 +3348,16 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 let _ = scope.origin.set(source_origin);
             }
             let terminal_tx = reply.terminal_tx;
-            let sink = crate::chat_event_log::bind_surface_chat_sink(
+            let sink = crate::chat_event_log::bind_scoped_surface_chat_sink(
                 crate::chat_event_log::ChatSurface::Channel,
                 inner_sink,
-                self.app_state.storage.chat_events.clone(),
-                self.app_state.storage.tool_executions.clone(),
-                item.attempt.identity.address.workspace_id.clone(),
+                &item.runtime,
                 Some(item.attempt.identity.address.conversation_id.clone()),
                 item.attempt.turn_id.clone(),
-            );
+            )
+            .map_err(|error| {
+                input_pump::ChannelInputExecutionError::from_driver_error(error.to_string().into())
+            })?;
             let driver_cancel = cancel.clone();
             let resources = Arc::new(crate::chat_resources::ChatResources {
                 execution_scope: item.runtime.execution_scope().clone(),
@@ -3120,9 +3372,9 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 cancel,
                 review_integration: item.runtime.review_integration(),
                 memory_generation: None,
-                human_loop_provider: Some(self.human_loop_provider.clone()),
+                human_loop_provider: Some(operation_hitl),
             });
-            let observer_service = self.app_state.conversation_inputs();
+            let observer_service = item.runtime.conversation_inputs();
             let observer_attempt = item.attempt.clone();
             let observed_resume_control = resume_control.clone();
             let observer: crate::chat_driver::InputReceiptObserver = Arc::new(move |receipt| {
@@ -3143,7 +3395,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                         .map_err(|error| error.to_string())
                 })
             });
-            let terminal_service = self.app_state.conversation_inputs();
+            let terminal_service = item.runtime.conversation_inputs();
             let terminal_attempt = item.attempt.clone();
             let durable_terminal = move |outcome| {
                 let service = terminal_service.clone();
@@ -3160,6 +3412,23 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
             // 内联副本会放大 execute_claimed 的 poll 栈帧，耗尽正常线程栈；
             // 下方仍由同一所有者轮询并结算该操作。
             let drive = Box::pin(async move {
+                // 准备投影和登记原回复消费者全部成功、开始轮询真实driver后才移交。
+                // 未poll的future被丢弃时，原item仍持lease，generic恢复可保存准确失败。
+                let lease = match item.lease.lock() {
+                    Ok(mut lease) => match lease.take() {
+                        Some(lease) => lease,
+                        None => {
+                            return Err(crate::chat_driver::ChatTurnError::from(
+                                "channel input lease was already consumed".to_string(),
+                            ));
+                        }
+                    },
+                    Err(_) => {
+                        return Err(crate::chat_driver::ChatTurnError::from(
+                            "channel input lease is unavailable".to_string(),
+                        ));
+                    }
+                };
                 let target_run_id = match &intent {
                     crate::conversation_input::ChannelExecutionIntent::Chat => {
                         crate::tasks::task_runtime::task_tools::formal_run_id_for_turn(
@@ -3173,6 +3442,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 let input_source = match self
                     .app_state
                     .bind_user_input_target(
+                        &item.runtime,
                         crate::conversation_input::ConversationInputSource::Channel,
                         &item.projection,
                         &target_run_id,
@@ -3182,7 +3452,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 {
                     Ok(input) => input,
                     Err(error) => {
-                        let service = self.app_state.conversation_inputs();
+                        let service = item.runtime.conversation_inputs();
                         let admission_error = service
                             .recovery_required(item.attempt.clone(), error.clone())
                             .await
@@ -3254,99 +3524,31 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                         expected,
                         driver_continuation_enabled,
                     } => {
-                        match channel_resume_dispatch(
+                        let binding = channel_resume_dispatch(
                             expected,
                             driver_continuation_enabled,
                             &item.attempt.turn_id,
-                        ) {
-                            ChannelResumeDispatch::Continuation(binding) => {
-                                let held_execution =
-                                    Arc::new(std::sync::Mutex::new(Some(execution)));
-                                lease.retain_execution(held_execution.clone());
-                                drop(_effect_publication);
-                                crate::chat_driver::with_foreground_pool_execution(Arc::downgrade(&held_execution),
-                                    Box::pin(crate::foreground_turn::drive_foreground_chat_with_source_ingress(
-                                        lease, &agent, &turn, resources, Some(binding), Some(input_source), observer, durable_terminal))).await
-                            }
-                            ChannelResumeDispatch::Planned(expected) => {
-                                let launch = match resources.store.clone() {
-                                    Some(store) => {
-                                        crate::tasks::task_runtime::executor::launch_task_run_resume_with_input(
-                                            store,expected,agent,Some(execution),resources.review_integration.clone(),
-                                            Some(crate::chat_driver::subagent_trace_sink_for(&resources.sink)),
-                                            lease.cancellation_token(),resources.workspace_io_receipt.as_ref().map(|receipt|receipt.invocation()),
-                                            item.attempt.turn_id.clone(),input_source.snapshot,
-                                        ).await.map_err(crate::chat_driver::ChatTurnError::from)
-                                    }
-                                    None => Err(crate::chat_driver::ChatTurnError::from(
-                                        "TaskRuntime store unavailable".to_string(),
-                                    )),
-                                };
-                                drop(_effect_publication);
-                                let outcome = match launch {
-                                    Ok(launch) => {
-                                        let admitted = self
-                                            .app_state
-                                            .conversation_inputs()
-                                            .accept_task_run_driver(item.attempt.clone())
-                                            .await;
-                                        if admitted.is_err() {
-                                            lease.cancellation_token().cancel();
-                                        } else if let Some(control) = resume_control.as_ref() {
-                                            control.report(ControlEffectOutcome::Applied).await;
-                                        }
-                                        match launch.wait().await {
-                                            Ok(
-                                                crate::tasks::task_runtime::RunOutcome::Completed,
-                                            ) if admitted.is_ok() => {
-                                                crate::chat_driver::TurnOutcome::Completed
-                                            }
-                                            Ok(
-                                                crate::tasks::task_runtime::RunOutcome::Cancelled,
-                                            ) if admitted.is_ok() => {
-                                                crate::chat_driver::TurnOutcome::Cancelled
-                                            }
-                                            Ok(other) => crate::chat_driver::TurnOutcome::Failed(
-                                                echo_agent::error::AgentFailure::message(
-                                                    "planned_resume",
-                                                    format!(
-                                                        "original resume ended with {other:?}; admission={}",
-                                                        admitted.is_ok()
-                                                    ),
-                                                ),
-                                            ),
-                                            Err(error) if error.is_observation() => {
-                                                lease.retain_observation(error.clone());
-                                                return Err(error);
-                                            }
-                                            Err(error) => crate::chat_driver::TurnOutcome::Failed(
-                                                echo_agent::error::AgentFailure::message(
-                                                    "planned_resume",
-                                                    error.to_string(),
-                                                ),
-                                            ),
-                                        }
-                                    }
-                                    Err(error) if error.is_observation() => {
-                                        lease.retain_observation(error.clone());
-                                        return Err(error);
-                                    }
-                                    Err(error) => crate::chat_driver::TurnOutcome::Failed(
-                                        echo_agent::error::AgentFailure::message(
-                                            "planned_resume",
-                                            error.to_string(),
-                                        ),
-                                    ),
-                                };
-                                lease
-                                    .settle_after(outcome, durable_terminal)
-                                    .await
-                                    .map(|settlement| settlement.outcome)
-                                    .map_err(|error| {
-                                        crate::chat_driver::ChatTurnError::from(error.to_string())
-                                    })
-                            }
-                        }
+                        );
+
+                        let held_execution = Arc::new(std::sync::Mutex::new(Some(execution)));
+                        lease.retain_execution(held_execution.clone());
+                        drop(_effect_publication);
+                        crate::chat_driver::with_foreground_pool_execution(
+                            Arc::downgrade(&held_execution),
+                            Box::pin(
+                                crate::foreground_turn::drive_foreground_chat_with_source_ingress(
+                                    lease,
+                                    &agent,
+                                    &turn,
+                                    resources,
+                                    Some(binding),
+                                    Some(input_source),
+                                    observer,
+                                    durable_terminal,
+                                ),
+                            ),
+                        )
+                        .await
                     }
                 };
                 if let Some(control) = resume_control {
@@ -3392,7 +3594,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
             };
             if let Some(deferred) = deferred_weixin {
                 if let Some(coordinator) = self.coordinator.upgrade() {
-                    let tools = self.app_state.storage.tool_executions.clone();
+                    let tools = item.runtime.tool_executions();
                     let retained = self
                         .reply_slot
                         .as_ref()
@@ -3423,10 +3625,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 // drains the renderer and observes the ORIGINAL driver terminal.
                 let (result, ()) = futures::join!(
                     original_driver,
-                    drive_deferred_weixin_reply(
-                        deferred,
-                        self.app_state.storage.tool_executions.clone()
-                    )
+                    drive_deferred_weixin_reply(deferred, item.runtime.tool_executions())
                 );
                 #[cfg(test)]
                 trace_channel_boundary("execute-claimed.return");
@@ -3451,7 +3650,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
             let Some(lease) = lease else {
                 return Err("channel input foreground terminal debt remains unresolved".to_string());
             };
-            let service = self.app_state.conversation_inputs();
+            let service = item.runtime.conversation_inputs();
             let attempt = item.attempt.clone();
             let reason = reason.to_string();
             let bound_channel = item.projection.payload.channel_binding.is_some();
@@ -3520,7 +3719,7 @@ impl AppChannelMessageHandler {
             app_state: Arc::downgrade(&self.app_state),
             foreground_turns: self.foreground_turns.clone(),
             hitl: Arc::clone(&self.hitl),
-            human_loop_provider: Arc::clone(&self.human_loop_provider),
+            gui_hitl_factory: self.gui_hitl_factory.clone(),
         })
     }
 
@@ -3531,6 +3730,7 @@ impl AppChannelMessageHandler {
         session_instance: echo_agent::channels::ChannelSessionInstance,
         session_coordinator: Arc<ChannelSessionCoordinator>,
     ) -> Self {
+        let runtime = app_state.global_chat_runtime();
         let registration = session_coordinator.register(&session_instance);
         let (pending_retirement, initialization_error) = match registration {
             Ok((_previous_incarnation_id, gate)) => (gate, None),
@@ -3562,20 +3762,19 @@ impl AppChannelMessageHandler {
             ChannelHumanLoopProvider::new()
                 .with_scope(hitl_scope)
                 .with_scope_resolver(hitl_scope_resolver.clone())
-                .with_journal(app_state.storage.chat_events.clone()),
+                .with_journal(runtime.hitl_chat_events()),
         );
         Self {
             service_cancel: std::sync::Mutex::new(None),
             weixin_identity: None,
             admission: None,
-            bound_control_runtime: None,
-            bound_workspace_generation: None,
+            bound_control_runtime: Some(runtime),
+            bound_workspace_generation: Some("global".into()),
             weixin_delivery: None,
             app_state,
             webhook_emitter,
-            human_loop_provider: hitl.clone(),
+            gui_hitl_factory: None,
             hitl,
-            hitl_scope_resolver,
             foreground_turns,
             session_instance,
             active_turns: Arc::clone(&session_coordinator.active_turns),
@@ -3588,15 +3787,11 @@ impl AppChannelMessageHandler {
     }
 
     fn with_gui_hitl_factory(mut self, factory: crate::hitl::ChannelGuiHitlFactorySlot) -> Self {
-        self.human_loop_provider = Arc::new(crate::hitl::ChannelHumanLoopEntry::new(
-            self.hitl.clone(),
-            factory,
-            self.hitl_scope_resolver.clone(),
-        ));
+        self.gui_hitl_factory = Some(factory);
         self
     }
 
-    /// Weixin captures the original workspace generation at transport start;
+    /// The transport captures its explicit original runtime at start;
     /// subsequent GUI focus changes cannot reroute controls, HITL or the pump.
     pub(super) fn with_bound_control_runtime(
         mut self,
@@ -3604,11 +3799,25 @@ impl AppChannelMessageHandler {
     ) -> Self {
         // Global is the original process-stable product-data identity. Real
         // workspace generations are supplied by the same Start control capture.
-        if runtime.execution_scope().workspace_id() == "global" {
-            self.bound_workspace_generation = Some("global".to_string());
-        }
+        self.bound_workspace_generation = Some(runtime.workspace_host_generation().into());
+        // This builder is used before the handler is published. Rebind the
+        // original IM provider before installing any paired GUI entry.
+        self.hitl = Arc::new(self.hitl.journal_view(runtime.hitl_chat_events()));
         self.bound_control_runtime = Some(runtime);
         self
+    }
+
+    fn captured_runtime(&self) -> crate::state::ScopedChatRuntime {
+        self.bound_control_runtime
+            .clone()
+            .unwrap_or_else(|| self.app_state.global_chat_runtime())
+    }
+
+    fn human_loop_for_runtime(
+        &self,
+        runtime: &crate::state::ScopedChatRuntime,
+    ) -> Arc<dyn echo_agent::human_loop::HumanLoopProvider> {
+        channel_human_loop_for_runtime(&self.hitl, self.gui_hitl_factory.as_ref(), runtime)
     }
 
     pub(super) fn with_weixin_delivery(
@@ -3644,10 +3853,11 @@ impl AppChannelMessageHandler {
                     .map_err(|error| {
                         crate::state::ScopedControlError::Runtime(error.to_string())
                     })?;
-                Ok(control.runtime().clone())
+                let _control = control;
+                Ok(runtime.clone())
             }
             Some(runtime) => Ok(runtime.clone()),
-            None => self.app_state.current_control_runtime().await,
+            None => Ok(self.app_state.global_chat_runtime()),
         }
     }
 
@@ -3663,18 +3873,11 @@ impl AppChannelMessageHandler {
         ),
         crate::state::ScopedChatTurnError,
     > {
-        match &self.bound_control_runtime {
-            Some(runtime) => runtime
-                .begin_turn(&self.foreground_turns, surface, conversation_id, turn_id)
-                .await
-                .map(|lease| (runtime.clone(), lease))
-                .map_err(crate::state::ScopedChatTurnError::from),
-            None => {
-                self.app_state
-                    .begin_scoped_chat_turn_owned(surface, conversation_id, turn_id)
-                    .await
-            }
-        }
+        let runtime = self.control_runtime().await?;
+        let lease = runtime
+            .begin_turn(&self.foreground_turns, surface, conversation_id, turn_id)
+            .await?;
+        Ok((runtime, lease))
     }
 
     fn with_admission_gate(mut self, admission: Arc<std::sync::atomic::AtomicBool>) -> Self {
@@ -3754,7 +3957,7 @@ impl AppChannelMessageHandler {
             return Ok(ChannelLiveInputRoute::PumpPending(Box::new(reply)));
         }
         let active_agent_turn_id = channel_steer_target(&snapshot).to_string();
-        let service = self.app_state.conversation_inputs();
+        let service = active.runtime.conversation_inputs();
         let frontier = service
             .list(&submitted.identity.address)
             .await
@@ -3830,7 +4033,8 @@ impl AppChannelMessageHandler {
         let turn = match prepare_channel_turn(
             ChannelTurnPreparation {
                 attachments: projection.payload.attachments,
-                execution_root: active.runtime.execution_scope().root().to_path_buf(),
+                uploads_dir: active.runtime.uploads_dir(),
+                user_input_spill_dir: active.runtime.user_input_spill_dir(),
                 text: steer_text.clone(),
                 conversation_id: conv.to_string(),
                 turn_id: active_agent_turn_id.clone(),
@@ -3920,7 +4124,7 @@ impl AppChannelMessageHandler {
             agent_conversation_id: agent_conv.to_string(),
             cache_id: Self::cache_user_id(conv, &self.session_instance.incarnation_id()),
             hitl: Arc::clone(&self.hitl),
-            human_loop_provider: self.human_loop_provider.clone(),
+            gui_hitl_factory: self.gui_hitl_factory.clone(),
         });
         let terminal_projector = channel_live_terminal_projector(
             service.clone(),
@@ -4362,6 +4566,81 @@ impl AppChannelMessageHandler {
         Ok(receipts)
     }
 
+    async fn current_scoped_task_run(
+        &self,
+        conv: &str,
+        requested_run_id: Option<&str>,
+    ) -> Result<
+        (
+            crate::state::ScopedChatRuntime,
+            Arc<crate::tasks::task_runtime::TaskRuntimeStore>,
+            crate::tasks::task_runtime::RunStateSnapshot,
+        ),
+        String,
+    > {
+        let runtime = if let Some(id) = requested_run_id.filter(|id| !id.trim().is_empty()) {
+            let (scopes, complete) =
+                channel_input_scopes(&self.app_state, &self.captured_runtime()).await?;
+            let mut selected = None;
+            let mut foreign_conversation = false;
+            for scope in scopes {
+                let database = scope
+                    .log
+                    .sqlite_database()
+                    .map_err(|error| error.to_string())?;
+                let scope_id = scope.workspace_id.clone();
+                let run_id = id.to_string();
+                let candidate = self
+                    .app_state
+                    .session
+                    .product_data_io
+                    .run("locate original channel TaskRun owner", move || {
+                        crate::tasks::task_runtime::business_tables::load_run_owner_header(
+                            &database, &scope_id, &run_id,
+                        )
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
+                if let Some(header) = candidate {
+                    if header.conversation_id != conv {
+                        foreign_conversation = true;
+                        continue;
+                    }
+                    if selected.is_some() {
+                        return Err(
+                            "TaskRun identity is ambiguous across original physical scopes.".into(),
+                        );
+                    }
+                    selected = Some(scope);
+                }
+            }
+            if !complete {
+                return Err("original TaskRun scope discovery is incomplete".into());
+            }
+            let scope = selected.ok_or_else(|| {
+                if foreign_conversation {
+                    format!("TaskRun {id} belongs to another conversation.")
+                } else {
+                    "No TaskRun was found for this conversation.".into()
+                }
+            })?;
+            let (_publication, control) = self
+                .app_state
+                .channel_control_for_generation(&scope.workspace_id, &scope.workspace_generation)
+                .await
+                .map_err(|error| error.to_string())?;
+            control.runtime().clone()
+        } else {
+            self.control_runtime()
+                .await
+                .map_err(|error| error.to_string())?
+        };
+        let (store, snapshot) =
+            Self::current_task_run(runtime.task_runtime(), conv, requested_run_id).await?;
+        Ok((runtime, store, snapshot))
+    }
+
     async fn current_task_run(
         store: Option<Arc<crate::tasks::task_runtime::TaskRuntimeStore>>,
         conv: &str,
@@ -4572,171 +4851,134 @@ impl AppChannelMessageHandler {
             if !is_task_run_control_command(command) {
                 return None;
             }
-            let runtime = match self.control_runtime().await {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    report_channel_control(
-                        &control,
-                        ControlEffectOutcome::NotAdmitted {
-                            reason: "Task control runtime was unavailable before dispatch"
-                                .to_string(),
-                        },
-                    )
-                    .await;
-                    return Some(ChannelTaskRunControl::Reply(format!(
-                        "Workspace control runtime is unavailable: {error}"
-                    )));
-                }
-            };
-            let task_runtime = runtime.task_runtime();
             if matches!(
                 command,
-                "/subagent-message" | "/subagent-followup" | "/subagent-interrupt"
+                "/subagent-message"
+                    | "/subagent-followup"
+                    | "/subagent-interrupt"
+                    | "/subagent-wait"
             ) {
-                let (usage, instruction_required) = match command {
-                    "/subagent-message" => (
-                        crate::text_commands::task_run_control::SUBAGENT_MESSAGE_USAGE,
+                use crate::agent_control::{
+                    AgentControlError, AgentControlService, AgentInterruptRequest,
+                    AgentMessageDelivery, AgentMessageRequest, AgentTarget, AgentWaitRequest,
+                    OrdinaryInvocationTarget,
+                };
+                use crate::text_commands::task_run_control as parse;
+                let values = parts.collect::<Vec<_>>();
+                let parsed = match command {
+                    "/subagent-message" => parse::parse_subagent_control_args(
+                        &values,
+                        parse::SUBAGENT_MESSAGE_USAGE,
                         true,
                     ),
-                    "/subagent-followup" => (
-                        crate::text_commands::task_run_control::SUBAGENT_FOLLOWUP_USAGE,
+                    "/subagent-followup" => parse::parse_subagent_control_args(
+                        &values,
+                        parse::SUBAGENT_FOLLOWUP_USAGE,
                         true,
                     ),
-                    "/subagent-interrupt" => (
-                        crate::text_commands::task_run_control::SUBAGENT_INTERRUPT_USAGE,
+                    "/subagent-interrupt" => parse::parse_subagent_control_args(
+                        &values,
+                        parse::SUBAGENT_INTERRUPT_USAGE,
                         false,
                     ),
+                    "/subagent-wait" => parse::parse_subagent_wait_args(&values),
                     _ => return None,
                 };
-                let values = parts.collect::<Vec<_>>();
-                let parsed =
-                    match crate::text_commands::task_run_control::parse_subagent_control_args(
-                        &values,
-                        usage,
-                        instruction_required,
-                    ) {
-                        Ok(parsed) => parsed,
-                        Err(error) => {
-                            report_channel_control(
-                                &control,
-                                ControlEffectOutcome::Rejected {
-                                    reason: "Task control arguments are invalid".to_string(),
-                                },
-                            )
-                            .await;
-                            return Some(ChannelTaskRunControl::Reply(error));
-                        }
-                    };
-                let (store, _) = match Self::current_task_run(
-                    task_runtime.clone(),
-                    conv,
-                    Some(&parsed.identity.run_id),
-                )
-                .await
-                {
-                    Ok(value) => value,
+                let parsed = match parsed {
+                    Ok(parsed) => parsed,
                     Err(error) => {
                         report_channel_control(
                             &control,
-                            ControlEffectOutcome::NotAdmitted {
-                                reason:
-                                    "Task control parsing or target lookup did not admit an operation"
-                                        .to_string(),
+                            ControlEffectOutcome::Rejected {
+                                reason: "ordinary invocation target is incomplete".into(),
                             },
                         )
                         .await;
                         return Some(ChannelTaskRunControl::Reply(error));
                     }
                 };
-                let service = crate::tasks::task_runtime::SubagentControlService::new(store);
-                let result = match command {
-                    "/subagent-message" => {
-                        let Some(instruction) = parsed.instruction.as_deref() else {
-                            report_channel_control(
-                                &control,
-                                ControlEffectOutcome::Rejected {
-                                    reason: "Subagent control requires an instruction".to_string(),
-                                },
-                            )
-                            .await;
-                            return Some(ChannelTaskRunControl::Reply(format!("Usage: {usage}")));
-                        };
-                        service
-                            .send_message(
-                                parsed.identity,
-                                instruction,
-                                crate::tasks::task_runtime::SubagentControlActorSource::Channel,
-                            )
-                            .await
-                    }
-                    "/subagent-followup" => {
-                        let Some(instruction) = parsed.instruction.as_deref() else {
-                            report_channel_control(
-                                &control,
-                                ControlEffectOutcome::Rejected {
-                                    reason: "Subagent control requires an instruction".to_string(),
-                                },
-                            )
-                            .await;
-                            return Some(ChannelTaskRunControl::Reply(format!("Usage: {usage}")));
-                        };
-                        service
-                            .queue_guidance_async(
-                                parsed.identity,
-                                instruction.to_string(),
-                                crate::tasks::task_runtime::SubagentControlActorSource::Channel,
-                            )
-                            .await
-                    }
-                    "/subagent-interrupt" => {
-                        service
-                            .interrupt_subagent(
-                                parsed.identity,
-                                crate::tasks::task_runtime::SubagentControlActorSource::Channel,
-                            )
-                            .await
-                    }
-                    _ => return None,
-                };
-                let reply = match result {
-                    Ok(receipt) => {
-                        // Ack this registered control request, never target task completion.
+                let (runtime, store, source) = match self
+                    .current_scoped_task_run(conv, Some(&parsed.run_id))
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => {
                         report_channel_control(
                             &control,
-                            if receipt.status
-                                == crate::tasks::task_runtime::SubagentControlStatus::Rejected
-                            {
+                            ControlEffectOutcome::NotAdmitted {
+                                reason: "original invocation Run scope was not available".into(),
+                            },
+                        )
+                        .await;
+                        return Some(ChannelTaskRunControl::Reply(error));
+                    }
+                };
+                // 原消息所属Run/工作区先选定；只观察该会话已存在的executor，
+                // 不创建新Agent，不从GUI焦点或全局投影补找服务。
+                let result:Result<serde_json::Value,AgentControlError>=async {
+                    let database=store.sqlite_database().ok_or_else(||AgentControlError::TargetUnavailable("original invocation SQL owner unavailable".into()))?;
+                    if parsed.scope_generation!=database.product_data_generation() {
+                        return Err(AgentControlError::TargetUnavailable("ordinary invocation database generation changed".into()));
+                    }
+                    let target=AgentTarget::AgentInvocation{target:OrdinaryInvocationTarget {
+                        workspace_id:runtime.execution_scope().workspace_id().to_owned(),
+                        parent_run_id:parsed.run_id,session_id:parsed.session_id,
+                        execution_id:parsed.execution_id,scope_generation:parsed.scope_generation,
+                    }};
+                    let service=if command=="/subagent-wait" {
+                        AgentControlService::for_invocation_reads(&runtime,self.app_state.agent_router.clone(),self.app_state.workspace.registry.clone())?
+                    } else {
+                        let pool=runtime.pool().ok_or_else(||AgentControlError::TargetUnavailable("original invocation pool unavailable".into()))?;
+                        let executor=pool.existing_invocation_executor(&source.run.conversation_id).await
+                            .map_err(|error|AgentControlError::Runtime(error.to_string()))?
+                            .ok_or_else(||AgentControlError::TargetUnavailable("original invocation executor is no longer live; no replacement created".into()))?;
+                        AgentControlService::for_invocations(&runtime,&executor,self.app_state.agent_router.clone(),self.app_state.workspace.registry.clone())?
+                    };
+                    let value=if command=="/subagent-wait" {
+                        serde_json::to_value(service.wait(AgentWaitRequest {targets:vec![target],after_cursor:None,timeout_ms:1000},None).await?)
+                    } else if command=="/subagent-interrupt" {
+                        let command_id=parsed.command_id.ok_or_else(||AgentControlError::Invalid("ordinary cancellation requires its original command id".into()))?;
+                        serde_json::to_value(service.interrupt(AgentInterruptRequest{target,reason:"原IM用户请求取消此调用".into(),command_id}).await?)
+                    } else {
+                        // Follow-up是对这个活动调用的安全边界消息；不重建已退役
+                        // 的next-attempt/DAG指导，也不把accepted当作已读或完成。
+                        let text=parsed.instruction.ok_or_else(||AgentControlError::Invalid("ordinary invocation message is absent".into()))?;
+                        serde_json::to_value(service.message(AgentMessageRequest {target,text,command_id:parsed.command_id,
+                            message_id:None,correlation_id:None,delivery:AgentMessageDelivery::Live,from:None}).await?)
+                    };
+                    value.map_err(|error|AgentControlError::Runtime(error.to_string()))
+                }.await;
+                let reply = match result {
+                    Ok(receipt) => {
+                        let rejected = receipt.get("status").and_then(serde_json::Value::as_str)
+                            == Some("rejected");
+                        report_channel_control(
+                            &control,
+                            if rejected {
                                 ControlEffectOutcome::Rejected {
-                                    reason:
-                                        "The original Subagent control owner rejected the request"
-                                            .to_string(),
+                                    reason: "original invocation control rejected the request"
+                                        .into(),
                                 }
                             } else {
                                 ControlEffectOutcome::Applied
                             },
                         )
                         .await;
-                        format!(
-                            "Subagent command {} is {}{}.",
-                            receipt.identity.command_id,
-                            receipt.status.as_str(),
-                            receipt
-                                .detail
-                                .as_deref()
-                                .map(|detail| format!(": {detail}"))
-                                .unwrap_or_default()
-                        )
+                        receipt.to_string()
                     }
                     Err(error) => {
-                        report_channel_control(
-                            &control,
-                            ControlEffectOutcome::Unknown {
-                                reason:
-                                    "The original Subagent control operation did not confirm its result"
-                                        .to_string(),
-                            },
-                        )
-                        .await;
+                        let reason = format!(
+                            "original invocation control did not confirm settlement: {error}"
+                        );
+                        let outcome = if matches!(
+                            &error,
+                            AgentControlError::Runtime(_) | AgentControlError::Router(_)
+                        ) {
+                            ControlEffectOutcome::Unknown { reason }
+                        } else {
+                            ControlEffectOutcome::Rejected { reason }
+                        };
+                        report_channel_control(&control, outcome).await;
                         format!("Subagent control failed: {error}")
                     }
                 };
@@ -4760,12 +5002,9 @@ impl AppChannelMessageHandler {
                             return Some(ChannelTaskRunControl::Reply(error));
                         }
                     };
-                let (store, snapshot) = match Self::current_task_run(
-                    task_runtime.clone(),
-                    conv,
-                    parsed.requested_run_id.as_deref(),
-                )
-                .await
+                let (_runtime, store, snapshot) = match self
+                    .current_scoped_task_run(conv, parsed.requested_run_id.as_deref())
+                    .await
                 {
                     Ok(value) => value,
                     Err(error) => {
@@ -4815,129 +5054,6 @@ impl AppChannelMessageHandler {
                         )
                         .await;
                         format!("Unable to update TaskRun Goal: {error}")
-                    }
-                };
-                return Some(ChannelTaskRunControl::Reply(reply));
-            }
-            if command == "/task-requirements" {
-                let requested_run_id = parts.next();
-                let (store, snapshot) = match Self::current_task_run(
-                    task_runtime.clone(),
-                    conv,
-                    requested_run_id,
-                )
-                .await
-                {
-                    Ok(value) => value,
-                    Err(error) => {
-                        report_channel_control(
-                            &control,
-                            ControlEffectOutcome::NotAdmitted {
-                                reason:
-                                    "Task control parsing or target lookup did not admit an operation"
-                                        .to_string(),
-                            },
-                        )
-                        .await;
-                        return Some(ChannelTaskRunControl::Reply(error));
-                    }
-                };
-                let run_id = snapshot.run.run_id;
-                let reply = match Self::task_runtime_io(
-                    store,
-                    "load channel completion gate",
-                    move |store| store.completion_gate_report(&run_id),
-                )
-                .await
-                {
-                    Ok(report) => {
-                        report_channel_control(&control, ControlEffectOutcome::Applied).await;
-                        format_channel_completion_gate(&report)
-                    }
-                    Err(error) => {
-                        report_channel_control(
-                            &control,
-                            ControlEffectOutcome::NotAdmitted {
-                                reason: "The completion gate read did not produce a result"
-                                    .to_string(),
-                            },
-                        )
-                        .await;
-                        format!("Unable to read completion gate: {error}")
-                    }
-                };
-                return Some(ChannelTaskRunControl::Reply(reply));
-            }
-            if command == "/task-requirement-skip" {
-                let values = parts.collect::<Vec<_>>();
-                let parsed =
-                    match crate::text_commands::task_run_control::parse_requirement_skip_args(
-                        &values,
-                    ) {
-                        Ok(parsed) => parsed,
-                        Err(error) => {
-                            report_channel_control(
-                                &control,
-                                ControlEffectOutcome::Rejected {
-                                    reason: "Task control arguments are invalid".to_string(),
-                                },
-                            )
-                            .await;
-                            return Some(ChannelTaskRunControl::Reply(error));
-                        }
-                    };
-                let (store, snapshot) = match Self::current_task_run(
-                    task_runtime.clone(),
-                    conv,
-                    parsed.requested_run_id.as_deref(),
-                )
-                .await
-                {
-                    Ok(value) => value,
-                    Err(error) => {
-                        report_channel_control(
-                            &control,
-                            ControlEffectOutcome::NotAdmitted {
-                                reason:
-                                    "Task control parsing or target lookup did not admit an operation"
-                                        .to_string(),
-                            },
-                        )
-                        .await;
-                        return Some(ChannelTaskRunControl::Reply(error));
-                    }
-                };
-                let run_id = snapshot.run.run_id;
-                let reply = match Self::task_runtime_io(
-                    store,
-                    "skip channel Goal requirement",
-                    move |store| {
-                        store.skip_goal_requirement(
-                            &run_id,
-                            parsed.expected_goal_revision,
-                            &parsed.requirement_id,
-                            &parsed.reason,
-                            crate::tasks::task_runtime::RunGoalActorSource::Channel,
-                        )
-                    },
-                )
-                .await
-                {
-                    Ok(report) => {
-                        report_channel_control(&control, ControlEffectOutcome::Applied).await;
-                        format_channel_completion_gate(&report)
-                    }
-                    Err(error) => {
-                        report_channel_control(
-                            &control,
-                            ControlEffectOutcome::Unknown {
-                                reason:
-                                    "Requirement Skip did not confirm its original journal result"
-                                        .to_string(),
-                            },
-                        )
-                        .await;
-                        format!("Unable to confirm requirement Skip: {error}")
                     }
                 };
                 return Some(ChannelTaskRunControl::Reply(reply));
@@ -5027,8 +5143,8 @@ impl AppChannelMessageHandler {
                 }
                 _ => return None,
             };
-            let (store, snapshot) =
-                match Self::current_task_run(task_runtime, conv, requested_run_id).await {
+            let (runtime, store, snapshot) =
+                match self.current_scoped_task_run(conv, requested_run_id).await {
                     Ok(value) => value,
                     Err(error) => {
                         report_channel_control(
@@ -5251,58 +5367,16 @@ impl AppChannelMessageHandler {
                     })
                 }
                 "/workflow" => {
-                    let workflows = self.app_state.history.workflows.clone();
-                    let argument = argument.to_string();
-                    let owner_control = control.clone();
-                    // 原控制 future 先放到堆上，避免在准入和原服务 owner 的组合
-                    // future 中重复内联，放大默认线程的 poll 栈帧。
-                    let operation = Box::pin(async move {
-                        let result = workflows.execute_command(&argument).await;
-                        match result {
-                            Ok(text) => {
-                                report_channel_control(
-                                    &owner_control,
-                                    ControlEffectOutcome::Applied,
-                                )
-                                .await;
-                                text
-                            }
-                            Err(error) => {
-                                use crate::workflow_service::WorkflowServiceError;
-                                let effect = match &error {
-                                WorkflowServiceError::InvalidDefinition(_) | WorkflowServiceError::NotFound(_) => ControlEffectOutcome::Rejected { reason: "The original workflow owner rejected the definition or target before execution".to_string() },
-                                WorkflowServiceError::Unavailable(_) => ControlEffectOutcome::NotAdmitted { reason: "The original workflow service was unavailable before execution".to_string() },
-                                _ => ControlEffectOutcome::Unknown { reason: "The original workflow operation did not return a confirmed effect result".to_string() },
-                            };
-                                report_channel_control(&owner_control, effect).await;
-                                format!("Workflow command failed: {error}")
-                            }
-                        }
-                    });
-                    if let Some(observer) = control
-                        .as_ref()
-                        .filter(|observer| observer.is_durable_ingress())
-                    {
-                        match self
-                            .session_coordinator
-                            .start_control_task(observer.clone(), operation)
-                        {
-                            Ok(()) => {
-                                observer.defer_response();
-                                Some("The original workflow owner is running.".into())
-                            }
-                            Err(error) => {
-                                observer
-                                    .report(ControlEffectOutcome::NotAdmitted {
-                                        reason: error.clone(),
-                                    })
-                                    .await;
-                                Some(format!("Workflow command was not admitted: {error}"))
-                            }
-                        }
-                    } else {
-                        Some(operation.await)
-                    }
+                    // Keep the original control identity and durable rejection;
+                    // retired graph commands never enter an execution owner.
+                    report_channel_control(
+                        &control,
+                        ControlEffectOutcome::Rejected {
+                            reason: "Echo does not support application workflows".into(),
+                        },
+                    )
+                    .await;
+                    Some("Echo 不支持应用工作流；请使用主 Agent、Todo 或按需委派。".into())
                 }
                 "/compact" | "/compress" => {
                     let focus = (!argument.is_empty()).then(|| argument.to_string());
@@ -5454,8 +5528,8 @@ impl AppChannelMessageHandler {
                         }
                     };
                     let agent = execution.agent();
-                    configure_channel_agent(&agent, cache_id, self.human_loop_provider.clone())
-                        .await;
+                    let compression_hitl = self.human_loop_for_runtime(&runtime);
+                    configure_channel_agent(&agent, cache_id, &compression_hitl, &runtime).await;
                     let workspace_io_receipt = runtime.workspace_io_receipt();
                     let app_state = Arc::clone(&self.app_state);
                     let workspace_id = runtime.execution_scope().workspace_id().to_string();
@@ -5467,6 +5541,7 @@ impl AppChannelMessageHandler {
                     if let Err(error) =
                         self.foreground_turns
                             .supervise(lease, move |lease| async move {
+                                let _request_provider=compression_hitl;
                                 if let Some(observer) = owner_control.as_ref() { observer.defer_response(); }
                                 let compression = app_state
                                     .compress_conversation_with_agent(
@@ -6053,33 +6128,6 @@ fn format_channel_task_run_status(
             ));
         }
     }
-    lines.join("\n")
-}
-
-#[cfg(feature = "channels")]
-fn format_channel_completion_gate(
-    report: &crate::tasks::task_runtime::CompletionGateReport,
-) -> String {
-    let mut lines = vec![format!(
-        "Completion gate: Goal r{}, Plan r{} ({})",
-        report.goal_revision,
-        report.plan_revision,
-        if report.ready { "ready" } else { "blocked" }
-    )];
-    lines.extend(report.requirements.iter().map(|item| {
-        format!(
-            "[{}] {}: {}",
-            item.status.as_str(),
-            item.requirement.requirement_id,
-            item.requirement.title
-        )
-    }));
-    lines.extend(
-        report
-            .blockers
-            .iter()
-            .map(|item| format!("BLOCK {:?}: {}", item.code, item.detail)),
-    );
     lines.join("\n")
 }
 
@@ -6860,8 +6908,8 @@ impl AppChannelMessageHandler {
                 let sink = crate::chat_event_log::bind_surface_chat_sink(
                     crate::chat_event_log::ChatSurface::Channel,
                     Arc::new(ChannelManagementJournalSink),
-                    app_state.storage.chat_events.clone(),
-                    app_state.storage.tool_executions.clone(),
+                    runtime.chat_events(),
+                    runtime.tool_executions(),
                     scope,
                     Some(conv.clone()),
                     turn_id,
@@ -7313,7 +7361,7 @@ impl AppChannelMessageHandler {
                     };
                     self.record_runtime_owner(&runtime, &conv, &agent_conv);
                     let app_state = self.app_state.clone();
-                    let human_loop_provider = self.human_loop_provider.clone();
+                    let human_loop_provider = self.human_loop_for_runtime(&runtime);
                     let owner_control = control.clone();
                     let agent_conv = agent_conv.clone();
                     let cache_id = cache_id.clone();
@@ -7355,7 +7403,8 @@ impl AppChannelMessageHandler {
                             }
                         };
                         let agent = execution.agent();
-                        configure_channel_agent(&agent, &cache_id, human_loop_provider).await;
+                        configure_channel_agent(&agent, &cache_id, &human_loop_provider, &runtime)
+                            .await;
                         let cancel = lease.cancellation_token();
                         let extraction = await_channel_operation(
                             cancel,
@@ -7597,7 +7646,7 @@ impl AppChannelMessageHandler {
             };
             self.record_runtime_owner(&runtime, &conv, &agent_conv);
             let app_state = self.app_state.clone();
-            let human_loop_provider = self.human_loop_provider.clone();
+            let human_loop_provider = self.human_loop_for_runtime(&runtime);
             let owner_control = control.clone();
             let command_text = msg.text.clone();
             let agent_conv = agent_conv.clone();
@@ -7656,7 +7705,7 @@ impl AppChannelMessageHandler {
                     }
                 };
                 let agent = pool_execution.agent();
-                configure_channel_agent(&agent, &cache_id, human_loop_provider).await;
+                configure_channel_agent(&agent, &cache_id, &human_loop_provider, &runtime).await;
                 let product_data = app_state.product_data_for_runtime(&runtime).await.ok();
                 let result =
                     if let Some(result) = channel_trace_response(&agent, &command_text).await {
@@ -7826,8 +7875,7 @@ impl AppChannelMessageHandler {
                     .enumerate()
                     .map(|(index, attachment)| channel_attachment_data(index, attachment))
                     .collect::<Vec<_>>();
-                let submitted = match self
-                    .app_state
+                let submitted = match retirement_runtime
                     .conversation_inputs()
                     .submit(address, input_id, msg.text.clone(), attachments)
                     .await
@@ -7882,7 +7930,7 @@ impl AppChannelMessageHandler {
                             return Ok(ChannelHandlerResponse::Stream(
                                 channel_input_response_stream(
                                     reply_receiver,
-                                    self.app_state.storage.tool_executions.clone(),
+                                    retirement_runtime.tool_executions(),
                                     None,
                                 )
                                 .await,
@@ -7918,7 +7966,7 @@ impl AppChannelMessageHandler {
                             return Ok(ChannelHandlerResponse::Stream(
                                 channel_input_response_stream(
                                     reply_receiver,
-                                    self.app_state.storage.tool_executions.clone(),
+                                    retirement_runtime.tool_executions(),
                                     None,
                                 )
                                 .await,
@@ -7959,7 +8007,7 @@ impl AppChannelMessageHandler {
                     return Ok(ChannelHandlerResponse::Stream(
                         channel_input_response_stream(
                             reply_receiver,
-                            self.app_state.storage.tool_executions.clone(),
+                            retirement_runtime.tool_executions(),
                             None,
                         )
                         .await,
@@ -8110,10 +8158,13 @@ impl AppChannelMessageHandler {
                     )
                 },
             );
-            let execution_root = scoped_runtime.execution_scope().root().to_path_buf();
+            let uploads_dir = scoped_runtime.uploads_dir();
+            let user_input_spill_dir = scoped_runtime.user_input_spill_dir();
+            let captured_log = scoped_runtime.chat_events();
+            let configure_runtime = scoped_runtime.clone();
             let workspace_io_receipt = scoped_runtime.workspace_io_receipt();
             // Persist IM attachments into the same durable reference contract as
-            // GUI/TUI under the exact immutable execution scope captured at turn
+            // GUI/IM under the exact immutable execution scope captured at turn
             // admission. PreparedUserTurn then promotes these staging files into
             // conversation/turn-scoped resources shared by main and Subagents.
             let runtime_authored = resume_task_run.is_some();
@@ -8127,7 +8178,8 @@ impl AppChannelMessageHandler {
             let (terminal_tx, terminal_rx) = tokio::sync::oneshot::channel();
             let store = scoped_runtime.task_runtime();
             let execution_scope = scoped_runtime.execution_scope().clone();
-            let app_state = self.app_state.clone();
+            let tools = scoped_runtime.tool_executions();
+            let driver_runtime = scoped_runtime.clone();
             let turn_preparation_flow = match self
                 .app_state
                 .session
@@ -8157,7 +8209,7 @@ impl AppChannelMessageHandler {
             };
             let webhook_emitter = self.webhook_emitter.clone();
             let review_integration = scoped_runtime.review_integration();
-            let hitl = self.human_loop_provider.clone();
+            let hitl = self.human_loop_for_runtime(&scoped_runtime);
             let prompt_rx = self.hitl.subscribe_prompts();
             let conv_owned = conv.clone();
             let agent_conv_owned = agent_conv.clone();
@@ -8165,11 +8217,7 @@ impl AppChannelMessageHandler {
                 resume_task_run.map(|(expected_resume, continuation_enabled, _)| {
                     channel_resume_dispatch(expected_resume, continuation_enabled, &turn_id)
                 });
-            let (planned_resume, explicit_binding) = match resume_dispatch {
-                Some(ChannelResumeDispatch::Planned(expected)) => (Some(expected), None),
-                Some(ChannelResumeDispatch::Continuation(binding)) => (None, Some(binding)),
-                None => (None, None),
-            };
+            let explicit_binding = resume_dispatch;
             let active_turns = Arc::clone(&self.active_turns);
             let active_surface_id_for_owner = active_surface_id.clone();
             let active_turn_id = turn_id.clone();
@@ -8182,7 +8230,7 @@ impl AppChannelMessageHandler {
             let output_scope = Arc::new(std::sync::Mutex::new(Some(delivery::DeliveryScope {
                 origin: Arc::new(std::sync::OnceLock::new()),
                 workspace_io: scoped_runtime.workspace_io_receipt(),
-                log: self.app_state.storage.chat_events.clone(),
+                log: scoped_runtime.chat_events(),
                 workspace: execution_scope.workspace_id().to_string(),
                 conversation: conv.clone(),
                 root: turn_id.clone(),
@@ -8209,7 +8257,7 @@ impl AppChannelMessageHandler {
 
                         let registration=driver_output_scope.lock().unwrap_or_else(|error|error.into_inner()).as_ref().ok_or_else(||"Original output scope unavailable".to_string()).and_then(|scope|scope.register());
                         let renderer = if let Err(error)=registration {Err(error)} else {journal_stream::ChannelJournalSink::attach(
-                            tx, app_state.storage.chat_events.clone(),
+                            tx, captured_log.clone(),
                             execution_scope.workspace_id(), Some(&conv_owned), &driver_turn_id,
 None, Some(source_epoch),
 ).await};
@@ -8225,19 +8273,26 @@ None, Some(source_epoch),
                                 return;
                             }
                         };
-                        let sink = crate::chat_event_log::bind_surface_chat_sink(
+                        let sink = match crate::chat_event_log::bind_scoped_surface_chat_sink(
                             crate::chat_event_log::ChatSurface::Channel,
                             renderer,
-                            app_state.storage.chat_events.clone(),
-                            app_state.storage.tool_executions.clone(),
-                            execution_scope.workspace_id().to_string(),
+                            &driver_runtime,
                             Some(conv_owned.clone()),
                             driver_turn_id.clone(),
-                        );
+                        ) {
+                            Ok(sink) => sink,
+                            Err(error) => {
+                                let outcome = crate::chat_driver::TurnOutcome::Failed(echo_agent::error::AgentFailure::message("tool_projection_owner", error.to_string()));
+                                let result = settle_channel_turn_after_input_observers(foreground_lease, outcome).await.map_err(|error| error.to_string().into());
+                                let _ = terminal_tx.send(result);
+                                return;
+                            }
+                        };
                         let turn = match prepare_channel_turn(
                             ChannelTurnPreparation {
                                 attachments: prepared_attachments,
-                                execution_root,
+                                uploads_dir,
+                                user_input_spill_dir,
                                 text,
                                 conversation_id: prepared_conversation_id,
                                 turn_id: prepared_turn_id,
@@ -8293,130 +8348,10 @@ None, Some(source_epoch),
                         let configure_cache_id = cache_id;
                         let configure_hitl = hitl;
                         let configure = move |agent| async move {
-                            configure_channel_agent(&agent, &configure_cache_id, configure_hitl).await;
+                            configure_channel_agent(&agent, &configure_cache_id, &configure_hitl,&configure_runtime).await;
                             Ok(())
                         };
-                        let outcome = if let Some(expected) = planned_resume {
-                            let execution = match pool.acquire(&agent_conv_owned).await {
-                                Ok(execution) => execution,
-                                Err(error) => {
-                                    let outcome = crate::chat_driver::TurnOutcome::Failed(
-                                        echo_agent::error::AgentFailure::message(
-                                            "agent_pool",
-                                            error.to_string(),
-                                        ),
-                                    );
-                                    let outcome = match settle_channel_turn_after_input_observers(
-                                        foreground_lease,
-                                        outcome,
-                                    )
-                                    .await
-                                    {
-                                        Ok(outcome) => outcome,
-                                        Err(error) => {
-                                            tracing::error!(%error, "planned channel resume settlement failed");
-                                            return;
-                                        }
-                                    };
-                                    let _delivered = terminal_tx.send(Ok(outcome));
-                                    return;
-                                }
-                            };
-                            let agent = execution.agent();
-                            if let Err(error) = configure(agent.clone()).await {
-                                let outcome = crate::chat_driver::TurnOutcome::Failed(
-                                    echo_agent::error::AgentFailure::message(
-                                        "agent_configuration",
-                                        error,
-                                    ),
-                                );
-                                match settle_channel_turn_after_input_observers(
-                                    foreground_lease,
-                                    outcome,
-                                )
-                                .await
-                                {
-                                    Ok(outcome) => outcome,
-                                    Err(error) => {
-                                        tracing::error!(%error, "planned channel configuration settlement failed");
-                                        return;
-                                    }
-                                }
-                            } else {
-                                let trace_sink =
-                                    crate::chat_driver::subagent_trace_sink_for(
-                                        &res.sink,
-                                    );
-                                let launch = match res.store.clone() {
-                                Some(store) => {
-                                    crate::tasks::task_runtime::launch_task_run_resume(
-                                        store,
-                                        expected,
-                                        agent,
-                                        Some(execution),
-                                        res.review_integration.clone(),
-                                        Some(trace_sink),
-                                        foreground_lease.cancellation_token(),
-                                        res.workspace_io_receipt
-                                            .as_ref()
-                                            .map(|receipt| receipt.invocation()),
-                                    )
-                                    .await
-                                    .map_err(crate::chat_driver::ChatTurnError::from)
-                                }
-                                None => Err("TaskRuntime store is unavailable".into()),
-                            };
-                                let outcome = match launch {
-                                Ok(launch) => match launch.wait().await {
-                                    Ok(
-                                        crate::tasks::task_runtime::RunOutcome::Completed,
-                                    ) => crate::chat_driver::TurnOutcome::Completed,
-                                    Ok(
-                                        crate::tasks::task_runtime::RunOutcome::Cancelled,
-                                    ) => crate::chat_driver::TurnOutcome::Cancelled,
-                                    Ok(other) => crate::chat_driver::TurnOutcome::Failed(
-                                        echo_agent::error::AgentFailure::message(
-                                            "planned_resume",
-                                            format!("planned resume ended with {other:?}"),
-                                        ),
-                                    ),
-                                    Err(error) if error.is_observation() => {
-                                        foreground_lease.retain_observation(error.clone());
-                                        let _ = terminal_tx.send(Err(error));
-                                        return;
-                                    }
-                                    Err(error) => {
-                                        crate::chat_driver::TurnOutcome::Failed(
-                                            echo_agent::error::AgentFailure::message(
-                                                "planned_resume",
-                                                error.to_string(),
-                                            ),
-                                        )
-                                    }
-                                },
-                                Err(error) if error.is_observation() => {
-                                    foreground_lease.retain_observation(error.clone());
-                                    let _ = terminal_tx.send(Err(error));
-                                    return;
-                                }
-                                Err(error) => crate::chat_driver::TurnOutcome::Failed(
-                                    echo_agent::error::AgentFailure::message("planned_resume", error.to_string()),
-                                ),
-                            };
-                                match settle_channel_turn_after_input_observers(
-                                    foreground_lease,
-                                    outcome,
-                                )
-                                .await
-                                {
-                                    Ok(outcome) => outcome,
-                                    Err(error) => {
-                                        tracing::error!(%error, "planned channel launch settlement failed");
-                                        return;
-                                    }
-                                }
-                            }
-                        } else {
+                        let outcome =
                             match explicit_binding {
                                 Some(binding) => {
                                     match drive_foreground_pooled_chat_turn(
@@ -8437,7 +8372,7 @@ None, Some(source_epoch),
                                     let outcome = crate::chat_driver::TurnOutcome::Failed(
                                         echo_agent::error::AgentFailure::message(
                                             "task_run_resume",
-                                            "TaskRun resume lost its planned or continuation binding",
+                                            "TaskRun resume lost its original continuation binding",
                                         ),
                                     );
                                     match settle_channel_turn_after_input_observers(
@@ -8454,7 +8389,7 @@ None, Some(source_epoch),
                                     }
                                 }
                             }
-                        };
+                        ;
                         Self::clear_active_turn(
                             &active_turns,
                             &active_surface_id_for_owner,
@@ -8506,7 +8441,7 @@ None, Some(source_epoch),
                 channel_id,
                 to,
                 chat_type,
-                self.app_state.storage.tool_executions.clone(),
+                tools,
                 None,
             )
             .await;
@@ -8522,15 +8457,23 @@ None, Some(source_epoch),
 async fn configure_channel_agent(
     agent: &crate::agent_handle::AgentHandle,
     cache_id: &str,
-    hitl: Arc<dyn echo_agent::human_loop::HumanLoopProvider>,
+    hitl: &Arc<dyn echo_agent::human_loop::HumanLoopProvider>,
+    runtime: &crate::state::ScopedChatRuntime,
 ) {
+    let artifacts = runtime.artifact_config();
+    let traces = runtime.trace_store();
+    let weak_hitl = crate::hitl::turn_owned_human_loop_provider(hitl);
     agent
-        .write(|agent| agent.config_mut().set_cache_user_id(cache_id))
+        .write(|agent| {
+            agent.config_mut().set_cache_user_id(cache_id);
+            agent.set_tool_output_artifacts(Some(artifacts));
+            agent.set_run_store(traces);
+        })
         .await;
     agent
         .write_async(|agent| {
             Box::pin(async move {
-                agent.set_human_loop_provider_preserving_approvals(hitl);
+                agent.set_human_loop_provider_preserving_approvals(weak_hitl);
             })
         })
         .await;
@@ -8740,12 +8683,14 @@ fn stage_channel_attachments(
 #[cfg(feature = "channels")]
 fn stage_channel_attachment_data(
     attachments: &[crate::types::AttachmentData],
-    execution_root: &Path,
+    uploads_dir: &Path,
 ) -> Result<Vec<crate::attachments::AttachmentRef>, String> {
     let mut staged = Vec::with_capacity(attachments.len());
     for attachment in attachments {
-        match crate::attachments::stage_attachment_data(attachment, Some(execution_root)) {
-            Ok(reference) => staged.push(reference),
+        match crate::attachments::save_attachment(attachment, uploads_dir) {
+            Ok(path) => staged.push(crate::attachments::AttachmentRef::from_saved(
+                path, attachment,
+            )),
             Err(error) => {
                 let cleanup = crate::attachments::discard_staged_attachment_refs(&staged).err();
                 let suffix = cleanup
@@ -8765,7 +8710,8 @@ fn stage_channel_attachment_data(
 #[cfg(feature = "channels")]
 struct ChannelTurnPreparation {
     attachments: Vec<crate::types::AttachmentData>,
-    execution_root: std::path::PathBuf,
+    uploads_dir: std::path::PathBuf,
+    user_input_spill_dir: std::path::PathBuf,
     text: String,
     conversation_id: String,
     turn_id: String,
@@ -8781,23 +8727,28 @@ async fn prepare_channel_turn(
     flow.run("prepare channel user turn", move || {
         let ChannelTurnPreparation {
             attachments,
-            execution_root,
+            uploads_dir,
+            user_input_spill_dir,
             text,
             conversation_id,
             turn_id,
             runtime_authored,
             workspace_io_receipt,
         } = preparation;
-        let _workspace_io_receipt = workspace_io_receipt;
-        let attachment_refs = stage_channel_attachment_data(&attachments, &execution_root)?;
-        let spill_dir = crate::prepared_turn::resolve_user_input_spill_dir(Some(&execution_root));
-        match crate::prepared_turn::PreparedUserTurn::build(crate::prepared_turn::UserTurnInput {
-            text: &text,
-            attachments: &attachment_refs,
-            spill_dir: &spill_dir,
-            conversation_id: Some(&conversation_id),
-            turn_id: Some(&turn_id),
-        }) {
+        let file_resolver = workspace_io_receipt
+            .verified_application_file_resolver()
+            .map_err(|error| error.to_string())?;
+        let attachment_refs = stage_channel_attachment_data(&attachments, &uploads_dir)?;
+        match crate::prepared_turn::PreparedUserTurn::build_with_resolver(
+            crate::prepared_turn::UserTurnInput {
+                text: &text,
+                attachments: &attachment_refs,
+                spill_dir: &user_input_spill_dir,
+                conversation_id: Some(&conversation_id),
+                turn_id: Some(&turn_id),
+            },
+            file_resolver.as_deref(),
+        ) {
             Ok(turn) if runtime_authored => Ok(turn.runtime_authored()),
             Ok(turn) => Ok(turn),
             Err(error) => {
@@ -9038,6 +8989,20 @@ async fn aggregate_by_sentence_with_repository<'a>(
         }
     }.boxed();
     channel_outbound_transport(drafts, channel_id, to, chat_type, service_cancel)
+}
+
+#[cfg(all(test, feature = "channels"))]
+fn test_channel_stores(
+    root: &std::path::Path,
+) -> anyhow::Result<(
+    Arc<dyn echo_agent::memory::ConversationStore>,
+    Arc<dyn echo_agent::state::RuntimeStateStore>,
+)> {
+    let base = root.join("sqlite-runtime");
+    Ok((
+        crate::infra::create_conversation_store_in(&base)?,
+        crate::infra::create_runtime_state_store_in(&base)?,
+    ))
 }
 
 #[cfg(test)]
@@ -9286,10 +9251,13 @@ mod tests {
             };
             let directory = tempfile::tempdir()?;
             let llm = Arc::new(ChannelCancellationBarrierLlmClient::new());
+            let (conversations, runtime_state) = super::test_channel_stores(directory.path())?;
             let primary = echo_agent::agent::AgentHandle::new(
                 echo_agent::agent::ReactAgentBuilder::new()
                     .model("durable-admission-root")
                     .llm_client(llm.clone())
+                    .conversation_store(conversations.clone())
+                    .state_store(runtime_state.clone())
                     .build()?,
             );
             let pool = Arc::new(
@@ -9307,8 +9275,8 @@ mod tests {
                 primary,
                 None,
                 Arc::new(crate::hitl::HitlDispatcher::new()),
-                None,
-                None,
+                Some(conversations),
+                Some(runtime_state),
                 Default::default(),
                 Arc::new(crate::mcp_config_runtime::McpConfigRuntime::from_snapshot(
                     directory.path().join("mcp.json"),
@@ -9440,6 +9408,97 @@ mod tests {
                 .begin_turn(&foreground, surface, &conversation, root_turn.clone())
                 .await?;
             let cancel = lease.cancellation_token();
+            let input_service = runtime.conversation_inputs();
+            let input_address = crate::conversation_input::ConversationInputAddress {
+                workspace_id: runtime.execution_scope().workspace_id().to_owned(),
+                conversation_id: conversation.clone(),
+            };
+            let initial_text = "原根轮次仅等取消";
+            let initial_input_id = format!("durable-admission-initial:{}", uuid::Uuid::new_v4());
+            let source = if surface == crate::foreground_turn::ForegroundTurnSurface::Channel {
+                crate::conversation_input::ConversationInputSource::Channel
+            } else {
+                crate::conversation_input::ConversationInputSource::Gui
+            };
+            let submitted = if source == crate::conversation_input::ConversationInputSource::Channel
+            {
+                seed_absent_weixin_context(
+                    protocol_store.as_ref(),
+                    "durable-admission-generation",
+                    &initial_input_id,
+                )
+                .await?;
+                input_service
+                    .submit_channel(
+                        input_address.clone(),
+                        initial_input_id.clone(),
+                        initial_text.to_owned(),
+                        Vec::new(),
+                        None,
+                        crate::conversation_input::ChannelInputBinding {
+                            version: 1,
+                            channel_id: "weixin".into(),
+                            account_id: "account".into(),
+                            credential_generation: "durable-admission-generation".into(),
+                            peer_id: "peer".into(),
+                            provider_message_id: initial_input_id,
+                            workspace_generation: runtime.workspace_generation().to_string(),
+                            context: crate::conversation_input::FrozenChannelContext::Absent,
+                            execution: crate::conversation_input::ChannelExecutionIntent::Chat,
+                        },
+                    )
+                    .await?
+            } else {
+                input_service
+                    .submit(
+                        input_address.clone(),
+                        initial_input_id,
+                        initial_text.to_owned(),
+                        Vec::new(),
+                    )
+                    .await?
+            };
+            let initial_projection = input_service
+                .dispatch_selected(
+                    submitted.identity.clone(),
+                    submitted.queue_revision,
+                    root_turn.clone(),
+                )
+                .await?;
+            let initial_attempt = initial_projection
+                .active_attempt
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("原初始输入attempt缺失"))?;
+            let input_source = state
+                .bind_user_input_target(&runtime, source, &initial_projection, &run_id, &root_turn)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let observed_service = input_service.clone();
+            let observed_attempt = initial_attempt.clone();
+            let observer: crate::chat_driver::InputReceiptObserver = Arc::new(move |receipt| {
+                let service = observed_service.clone();
+                let attempt = observed_attempt.clone();
+                Box::pin(async move {
+                    service
+                        .observe_turn_input_through_drain(attempt, receipt)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                })
+            });
+            let terminal_service = input_service.clone();
+            let terminal_attempt = initial_attempt;
+            let terminal = move |outcome| {
+                let service = terminal_service.clone();
+                let attempt = terminal_attempt.clone();
+                async move {
+                    service
+                        .settle_attempt(&attempt, &outcome)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                }
+            };
             let resources = Arc::new(crate::chat_resources::ChatResources {
                 execution_scope: runtime.execution_scope().clone(),
                 workspace_io_receipt: Some(runtime.workspace_io_receipt()),
@@ -9467,18 +9526,38 @@ mod tests {
                 };
                 crate::chat_driver::with_foreground_pool_execution(
                     Arc::downgrade(&held),
-                    crate::foreground_turn::drive_foreground_chat(
+                    crate::foreground_turn::drive_foreground_chat_with_source_ingress(
                         lease,
                         &root_agent,
                         &turn,
                         resources,
+                        None,
+                        Some(input_source),
+                        observer,
+                        terminal,
                     ),
                 )
                 .await
             });
-            if let Err(error) =
-                tokio::time::timeout(std::time::Duration::from_secs(3), llm.wait_started()).await
-            {
+            let ready = async {
+                llm.wait_started().await;
+                // Drain the actual initial input before injecting the following
+                // steer fault; use the original model-start deadline for both.
+                loop {
+                    let frontier = input_service.list(&input_address).await?;
+                    if !frontier
+                        .items
+                        .iter()
+                        .any(|item| item.receipt.identity == submitted.identity)
+                    {
+                        break Ok::<_, crate::conversation_input::ConversationInputError>(());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            let ready_result = tokio::time::timeout(std::time::Duration::from_secs(3), ready).await;
+            if !matches!(&ready_result, Ok(Ok(()))) {
+                let error = format!("{ready_result:?}");
                 let source_started = llm.started.load(std::sync::atomic::Ordering::Acquire);
                 let model_calls = llm.calls.load(std::sync::atomic::Ordering::Acquire);
                 let driver_finished = root.is_finished();
@@ -9587,7 +9666,7 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("原GUI attempt缺失"))?;
             fixture
                 .store
-                .fail_next_input_acceptance_durability_for_test(&fixture.run_id)?;
+                .fail_next_input_acceptance_commit_for_test(&fixture.run_id)?;
             let delivered = fixture
                 .state
                 .steer_user_input_for_active_turn(
@@ -9665,7 +9744,7 @@ mod tests {
         )
         .await?;
         let result=async {
-            fixture.store.fail_next_input_acceptance_durability_for_test(&fixture.run_id)?;
+            fixture.store.fail_next_input_acceptance_commit_for_test(&fixture.run_id)?;
             seed_absent_weixin_context(fixture.protocol_store.as_ref(),"durable-admission-generation","im-barrier-input").await?;
             let message=InboundMessage::new("weixin",&fixture.target,&fixture.target,ChatType::Direct,"/steer 真实IM追加输入🧭","im-barrier-input");
             let (publisher,receipt)=channel_ingress_receipt();
@@ -9685,10 +9764,24 @@ mod tests {
             fixture.sessions.admit_with_ingress(message,echo_agent::agent::CancellationToken::new(),duplicate).await?;
             let duplicate_source=tokio::time::timeout(std::time::Duration::from_secs(2),receipt).await??;
             let log=fixture.state.storage.chat_events.replay("global",Some(&fixture.conversation),&fixture.root_turn,0)?;
+            let run_events = fixture.store.list_events(&fixture.run_id, 0)?;
+            let initial_input: crate::tasks::task_runtime::RunInputSnapshot = serde_json::from_value(
+                run_events.iter().find(|event| event.event_type == RuntimeEventKind::RunInputAccepted)
+                    .and_then(|event| event.payload.get("input_snapshot")).cloned()
+                    .ok_or_else(|| anyhow::anyhow!("原初始输入准入快照缺失"))?
+            )?;
+            // The original root is now a real accepted input. Count only the
+            // rejected steer against zero, and verify that root's own one fact.
             let mailbox=log.events.iter().filter(|event|matches!(&event.payload,crate::chat_driver::ChatDriverEvent::InputLifecycle(fact)
+                if matches!(fact.as_ref(),crate::conversation_input::ConversationInputFact::MailboxAccepted{attempt,..}
+                    if attempt.identity == item.receipt.identity))).count();
+            let initial_mailbox=log.events.iter().filter(|event|matches!(&event.payload,crate::chat_driver::ChatDriverEvent::InputLifecycle(fact)
+                if matches!(fact.as_ref(),crate::conversation_input::ConversationInputFact::MailboxAccepted{attempt,..}
+                    if attempt.identity == initial_input.identity && attempt.turn_id == fixture.root_turn))).count();
+            let all_mailboxes=log.events.iter().filter(|event|matches!(&event.payload,crate::chat_driver::ChatDriverEvent::InputLifecycle(fact)
                 if matches!(fact.as_ref(),crate::conversation_input::ConversationInputFact::MailboxAccepted{..}))).count();
             let physical_mailbox=item.active_attempt.as_ref().ok_or_else(||anyhow::anyhow!("原IM attempt观察缺失"))?.observation.mailbox_invocations();
-            Ok::<_,anyhow::Error>((item.payload.text,item.task_target,mailbox,physical_mailbox,source_receipt,duplicate_source,
+            Ok::<_,anyhow::Error>((item.payload.text,item.task_target,mailbox,initial_mailbox,all_mailboxes,physical_mailbox,source_receipt,duplicate_source,
                 fixture.llm.calls.load(std::sync::atomic::Ordering::Acquire),
                 fixture.store.list_events(&fixture.run_id,0)?.iter().filter(|event|event.event_type==RuntimeEventKind::RunInputAccepted).count()))
         }.await;
@@ -9698,6 +9791,8 @@ mod tests {
             text,
             target,
             mailbox,
+            initial_mailbox,
+            all_mailboxes,
             physical_mailbox,
             source_receipt,
             duplicate_source,
@@ -9720,6 +9815,8 @@ mod tests {
             Some(expected_run.as_str())
         );
         assert_eq!(mailbox, 0);
+        assert_eq!(initial_mailbox, 1);
+        assert_eq!(all_mailboxes, initial_mailbox);
         assert_eq!(models, 1);
         assert_eq!(accepted, 1);
         Ok(())
@@ -9760,12 +9857,19 @@ mod tests {
             use echo_agent::channels::{
                 ChatType, InboundMessage, MessageHandler, SessionConfig, SessionHandler,
             };
+            let (conversations, runtime_state) = super::test_channel_stores(directory.path())?;
+            agent
+                .write(|agent| {
+                    agent.set_conversation_store(conversations.clone());
+                    agent.set_state_store(runtime_state.clone());
+                })
+                .await;
             let mut state = crate::state::AppState::from_shared(
                 agent,
                 None,
                 Arc::new(crate::hitl::HitlDispatcher::new()),
-                None,
-                None,
+                Some(conversations),
+                Some(runtime_state),
                 Default::default(),
                 Arc::new(crate::mcp_config_runtime::McpConfigRuntime::from_snapshot(
                     directory.path().join("mcp.json"),
@@ -9781,9 +9885,6 @@ mod tests {
             // root; native file effects never touch checkout/user artifacts.
             state.workspace.global_execution_root = directory.path().join("product-data");
             std::fs::create_dir_all(&state.workspace.global_execution_root)?;
-            state.history.workflows = Arc::new(crate::workflow_service::WorkflowService::open(
-                directory.path().join("workflows.json"),
-            )?);
             if reflection {
                 state = state.with_review_integration(Some(Arc::new(
                     crate::evolution::ReviewIntegration::new_scoped(
@@ -10035,34 +10136,96 @@ mod tests {
 
     #[cfg(feature = "channels")]
     #[tokio::test]
-    async fn durable_workflow_run_returns_before_original_graph_result() -> anyhow::Result<()> {
+    async fn retired_workflow_control_rejects_without_catalog_or_execution_and_replays()
+    -> anyhow::Result<()> {
         use echo_agent::channels::ChannelIngressDisposition;
-        let fixture = WeixinEffectFixture::new().await?;
-        let workflow = fixture.state.history.workflows.create("owned-router".into(),
-            "name: owned-router\nnodes:\n  - name: route\n    type: router\nedges: []\nentry: route\nfinish: [route]\n".into())?;
-        let command = format!("/workflow run {} {{\"original_input\":true}}", workflow.id);
-        let mut receipt = fixture.admit(&command, "owned-workflow").await?;
-        // Current-thread execution has returned from the real SessionHandler;
-        // its newly owned native operation has not been polled by this task.
-        assert!(matches!(
-            receipt.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("workflows.json");
+        let original_catalog = b"{retired application catalog must remain untouched";
+        std::fs::write(&catalog, original_catalog)?;
+        let model = Arc::new(
+            echo_agent::testing::MockLlmClient::new()
+                .with_model_name("retired-workflow-control")
+                .with_response("must not execute a retired workflow"),
+        );
+        let agent = echo_agent::agent::AgentHandle::new(
+            echo_agent::agent::ReactAgentBuilder::new()
+                .model("retired-workflow-control")
+                .llm_client(model.clone())
+                .enable_tools()
+                .build()?,
+        );
+        fn execution_counts(
+            database: &echo_agent::sqlite::SqliteDatabase,
+        ) -> echo_agent::error::Result<(i64, i64)> {
+            database.read_blocking(None, |connection| {
+                let runs = connection
+                    .query_row("SELECT COUNT(*) FROM echo_agent_task_run", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+                let tools = connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM echo_agent_tool_execution",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+                Ok((runs, tools))
+            })
+        }
+        let fixture = WeixinEffectFixture::with_agent(directory, agent, false).await?;
+        let before = execution_counts(&fixture.state.storage.business_database)?;
+        let run = "/workflow run retired-router {\"original_input\":true}";
+        for (command, provider_id) in [
+            ("/workflow", "retired-workflow"),
+            ("/workflow list", "retired-workflow-list"),
+            (
+                "/workflow create route @missing-definition.yaml",
+                "retired-workflow-create",
+            ),
+            ("/workflow show retired-router", "retired-workflow-show"),
+            ("/workflow delete retired-router", "retired-workflow-delete"),
+            (run, "owned-workflow"),
+        ] {
+            assert_eq!(
+                fixture.control(command, provider_id).await?,
+                Some(ChannelIngressDisposition::TerminalRejected)
+            );
+            assert_eq!(
+                fixture.control(command, provider_id).await?,
+                Some(ChannelIngressDisposition::TerminalRejected)
+            );
+            assert!(
+                !fixture
+                    .coordinator
+                    .has_pending_service_work()
+                    .map_err(anyhow::Error::msg)?
+            );
+        }
+        assert_eq!(model.call_count(), 0);
+        assert_eq!(
+            execution_counts(&fixture.state.storage.business_database)?,
+            before
+        );
+        assert_eq!(std::fs::read(&catalog)?, original_catalog);
+        let reopened = fixture.reopen().await?;
+        assert_eq!(
+            reopened.control(run, "owned-workflow").await?,
+            Some(ChannelIngressDisposition::TerminalRejected)
+        );
         assert!(
-            fixture
+            !reopened
                 .coordinator
                 .has_pending_service_work()
                 .map_err(anyhow::Error::msg)?
         );
         assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), receipt).await??,
-            ChannelIngressDisposition::ControlHandled
+            execution_counts(&reopened.state.storage.business_database)?,
+            before
         );
-        assert_eq!(
-            fixture.control(&command, "owned-workflow").await?,
-            Some(ChannelIngressDisposition::ControlHandled)
-        );
-        fixture.close().await?;
+        assert_eq!(std::fs::read(&catalog)?, original_catalog);
+        reopened.close().await?;
         Ok(())
     }
 
@@ -10262,7 +10425,10 @@ mod tests {
     #[tokio::test]
     async fn real_session_management_rejections_and_original_owner_refusal_never_complete()
     -> anyhow::Result<()> {
-        use echo_agent::channels::ChannelIngressDisposition;
+        use echo_agent::channels::{
+            ChannelIngressDisposition, ChatType, InboundMessage, MessageHandler,
+            channel_ingress_receipt,
+        };
         let fixture = WeixinEffectFixture::new().await?;
         for (text, id) in [
             ("/analysis invalid", "management-invalid"),
@@ -10306,6 +10472,15 @@ mod tests {
                 })
             })
             .await;
+        // The captured SQL Trace owner is reinstalled during normal Agent
+        // configuration. Refuse through the original foreground admission,
+        // rather than pretending the mutable Agent cache is that authority.
+        let trace_owner = fixture.foreground.begin_scoped(
+            fixture.runtime.execution_scope().workspace_id(),
+            crate::foreground_turn::ForegroundTurnSurface::Gui,
+            &fixture.conversation,
+            "original-trace-owner-busy",
+        )?;
         assert!(
             fixture
                 .control("/trace original-run", "trace-store-unavailable")
@@ -10317,6 +10492,35 @@ mod tests {
                 .control("/trace original-run", "trace-store-unavailable")
                 .await?
                 .is_none()
+        );
+        assert!(!trace_owner.cancellation_token().is_cancelled());
+        trace_owner
+            .settle_after_observers(crate::chat_driver::TurnOutcome::Completed)
+            .await?;
+        // The same provider identity may retry after proven no admission.
+        // Its missing run is rejected by the actual restored SQL Trace store.
+        assert_eq!(
+            fixture
+                .control("/trace original-run", "trace-store-unavailable")
+                .await?,
+            Some(ChannelIngressDisposition::TerminalRejected)
+        );
+        assert_eq!(
+            fixture
+                .control("/trace original-run", "trace-store-unavailable")
+                .await?,
+            Some(ChannelIngressDisposition::TerminalRejected)
+        );
+        let expected_trace_store = fixture.runtime.trace_store();
+        let installed_trace_store = fixture
+            .runtime
+            .primary_agent()
+            .read(|agent| agent.run_store.clone())
+            .await;
+        assert!(
+            installed_trace_store
+                .as_ref()
+                .is_some_and(|store| Arc::ptr_eq(store, &expected_trace_store))
         );
         // The real supervisor refuses before publishing a run. No Python/R
         // process or synthetic command executor is introduced by this fixture.
@@ -10333,31 +10537,65 @@ mod tests {
                 .await?
                 .is_none()
         );
-        // Original ProductData I/O admission refuses before the closure runs.
+        let sources_before =
+            crate::research::list_sources(fixture.runtime.execution_scope().root(), None, None)?;
+        let history_before = fixture.state.storage.chat_events.replay(
+            fixture.runtime.execution_scope().workspace_id(),
+            Some(&fixture.conversation),
+            "papers-io-closed",
+            0,
+        )?;
+        // Current scope discovery uses the same original I/O owner and can
+        // refuse before a command effect is admitted. Observe both that Err
+        // and the original unpublished receipt; neither is a completion.
         fixture
             .state
             .session
             .product_data_io
             .begin_shutdown()
             .map_err(anyhow::Error::msg)?;
-        assert!(
-            fixture
-                .control(
-                    "/papers add-source refused before write",
-                    "papers-io-closed"
+        for _ in 0..2 {
+            let (publisher, receipt) = channel_ingress_receipt();
+            let admitted = fixture
+                ._sessions
+                .admit_with_ingress(
+                    InboundMessage::new(
+                        "weixin",
+                        &fixture.target,
+                        &fixture.target,
+                        ChatType::Direct,
+                        "/papers add-source refused before write",
+                        "papers-io-closed",
+                    ),
+                    echo_agent::agent::CancellationToken::new(),
+                    publisher,
                 )
+                .await;
+            assert!(admitted.is_err());
+            let completion = tokio::time::timeout(std::time::Duration::from_secs(2), receipt)
                 .await?
-                .is_none()
-        );
-        assert!(
-            fixture
-                .control(
-                    "/papers add-source refused before write",
-                    "papers-io-closed"
-                )
-                .await?
-                .is_none()
-        );
+                .ok();
+            assert!(completion.is_none());
+            let history_after = fixture.state.storage.chat_events.replay(
+                fixture.runtime.execution_scope().workspace_id(),
+                Some(&fixture.conversation),
+                "papers-io-closed",
+                0,
+            )?;
+            assert_eq!(history_after.latest_cursor, history_before.latest_cursor);
+            assert_eq!(
+                serde_json::to_value(history_after.events)?,
+                serde_json::to_value(&history_before.events)?
+            );
+            assert_eq!(
+                serde_json::to_value(crate::research::list_sources(
+                    fixture.runtime.execution_scope().root(),
+                    None,
+                    None,
+                )?)?,
+                serde_json::to_value(&sources_before)?
+            );
+        }
         let fixture = fixture.reopen().await?;
         assert_eq!(
             fixture
@@ -10541,6 +10779,87 @@ mod tests {
     }
 
     #[cfg(feature = "channels")]
+    async fn channel_model_start_diagnostics(
+        runtime: &crate::state::ScopedChatRuntime,
+        coordinator: &super::ChannelSessionCoordinator,
+        conversation: &str,
+    ) -> String {
+        let address =
+            super::channel_input_address(runtime.execution_scope().workspace_id(), conversation);
+        let frontier = runtime.conversation_inputs().list(&address).await;
+        let bindings =
+            runtime
+                .chat_events()
+                .channel_input_bindings()
+                .await
+                .map(|(items, complete)| {
+                    (
+                        items
+                            .into_iter()
+                            .filter(|item| item.receipt.identity.address == address)
+                            .collect::<Vec<_>>(),
+                        complete,
+                    )
+                });
+        let mut turns = std::collections::BTreeSet::from([conversation.to_owned()]);
+        if let Ok((items, _)) = &bindings {
+            for item in items
+                .iter()
+                .filter(|item| item.receipt.identity.address == address)
+            {
+                turns.insert(item.receipt.identity.input_id.clone());
+                if let Some(turn) = &item.receipt.turn_id {
+                    turns.insert(turn.clone());
+                }
+                if let Some(target) = &item.task_target {
+                    turns.insert(target.turn_id.clone());
+                }
+            }
+        }
+        let runs = runtime.task_runtime().map(|store| {
+            store.list_runs_for_conversation(conversation).map(|runs| {
+                runs.into_iter()
+                    .map(|run| {
+                        turns.insert(run.root_message_id.clone());
+                        let current = store.get_run_state(&run.run_id);
+                        let events = store.list_events(&run.run_id, 0);
+                        format!(
+                            "run_id={}; current={current:?}; events={events:?}",
+                            run.run_id
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
+        let journal = turns
+            .into_iter()
+            .map(|turn| {
+                let replay = runtime.chat_events().replay(
+                    &address.workspace_id,
+                    Some(conversation),
+                    &turn,
+                    0,
+                );
+                format!("turn={turn}; replay={replay:?}")
+            })
+            .collect::<Vec<_>>();
+        let failures = coordinator
+            .input_pump_tasks
+            .lock()
+            .map(|tasks| tasks.joined_failures.clone())
+            .map_err(|error| error.to_string());
+        let pump_failures = failures.and_then(|failures| {
+            failures
+                .lock()
+                .map(|failures| failures.clone())
+                .map_err(|error| error.to_string())
+        });
+        format!(
+            "frontier={frontier:?}; current_bindings={bindings:?}; runs={runs:?}; journal={journal:?}; pump_joined_failures={pump_failures:?}"
+        )
+    }
+
+    #[cfg(feature = "channels")]
     #[tokio::test]
     async fn saved_binding_reopens_into_real_session_and_stale_generation_starts_no_model()
     -> anyhow::Result<()> {
@@ -10562,15 +10881,27 @@ mod tests {
             let conversation =
                 super::AppChannelMessageHandler::conversation_id("weixin", &target, &target);
             let address = super::channel_input_address("global", &conversation);
+            let provider_identity = serde_json::to_string(&(
+                "weixin",
+                "account",
+                "generation",
+                "peer",
+                "saved-provider",
+            ))?;
             let input_id = crate::conversation_input::stable_scoped_input_id(
                 &address,
                 crate::conversation_input::ConversationInputSource::Channel,
-                "saved-provider",
+                &provider_identity,
             )?;
-            let original_identity = {
-                let log = Arc::new(crate::chat_event_log::ChatEventLog::open(
-                    temporary.path().join("events"),
-                    Default::default(),
+            let (original_database_id, original_identity) = {
+                // Persist DATA in the same global database the normal AppState
+                // reopens; this block drops the original live journal owner.
+                let database = crate::state::sqlite::open_global_database_in(
+                    temporary.path().join("sqlite-runtime"),
+                )?;
+                let database_id = database.database_id().to_owned();
+                let log = Arc::new(crate::chat_event_log::ChatEventLog::from_database(
+                    database,
                 )?);
                 let payload = ConversationInputPayload::new_for_channel(
                     &address,
@@ -10589,17 +10920,22 @@ mod tests {
                         execution: ChannelExecutionIntent::Chat,
                     },
                 )?;
-                log.submit_conversation_input(address.clone(), input_id, payload)
+                let identity = log
+                    .submit_conversation_input(address.clone(), input_id, payload)
                     .await?
-                    .identity
+                    .identity;
+                (database_id, identity)
             };
             // Reopen the real App journal with fresh runtime/session ownership.
             // Only LLM output is held; the original submit/claim/pool path runs.
             let llm = Arc::new(ChannelCancellationBarrierLlmClient::new());
+            let (conversations, runtime_state) = super::test_channel_stores(temporary.path())?;
             let primary = echo_agent::agent::AgentHandle::new(
                 echo_agent::agent::ReactAgentBuilder::new()
                     .model("channel-cancellation-barrier")
                     .llm_client(llm.clone())
+                    .conversation_store(conversations.clone())
+                    .state_store(runtime_state.clone())
                     .build()?,
             );
             let pool = Arc::new(
@@ -10611,8 +10947,8 @@ mod tests {
                 primary,
                 None,
                 Arc::new(crate::hitl::HitlDispatcher::new()),
-                None,
-                None,
+                Some(conversations),
+                Some(runtime_state),
                 Default::default(),
                 Arc::new(crate::mcp_config_runtime::McpConfigRuntime::from_snapshot(
                     temporary.path().join("mcp.json"),
@@ -10622,12 +10958,7 @@ mod tests {
             )?;
             let resource_scope =
                 crate::runtime::ApplicationLifecycleRetention::resource_scope_for_test();
-            state.tasks.runtime = Some(Arc::new(
-                crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace(
-                    temporary.path().join("tasks"),
-                    "global",
-                )?,
-            ));
+            // Keep the original AppState SQLite TaskRuntime paired with its conversation owner.
             state.workspace.global_execution_root = temporary.path().join("product-data");
             std::fs::create_dir_all(&state.workspace.global_execution_root)?;
             state
@@ -10646,12 +10977,25 @@ mod tests {
                 .foreground_turns
                 .bind_lifecycle_retention(&resource_scope);
             state.set_pool(pool);
-            state.storage.chat_events = Arc::new(crate::chat_event_log::ChatEventLog::open(
-                temporary.path().join("events"),
-                Default::default(),
-            )?);
+            assert_eq!(
+                state.storage.business_database.database_id(),
+                original_database_id
+            );
             let state = Arc::new(state);
             let runtime = state.current_control_runtime().await?;
+            assert!(
+                runtime
+                    .chat_events()
+                    .sqlite_database()?
+                    .same_owner(&runtime.business_database())
+            );
+            assert!(
+                runtime
+                    .task_runtime()
+                    .and_then(|store| store.sqlite_database())
+                    .is_some_and(|database| database.same_owner(&runtime.business_database()))
+            );
+            let diagnostic_runtime = runtime.clone();
             let protocol_store = Arc::new(echo_agent::memory::InMemoryStore::new());
             seed_absent_weixin_context(protocol_store.as_ref(), "generation", "saved-provider")
                 .await?;
@@ -10700,6 +11044,18 @@ mod tests {
                 "saved original input",
                 "saved-provider",
             );
+            let original_before = state
+                .storage
+                .chat_events
+                .channel_input_by_id(&address, &original_identity.input_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("original saved current input missing"))?;
+            let history_before = state.storage.chat_events.replay(
+                &address.workspace_id,
+                Some(&address.conversation_id),
+                &original_identity.input_id,
+                0,
+            )?;
             let (receipt, observed) = channel_ingress_receipt();
             let admitted = sessions
                 .admit_with_ingress(message.clone(), service.child_token(), receipt)
@@ -10707,7 +11063,29 @@ mod tests {
             if should_start {
                 admitted?;
                 assert_eq!(observed.await?, ChannelIngressDisposition::DurableInput);
-                tokio::time::timeout(std::time::Duration::from_secs(5), llm.wait_started()).await?;
+                if let Err(error) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), llm.wait_started())
+                        .await
+                {
+                    let diagnostic = channel_model_start_diagnostics(
+                        &diagnostic_runtime,
+                        coordinator.as_ref(),
+                        &conversation,
+                    )
+                    .await;
+                    service.cancel();
+                    let original_close = sessions.close().await;
+                    let original_admission = coordinator.begin_input_pump_shutdown();
+                    let original_settlement = coordinator
+                        .observe_input_pump_settlement()
+                        .await
+                        .map(|settled| settled.failures);
+                    return Err(anyhow::anyhow!(
+                        "saved binding original model-start deadline: {error}; {diagnostic}; routing={}; main={}; original_close={original_close:?}; original_admission={original_admission:?}; original_settlement={original_settlement:?}",
+                        llm.routing_calls.load(std::sync::atomic::Ordering::Acquire),
+                        llm.calls.load(std::sync::atomic::Ordering::Acquire)
+                    ));
+                }
                 let (again, observed_again) = channel_ingress_receipt();
                 sessions
                     .admit_with_ingress(message, service.child_token(), again)
@@ -10718,6 +11096,11 @@ mod tests {
                 );
                 let (inputs, complete) = state.storage.chat_events.channel_input_bindings().await?;
                 assert!(complete);
+                assert_eq!(
+                    inputs.len(),
+                    1,
+                    "saved provider must reuse its original DATA"
+                );
                 let original = inputs
                     .iter()
                     .find(|input| input.receipt.identity == original_identity)
@@ -10731,9 +11114,32 @@ mod tests {
                 let original = state
                     .storage
                     .chat_events
-                    .prove_unclaimed_channel_input(original_identity)
+                    .prove_unclaimed_channel_input(original_identity.clone())
                     .await?;
                 assert_eq!(original.receipt.attempt, None);
+                assert_eq!(
+                    serde_json::to_value(&original)?,
+                    serde_json::to_value(&original_before)?
+                );
+                let (inputs, complete) = state.storage.chat_events.channel_input_bindings().await?;
+                assert!(complete);
+                assert_eq!(
+                    inputs.len(),
+                    1,
+                    "stale binding must not create fresh global DATA"
+                );
+                assert_eq!(inputs[0].receipt.identity, original_identity);
+                let history_after = state.storage.chat_events.replay(
+                    &address.workspace_id,
+                    Some(&address.conversation_id),
+                    &original_identity.input_id,
+                    0,
+                )?;
+                assert_eq!(history_after.latest_cursor, history_before.latest_cursor);
+                assert_eq!(
+                    serde_json::to_value(history_after.events)?,
+                    serde_json::to_value(history_before.events)?
+                );
             }
             service.cancel();
             sessions.close().await?;
@@ -10752,6 +11158,20 @@ mod tests {
     #[cfg(feature = "channels")]
     #[tokio::test]
     async fn real_session_twenty_four_steers_keep_phone_reply_admissible() -> anyhow::Result<()> {
+        run_real_session_steer_recovery_contract(false).await
+    }
+
+    #[cfg(feature = "channels")]
+    #[tokio::test]
+    async fn real_session_projection_owner_refusal_saves_original_claim_without_model()
+    -> anyhow::Result<()> {
+        run_real_session_steer_recovery_contract(true).await
+    }
+
+    #[cfg(feature = "channels")]
+    async fn run_real_session_steer_recovery_contract(
+        inject_foreign_projection_journal: bool,
+    ) -> anyhow::Result<()> {
         use echo_agent::channels::weixin::{
             WeixinChannel, WeixinConfig, WeixinCredentials, encode_target,
         };
@@ -10762,10 +11182,13 @@ mod tests {
         use echo_agent::human_loop::{HumanLoopProvider, HumanLoopRequest, HumanLoopResponse};
         let temporary = tempfile::tempdir()?;
         let llm = Arc::new(ChannelCancellationBarrierLlmClient::after_intent_router());
+        let (conversations, runtime_state) = super::test_channel_stores(temporary.path())?;
         let primary = echo_agent::agent::AgentHandle::new(
             echo_agent::agent::ReactAgentBuilder::new()
                 .model("channel-cancellation-barrier")
                 .llm_client(llm.clone())
+                .conversation_store(conversations.clone())
+                .state_store(runtime_state.clone())
                 .build()?,
         );
         let pool = Arc::new(
@@ -10776,8 +11199,8 @@ mod tests {
             primary,
             None,
             Arc::new(crate::hitl::HitlDispatcher::new()),
-            None,
-            None,
+            Some(conversations),
+            Some(runtime_state),
             Default::default(),
             Arc::new(crate::mcp_config_runtime::McpConfigRuntime::from_snapshot(
                 temporary.path().join("mcp.json"),
@@ -10787,12 +11210,7 @@ mod tests {
         )?;
         let resource_scope =
             crate::runtime::ApplicationLifecycleRetention::resource_scope_for_test();
-        state.tasks.runtime = Some(Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace(
-                temporary.path().join("tasks"),
-                "global",
-            )?,
-        ));
+        // Keep the original AppState SQLite TaskRuntime paired with its conversation owner.
         state.workspace.global_execution_root = temporary.path().join("product-data");
         std::fs::create_dir_all(&state.workspace.global_execution_root)?;
         state
@@ -10811,12 +11229,31 @@ mod tests {
             .foreground_turns
             .bind_lifecycle_retention(&resource_scope);
         state.set_pool(pool);
-        state.storage.chat_events = Arc::new(crate::chat_event_log::ChatEventLog::open(
-            temporary.path().join("chat-events"),
-            crate::chat_event_log::ChatEventRetention::default(),
-        )?);
+        if inject_foreign_projection_journal {
+            // Explicit negative control: the normal state is complete, but its
+            // journal is deliberately replaced by another real task-owned DB.
+            // The original production projection-owner check must refuse it.
+            let foreign = crate::state::sqlite::open_global_database_in(
+                temporary.path().join("projection-refusal-journal"),
+            )?;
+            state.storage.chat_events =
+                Arc::new(crate::chat_event_log::ChatEventLog::from_database(foreign)?);
+        }
         let state = Arc::new(state);
         let runtime = state.current_control_runtime().await?;
+        assert_eq!(
+            runtime
+                .chat_events()
+                .sqlite_database()?
+                .same_owner(&runtime.business_database()),
+            !inject_foreign_projection_journal,
+        );
+        assert!(
+            runtime
+                .task_runtime()
+                .and_then(|store| store.sqlite_database())
+                .is_some_and(|database| database.same_owner(&runtime.business_database()))
+        );
         let bound = runtime.clone();
         let protocol_store = Arc::new(echo_agent::memory::InMemoryStore::new());
         let channel = WeixinChannel::new(WeixinConfig {
@@ -10867,32 +11304,191 @@ mod tests {
         let target = encode_target("account", "peer")?;
         seed_absent_weixin_context(protocol_store.as_ref(), "generation", "root-input").await?;
         let (publisher, receipt) = channel_ingress_receipt();
-        sessions
-            .admit_with_ingress(
-                InboundMessage::new(
-                    "weixin",
-                    &target,
-                    &target,
-                    ChatType::Direct,
-                    "begin original root",
-                    "root-input",
-                ),
-                echo_agent::agent::CancellationToken::new(),
-                publisher,
-            )
-            .await?;
-        assert_eq!(receipt.await?, ChannelIngressDisposition::DurableInput);
+        let ingress = async {
+            sessions
+                .admit_with_ingress(
+                    InboundMessage::new(
+                        "weixin",
+                        &target,
+                        &target,
+                        ChatType::Direct,
+                        "begin original root",
+                        "root-input",
+                    ),
+                    echo_agent::agent::CancellationToken::new(),
+                    publisher,
+                )
+                .await?;
+            receipt.await.map_err(anyhow::Error::from)
+        };
+        if inject_foreign_projection_journal {
+            let conversation =
+                super::AppChannelMessageHandler::conversation_id("weixin", &target, &target);
+            let address = super::channel_input_address(
+                runtime.execution_scope().workspace_id(),
+                &conversation,
+            );
+            let provider_identity =
+                serde_json::to_string(&("weixin", "account", "generation", "peer", "root-input"))?;
+            let input_id = crate::conversation_input::stable_scoped_input_id(
+                &address,
+                crate::conversation_input::ConversationInputSource::Channel,
+                &provider_identity,
+            )?;
+            let deadline = tokio::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(5))
+                .ok_or_else(|| anyhow::anyhow!("original input observation deadline overflow"))?;
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            // Use the existing operation barrier after the actual claim. Its
+            // live cached attempt still owns the original observation Arc.
+            state.session.product_data_io.install_test_barrier(
+                "prepare channel user turn",
+                entered_tx,
+                release_rx,
+            );
+            let mut release_original = Some(release_tx);
+            let observed = async {
+                let disposition = tokio::time::timeout_at(deadline, ingress).await??;
+                anyhow::ensure!(disposition == ChannelIngressDisposition::DurableInput,
+                    "original negative-control input was not durably admitted: {disposition:?}");
+                tokio::time::timeout_at(deadline, entered_rx).await??;
+                let frontier = tokio::time::timeout_at(deadline, runtime.conversation_inputs().list(&address)).await??;
+                let live = frontier.items.iter().find(|item| item.receipt.identity.input_id == input_id)
+                    .ok_or_else(|| anyhow::anyhow!("original live claim is absent from captured runtime frontier"))?;
+                anyhow::ensure!(live.receipt.phase == crate::conversation_input::ConversationInputPhase::AttemptStarted,
+                    "original claim reached unexpected phase before preparation: {:?}", live.receipt.phase);
+                let attempt = live.active_attempt.clone()
+                    .ok_or_else(|| anyhow::anyhow!("captured live claim has no original active attempt observation"))?;
+                let original_input = tokio::time::timeout_at(deadline,
+                    runtime.chat_events().channel_input_by_id(&address, &input_id)).await??
+                    .ok_or_else(|| anyhow::anyhow!("public ingress did not persist the original negative-control input"))?;
+                release_original.take().ok_or_else(|| anyhow::anyhow!("original preparation barrier release was consumed"))?
+                    .send(()).map_err(|_| anyhow::anyhow!("original preparation producer stopped before release"))?;
+                let input = tokio::time::timeout_at(deadline, async {
+                    loop {
+                        if let Some(input) = runtime.chat_events().channel_input_by_id(&address, &input_id).await?
+                            && input.receipt.phase == crate::conversation_input::ConversationInputPhase::RecoveryRequired {
+                            break Ok::<_, crate::chat_event_log::ChatEventLogError>(input);
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }).await??;
+                Ok::<_, anyhow::Error>((original_input, attempt, input))
+            }.await;
+            // Every error before explicit release still lets the same producer
+            // continue, then closes its original SessionHandler and pump owner.
+            if let Some(release) = release_original.take() {
+                let _ = release.send(());
+            }
+            let diagnostic =
+                channel_model_start_diagnostics(&runtime, coordinator.as_ref(), &conversation)
+                    .await;
+            let original_close = sessions.close().await;
+            let original_admission = coordinator.begin_input_pump_shutdown();
+            let original_settlement = coordinator
+                .observe_input_pump_settlement()
+                .await
+                .map(|settled| settled.failures);
+            let (original_input, attempt, input) = observed.map_err(|error| anyhow::anyhow!(
+                "projection-owner refusal did not preserve the same live claim and RecoveryRequired within original deadline: {error}; {diagnostic}; original_close={original_close:?}; original_admission={original_admission:?}; original_settlement={original_settlement:?}"
+            ))?;
+            original_close?;
+            original_admission.map_err(anyhow::Error::msg)?;
+            let failures = original_settlement.map_err(anyhow::Error::msg)?;
+            assert!(
+                failures.is_empty(),
+                "original foreground recovery must not leave generic terminal debt: {failures:?}"
+            );
+            assert_eq!(input.receipt.identity.input_id, input_id);
+            assert_eq!(input.receipt.identity, original_input.receipt.identity);
+            assert_eq!(
+                serde_json::to_value(&input.payload)?,
+                serde_json::to_value(&original_input.payload)?
+            );
+            assert_eq!(input.receipt.attempt, Some(1));
+            assert!(
+                input.receipt.reason.as_deref().is_some_and(|reason| reason
+                    .contains("captured tool projection journal belongs to another database")),
+                "RecoveryRequired must retain the actual original owner refusal: {:?}",
+                input.receipt.reason
+            );
+            assert_eq!(
+                llm.routing_calls.load(std::sync::atomic::Ordering::Acquire),
+                0
+            );
+            assert_eq!(llm.calls.load(std::sync::atomic::Ordering::Acquire), 0);
+            assert!(
+                input.task_target.is_none(),
+                "the failure precedes TaskRun admission"
+            );
+            assert!(
+                runtime
+                    .task_runtime()
+                    .ok_or_else(|| anyhow::anyhow!("original TaskRuntime missing"))?
+                    .list_runs_for_conversation(&conversation)?
+                    .is_empty()
+            );
+            assert!(
+                input.active_attempt.is_none(),
+                "persistent projections do not reconstruct live attempt observations"
+            );
+            assert_eq!(attempt.identity, input.receipt.identity);
+            assert_eq!(Some(attempt.attempt), input.receipt.attempt);
+            assert_eq!(
+                Some(attempt.attempt_id.as_str()),
+                input.receipt.attempt_id.as_deref()
+            );
+            assert_eq!(
+                Some(attempt.turn_id.as_str()),
+                input.receipt.turn_id.as_deref()
+            );
+            assert_eq!(attempt.observation.mailbox_invocations(), 0);
+            let log = runtime.chat_events().replay(
+                &address.workspace_id,
+                Some(&conversation),
+                &attempt.turn_id,
+                0,
+            )?;
+            assert!(!log.events.iter().any(|event| matches!(&event.payload,
+                crate::chat_driver::ChatDriverEvent::InputLifecycle(fact)
+                    if matches!(fact.as_ref(),crate::conversation_input::ConversationInputFact::MailboxAccepted{attempt,..}
+                        if attempt.identity == input.receipt.identity))));
+            assert!(
+                foreground
+                    .snapshot_scoped(
+                        runtime.execution_scope().workspace_id(),
+                        crate::foreground_turn::ForegroundTurnSurface::Channel,
+                        &conversation
+                    )
+                    .is_none(),
+                "the original foreground lease must physically settle after refusing model admission"
+            );
+            return Ok(());
+        }
+        assert_eq!(ingress.await?, ChannelIngressDisposition::DurableInput);
         // The real original pump drives a real pooled AgentHandle. The only
         // substituted boundary is LLM output, held until its actual cancel token.
-        tokio::time::timeout(std::time::Duration::from_secs(5), llm.wait_started())
-            .await
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "24-steer main-stream start deadline: {error}; routing={}, main={}",
-                    llm.routing_calls.load(std::sync::atomic::Ordering::Acquire),
-                    llm.calls.load(std::sync::atomic::Ordering::Acquire)
-                )
-            })?;
+        if let Err(error) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), llm.wait_started()).await
+        {
+            let conversation =
+                super::AppChannelMessageHandler::conversation_id("weixin", &target, &target);
+            let diagnostic =
+                channel_model_start_diagnostics(&runtime, coordinator.as_ref(), &conversation)
+                    .await;
+            let original_close = sessions.close().await;
+            let original_admission = coordinator.begin_input_pump_shutdown();
+            let original_settlement = coordinator
+                .observe_input_pump_settlement()
+                .await
+                .map(|settled| settled.failures);
+            return Err(anyhow::anyhow!(
+                "24-steer main-stream start deadline: {error}; {diagnostic}; routing={}; main={}; original_close={original_close:?}; original_admission={original_admission:?}; original_settlement={original_settlement:?}",
+                llm.routing_calls.load(std::sync::atomic::Ordering::Acquire),
+                llm.calls.load(std::sync::atomic::Ordering::Acquire)
+            ));
+        }
         eprintln!(
             "CHANNEL24_PHASE:original-main-stream-started routing={} main={}",
             llm.routing_calls.load(std::sync::atomic::Ordering::Acquire),
@@ -11361,8 +11957,7 @@ mod tests {
                     crate::foreground_turn::ForegroundTurnControl::default(),
                     instance.clone(),
                     Arc::new(super::ChannelSessionCoordinator::new()),
-                )
-                .with_bound_control_runtime(original.clone());
+                );
                 *factory_captured
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()) = Some(handler);
@@ -11418,6 +12013,153 @@ mod tests {
             .build()
             .map(echo_agent::agent::AgentHandle::new)
             .map_err(|error| error.to_string())
+    }
+
+    #[cfg(feature = "channels")]
+    #[tokio::test]
+    async fn channel_pump_and_attachment_preparation_keep_the_captured_physical_owner()
+    -> anyhow::Result<()> {
+        use super::input_pump::ChannelInputPumpAdapter as _;
+        async fn state(root: &std::path::Path) -> anyhow::Result<Arc<crate::state::AppState>> {
+            let (conversations, runtime_state) = super::test_channel_stores(root)?;
+            let agent =
+                channel_test_agent(std::time::Duration::ZERO).map_err(anyhow::Error::msg)?;
+            agent
+                .write(|agent| {
+                    agent.set_conversation_store(conversations.clone());
+                    agent.set_state_store(runtime_state.clone());
+                })
+                .await;
+            let mut state = crate::state::AppState::from_shared(
+                agent,
+                None,
+                Arc::new(crate::hitl::HitlDispatcher::new()),
+                Some(conversations),
+                Some(runtime_state),
+                Default::default(),
+                Arc::new(crate::mcp_config_runtime::McpConfigRuntime::from_snapshot(
+                    root.join("mcp.json"),
+                    Default::default(),
+                )),
+                crate::product_data_io::ProductDataIoService::new(),
+            )?
+            .with_config_path(root.join("eko.yaml"));
+            state.workspace.global_execution_root = root.into();
+            Ok(Arc::new(state))
+        }
+        let root = tempfile::tempdir()?;
+        let source = state(&root.path().join("source")).await?;
+        let default = state(&root.path().join("default")).await?;
+        let captured = source.global_chat_runtime();
+        let current = default.global_chat_runtime();
+        assert_ne!(
+            captured
+                .sqlite_database()
+                .map_err(anyhow::Error::msg)?
+                .database_id(),
+            current
+                .sqlite_database()
+                .map_err(anyhow::Error::msg)?
+                .database_id()
+        );
+        let address = crate::conversation_input::ConversationInputAddress {
+            workspace_id: "global".into(),
+            conversation_id: "same-address".into(),
+        };
+        let original = captured
+            .conversation_inputs()
+            .submit(
+                address.clone(),
+                "original".into(),
+                "original source input".into(),
+                Vec::new(),
+            )
+            .await?;
+        let other = current
+            .conversation_inputs()
+            .submit(
+                address.clone(),
+                "other".into(),
+                "different default input".into(),
+                Vec::new(),
+            )
+            .await?;
+        let hitl =
+            Arc::new(super::ChannelHumanLoopProvider::new().with_journal(captured.chat_events()));
+        let adapter = super::ChannelInputPumpAdapter {
+            coordinator: std::sync::Weak::new(),
+            retirement: None,
+            weixin_identity: None,
+            session_instance: None,
+            reply_slot: None,
+            service_cancel: tokio_util::sync::CancellationToken::new(),
+            weixin_delivery: None,
+            bound_control_runtime: Some(captured.clone()),
+            active_turns: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            surface_id: super::ChannelSurfaceIdentity {
+                channel_id: "qq".into(),
+                chat_id: "peer".into(),
+                sender_id: "peer".into(),
+            },
+            app_state: default.clone(),
+            foreground_turns: Default::default(),
+            address: address.clone(),
+            agent_conversation_id: "agent".into(),
+            cache_id: "cache".into(),
+            hitl: hitl.clone(),
+            gui_hitl_factory: None,
+        };
+        default.set_workspace_transition_for_test(true);
+        assert!(default.current_control_runtime().await.is_err());
+        assert_eq!(
+            adapter
+                .peek_next_identity()
+                .await
+                .map_err(anyhow::Error::msg)?,
+            Some(original.identity.clone())
+        );
+        assert_ne!(original.identity, other.identity);
+        let attachment = crate::types::AttachmentData {
+            name: "captured.txt".into(),
+            mime_type: "text/plain".into(),
+            data: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"captured bytes",
+            ),
+            size: 14,
+            source: crate::types::AttachmentSource::Channel,
+        };
+        let flow = default
+            .session
+            .product_data_io
+            .begin_owned_flow("captured IM fixture")?;
+        let prepared = super::prepare_channel_turn(
+            super::ChannelTurnPreparation {
+                attachments: vec![attachment],
+                uploads_dir: captured.uploads_dir(),
+                user_input_spill_dir: captured.user_input_spill_dir(),
+                text: "source attachment".into(),
+                conversation_id: address.conversation_id,
+                turn_id: "turn".into(),
+                runtime_authored: false,
+                workspace_io_receipt: captured.workspace_io_receipt(),
+            },
+            &flow,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        flow.settle(None);
+        assert!(!prepared.resources.is_empty());
+        assert!(
+            prepared
+                .resources
+                .iter()
+                .all(|resource| resource.path.starts_with(captured.user_input_spill_dir()))
+        );
+        assert!(!current.uploads_dir().exists());
+        assert!(!current.user_input_spill_dir().exists());
+        default.set_workspace_transition_for_test(false);
+        Ok(())
     }
 
     #[cfg(feature = "channels")]
@@ -11560,7 +12302,7 @@ mod tests {
 
     #[cfg(feature = "channels")]
     #[test]
-    fn resume_dispatch_separates_planned_and_continuation_authorities() -> Result<(), String> {
+    fn resume_dispatch_keeps_one_original_conversation_authority() -> Result<(), String> {
         use crate::tasks::task_runtime::{RunTurnOrigin, TaskRunResumeIdentity};
 
         let identity = TaskRunResumeIdentity {
@@ -11576,14 +12318,10 @@ mod tests {
                 crate::tasks::task_runtime::TaskRunExecutionProfile::conversation_turn(),
             project_binding: None,
         };
-        assert!(matches!(
-            super::channel_resume_dispatch(identity.clone(), false, "surface-turn"),
-            super::ChannelResumeDispatch::Planned(ref planned) if planned == &identity
-        ));
-        let continuation = super::channel_resume_dispatch(identity.clone(), true, "surface-turn");
-        let super::ChannelResumeDispatch::Continuation(binding) = continuation else {
-            return Err("continuation-enabled resume selected planned execution".to_string());
-        };
+        let binding = super::channel_resume_dispatch(identity.clone(), true, "surface-turn");
+        let without_auto_continue =
+            super::channel_resume_dispatch(identity.clone(), false, "surface-turn");
+        assert_eq!(binding, without_auto_continue);
         assert_eq!(binding.run_id.as_deref(), Some("run-a"));
         assert_eq!(binding.turn_id, "surface-turn");
         assert_eq!(binding.root_message_id, "root-a");
@@ -11654,7 +12392,7 @@ mod tests {
             (other_product_id, other_runtime_id),
         ] {
             let mut checkpoint = AgentCheckpoint::new(runtime_id);
-            checkpoint.messages_json = AgentCheckpoint::serialize_payload(Vec::new(), None)
+            checkpoint.payload = AgentCheckpoint::prepare_payload(Vec::new(), None)
                 .map_err(|error| error.to_string())?;
             runtime_state
                 .save_checkpoint_for_scope(scope_id, &checkpoint)
@@ -12205,6 +12943,7 @@ mod tests {
     fn task_dispatcher_does_not_intercept_pinned_foreground_controls() {
         assert!(super::is_task_run_control_command("/task-resume"));
         assert!(super::is_task_run_control_command("/subagent-message"));
+        assert!(super::is_task_run_control_command("/subagent-wait"));
         assert!(!super::is_task_run_control_command("/stop"));
         assert!(!super::is_task_run_control_command("/reset"));
         assert!(!super::is_task_run_control_command("/steer"));
@@ -12334,8 +13073,8 @@ mod tests {
 
     #[cfg(feature = "channels")]
     #[tokio::test]
-    async fn planned_resume_settlement_waits_for_live_steer_terminal_projection()
-    -> Result<(), String> {
+    async fn run_resume_settlement_waits_for_live_steer_terminal_projection() -> Result<(), String>
+    {
         use crate::foreground_turn::{
             ForegroundTerminalProjector, ForegroundTurnControl, ForegroundTurnSurface,
         };
@@ -12878,7 +13617,8 @@ mod tests {
                 calls: std::sync::atomic::AtomicUsize::new(0),
                 second_available,
             });
-            let factory: crate::hitl::ChannelGuiHitlFactory = Arc::new(move |_, _| Ok(gui.clone()));
+            let factory: crate::hitl::ChannelGuiHitlFactory =
+                Arc::new(move |_, _, _| Ok(gui.clone()));
             let entry = Arc::new(ChannelHumanLoopEntry::new(
                 hitl.clone(),
                 Arc::new(std::sync::Mutex::new(Some(factory))),
@@ -13787,7 +14527,7 @@ mod tests {
             agent_conversation_id: "agent-conversation-observed".to_string(),
             cache_id: "observed-cache".to_string(),
             hitl: Arc::new(super::ChannelHumanLoopProvider::new()),
-            human_loop_provider: Arc::new(super::ChannelHumanLoopProvider::new()),
+            gui_hitl_factory: None,
         });
         let (_driver_tx, driver_rx) = tokio::sync::mpsc::channel(1);
         let (_prompt_tx, prompt_rx) = tokio::sync::broadcast::channel::<String>(1);
@@ -14267,11 +15007,10 @@ mod tests {
                 Some("channel-conversation"),
                 &submitted.identity.input_id,
                 ChatDriverEvent::Execution(Box::new(
-                    ExecEvent::subagent_attempt(
+                    ExecEvent::invocation(
                         "channel-workspace",
                         "channel-conversation",
                         "",
-                        None,
                         "background-execution",
                         RuntimeEventKind::Started,
                         serde_json::json!({"task": "background review"}),
@@ -14333,7 +15072,7 @@ mod tests {
                     }
                     ChannelRenderEvent::Driver(ChatDriverEvent::Execution(event)) => {
                         saw_background_execution =
-                            event.subagent_run_id.as_deref() == Some("background-execution");
+                            event.execution_id.as_deref() == Some("background-execution");
                     }
                     _ => {}
                 }
@@ -14351,7 +15090,7 @@ mod tests {
                 )
                 .map_err(|error| error.to_string())?;
             assert!(original.events.iter().any(|event| matches!(&event.payload,
-                ChatDriverEvent::Execution(event) if event.subagent_run_id.as_deref() == Some("background-execution"))),
+                ChatDriverEvent::Execution(event) if event.execution_id.as_deref() == Some("background-execution"))),
                 "filtering the IM projection lost the original execution fact");
             assert_eq!(
                 completed_phases,
@@ -14542,7 +15281,9 @@ mod tests {
             let turn = prepare_channel_turn(
                 ChannelTurnPreparation {
                     attachments: vec![channel_attachment_data(0, &attachment)],
-                    execution_root: workspace.clone(),
+                    uploads_dir: crate::workspace::layout::WorkspaceLayout::uploads(&workspace),
+                    user_input_spill_dir:
+                        crate::workspace::layout::WorkspaceLayout::user_input_artifacts(&workspace),
                     text: "inspect the attachment".to_string(),
                     conversation_id: "conversation-a".to_string(),
                     turn_id: "turn-a".to_string(),
@@ -14562,12 +15303,12 @@ mod tests {
             assert!(
                 resource.path.starts_with(
                     workspace
-                        .join(".eclip/artifacts/user-input")
+                        .join(".echo/artifacts/user-input")
                         .join("conversation-a")
                         .join("turn-a")
                 )
             );
-            let uploads = workspace.join(".eclip/uploads");
+            let uploads = workspace.join(".echo/uploads");
             let staging_is_empty = match std::fs::read_dir(&uploads) {
                 Ok(mut entries) => entries.next().is_none(),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -14589,9 +15330,9 @@ mod tests {
             let (staged_b1, scoped_b1) =
                 prepare_scoped_attachment(&workspace_b, "conversation-a", "turn-1")?;
 
-            assert!(staged_a1.starts_with(workspace_a.join(".eclip/uploads")));
-            assert!(staged_a2.starts_with(workspace_a.join(".eclip/uploads")));
-            assert!(staged_b1.starts_with(workspace_b.join(".eclip/uploads")));
+            assert!(staged_a1.starts_with(workspace_a.join(".echo/uploads")));
+            assert!(staged_a2.starts_with(workspace_a.join(".echo/uploads")));
+            assert!(staged_b1.starts_with(workspace_b.join(".echo/uploads")));
             assert!(!staged_a1.exists(), "prepared turn retires staging file");
             assert!(!staged_a2.exists(), "prepared turn retires staging file");
             assert!(!staged_b1.exists(), "prepared turn retires staging file");
@@ -14634,15 +15375,21 @@ mod tests {
             let a1 = prepare(&workspace_a, "conversation-a")?;
             let a2 = prepare(&workspace_a, "conversation-b")?;
             let b1 = prepare(&workspace_b, "conversation-a")?;
-            assert!(a1.starts_with(
-                workspace_a.join(".eclip/artifacts/user-input/conversation-a/turn-1")
-            ));
-            assert!(a2.starts_with(
-                workspace_a.join(".eclip/artifacts/user-input/conversation-b/turn-1")
-            ));
-            assert!(b1.starts_with(
-                workspace_b.join(".eclip/artifacts/user-input/conversation-a/turn-1")
-            ));
+            assert!(
+                a1.starts_with(
+                    workspace_a.join(".echo/artifacts/user-input/conversation-a/turn-1")
+                )
+            );
+            assert!(
+                a2.starts_with(
+                    workspace_a.join(".echo/artifacts/user-input/conversation-b/turn-1")
+                )
+            );
+            assert!(
+                b1.starts_with(
+                    workspace_b.join(".echo/artifacts/user-input/conversation-a/turn-1")
+                )
+            );
             assert_ne!(a1, a2);
             assert_ne!(a1, b1);
             Ok(())
@@ -14738,6 +15485,7 @@ mod tests {
                 kind,
                 agent: "echo-assistant".to_string(),
                 summary: ToolExecutionSummary {
+                    database_id: "fixture-database".into(),
                     id: format!("tool-{call_id}"),
                     call_id: call_id.to_string(),
                     owner: ToolExecutionOwner::Chat {
@@ -15300,6 +16048,7 @@ mod tests {
                 rewrites: Vec::new(),
             };
             let subagent_summary = |status| ToolExecutionSummary {
+                database_id: "fixture-database".into(),
                 id: "tool-subagent-shared".to_string(),
                 call_id: "shared-call".to_string(),
                 owner: ToolExecutionOwner::Subagent {
@@ -15341,11 +16090,10 @@ mod tests {
                 ),
                 Ok(ChannelRenderEvent::Driver(
                     crate::chat_driver::ChatDriverEvent::Execution(Box::new(
-                        ExecEvent::subagent(
+                        ExecEvent::invocation(
                             "workspace-a",
                             "conversation-a",
                             "run-1",
-                            "task-1",
                             "subagent-1",
                             RuntimeEventKind::ToolStarted,
                             serde_json::json!({
@@ -15369,11 +16117,10 @@ mod tests {
                 ),
                 Ok(ChannelRenderEvent::Driver(
                     crate::chat_driver::ChatDriverEvent::Execution(Box::new(
-                        ExecEvent::subagent(
+                        ExecEvent::invocation(
                             "workspace-a",
                             "conversation-a",
                             "run-1",
-                            "task-1",
                             "subagent-1",
                             RuntimeEventKind::ToolOutput,
                             serde_json::json!({
@@ -15410,11 +16157,10 @@ mod tests {
                 )),
                 Ok(ChannelRenderEvent::Driver(
                     crate::chat_driver::ChatDriverEvent::Execution(Box::new(
-                        ExecEvent::subagent(
+                        ExecEvent::invocation(
                             "workspace-a",
                             "conversation-a",
                             "run-1",
-                            "task-1",
                             "subagent-1",
                             RuntimeEventKind::ToolCompleted,
                             serde_json::json!({
@@ -15921,6 +16667,7 @@ mod tests {
                 "call-0",
             );
             let subagent_summary = ToolExecutionSummary {
+                database_id: "fixture-database".into(),
                 id: "tool-subagent-collision".to_string(),
                 call_id: "call-0".to_string(),
                 owner: ToolExecutionOwner::Subagent {
@@ -15979,6 +16726,7 @@ mod tests {
             );
 
             let independent = ToolExecutionSummary {
+                database_id: original_summary.database_id.clone(),
                 id: "independent-canonical-id".to_string(),
                 call_id: "independent".to_string(),
                 detail_ref: "chat/message-1/independent".to_string(),

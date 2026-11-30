@@ -23,6 +23,7 @@ pub struct HitlRequestScope {
     pub root_turn_id: Option<String>,
     pub turn_id: Option<String>,
     pub run_id: Option<String>,
+    /// Selection request context only. This never refers to a PlanTask/FK/claim.
     pub task_id: Option<String>,
     pub channel_id: Option<String>,
     pub channel_conversation_id: Option<String>,
@@ -36,6 +37,9 @@ impl HitlRequestScope {
         observer: &crate::foreground_turn::WeakForegroundTurnControl,
         surface: crate::foreground_turn::ForegroundTurnSurface,
     ) -> Result<Self, echo_agent::error::ReactError> {
+        if let Some(scope) = super::delegated::override_scope(self)? {
+            return Ok(scope);
+        }
         let control = observer.upgrade().ok_or_else(|| {
             echo_agent::error::ReactError::Other(
                 "HITL original foreground owner is unavailable".to_string(),
@@ -171,25 +175,38 @@ impl PairedHumanLoopRequest {
     }
 }
 
+pub(crate) fn effective_request_timeout(
+    timeout: Option<std::time::Duration>,
+) -> std::time::Duration {
+    timeout
+        .unwrap_or(std::time::Duration::from_secs(300))
+        .min(std::time::Duration::from_secs(300))
+}
+
 /// Call once inside each actual request future, or once before dispatcher
 /// cloning. The paired entry never generates or repairs a response target.
 pub fn pair_request(
     mut request: HumanLoopRequest,
     mut scope: HitlRequestScope,
 ) -> Result<PairedHumanLoopRequest, echo_agent::error::ReactError> {
+    let delegated = super::delegated::override_scope(&scope)?;
+    if let Some(delegated) = delegated {
+        scope = delegated;
+    }
+    if scope.task_id.is_some() && request.task_id.is_some() && scope.task_id != request.task_id {
+        return Err(echo_agent::error::ReactError::Other(
+            "HITL selection context differs from its original request".into(),
+        ));
+    }
+    if scope.task_id.is_none() {
+        scope.task_id = request.task_id.clone();
+    }
     let request_id = request
         .request_id
         .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
         .clone();
-    if scope.task_id.is_none() {
-        scope.task_id = request.task_id.clone();
-    }
     let paired = PairedHumanLoopRequest {
-        deadline: tokio::time::Instant::now()
-            + request
-                .timeout
-                .unwrap_or(std::time::Duration::from_secs(300))
-                .min(std::time::Duration::from_secs(300)),
+        deadline: tokio::time::Instant::now() + effective_request_timeout(request.timeout),
         identity: HitlRequestIdentity {
             request_id,
             response_target: uuid::Uuid::new_v4().to_string(),
@@ -234,6 +251,22 @@ pub trait PairedHumanLoopProvider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_context_survives_pairing_without_becoming_a_graph_identity()
+    -> Result<(), echo_agent::error::ReactError> {
+        let mut request = HumanLoopRequest::input("保留实际Selection上下文");
+        request.task_id = Some("original-selection-context".into());
+        let paired = pair_request(request.clone(), HitlRequestScope::default())?;
+        assert_eq!(paired.request.task_id, request.task_id);
+        assert_eq!(paired.identity.scope.task_id, request.task_id);
+        let wrong = HitlRequestScope {
+            task_id: Some("another-context".into()),
+            ..Default::default()
+        };
+        assert!(pair_request(request, wrong).is_err());
+        Ok(())
+    }
 
     #[test]
     fn a_reused_request_id_gets_a_new_target_without_changing_request_context()

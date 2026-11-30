@@ -143,7 +143,18 @@ pub struct ScopedChatRuntime {
     _lifetime: ScopedRuntimeLifetime,
     execution_scope: crate::workspace::WorkspaceExecutionScope,
     workspace_io_identity: crate::workspace::WorkspaceIoIdentity,
+    /// Original surface token, captured from the bound host's Workspace value.
+    /// Database and physical host generations retain their own identities.
+    workspace_generation: String,
     primary_agent: AgentHandle,
+    tool_executions: Arc<crate::tool_execution::ToolExecutionRepository>,
+    chat_events: Arc<crate::chat_event_log::ChatEventLog>,
+    business_database: echo_agent::sqlite::SqliteDatabase,
+    trace_store: Arc<dyn echo_agent::trace::RunStore>,
+    product_data_root: std::path::PathBuf,
+    artifact_config: echo_agent::tools::artifact::ToolOutputArtifactConfig,
+    verified_application_files:
+        Result<Option<Arc<dyn crate::application_backup::VerifiedApplicationFileResolver>>, String>,
     pool: Option<Arc<crate::agent_pool::AgentPool>>,
     task_runtime: Option<Arc<crate::tasks::task_runtime::TaskRuntimeStore>>,
     review_integration: Option<Arc<crate::evolution::ReviewIntegration>>,
@@ -162,6 +173,8 @@ pub struct ScopedChatRuntime {
 pub struct ScopedWorkspaceIoReceipt {
     _lifetime: Option<crate::workspace::runtime::WorkspaceIoLease>,
     identity: crate::workspace::WorkspaceIoIdentity,
+    verified_application_files:
+        Result<Option<Arc<dyn crate::application_backup::VerifiedApplicationFileResolver>>, String>,
 }
 
 impl ScopedWorkspaceIoReceipt {
@@ -175,6 +188,17 @@ impl ScopedWorkspaceIoReceipt {
 
     pub fn host_generation(&self) -> &str {
         self.identity.host_generation()
+    }
+
+    pub fn verified_application_file_resolver(
+        &self,
+    ) -> Result<Option<Arc<dyn crate::application_backup::VerifiedApplicationFileResolver>>, String>
+    {
+        self.verified_application_files.clone()
+    }
+
+    pub(crate) fn matches_tool_context(&self, context: &echo_agent::tools::ToolContext) -> bool {
+        WorkspaceIoInvocation::scoped_to_identity(context, &self.identity).is_some()
     }
 
     pub fn invocation(&self) -> WorkspaceIoInvocation {
@@ -192,6 +216,7 @@ impl ScopedWorkspaceIoReceipt {
         Self {
             _lifetime: None,
             identity: crate::workspace::WorkspaceIoIdentity::global(data_root),
+            verified_application_files: Ok(None),
         }
     }
 }
@@ -242,6 +267,10 @@ impl ScopedProjectResources {
         ScopedWorkspaceIoReceipt {
             _lifetime: Some(self.lifetime.clone()),
             identity: crate::workspace::WorkspaceIoIdentity::workspace(&self.workspace),
+            verified_application_files: Ok(self
+                .host
+                .resources()
+                .verified_application_file_resolver()),
         }
         .invocation()
         .resource_guards()
@@ -462,7 +491,74 @@ enum ScopedRuntimeLifetime {
     },
 }
 
+impl crate::tasks::task_runtime::store::RunDriverExecutionReceipt for ScopedChatRuntime {
+    fn release(self: Box<Self>) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            drop(self);
+        })
+    }
+}
+
 impl ScopedChatRuntime {
+    pub fn verified_application_file_resolver(
+        &self,
+    ) -> Result<Option<Arc<dyn crate::application_backup::VerifiedApplicationFileResolver>>, String>
+    {
+        self.verified_application_files.clone()
+    }
+
+    pub fn workspace_generation(&self) -> &str {
+        &self.workspace_generation
+    }
+
+    pub(crate) fn business_database(&self) -> echo_agent::sqlite::SqliteDatabase {
+        self.business_database
+            .clone()
+            .retaining(self.workspace_io_receipt())
+    }
+
+    pub fn chat_events(&self) -> Arc<crate::chat_event_log::ChatEventLog> {
+        Arc::new(self.chat_events.retaining(self.workspace_io_receipt()))
+    }
+
+    /// Cached HITL transports carry immutable stores, while the actual request
+    /// remains owned by the original foreground/invocation lifetime.
+    pub(crate) fn hitl_chat_events(&self) -> Arc<crate::chat_event_log::ChatEventLog> {
+        self.chat_events.clone()
+    }
+
+    pub fn conversation_inputs(&self) -> crate::conversation_input::ConversationInputService {
+        crate::conversation_input::ConversationInputService::for_workspace(
+            self.chat_events(),
+            self.execution_scope.workspace_id().to_owned(),
+        )
+    }
+
+    pub fn trace_store(&self) -> Arc<dyn echo_agent::trace::RunStore> {
+        self.trace_store.clone()
+    }
+
+    /// Product storage remains local even when tools execute in a remote cwd.
+    pub fn product_data_root(&self) -> std::path::PathBuf {
+        self.product_data_root.clone()
+    }
+
+    pub fn artifact_config(&self) -> echo_agent::tools::artifact::ToolOutputArtifactConfig {
+        self.artifact_config.clone()
+    }
+
+    pub fn uploads_dir(&self) -> std::path::PathBuf {
+        self.product_data_root.join("uploads")
+    }
+
+    pub fn user_input_spill_dir(&self) -> std::path::PathBuf {
+        self.artifact_config.root_dir.join("user-input")
+    }
+
+    pub fn tool_executions(&self) -> Arc<crate::tool_execution::ToolExecutionRepository> {
+        self.tool_executions.clone()
+    }
+
     pub fn execution_scope(&self) -> &crate::workspace::WorkspaceExecutionScope {
         &self.execution_scope
     }
@@ -491,13 +587,63 @@ impl ScopedChatRuntime {
         self.runtime_state_store.clone()
     }
 
-    fn ensure_handoff_admission_allowed(
+    pub fn sqlite_database(&self) -> Result<echo_agent::sqlite::SqliteDatabase, String> {
+        let store = self
+            .conversation_store
+            .as_ref()
+            .ok_or_else(|| "conversation store is unavailable".to_string())?;
+        let sqlite = store
+            .transaction_participant()
+            .and_then(|value| value.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
+            .ok_or_else(|| {
+                "Echo visibility requires the current SQLite conversation store".to_string()
+            })?;
+        if sqlite.database().workspace_id() != Some(self.execution_scope.workspace_id()) {
+            return Err("conversation database workspace identity mismatch".into());
+        }
+        Ok(sqlite.database().retaining(self.workspace_io_receipt()))
+    }
+
+    pub(crate) fn conversation_visibility(
+        &self,
+    ) -> Result<crate::conversation_archive::ConversationArchiveStore, String> {
+        crate::conversation_archive::ConversationArchiveStore::from_database(
+            self.sqlite_database()?,
+        )
+    }
+
+    fn handoff_admission_check(
+        &self,
+    ) -> impl FnOnce(
+        String,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<(), crate::conversation_deletion::ConversationDeletionError>,
+    > + Send {
+        let runtime = self.clone();
+        move |id| Box::pin(async move { runtime.ensure_handoff_admission_allowed(&id).await })
+    }
+
+    async fn ensure_handoff_admission_allowed(
         &self,
         conversation_id: &str,
     ) -> Result<(), crate::conversation_deletion::ConversationDeletionError> {
-        if self
-            .handoffs
-            .has_pending_handoff_for(self.execution_scope.workspace_id(), conversation_id)
+        let database = self
+            .sqlite_database()
+            .map_err(crate::conversation_deletion::ConversationDeletionError::ConversationStore)?;
+        let catalog = crate::conversation_archive::ConversationArchiveStore::from_database(
+            self.handoffs
+                .database()
+                .retaining(self.workspace_io_receipt()),
+        )
+        .map_err(crate::conversation_deletion::ConversationDeletionError::ConversationStore)?;
+        if catalog
+            .has_pending_handoff_for(
+                self.execution_scope.workspace_id(),
+                conversation_id,
+                database.database_id(),
+            )
+            .await
             .map_err(crate::conversation_deletion::ConversationDeletionError::ConversationStore)?
         {
             return Err(
@@ -517,6 +663,7 @@ impl ScopedChatRuntime {
                 ScopedRuntimeLifetime::Workspace { _lease } => Some(_lease.io_lifetime()),
             },
             identity: self.workspace_io_identity.clone(),
+            verified_application_files: self.verified_application_files.clone(),
         }
     }
 
@@ -538,7 +685,7 @@ impl ScopedChatRuntime {
                 store.as_ref(),
                 conversation,
                 Some(self.workspace_io_receipt()),
-                |id| self.ensure_handoff_admission_allowed(id),
+                self.handoff_admission_check(),
             )
             .await
     }
@@ -557,7 +704,7 @@ impl ScopedChatRuntime {
                 store.as_ref(),
                 conversation,
                 Some(self.workspace_io_receipt()),
-                |id| self.ensure_handoff_admission_allowed(id),
+                self.handoff_admission_check(),
             )
             .await
     }
@@ -575,7 +722,8 @@ impl ScopedChatRuntime {
         self.deletions
             .ensure_admission_allowed(conversation_id, Some(self.workspace_io_receipt()))
             .await?;
-        self.ensure_handoff_admission_allowed(conversation_id)?;
+        self.ensure_handoff_admission_allowed(conversation_id)
+            .await?;
         let suspension = foreground_turns.suspend_conversation_admission_if_idle_scoped(
             self.execution_scope.workspace_id(),
             conversation_id,
@@ -625,6 +773,13 @@ impl ScopedChatRuntime {
             .as_ref()
             .ok_or(crate::conversation_deletion::ConversationDeletionError::StoreUnavailable)?;
         let id = conversation.conversation_id.clone();
+        if crate::managed_runtime_identity::is_reserved_ordinary_runtime_id(&id) {
+            return Err(
+                crate::conversation_deletion::ConversationDeletionError::ConversationStore(
+                    crate::managed_runtime_identity::RESERVED_CONVERSATION_ID.into(),
+                ),
+            );
+        }
         if !admission.matches(self.execution_scope.workspace_id(), &id) {
             return Err(
                 crate::conversation_deletion::ConversationDeletionError::ConversationStore(
@@ -691,7 +846,8 @@ impl ScopedChatRuntime {
         crate::foreground_turn::ForegroundTurnLease,
         crate::conversation_deletion::ConversationDeletionError,
     > {
-        self.deletions
+        let lease = self
+            .deletions
             .begin_foreground_turn_scoped_guarded(
                 foreground_turns,
                 self.execution_scope.workspace_id(),
@@ -699,9 +855,27 @@ impl ScopedChatRuntime {
                 conversation_id,
                 turn_id,
                 Some(self.workspace_io_receipt()),
-                |id| self.ensure_handoff_admission_allowed(id),
+                self.handoff_admission_check(),
             )
-            .await
+            .await?;
+        self.bind_tool_projection_owner(&lease)?;
+        Ok(lease)
+    }
+
+    pub(crate) fn bind_tool_projection_owner(
+        &self,
+        lease: &crate::foreground_turn::ForegroundTurnLease,
+    ) -> Result<(), crate::conversation_deletion::ConversationDeletionError> {
+        lease
+            .bind_projection_owner(
+                crate::tool_execution_projection::ToolProjectionOwner::retained(
+                    self.tool_executions(),
+                    self.task_runtime(),
+                    self.chat_events(),
+                    self.workspace_io_receipt(),
+                ),
+            )
+            .map_err(crate::conversation_deletion::ConversationDeletionError::Foreground)
     }
 
     pub async fn agent_for(
@@ -727,7 +901,7 @@ impl ScopedChatRuntime {
         prepare_in_driver: bool,
     ) -> std::result::Result<crate::agent_pool::AgentPoolExecutionLease, crate::agent_pool::PoolError>
     {
-        if let Err(error) = self.ensure_handoff_admission_allowed(conversation_id) {
+        if let Err(error) = self.ensure_handoff_admission_allowed(conversation_id).await {
             return Err(crate::agent_pool::PoolError::ConversationDeletionPending {
                 conversation_id: conversation_id.to_string(),
                 reason: error.to_string(),
@@ -835,152 +1009,6 @@ pub enum AgentMessageSendError {
     Conversation(String),
     #[error(transparent)]
     Router(#[from] crate::agent_router::AgentRouterError),
-}
-
-#[derive(Clone)]
-struct WorkspaceTaskExecutionTargetResolver {
-    workspace_registry: Arc<WorkspaceRegistry>,
-    // AppState/root and full accepted scopes own the registry. The resolver
-    // is also installed on a hosted Store, so this edge must not point strongly
-    // back through Registry -> Host -> the same Store.
-    runtimes: std::sync::Weak<crate::workspace::runtime::WorkspaceRuntimeRegistry>,
-    seed_pool: std::sync::Weak<crate::agent_pool::AgentPool>,
-    agent_router: Arc<crate::agent_router::AgentRouter>,
-}
-
-impl WorkspaceTaskExecutionTargetResolver {
-    async fn resolve_target_execution(
-        &self,
-        target: &crate::tasks::task_runtime::TaskExecutionTarget,
-    ) -> Result<Arc<crate::workspace::runtime::WorkspaceExecutionRuntime>, String> {
-        target.validate()?;
-        let workspace = self
-            .workspace_registry
-            .list()
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|workspace| workspace.id == target.address.workspace_id)
-            .ok_or_else(|| {
-                format!(
-                    "workspace '{}' is not registered",
-                    target.address.workspace_id
-                )
-            })?;
-        let runtimes = self
-            .runtimes
-            .upgrade()
-            .ok_or_else(|| "original workspace runtime registry is unavailable".to_string())?;
-        let (host, _target_control) = runtimes
-            .get_or_open_control(workspace)
-            .await
-            .map_err(|error| error.to_string())?;
-        let conversation = host
-            .resources()
-            .conversation_store()
-            .get_conversation(&target.address.conversation_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        if conversation.is_none() {
-            return Err(format!(
-                "conversation '{}' does not exist in workspace '{}'",
-                target.address.conversation_id, target.address.workspace_id
-            ));
-        }
-        let seed_pool = self
-            .seed_pool
-            .upgrade()
-            .ok_or_else(|| "application AgentPool is unavailable".to_string())?;
-        let execution = host
-            .get_or_open_execution(&seed_pool)
-            .await
-            .map_err(|error| error.to_string())?;
-        let nested: Arc<dyn crate::tasks::task_runtime::TaskExecutionTargetResolver> =
-            Arc::new(self.clone());
-        execution
-            .task_runtime()
-            .attach_execution_target_resolver(nested);
-        Ok(execution)
-    }
-
-    fn verify_project_binding(
-        target: &crate::tasks::task_runtime::TaskExecutionTarget,
-        store: &crate::tasks::task_runtime::TaskRuntimeStore,
-    ) -> Result<(), String> {
-        if target.project_binding != store.project_execution_binding() {
-            return Err("Target project location changed since task admission".to_string());
-        }
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl crate::tasks::task_runtime::TaskExecutionTargetResolver
-    for WorkspaceTaskExecutionTargetResolver
-{
-    async fn bind_project(
-        &self,
-        target: &crate::tasks::task_runtime::TaskExecutionTarget,
-    ) -> Result<Option<crate::tasks::task_runtime::types::ProjectExecutionBinding>, String> {
-        let execution = self.resolve_target_execution(target).await?;
-        Ok(execution.task_runtime().project_execution_binding())
-    }
-
-    async fn project_environment(
-        &self,
-        target: &crate::tasks::task_runtime::TaskExecutionTarget,
-    ) -> Result<Option<crate::tasks::task_runtime::store::ProjectExecutionEnvironment>, String>
-    {
-        let execution = self.resolve_target_execution(target).await?;
-        Self::verify_project_binding(target, execution.task_runtime().as_ref())?;
-        Ok(execution.task_runtime().project_environment())
-    }
-
-    async fn acquire(
-        &self,
-        leader: &crate::agent_router::AgentAddress,
-        target: &crate::tasks::task_runtime::TaskExecutionTarget,
-    ) -> Result<crate::agent_pool::AgentPoolExecutionLease, String> {
-        target.validate()?;
-        let groups = self
-            .agent_router
-            .list_groups()
-            .await
-            .map_err(|error| error.to_string())?;
-        let group = groups
-            .iter()
-            .find(|group| group.group_id == target.group_id)
-            .ok_or_else(|| format!("Agent group '{}' does not exist", target.group_id))?;
-        if &group.leader != leader {
-            return Err(format!(
-                "TaskRun leader {}/{} does not own Agent group '{}'",
-                leader.workspace_id, leader.conversation_id, target.group_id
-            ));
-        }
-        let member = group
-            .member_for_role(&target.subagent_role)
-            .ok_or_else(|| {
-                format!(
-                    "Agent group '{}' has no Subagent role '{}'",
-                    target.group_id, target.subagent_role
-                )
-            })?;
-        if member.address != target.address {
-            return Err(format!(
-                "Agent group '{}' role '{}' no longer matches frozen target {}/{}",
-                target.group_id,
-                target.subagent_role,
-                target.address.workspace_id,
-                target.address.conversation_id
-            ));
-        }
-        let execution = self.resolve_target_execution(target).await?;
-        Self::verify_project_binding(target, execution.task_runtime().as_ref())?;
-        execution
-            .pool()
-            .acquire(&target.address.conversation_id)
-            .await
-            .map_err(|error| error.to_string())
-    }
 }
 
 const MAX_AGENT_DELIVERY_ATTEMPTS: u32 = 3;

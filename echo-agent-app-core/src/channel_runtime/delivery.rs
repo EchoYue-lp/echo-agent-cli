@@ -525,7 +525,7 @@ pub(super) fn observe_stream(
     async_stream::try_stream! {
         let Some(first) = stream.next().await else {
             let current = scope.lock().unwrap_or_else(|error| error.into_inner()).clone();
-            if let Some(current) = current { current.record(Fact::ProjectionSettled { delivery_id: format!("eclip-projection:{}", current.root) }).await?; }
+            if let Some(current) = current { current.record(Fact::ProjectionSettled { delivery_id: format!("echo-projection:{}", current.root) }).await?; }
             return;
         };
         let first = first?;
@@ -592,7 +592,7 @@ pub(super) fn observe_stream(
 pub(super) fn output_id(root: &str, key: &str) -> String {
     use sha2::{Digest, Sha256};
     format!(
-        "eclip-output:{}:{}",
+        "echo-output:{}:{}",
         root,
         hex::encode(Sha256::digest(key.as_bytes()))
     )
@@ -648,7 +648,7 @@ async fn prepare_messages(
     }
     scope
         .record(Fact::ProjectionSettled {
-            delivery_id: format!("eclip-projection:{}", scope.root),
+            delivery_id: format!("echo-projection:{}", scope.root),
         })
         .await?;
     Ok(())
@@ -682,7 +682,7 @@ mod network_admission_tests {
         };
         scope
             .record(Fact::ProjectionStarted {
-                delivery_id: "eclip-projection:root".into(),
+                delivery_id: "echo-projection:root".into(),
                 source_after: 0,
                 input_identity: None,
                 source_epoch: Some("original".into()),
@@ -814,7 +814,7 @@ mod observation_recovery_tests {
                 let bound = scope(log.clone(), original_origin.clone(), temp.path())?;
                 bound
                     .record(Fact::ProjectionStarted {
-                        delivery_id: "eclip-projection:root".into(),
+                        delivery_id: "echo-projection:root".into(),
                         source_after: after,
                         input_identity: Some(saved.identity.clone()),
                         source_epoch: Some("original".into()),
@@ -1094,7 +1094,7 @@ mod observation_recovery_tests {
                 let bound = scope(log.clone(), reader.origin()?, temp.path())?;
                 bound
                     .record(Fact::ProjectionStarted {
-                        delivery_id: "eclip-projection:root".into(),
+                        delivery_id: "echo-projection:root".into(),
                         source_after: after,
                         input_identity: Some(saved.identity.clone()),
                         source_epoch: Some("original".into()),

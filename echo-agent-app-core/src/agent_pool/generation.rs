@@ -105,7 +105,7 @@ pub(crate) async fn remove_agent_plugin_generation(
     generation: &AgentPluginGeneration,
 ) {
     // Workspace fork setup calls this full cleanup before loading the target
-    // project's own `.eclip/skills/`; plugin replacement uses the inner helper
+    // project's own `.echo/skills/`; plugin replacement uses the inner helper
     // with preservation enabled so project Skills survive plugin reloads.
     remove_agent_plugin_generation_inner(agent, generation, false).await;
 }

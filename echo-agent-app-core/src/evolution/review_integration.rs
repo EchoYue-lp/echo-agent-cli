@@ -35,6 +35,7 @@ use super::evidence::{
 #[cfg(test)]
 use super::rule_promoter::RulePromotionPhase;
 use super::rule_promoter::{RulePromoter, RulePromotionError, RulePromotionReceipt, RuleProposal};
+use super::sqlite_ops::EvolutionStore;
 
 #[derive(Default)]
 struct RuleProjectionTargets {
@@ -152,12 +153,81 @@ struct ReviewBinding {
     workspace_generation: String,
     echo_agent_dir: PathBuf,
     /// Optional linked repository root. Its `AGENTS.md` chain and
-    /// `.eclip/skills/` are project-owned inputs, distinct from EKO state.
+    /// `.echo/skills/` are project-owned inputs, distinct from EKO state.
     project_root: Option<PathBuf>,
     store: Arc<dyn Store>,
     generation: u64,
     layer_manager: Arc<Mutex<Option<Arc<MemoryLayerManager>>>>,
     projection_observer: Arc<MemoryProjectionObserver>,
+    /// Shared SQLite evolution owner.
+    ///
+    /// `None` means no owner was injected: receipts, inboxes, change audits and
+    /// memory layer managers fail explicitly without opening file backends.
+    /// Echo production injects the owner in
+    /// [`ReviewIntegration::with_evolution_store`].
+    evolution: Option<Arc<EvolutionStore>>,
+}
+
+impl ReviewBinding {
+    fn curator(&self) -> Curator {
+        match &self.evolution {
+            Some(store) => curator_with_database(store.database(), store.scope_id()),
+            None => failed_curator("curator requires an injected EvolutionStore".into()),
+        }
+    }
+
+    /// Shared mutation-operation owner of this binding.
+    fn operations(
+        &self,
+    ) -> Result<Arc<echo_agent::evolution::SqliteMutationOperations>, echo_agent::error::ReactError>
+    {
+        let store = self.evolution.as_ref().ok_or_else(|| {
+            echo_agent::error::ReactError::Other(
+                "skill/candidate/rule operations require an injected EvolutionStore (shared SQLite \
+                 database owner); the retired curator operation journals no longer exist"
+                    .to_string(),
+            )
+        })?;
+        Ok(store.operations_arc())
+    }
+
+    /// Review Inbox store pinned to this binding.
+    ///
+    /// Without an injected owner the store is owner-less and every operation
+    /// fails explicitly; there is no JSONL inbox fallback.
+    fn evidence_store(&self) -> EvidenceStore {
+        match &self.evolution {
+            Some(store) => EvidenceStore::with_sqlite(Arc::clone(store), &self.echo_agent_dir),
+            None => EvidenceStore::unwired(&self.echo_agent_dir),
+        }
+    }
+
+    /// Background review receipt owner pinned to this binding.
+    fn receipt_store(&self) -> Result<ReviewReceiptStore, String> {
+        let store = self.evolution.as_ref().ok_or_else(|| {
+            "background review receipts require an injected EvolutionStore (shared SQLite \
+             database owner); the retired background-review.jsonl file journal no longer exists"
+                .to_string()
+        })?;
+        Ok(ReviewReceiptStore::with_sqlite(Arc::clone(store)))
+    }
+
+    /// Durable audit log for memory/skill/rule mutations.
+    ///
+    /// The log is the shared SQLite change log of the injected owner. Without
+    /// one this fails explicitly instead of opening `change-log.jsonl`.
+    fn change_log(
+        &self,
+    ) -> Result<Arc<dyn echo_agent::evolution::ChangeLog>, echo_agent::error::ReactError> {
+        let store = self.evolution.as_ref().ok_or_else(|| {
+            echo_agent::error::ReactError::Other(
+                "evolution change audit requires an injected EvolutionStore (shared SQLite \
+                 database owner); the retired change-log.jsonl file log no longer exists"
+                    .to_string(),
+            )
+        })?;
+        Ok(store.change_log_dyn())
+    }
 }
 
 struct MemoryProjectionObserver {
@@ -282,7 +352,9 @@ struct OwnedBackgroundReview {
 
 #[derive(Clone)]
 struct QueuedTrigger {
-    echo_agent_dir: PathBuf,
+    /// Inbox store of the binding that accepted this trigger. Holding the store
+    /// keeps SQLite rows on the same database owner as the Review Inbox.
+    evidence_store: EvidenceStore,
     draft: EvidenceCandidateDraft,
 }
 
@@ -365,7 +437,7 @@ impl ReviewGenerationLease {
 
     /// Evidence inbox pinned to the same workspace as this pass.
     pub fn evidence_store(&self) -> EvidenceStore {
-        EvidenceStore::new(self.receipt.binding.echo_agent_dir.clone())
+        self.receipt.binding.evidence_store()
     }
 
     /// Framework memory store pinned to the same workspace generation.
@@ -399,10 +471,20 @@ impl ReviewGenerationLease {
         Ok(matches)
     }
 
+    fn receipt_store(&self) -> Result<ReviewReceiptStore, String> {
+        self.receipt.binding.receipt_store()
+    }
+
     pub fn skill_mutation_authority(
         &self,
     ) -> echo_agent::error::Result<Arc<SkillMutationAuthority>> {
-        skill_mutation_authority(&self.receipt.binding.echo_agent_dir)
+        let change_log = self.receipt.binding.change_log()?;
+        let operations = self.receipt.binding.operations()?;
+        Ok(Arc::new(SkillMutationAuthority::open_with_operations(
+            self.receipt.binding.curator(),
+            change_log,
+            operations,
+        )?))
     }
 
     pub async fn generate_skill_draft(
@@ -659,7 +741,7 @@ impl ReviewGenerationLease {
     }
 
     pub async fn recover_background_reviews(&self) -> Result<Vec<ReviewRecoveryReceipt>, String> {
-        let store = ReviewReceiptStore::open(self.echo_agent_dir())?;
+        let store = self.receipt_store()?;
         let layer_manager = self.layer_manager().map_err(|error| error.to_string())?;
         store
             .recover(
@@ -675,7 +757,7 @@ impl ReviewGenerationLease {
         &self,
         operation_id: &str,
     ) -> Result<Option<BackgroundReviewReceipt>, String> {
-        ReviewReceiptStore::open(self.echo_agent_dir())?.receipt(operation_id)
+        self.receipt_store()?.receipt(operation_id)
     }
 
     pub async fn settle_hot_memory_projection(&self) -> MemoryProjectionSettlementReceipt {
@@ -753,7 +835,7 @@ impl ReviewGenerationLease {
         let operation_id = uuid::Uuid::new_v4().to_string();
         let admission_control = self.receipt.control.clone();
         let _admission_gate = admission_control.background_review_admission.lock().await;
-        let receipt_store = ReviewReceiptStore::open(self.echo_agent_dir())?;
+        let receipt_store = self.receipt_store()?;
         if let Some(pending_operation_id) = receipt_store.pending_for_identity(&identity)? {
             return Err(format!(
                 "background review for run '{}' has unsettled operation {pending_operation_id}",
@@ -881,7 +963,7 @@ impl ReviewGenerationLease {
         })
     }
 
-    /// Workspace-local `.eclip` root pinned by this generation.
+    /// Workspace-local `.echo` root pinned by this generation.
     pub fn echo_agent_dir(&self) -> &std::path::Path {
         &self.receipt.binding.echo_agent_dir
     }
@@ -891,6 +973,11 @@ fn layer_manager_for_binding(
     binding: &ReviewBinding,
     observer: &Arc<MemoryProjectionObserver>,
 ) -> echo_agent::error::Result<Arc<MemoryLayerManager>> {
+    let evolution = binding.evolution.as_ref().ok_or_else(|| {
+        echo_agent::error::ReactError::Other(
+            "memory layer manager requires an injected EvolutionStore".into(),
+        )
+    })?;
     let mut manager = binding
         .layer_manager
         .lock()
@@ -898,26 +985,48 @@ fn layer_manager_for_binding(
     if let Some(manager) = manager.as_ref() {
         return Ok(Arc::clone(manager));
     }
-    let created = Arc::new(
+    let mut builder =
         MemoryRuntimeIntegrationBuilder::new(binding.echo_agent_dir.clone(), binding.store.clone())
-            .evolution_observer(observer.clone())
-            .build_layer_manager()?,
-    );
+            .evolution_observer(observer.clone());
+    let committer = echo_agent::evolution::SqliteMemoryMutationCommitter::with_memory(
+        evolution.database().clone(),
+        evolution.scope_id(),
+        binding.store.clone(),
+    )?;
+    builder = builder
+        .change_log(binding.change_log()?)
+        .mutation_operations(binding.operations()?);
+    if let Some(committer) = committer {
+        builder = builder.warm_mutation_committer(Arc::new(committer));
+    }
+    let created = Arc::new(builder.build_layer_manager()?);
     *manager = Some(Arc::clone(&created));
     Ok(created)
 }
 
-pub(crate) fn skill_mutation_authority(
-    echo_agent_dir: &std::path::Path,
+/// Skill mutation authority on the shared workspace/user database owner.
+///
+/// The audit destination identity is `(physical database path, business scope)`,
+/// so a later authority opened on the same database and scope reuses the exact
+/// same audit authority marker instead of binding a second one.
+#[cfg(test)]
+pub(crate) fn skill_mutation_authority_with_database(
+    database: &echo_agent::sqlite::SqliteDatabase,
+    _echo_agent_dir: &std::path::Path,
 ) -> echo_agent::error::Result<Arc<SkillMutationAuthority>> {
-    let change_log = Arc::new(echo_agent::evolution::JsonlChangeLog::new(
-        echo_agent_dir
-            .join("evolution")
-            .join("skill-change-log.jsonl"),
-    )?);
-    Ok(Arc::new(SkillMutationAuthority::open(
-        workspace_curator(echo_agent_dir),
+    let scope = crate::state::business_schema::business_scope_id(database);
+    let store = crate::evolution::sqlite_ops::EvolutionStore::new(database.clone(), scope.clone())
+        .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+    let change_log: Arc<dyn echo_agent::evolution::ChangeLog> = Arc::new(
+        echo_agent::evolution::SqliteChangeLog::new(database.clone(), scope)?,
+    );
+    Ok(Arc::new(SkillMutationAuthority::open_with_operations(
+        curator_with_database(
+            database,
+            &crate::state::business_schema::business_scope_id(database),
+        ),
         change_log,
+        store.operations_arc(),
     )?))
 }
 
@@ -1163,7 +1272,7 @@ async fn await_owned_background_reviews(tasks: Vec<OwnedBackgroundReview>) -> Op
 
 fn flush_queued_triggers_locked(state: &mut ReviewBindingState) {
     while let Some(queued) = state.pending_triggers.front().cloned() {
-        match EvidenceStore::new(queued.echo_agent_dir).upsert(queued.draft) {
+        match queued.evidence_store.upsert(queued.draft) {
             Ok(_) => {
                 state.pending_triggers.pop_front();
             }
@@ -1215,6 +1324,24 @@ impl ReviewIntegration {
         files: Arc<dyn echo_agent::tools::filesystem::FileSystem>,
     ) -> Self {
         self.project_file_system = Some(files);
+        self
+    }
+
+    /// Inject the shared SQLite evolution owner.
+    ///
+    /// With this set, the Review Inbox, background review receipts, mutation
+    /// operations and the rule/skill change log all use the workspace database
+    /// instead of the retired JSONL files. Echo production wiring calls this
+    /// right after construction.
+    pub fn with_evolution_store(self, evolution: Arc<EvolutionStore>) -> Self {
+        {
+            let mut state = self
+                .binding
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.current.evolution = Some(evolution);
+        }
         self
     }
 
@@ -1322,7 +1449,8 @@ impl ReviewIntegration {
             #[cfg(test)]
             projection_reads: AtomicU64::new(0),
         });
-        Self {
+        #[allow(unused_mut)]
+        let mut integration = Self {
             config,
             project_file_system: None,
             binding: Arc::new(ReviewBindingControl {
@@ -1336,6 +1464,7 @@ impl ReviewIntegration {
                         generation: 0,
                         layer_manager: Arc::new(Mutex::new(None)),
                         projection_observer: memory_projection_observer,
+                        evolution: None,
                     },
                     active_passes: 0,
                     pending_triggers: VecDeque::new(),
@@ -1356,7 +1485,53 @@ impl ReviewIntegration {
             hot_memory_projection,
             #[cfg(test)]
             rule_projection_fault: Mutex::new(None),
+        };
+        // Tests get a real SQLite owner derived from their fixture state root so
+        // no case silently exercises a file backend. Production must inject the
+        // shared owner explicitly with `with_evolution_store`.
+        #[cfg(test)]
+        let integration = {
+            let _ = integration.adopt_test_evolution_store();
+            integration
+        };
+        integration
+    }
+
+    /// Bind a SQLite owner derived from this fixture's state root.
+    ///
+    /// Test wiring only: production injects the database the rest of the
+    /// product already owns.
+    #[cfg(test)]
+    fn adopt_test_evolution_store(&self) -> Result<(), String> {
+        let echo_agent_dir = self
+            .binding
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .current
+            .echo_agent_dir
+            .clone();
+        let owner = test_evolution_store(&echo_agent_dir)?;
+        let mut state = self
+            .binding
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.current.evolution.is_none() {
+            state.current.evolution = Some(owner);
         }
+        Ok(())
+    }
+
+    /// Drop the owner so a case can assert the explicit un-injected failure.
+    #[cfg(test)]
+    fn clear_evolution_store(&self) {
+        self.binding
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .current
+            .evolution = None;
     }
 
     pub fn bind_rule_projection_primary(&self, primary: crate::agent_handle::AgentHandle) {
@@ -1445,7 +1620,14 @@ impl ReviewIntegration {
             .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
         self.preflight_rule_projection(&lease)?;
         let promoter = RulePromoter::new(lease.memory_store())
-            .with_rules_path(lease.echo_agent_dir().join("learned-rules.md"));
+            .with_rules_path(lease.echo_agent_dir().join("learned-rules.md"))
+            .with_promotion_operations(
+                lease
+                    .receipt
+                    .binding
+                    .operations()
+                    .map_err(|e| RulePromotionError::Memory(e.to_string()))?,
+            );
         let change_log = self.rule_promotion_change_log(&lease)?;
         let recovered = promoter.reconcile_pending(&change_log).await?;
         if !recovered.is_empty() {
@@ -1491,7 +1673,14 @@ impl ReviewIntegration {
     ) -> Result<Vec<RulePromotionReceipt>, RulePromotionError> {
         self.preflight_rule_projection(lease)?;
         let promoter = RulePromoter::new(lease.memory_store())
-            .with_rules_path(lease.echo_agent_dir().join("learned-rules.md"));
+            .with_rules_path(lease.echo_agent_dir().join("learned-rules.md"))
+            .with_promotion_operations(
+                lease
+                    .receipt
+                    .binding
+                    .operations()
+                    .map_err(|e| RulePromotionError::Memory(e.to_string()))?,
+            );
         let change_log = self.rule_promotion_change_log(lease)?;
         promoter.reconcile_pending(&change_log).await
     }
@@ -1505,7 +1694,14 @@ impl ReviewIntegration {
             return Ok(());
         }
         let promoter = RulePromoter::new(lease.memory_store())
-            .with_rules_path(lease.echo_agent_dir().join("learned-rules.md"));
+            .with_rules_path(lease.echo_agent_dir().join("learned-rules.md"))
+            .with_promotion_operations(
+                lease
+                    .receipt
+                    .binding
+                    .operations()
+                    .map_err(|e| RulePromotionError::Memory(e.to_string()))?,
+            );
         for receipt in receipts {
             promoter.commit_projection(receipt).await?;
         }
@@ -1515,14 +1711,12 @@ impl ReviewIntegration {
     fn rule_promotion_change_log(
         &self,
         lease: &ReviewGenerationLease,
-    ) -> Result<echo_agent::evolution::JsonlChangeLog, RulePromotionError> {
-        echo_agent::evolution::JsonlChangeLog::new(
-            lease
-                .echo_agent_dir()
-                .join("evolution")
-                .join("change-log.jsonl"),
-        )
-        .map_err(|error| RulePromotionError::Audit(error.to_string()))
+    ) -> Result<Arc<dyn echo_agent::evolution::ChangeLog>, RulePromotionError> {
+        lease
+            .receipt
+            .binding
+            .change_log()
+            .map_err(|error| RulePromotionError::Audit(error.to_string()))
     }
 
     fn current_or_load_rule_projection(
@@ -1769,10 +1963,17 @@ impl ReviewIntegration {
 
     /// Workspace-scoped evidence store bound to the current memory root.
     pub fn evidence_store(&self) -> EvidenceStore {
-        EvidenceStore::new(self.current_echo_agent_dir())
+        self.binding_snapshot().evidence_store()
     }
 
-    /// Current workspace-local `.eclip` root used by evolution artifacts.
+    /// Durable audit log of the current binding.
+    pub fn change_log(
+        &self,
+    ) -> Result<Arc<dyn echo_agent::evolution::ChangeLog>, echo_agent::error::ReactError> {
+        self.binding_snapshot().change_log()
+    }
+
+    /// Current workspace-local `.echo` root used by evolution artifacts.
     pub fn echo_agent_dir(&self) -> PathBuf {
         self.current_echo_agent_dir()
     }
@@ -1876,7 +2077,7 @@ impl ReviewIntegration {
 
     /// Workspace-scoped curator bound to the current memory root.
     pub fn curator(&self) -> Curator {
-        workspace_curator(&self.current_echo_agent_dir())
+        self.binding_snapshot().curator()
     }
 
     /// Called at session end. Runs a full review if configured.
@@ -1902,6 +2103,7 @@ impl ReviewIntegration {
     async fn run_review_inner(&self) -> Result<ReviewReport, String> {
         let _promotion_gate = self.promotion_gate.lock().await;
         let lease = self.lease_generation().map_err(|error| error.to_string())?;
+        let echo_agent_dir = lease.echo_agent_dir().to_path_buf();
         let pending = self
             .reconcile_rule_promotions_for_lease(&lease)
             .await
@@ -1917,31 +2119,49 @@ impl ReviewIntegration {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        let echo_agent_dir = lease.receipt.binding.echo_agent_dir.clone();
         let store = lease.receipt.binding.store.clone();
-        let typed_store = TypedMemoryStore::new(store.clone());
-        let runtime_builder = MemoryRuntimeIntegrationBuilder::new(echo_agent_dir.clone(), store);
-        let change_log = runtime_builder
-            .create_change_log()
-            .map_err(|error| format!("Failed to open evolution change log: {error}"))?;
+        let typed_store = TypedMemoryStore::new(store);
         let reviewer = MemoryReviewer::new();
         let mut report = reviewer
             .review(&typed_store, &self.config)
             .await
             .map_err(|e| format!("Memory review failed: {e}"))?;
 
-        let evidence_store = EvidenceStore::new(echo_agent_dir.clone());
+        let evidence_store = self.evidence_store();
         for proposal in &report.conflict_proposals {
             capture_memory_conflict(&evidence_store, proposal)?;
         }
 
         // ── Skill candidate detection ──────────────────────────────
         if self.config.detect_skill_candidates {
-            let mut detector = SkillCandidateDetector::new(workspace_curator(&echo_agent_dir));
+            let binding = &lease.receipt.binding;
+            let evolution = binding.evolution.as_ref().ok_or_else(|| {
+                "candidate detection requires injected EvolutionStore".to_string()
+            })?;
+            let committer = echo_agent::evolution::SqliteMemoryMutationCommitter::with_memory(
+                evolution.database().clone(),
+                evolution.scope_id(),
+                binding.store.clone(),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut detector = SkillCandidateDetector::new(binding.curator());
+            let uses_atomic_binding = committer.is_some();
+            if let Some(committer) = committer {
+                detector = detector.with_binding_committer(Arc::new(committer));
+            } else {
+                detector =
+                    detector.with_operations(binding.operations().map_err(|e| e.to_string())?);
+            }
             if let Some(observer) = self.current_evolution_observer() {
                 detector = detector.with_evolution_observer(observer);
             }
-            match detector.detect(&typed_store, change_log.as_ref()).await {
+            let candidate_result = if uses_atomic_binding {
+                detector.detect_with_binding_committer().await
+            } else {
+                let change_log = binding.change_log().map_err(|e| e.to_string())?;
+                detector.detect(&typed_store, change_log.as_ref()).await
+            };
+            match candidate_result {
                 Ok(candidate_report) => {
                     for candidate in &candidate_report.new_candidates {
                         report.candidates_proposed += 1;
@@ -2066,14 +2286,14 @@ impl ReviewIntegration {
                     true,
                 )
             } else {
-                let echo_agent_dir = state.current.echo_agent_dir.clone();
+                let evidence_store = state.current.evidence_store();
                 if let Some(error) = delivery_error {
                     state.trigger_delivery_failures =
                         state.trigger_delivery_failures.saturating_add(1);
                     state.last_trigger_delivery_error = Some(error);
                 }
                 state.pending_triggers.push_back(QueuedTrigger {
-                    echo_agent_dir,
+                    evidence_store,
                     draft,
                 });
                 (
@@ -2174,12 +2394,12 @@ impl echo_agent::skills::external::SkillLoadPolicy for ReviewIntegration {
                 && binding
                     .project_root
                     .as_ref()
-                    .map(|root| normalize_path(&root.join(".eclip").join("skills")))
+                    .map(|root| normalize_path(&root.join(".echo").join("skills")))
                     .is_none_or(|project_root| normalize_path(&skill_root) != project_root)
             {
                 return false;
             }
-            match workspace_curator(&binding.echo_agent_dir).skill_for_path(&descriptor.location) {
+            match binding.curator().skill_for_path(&descriptor.location) {
                 Ok(Some(meta)) => matches!(
                     meta.lifecycle,
                     echo_agent::evolution::SkillLifecycle::Active
@@ -2202,12 +2422,12 @@ impl echo_agent::skills::external::SkillLoadPolicy for ReviewIntegration {
 fn workspace_skill_root(path: &std::path::Path) -> Option<PathBuf> {
     path.ancestors().find_map(|ancestor| {
         let is_skills = ancestor.file_name().and_then(|name| name.to_str()) == Some("skills");
-        let parent_is_eclip = ancestor
+        let parent_is_echo = ancestor
             .parent()
             .and_then(|parent| parent.file_name())
             .and_then(|name| name.to_str())
-            == Some(".eclip");
-        (is_skills && parent_is_eclip).then(|| ancestor.to_path_buf())
+            == Some(".echo");
+        (is_skills && parent_is_echo).then(|| ancestor.to_path_buf())
     })
 }
 
@@ -2215,18 +2435,70 @@ fn normalize_path(path: &std::path::Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Construct the authoritative curator for one `.eclip`/framework state directory.
+/// Fixture-only SQLite owner for a test's state root.
+///
+/// Every test case that needs receipts, the Review Inbox or the change audit
+/// gets a real database file under its own temp root, with one stable identity
+/// so reopening the same root in a case observes the same owner.
+#[cfg(test)]
+fn test_evolution_store(echo_agent_dir: &std::path::Path) -> Result<Arc<EvolutionStore>, String> {
+    // A separate fixture database file: a case that also drives the production
+    // workspace owner for the same state root must never see two identities
+    // bound to one `state.sqlite`.
+    let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+        echo_agent_dir.join("evolution-fixture.sqlite"),
+        "fixture-generation",
+        "fixture-workspace",
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(Arc::new(
+        EvolutionStore::new(database, "fixture-workspace").map_err(|error| error.to_string())?,
+    ))
+}
+
+/// Construct the authoritative curator for one `.echo`/framework state directory.
 pub fn workspace_curator(echo_agent_dir: &std::path::Path) -> Curator {
-    Curator::new(
+    match crate::state::sqlite::open_global_database_in(echo_agent_dir) {
+        Ok(database) => curator_with_database(
+            &database,
+            &crate::state::business_schema::business_scope_id(&database),
+        ),
+        Err(error) => failed_curator(error.to_string()),
+    }
+}
+
+fn curator_with_database(database: &echo_agent::sqlite::SqliteDatabase, scope: &str) -> Curator {
+    match echo_agent::evolution::SqliteCuratorStateStore::new(database.clone(), scope) {
+        Ok(store) => Curator::with_store(CuratorConfig::default(), Arc::new(store)),
+        Err(error) => failed_curator(error.to_string()),
+    }
+}
+
+struct UnavailableCuratorStore(String);
+impl echo_agent::evolution::CuratorStateStore for UnavailableCuratorStore {
+    fn read(&self) -> echo_agent::error::Result<echo_agent::evolution::CuratorStorageSnapshot> {
+        Err(echo_agent::error::ReactError::Other(self.0.clone()))
+    }
+    fn update(
+        &self,
+        _update: &mut dyn FnMut(
+            &mut echo_agent::evolution::CuratorStorageSnapshot,
+        ) -> echo_agent::error::Result<bool>,
+    ) -> echo_agent::error::Result<()> {
+        Err(echo_agent::error::ReactError::Other(self.0.clone()))
+    }
+}
+fn failed_curator(error: String) -> Curator {
+    Curator::with_store(
         CuratorConfig::default(),
-        echo_agent_dir.join("evolution").join("curator-state.json"),
+        Arc::new(UnavailableCuratorStore(error)),
     )
 }
 
-/// Discover the `.eclip/` directory for the current project.
+/// Discover the `.echo/` directory for the current project.
 ///
 /// Walks up from the current working directory to find a directory containing
-/// `.eclip/` or `.git/`. Falls back to `$HOME/.eclip/` if no project root is found.
+/// `.echo/` or `.git/`. Falls back to `$HOME/.echo/` if no project root is found.
 pub fn discover_echo_agent_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     let home_dir = PathBuf::from(&home);
@@ -2235,8 +2507,8 @@ pub fn discover_echo_agent_dir() -> PathBuf {
     if let Ok(cwd) = std::env::current_dir() {
         let mut dir = cwd.as_path();
         loop {
-            if dir.join(".eclip").is_dir() || dir.join(".git").is_dir() {
-                return dir.join(".eclip");
+            if dir.join(".echo").is_dir() || dir.join(".git").is_dir() {
+                return dir.join(".echo");
             }
             dir = match dir.parent() {
                 Some(p) => p,
@@ -2246,7 +2518,7 @@ pub fn discover_echo_agent_dir() -> PathBuf {
     }
 
     // Fallback to global directory
-    home_dir.join(".eclip")
+    home_dir.join(".echo")
 }
 
 /// Format a [`ReviewReport`] for display to the user.
@@ -2340,22 +2612,22 @@ mod tests {
             crate::tasks::task_runtime::project_environment_tests::EnvironmentFixture::new()?;
         fixture
             .files
-            .create_dir_all(&fixture.visible_root.join(".eclip"))
+            .create_dir_all(&fixture.visible_root.join(".echo"))
             .map_err(|error| error.to_string())?;
         fixture
             .files
             .create_dir_all(&fixture.visible_root.join(".git"))
             .map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(fixture.visible_root.join(".eclip"))
+        std::fs::create_dir_all(fixture.visible_root.join(".echo"))
             .map_err(|error| error.to_string())?;
         std::fs::create_dir_all(fixture.visible_root.join(".git"))
             .map_err(|error| error.to_string())?;
-        std::fs::write(fixture.visible_root.join(".eclip/project.md"), "LOCAL_RULE")
+        std::fs::write(fixture.visible_root.join(".echo/project.md"), "LOCAL_RULE")
             .map_err(|error| error.to_string())?;
         fixture
             .files
             .write(
-                &fixture.visible_root.join(".eclip/project.md"),
+                &fixture.visible_root.join(".echo/project.md"),
                 b"TARGET_RULE",
             )
             .map_err(|error| error.to_string())?;
@@ -2379,7 +2651,7 @@ mod tests {
         .map_err(|error| error.to_string())?;
         assert_ne!(first.revision(), local.revision());
         std::fs::write(
-            fixture.visible_root.join(".eclip/project.md"),
+            fixture.visible_root.join(".echo/project.md"),
             "LOCAL_CHANGED",
         )
         .map_err(|error| error.to_string())?;
@@ -2399,7 +2671,7 @@ mod tests {
         );
         fixture
             .files
-            .write(&fixture.visible_root.join(".eclip/project.md"), &[0xff])
+            .write(&fixture.visible_root.join(".echo/project.md"), &[0xff])
             .map_err(|error| error.to_string())?;
         assert!(
             integration
@@ -2475,8 +2747,8 @@ mod tests {
     #[test]
     fn test_discover_echo_agent_dir_returns_path() {
         let dir = discover_echo_agent_dir();
-        // Should return a non-empty path ending in .eclip
-        assert!(dir.to_string_lossy().ends_with(".eclip"));
+        // Should return a non-empty path ending in .echo
+        assert!(dir.to_string_lossy().ends_with(".echo"));
     }
 
     #[test]
@@ -2511,7 +2783,7 @@ mod tests {
     #[tokio::test]
     async fn skill_policy_blocks_drafts_and_foreign_workspaces() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace-a/.eclip");
+        let echo_dir = temp.path().join("workspace-a/.echo");
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = ReviewIntegration::new(ReviewConfig::default(), echo_dir.clone(), store);
         let mut descriptor = echo_agent::skills::external::SkillDocument::parse(
@@ -2533,7 +2805,7 @@ mod tests {
 
         descriptor.location = temp
             .path()
-            .join("workspace-b/.eclip/skills/test-skill/SKILL.md");
+            .join("workspace-b/.echo/skills/test-skill/SKILL.md");
         assert!(
             !echo_agent::skills::external::SkillLoadPolicy::allows(&integration, &descriptor,)
                 .await
@@ -2544,7 +2816,7 @@ mod tests {
     #[tokio::test]
     async fn skill_policy_allows_linked_project_skills() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace/.eclip");
+        let echo_dir = temp.path().join("workspace/.echo");
         let project_root = temp.path().join("project");
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = ReviewIntegration::new_with_project_root(
@@ -2558,7 +2830,7 @@ mod tests {
         )
         .map_err(|error| error.to_string())?
         .into_descriptor();
-        descriptor.location = project_root.join(".eclip/skills/project-skill/SKILL.md");
+        descriptor.location = project_root.join(".echo/skills/project-skill/SKILL.md");
 
         assert!(
             echo_agent::skills::external::SkillLoadPolicy::allows(&integration, &descriptor,).await
@@ -2569,16 +2841,21 @@ mod tests {
     #[tokio::test]
     async fn skill_policy_rejects_unreadable_curator_state() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace/.eclip");
-        let state_path = echo_dir.join("evolution/curator-state.json");
-        let state_parent = state_path
-            .parent()
-            .ok_or_else(|| "curator state path has no parent".to_string())?;
-        std::fs::create_dir_all(state_parent).map_err(|error| error.to_string())?;
-        std::fs::write(&state_path, b"{not-json").map_err(|error| error.to_string())?;
-
+        let echo_dir = temp.path().join("workspace/.echo");
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = ReviewIntegration::new(ReviewConfig::default(), echo_dir.clone(), store);
+        let evolution = integration
+            .binding_snapshot()
+            .evolution
+            .ok_or_else(|| "fixture evolution owner missing".to_string())?;
+        let invalid = serde_json::json!({"not":"a valid SkillMeta"});
+        let digest =
+            echo_agent::evolution::mutation_payload_digest(&invalid).map_err(|e| e.to_string())?;
+        evolution.database().transaction_blocking(None,|transaction|{
+            let content=echo_agent::sqlite::put_json(transaction,echo_agent::sqlite::CODEC_JSON,&invalid)?;
+            transaction.execute("INSERT INTO echo_agent_mutation_operation(scope_id,operation_id,mutation_kind,target_key,phase,request_digest,payload_content_id,updated_at) VALUES(?1,'corrupt-curator','curator_skill','test-skill','settled',?2,?3,?4)",echo_agent::sqlite::rusqlite::params![evolution.scope_id(),digest.as_slice(),content,chrono::Utc::now().to_rfc3339()]).map_err(|e|echo_agent::error::ReactError::Other(e.to_string()))?;
+            Ok(())
+        }).map_err(|e|e.to_string())?;
         let mut descriptor = echo_agent::skills::external::SkillDocument::parse(
             "---\nname: test-skill\ndescription: test skill\n---\nbody",
         )
@@ -2590,23 +2867,31 @@ mod tests {
             !echo_agent::skills::external::SkillLoadPolicy::allows(&integration, &descriptor,)
                 .await
         );
-        assert_eq!(
-            std::fs::read_to_string(state_path).map_err(|error| error.to_string())?,
-            "{not-json"
+        assert!(
+            integration.curator().load_state().is_err(),
+            "corrupt authoritative SQL row must remain unchanged"
         );
+        assert!(!echo_dir.join("evolution/curator-state.json").exists());
         Ok(())
     }
 
     #[tokio::test]
     async fn memory_conflicts_are_queued_without_mutating_the_store() -> Result<(), String> {
         use echo_agent::evolution::ReviewConfig;
-        use echo_agent::memory::{
-            InMemoryStore, MemoryMeta, MemorySource, MemoryStatus, MemoryType,
-        };
+        use echo_agent::memory::{MemoryMeta, MemorySource, MemoryStatus, MemoryType};
 
-        let store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let ri = ReviewIntegration::new(ReviewConfig::default(), temp.path().join(".eclip"), store);
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = temp.path().join(".echo");
+        let evolution = test_evolution_store(&root)?;
+        let store = Arc::new(
+            echo_agent::memory::SqliteMemoryKv::new(
+                evolution.database().clone(),
+                evolution.scope_id(),
+            )
+            .map_err(|e| e.to_string())?,
+        ) as Arc<dyn Store>;
+        let ri = ReviewIntegration::new(ReviewConfig::default(), root, store)
+            .with_evolution_store(evolution);
         let layer_manager = ri
             .lease_generation()
             .map_err(|error| error.to_string())?
@@ -2656,7 +2941,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = Arc::new(ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eclip"),
+            temp.path().join("workspace/.echo"),
             Arc::new(echo_agent::memory::InMemoryStore::new()),
         ));
         let primary = projection_test_agent()?;
@@ -2715,7 +3000,7 @@ mod tests {
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = temp.path().join("shared-rule-projection");
-        std::fs::create_dir_all(root.join(".eclip")).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(root.join(".echo")).map_err(|error| error.to_string())?;
         {
             // 真实 Git 准备不能借用夹具父目录中的仓库；在本目录初始化并核对根。
             let directory = root.as_path();
@@ -2770,7 +3055,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active: chrono::Utc::now(),
         };
-        let echo_dir = root.join(".eclip");
+        let echo_dir = root.join(".echo");
         std::fs::write(echo_dir.join("learned-rules.md"), "ORIGINAL_SHARED_RULE")
             .map_err(|error| error.to_string())?;
         let store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
@@ -2788,6 +3073,26 @@ mod tests {
             .initialize_rule_promotions()
             .await
             .map_err(|error| error.to_string())?;
+        // This seed needs process services, while the original workspace Host
+        // remains the sole owner of its SQLite data and execution target.
+        let product_data_io = crate::product_data_io::ProductDataIoService::new();
+        let resources = crate::runtime::ApplicationLifecycleRetention::resource_scope_for_test();
+        let registry = WorkspaceRuntimeRegistry::new_with_product_data_io(product_data_io.clone());
+        registry.bind_lifecycle_retention(&resources);
+        let host = registry
+            .get_or_open(workspace)
+            .await
+            .map_err(|error| error.to_string())?;
+        let command_cells =
+            crate::tasks::task_runtime::command_cells::CommandCellRuntimeService::new(
+                host.project_executor(),
+                host.resources().chat_events(),
+                product_data_io.clone(),
+            )?;
+        let mcp_runtime = crate::mcp_config_runtime::McpConfigRuntime::from_snapshot(
+            temp.path().join("mcp.json"),
+            Default::default(),
+        );
         let seed = Arc::new(
             AgentPool::new_for_test(
                 seed_primary.clone(),
@@ -2796,8 +3101,13 @@ mod tests {
                 4,
                 false,
             )
-            .await,
+            .await
+            .with_workspace_fork_services_for_test(command_cells.clone(), product_data_io.clone())
+            .map_err(|error| error.to_string())?,
         );
+        seed.bind_lifecycle_retention(&resources);
+        seed.update_mcp_config_snapshot(mcp_runtime.snapshot().await)
+            .await;
         integration
             .bind_rule_projection_pool(&seed)
             .await
@@ -2808,11 +3118,6 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let seed_existing_agent = seed_existing.agent();
         drop(seed_existing);
-        let registry = WorkspaceRuntimeRegistry::new();
-        let host = registry
-            .get_or_open(workspace)
-            .await
-            .map_err(|error| error.to_string())?;
         let execution = host
             .get_or_open_execution(&seed)
             .await
@@ -2856,10 +3161,9 @@ mod tests {
         // A malformed instruction source belonging to another live target is
         // rejected before rule files or the source Memory acquire new effects.
         let broken_project = temp.path().join("broken-explicit-project");
-        std::fs::create_dir_all(broken_project.join(".eclip"))
-            .map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(broken_project.join(".echo")).map_err(|error| error.to_string())?;
         std::fs::create_dir(broken_project.join(".git")).map_err(|error| error.to_string())?;
-        std::fs::write(broken_project.join(".eclip/project.md"), [0xff])
+        std::fs::write(broken_project.join(".echo/project.md"), [0xff])
             .map_err(|error| error.to_string())?;
         let broken_primary = projection_test_agent()?;
         integration
@@ -2961,11 +3265,14 @@ mod tests {
                 Some(expected.clone())
             );
         }
-        registry
-            .shutdown()
-            .await
-            .map_err(|error| error.to_string())?;
-        seed.shutdown().await?;
+        let workspaces_closed = registry.shutdown().await.map_err(|error| error.to_string());
+        let seed_closed = seed.shutdown().await;
+        let cells_closed = command_cells.shutdown().await;
+        let product_io_closed = product_data_io.join_shutdown().await;
+        workspaces_closed?;
+        seed_closed?;
+        cells_closed?;
+        product_io_closed?;
         Ok(())
     }
 
@@ -2974,7 +3281,7 @@ mod tests {
     -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = temp.path().join("workspace");
-        let echo_dir = root.join(".eclip");
+        let echo_dir = root.join(".echo");
         std::fs::create_dir_all(root.join(".git")).map_err(|error| error.to_string())?;
         std::fs::create_dir_all(&echo_dir).map_err(|error| error.to_string())?;
         let rules_path = echo_dir.join("learned-rules.md");
@@ -3061,7 +3368,7 @@ mod tests {
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = temp.path().join("workspace");
-        let echo_dir = root.join(".eclip");
+        let echo_dir = root.join(".echo");
         std::fs::create_dir_all(root.join(".git")).map_err(|error| error.to_string())?;
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         TypedMemoryStore::new(store.clone())
@@ -3115,18 +3422,19 @@ mod tests {
 
         inject_projection_fault(&integration, RuleProjectionFault::Pool);
         assert!(integration.promote_rule(&proposal).await.is_err());
-        let receipts_dir = echo_dir.join("evolution/rule-promotions");
-        let receipt_path = std::fs::read_dir(&receipts_dir)
-            .map_err(|error| error.to_string())?
-            .filter_map(std::result::Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
-            .ok_or_else(|| "effects receipt was not persisted".to_string())?;
-        let effects: RulePromotionReceipt = serde_json::from_slice(
-            &std::fs::read(&receipt_path).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-        assert_eq!(effects.phase, RulePromotionPhase::EffectsApplied);
+        let operations = integration
+            .binding_snapshot()
+            .operations()
+            .map_err(|e| e.to_string())?;
+        let effects = operations
+            .incomplete("rule_promotion")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(effects.len(), 1, "effects receipt was not persisted");
+        assert_eq!(
+            effects.first().map(|row| row.phase),
+            Some(echo_agent::evolution::MutationPhase::EffectsApplied)
+        );
+        assert!(!echo_dir.join("evolution/rule-promotions").exists());
 
         let committed = integration
             .promote_rule(&proposal)
@@ -3157,7 +3465,7 @@ mod tests {
         let first_store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
         let ri = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("first/.eclip"),
+            temp.path().join("first/.echo"),
             first_store,
         );
         let writes = Arc::new(AtomicUsize::new(0));
@@ -3201,7 +3509,7 @@ mod tests {
         use echo_agent::memory::{InMemoryStore, MemoryMeta, MemorySource, MemoryType};
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace/.eclip");
+        let echo_dir = temp.path().join("workspace/.echo");
         std::fs::create_dir_all(&echo_dir).map_err(|error| error.to_string())?;
         let integration = Arc::new(ReviewIntegration::new_scoped(
             ReviewConfig::default(),
@@ -3269,7 +3577,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = ReviewIntegration::new_scoped(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eclip"),
+            temp.path().join("workspace/.echo"),
             Arc::new(InMemoryStore::new()),
             "workspace:review".to_string(),
             "generation-review".to_string(),
@@ -3343,7 +3651,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eclip"),
+            temp.path().join("workspace/.echo"),
             Arc::new(InMemoryStore::new()),
         );
         let primary = projection_test_agent()?;
@@ -3385,7 +3693,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eclip"),
+            temp.path().join("workspace/.echo"),
             Arc::new(InMemoryStore::new()),
         );
         let lease = integration
@@ -3442,7 +3750,7 @@ mod tests {
     async fn strict_read_failure_preserves_last_good_and_owned_repair_publishes_next()
     -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace/.eclip");
+        let echo_dir = temp.path().join("workspace/.echo");
         std::fs::create_dir_all(&echo_dir).map_err(|error| error.to_string())?;
         let memory_path = echo_dir.join("MEMORY.md");
         std::fs::write(&memory_path, "last known good").map_err(|error| error.to_string())?;
@@ -3509,7 +3817,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eclip"),
+            temp.path().join("workspace/.echo"),
             Arc::new(InMemoryStore::new()),
         );
         let primary = projection_test_agent()?;
@@ -3551,7 +3859,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eclip"),
+            temp.path().join("workspace/.echo"),
             Arc::new(echo_agent::memory::InMemoryStore::new()),
         );
         let primary = projection_test_agent()?;
@@ -3584,7 +3892,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace/.eclip"),
+            temp.path().join("workspace/.echo"),
             Arc::new(echo_agent::memory::InMemoryStore::new()),
         );
         let primary = projection_test_agent()?;
@@ -3641,7 +3949,7 @@ mod tests {
         let store_a = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = Arc::new(ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace-a/.eclip"),
+            temp.path().join("workspace-a/.echo"),
             store_a,
         ));
         let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
@@ -3669,10 +3977,7 @@ mod tests {
         let next = integration
             .lease_generation()
             .map_err(|error| error.to_string())?;
-        assert_eq!(
-            next.echo_agent_dir(),
-            temp.path().join("workspace-a/.eclip")
-        );
+        assert_eq!(next.echo_agent_dir(), temp.path().join("workspace-a/.echo"));
         Ok(())
     }
 
@@ -3697,7 +4002,7 @@ mod tests {
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = Arc::new(ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace-a/.eclip"),
+            temp.path().join("workspace-a/.echo"),
             store,
         ));
         let (child_started_sender, child_started_receiver) = tokio::sync::oneshot::channel();
@@ -3750,7 +4055,7 @@ mod tests {
     async fn dropped_observer_does_not_cancel_completed_evidence_settlement() -> Result<(), String>
     {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace-a/.eclip");
+        let echo_dir = temp.path().join("workspace-a/.echo");
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = Arc::new(ReviewIntegration::new(
             ReviewConfig::default(),
@@ -3819,7 +4124,7 @@ mod tests {
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = Arc::new(ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace-a/.eclip"),
+            temp.path().join("workspace-a/.echo"),
             store,
         ));
         let completed_child = async {
@@ -3877,7 +4182,7 @@ mod tests {
         fault: ReviewAppendFault,
     ) -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join("workspace/.eclip");
+        let root = temp.path().join("workspace/.echo");
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration =
             ReviewIntegration::new(ReviewConfig::default(), root.clone(), store.clone());
@@ -3911,7 +4216,7 @@ mod tests {
             .track_review_operation(identity.clone(), review)
             .await?;
         let operation_id = pass.operation_id().to_string();
-        ReviewReceiptStore::fail_next_append_for_test(&root, fault);
+        ReviewReceiptStore::fail_next_append_for_test(&operation_id, fault);
         release_sender
             .send(())
             .map_err(|_| "review release failed".to_string())?;
@@ -4007,7 +4312,7 @@ mod tests {
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = Arc::new(ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace-a/.eclip"),
+            temp.path().join("workspace-a/.echo"),
             store,
         ));
         let child =
@@ -4045,18 +4350,24 @@ mod tests {
     #[tokio::test]
     async fn admission_failure_never_polls_the_review() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join("workspace/.eclip");
+        let root = temp.path().join("workspace/.echo");
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
             root.clone(),
             Arc::new(echo_agent::memory::InMemoryStore::new()),
         );
+        // Without a durable receipt owner the admission fails closed; the case
+        // also proves the retired journal path is never created. The owner is
+        // dropped before the generation lease pins the binding.
+        integration.clear_evolution_store();
         let lease = integration
             .lease_generation()
             .map_err(|error| error.to_string())?;
-        lease.layer_manager().map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(root.join("evolution/background-review.jsonl"))
-            .map_err(|error| error.to_string())?;
+        let manager_error = lease
+            .layer_manager()
+            .err()
+            .ok_or_else(|| "un-injected layer manager unexpectedly succeeded".to_string())?;
+        assert!(manager_error.to_string().contains("EvolutionStore"));
         let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let observed = polled.clone();
         let review = async move {
@@ -4079,20 +4390,31 @@ mod tests {
                 .is_err()
         );
         assert!(!polled.load(Ordering::SeqCst));
+        assert!(
+            !root
+                .join("evolution")
+                .join("background-review.jsonl")
+                .exists(),
+            "the retired review journal must never be created"
+        );
+        assert!(
+            !root.join("evolution").exists(),
+            "missing owner must not open any retired evolution journal"
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn durable_unsettled_identity_blocks_retry_until_terminal() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join("workspace/.eclip");
+        let root = temp.path().join("workspace/.echo");
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
             root.clone(),
             Arc::new(echo_agent::memory::InMemoryStore::new()),
         );
         let identity = echo_agent::evolution::ReviewIdentity::for_run("durable-retry");
-        let receipts = ReviewReceiptStore::open(&root)?;
+        let receipts = ReviewReceiptStore::with_sqlite(test_evolution_store(&root)?);
         receipts.admit(
             "interrupted-operation".to_string(),
             identity.clone(),
@@ -4179,7 +4501,7 @@ mod tests {
             let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
             let integration = ReviewIntegration::new(
                 ReviewConfig::default(),
-                temp.path().join("workspace/.eclip"),
+                temp.path().join("workspace/.echo"),
                 Arc::new(echo_agent::memory::InMemoryStore::new()),
             );
             let observer = Arc::new(ParkedObserver {
@@ -4266,7 +4588,7 @@ mod tests {
         use echo_agent::evolution::{SkillLifecycle, SkillMeta, SkillMutationKind};
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join("workspace/.eclip");
+        let root = temp.path().join("workspace/.echo");
         let skill_path = root.join("skills/manual/SKILL.md");
         std::fs::create_dir_all(
             skill_path
@@ -4379,26 +4701,23 @@ mod tests {
 
     #[test]
     fn failed_trigger_flush_stays_owned_and_retries_exactly_once() -> Result<(), String> {
+        const CONTENT: &str = "queued trigger survives an inbox failure";
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let echo_dir = temp.path().join("workspace-a/.eclip");
-        std::fs::create_dir_all(&echo_dir).map_err(|error| error.to_string())?;
-        let blocked_parent = echo_dir.join("evolution");
-        std::fs::write(&blocked_parent, b"blocks directory creation")
-            .map_err(|error| error.to_string())?;
+        let echo_dir = temp.path().join("workspace-a/.echo");
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = ReviewIntegration::new(ReviewConfig::default(), echo_dir.clone(), store);
         integration.queue_trigger(
             EvidenceCandidateDraft {
                 kind: EvidenceKind::ProjectFact,
                 scope: None,
-                content: "workspace uses Rust".to_string(),
+                content: CONTENT.to_string(),
                 evidence: vec![EvidenceRef {
                     source: EvidenceSource::TriggerDetector,
                     source_run_id: None,
                     source_role: Some("user".to_string()),
                     source_turn: None,
                     source_memory_key: None,
-                    quote: "workspace uses Rust".to_string(),
+                    quote: CONTENT.to_string(),
                 }],
                 action: None,
                 confidence: 0.9,
@@ -4406,6 +4725,9 @@ mod tests {
             None,
         );
 
+        // The next inbox write for this exact candidate fails, so the pass must
+        // keep the item owned instead of dropping or duplicating it.
+        crate::evolution::sqlite_ops::fail_next_evidence_write_for_content(CONTENT);
         let first = integration
             .lease_generation()
             .map_err(|error| error.to_string())?;
@@ -4414,7 +4736,6 @@ mod tests {
         assert_eq!(failed.failures, 1);
         drop(first);
 
-        std::fs::remove_file(&blocked_parent).map_err(|error| error.to_string())?;
         let retry = integration
             .lease_generation()
             .map_err(|error| error.to_string())?;
@@ -4435,7 +4756,7 @@ mod tests {
         let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
         let integration = ReviewIntegration::new(
             ReviewConfig::default(),
-            temp.path().join("workspace-a/.eclip"),
+            temp.path().join("workspace-a/.echo"),
             store,
         );
         for index in 0..=MAX_PENDING_TRIGGERS {
@@ -4461,6 +4782,237 @@ mod tests {
                 .last_error
                 .is_some_and(|error| error.contains("capacity"))
         );
+        Ok(())
+    }
+
+    /// An un-injected owner must fail explicitly and must not create any of the
+    /// retired evolution files.
+    #[test]
+    fn un_injected_owner_fails_explicitly_without_creating_files() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path().join("workspace/.echo");
+        let integration = ReviewIntegration::new(
+            ReviewConfig::default(),
+            root.clone(),
+            Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>,
+        );
+        // A cached manager from the original valid binding cannot grant
+        // access after that binding no longer has its required owner.
+        let _cached_manager = integration
+            .lease_generation()
+            .map_err(|error| error.to_string())?
+            .layer_manager()
+            .map_err(|error| error.to_string())?;
+        integration.clear_evolution_store();
+
+        let evidence = integration.evidence_store();
+        assert!(!evidence.is_sqlite(), "no owner means no SQLite authority");
+        assert_eq!(
+            evidence.path(),
+            root.as_path(),
+            "without an owner the state root is reported, not an inbox file"
+        );
+        let upsert_error = evidence
+            .upsert(EvidenceCandidateDraft {
+                kind: EvidenceKind::ProjectFact,
+                scope: None,
+                content: "un-injected inbox candidate".to_string(),
+                evidence: vec![EvidenceRef {
+                    source: EvidenceSource::AutoMemory,
+                    source_run_id: None,
+                    source_role: None,
+                    source_turn: None,
+                    source_memory_key: None,
+                    quote: "no durable owner".to_string(),
+                }],
+                action: None,
+                confidence: 0.9,
+            })
+            .err()
+            .ok_or_else(|| "un-injected inbox write unexpectedly succeeded".to_string())?;
+        assert!(
+            upsert_error.contains("EvolutionStore"),
+            "error must name the required injection: {upsert_error}"
+        );
+        assert!(
+            evidence.list().is_err(),
+            "un-injected read must fail closed"
+        );
+
+        let change_error = integration
+            .change_log()
+            .err()
+            .ok_or_else(|| "un-injected change audit unexpectedly succeeded".to_string())?;
+        assert!(
+            change_error.to_string().contains("EvolutionStore"),
+            "audit error must name the required injection: {change_error}"
+        );
+
+        let lease = integration
+            .lease_generation()
+            .map_err(|error| error.to_string())?;
+        let manager_error = lease
+            .layer_manager()
+            .err()
+            .ok_or_else(|| "cached manager bypassed the missing owner".to_string())?;
+        assert!(
+            manager_error.to_string().contains("EvolutionStore"),
+            "manager error must name the required injection: {manager_error}"
+        );
+        let receipt_error = lease
+            .background_review_receipt("un-injected-operation")
+            .err()
+            .ok_or_else(|| "un-injected review receipt unexpectedly resolved".to_string())?;
+        assert!(
+            receipt_error.contains("EvolutionStore"),
+            "receipt error must name the required injection: {receipt_error}"
+        );
+        assert!(
+            !root.join("evolution").exists(),
+            "retired evolution directory was created under {root:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn un_injected_layer_manager_preserves_legacy_files_without_sidecars() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path().join("workspace/.echo");
+        let evolution = root.join("evolution");
+        std::fs::create_dir_all(&evolution).map_err(|error| error.to_string())?;
+        let fixtures: [(&str, &[u8]); 2] = [
+            ("change-log.jsonl", b"invalid synthetic legacy change log\n"),
+            (
+                "memory-operations.jsonl",
+                b"invalid synthetic legacy operations\n",
+            ),
+        ];
+        for (name, bytes) in &fixtures {
+            std::fs::write(evolution.join(name), bytes).map_err(|error| error.to_string())?;
+        }
+        let integration = ReviewIntegration::new(
+            ReviewConfig::default(),
+            root,
+            Arc::new(echo_agent::memory::InMemoryStore::new()),
+        );
+        integration.clear_evolution_store();
+        let error = integration
+            .lease_generation()
+            .map_err(|error| error.to_string())?
+            .layer_manager()
+            .err()
+            .ok_or_else(|| "missing owner opened a legacy layer manager".to_string())?;
+        assert!(error.to_string().contains("EvolutionStore"));
+        for (name, bytes) in &fixtures {
+            assert_eq!(
+                std::fs::read(evolution.join(name)).map_err(|error| error.to_string())?,
+                *bytes,
+                "legacy bytes changed for {name}"
+            );
+        }
+        let mut names = std::fs::read_dir(&evolution)
+            .map_err(|error| error.to_string())?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "change-log.jsonl".to_string(),
+                "memory-operations.jsonl".to_string()
+            ],
+            "missing owner created a retired journal or sidecar"
+        );
+        Ok(())
+    }
+
+    /// The injected SQLite owner replaces the review/evidence JSONL files for
+    /// the same integration, and reopening sees the current rows directly.
+    #[tokio::test]
+    async fn injected_sqlite_owner_replaces_review_and_evidence_files() -> Result<(), String> {
+        use echo_agent::evolution::ChangeLog;
+        use echo_agent::sqlite::SqliteDatabase;
+
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path().join(".echo");
+        let database = SqliteDatabase::open_workspace(
+            root.join("state.sqlite"),
+            "test-generation",
+            "workspace-test",
+        )
+        .map_err(|error| error.to_string())?;
+        let evolution = Arc::new(
+            EvolutionStore::new(database, "workspace-test").map_err(|error| error.to_string())?,
+        );
+        let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
+        let integration = ReviewIntegration::new(ReviewConfig::default(), root.clone(), store)
+            .with_evolution_store(evolution.clone());
+        let evidence = integration.evidence_store();
+        assert!(
+            evidence.is_sqlite(),
+            "review inbox must use the SQLite owner"
+        );
+        assert_eq!(
+            evidence.path(),
+            evolution.physical_path(),
+            "review inbox must read the shared database file"
+        );
+        evidence
+            .upsert(EvidenceCandidateDraft {
+                kind: EvidenceKind::ProjectFact,
+                scope: None,
+                content: "sqlite review inbox".to_string(),
+                evidence: vec![EvidenceRef {
+                    source: EvidenceSource::BackgroundReviewer,
+                    source_run_id: Some("run-sql".to_string()),
+                    source_role: None,
+                    source_turn: None,
+                    source_memory_key: None,
+                    quote: "durable row".to_string(),
+                }],
+                action: None,
+                confidence: 0.9,
+            })
+            .map_err(|error| error.to_string())?;
+        let change = echo_agent::evolution::ChangeEntryBuilder::new(
+            echo_agent::evolution::EntityType::Rule,
+            "learned-rules.md",
+            echo_agent::evolution::ChangeType::Promote,
+        )
+        .reason("sqlite rule promotion")
+        .trigger("review")
+        .build_with("chg-sql-owner", chrono::Utc::now());
+        integration
+            .change_log()
+            .map_err(|error| error.to_string())?
+            .record(change)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(evolution.change_log().len(), 1);
+
+        // Reopen on the same database: current rows are read directly and no
+        // evidence/review JSONL file was created.
+        let reopened = ReviewIntegration::new(
+            ReviewConfig::default(),
+            root.clone(),
+            Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>,
+        )
+        .with_evolution_store(evolution);
+        assert_eq!(
+            reopened
+                .evidence_store()
+                .list()
+                .map_err(|error| error.to_string())?
+                .len(),
+            1
+        );
+        for retired in [
+            root.join("evolution").join("evidence-candidates.jsonl"),
+            root.join("evolution").join("background-review.jsonl"),
+            root.join("evolution").join("change-log.jsonl"),
+        ] {
+            assert!(!retired.exists(), "retired path was recreated: {retired:?}");
+        }
         Ok(())
     }
 }

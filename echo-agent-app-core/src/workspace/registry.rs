@@ -2,7 +2,7 @@
 //!
 //! 管理工作区的创建、发现、切换和删除。
 //! 支持两种工作区位置：
-//! - 默认：`~/.eclip/workspaces/{id}/`
+//! - 默认：`~/.echo/workspaces/{id}/`
 //! - 自定义：用户指定的任意目录
 //!
 //! 所有工作区通过 `registry.json` 索引文件统一追踪。
@@ -65,7 +65,7 @@ impl RegistryIndex {
 ///
 /// 管理所有工作区的生命周期，支持默认路径和自定义路径。
 pub struct WorkspaceRegistry {
-    /// 工作区基础目录，通常为 `~/.eclip/workspaces/`。
+    /// 工作区基础目录，通常为 `~/.echo/workspaces/`。
     base_dir: PathBuf,
     manifest_failures: std::sync::Mutex<HashMap<PathBuf, String>>,
 }
@@ -308,7 +308,7 @@ impl WorkspaceRegistry {
             self.save_index(&index)
         })();
         if let Err(error) = publish {
-            // A pre-existing .eclip may contain user-owned Skills/rules even
+            // A pre-existing .echo may contain user-owned Skills/rules even
             // without a Workspace manifest. Never adopt its contents as ours.
             let cleanup = if created_state_dir {
                 fs::remove_dir_all(&state_dir)
@@ -390,6 +390,14 @@ impl WorkspaceRegistry {
     ///
     /// 同时扫描索引文件和基础目录，索引可由当前 manifest 重建。
     pub fn list(&self) -> anyhow::Result<Vec<Workspace>> {
+        self.list_with_completeness()
+            .map(|(workspaces, _)| workspaces)
+    }
+
+    /// Background absence checks must retain failures of known manifest rows;
+    /// a usable UI listing alone is not proof that every storage scope was seen.
+    pub(crate) fn list_with_completeness(&self) -> anyhow::Result<(Vec<Workspace>, bool)> {
+        let mut complete = true;
         let mut workspaces = Vec::new();
         let mut seen_ids = std::collections::HashSet::new();
 
@@ -401,6 +409,7 @@ impl WorkspaceRegistry {
             let data = match fs::read_to_string(&manifest) {
                 Ok(data) => data,
                 Err(error) => {
+                    complete = false;
                     self.warn_manifest_failure(
                         id_str,
                         &root,
@@ -412,6 +421,19 @@ impl WorkspaceRegistry {
             };
             match serde_json::from_str::<Workspace>(&data) {
                 Ok(mut ws) => {
+                    if ws.id.as_str() != id_str
+                        || ws.root.canonicalize().ok() != root.canonicalize().ok()
+                        || !root.is_dir()
+                    {
+                        complete = false;
+                        self.warn_manifest_failure(
+                            id_str,
+                            &root,
+                            &manifest,
+                            "manifest identity differs from its registered root".into(),
+                        );
+                        continue;
+                    }
                     if let Ok(mut failures) = self.manifest_failures.lock() {
                         failures.remove(&manifest);
                     }
@@ -419,18 +441,28 @@ impl WorkspaceRegistry {
                     seen_ids.insert(id_str.clone());
                     workspaces.push(ws);
                 }
-                Err(error) => self.warn_manifest_failure(
-                    id_str,
-                    &root,
-                    &manifest,
-                    format!("invalid manifest: {error}"),
-                ),
+                Err(error) => {
+                    complete = false;
+                    self.warn_manifest_failure(
+                        id_str,
+                        &root,
+                        &manifest,
+                        format!("invalid manifest: {error}"),
+                    );
+                }
             }
         }
 
         // 2. 扫描基础目录以重建缺失的索引投影。
         if let Ok(entries) = fs::read_dir(&self.base_dir) {
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(_) => {
+                        complete = false;
+                        continue;
+                    }
+                };
                 let path = entry.path();
                 if !path.is_dir() {
                     continue;
@@ -439,19 +471,37 @@ impl WorkspaceRegistry {
                 if !manifest.exists() {
                     continue;
                 }
-                if let Ok(data) = fs::read_to_string(&manifest)
-                    && let Ok(mut ws) = serde_json::from_str::<Workspace>(&data)
-                    && !seen_ids.contains(ws.id.as_str())
-                {
-                    ws.refresh_product_data_generation();
-                    workspaces.push(ws);
+                let data = match fs::read_to_string(&manifest) {
+                    Ok(data) => data,
+                    Err(_) => {
+                        complete = false;
+                        continue;
+                    }
+                };
+                match serde_json::from_str::<Workspace>(&data) {
+                    Ok(mut ws) => {
+                        if ws.root.canonicalize().ok() != path.canonicalize().ok() {
+                            complete = false;
+                            continue;
+                        }
+                        if !seen_ids.contains(ws.id.as_str()) {
+                            ws.refresh_product_data_generation();
+                            seen_ids.insert(ws.id.to_string());
+                            workspaces.push(ws);
+                        }
+                    }
+                    Err(_) => {
+                        complete = false;
+                    }
                 }
             }
+        } else {
+            complete = false;
         }
 
         // 按最后活跃时间降序
         workspaces.sort_by_key(|w| std::cmp::Reverse(w.last_active));
-        Ok(workspaces)
+        Ok((workspaces, complete))
     }
 
     /// 删除工作区。
@@ -481,6 +531,16 @@ impl WorkspaceRegistry {
                 // The Workspace owns its link, never the linked directory.
                 fs::remove_file(&state_dir)?;
             } else {
+                // The original App lifecycle has retired/drained this host.
+                // Refuse retained SQLite owners before removing any manifest
+                // or other state, and bind deletion to this exact incarnation.
+                let workspace = self.inspect(id)?;
+                let identity = super::WorkspaceIoIdentity::workspace(&workspace);
+                echo_agent::sqlite::SqliteDatabase::remove_closed_workspace(
+                    state_dir.join("state.sqlite"),
+                    identity.host_generation(),
+                    identity.workspace_id(),
+                )?;
                 // 本地目录可能混有用户规则和扩展；只删除已知产品数据，
                 // 保留 project.md/local.md、Skills/Subagents 与未知内容。
                 for directory in [
@@ -607,7 +667,7 @@ impl WorkspaceRegistry {
         None
     }
 
-    /// 通过向上遍历目录查找 `.eclip/workspace.json` 来检测工作区。
+    /// 通过向上遍历目录查找 `.echo/workspace.json` 来检测工作区。
     pub fn detect_from_manifest(cwd: &Path) -> Option<Workspace> {
         let mut current = cwd.to_path_buf();
         loop {
@@ -643,6 +703,36 @@ impl WorkspaceRegistry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cold_listing_does_not_turn_a_missing_known_manifest_into_complete_absence()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("registry");
+        let registry = WorkspaceRegistry::with_base_dir(root.clone())?;
+        let first = registry.create("complete-valid", WorkspaceKind::General)?;
+        let missing = registry.create("complete-missing", WorkspaceKind::General)?;
+        let manifest = WorkspaceLayout::manifest(&missing.root);
+        let original = std::fs::read(&manifest)?;
+        std::fs::remove_file(&manifest)?;
+        drop(registry);
+        let cold = WorkspaceRegistry::with_base_dir(root)?;
+        let (listed, complete) = cold.list_with_completeness()?;
+        assert!(!complete);
+        assert!(listed.iter().any(|workspace| workspace.id == first.id));
+        assert!(!listed.iter().any(|workspace| workspace.id == missing.id));
+        assert_eq!(cold.list()?.len(), listed.len());
+        assert!(!manifest.exists());
+        std::fs::write(&manifest, &original)?;
+        let (_, restored) = cold.list_with_completeness()?;
+        assert!(restored);
+        std::fs::write(&manifest, b"{invalid current manifest")?;
+        assert!(!cold.list_with_completeness()?.1);
+        assert_eq!(std::fs::read(&manifest)?, b"{invalid current manifest");
+        std::fs::write(&manifest, original)?;
+        assert!(cold.list_with_completeness()?.1);
+        Ok(())
+    }
+
     use super::*;
 
     #[test]
@@ -899,6 +989,64 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn sqlite_workspace_delete_recreate_removes_only_closed_owned_database()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("README.md"), b"user project")?;
+        let registry = WorkspaceRegistry::with_base_dir(temp.path().join("registry"))?;
+        let first = registry.create_at("sqlite-recreate", WorkspaceKind::General, root.clone())?;
+        let resources = crate::workspace::runtime::WorkspaceRuntimeResources::prepare(
+            first.clone(),
+            crate::product_data_io::ProductDataIoService::new(),
+        )
+        .await?;
+        let state_dir = WorkspaceLayout::state_dir(&root);
+        let database = state_dir.join("state.sqlite");
+        assert!(database.is_file());
+        std::fs::write(state_dir.join("local.md"), b"user rules")?;
+        drop(resources);
+        registry.delete(&first.id)?;
+        assert!(
+            !database.exists(),
+            "deleted host left its SQLite authority behind"
+        );
+        assert_eq!(std::fs::read(root.join("README.md"))?, b"user project");
+        assert_eq!(std::fs::read(state_dir.join("local.md"))?, b"user rules");
+        let recreated = registry.create_at("sqlite-recreate", WorkspaceKind::General, root)?;
+        assert_ne!(first.created_at, recreated.created_at);
+        let reopened = crate::workspace::runtime::WorkspaceRuntimeResources::prepare(
+            recreated,
+            crate::product_data_io::ProductDataIoService::new(),
+        )
+        .await?;
+        drop(reopened);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_workspace_delete_refuses_live_database_owner() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let registry = WorkspaceRegistry::with_base_dir(temp.path().join("registry"))?;
+        let workspace = registry.create("sqlite-live", WorkspaceKind::General)?;
+        let resources = crate::workspace::runtime::WorkspaceRuntimeResources::prepare(
+            workspace.clone(),
+            crate::product_data_io::ProductDataIoService::new(),
+        )
+        .await?;
+        assert!(
+            registry.delete(&workspace.id).is_err(),
+            "registry must not unlink or forget a live SQLite owner"
+        );
+        assert!(WorkspaceLayout::manifest(&workspace.root).is_file());
+        assert!(registry.inspect(&workspace.id).is_ok());
+        drop(resources);
+        registry.delete(&workspace.id)?;
+        Ok(())
+    }
+
     #[test]
     fn test_delete_workspace() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -964,7 +1112,7 @@ mod tests {
             workspace.local_project_root(),
             Some(project.canonicalize()?)
         );
-        assert!(!project.join(".eclip").exists());
+        assert!(!project.join(".echo").exists());
         let reopened = registry.inspect(&workspace.id)?;
         assert_eq!(reopened.project_location(), workspace.project_location());
         registry.delete(&workspace.id)?;

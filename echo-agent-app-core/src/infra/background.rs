@@ -7,8 +7,8 @@
 /// built-in hooks that should always be present.
 ///
 /// The hook system uses YAML configuration files:
-/// - `~/.eclip/hooks.yaml` (global hooks)
-/// - `.eclip/hooks.yaml` (project-specific hooks)
+/// - `~/.echo/hooks.yaml` (global hooks)
+/// - `.echo/hooks.yaml` (project-specific hooks)
 ///
 /// Hooks can be defined for various events:
 /// - SessionStart, SessionEnd
@@ -130,66 +130,46 @@ async fn run_dreaming_pass(
     Ok(report)
 }
 
-/// 创建对话持久化 Store（文件），失败时返回 None（禁用持久化）
-pub fn create_conversation_store() -> Option<Arc<dyn ConversationStore>> {
-    let base = crate::data_root::user_data_dir();
-
-    match echo_agent::memory::FileConversationStore::new(&base) {
-        Ok(store) => {
-            tracing::info!(
-                "ConversationStore (file) 初始化: {}/conversations",
-                base.display()
-            );
-            Some(Arc::new(store))
-        }
-        Err(e) => {
-            tracing::warn!("ConversationStore 初始化失败: {e}, 禁用对话持久化");
-            None
-        }
-    }
+/// Open the default global conversation store; initialization failures abort bootstrap.
+pub fn create_conversation_store() -> anyhow::Result<Arc<dyn ConversationStore>> {
+    create_conversation_store_in(crate::data_root::user_data_dir())
 }
 
-/// 注入 ConversationStore 到 Agent（可选，仅在 store 可用时注入）
+pub fn create_conversation_store_in(
+    base_dir: impl AsRef<std::path::Path>,
+) -> anyhow::Result<Arc<dyn ConversationStore>> {
+    let database = crate::state::sqlite::open_global_database_in(base_dir)?;
+    Ok(Arc::new(
+        echo_agent::memory::SqliteConversationStore::from_database(database)?,
+    ))
+}
+
+/// Bind an explicitly provided store to an Agent.
 pub fn inject_conversation_store(agent: &AgentHandle, store: &Option<Arc<dyn ConversationStore>>) {
     if let Some(store) = store {
         agent.try_write(|a| a.set_conversation_store(store.clone()));
     }
 }
 
-/// 创建运行时状态 Store（文件），失败时返回 None（禁用 checkpoint）
-///
-/// Persists `AgentCheckpoint`s (full messages + plan + active_skills + blocked_reason)
-/// and the TaskNode DAG so a conversation can be resumed across process restarts.
-/// Distinct from [`create_conversation_store`], which only stores user-visible
-/// transcript projections.
-pub fn create_runtime_state_store() -> Option<Arc<dyn RuntimeStateStore>> {
+/// Open the same global SQLite owner used by the conversation factory.
+pub fn create_runtime_state_store() -> anyhow::Result<Arc<dyn RuntimeStateStore>> {
     create_runtime_state_store_in(crate::data_root::user_data_dir())
 }
 
-/// 创建指定 base dir 下的运行时状态 Store（U1c：文件后端，无 SQLite）。
 pub fn create_runtime_state_store_in(
     base_dir: impl AsRef<std::path::Path>,
-) -> Option<Arc<dyn RuntimeStateStore>> {
-    match echo_agent::state::FileRuntimeStateStore::new(&base_dir) {
-        Ok(store) => {
-            tracing::info!(
-                "RuntimeStateStore (file) 初始化: {}/runtime_state",
-                base_dir.as_ref().display()
-            );
-            Some(Arc::new(store))
-        }
-        Err(e) => {
-            tracing::warn!("RuntimeStateStore 初始化失败: {e}, 禁用运行时 checkpoint");
-            None
-        }
-    }
+) -> anyhow::Result<Arc<dyn RuntimeStateStore>> {
+    let database = crate::state::sqlite::open_global_database_in(base_dir)?;
+    Ok(Arc::new(
+        echo_agent::state::SqliteRuntimeStateStore::from_database(database)?,
+    ))
 }
 
-/// 动态记忆 store 的全局默认路径：`~/.eclip/store.json`。
+/// 动态记忆 SQLite owner 的全局状态根（路径定位不读取旧 store.json）。
 ///
 /// 当无 workspace/project 时使用（CLI 在非项目目录启动、GUI 未进入 workspace）。
 /// 与历史行为一致——框架默认就是这里。返回 (store_path, echo_agent_dir)：
-/// `echo_agent_dir` 是 hot 层 MEMORY.md 的落点（`.eclip/`），与 store 同根。
+/// `echo_agent_dir` 是 hot 层 MEMORY.md 的落点（`.echo/`），与 store 同根。
 pub fn global_memory_paths() -> (std::path::PathBuf, std::path::PathBuf) {
     let echo_agent_dir = crate::data_root::user_data_dir();
     let store_path = echo_agent_dir.join("store.json");
@@ -199,9 +179,9 @@ pub fn global_memory_paths() -> (std::path::PathBuf, std::path::PathBuf) {
 /// 解析当前应当使用的 memory store 路径与 echo_agent_dir。
 ///
 /// 优先级（与 hot 层 MEMORY.md 的 discover 逻辑一致）：
-/// 1. 给定 `workspace_root` → `{root}/.eclip/memory/store.json`，echo_agent_dir = `{root}/.eclip`
-/// 2. 从 `cwd` 向上发现项目根（含 `.git`/`.eclip`）→ `{root}/.eclip/memory/store.json`
-/// 3. 回退全局 `~/.eclip/store.json`
+/// 1. 给定 `workspace_root` → `{root}/.echo/memory/store.json`，echo_agent_dir = `{root}/.echo`
+/// 2. 从 `cwd` 向上发现项目根（含 `.git`/`.echo`）→ `{root}/.echo/memory/store.json`
+/// 3. 回退全局 `~/.echo/store.json`
 ///
 /// `workspace_root` 用于已切换 workspace 的场景；CLI/TUI 启动时传 None 走 cwd discover。
 pub fn resolve_memory_store_paths(
@@ -210,11 +190,9 @@ pub fn resolve_memory_store_paths(
     use crate::workspace::layout::WorkspaceLayout;
 
     // (1) 显式 workspace 根优先
-    if let Some(root) = workspace_root
-        && root.exists()
-    {
+    if let Some(root) = workspace_root {
         let store_path = WorkspaceLayout::memory_store(root);
-        let echo_agent_dir = WorkspaceLayout::state_dir(root); // {root}/.eclip
+        let echo_agent_dir = WorkspaceLayout::state_dir(root); // {root}/.echo
         return (store_path, echo_agent_dir);
     }
 
@@ -223,7 +201,7 @@ pub fn resolve_memory_store_paths(
         && let Some(root) = crate::utils::find_project_root(&cwd)
     {
         let store_path = WorkspaceLayout::memory_store(&root);
-        let echo_agent_dir = WorkspaceLayout::state_dir(&root); // {root}/.eclip
+        let echo_agent_dir = WorkspaceLayout::state_dir(&root); // {root}/.echo
         return (store_path, echo_agent_dir);
     }
 
@@ -231,37 +209,48 @@ pub fn resolve_memory_store_paths(
     global_memory_paths()
 }
 
-/// 在指定路径创建 memory store（FileStore）。
-///
-/// 调用方负责保证 `store_path` 的父目录存在（`create_memory_store_for_workspace`
-/// 会建目录；此函数只建文件）。失败时返回 None（框架随后会禁用记忆）。
+/// 选择 Agent/Review 共用的唯一记忆 owner。无显式根时只使用用户数据根，
+/// 不从进程 cwd 发现项目；目录中的 manifest 决定持久化身份。
+pub(crate) fn resolve_memory_database(
+    explicit_root: Option<&std::path::Path>,
+) -> anyhow::Result<(
+    std::path::PathBuf,
+    echo_agent::sqlite::SqliteDatabase,
+    Option<crate::workspace::Workspace>,
+)> {
+    let state_root = match explicit_root {
+        Some(root) => resolve_memory_store_paths(Some(root)).1,
+        None => crate::data_root::user_data_dir(),
+    };
+    let workspace = crate::runtime::bootstrap_review_workspace(&state_root)?;
+    let database = match workspace.as_ref() {
+        Some(workspace) => crate::state::sqlite::open_workspace_database_in(
+            &state_root,
+            &crate::workspace::WorkspaceIoIdentity::workspace(workspace),
+        )?,
+        None => crate::state::sqlite::open_global_database_in(&state_root)?,
+    };
+    Ok((state_root, database, workspace))
+}
+
+/// 将已解析的记忆位置绑定到同一状态根的 SQLite KV；不创建旧记忆文件。
+/// 旧的 store_path 仅用于定位状态根，内容从不读取或采用。
 pub fn create_memory_store_at(
     store_path: &std::path::Path,
 ) -> Option<Arc<dyn echo_agent::memory::Store>> {
-    if let Some(parent) = store_path.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        tracing::warn!(
-            path = %store_path.display(),
-            error = %e,
-            "Failed to create memory store dir; memory disabled"
-        );
-        return None;
-    }
-    match echo_agent::memory::FileStore::new(store_path) {
-        Ok(store) => {
-            tracing::info!(
-                path = %store_path.display(),
-                "Memory store (file) 初始化"
-            );
-            Some(Arc::new(store))
-        }
-        Err(e) => {
-            tracing::warn!(
-                path = %store_path.display(),
-                error = %e,
-                "FileStore 初始化失败，禁用动态记忆"
-            );
+    let parent = store_path.parent()?;
+    let state_root = if parent.file_name().is_some_and(|name| name == "memory") {
+        parent.parent()?
+    } else {
+        parent
+    };
+    match crate::state::sqlite::open_global_database_in(state_root).and_then(|database| {
+        let scope = crate::state::business_schema::business_scope_id(&database);
+        echo_agent::memory::SqliteMemoryKv::new(database, scope).map_err(anyhow::Error::new)
+    }) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(error) => {
+            tracing::warn!(%error,"SQLite memory store unavailable");
             None
         }
     }
@@ -269,7 +258,7 @@ pub fn create_memory_store_at(
 
 /// 为 workspace/project 根创建 memory store（物理隔离）。
 ///
-/// 落点：`{root}/.eclip/memory/store.json`。workspace 切换时调用以重载 store。
+/// 落点：`{root}/.echo/memory/store.json`。workspace 切换时调用以重载 store。
 pub fn create_memory_store_for_workspace(
     workspace_root: &std::path::Path,
 ) -> Option<Arc<dyn echo_agent::memory::Store>> {
@@ -277,7 +266,7 @@ pub fn create_memory_store_for_workspace(
     create_memory_store_at(&store_path)
 }
 
-/// 全局兜底 memory store（`~/.eclip/store.json`）。
+/// 全局兜底 memory store（`~/.echo/store.json`）。
 ///
 /// 用于无 workspace 时的 bootstrap，以及 exit_workspace 后的重置。
 pub fn create_global_memory_store() -> Option<Arc<dyn echo_agent::memory::Store>> {

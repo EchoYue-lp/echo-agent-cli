@@ -10,6 +10,7 @@ pub(crate) mod auto_memory;
 pub(crate) mod channel_delivery;
 pub(crate) mod chat_driver;
 pub(crate) mod chat_event_log;
+pub(crate) mod chat_preview;
 pub(crate) mod chat_resources;
 pub(crate) mod config;
 pub(crate) mod config_discovery;
@@ -20,6 +21,7 @@ pub(crate) mod conversation_deletion;
 pub(crate) mod conversation_input;
 pub(crate) mod conversation_projection;
 pub(crate) mod data_root;
+pub(crate) mod delegation_scope;
 pub(crate) mod developer_commands;
 pub(crate) mod diff;
 pub(crate) mod domain_plugin;
@@ -77,7 +79,6 @@ pub(crate) mod utils;
 pub(crate) mod webhook;
 #[cfg(feature = "channels")]
 mod weixin_cron;
-pub(crate) mod workflow_service;
 pub(crate) mod workspace;
 pub(crate) mod workspace_routing;
 

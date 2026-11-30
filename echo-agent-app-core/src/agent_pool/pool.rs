@@ -29,7 +29,7 @@ pub struct AgentPool {
     conversation_model_overrides: RwLock<HashMap<String, String>>,
     /// Working directory applied to existing and future pooled agents.
     working_dir: RwLock<Option<std::path::PathBuf>>,
-    /// Linked repository root used for project `AGENTS.md` and `.eclip/skills/`.
+    /// Linked repository root used for project `AGENTS.md` and `.echo/skills/`.
     project_root: RwLock<Option<std::path::PathBuf>>,
     permission_mode: RwLock<PermissionMode>,
     /// Workspace-scoped reasoning-depth publication. Mirrors
@@ -455,13 +455,9 @@ impl AgentPool {
             .await
             .unwrap_or_else(|| crate::infra::tool_output_artifact_config(None));
         let working_dir = runtime.agent_handle.read(|agent| agent.working_dir()).await;
-        shared.execution_scope = Some(crate::workspace::WorkspaceExecutionScope::global(
-            working_dir
-                .clone()
-                .unwrap_or_else(|| std::path::PathBuf::from(".")),
-        ));
+        shared.execution_scope = Some(runtime.execution_scope.clone());
 
-        let pool = Arc::new(Self {
+        let mut pool = Self {
             shared,
             agents: RwLock::new(HashMap::new()),
             creation: tokio::sync::Mutex::new(()),
@@ -495,7 +491,19 @@ impl AgentPool {
             tool_control: Arc::new(crate::tool_control::ToolControlService::default()),
             #[cfg(test)]
             llm_client_override: RwLock::new(None),
-        });
+        };
+        if let Some(task_runtime) = pool.shared.task_runtime_store.clone() {
+            let execution_scope = pool.shared.execution_scope.clone().ok_or_else(|| {
+                anyhow::anyhow!("business pool lost its original execution scope")
+            })?;
+            pool.bind_business_runtime(
+                task_runtime,
+                runtime.command_cell_runtime.clone(),
+                execution_scope,
+                runtime.product_data_io.clone(),
+            )?;
+        }
+        let pool = Arc::new(pool);
 
         // Bind before creating the background agent so it and every later
         // conversation start from PluginRuntimeService's committed catalog.
@@ -550,6 +558,8 @@ impl AgentPool {
             conversation_store,
             state_store,
             memory_store,
+            run_store,
+            chat_events,
             task_runtime_store,
             review_integration,
             execution_scope,
@@ -566,6 +576,7 @@ impl AgentPool {
         let shared = SharedResources {
             subagent_event_bus: self.shared.subagent_event_bus.clone(),
             tool_manager: None,
+            agent_dispatch_registration: None,
             hook_registry: None,
             sandbox_manager: Some(executor),
             local_skill_executor: self.shared.local_skill_executor.clone(),
@@ -573,19 +584,23 @@ impl AgentPool {
             workspace_data_root: Some(root.clone()),
             store: Some(memory_store),
             conversation_store: Some(conversation_store),
-            run_store: self.shared.run_store.clone(),
+            run_store: Some(run_store),
             token_tracker: self.shared.token_tracker.clone(),
             permission_service: self.shared.permission_service.clone(),
             state_store: Some(state_store),
             tool_execution_pipeline: self.shared.tool_execution_pipeline.clone(),
             review_integration: Some(review_integration),
             task_runtime_store: Some(task_runtime_store.clone()),
-            command_cell_runtime: self.shared.command_cell_runtime.clone(),
+            command_cell_runtime: self
+                .shared
+                .command_cell_runtime
+                .as_ref()
+                .map(|runtime| runtime.for_chat_events(chat_events.clone())),
             product_data_io: self.shared.product_data_io.clone(),
             execution_scope: Some(execution_scope),
         };
         let workspace_product_data_io = shared.product_data_io.clone();
-        let mut pool = Arc::new(Self {
+        let mut pool = Self {
             shared,
             agents: RwLock::new(HashMap::new()),
             creation: tokio::sync::Mutex::new(()),
@@ -616,7 +631,23 @@ impl AgentPool {
             tool_control: Arc::clone(&self.tool_control),
             #[cfg(test)]
             llm_client_override: RwLock::new(self.llm_client_override.read().await.clone()),
-        });
+        };
+        let command_cells = pool.shared.command_cell_runtime.clone().ok_or_else(|| {
+            anyhow::anyhow!("workspace business pool lost its original command owner")
+        })?;
+        let execution_scope = pool.shared.execution_scope.clone().ok_or_else(|| {
+            anyhow::anyhow!("workspace business pool lost its original execution scope")
+        })?;
+        let product_data_io = pool.shared.product_data_io.clone().ok_or_else(|| {
+            anyhow::anyhow!("workspace business pool lost its original product-data owner")
+        })?;
+        pool.bind_business_runtime(
+            task_runtime_store.clone(),
+            command_cells,
+            execution_scope,
+            product_data_io,
+        )?;
+        let mut pool = Arc::new(pool);
 
         let primary = pool.create_agent("__workspace_primary__").await?;
         let app_config = self.app_config.read().await.clone();
@@ -639,9 +670,17 @@ impl AgentPool {
                 }
             })
             .await;
-        let primary_tool_manager = primary
+        let (primary_tool_manager, agent_dispatch_registration) = primary
             .handle
-            .read(|agent| agent.tool_manager().clone())
+            .read(|agent| {
+                (
+                    agent.tool_manager().clone(),
+                    agent
+                        .builtin_agent_dispatch_tool()
+                        .as_ref()
+                        .map(Arc::downgrade),
+                )
+            })
             .await;
         let primary_hook_registry = primary
             .handle
@@ -651,15 +690,10 @@ impl AgentPool {
             anyhow::anyhow!("workspace AgentPool escaped before host resources were installed")
         })?;
         pool_mut.shared.tool_manager = Some(primary_tool_manager);
+        pool_mut.shared.agent_dispatch_registration = agent_dispatch_registration;
         pool_mut.shared.hook_registry = Some(primary_hook_registry);
         *pool.primary_agent.write().await = Some(primary.handle.clone());
         *pool.primary_model_consumers.write().await = Some(primary.model_consumers.clone());
-        crate::tasks::task_runtime::bind_task_execute_to_pool(
-            &primary.handle,
-            task_runtime_store,
-            &pool,
-        )
-        .await;
         // A workspace fork starts from the seed generation only as a source of
         // process-safe resources. Remove its previous project/user descriptors
         // before loading the linked project's own Skills, so project scope wins
@@ -860,6 +894,99 @@ impl AgentPool {
         }
     }
 
+    /// Bind the original business owners before publishing this pool. Production
+    /// bootstrap, workspace forks and controlled transports use this same check;
+    /// no registry lookup or replacement database is permitted here.
+    fn bind_business_runtime(
+        &mut self,
+        task_runtime: Arc<crate::tasks::task_runtime::TaskRuntimeStore>,
+        command_cells: Arc<crate::tasks::task_runtime::command_cells::CommandCellRuntimeService>,
+        execution_scope: crate::workspace::WorkspaceExecutionScope,
+        product_data_io: crate::product_data_io::ProductDataIoService,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.agents.get_mut().is_empty(),
+            "business pool must bind before pool admission"
+        );
+        let database = task_runtime.sqlite_database().ok_or_else(|| {
+            anyhow::anyhow!("business pool requires its original SQLite TaskRuntime")
+        })?;
+        let conversations =
+            self.shared.conversation_store.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("business pool lost its original conversation owner")
+            })?;
+        let conversation_database = conversations
+            .transaction_participant()
+            .and_then(|value| value.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
+            .ok_or_else(|| {
+                anyhow::anyhow!("business pool requires its original SQLite conversations")
+            })?
+            .database();
+        anyhow::ensure!(
+            database.same_owner(conversation_database),
+            "business pool owners differ"
+        );
+        anyhow::ensure!(
+            self.shared.state_store.is_some(),
+            "business pool lost its paired runtime store"
+        );
+        anyhow::ensure!(
+            task_runtime.active_workspace_id() == execution_scope.workspace_id()
+                && database.workspace_id() == Some(execution_scope.workspace_id()),
+            "business pool workspace differs from its original owner"
+        );
+        anyhow::ensure!(
+            self.shared
+                .task_runtime_store
+                .as_ref()
+                .is_none_or(|original| Arc::ptr_eq(original, &task_runtime)),
+            "business pool cannot replace an existing TaskRuntime"
+        );
+        self.shared.task_runtime_store = Some(task_runtime);
+        self.shared.command_cell_runtime = Some(command_cells);
+        self.shared.execution_scope = Some(execution_scope);
+        self.shared.product_data_io = Some(product_data_io);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_workspace_fork_services_for_test(
+        mut self,
+        command_cells: Arc<crate::tasks::task_runtime::command_cells::CommandCellRuntimeService>,
+        product_data_io: crate::product_data_io::ProductDataIoService,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.agents.get_mut().is_empty(),
+            "workspace fork services must bind before seed pool admission"
+        );
+        anyhow::ensure!(
+            self.shared.command_cell_runtime.is_none() && self.shared.product_data_io.is_none(),
+            "workspace fork services cannot replace an existing seed owner"
+        );
+        // A process seed contributes these original services. The workspace
+        // fork still validates its own SQLite conversation/state/Run owners.
+        self.shared.command_cell_runtime = Some(command_cells);
+        self.shared.product_data_io = Some(product_data_io);
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_business_runtime_for_test(
+        mut self,
+        task_runtime: Arc<crate::tasks::task_runtime::TaskRuntimeStore>,
+        command_cells: Arc<crate::tasks::task_runtime::command_cells::CommandCellRuntimeService>,
+        execution_scope: crate::workspace::WorkspaceExecutionScope,
+        product_data_io: crate::product_data_io::ProductDataIoService,
+    ) -> anyhow::Result<Self> {
+        self.bind_business_runtime(
+            task_runtime,
+            command_cells,
+            execution_scope,
+            product_data_io,
+        )?;
+        Ok(self)
+    }
+
     #[cfg(test)]
     pub async fn set_llm_client_override_for_test(
         &self,
@@ -924,7 +1051,7 @@ impl AgentPool {
             let thinking_override = self.thinking_override.read().await.clone();
             let _updated = existing.handle.try_write(|agent| {
                 if agent.get_permission_mode() != permission_mode {
-                    agent.set_permission_mode(permission_mode);
+                    self.mirror_published_permission_mode(agent, permission_mode);
                 }
                 if agent.thinking() != thinking_override.as_ref() {
                     agent.set_thinking(thinking_override);
@@ -1180,6 +1307,39 @@ impl AgentPool {
             .raw_context_initialized
             .store(true, Ordering::Release);
         Ok(Some(lease))
+    }
+
+    /// Read the control capability of the already allocated source Agent.
+    /// This does not acquire another model/tool execution slot and cannot
+    /// create a replacement Agent when the original source has retired.
+    pub async fn existing_invocation_executor(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<Arc<echo_agent::subagent::SubagentExecutor>>, PoolError> {
+        let agents = self.agents.read().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(PoolError::ShuttingDown);
+        }
+        if self.workspace_transitioning.load(Ordering::Acquire) {
+            return Err(PoolError::WorkspaceTransition);
+        }
+        if self.admission.is_retiring(conversation_id) {
+            return Err(PoolError::ConversationRetirementPending {
+                conversation_id: conversation_id.to_owned(),
+            });
+        }
+        let handle = agents
+            .get(conversation_id)
+            .map(|pooled| pooled.handle.clone());
+        drop(agents);
+        match handle {
+            Some(handle) => Ok(Some(
+                handle
+                    .read(|agent| Arc::clone(agent.subagent_executor()))
+                    .await,
+            )),
+            None => Ok(None),
+        }
     }
 
     /// Lease an existing agent without creating a new one.
@@ -1557,6 +1717,27 @@ impl AgentPool {
         })
     }
 
+    /// Mirror this pool's already-published shared authority into local config.
+    /// Independent Agent services still receive the original runtime update.
+    fn mirror_published_permission_mode(
+        &self,
+        agent: &mut echo_agent::agent::ReactAgent,
+        mode: PermissionMode,
+    ) {
+        let uses_original_shared_service = match (
+            agent.permission_service(),
+            self.shared.permission_service.as_ref(),
+        ) {
+            (Some(attached), Some(original)) => Arc::ptr_eq(attached, original),
+            _ => false,
+        };
+        if uses_original_shared_service {
+            agent.config_mut().set_permission_mode(mode);
+        } else {
+            agent.set_permission_mode(mode);
+        }
+    }
+
     /// Publish the current permission mode without waiting for an active turn.
     ///
     /// The shared permission service is the authority used by tool execution,
@@ -1568,6 +1749,12 @@ impl AgentPool {
         drop(_creation);
 
         if let Some(service) = &self.shared.permission_service {
+            if mode == PermissionMode::BypassPermissions {
+                tracing::warn!(
+                    mode = %mode,
+                    "Permission mode set to full-auto/BypassPermissions: ALL tools (including shell and file writes) will be auto-approved without per-action confirmation. Use the admin bypass_disabled switch to deny this in shared/CI environments."
+                );
+            }
             service.set_mode(mode).await;
             service.clear_cache();
         }
@@ -1585,7 +1772,7 @@ impl AgentPool {
             if handle
                 .try_write(|agent| {
                     if agent.get_permission_mode() != mode {
-                        agent.set_permission_mode(mode);
+                        self.mirror_published_permission_mode(agent, mode);
                     }
                 })
                 .is_some()
@@ -1853,12 +2040,7 @@ impl AgentPool {
     pub(crate) async fn install_domain_registration_admission(&self, agent: &AgentHandle) {
         let registry = agent.read(|agent| agent.subagent_registry().clone()).await;
         registry
-            .set_registration_admission(Some(Arc::new(DomainRegistrationAdmission {
-                registry: Arc::downgrade(&registry),
-                generation: Arc::downgrade(&self.agent_generation),
-                admission: Arc::downgrade(&self.admission),
-                store: self.shared.task_runtime_store.as_ref().map(Arc::downgrade),
-            })))
+            .set_registration_admission(Some(Arc::new(DomainRegistrationAdmission)))
             .await;
     }
 
@@ -2077,6 +2259,17 @@ impl AgentPool {
         let _creation = self.creation.lock().await;
         let mut agents = self.agents.write().await;
         let count = agents.len();
+        // Every original execution has drained before withdrawing lazy
+        // dispatch entries. A cached delegating Subagent may own its parent
+        // registry; retiring the exact generation breaks that ownership ring
+        // and releases its SQLite Store without closing any live database.
+        for pooled in agents.values() {
+            pooled.model_consumers.retire_registry_entries().await;
+        }
+        let primary_consumers = self.primary_model_consumers.read().await.clone();
+        if let Some(consumers) = primary_consumers {
+            consumers.retire_registry_entries().await;
+        }
         agents.clear();
         tracing::info!(agents_cleared = count, "AgentPool: shutdown complete");
         match monitor_error {
@@ -2235,6 +2428,12 @@ impl AgentPool {
             .await
             .get(conversation_id)
             .cloned();
+        let conversation_store = self
+            .conversation_store_override
+            .read()
+            .await
+            .clone()
+            .or_else(|| self.shared.conversation_store.clone());
         let params = infra::AgentCreateParams {
             context_prepared_by_invocation,
             file_system: self.shared.file_system.clone(),
@@ -2250,13 +2449,14 @@ impl AgentPool {
             conversation_id: Some(conversation_id.to_string()),
             react_checkpoint_interval: None,
             state_store,
+            conversation_store: conversation_store.clone(),
             memory_context_suffix: None,
             working_dir,
-            // Thread the TaskRuntimeStore so pooled agents get task-management
-            // tools registered (matches the primary agent wiring).
-            // Formal Subagents created by TaskRuntime still have task_execute
-            // disabled by invocation policy; pool conversation agents may drive it.
+            // 池会话与主Agent共用原轻量Run/Todo/Goal owner，不注册图工具。
             task_runtime_store: self.shared.task_runtime_store.clone(),
+            // The host-owned trace store travels with the pool so pooled agents
+            // persist trace rows in the same business database.
+            run_store: self.shared.run_store.clone(),
             command_cell_runtime: self.shared.command_cell_runtime.clone(),
             product_data_io: self.shared.product_data_io.clone(),
             execution_scope: self.shared.execution_scope.clone(),
@@ -2298,7 +2498,13 @@ impl AgentPool {
         // create_agent_with_diagnostics is authoritative and must not be
         // overwritten by the primary agent's startup client.
         if let Some(ref tm) = self.shared.tool_manager {
-            agent.set_tool_manager(tm.clone());
+            agent.share_tool_manager(
+                tm.clone(),
+                self.shared
+                    .agent_dispatch_registration
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade),
+            );
         }
         agent.tool_manager().set_native_execution_admission(Some(
             crate::tasks::task_runtime::executor::process_execution_governor()
@@ -2323,15 +2529,6 @@ impl AgentPool {
         if let Some(skill_policy) = self.shared.review_integration.clone() {
             agent.set_skill_load_policy(Some(skill_policy));
         }
-        let conversation_store = self
-            .conversation_store_override
-            .read()
-            .await
-            .clone()
-            .or_else(|| self.shared.conversation_store.clone());
-        if let Some(ref cs) = conversation_store {
-            agent.set_conversation_store(cs.clone());
-        }
         if let Some(ref review_integration) = self.shared.review_integration {
             let memory_generation = review_integration
                 .lease_generation()
@@ -2354,11 +2551,15 @@ impl AgentPool {
             }
             agent.set_pre_model_context_projector(Some(Arc::new(projector)));
         }
-        if let Some(ref ps) = self.shared.permission_service {
-            agent.set_permission_service(ps.clone());
-        }
+        // The fresh factory Agent has no shared permission service yet. Set
+        // its local mode before attaching the authority so construction does
+        // not invalidate another conversation's approved session actions.
         let permission_mode = *self.permission_mode.read().await;
         agent.set_permission_mode(permission_mode);
+        if let Some(ref ps) = self.shared.permission_service {
+            model_consumers.bind_default_subagent_permissions(ps.clone())?;
+            agent.set_permission_service(ps.clone());
+        }
         let thinking_override = self.thinking_override.read().await.clone();
         agent.set_thinking(thinking_override.clone());
         model_consumers.apply_thinking(thinking_override).await;
@@ -2427,38 +2628,25 @@ impl AgentPool {
             runtime.bind_agent(scope.workspace_id(), conversation_id, &handle);
         }
 
-        // Workspace pools own their ToolManagers, so complete the same task
-        // tool suite used by the bootstrap primary. The execute tool captures
-        // this exact Agent and host store; no process-global pool lookup is
-        // needed or allowed here.
+        // 独立workspace的ToolManager接相同轻量Run工作工具；共享manager
+        // 已在bootstrap装配。任何路径都不保Framework默认内存图旁路。
         if self.shared.tool_manager.is_none()
             && let Some(store) = self.shared.task_runtime_store.as_ref()
         {
-            crate::tasks::task_runtime::register_task_tools_on_agent(
-                &handle,
-                store.clone(),
-                model_consumers.subagent_catalog(),
-            )
-            .await;
+            crate::tasks::task_runtime::register_run_tools_on_agent(&handle, store.clone()).await;
         }
 
-        // TaskRuntime's formal Subagents are created by the framework registry,
-        // not by this conversation pool. Their invocation policy continues to
-        // disable task_execute so nested dispatch cannot recurse into L2.
-
         // 5. Configure HITL for this agent.
-        // Use an empty HitlDispatcher (no REPL provider!) so that if the caller
-        // hasn't yet called set_human_loop_provider, approval requests
-        // auto-reject instead of blocking on terminal stdin (which hangs GUI).
-        // The real provider (Tauri/TUI/REPL) is injected per-use via
-        // set_human_loop_provider, which now does an in-place replace.
+        // Use an empty HitlDispatcher (no REPL provider!) so approval requests
+        // auto-reject until the caller installs its original transport. This
+        // initial transport binding preserves other conversations' approvals.
         {
             let dispatcher = Arc::new(crate::hitl::HitlDispatcher::new());
             handle
                 .write_async(|a| {
                     let d = dispatcher.clone();
                     Box::pin(async move {
-                        a.set_human_loop_provider(d);
+                        a.set_human_loop_provider_preserving_approvals(d);
                     })
                 })
                 .await;
@@ -2486,5 +2674,59 @@ impl AgentPool {
             .raw_context_initialized
             .store(!context_prepared_by_invocation, Ordering::Release);
         Ok(pooled)
+    }
+}
+
+#[cfg(test)]
+mod invocation_executor_observation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn existing_control_capability_never_acquires_a_second_execution_or_creates_an_agent()
+    -> Result<(), String> {
+        let primary = echo_agent::agent::ReactAgentBuilder::new()
+            .system_prompt("original control capability")
+            .llm_client(Arc::new(echo_agent::testing::MockLlmClient::new()))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let pool = AgentPool::new_for_test(AgentHandle::new(primary), None, None, 2, false).await;
+        assert!(
+            pool.existing_invocation_executor("missing")
+                .await
+                .map_err(|error| error.to_string())?
+                .is_none()
+        );
+        assert_eq!(pool.pool_size().await, 0);
+        let lease = pool
+            .acquire("original-source")
+            .await
+            .map_err(|error| error.to_string())?;
+        let original = lease
+            .agent()
+            .read(|agent| Arc::clone(agent.subagent_executor()))
+            .await;
+        let active = pool.active_execution_count();
+        let observed = pool
+            .existing_invocation_executor("original-source")
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "original existing capability was unavailable".to_owned())?;
+        assert!(Arc::ptr_eq(&observed, &original));
+        assert_eq!(
+            pool.active_execution_count(),
+            active,
+            "control observation cannot take another quota/admission"
+        );
+        assert_eq!(pool.pool_size().await, 1);
+        assert!(
+            pool.existing_invocation_executor("another-source")
+                .await
+                .map_err(|error| error.to_string())?
+                .is_none()
+        );
+        assert_eq!(pool.pool_size().await, 1);
+        drop((observed, original, lease));
+        pool.shutdown().await?;
+        Ok(())
     }
 }

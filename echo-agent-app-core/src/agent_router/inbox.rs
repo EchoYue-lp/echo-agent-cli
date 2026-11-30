@@ -34,55 +34,28 @@ pub enum AgentRouterError {
         workspace_id: String,
         conversation_id: Option<String>,
     },
-    #[error(
-        "Agent inbox batch '{batch_id}' was not committed after {attempts} attempt(s): {detail}"
-    )]
-    AppendNotCommitted {
-        batch_id: String,
-        attempts: usize,
-        detail: String,
-    },
-    #[error("Agent inbox batch '{batch_id}' has an unresolved commit outcome: {detail}")]
-    AppendOutcomeUnknown { batch_id: String, detail: String },
-    #[error("Agent inbox batch '{batch_id}' conflicts with persisted identity: {detail}")]
-    AppendIdentityConflict { batch_id: String, detail: String },
+    #[error("Agent delivery authority failed: {0}")]
+    DeliveryAuthority(String),
 }
 
-type FrameworkDeliveryEvent =
-    echo_agent::delivery::DeliveryEvent<AgentAddress, AgentMessage>;
-type FrameworkDeliveryProjection =
-    echo_agent::delivery::DeliveryLedgerProjection<AgentAddress, AgentMessage>;
-type FrameworkDeliveryJournal =
-    echo_agent::state::journal::SegmentedFileEventJournal<FrameworkDeliveryEvent>;
-type FrameworkDeliveryLedger = echo_agent::delivery::DeliveryLedger<
-    FrameworkDeliveryJournal,
-    AgentAddress,
-    AgentMessage,
->;
+/// Framework business contract the application injects for inbox delivery.
+type FrameworkDeliveryStore = dyn echo_agent::delivery::DeliveryStore<AgentAddress, AgentMessage>;
 
-struct AgentInboxAuthorityState {
-    framework: AgentFrameworkState,
-}
-
-struct AgentFrameworkState {
-    journal: Arc<FrameworkDeliveryJournal>,
-    ledger: FrameworkDeliveryLedger,
-    checkpoint_path: PathBuf,
-    durability_debt: Option<String>,
-}
-
+/// One open inbox target over an injected current-state delivery store.
 struct AgentInboxAuthority {
     directory: PathBuf,
-    checkpoint_path: PathBuf,
     expected_target: AgentAddress,
     operation: StdMutex<()>,
-    state: StdMutex<Option<AgentInboxAuthorityState>>,
+    // `None` after retirement: a closed inbox must not accept new facts even if
+    // a caller still holds the authority handle.
+    store: StdMutex<Option<Arc<FrameworkDeliveryStore>>>,
 }
 
 pub struct AgentRouterRetirementGuard {
     _marker: Arc<AgentRouterRetirementMarker>,
     root: PathBuf,
     inboxes: Arc<AgentInboxRegistry>,
+    delivery: Arc<dyn AgentDeliveryAuthority>,
     scope: AgentRouterRetirementScope,
 }
 
@@ -119,12 +92,13 @@ impl AgentRouterRetirementGuard {
         let root = self.root.clone();
         let inboxes = Arc::clone(&self.inboxes);
         let scope = self.scope.clone();
+        let delivery = Arc::clone(&self.delivery);
         tokio::task::spawn_blocking(move || match scope {
             AgentRouterRetirementScope::Target(target) => {
-                retire_target_sync(&root, &inboxes, &target)
+                retire_target_sync(&root, &inboxes, &delivery, &target)
             }
             AgentRouterRetirementScope::Workspace(workspace_id) => {
-                retire_workspace_sync(&root, &inboxes, &workspace_id)
+                retire_workspace_sync(&root, &inboxes, &delivery, &workspace_id)
             }
         })
         .await
@@ -132,10 +106,14 @@ impl AgentRouterRetirementGuard {
     }
 }
 
-/// File-backed durable inbox owner.
+/// Durable Agent inbox owner.
+///
+/// The delivery authority is injected (a current-format database in production)
+/// and target/group metadata share that same owner.
 pub struct AgentRouter {
     root: PathBuf,
     inboxes: Arc<AgentInboxRegistry>,
+    delivery: Arc<dyn AgentDeliveryAuthority>,
 }
 
 #[derive(Default)]

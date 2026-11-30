@@ -37,7 +37,7 @@ impl ChannelJournalSink {
                     conversation,
                     &root,
                     crate::channel_delivery::ChannelDeliveryFact::ProjectionStarted {
-                        delivery_id: format!("eclip-projection:{root}"),
+                        delivery_id: format!("echo-projection:{root}"),
                         source_after: reader.position(),
                         input_identity,
                         source_epoch,

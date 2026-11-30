@@ -92,9 +92,25 @@ async fn settle_captured_plugin_targets(
     receipts
 }
 
+#[cfg(test)]
 async fn promote_curated_skill_artifact(
     echo_agent_dir: PathBuf,
     name: &str,
+) -> Result<CuratedSkillArtifactCommit, String> {
+    let database = crate::state::sqlite::open_global_database_in(&echo_agent_dir)
+        .map_err(|e| e.to_string())?;
+    let authority = crate::evolution::review_integration::skill_mutation_authority_with_database(
+        &database,
+        &echo_agent_dir,
+    )
+    .map_err(|e| e.to_string())?;
+    promote_curated_skill_artifact_with_authority(echo_agent_dir, name, authority).await
+}
+
+async fn promote_curated_skill_artifact_with_authority(
+    echo_agent_dir: PathBuf,
+    name: &str,
+    authority: Arc<echo_agent::evolution::SkillMutationAuthority>,
 ) -> Result<CuratedSkillArtifactCommit, String> {
     let name_path = std::path::Path::new(name);
     if name.trim().is_empty()
@@ -105,7 +121,7 @@ async fn promote_curated_skill_artifact(
         return Err("curated Skill name must be one non-empty path component".to_string());
     }
 
-    let curator = crate::evolution::workspace_curator(&echo_agent_dir);
+    let curator = authority.curator();
     let state = curator.load_state().map_err(|error| error.to_string())?;
     let lifecycle = state
         .skills
@@ -161,8 +177,6 @@ async fn promote_curated_skill_artifact(
             ));
         }
     };
-    let authority = crate::evolution::review_integration::skill_mutation_authority(&echo_agent_dir)
-        .map_err(|error| format!("failed to open Skill mutation authority: {error}"))?;
     let mut after = state.clone();
     let metadata = after
         .skills

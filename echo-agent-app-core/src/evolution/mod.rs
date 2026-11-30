@@ -10,6 +10,7 @@ pub mod evidence;
 pub mod hook_fire;
 pub mod review_integration;
 pub mod rule_promoter;
+pub mod sqlite_ops;
 
 pub use background_review_owner::{BackgroundReviewReceipt, ReviewTerminal};
 pub use dashboard::{ActivityEntry, Dashboard, DashboardMetrics, MemoryStats, ToolDiagnostics};
@@ -29,4 +30,8 @@ pub use review_integration::{
 pub use rule_promoter::{
     PromotionCriteria, RulePromoter, RulePromotionError, RulePromotionPhase, RulePromotionReceipt,
     RuleProposal,
+};
+pub use sqlite_ops::{
+    EVIDENCE_CANDIDATE_DDL, EvolutionStore, REVIEW_OPERATION_DDL, REVIEW_STATUS_PREPARED,
+    REVIEW_STATUS_SETTLED, ensure_evolution_schema,
 };

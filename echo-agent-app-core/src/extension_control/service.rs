@@ -590,6 +590,9 @@ impl ExtensionControlService {
         let authority = control.plugin_runtime();
         let agent = control.runtime().primary_agent();
         let echo_agent_dir = generation.echo_agent_dir().to_path_buf();
+        let mutation_authority = generation
+            .skill_mutation_authority()
+            .map_err(anyhow::Error::new)?;
         let name = name.to_string();
         let flow = state
             .session
@@ -604,7 +607,12 @@ impl ExtensionControlService {
                 let artifact_name = name.clone();
                 let artifact = flow
                     .run_async("promote curated skill artifact", async move {
-                        promote_curated_skill_artifact(echo_agent_dir, &artifact_name).await
+                        promote_curated_skill_artifact_with_authority(
+                            echo_agent_dir,
+                            &artifact_name,
+                            mutation_authority,
+                        )
+                        .await
                     })
                     .await
                     .map_err(anyhow::Error::new)?

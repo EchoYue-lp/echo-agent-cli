@@ -1,81 +1,63 @@
-//! Display-only outcomes from the original request owner, without answer bodies.
+//! Canonical wait admission and original-owner outcome observation, without answer bodies.
 
 use super::{HitlRequestIdentity, HitlRequestKind};
 use echo_agent::error::{AgentError, ReactError, Result};
-use echo_agent::human_loop::{HumanLoopKind, HumanLoopRequest, HumanLoopResponse};
+use echo_agent::human_loop::{HumanLoopRequest, HumanLoopResponse};
 use serde::{Deserialize, Serialize};
 
-/// Record through the original journal, then notify existing live observers.
-/// This observation never changes the chosen response or stores answer bodies.
-fn publish_journal_observation(
-    log: &crate::chat_event_log::ChatEventLog,
-    identity: &HitlRequestIdentity,
-    event: crate::chat_driver::ChatDriverEvent,
-) -> Result<()> {
+fn journal_scope(identity: &HitlRequestIdentity) -> Result<(&str, &str, &str)> {
     let scope = &identity.scope;
     let missing = || ReactError::Other("HITL outcome is missing its original journal scope".into());
-    let workspace = scope.workspace_id.as_deref().ok_or_else(missing)?;
-    let conversation = scope.conversation_id.as_deref().ok_or_else(missing)?;
-    let root = scope.root_turn_id.as_deref().ok_or_else(missing)?;
-    match log.append(workspace, Some(conversation), root, event) {
-        Ok(envelope) => {
-            let delivery = log.deliver_projected_event_with_status(&envelope, &[]);
-            if delivery.had_live_sink && !delivery.all_succeeded {
-                tracing::warn!(request_id=%identity.request_id, "persisted HITL observation live delivery failed");
-            }
-        }
-        Err(error) => {
-            tracing::warn!(%error, request_id=%identity.request_id, "HITL observation was not recorded; original response is unchanged")
-        }
+    Ok((
+        scope.workspace_id.as_deref().ok_or_else(missing)?,
+        scope.conversation_id.as_deref().ok_or_else(missing)?,
+        scope.root_turn_id.as_deref().ok_or_else(missing)?,
+    ))
+}
+
+/// Notify live observers only after the canonical request/outcome commit.
+pub(super) fn publish_committed_observation(
+    log: &crate::chat_event_log::ChatEventLog,
+    identity: &HitlRequestIdentity,
+    envelope: &crate::chat_event_log::ChatEventEnvelope,
+) {
+    let delivery = log.deliver_projected_event_with_status(envelope, &[]);
+    if delivery.had_live_sink && !delivery.all_succeeded {
+        tracing::warn!(request_id=%identity.request_id,"persisted HITL observation live delivery failed");
     }
-    Ok(())
 }
 
 pub(super) fn observe_journal_outcome(
     log: &crate::chat_event_log::ChatEventLog,
-    identity: &HitlRequestIdentity,
+    receipt: &crate::chat_event_log::HitlRequestReceipt,
     outcome: HitlRequestOutcome,
 ) -> Result<()> {
-    publish_journal_observation(
-        log,
-        identity,
-        crate::chat_driver::ChatDriverEvent::HitlRequestReleased {
-            identity: identity.clone(),
-            outcome: Some(outcome),
-        },
-    )
+    // Missing original coordinates retain their old explicit error contract.
+    // Once a response is chosen, a later storage failure is only observation.
+    let identity = &receipt.identity;
+    journal_scope(identity)?;
+    match log.observe_hitl_outcome(receipt, Some(outcome)) {
+        Ok(envelope) => publish_committed_observation(log, identity, &envelope),
+        Err(error) => {
+            tracing::warn!(%error,request_id=%identity.request_id,"HITL outcome was not recorded; original response is unchanged")
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn observe_journal_request(
     log: &crate::chat_event_log::ChatEventLog,
     identity: &HitlRequestIdentity,
     request: &HumanLoopRequest,
-) -> Result<()> {
-    use crate::chat_driver::ChatDriverEvent;
-    let event = match request.kind {
-        HumanLoopKind::Approval => ChatDriverEvent::ApprovalRequest {
-            request_id: identity.request_id.clone(),
-            identity: Some(identity.clone()),
-            tool_name: request.tool_name.clone().unwrap_or_default(),
-            args: request.args.clone().unwrap_or(serde_json::Value::Null),
-            prompt: request.prompt.clone(),
-        },
-        HumanLoopKind::Input => ChatDriverEvent::InputRequest {
-            request_id: identity.request_id.clone(),
-            identity: Some(identity.clone()),
-            prompt: request.prompt.clone(),
-        },
-        HumanLoopKind::Selection => ChatDriverEvent::SelectionRequest {
-            request_id: identity.request_id.clone(),
-            identity: Some(identity.clone()),
-            prompt: request.prompt.clone(),
-            options: request.options.clone().unwrap_or_default(),
-            task_id: request.task_id.clone(),
-            context: request.context.clone(),
-            phase: request.phase.clone(),
-        },
-    };
-    publish_journal_observation(log, identity, event)
+) -> Result<Option<crate::chat_event_log::HitlRequestAdmission>> {
+    // Standalone embedding without full product journal coordinates keeps its
+    // direct provider contract and does not claim a durable canonical wait.
+    if journal_scope(identity).is_err() {
+        return Ok(None);
+    }
+    log.admit_hitl_request(identity, request)
+        .map(Some)
+        .map_err(|error| ReactError::Other(format!("HITL journal persistence failed: {error}")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]

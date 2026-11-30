@@ -27,16 +27,12 @@ pub enum ToolControlError {
 }
 
 /// 仅锁定EKO真实依赖，而不是所有内置或初始曝光工具。
-/// 本地仍需此约束：防止产品自己的设置操作破坏唯一任务/必读原文路径。
+/// 本地仍需此约束：防止产品自己的设置操作破坏能力发现/必读原文路径。
 pub(crate) fn required_tool_reason(name: &str) -> Option<&'static str> {
     match name {
         // tool_exposure::initial_visible_tools与ToolSearchTool是延迟能力发现唯一入口。
         "tool_search" => Some("按需发现并启用未在首轮展开的工具"),
-        // infra/factory.rs的任务指导与tasks/task_runtime/register.rs共用同一revisioned graph。
-        "task_create" | "task_update" | "task_list" | "task_execute" => {
-            Some("维护并执行唯一的任务图，接纳目标、变更与真实执行结果")
-        }
-        // compact_context.rs的长Goal/artifact要求阅读回执；不能用猜测替代完整原文。
+        // 长目标和工具产物仍需可读原文；不能用截断摘要代替完整内容。
         "read_artifact" => Some("读取完整目标、约束原文和工具产物"),
         _ => None,
     }
@@ -56,7 +52,7 @@ pub(crate) fn validate_tool_choice(name: &str, enabled: bool) -> Result<(), Tool
 pub(crate) fn tool_category(name: &str) -> Option<crate::types::ToolCategory> {
     use crate::types::ToolCategory::*;
     match name {
-        "tool_search" | "task_create" | "task_update" | "task_list" | "task_execute"
+        "tool_search" | "todo_update" | "todo_list" | "check_run_status" | "cancel_run"
         | "agent_tool" | "agent_spawn" | "agent_list" | "agent_inspect" | "agent_wait"
         | "agent_followup" | "agent_message" | "agent_interrupt" | "agent_resume"
         | "agent_handoff" | "agent_group" | "human_in_loop" => Some(TaskCollaboration),
@@ -266,14 +262,7 @@ mod product_policy_tests {
     fn system_dependencies_reject_disable_without_mutating_framework_policy()
     -> Result<(), ToolControlError> {
         let service = ToolControlService::default();
-        for name in [
-            "tool_search",
-            "task_create",
-            "task_update",
-            "task_list",
-            "task_execute",
-            "read_artifact",
-        ] {
+        for name in ["tool_search", "read_artifact"] {
             assert!(matches!(
                 validate_tool_choice(name, false),
                 Err(ToolControlError::Required { .. })
@@ -289,6 +278,26 @@ mod product_policy_tests {
     -> Result<(), ToolControlError> {
         validate_tool_choice("shell", false)?;
         assert!(required_tool_reason("shell").is_none());
+        for name in ["todo_update", "todo_list", "check_run_status", "cancel_run"] {
+            validate_tool_choice(name, false)?;
+            assert!(required_tool_reason(name).is_none());
+            assert_eq!(
+                tool_category(name),
+                Some(crate::types::ToolCategory::TaskCollaboration)
+            );
+        }
+        for retired in [
+            "goal_check",
+            "goal_complete",
+            "task_create",
+            "task_update",
+            "task_list",
+            "task_execute",
+            "create_complex_task",
+        ] {
+            assert!(required_tool_reason(retired).is_none());
+            assert!(tool_category(retired).is_none());
+        }
         assert!(required_tool_reason("task_create_custom").is_none());
         assert!(tool_category("mcp__random__shell").is_none());
         assert!(tool_category("new_dynamic_capability").is_none());
@@ -312,7 +321,7 @@ mod product_policy_tests {
     #[test]
     fn six_groups_do_not_change_registry_or_execution_policy() {
         assert_eq!(
-            tool_category("task_list"),
+            tool_category("todo_list"),
             Some(crate::types::ToolCategory::TaskCollaboration)
         );
         assert_eq!(

@@ -23,9 +23,6 @@ use crate::tasks::task_runtime::compact_context::{
 
 /// Stable projection owner for the current turn's product contract.
 pub const TURN_CONTRACT_MARKER: &str = "eko:turn-contract";
-/// Projection marker for one physical primary TaskRuntime assignment.
-pub const TASK_ASSIGNMENT_MARKER: &str = "eko:task-assignment";
-
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const PROGRESS_REMINDER_MARKER: &str = "eko:progress-reminder";
 const PROGRESS_REPORT_RULES: &str = "Progress communication: Give a brief user-visible update before the first tool operation and when a key finding, plan change, blocker, or verification result changes. Keep assistant progress separate from provider reasoning and tool output. Tool logs and runtime status are observations, not new findings. During a long tool or model call, do not start another model loop or interrupt the operation just to report progress.";
@@ -77,10 +74,6 @@ struct TurnRegistration {
     /// Already-read values belonging to this exact turn, never an I/O cache
     /// for another turn or a replacement for the Workspace location owner.
     project: Option<Arc<crate::infra::PreparedProjectContext>>,
-    /// Result contract and task rules for one real assignment execution.
-    /// Ordinary turns leave this empty, so history and later chat cannot
-    /// inherit the assignment strategy.
-    assignment: Option<Arc<str>>,
     progress: TurnProgressState,
 }
 
@@ -106,7 +99,6 @@ impl TurnPromptContextRegistry {
             turn_id.into(),
             Some(TurnContract { origin, authorship }),
             None,
-            None,
         )
     }
 
@@ -115,20 +107,7 @@ impl TurnPromptContextRegistry {
         turn_id: String,
         prepared: crate::infra::PreparedProjectContext,
     ) -> TurnPromptContextRegistration {
-        self.register_values(turn_id, None, Some(Arc::new(prepared)), None)
-    }
-
-    /// Register one physical TaskRuntime assignment execution. The assignment
-    /// policy and the prepared project share this single registration; two
-    /// consecutive registrations for the same execution would silently drop
-    /// one of them.
-    pub(crate) fn register_task_assignment(
-        self: &Arc<Self>,
-        execution_id: String,
-        prepared: Option<crate::infra::PreparedProjectContext>,
-        assignment: Arc<str>,
-    ) -> TurnPromptContextRegistration {
-        self.register_values(execution_id, None, prepared.map(Arc::new), Some(assignment))
+        self.register_values(turn_id, None, Some(Arc::new(prepared)))
     }
 
     fn register_values(
@@ -136,7 +115,6 @@ impl TurnPromptContextRegistry {
         turn_id: String,
         contract: Option<TurnContract>,
         project: Option<Arc<crate::infra::PreparedProjectContext>>,
-        assignment: Option<Arc<str>>,
     ) -> TurnPromptContextRegistration {
         let id = uuid::Uuid::new_v4();
         self.registrations
@@ -148,7 +126,6 @@ impl TurnPromptContextRegistry {
                     id,
                     contract,
                     project,
-                    assignment,
                     progress: TurnProgressState::new(Instant::now()),
                 },
             );
@@ -173,14 +150,6 @@ impl TurnPromptContextRegistry {
             .unwrap_or_else(|error| error.into_inner())
             .get(turn_id)
             .and_then(|registration| registration.project.clone())
-    }
-
-    fn assignment_policy(&self, turn_id: &str) -> Option<Arc<str>> {
-        self.registrations
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(turn_id)
-            .and_then(|registration| registration.assignment.clone())
     }
 
     fn progress_reminder(&self, turn_id: &str, iteration: usize) -> bool {
@@ -286,8 +255,39 @@ impl Drop for TurnPromptContextRegistration {
 static TURN_PROMPT_CONTEXT_REGISTRY: LazyLock<Arc<TurnPromptContextRegistry>> =
     LazyLock::new(|| Arc::new(TurnPromptContextRegistry::new()));
 
+tokio::task_local! {
+    // The admitted physical invocation owns its context. Reusing a caller's
+    // turn label in another database or conversation cannot replace this slot.
+    static INVOCATION_TURN_PROMPT_CONTEXT: Arc<TurnPromptContextRegistry>;
+}
+
+#[cfg(test)]
+pub(crate) async fn with_invocation_turn_prompt_context<T>(
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    INVOCATION_TURN_PROMPT_CONTEXT
+        .scope(Arc::new(TurnPromptContextRegistry::new()), future)
+        .await
+}
+
+pub(crate) fn scope_turn_prompt_context<'a>(
+    registry: Arc<TurnPromptContextRegistry>,
+    future: BoxFuture<'a, AgentResult<()>>,
+) -> BoxFuture<'a, AgentResult<()>> {
+    Box::pin(INVOCATION_TURN_PROMPT_CONTEXT.scope(registry, future))
+}
+
+pub(crate) fn with_captured_turn_prompt_context<T>(
+    registry: &Arc<TurnPromptContextRegistry>,
+    observe: impl FnOnce() -> T,
+) -> T {
+    INVOCATION_TURN_PROMPT_CONTEXT.sync_scope(registry.clone(), observe)
+}
+
 pub fn turn_prompt_context_registry() -> Arc<TurnPromptContextRegistry> {
-    Arc::clone(&TURN_PROMPT_CONTEXT_REGISTRY)
+    INVOCATION_TURN_PROMPT_CONTEXT
+        .try_with(Arc::clone)
+        .unwrap_or_else(|_| Arc::clone(&TURN_PROMPT_CONTEXT_REGISTRY))
 }
 
 /// EKO's application projector: TaskRuntime recovery plus active-turn policy.
@@ -353,10 +353,13 @@ impl PreModelContextProjector for EkoContextProjector {
     ) -> BoxFuture<'a, AgentResult<Vec<ContextProjection>>> {
         Box::pin(async move {
             let mut projections = self.task_runtime.project(context).await?;
+            let turns = INVOCATION_TURN_PROMPT_CONTEXT
+                .try_with(Arc::clone)
+                .unwrap_or_else(|_| Arc::clone(&self.turns));
             if let Some(prepared) = context
                 .turn_id
                 .as_deref()
-                .and_then(|turn_id| self.turns.project_context(turn_id))
+                .and_then(|turn_id| turns.project_context(turn_id))
             {
                 // Execute/reset and checkpoint restore can replace messages.
                 // Republish the same immutable values at the original model
@@ -371,27 +374,10 @@ impl PreModelContextProjector for EkoContextProjector {
             // registration guard is alive. Once the guard drops, the same
             // marker is cleared at the next model boundary instead of leaking
             // the Result contract into later ordinary chat or restored history.
-            let assignment = context
-                .turn_id
-                .as_deref()
-                .and_then(|turn_id| self.turns.assignment_policy(turn_id));
-            if let Some(policy) = assignment {
-                projections.push(ContextProjection::versioned(
-                    TASK_ASSIGNMENT_MARKER,
-                    projection_content_version(&[turn_id, policy.as_ref()]),
-                    Some(Message::user(policy.to_string())),
-                ));
-            } else {
-                projections.push(ContextProjection::versioned(
-                    TASK_ASSIGNMENT_MARKER,
-                    projection_content_version(&[turn_id, "cleared"]),
-                    None,
-                ));
-            }
             if let Some(contract) = context
                 .turn_id
                 .as_deref()
-                .and_then(|turn_id| self.turns.contract(turn_id))
+                .and_then(|turn_id| turns.contract(turn_id))
             {
                 let text = render_turn_contract(contract);
                 projections.push(ContextProjection::versioned(
@@ -409,7 +395,7 @@ impl PreModelContextProjector for EkoContextProjector {
             let remind = context
                 .turn_id
                 .as_deref()
-                .is_some_and(|turn_id| self.turns.progress_reminder(turn_id, context.iteration));
+                .is_some_and(|turn_id| turns.progress_reminder(turn_id, context.iteration));
             if remind {
                 let text = "No user-visible natural-language progress report has been published for at least 60 seconds. At this existing model safe point, briefly report the current finding, changed plan, blocker, or verification result before continuing. If there is no new finding, say what you are still waiting for; do not invent progress or a completion.";
                 projections.push(ContextProjection::versioned(
@@ -1386,7 +1372,7 @@ mod tests {
     async fn parallel_verifications_share_root_and_run_without_sharing_project_projection()
     -> anyhow::Result<()> {
         use crate::tasks::task_runtime::{
-            AttendedMode, DomainProfile, RunPlanPolicy, TaskRunExecutionProfile, TaskRuntimeStore,
+            AttendedMode, DomainProfile, TaskRunExecutionProfile, TaskRuntimeStore,
         };
         use echo_agent::agent::{AgentInvocationContext, EventIdentity, ReactAgentBuilder};
         use echo_agent::runtime::{AgentTurnDriver, TurnMode, TurnOutcome, TurnRequest};
@@ -1412,7 +1398,7 @@ mod tests {
             "verify independent targets",
             "task",
             AttendedMode::Attended,
-            TaskRunExecutionProfile::orchestrated(RunPlanPolicy::AllowDirect),
+            TaskRunExecutionProfile::long_running(),
             Some(&binding),
         )?;
         let _domain = task_registry
@@ -1668,61 +1654,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn assignment_policy_is_scoped_to_one_execution_and_cleared_after_drop()
-    -> Result<(), String> {
-        let task_registry = Arc::new(TaskRuntimeProjectionRegistry::new());
-        let turn_registry = Arc::new(TurnPromptContextRegistry::new());
-        let projector = EkoContextProjector::new(task_registry, Arc::clone(&turn_registry));
-        let policy: Arc<str> = Arc::from(crate::subagent_prompt::primary_assignment_policy());
-        let registration = turn_registry.register_task_assignment(
-            "execution-a".to_string(),
-            None,
-            Arc::clone(&policy),
-        );
-
-        let active = projector
-            .project(&projection_context(Some("execution-a")))
-            .await
-            .map_err(|error| error.to_string())?;
-        let assignment = active
-            .iter()
-            .find(|projection| projection.marker == TASK_ASSIGNMENT_MARKER)
-            .and_then(|projection| projection.message.as_ref())
-            .and_then(|message| message.content.as_text())
-            .ok_or_else(|| "active assignment policy missing".to_string())?;
-        if !assignment.contains("[task_context]") || !assignment.contains("## Result") {
-            return Err(format!("assignment policy is incomplete: {assignment}"));
-        }
-
-        let other = projector
-            .project(&projection_context(Some("execution-b")))
-            .await
-            .map_err(|error| error.to_string())?;
-        if other
-            .iter()
-            .find(|projection| projection.marker == TASK_ASSIGNMENT_MARKER)
-            .and_then(|projection| projection.message.as_ref())
-            .is_some()
-        {
-            return Err("assignment policy leaked to another execution".to_string());
-        }
-
-        drop(registration);
-        let cleared = projector
-            .project(&projection_context(Some("execution-a")))
-            .await
-            .map_err(|error| error.to_string())?;
-        let remaining = cleared
-            .iter()
-            .find(|projection| projection.marker == TASK_ASSIGNMENT_MARKER)
-            .ok_or_else(|| "assignment marker was not cleared".to_string())?;
-        if remaining.message.is_some() || turn_registry.contains("execution-a") {
-            return Err("assignment policy leaked beyond its registration".to_string());
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn continuation_uses_run_goal_as_language_anchor() -> Result<(), String> {
         let task_registry = Arc::new(TaskRuntimeProjectionRegistry::new());
         let turn_registry = Arc::new(TurnPromptContextRegistry::new());
@@ -1776,6 +1707,48 @@ mod tests {
         if registry.contains("turn") {
             return Err("current registration did not clean up".to_string());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn independent_invocations_with_the_same_turn_label_keep_their_captured_context()
+    -> Result<(), String> {
+        let outside = turn_prompt_context_registry();
+        let _outside = outside.register(
+            "shared-label",
+            RunTurnOrigin::Resume,
+            InstructionAuthorship::Runtime,
+        );
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let run = |origin, authorship| {
+            let gate = gate.clone();
+            let outside = outside.clone();
+            with_invocation_turn_prompt_context(async move {
+                let registry = turn_prompt_context_registry();
+                assert!(!Arc::ptr_eq(&registry, &outside));
+                let registration = registry.register("shared-label", origin, authorship);
+                gate.wait().await;
+                let captured = registry
+                    .contract("shared-label")
+                    .ok_or_else(|| "captured invocation context disappeared".to_string())?;
+                assert_eq!(captured.origin, origin);
+                assert_eq!(captured.authorship, authorship);
+                drop(registration);
+                assert!(!registry.contains("shared-label"));
+                Ok::<_, String>(())
+            })
+        };
+        let (first, second) = tokio::join!(
+            run(RunTurnOrigin::User, InstructionAuthorship::User),
+            run(RunTurnOrigin::Continuation, InstructionAuthorship::Runtime),
+        );
+        first?;
+        second?;
+        assert!(Arc::ptr_eq(&outside, &turn_prompt_context_registry()));
+        assert_eq!(
+            outside.contract("shared-label").map(|value| value.origin),
+            Some(RunTurnOrigin::Resume),
+        );
         Ok(())
     }
 }

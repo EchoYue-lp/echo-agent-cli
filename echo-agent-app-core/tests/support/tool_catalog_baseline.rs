@@ -42,11 +42,9 @@ async fn product_agent(root: &Path) -> harness::HarnessResult<crate::agent_handl
     if created.runtime_model.is_some() {
         return Err("offline catalog profile must not configure a real model".into());
     }
-    let catalog = created.model_consumers.subagent_catalog();
     let agent = crate::agent_handle::AgentHandle::new(created.agent);
-    // This is the same post-bootstrap registration used by the application,
-    // including task_execute and complex-task tools; no synthetic registry.
-    crate::tasks::task_runtime::register_task_tools_on_agent(&agent, store, catalog).await;
+    // 与应用相同的轻量Run/Todo/Goal装配；不替换真实factory或创建假registry。
+    crate::tasks::task_runtime::register_run_tools_on_agent(&agent, store).await;
     Ok(agent)
 }
 
@@ -56,6 +54,33 @@ fn request_facts(
 ) -> harness::HarnessResult<Value> {
     let mut registered = agent.tool_names();
     registered.sort();
+    for retired in [
+        "task_create",
+        "task_update",
+        "task_list",
+        "task_execute",
+        "create_complex_task",
+    ] {
+        assert!(
+            !registered.iter().any(|name| name == retired),
+            "actual product catalog retained graph tool {retired}"
+        );
+    }
+    for retained in [
+        "todo_update",
+        "todo_list",
+        "agent_tool",
+        "check_run_status",
+        "cancel_run",
+        "goal_check",
+        "goal_complete",
+    ] {
+        assert!(
+            registered.iter().any(|name| name == retained),
+            "actual product catalog lost retained tool {retained}"
+        );
+    }
+    assert!(crate::infra::TASK_MANAGEMENT_GUIDE.chars().count() <= 2_400);
     let selected = match profile {
         "chat" => initial_visible_tools(&registered),
         "task" => initial_visible_tools_for_task_run(&registered),

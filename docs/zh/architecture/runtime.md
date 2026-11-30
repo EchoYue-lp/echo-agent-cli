@@ -1,4 +1,10 @@
-# RuntimeTaskService 适配决策
+# 共享运行时与原应用图适配历史
+
+2026-11-18 当前执行合同：Echo 采用已确认的个人桌面轻量设计。主 Agent 根据真实结果判断完成，取消通用 Goal/Review/产物证明门禁；原执行路径保存 Run/ToolCall/子调用结果，UI、Trace、异步通知不拥有终态。Todo 按 conversation 共享跨 Run，同一会话新 Run 可继续更新；失去 owner 的旧活动运行标 Interrupted，新 Run 接续，不重发未知写入。保权限、角色/深度、HITL、实际 EOF、原 scope/数据库/产品代际、raw/approved、opaque/native 与必要入口去重。默认备份只含 SQLite 和应用托管文件，外部项目/用户库/远端为依赖。包在恢复安装时完整校验；安装后普通可写根不对照旧快照 SHA、不新增全量启动扫描，历史文件按清单在读取时校验。Framework 独立可选 DAG/存储合同保留。源码与验收仍进行中，旧段落中的通用证明/精确续跑要求及旧通过数字仅保历史切点。详见[ADR 0072](../adr/0072-personal-desktop-lightweight-execution.md)。
+
+2026-11-16 当前方向：Echo 以主 Agent、普通 Todo、按需委派和目标验收运行，退出应用通用 DAG；Framework 原 DAG仅供独立消费者。当前退役实现尚在功能开发，最终功能/备份/性能未取得。见[ADR0071](../adr/0071-main-agent-without-app-dag.md)和[当前架构](overview.md)。
+
+本文保留原 RuntimeTaskService 适配、图节点及文件权威的历史说明；下文 PlanTask/claim/task_execute/revisioned graph/events.jsonl 等旧机制不再是 Echo 当前实施目标，也不提供旧数据回读许可。共享运行接纳、消息/HITL、Goal/证据、取消/物理EOF、TaskRun/continuation及资源配额按真实非图消费者保留，不能按名称整包删除。旧结果只保原切点。
 
 ## 系统提示词与实际能力
 
@@ -18,8 +24,8 @@ SSH 项目文件继续读取原远端目标，本机输入与工具输出制品�
 后者沿原事件返回结果。结束观察不等于结束命令，取消接受不等于物理结算。
 Agent 应核对相关结果后再宣称完成，不能从普通回复承诺 App 退出后继续执行或定时提醒。
 
-TaskRun 继续拥有唯一 Goal 和 revisioned graph。恢复或压缩不创建替代 Run、不缩小 Goal，
-也不授权恢复暂停任务；普通 Steer 由主模型结合原文理解，计划变化经原 `task_update` 处理。
+TaskRun 保留原 Goal、轻量运行与恢复身份，不再拥有应用 revisioned graph。恢复或压缩不创建替代 Run、不缩小 Goal，
+也不授权恢复暂停任务；普通 Steer 由主模型结合原文理解，工作安排由主模型更新普通 Todo；用户 Goal 变化仍沿原明确修订入口，不能重新调用 task_update 建图。
 fresh/fork 的上下文选择、明确写入归属和协作消息的接受／执行区别只补充提示词说明，
 没有增加调度器、消息队列、Goal 工具或最终成果发布工具。Subagent 遇到缺信息或缺授权时
 只继续独立且已授权的工作，依赖该答案的动作保持阻塞，并在结果中说明。
@@ -104,6 +110,8 @@ live/cold runtime 选择、wake 调度、groups、retirement 和 surface policy�
 状态：typed framework ledger 已成为唯一 delivery authority
 
 ## Agent 控制工具绑定
+
+工作区 Pool 复用宿主的工具目录和原生工具配额。每个会话的内置 `agent_tool` 使用该会话的上下文、角色注册表和执行器。实际 Turn 捕获同一执行器，用于活跃子调用的消息与中断。
 
 模型可见的十个 Agent 协作工具（list/inspect/message/followup/wait/interrupt/spawn/
 resume/handoff/group）由 `AppState` 绑定到每个执行 owner 自己的 ToolManager。绑定是

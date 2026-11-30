@@ -1,13 +1,13 @@
 # EKO Persistence Architecture
 
-EKO uses file persistence under `~/.eclip` (or `EKO_DATA_DIR`) and does not
-enable SQLite in the application. Framework store implementations remain
-available to other framework consumers.
+Echo stores structured application state in SQLite under `~/.echo` (or the explicit `EKO_DATA_DIR`) and the captured workspace data roots. Original execution paths save Run and ToolCall results directly; observers do not own their completion. Conversation Todo is shared across Runs. A lost execution owner becomes Interrupted, and further work starts a new Run without replaying unknown writes. Framework retains independent optional DAG and storage capabilities.
+
+Application backups contain consistent SQLite snapshots and application-managed attachments and outputs. External projects and remote environments remain dependencies. Restore verifies an immutable package before installing it into a new root. The installed root is an ordinary writable data root: startup does not compare it with the old snapshot SHA or scan all history; old managed files are located and verified on demand. The following file-era layout is historical and does not authorize old-data adoption. Current-source functional and performance acceptance is still in progress. See [ADR 0072](../adr/0072-personal-desktop-lightweight-execution.md).
 
 ## Layout
 
 ```text
-~/.eclip/
+~/.echo/
   config.yaml
   mcp.json
   hooks.yaml
@@ -16,7 +16,7 @@ available to other framework consumers.
   plugins/
   workspaces/
     <workspace-id>/
-      .eclip/
+      .echo/
         workspace.json
         sessions/
         conversations/
@@ -34,12 +34,12 @@ available to other framework consumers.
 All paths are resolved through `echo_agent::paths` or `WorkspaceLayout`. The
 application does not scan or import `~/.echo-agent`, and it does not construct
 `SqliteStore` or `SqliteConversationStore`.
-`.eclip/workspace.json` is the only readable workspace manifest. A root
+`.echo/workspace.json` is the only readable workspace manifest. A root
 `.workspace.json` is checked only to prevent accidental overwrite during
 workspace creation; it is never parsed or migrated.
 
 The data-root `skills/` contains independently installed user Skills; the
-current project root's `.eclip/skills/` contains project Skills.
+current project root's `.echo/skills/` contains project Skills.
 `enabled-skills.json` stores only user Skill `{enabled}` choices. EKO does not
 create built-in Skills, a default active set, or a baseline in either the data
 root or the application package.
@@ -88,7 +88,7 @@ when a Memory Store owns task definitions. GUI, TUI, CLI, and JSONL startup do
 not derive scheduler durability from the process working directory.
 
 EKO records Background Review admission, outcome, and terminal settlement in
-`.eclip/evolution/background-review.jsonl`. This journal owns only the review
+`.echo/evolution/background-review.jsonl`. This journal owns only the review
 operation lifecycle: the framework Memory journal owns committed memory and
 the Review Inbox owns evidence candidates. Recovery replays a saved outcome
 into the Inbox idempotently; an admission without outcome is reconciled against

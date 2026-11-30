@@ -1,16 +1,16 @@
-//! Process-canonical authority for EKO TaskRuntime directory transactions.
+//! Process-canonical OS authority for TaskRuntime roots and SQLite runtime producers.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use echo_agent::utils::fs::{ExclusiveFileLease, create_dir_all_durable, try_exclusive_file_lease};
 
 use super::file_shadow::ShadowError;
 
 struct RootInner {
+    #[cfg(test)]
     root: PathBuf,
-    operation: RwLock<()>,
     lease: Mutex<Option<ExclusiveFileLease>>,
 }
 
@@ -218,8 +218,18 @@ impl RootTransactionAuthority {
         Ok(retained)
     }
 
-    pub(crate) fn open(root: &Path) -> Result<Self, ShadowError> {
+    #[cfg(test)]
+    fn open(root: &Path) -> Result<Self, ShadowError> {
+        Self::open_with(root, || {})
+    }
+
+    /// Run cold maintenance with the physical lease held, before sharing the owner.
+    pub(crate) fn open_with(
+        root: &Path,
+        on_first_open: impl FnOnce(),
+    ) -> Result<Self, ShadowError> {
         let root = canonical_root_key(root)?;
+        let mut on_first_open = Some(on_first_open);
         let (slot, mut opener) = {
             let mut registry = root_registry().lock().map_err(|error| {
                 ShadowError::Io(format!("TaskRuntime root registry poisoned: {error}"))
@@ -245,6 +255,21 @@ impl RootTransactionAuthority {
                         root.display()
                     ))
                 });
+                if opened.is_ok()
+                    && let Some(initialize) = on_first_open.take()
+                    && let Err(panic) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(initialize))
+                {
+                    drop(opened);
+                    let mut status = slot
+                        .status
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    *status = RootSlotStatus::Vacant;
+                    slot.changed.notify_all();
+                    drop(status);
+                    std::panic::resume_unwind(panic);
+                }
                 let mut status = slot
                     .status
                     .lock()
@@ -252,8 +277,8 @@ impl RootTransactionAuthority {
                 match opened {
                     Ok(lease) => {
                         let inner = Arc::new(RootInner {
+                            #[cfg(test)]
                             root: root.clone(),
-                            operation: RwLock::new(()),
                             lease: Mutex::new(Some(lease)),
                         });
                         *status = RootSlotStatus::Ready {
@@ -304,6 +329,7 @@ impl RootTransactionAuthority {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn root(&self) -> &Path {
         &self.inner.root
     }
@@ -316,21 +342,86 @@ impl RootTransactionAuthority {
         EPOCH.get_or_init(|| uuid::Uuid::new_v4().to_string())
     }
 
+    #[cfg(test)]
     pub(crate) fn same_authority(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
+}
 
-    pub(crate) fn read_operation(&self) -> std::sync::RwLockReadGuard<'_, ()> {
-        self.inner
-            .operation
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_maintenance_panic_releases_the_lease_and_opening_slot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("producer");
+        let result = std::panic::catch_unwind(|| {
+            RootTransactionAuthority::open_with(&root, || panic!("maintenance fixture"))
+        });
+        assert!(result.is_err());
+        let key = canonical_root_key(&root)?;
+        let registry = root_registry()
+            .lock()
+            .map_err(|_| "root registry poisoned")?;
+        if let Some(slot) = registry.entries.get(&key) {
+            let status = slot.status.lock().map_err(|_| "root slot poisoned")?;
+            assert!(matches!(*status, RootSlotStatus::Vacant));
+        }
+        drop(registry);
+        drop(RootTransactionAuthority::open(&root)?);
+        Ok(())
     }
 
-    pub(crate) fn write_operation(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
-        self.inner
-            .operation
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
+    #[test]
+    fn original_sql_producer_root_reuses_its_lease_and_keeps_held_registry_slot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("producer");
+        std::fs::create_dir_all(&root)?;
+        let first = RootTransactionAuthority::open(&root)?;
+        let second = RootTransactionAuthority::open(&root)?;
+        assert!(first.same_authority(&second));
+        assert_eq!(first.root(), std::fs::canonicalize(&root)?);
+        assert_eq!(first.process_epoch(), second.process_epoch());
+        assert!(RootTransactionAuthority::held_lookup_survives_prune_for_test(&root)?);
+        drop(first);
+        let third = RootTransactionAuthority::open(&root)?;
+        assert!(second.same_authority(&third));
+        Ok(())
+    }
+
+    #[test]
+    fn original_producer_reopen_waits_for_last_physical_lease_close()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("producer");
+        std::fs::create_dir_all(&root)?;
+        let original = RootTransactionAuthority::open(&root)?;
+        let epoch = original.process_epoch();
+        let pause = RootTransactionAuthority::pause_next_drop_for_test(&root)?;
+        let closing = std::thread::spawn(move || drop(original));
+        pause.0.wait();
+        let (sent, received) = std::sync::mpsc::sync_channel(1);
+        let opening = std::thread::spawn(move || sent.send(RootTransactionAuthority::open(&root)));
+        let first = received.recv_timeout(std::time::Duration::from_millis(50));
+        let waited = matches!(&first, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        pause.1.wait();
+        closing.join().map_err(|_| "original closer panicked")?;
+        let reopened = match first {
+            Ok(result) => result?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                received.recv_timeout(std::time::Duration::from_secs(1))??
+            }
+            Err(error) => return Err(error.into()),
+        };
+        opening
+            .join()
+            .map_err(|_| "original opener panicked")?
+            .map_err(|_| "original opener reply was lost")?;
+        assert_eq!(reopened.process_epoch(), epoch);
+        assert!(waited, "opening escaped the original Closing authority");
+        Ok(())
     }
 }

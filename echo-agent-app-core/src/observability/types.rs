@@ -37,6 +37,18 @@ pub struct RunDiagnostics {
     pub prompt_assembly: Option<PromptAssembly>,
 }
 
+/// Metrics cover only this event page. The explicit full API retains the
+/// complete aggregation contract; consumers must not label page metrics totals.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunDiagnosticsPage {
+    pub diagnostics: RunDiagnostics,
+    pub diagnostics_complete: bool,
+    pub aggregation_scope: &'static str,
+    pub next_cursor: Option<String>,
+    pub complete: bool,
+    pub deferred_events: Vec<echo_agent::trace::TraceEventContentRef>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TraceInvocationDiagnostic {
     pub trace_run_id: String,

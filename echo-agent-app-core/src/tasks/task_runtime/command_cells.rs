@@ -263,41 +263,44 @@ struct CommandCellLaunchObservation {
 
 pub struct CommandCellRuntimeService {
     inner: Arc<BackgroundCommandManager>,
-    launch_observations: Mutex<HashMap<String, CommandCellLaunchObservation>>,
-    run_cells: RwLock<HashMap<RunCellScope, HashSet<String>>>,
-    chat_cells: RwLock<HashMap<ChatCellScope, HashSet<String>>>,
-    cell_deadlines: RwLock<HashMap<String, chrono::DateTime<chrono::Utc>>>,
-    stores_by_workspace: RwLock<HashMap<String, Weak<TaskRuntimeStore>>>,
-    projection_degraded: RwLock<HashMap<String, CommandCellProjectionDebt>>,
+    launch_observations: Arc<Mutex<HashMap<String, CommandCellLaunchObservation>>>,
+    run_cells: Arc<RwLock<HashMap<RunCellScope, HashSet<String>>>>,
+    chat_cells: Arc<RwLock<HashMap<ChatCellScope, HashSet<String>>>>,
+    cell_deadlines: Arc<RwLock<HashMap<String, chrono::DateTime<chrono::Utc>>>>,
+    stores_by_workspace: Arc<RwLock<HashMap<String, Weak<TaskRuntimeStore>>>>,
+    projection_degraded: Arc<RwLock<HashMap<String, CommandCellProjectionDebt>>>,
     governor: Arc<super::executor::ProcessExecutionGovernor>,
     observers: TaskTracker,
     shutdown: CancellationToken,
     chat_events: Arc<crate::chat_event_log::ChatEventLog>,
     product_data_flow: crate::product_data_io::ProductDataIoFlow,
-    command_cell_watches: Mutex<CommandCellWatchRuntimeState>,
-    command_cell_delivery_agents: RwLock<
-        HashMap<
-            CommandCellDeliveryAgentKey,
-            std::sync::Weak<tokio::sync::RwLock<echo_agent::agent::ReactAgent>>,
+    command_cell_watches: Arc<Mutex<CommandCellWatchRuntimeState>>,
+    command_cell_delivery_agents: Arc<
+        RwLock<
+            HashMap<
+                CommandCellDeliveryAgentKey,
+                std::sync::Weak<tokio::sync::RwLock<echo_agent::agent::ReactAgent>>,
+            >,
         >,
     >,
-    foreground_turns: RwLock<Option<crate::foreground_turn::ForegroundTurnControl>>,
-    framework_shutdown: Mutex<Option<FrameworkShutdownSettlement>>,
-    command_cell_watch_recovery: tokio::sync::Mutex<CommandCellWatchRecoveryState>,
+    foreground_turns: Arc<RwLock<Option<crate::foreground_turn::ForegroundTurnControl>>>,
+    framework_shutdown: Arc<Mutex<Option<FrameworkShutdownSettlement>>>,
+    command_cell_watch_recovery: Arc<tokio::sync::Mutex<CommandCellWatchRecoveryState>>,
+    projection_bindings: Arc<Mutex<Vec<Weak<CommandCellRuntimeService>>>>,
     #[cfg(test)]
     command_cell_watch_recovery_barrier: Mutex<Option<CommandCellWatchRecoveryTestBarrier>>,
     #[cfg(test)]
     command_cell_watch_recovery_failures: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    command_cell_watch_started_barrier: Mutex<Option<CommandCellWatchStartedTestBarrier>>,
+    command_cell_watch_started_barrier: Arc<Mutex<Option<CommandCellWatchStartedTestBarrier>>>,
     #[cfg(test)]
-    command_cell_watch_snapshot_barrier: Mutex<Option<CommandCellWatchSnapshotTestBarrier>>,
+    command_cell_watch_snapshot_barrier: Arc<Mutex<Option<CommandCellWatchSnapshotTestBarrier>>>,
     #[cfg(test)]
-    command_cell_watch_lease_barrier: Mutex<Option<CommandCellWatchLeaseTestBarrier>>,
+    command_cell_watch_lease_barrier: Arc<Mutex<Option<CommandCellWatchLeaseTestBarrier>>>,
     #[cfg(test)]
-    launch_registration_barrier: Mutex<Option<CommandCellLaunchRegistrationTestBarrier>>,
+    launch_registration_barrier: Arc<Mutex<Option<CommandCellLaunchRegistrationTestBarrier>>>,
     #[cfg(test)]
-    shutdown_registration_probe: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    shutdown_registration_probe: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
 }
 
 impl CommandCellRuntimeService {
@@ -314,41 +317,121 @@ impl CommandCellRuntimeService {
                 BackgroundCommandManagerConfig::default(),
                 executor,
             )?),
-            launch_observations: Mutex::new(HashMap::new()),
-            run_cells: RwLock::new(HashMap::new()),
-            chat_cells: RwLock::new(HashMap::new()),
-            cell_deadlines: RwLock::new(HashMap::new()),
-            stores_by_workspace: RwLock::new(HashMap::new()),
-            projection_degraded: RwLock::new(HashMap::new()),
+            projection_bindings: Arc::new(Mutex::new(Vec::new())),
+            launch_observations: Arc::new(Mutex::new(HashMap::new())),
+            run_cells: Arc::new(RwLock::new(HashMap::new())),
+            chat_cells: Arc::new(RwLock::new(HashMap::new())),
+            cell_deadlines: Arc::new(RwLock::new(HashMap::new())),
+            stores_by_workspace: Arc::new(RwLock::new(HashMap::new())),
+            projection_degraded: Arc::new(RwLock::new(HashMap::new())),
             governor: super::executor::process_execution_governor(),
             observers: TaskTracker::new(),
             shutdown: CancellationToken::new(),
             chat_events,
             product_data_flow,
-            command_cell_watches: Mutex::new(CommandCellWatchRuntimeState::default()),
-            command_cell_delivery_agents: RwLock::new(HashMap::new()),
-            foreground_turns: RwLock::new(None),
-            framework_shutdown: Mutex::new(None),
-            command_cell_watch_recovery: tokio::sync::Mutex::new(
+            command_cell_watches: Arc::new(Mutex::new(CommandCellWatchRuntimeState::default())),
+            command_cell_delivery_agents: Arc::new(RwLock::new(HashMap::new())),
+            foreground_turns: Arc::new(RwLock::new(None)),
+            framework_shutdown: Arc::new(Mutex::new(None)),
+            command_cell_watch_recovery: Arc::new(tokio::sync::Mutex::new(
                 CommandCellWatchRecoveryState::default(),
-            ),
+            )),
             #[cfg(test)]
             command_cell_watch_recovery_barrier: Mutex::new(None),
             #[cfg(test)]
             command_cell_watch_recovery_failures: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            command_cell_watch_started_barrier: Mutex::new(None),
+            command_cell_watch_started_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
-            command_cell_watch_snapshot_barrier: Mutex::new(None),
+            command_cell_watch_snapshot_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
-            command_cell_watch_lease_barrier: Mutex::new(None),
+            command_cell_watch_lease_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
-            launch_registration_barrier: Mutex::new(None),
+            launch_registration_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
-            shutdown_registration_probe: Mutex::new(None),
+            shutdown_registration_probe: Arc::new(Mutex::new(None)),
         });
         service.spawn_started_command_cell_watch_recovery();
         Ok(service)
+    }
+
+    /// Bind only product projection to its original scope. The command
+    /// manager, physical watches, cancellation and shutdown stay shared.
+    pub fn for_chat_events(
+        self: &Arc<Self>,
+        chat_events: Arc<crate::chat_event_log::ChatEventLog>,
+    ) -> Arc<Self> {
+        if Arc::ptr_eq(&self.chat_events, &chat_events) {
+            return self.clone();
+        }
+        let database = chat_events.sqlite_database().ok();
+        let mut bindings = self
+            .projection_bindings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        bindings.retain(|binding| binding.strong_count() > 0);
+        let same_owner = |log: &crate::chat_event_log::ChatEventLog| {
+            database.as_ref().is_some_and(|database| {
+                log.sqlite_database()
+                    .is_ok_and(|other| database.same_owner(&other))
+            })
+        };
+        let mut recovery = if same_owner(&self.chat_events) {
+            Some(self.command_cell_watch_recovery.clone())
+        } else {
+            None
+        };
+        for existing in bindings.iter().filter_map(Weak::upgrade) {
+            if Arc::ptr_eq(&existing.chat_events, &chat_events) {
+                return existing;
+            }
+            if same_owner(&existing.chat_events) {
+                recovery = Some(existing.command_cell_watch_recovery.clone());
+            }
+        }
+        let recovery = recovery.unwrap_or_else(|| {
+            Arc::new(tokio::sync::Mutex::new(
+                CommandCellWatchRecoveryState::default(),
+            ))
+        });
+        let service = Arc::new(Self {
+            projection_bindings: self.projection_bindings.clone(),
+            inner: self.inner.clone(),
+            launch_observations: self.launch_observations.clone(),
+            run_cells: self.run_cells.clone(),
+            chat_cells: self.chat_cells.clone(),
+            cell_deadlines: self.cell_deadlines.clone(),
+            stores_by_workspace: self.stores_by_workspace.clone(),
+            projection_degraded: self.projection_degraded.clone(),
+            command_cell_watches: self.command_cell_watches.clone(),
+            command_cell_delivery_agents: self.command_cell_delivery_agents.clone(),
+            foreground_turns: self.foreground_turns.clone(),
+            framework_shutdown: self.framework_shutdown.clone(),
+            #[cfg(test)]
+            command_cell_watch_started_barrier: self.command_cell_watch_started_barrier.clone(),
+            #[cfg(test)]
+            command_cell_watch_snapshot_barrier: self.command_cell_watch_snapshot_barrier.clone(),
+            #[cfg(test)]
+            command_cell_watch_lease_barrier: self.command_cell_watch_lease_barrier.clone(),
+            #[cfg(test)]
+            launch_registration_barrier: self.launch_registration_barrier.clone(),
+            #[cfg(test)]
+            shutdown_registration_probe: self.shutdown_registration_probe.clone(),
+            governor: self.governor.clone(),
+            observers: self.observers.clone(),
+            shutdown: self.shutdown.clone(),
+            product_data_flow: self.product_data_flow.clone(),
+            chat_events,
+            command_cell_watch_recovery: recovery,
+            #[cfg(test)]
+            command_cell_watch_recovery_barrier: Mutex::new(None),
+            #[cfg(test)]
+            command_cell_watch_recovery_failures: std::sync::atomic::AtomicUsize::new(0),
+        });
+        bindings.push(Arc::downgrade(&service));
+        drop(bindings);
+        service.spawn_started_command_cell_watch_recovery();
+        service
     }
 
     fn spawn_started_command_cell_watch_recovery(self: &Arc<Self>) {
@@ -706,16 +789,6 @@ impl CommandCellRuntimeService {
             stores.remove(workspace_id);
         }
         store
-    }
-
-    pub(crate) fn rebind_store_workspace(&self, previous: &str, current: &str) {
-        let mut stores = self
-            .stores_by_workspace
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(store) = stores.remove(previous) {
-            stores.insert(current.to_string(), store);
-        }
     }
 
     fn track(&self, scope: &RunCellScope, cell_id: &str, deadline: chrono::DateTime<chrono::Utc>) {
@@ -2141,7 +2214,7 @@ impl ScopedCommandCellRegistry {
                 request.require_sandbox = true;
             }
             // Scope-local adapters never inherit another host's product
-            // resource policy: every Eclip cell, ordinary Chat or run-owned,
+            // resource policy: every Echo cell, ordinary Chat or run-owned,
             // shares the same process-wide shell ceiling.
             request.resource_admission = Some(self.service.governor.shell_admission());
             let owner = request.owner.clone();
@@ -2175,9 +2248,52 @@ impl ScopedCommandCellRegistry {
                 });
             }
             if owner.conversation_id.as_deref() != Some(run.conversation_id.as_str()) {
-                return Err(CommandCellError::Validation {
-                    message: "cell conversation does not match its TaskRun".to_string(),
-                });
+                // Ordinary children keep their own conversation/turn while
+                // their cells remain effects of the original parent Run.
+                // Require the actual admitted invocation before preparation.
+                let child_execution =
+                    owner
+                        .execution_id
+                        .clone()
+                        .ok_or_else(|| CommandCellError::Validation {
+                            message: "child cell has no admitted execution".to_string(),
+                        })?;
+                let expected_owner = owner.clone();
+                let expected_run = run_id.clone();
+                let admitted = super::executor::TaskRuntimeOperation::new(store.clone())
+                    .run_store("validate child command-cell owner", move |store| {
+                        let call =
+                            super::agent_invocation_store::AgentInvocationStore::read_execution(
+                                &store,
+                                &child_execution,
+                            )
+                            .map_err(|error| {
+                                super::store::StoreError::InvalidPlan(error.to_string())
+                            })?;
+                        let epoch = store.owner_process_epoch()?;
+                        Ok(call.is_some_and(|call| {
+                            let call = call.invocation;
+                            call.parent_run_id == expected_run
+                                && call.producer_epoch == epoch
+                                && call.execution_id == child_execution
+                                && Some(call.conversation_id.as_str())
+                                    == expected_owner.conversation_id.as_deref()
+                                && Some(call.turn_id.as_str()) == expected_owner.turn_id.as_deref()
+                                && call.status
+                                    == super::agent_invocation_store::AgentInvocationStatus::Running
+                                && call.outcome.is_none()
+                                && call.result.is_none()
+                        }))
+                    })
+                    .await
+                    .map_err(|error| CommandCellError::Validation {
+                        message: error.to_string(),
+                    })?;
+                if !admitted {
+                    return Err(CommandCellError::Validation {
+                        message: "cell conversation/turn/execution does not match its admitted parent-Run child".to_string(),
+                    });
+                }
             }
 
             let operation = super::executor::TaskRuntimeOperation::new(store.clone());
@@ -2897,12 +3013,13 @@ mod tests {
                     },
                 )),
             )?),
-            launch_observations: Mutex::new(HashMap::new()),
-            run_cells: RwLock::new(HashMap::new()),
-            chat_cells: RwLock::new(HashMap::new()),
-            cell_deadlines: RwLock::new(HashMap::new()),
-            stores_by_workspace: RwLock::new(HashMap::new()),
-            projection_degraded: RwLock::new(HashMap::new()),
+            projection_bindings: Arc::new(Mutex::new(Vec::new())),
+            launch_observations: Arc::new(Mutex::new(HashMap::new())),
+            run_cells: Arc::new(RwLock::new(HashMap::new())),
+            chat_cells: Arc::new(RwLock::new(HashMap::new())),
+            cell_deadlines: Arc::new(RwLock::new(HashMap::new())),
+            stores_by_workspace: Arc::new(RwLock::new(HashMap::new())),
+            projection_degraded: Arc::new(RwLock::new(HashMap::new())),
             // 每个夹具代表独立产品实例，使用同一真实 governor 实现与默认容量。
             // 生产全局共享由下方真实构造器整合控制单独验证。
             governor: super::super::executor::ProcessExecutionGovernor::isolated_for_test(),
@@ -2910,20 +3027,20 @@ mod tests {
             shutdown: CancellationToken::new(),
             chat_events: Arc::new(chat_events),
             product_data_flow,
-            command_cell_watches: Mutex::new(CommandCellWatchRuntimeState::default()),
-            command_cell_delivery_agents: RwLock::new(HashMap::new()),
-            foreground_turns: RwLock::new(None),
-            framework_shutdown: Mutex::new(None),
-            command_cell_watch_recovery: tokio::sync::Mutex::new(
+            command_cell_watches: Arc::new(Mutex::new(CommandCellWatchRuntimeState::default())),
+            command_cell_delivery_agents: Arc::new(RwLock::new(HashMap::new())),
+            foreground_turns: Arc::new(RwLock::new(None)),
+            framework_shutdown: Arc::new(Mutex::new(None)),
+            command_cell_watch_recovery: Arc::new(tokio::sync::Mutex::new(
                 CommandCellWatchRecoveryState::default(),
-            ),
+            )),
             command_cell_watch_recovery_barrier: Mutex::new(None),
             command_cell_watch_recovery_failures: std::sync::atomic::AtomicUsize::new(0),
-            command_cell_watch_started_barrier: Mutex::new(None),
-            command_cell_watch_snapshot_barrier: Mutex::new(None),
-            command_cell_watch_lease_barrier: Mutex::new(None),
-            launch_registration_barrier: Mutex::new(None),
-            shutdown_registration_probe: Mutex::new(None),
+            command_cell_watch_started_barrier: Arc::new(Mutex::new(None)),
+            command_cell_watch_snapshot_barrier: Arc::new(Mutex::new(None)),
+            command_cell_watch_lease_barrier: Arc::new(Mutex::new(None)),
+            launch_registration_barrier: Arc::new(Mutex::new(None)),
+            shutdown_registration_probe: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -5715,6 +5832,91 @@ mod tests {
         assert!(terminal.snapshot.phase.is_terminal());
         assert_eq!(terminal.snapshot.exit_code, Some(0));
         assert!(service.shutdown().await.is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn scoped_chat_binding_keeps_one_physical_kernel_and_original_log() -> Result<(), String>
+    {
+        let global = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let service = test_service(global.path())?;
+        let database = echo_agent::sqlite::SqliteDatabase::open_in_memory_core(
+            echo_agent::sqlite::DatabaseKind::Workspace,
+            "command-scope-test",
+            Some("global"),
+        )
+        .map_err(|error| error.to_string())?;
+        let store = Arc::new(
+            TaskRuntimeStore::open_for_workspace_sqlite(database.clone(), "global")
+                .map_err(|error| error.to_string())?,
+        );
+        let log = Arc::new(
+            crate::chat_event_log::ChatEventLog::from_database(database.clone())
+                .map_err(|error| error.to_string())?,
+        );
+        let scoped = service.for_chat_events(log.clone());
+        scoped.ensure_command_cell_watch_recovery().await?;
+        let equivalent = service.for_chat_events(Arc::new(
+            crate::chat_event_log::ChatEventLog::from_database(database)
+                .map_err(|error| error.to_string())?,
+        ));
+        assert!(
+            Arc::ptr_eq(
+                &scoped.command_cell_watch_recovery,
+                &equivalent.command_cell_watch_recovery
+            ),
+            "another log handle must not reclassify this live owner's deliveries"
+        );
+        assert!(Arc::ptr_eq(&service.inner, &scoped.inner));
+        assert!(Arc::ptr_eq(
+            &service.command_cell_watches,
+            &scoped.command_cell_watches
+        ));
+        let registry = scoped.scoped(
+            crate::workspace::WorkspaceExecutionScope::global(workspace.path()),
+            Some(store.clone()),
+        );
+        assert!(store.sqlite_database().is_some_and(|database| {
+            log.sqlite_database()
+                .is_ok_and(|log| database.same_owner(&log))
+        }));
+        assert!(
+            store
+                .original_chat_event_log()
+                .is_some_and(|original| Arc::ptr_eq(&original, &log))
+        );
+        let launched = registry
+            .launch(CommandCellRequest {
+                command: "sleep 30".into(),
+                owner: echo_agent::tools::cell::CommandCellOwner {
+                    conversation_id: Some("bound-conversation".into()),
+                    message_id: Some("bound-root".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        assert!(
+            service.inner.stop(&launched.cell_id),
+            "the original kernel must own and cancel the scoped process"
+        );
+        service.shutdown().await?;
+        assert!(
+            !log.replay("global", Some("bound-conversation"), "bound-root", 0)
+                .map_err(|error| error.to_string())?
+                .events
+                .is_empty()
+        );
+        assert!(
+            service
+                .chat_events
+                .replay("global", Some("bound-conversation"), "bound-root", 0)
+                .map_err(|error| error.to_string())?
+                .events
+                .is_empty(),
+            "scoped command controls must not be written to the seed global log"
+        );
         Ok(())
     }
 }

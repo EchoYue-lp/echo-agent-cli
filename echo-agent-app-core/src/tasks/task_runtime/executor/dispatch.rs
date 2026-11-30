@@ -1,873 +1,9 @@
-#[cfg(test)]
-fn run_completion_blockers(store: &TaskRuntimeStore, run_id: &str) -> Vec<String> {
-    store
-        .completion_gate_report(run_id)
-        .map(|report| {
-            report
-                .blockers
-                .into_iter()
-                .map(|item| item.detail)
-                .collect()
-        })
-        .unwrap_or_else(|error| vec![error.to_string()])
-}
-
-/// Structured completion assessment. Separates "real execution failure"
-/// (retryable) from "completed but acceptance pending" (NOT retryable —
-/// must be blocked for review or user retry). contract_version=0 is no
-/// longer a failure condition (M7 does not require it).
-#[derive(Debug)]
-enum CompletionAssessment {
-    /// Subagent completed and all execution_checks / required_artifacts
-    /// have hard observed evidence. Acceptance criteria are NOT judged
-    /// here — that is the ReviewGate's job.
-    Executed,
-    /// Subagent genuinely failed (non-completed status, empty summary,
-    /// remaining_work non-empty, or self-reported failed verification).
-    /// This IS retryable within the retry budget.
-    ExecutionFailed { reason: String },
-    /// Subagent completed but execution evidence or artifacts are missing.
-    /// NOT retryable — would just reproduce the same gap. Block instead.
-    AcceptancePending {
-        missing_checks: Vec<String>,
-        missing_artifacts: Vec<String>,
-    },
-}
-
-/// Assess whether a task's execution result is acceptable on hard-evidence
-/// grounds (execution_checks must have observed pass; artifacts must be
-/// present with hash + producer id). Acceptance criteria are intentionally
-/// NOT judged here — they are reviewer-judged in the ReviewGate, never
-/// auto-passed.
-///
-/// M7 note: contract_version=0 is a valid fallback shape. We do not treat
-/// it as a failure. A plain-text summary is still legitimate execution
-/// evidence as long as execution_checks (which are shell commands) are
-/// empty or actually observed.
-fn assess_task_execution(task: &PlanTask, result: &SubagentOutcome) -> CompletionAssessment {
-    // 1. Real execution failure: non-completed status, empty summary,
-    //    self-reported remaining work, or self-reported failed verification.
-    if result.status != SubagentStatus::Completed {
-        return CompletionAssessment::ExecutionFailed {
-            reason: format!("terminal status is {}", result.status.as_str()),
-        };
-    }
-    if result.summary.trim().is_empty() {
-        return CompletionAssessment::ExecutionFailed {
-            reason: "summary is empty".to_string(),
-        };
-    }
-    if !result.remaining_work.is_empty() {
-        return CompletionAssessment::ExecutionFailed {
-            reason: format!("remaining work: {}", result.remaining_work.join("; ")),
-        };
-    }
-    for verification in &result.verification {
-        if verification.status != SubagentVerificationStatus::Passed {
-            return CompletionAssessment::ExecutionFailed {
-                reason: format!(
-                    "verification '{}' is {:?}",
-                    verification.check, verification.status
-                ),
-            };
-        }
-    }
-
-    // 2. execution_checks must have observed + passed evidence.
-    let mut missing_checks = Vec::new();
-    for required in &task.execution_checks {
-        let matched = result.verification.iter().any(|verification| {
-            verification.source == SubagentEvidenceSource::Observed
-                && verification.status == SubagentVerificationStatus::Passed
-                && verification_matches(required, &verification.check)
-        });
-        if !matched {
-            missing_checks.push(required.clone());
-        }
-    }
-
-    // 3. required_artifacts must be present with hash + producer execution id.
-    let mut missing_artifacts = Vec::new();
-    for required in &task.required_artifacts {
-        let matched = result.artifacts.iter().any(|artifact| {
-            artifact_matches(required, &artifact.path)
-                && artifact.available
-                && artifact
-                    .sha256
-                    .as_deref()
-                    .is_some_and(|hash| hash.chars().count() == 64)
-                && artifact
-                    .producer_execution_id
-                    .as_deref()
-                    .is_some_and(|id| !id.trim().is_empty())
-        });
-        if !matched {
-            missing_artifacts.push(required.clone());
-        }
-    }
-
-    if missing_checks.is_empty() && missing_artifacts.is_empty() {
-        CompletionAssessment::Executed
-    } else {
-        CompletionAssessment::AcceptancePending {
-            missing_checks,
-            missing_artifacts,
-        }
-    }
-}
-
-/// Abstraction over how a single ready task is dispatched in the EKO runtime.
-///
-/// The framework runtime DAG controller depends on this trait (not on
-/// `execute_task` directly), so EKO dispatch and worktree integration can be
-/// tested with a deterministic mock instead of a real LLM-backed Agent. The
-/// production implementation ([`RealTaskDispatcher`]) wraps `execute_task`.
-///
-/// The dispatcher is given EKO-specific per-run semaphores and file locks.
-/// EKO additionally holds one process-wide permit across all workspace runs.
-trait TaskDispatcher: Send + Sync {
-    /// Execute `task` for `run_id`. Success carries both the bounded structured
-    /// outcome and the complete model output. The former feeds parent summaries;
-    /// the latter is the evidence reviewed against acceptance criteria.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)] // product resource limits + locks are the application dispatch contract
-    fn dispatch(
-        &self,
-        store: Arc<TaskRuntimeStore>,
-        blocking: TaskRuntimeOperation,
-        context: echo_agent::tasks::TaskSubagentContext,
-        claim: echo_agent::tasks::TaskClaim,
-        task: PlanTask,
-        write_sem: Arc<Semaphore>,
-        shell_sem: Arc<Semaphore>,
-        llm_sem: Arc<Semaphore>,
-        file_write_locks: Arc<std::sync::Mutex<HashMap<String, Arc<TokioMutex<()>>>>>,
-        trace_sink: Option<ExecSink>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TaskDispatchResult> + Send>>;
-
-    /// Integrate a reviewed writer result into the authoritative workspace.
-    /// Non-writer dispatchers use the default no-op implementation.
-    #[allow(clippy::too_many_arguments)]
-    fn integrate(
-        &self,
-        _store: Arc<TaskRuntimeStore>,
-        _blocking: TaskRuntimeOperation,
-        _run_id: String,
-        _task: PlanTask,
-        _execution_id: String,
-        _cancel: CancellationToken,
-        _trace_sink: Option<ExecSink>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<Option<super::worktree::WorktreeIntegrationOutcome>, String>,
-                > + Send,
-        >,
-    > {
-        Box::pin(async { Ok(None) })
-    }
-}
-
-/// Production dispatcher: delegates to [`execute_task`] against the task's
-/// local or frozen cross-workspace Agent target.
-///
-/// Review remains in the EKO runtime controller after a Subagent returns. The
-/// dispatcher only needs the Agent and product-specific concurrency primitives.
-struct RealTaskDispatcher {
-    primary_agent: crate::agent_handle::AgentHandle,
-    workspace_io: Option<crate::state::WorkspaceIoInvocation>,
-    invocation_resources: Vec<echo_agent::tools::InvocationResourceGuard>,
-}
-
-async fn resolve_task_execution_agent(
-    store: &TaskRuntimeStore,
-    blocking: &TaskRuntimeOperation,
-    run_id: &str,
-    task: &PlanTask,
-    local_agent: crate::agent_handle::AgentHandle,
-) -> Result<
-    (
-        crate::agent_handle::AgentHandle,
-        Option<crate::agent_pool::AgentPoolExecutionLease>,
-    ),
-    String,
-> {
-    let Some(target) = task.execution_target.as_ref() else {
-        return Ok((local_agent, None));
-    };
-    if target.subagent_role != task.agent_role {
-        return Err(format!(
-            "task '{}' target role '{}' does not match Subagent role '{}'",
-            task.id, target.subagent_role, task.agent_role
-        ));
-    }
-    let load_run_id = run_id.to_string();
-    let run = blocking
-        .run("load task execution target run", move |store| {
-            store
-                .get_run(&load_run_id)?
-                .ok_or(StoreError::RunNotFound(load_run_id))
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-    let leader = crate::agent_router::AgentAddress::new(
-        crate::workspace::WorkspaceId::from_raw(run.workspace_id),
-        run.conversation_id,
-    );
-    let resolver = store.execution_target_resolver().ok_or_else(|| {
-        format!(
-            "task '{}' targets Agent group '{}' but no cross-workspace resolver is installed",
-            task.id, target.group_id
-        )
-    })?;
-    let lease = resolver.acquire(&leader, target).await?;
-    if let Some(binding) = blocking
-        .run("read target dispatch original domain binding", {
-            let run_id = run_id.to_string();
-            move |store| {
-                Ok(store
-                    .get_run_state(&run_id)?
-                    .and_then(|state| state.domain_binding))
-            }
-        })
-        .await
-        .map_err(|error| error.to_string())?
-    {
-        lease.verify_domain_binding(&binding).await?;
-    }
-    let agent = lease.agent();
-    Ok((agent, Some(lease)))
-}
-
-async fn resolve_task_project_environment(
-    store: &TaskRuntimeStore,
-    task: &PlanTask,
-) -> Result<Option<super::store::ProjectExecutionEnvironment>, String> {
-    let Some(target) = task.execution_target.as_ref() else {
-        return Ok(store.project_environment());
-    };
-    let resolver = store
-        .execution_target_resolver()
-        .ok_or_else(|| "cross-workspace project resolver is unavailable".to_string())?;
-    let environment = resolver.project_environment(target).await?;
-    if environment.as_ref().map(|environment| &environment.binding)
-        != target.project_binding.as_ref()
-    {
-        return Err(
-            "cross-workspace project location changed after its PlanTask revision was accepted"
-                .to_string(),
-        );
-    }
-    Ok(environment)
-}
-
-async fn prepare_project_agent(
-    agent: &crate::agent_handle::AgentHandle,
-    environment: Option<super::store::ProjectExecutionEnvironment>,
-    working_dir: Option<std::path::PathBuf>,
-    resource_guards: Vec<echo_agent::tools::InvocationResourceGuard>,
-) -> Result<Option<crate::infra::PreparedProjectContext>, String> {
-    let Some(environment) = environment else {
-        return Ok(None);
-    };
-    // Read facts before the model driver, then bind the immutable result to
-    // its actual turn. Mutating current messages alone would be undone by
-    // Execute/checkpoint restore; no shared Agent preparation lock is needed.
-    let token_limit = agent.read(|agent| agent.config().get_token_limit()).await;
-    crate::infra::prepare_dynamic_project_context(
-        working_dir.as_deref(),
-        Some(&environment.state_dir),
-        environment.files,
-        environment.executor,
-        resource_guards,
-        token_limit,
-    )
-    .await
-    .map(Some)
-}
-
-impl TaskDispatcher for RealTaskDispatcher {
-    fn dispatch(
-        &self,
-        store: Arc<TaskRuntimeStore>,
-        blocking: TaskRuntimeOperation,
-        context: echo_agent::tasks::TaskSubagentContext,
-        claim: echo_agent::tasks::TaskClaim,
-        task: PlanTask,
-        write_sem: Arc<Semaphore>,
-        shell_sem: Arc<Semaphore>,
-        llm_sem: Arc<Semaphore>,
-        file_write_locks: Arc<std::sync::Mutex<HashMap<String, Arc<TokioMutex<()>>>>>,
-        trace_sink: Option<ExecSink>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TaskDispatchResult> + Send>> {
-        let local_agent = self.primary_agent.clone();
-        let workspace_io = self.workspace_io.clone();
-        let mut invocation_resources = self.invocation_resources.clone();
-        Box::pin(async move {
-            let run_id = context.run_id().to_owned();
-            let cancel = context.cancellation_token().clone();
-            let delegation_policy = context.delegation_policy();
-            let task_id = task.id.clone();
-            let (execution_agent, target_lease) =
-                resolve_task_execution_agent(&store, &blocking, &run_id, &task, local_agent)
-                    .await
-                    .map_err(|error| TaskDispatchFailure::failed(task_id, error))?;
-            // A cross-workspace target needs its own target-runtime receipt.
-            // Never reuse the leader workspace authority for that Agent.
-            let workspace_io = target_lease.is_none().then_some(workspace_io).flatten();
-            if let Some(target) = target_lease.as_ref() {
-                let binding = store
-                    .get_run_state(&run_id)
-                    .map_err(|error| {
-                        TaskDispatchFailure::failed(task.id.clone(), error.to_string())
-                    })?
-                    .and_then(|state| state.domain_binding);
-                if let Some(binding) = binding {
-                    let projection = super::compact_context::task_runtime_projection_registry()
-                        .retain_for_invocation(&run_id, store.clone())
-                        .map_err(|error| TaskDispatchFailure::failed(task.id.clone(), error))?;
-                    invocation_resources = vec![
-                        target
-                            .domain_resource_guard(&run_id, &binding, Some(Arc::new(projection)))
-                            .map_err(|error| TaskDispatchFailure::failed(task.id.clone(), error))?,
-                    ];
-                }
-            }
-            // Scope run_id + cancel + trace_sink into task-local so Subagent-internal
-            // tools (task_*/task_execute, and their execute_with_context
-            // fallback path) and L3 nested Subagents can read them.
-            // NOTE: trace_sink/cancel are also passed as explicit params to
-            // execute_task (which uses them directly, not via task_local) — but
-            // scoping them here keeps the task_local consistent for any code
-            // path that reads CURRENT_TRACE_SINK/CURRENT_CANCEL directly.
-            let sink_clone = trace_sink.clone();
-            let cancel_clone = cancel.clone();
-            let result = super::task_tools::with_run_context(
-                run_id.clone(),
-                cancel_clone,
-                sink_clone,
-                async {
-                    execute_task(
-                        store,
-                        blocking,
-                        execution_agent,
-                        write_sem,
-                        shell_sem,
-                        llm_sem,
-                        file_write_locks,
-                        trace_sink,
-                        run_id,
-                        claim,
-                        task,
-                        cancel,
-                        delegation_policy,
-                        workspace_io,
-                        invocation_resources,
-                    )
-                    .await
-                },
-            )
-            .await;
-            drop(target_lease);
-            result
-        })
-    }
-
-    fn integrate(
-        &self,
-        store: Arc<TaskRuntimeStore>,
-        blocking: TaskRuntimeOperation,
-        run_id: String,
-        task: PlanTask,
-        execution_id: String,
-        cancel: CancellationToken,
-        trace_sink: Option<ExecSink>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<Option<super::worktree::WorktreeIntegrationOutcome>, String>,
-                > + Send,
-        >,
-    > {
-        let local_agent = self.primary_agent.clone();
-        Box::pin(async move {
-            if !matches!(
-                task.kind,
-                PlanTaskKind::Implementation | PlanTaskKind::Debugging
-            ) {
-                return Ok(None);
-            }
-            if cancel.is_cancelled() {
-                return Err("cancelled before worktree integration".to_string());
-            }
-
-            let (execution_agent, target_lease) =
-                resolve_task_execution_agent(&store, &blocking, &run_id, &task, local_agent)
-                    .await?;
-            let load_run_id = run_id.clone();
-            let run = blocking
-                .run("load worktree integration run", move |store| {
-                    store
-                        .get_run(&load_run_id)?
-                        .ok_or(StoreError::RunNotFound(load_run_id))
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-            let workspace_id = run.workspace_id;
-            let conversation_id = run.conversation_id;
-
-            let working_dir = execution_agent
-                .read(|agent| agent.working_dir())
-                .await
-                .ok_or_else(|| "writer integration requires a Git working directory".to_string())?;
-            let environment = resolve_task_project_environment(&store, &task).await?;
-            let lookup_environment = environment.clone();
-            let repo_root = tokio::task::spawn_blocking(move || {
-                super::worktree::git_repo_root_in_environment(
-                    &working_dir,
-                    lookup_environment.as_ref(),
-                )
-            })
-            .await
-            .map_err(|error| format!("failed to join repo-root lookup: {error}"))?
-            .map_err(|error| error.to_string())?;
-            let merge_lock =
-                super::worktree::repo_merge_lock_in_environment(&repo_root, environment.as_ref());
-            let _merge_guard = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err("cancelled while waiting for worktree integration".to_string()),
-                guard = merge_lock.lock_owned() => guard,
-            };
-            if cancel.is_cancelled() {
-                return Err("cancelled before worktree integration started".to_string());
-            }
-
-            let label = task_worktree_label(&task.agent_role, &run_id, &task.id);
-            let ownership = super::planner::file_ownership(&task);
-            let branch = super::worktree::fork_branch_name(&label);
-            let start_run_id = run_id.clone();
-            let start_task_id = task.id.clone();
-            let start_message =
-                format!("worktree integration started: execution={execution_id}, branch={branch}");
-            if let Err(error) = blocking
-                .run("note worktree integration start", move |store| {
-                    store.note(&start_run_id, Some(&start_task_id), &start_message)
-                })
-                .await
-            {
-                tracing::warn!(run_id, task_id = %task.id, %error, "failed to note worktree integration start");
-            }
-            emit_exec(
-                trace_sink.as_ref(),
-                ExecEvent::task(
-                    workspace_id.clone(),
-                    conversation_id.clone(),
-                    run_id.clone(),
-                    task.id.clone(),
-                    RuntimeEventKind::MergeStarted,
-                    serde_json::json!({
-                        "execution_id": execution_id,
-                        "branch": branch,
-                    }),
-                )
-                .with_agent(task.agent_role.clone()),
-            );
-
-            let task_id = task.id.clone();
-            let execution_for_merge = execution_id.clone();
-            let repo_for_merge = repo_root.clone();
-            let label_for_merge = label.clone();
-            let outcome = tokio::task::spawn_blocking(move || {
-                super::worktree::integrate_fork_worktree_in_environment(
-                    &repo_for_merge,
-                    &label_for_merge,
-                    &task_id,
-                    &execution_for_merge,
-                    &ownership,
-                    environment.as_ref(),
-                )
-            })
-            .await
-            .map_err(|error| format!("failed to join worktree integration: {error}"))?;
-
-            let result = match outcome {
-                Ok(outcome) => {
-                    let summary = outcome.summary();
-                    let note_run_id = run_id.clone();
-                    let note_task_id = task.id.clone();
-                    let note_summary = summary.clone();
-                    let cleanup_warning = outcome.cleanup_warning.clone();
-                    if let Err(error) = blocking
-                        .run("note worktree integration result", move |store| {
-                            store.note(&note_run_id, Some(&note_task_id), &note_summary)?;
-                            if let Some(warning) = cleanup_warning {
-                                store.note(
-                                    &note_run_id,
-                                    Some(&note_task_id),
-                                    &format!("worktree cleanup warning: {warning}"),
-                                )?;
-                            }
-                            Ok(())
-                        })
-                        .await
-                    {
-                        tracing::warn!(run_id, task_id = %task.id, %error, "failed to note worktree integration result");
-                    }
-                    emit_exec(
-                        trace_sink.as_ref(),
-                        ExecEvent::task(
-                            workspace_id.clone(),
-                            conversation_id.clone(),
-                            run_id,
-                            task.id.clone(),
-                            RuntimeEventKind::MergeCompleted,
-                            serde_json::json!({
-                                "execution_id": execution_id,
-                                "integration_status": outcome.status.as_str(),
-                                "branch": outcome.branch,
-                                "path": outcome.path,
-                                "changed_files": outcome.changed_files,
-                                "merge_commit": outcome.merge_commit,
-                                "cleanup_warning": outcome.cleanup_warning,
-                            }),
-                        )
-                        .with_agent(task.agent_role),
-                    );
-                    Ok(Some(outcome))
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    let note_run_id = run_id.clone();
-                    let note_task_id = task.id.clone();
-                    let failure_note = format!("worktree integration failed: {message}");
-                    if let Err(error) = blocking
-                        .run("note worktree integration failure", move |store| {
-                            store.note(&note_run_id, Some(&note_task_id), &failure_note)
-                        })
-                        .await
-                    {
-                        tracing::warn!(run_id, task_id = %task.id, %error, "failed to note worktree integration failure");
-                    }
-                    emit_exec(
-                        trace_sink.as_ref(),
-                        ExecEvent::task(
-                            workspace_id,
-                            conversation_id,
-                            run_id,
-                            task.id.clone(),
-                            RuntimeEventKind::MergeFailed,
-                            serde_json::json!({
-                                "execution_id": execution_id,
-                                "branch": branch,
-                                "error": message,
-                            }),
-                        )
-                        .with_agent(task.agent_role),
-                    );
-                    Err(message)
-                }
-            };
-            drop(target_lease);
-            result
-        })
-    }
-}
-
-#[derive(Debug, Clone)]
-struct TaskDispatchSuccess {
-    task_id: String,
-    outcome: SubagentOutcome,
-    full_output: String,
-    suggested_tasks: Vec<SuggestedTask>,
-}
-
-fn task_execution_summary_candidate(
-    run_id: &str,
-    task: &PlanTask,
-    outcome: SubagentOutcome,
-    suggested_tasks: Vec<SuggestedTask>,
-    decisions: Vec<String>,
-) -> TaskExecutionSummary {
-    TaskExecutionSummary {
-        run_id: run_id.to_string(),
-        task_id: task.id.clone(),
-        subagent_name: task.agent_role.clone(),
-        outcome,
-        decisions,
-        next_implications: Vec::new(),
-        suggested_tasks,
-        created_at: chrono::Utc::now(),
-    }
-}
-
-/// Stable label for one committed framework task status.
-fn committed_task_status_label(status: &echo_agent::tasks::TaskStatus) -> &'static str {
-    match status {
-        echo_agent::tasks::TaskStatus::Pending => "pending",
-        echo_agent::tasks::TaskStatus::Running => "running",
-        echo_agent::tasks::TaskStatus::Retrying { .. } => "retrying",
-        echo_agent::tasks::TaskStatus::Completed => "completed",
-        echo_agent::tasks::TaskStatus::Failed(_) => "failed",
-        echo_agent::tasks::TaskStatus::TimedOut { .. } => "timed_out",
-        echo_agent::tasks::TaskStatus::Blocked(_) => "blocked",
-        echo_agent::tasks::TaskStatus::Skipped => "skipped",
-        echo_agent::tasks::TaskStatus::Cancelled => "cancelled",
-        echo_agent::tasks::TaskStatus::Paused(_) => "paused",
-    }
-}
-
-/// Terminal live event for one committed framework task status.
-///
-/// The live stream must never project a status the journal did not commit, so
-/// this mapping is driven by the committed execution rather than by the
-/// attempt's requested resolution.
-fn runtime_event_for_committed_status(
-    status: &echo_agent::tasks::TaskStatus,
-) -> Option<RuntimeEventKind> {
-    match status {
-        echo_agent::tasks::TaskStatus::Completed => Some(RuntimeEventKind::TaskCompleted),
-        echo_agent::tasks::TaskStatus::Skipped => Some(RuntimeEventKind::TaskSkipped),
-        echo_agent::tasks::TaskStatus::TimedOut { .. } => Some(RuntimeEventKind::TaskTimedOut),
-        echo_agent::tasks::TaskStatus::Failed(_) => Some(RuntimeEventKind::TaskFailed),
-        echo_agent::tasks::TaskStatus::Blocked(_) => Some(RuntimeEventKind::TaskBlocked),
-        echo_agent::tasks::TaskStatus::Cancelled => Some(RuntimeEventKind::TaskCancelled),
-        echo_agent::tasks::TaskStatus::Paused(_) => Some(RuntimeEventKind::TaskBlocked),
-        echo_agent::tasks::TaskStatus::Pending
-        | echo_agent::tasks::TaskStatus::Running
-        | echo_agent::tasks::TaskStatus::Retrying { .. } => None,
-    }
-}
-
-/// Build the attempt-owned, rich live payload before settlement decides.
-///
-/// Nothing here is trusted as committed: [`committed_task_payload`] filters
-/// these fields through the settlement receipt, so a refused attempt can never
-/// reach the live stream with its artifacts/verification intact.
-fn staged_task_payload(product: &RuntimeTaskProductSettlement) -> serde_json::Value {
-    product
-        .execution_summary
-        .as_ref()
-        .map(|summary| {
-            serde_json::json!({
-                "terminal_status": summary.outcome.status.as_str(),
-                "summary": &summary.outcome.summary,
-                "artifacts": &summary.outcome.artifacts,
-                "verification": &summary.outcome.verification,
-                "remaining_work": &summary.outcome.remaining_work,
-                "touched_files": &summary.outcome.touched_files,
-                "agent_failure": &product.typed_terminal,
-            })
-        })
-        .unwrap_or_else(|| serde_json::json!({}))
-}
-
-/// Build the live task payload from the committed settlement receipt.
-///
-/// Accepted evidence keeps the attempt's rich fields (artifacts, verification,
-/// touched files) because the store committed them. Rejected evidence is
-/// reduced to the interruption facts that actually settled, so the live stream
-/// cannot advertise a success the journal does not contain.
-///
-/// The decision is [`RuntimeTaskResolutionReceipt::acceptance`], not
-/// `settlement.is_late()`: a durable claim interruption keeps the run
-/// `Running`, so classification may still report `Committed` even though the
-/// canonical settlement refused the evidence.
-fn committed_task_payload(
-    receipt: &RuntimeTaskResolutionReceipt,
-    staged: serde_json::Value,
-) -> serde_json::Value {
-    let status_label = receipt
-        .committed_status
-        .as_ref()
-        .map(committed_task_status_label);
-    if receipt.acceptance.is_rejected() {
-        return serde_json::json!({
-            "terminal_status": status_label,
-            "summary": receipt.committed_summary,
-            "settlement": receipt.settlement.as_str(),
-            "acceptance": receipt.acceptance.as_str(),
-        });
-    }
-    let mut payload = staged;
-    if let Some(object) = payload.as_object_mut() {
-        object.insert(
-            "terminal_status".to_string(),
-            serde_json::json!(status_label),
-        );
-        if let Some(summary) = receipt.committed_summary.as_ref() {
-            object.insert("summary".to_string(), serde_json::json!(summary));
-        }
-        object.insert(
-            "settlement".to_string(),
-            serde_json::json!(receipt.settlement.as_str()),
-        );
-        object.insert(
-            "acceptance".to_string(),
-            serde_json::json!(receipt.acceptance.as_str()),
-        );
-    }
-    payload
-}
-
-#[allow(clippy::result_large_err)]
-async fn finalize_subagent_execution(
-    blocking: TaskRuntimeOperation,
-    run_id: &str,
-    execution_id: &str,
-    execution: echo_agent::subagent::SubagentResult,
-) -> Result<(SubagentOutcome, String, ExecutionUsage), ExecutionFailure> {
-    let usage = execution.usage();
-    let input_tokens = execution
-        .llm_usage
-        .as_ref()
-        .map(|reported| reported.prompt_tokens)
-        .unwrap_or(0);
-    let output_tokens = execution
-        .llm_usage
-        .as_ref()
-        .map(|reported| reported.completion_tokens)
-        .unwrap_or(0);
-    let usage_run_id = run_id.to_string();
-    let usage_execution_id = execution_id.to_string();
-    let persisted_usage = usage.clone();
-    blocking
-        .run("persist framework Subagent usage", move |store| {
-            store.account_subagent_usage(
-                &usage_run_id,
-                &usage_execution_id,
-                "framework_dispatch_total",
-                input_tokens,
-                output_tokens,
-                persisted_usage.duration_millis(),
-            )
-        })
-        .await
-        .map_err(|error| {
-            ExecutionFailure::failed(format!(
-                "failed to persist Subagent usage for {execution_id}: {error}"
-            ))
-            .with_usage(usage.clone())
-        })?;
-    if execution.outcome.status != echo_agent::subagent::SubagentStatus::Completed {
-        let status = execution.outcome.status;
-        let message = if execution.outcome.summary.trim().is_empty() {
-            execution.output
-        } else {
-            execution.outcome.summary
-        };
-        return Err(ExecutionFailure {
-            status,
-            message,
-            usage: Some(usage),
-            agent_failure: None,
-            observation: None,
-        });
-    }
-    Ok((execution.outcome, execution.output, usage))
-}
-
-#[derive(Debug, Clone)]
-struct ExecutionFailure {
-    status: SubagentStatus,
-    message: String,
-    usage: Option<ExecutionUsage>,
-    agent_failure: Option<echo_agent::error::AgentFailure>,
-    observation: Option<super::store::RunDriverFailure>,
-}
-
-impl ExecutionFailure {
-    fn failed(message: impl Into<String>) -> Self {
-        Self {
-            status: SubagentStatus::Failed,
-            message: message.into(),
-            usage: None,
-            agent_failure: None,
-            observation: None,
-        }
-    }
-
-    fn cancelled(message: impl Into<String>) -> Self {
-        Self {
-            status: SubagentStatus::Cancelled,
-            message: message.into(),
-            usage: None,
-            agent_failure: None,
-            observation: None,
-        }
-    }
-
-    fn with_agent_failure(
-        failure: &echo_agent::error::AgentFailure,
-        message: impl Into<String>,
-    ) -> Self {
-        let status = match failure.terminal_kind {
-            echo_agent::error::AgentTerminalKind::Cancelled => SubagentStatus::Cancelled,
-            echo_agent::error::AgentTerminalKind::TimedOut => SubagentStatus::TimedOut,
-            echo_agent::error::AgentTerminalKind::Failed
-            | echo_agent::error::AgentTerminalKind::PermissionDenied => SubagentStatus::Failed,
-        };
-        Self {
-            status,
-            message: message.into(),
-            usage: None,
-            agent_failure: Some(failure.clone()),
-            observation: None,
-        }
-    }
-
-    fn with_react_error(error: echo_agent::error::ReactError, context: &str) -> Self {
-        let message = format!("{context}: {error}");
-        match echo_agent::error::AgentFailure::try_from(&error) {
-            Ok(failure) => Self::with_agent_failure(&failure, message),
-            Err(observation) => Self {
-                status: SubagentStatus::Running,
-                message,
-                usage: None,
-                agent_failure: None,
-                observation: Some(observation.into()),
-            },
-        }
-    }
-
-    fn with_usage(mut self, usage: ExecutionUsage) -> Self {
-        self.usage = Some(usage);
-        self
-    }
-}
-
-impl std::fmt::Display for ExecutionFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-fn attach_agent_failure_evidence(
-    result: &mut SubagentOutcome,
-    failure: &echo_agent::error::AgentFailure,
-) {
-    result.evidence.push(SubagentEvidence {
-        kind: "agent_failure".to_string(),
-        subject: failure.code.clone(),
-        outcome: Some(
-            match failure.terminal_kind {
-                echo_agent::error::AgentTerminalKind::Failed => "failed",
-                echo_agent::error::AgentTerminalKind::Cancelled => "cancelled",
-                echo_agent::error::AgentTerminalKind::TimedOut => "timed_out",
-                echo_agent::error::AgentTerminalKind::PermissionDenied => "permission_denied",
-            }
-            .to_string(),
-        ),
-        details: failure.message.chars().take(1_200).collect(),
-        source: SubagentEvidenceSource::Observed,
-        attributes: serde_json::to_value(failure).unwrap_or(serde_json::Value::Null),
-    });
-}
-
+// 原Run观察/内容接纳与操作监督owner；应用不再包含DAG adapter。
 #[derive(Clone)]
 struct EkoAgentTurnContext {
     workspace_id: String,
     conversation_id: String,
     run_id: String,
-    task_id: Option<String>,
     execution_id: Option<String>,
     agent_role: Option<String>,
 }
@@ -878,53 +14,26 @@ impl EkoAgentTurnContext {
             workspace_id: run.workspace_id.clone(),
             conversation_id: run.conversation_id.clone(),
             run_id: run.run_id.clone(),
-            task_id: None,
             execution_id: None,
             agent_role: None,
         }
     }
 
-    fn primary_task(run: &TaskRun, task: &PlanTask, execution_id: &str) -> Self {
-        Self {
-            workspace_id: run.workspace_id.clone(),
-            conversation_id: run.conversation_id.clone(),
-            run_id: run.run_id.clone(),
-            task_id: Some(task.id.clone()),
-            execution_id: Some(execution_id.to_string()),
-            agent_role: Some(task.agent_role.clone()),
-        }
-    }
-
     fn event(&self, kind: RuntimeEventKind, payload: serde_json::Value) -> ExecEvent {
-        let event = match (&self.task_id, &self.execution_id) {
-            (Some(task_id), Some(execution_id)) => ExecEvent::subagent(
-                self.workspace_id.clone(),
-                self.conversation_id.clone(),
-                self.run_id.clone(),
-                task_id.clone(),
-                execution_id.clone(),
-                kind,
-                payload,
-            ),
-            _ => ExecEvent::run(
-                self.workspace_id.clone(),
-                self.conversation_id.clone(),
-                self.run_id.clone(),
-                kind,
-                payload,
-            ),
-        };
-        if let Some(agent_role) = self.agent_role.as_ref() {
-            event.with_agent(agent_role.clone())
+        let mut event = ExecEvent::run(
+            self.workspace_id.clone(),
+            self.conversation_id.clone(),
+            self.run_id.clone(),
+            kind,
+            payload,
+        );
+        event.execution_id = self.execution_id.clone();
+        if let Some(role) = self.agent_role.as_ref() {
+            event.with_agent(role.clone())
         } else {
             event
         }
     }
-}
-
-struct PrimaryTaskTurnPersistence {
-    blocking: TaskRuntimeOperation,
-    replay_safe_tools: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -932,38 +41,122 @@ struct RunTurnPersistence {
     blocking: TaskRuntimeOperation,
     turn_id: String,
     workspace_id: String,
-    conversation_id: String,
-    chat_events: Option<Arc<crate::chat_event_log::ChatEventLog>>,
+    session: Option<crate::chat_event_log::ChatJournalSession>,
 }
 
 impl RunTurnPersistence {
+    fn bind_session(
+        blocking: TaskRuntimeOperation,
+        log: Arc<crate::chat_event_log::ChatEventLog>,
+        workspace: String,
+        conversation: String,
+        turn: String,
+        captured: (
+            NativeAgentSource,
+            Vec<echo_agent::tools::InvocationResourceGuard>,
+            CancellationToken,
+        ),
+    ) -> crate::chat_event_log::ChatJournalSession {
+        let (native_source, guards, cancel) = captured;
+        let admission = blocking
+            .reserve_settlement("owned native batch session")
+            .map(Arc::new)
+            .map_err(|error| error.to_string());
+        let observer: crate::chat_event_log::ChatJournalBatchObserver = Arc::new(move |events| {
+            let blocking = blocking.clone();
+            let native_source = native_source.clone();
+            let admission = admission.clone();
+            Box::pin(async move {
+                let admission = admission.map_err(echo_agent::error::ReactError::Other)?;
+                let run_id = blocking.store.clone();
+                let mut records = Vec::new();
+                for event in events {
+                    let crate::chat_driver::ChatDriverEvent::Agent(envelope) = event else {
+                        continue;
+                    };
+                    if !matches!(
+                        &envelope.payload,
+                        AgentEvent::AssistantMessage { .. }
+                            | AgentEvent::ExecutionStatus(_)
+                            | AgentEvent::FinalAnswer(_)
+                            | AgentEvent::Cancelled
+                            | AgentEvent::Error { .. }
+                            | AgentEvent::TranscriptProjectionSettlement(_)
+                    ) {
+                        continue;
+                    }
+                    let run = envelope
+                        .run_id
+                        .as_ref()
+                        .ok_or_else(|| {
+                            echo_agent::error::ReactError::Other(
+                                "native original run is missing".into(),
+                            )
+                        })?
+                        .to_string();
+                    let execution = envelope.execution_id.as_ref().map(ToString::to_string);
+                    let timestamp = envelope.timestamp;
+                    let payload = serde_json::json!({"kind":"native_agent_event","execution_id":execution,"agent":serde_json::Value::Null,"agent_envelope":envelope});
+                    records.push(super::run_authority::RuntimeJournalEvent::new(
+                        run,
+                        execution,
+                        RuntimeEventKind::Note,
+                        payload,
+                        timestamp,
+                    ));
+                }
+                if let Some(first) = records.first() {
+                    let run = first.run_id().to_string();
+                    let supervisor = Arc::as_ptr(&blocking.supervisor) as usize;
+                    if !Arc::ptr_eq(&admission.receipt.supervisor, &blocking.supervisor) {
+                        return Err(echo_agent::error::ReactError::Other(
+                            "native batch reservation belongs to another owner".into(),
+                        ));
+                    }
+                    CURRENT_TASK_RUNTIME_OPERATION_SUPERVISOR
+                        .scope(
+                            supervisor,
+                            blocking.run("commit original native Agent fact batch", move |_| {
+                                run_id.record_native_agent_batch_for(&run, &native_source, records)
+                            }),
+                        )
+                        .await?;
+                }
+                Ok(())
+            })
+        });
+        crate::chat_event_log::bind_owned_run_chat_session_with_observer(
+            log,
+            workspace,
+            conversation,
+            turn,
+            guards,
+            cancel,
+            observer,
+        )
+    }
+
     async fn publish(
         &self,
         event: crate::chat_driver::ChatDriverEvent,
     ) -> echo_agent::error::Result<()> {
         // 最小 embedding 可明确没有产品 publication owner；真实 App 从原绑定取得同一 Arc。
-        let Some(log) = self.chat_events.clone() else {
+        let Some(session) = self.session.as_ref() else {
             return Ok(());
         };
-        let workspace_id = self.workspace_id.clone();
-        let conversation_id = self.conversation_id.clone();
-        let root_turn_id = self.turn_id.clone();
-        let published = self
-            .blocking
-            .run_owned("publish original owned RunTurn chat event", move || {
-                log.append(&workspace_id, Some(&conversation_id), &root_turn_id, event)
-                    .map(|event| (log, event))
-                    .map_err(|error| {
-                        StoreError::InvalidPlan(format!("owned RunTurn publication: {error}"))
-                    })
-            })
-            .await
-            .map_err(|error| {
-                EkoAgentTurnSink::persistence_error("owned RunTurn publication failed", error)
-            })?;
-        // 耐久事实在原日志；没有可见 surface 不影响冷历史，live 拒绝不回滚原发布。
-        if !published.0.deliver_projected_event(&published.1, &[]) {
-            tracing::warn!("owned RunTurn publication committed; live delivery was rejected");
+        session.on_event(event).await.map(|_| ())
+    }
+
+    async fn flush(&self) -> echo_agent::error::Result<()> {
+        if let Some(session) = self.session.as_ref() {
+            session.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn close(&self) -> echo_agent::error::Result<()> {
+        if let Some(session) = self.session.as_ref() {
+            session.close().await?;
         }
         Ok(())
     }
@@ -1017,8 +210,11 @@ pub(crate) struct EkoAgentTurnObservation {
 pub(crate) struct EkoAgentTurnSink {
     context: EkoAgentTurnContext,
     trace_sink: Option<ExecSink>,
-    primary_task: Option<PrimaryTaskTurnPersistence>,
     run_turn: Option<RunTurnPersistence>,
+    tool_projection: Option<Arc<crate::tool_execution_projection::ToolExecutionProjector>>,
+    _tool_projection_owner: Option<crate::tool_execution_projection::ToolProjectionOwner>,
+    native_source: NativeAgentSource,
+    native_identity: echo_agent::agent::EventIdentity,
     mutating_tools: HashSet<String>,
     state: std::sync::Mutex<EkoAgentTurnState>,
 }
@@ -1026,57 +222,116 @@ pub(crate) struct EkoAgentTurnSink {
 impl EkoAgentTurnSink {
     /// Reuse the real evidence collector without a second persistence path.
     /// The foreground sink alone keeps usage, trace and terminal authority.
-    pub(crate) fn observe_chat(run: &TaskRun, mutating_tools: HashSet<String>) -> Self {
-        Self {
+    pub(crate) fn observe_chat(
+        run: &TaskRun,
+        mutating_tools: HashSet<String>,
+        store: Arc<TaskRuntimeStore>,
+        identity: &echo_agent::agent::EventIdentity,
+    ) -> Result<Self, StoreError> {
+        let native_source = store.bind_native_primary_source(&run.run_id, identity)?;
+        Ok(Self {
             context: EkoAgentTurnContext::run(run),
             trace_sink: None,
-            primary_task: None,
             run_turn: None,
+            tool_projection: None,
+            _tool_projection_owner: None,
+            native_source,
+            native_identity: identity.clone(),
             mutating_tools,
             state: std::sync::Mutex::new(EkoAgentTurnState::default()),
-        }
+        })
     }
 
+    #[cfg(test)]
     fn for_run(
+        run: &TaskRun,
+        identity: &echo_agent::agent::EventIdentity,
+        blocking: TaskRuntimeOperation,
+        mutating_tools: HashSet<String>,
+        trace_sink: Option<ExecSink>,
+    ) -> Result<Self, StoreError> {
+        let native_source = blocking
+            .store
+            .bind_native_primary_source(&run.run_id, identity)?;
+        Ok(Self::for_run_scoped(
+            run,
+            identity.turn_id.as_str(),
+            blocking,
+            mutating_tools,
+            trace_sink,
+            (None, None, CancellationToken::new(), Vec::new()),
+            (native_source, identity.clone()),
+        ))
+    }
+
+    fn for_run_scoped(
         run: &TaskRun,
         turn_id: &str,
         blocking: TaskRuntimeOperation,
         mutating_tools: HashSet<String>,
         trace_sink: Option<ExecSink>,
+        captured: (
+            Option<Arc<crate::state::ScopedChatRuntime>>,
+            Option<crate::tool_execution_projection::ToolProjectionOwner>,
+            CancellationToken,
+            Vec<echo_agent::tools::InvocationResourceGuard>,
+        ),
+        native: (NativeAgentSource, echo_agent::agent::EventIdentity),
     ) -> Self {
+        let (original, projection_owner, cancel, mut guards) = captured;
+        let (native_source, native_identity) = native;
+        let tool_projection = projection_owner.as_ref().map(|owner| {
+            Arc::new(
+                crate::tool_execution_projection::ToolExecutionProjector::new(
+                    owner.repository.clone(),
+                    owner.task_runtime.clone(),
+                ),
+            )
+        });
+        let log = projection_owner
+            .as_ref()
+            .map(|owner| owner.chat_events.clone())
+            .or_else(|| original.as_ref().map(|runtime| runtime.chat_events()))
+            .or_else(|| blocking.store.original_chat_event_log());
+        if let Some(original) = original {
+            guards.push(echo_agent::tools::InvocationResourceGuard::new(original));
+        }
+        guards.push(echo_agent::tools::InvocationResourceGuard::new(
+            blocking.store.clone(),
+        ));
+        let session = log.map(|log| {
+            RunTurnPersistence::bind_session(
+                blocking.clone(),
+                log,
+                run.workspace_id.clone(),
+                run.conversation_id.clone(),
+                turn_id.to_string(),
+                (native_source.clone(), guards, cancel),
+            )
+        });
+        let mut context = EkoAgentTurnContext::run(run);
+        // 原driver将此RunTurn身份同时作为Frame execution_id传入。
+        context.execution_id = match &native_source {
+            NativeAgentSource::Primary {
+                driver_execution_id,
+                ..
+            } => driver_execution_id.clone(),
+            NativeAgentSource::Invocation { execution_id, .. } => Some(execution_id.clone()),
+        };
         Self {
-            context: EkoAgentTurnContext::run(run),
+            context,
             trace_sink,
-            primary_task: None,
             run_turn: Some(RunTurnPersistence {
-                chat_events: blocking.store.original_chat_event_log(),
-                blocking,
+                session,
+                blocking: blocking.clone(),
                 turn_id: turn_id.to_string(),
                 workspace_id: run.workspace_id.clone(),
-                conversation_id: run.conversation_id.clone(),
             }),
+            tool_projection,
+            _tool_projection_owner: projection_owner,
+            native_source,
+            native_identity,
             mutating_tools,
-            state: std::sync::Mutex::new(EkoAgentTurnState::default()),
-        }
-    }
-
-    fn for_primary_task(
-        run: &TaskRun,
-        task: &PlanTask,
-        execution_id: &str,
-        blocking: TaskRuntimeOperation,
-        replay_safe_tools: HashSet<String>,
-        trace_sink: Option<ExecSink>,
-    ) -> Self {
-        Self {
-            context: EkoAgentTurnContext::primary_task(run, task, execution_id),
-            trace_sink,
-            primary_task: Some(PrimaryTaskTurnPersistence {
-                blocking,
-                replay_safe_tools,
-            }),
-            run_turn: None,
-            mutating_tools: HashSet::new(),
             state: std::sync::Mutex::new(EkoAgentTurnState::default()),
         }
     }
@@ -1116,6 +371,17 @@ impl EventSink for EkoAgentTurnSink {
         &self,
         envelope: echo_agent::agent::EventEnvelope,
     ) -> echo_agent::error::Result<SinkControl> {
+        // 原stream可以因reader重建而改变；owner坐标只认接纳时捕获的值。
+        if envelope.run_id != self.native_identity.run_id
+            || envelope.conversation_id != self.native_identity.conversation_id
+            || envelope.turn_id != self.native_identity.turn_id
+            || envelope.message_id != self.native_identity.message_id
+            || envelope.execution_id != self.native_identity.execution_id
+        {
+            return Err(echo_agent::error::ReactError::Other(
+                "Agent envelope differs from its captured original producer identity".into(),
+            ));
+        }
         if self
             .state
             .lock()
@@ -1125,6 +391,14 @@ impl EventSink for EkoAgentTurnSink {
             return Err(echo_agent::error::ReactError::Other(
                 "owned EKO event sink is already closed".into(),
             ));
+        }
+        if let Some(failure) = self
+            .run_turn
+            .as_ref()
+            .and_then(|owner| owner.session.as_ref())
+            .and_then(|session| session.failure())
+        {
+            return Err(echo_agent::error::ReactError::Other(failure.message));
         }
         let source_event_id = envelope.event_id.to_string();
         let native_started = self
@@ -1173,11 +447,6 @@ impl EventSink for EkoAgentTurnSink {
                         .is_none_or(|id| id.as_str() != expected)
                 })
                 || self
-                    .context
-                    .execution_id
-                    .as_ref()
-                    .is_some_and(|expected| envelope.turn_id.as_str() != expected)
-                || self
                     .run_turn
                     .as_ref()
                     .is_some_and(|owner| envelope.turn_id.as_str() != owner.turn_id)
@@ -1214,24 +483,20 @@ impl EventSink for EkoAgentTurnSink {
             });
             // Persist in the existing TaskRuntime journal before the original
             // live observer. This is an observation, never a task transition.
-            let persistence = self
-                .primary_task
-                .as_ref()
-                .map(|owner| &owner.blocking)
-                .or_else(|| self.run_turn.as_ref().map(|owner| &owner.blocking));
-            if native_publication && let Some(blocking) = persistence {
+            let persistence = self.run_turn.as_ref().map(|owner| &owner.blocking);
+            if native_publication
+                && self
+                    .run_turn
+                    .as_ref()
+                    .is_none_or(|owner| owner.session.is_none())
+                && let Some(blocking) = persistence
+            {
                 let run_id = self.context.run_id.clone();
-                let task_id = self.context.task_id.clone();
-                let execution_id = source_execution_id.clone();
+                let source = self.native_source.clone();
                 let persisted = payload.clone();
                 blocking
                     .run("persist native Agent envelope observation", move |store| {
-                        store.record_native_agent_event(
-                            &run_id,
-                            task_id.as_deref(),
-                            execution_id.as_deref(),
-                            persisted,
-                        )
+                        store.record_native_agent_event_for(&run_id, &source, persisted)
                     })
                     .await
                     .map_err(|error| {
@@ -1274,6 +539,39 @@ impl EventSink for EkoAgentTurnSink {
                 }
             }
         }
+        if let Some(owner) = self.run_turn.as_ref()
+            && matches!(
+                &envelope.payload,
+                AgentEvent::ToolCall { .. }
+                    | AgentEvent::ToolResult { .. }
+                    | AgentEvent::ToolStream { .. }
+            )
+        {
+            // The original ToolCall is a session barrier before the tool
+            // can run or invoke its synchronous execution trace callback.
+            owner
+                .publish(crate::chat_driver::ChatDriverEvent::Agent(Box::new(
+                    envelope.clone(),
+                )))
+                .await?;
+            if let Some(projector) = self.tool_projection.clone() {
+                let source = envelope.clone();
+                let workspace = owner.workspace_id.clone();
+                owner
+                    .blocking
+                    .run_owned("project original primary run tool fact", move || {
+                        projector
+                            .project_agent_envelope(&workspace, &source)
+                            .map(|_| ())
+                            .map_err(|error| StoreError::InvalidPlan(error.to_string()))
+                    })
+                    .await
+                    .map_err(|error| {
+                        Self::persistence_error("primary run tool projection failed", error)
+                    })?;
+            }
+            owner.flush().await?;
+        }
         match envelope.payload {
             AgentEvent::LlmUsage {
                 model,
@@ -1285,36 +583,6 @@ impl EventSink for EkoAgentTurnSink {
                 usage_reported,
                 observation,
             } => {
-                if usage_reported && let Some(primary_task) = self.primary_task.as_ref() {
-                    let run_id = self.context.run_id.clone();
-                    let execution_id = self.context.execution_id.clone().ok_or_else(|| {
-                        echo_agent::error::ReactError::Other(
-                            "primary task turn is missing its execution identity".to_string(),
-                        )
-                    })?;
-                    let input_tokens = u64::try_from(prompt_tokens).unwrap_or(u64::MAX);
-                    let output_tokens = u64::try_from(completion_tokens).unwrap_or(u64::MAX);
-                    let usage_event_id = source_event_id.clone();
-                    primary_task
-                        .blocking
-                        .run("persist primary Subagent usage", move |store| {
-                            store.account_subagent_usage(
-                                &run_id,
-                                &execution_id,
-                                &usage_event_id,
-                                input_tokens,
-                                output_tokens,
-                                0,
-                            )
-                        })
-                        .await
-                        .map_err(|error| {
-                            Self::persistence_error(
-                                "failed to persist primary Subagent usage",
-                                error,
-                            )
-                        })?;
-                }
                 if usage_reported && let Some(run_turn) = self.run_turn.as_ref() {
                     let run_id = self.context.run_id.clone();
                     let turn_id = run_turn.turn_id.clone();
@@ -1369,6 +637,8 @@ impl EventSink for EkoAgentTurnSink {
                 call_id,
                 invocation,
             } => {
+                // physical GoalStart 由原 before_effect 同事务准入写入；
+                // 流事件只观察，入队或缓存返回不能创造新的物理执行来源。
                 let name = invocation.name.clone();
                 let args = invocation.args.clone();
                 {
@@ -1385,38 +655,6 @@ impl EventSink for EkoAgentTurnSink {
                             .pending_file_access
                             .insert(call_id.clone(), (name.clone(), args.clone()));
                     }
-                }
-                if let Some(primary_task) = self.primary_task.as_ref() {
-                    let run_id = self.context.run_id.clone();
-                    let task_id = self.context.task_id.clone().ok_or_else(|| {
-                        echo_agent::error::ReactError::Other(
-                            "primary task turn is missing its task identity".to_string(),
-                        )
-                    })?;
-                    let execution_id = self.context.execution_id.clone().ok_or_else(|| {
-                        echo_agent::error::ReactError::Other(
-                            "primary task turn is missing its execution identity".to_string(),
-                        )
-                    })?;
-                    let tool_call_id = call_id.clone();
-                    let tool_name = name.clone();
-                    let replay_safe = primary_task.replay_safe_tools.contains(&name);
-                    primary_task
-                        .blocking
-                        .run("persist tool start boundary", move |store| {
-                            store.record_tool_started(
-                                &run_id,
-                                &task_id,
-                                &execution_id,
-                                &tool_call_id,
-                                &tool_name,
-                                replay_safe,
-                            )
-                        })
-                        .await
-                        .map_err(|error| {
-                            Self::persistence_error("failed to persist tool start boundary", error)
-                        })?;
                 }
                 self.emit(
                     RuntimeEventKind::ToolStarted,
@@ -1489,45 +727,6 @@ impl EventSink for EkoAgentTurnSink {
                             });
                     }
                 }
-                if let Some(primary_task) = self.primary_task.as_ref() {
-                    let run_id = self.context.run_id.clone();
-                    let task_id = self.context.task_id.clone().ok_or_else(|| {
-                        echo_agent::error::ReactError::Other(
-                            "primary task turn is missing its task identity".to_string(),
-                        )
-                    })?;
-                    let execution_id = self.context.execution_id.clone().ok_or_else(|| {
-                        echo_agent::error::ReactError::Other(
-                            "primary task turn is missing its execution identity".to_string(),
-                        )
-                    })?;
-                    let tool_call_id = call_id.clone();
-                    let tool_name = name.clone();
-                    let tool_result_text = result_text.clone();
-                    let tool_success = result.success;
-                    let tool_failure = result.failure.clone();
-                    primary_task
-                        .blocking
-                        .run("persist tool terminal boundary", move |store| {
-                            store.record_tool_finished(
-                                &run_id,
-                                &task_id,
-                                &execution_id,
-                                &tool_call_id,
-                                &tool_name,
-                                tool_success,
-                                &tool_result_text,
-                                tool_failure.as_ref(),
-                            )
-                        })
-                        .await
-                        .map_err(|error| {
-                            Self::persistence_error(
-                                "tool settled but its terminal boundary was not persisted",
-                                error,
-                            )
-                        })?;
-                }
                 self.emit(
                     RuntimeEventKind::ToolCompleted,
                     serde_json::json!({
@@ -1582,104 +781,6 @@ impl EventSink for EkoAgentTurnSink {
         }
         Ok(SinkControl::Continue)
     }
-}
-
-#[derive(Debug, Clone)]
-struct TaskDispatchFailure {
-    task_id: String,
-    status: SubagentStatus,
-    message: String,
-    agent_failure: Option<echo_agent::error::AgentFailure>,
-    observation: Option<Box<super::store::RunDriverFailure>>,
-}
-
-impl TaskDispatchFailure {
-    fn failed(task_id: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            task_id: task_id.into(),
-            status: SubagentStatus::Failed,
-            message: message.into(),
-            agent_failure: None,
-            observation: None,
-        }
-    }
-
-    fn cancelled(task_id: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            task_id: task_id.into(),
-            status: SubagentStatus::Cancelled,
-            message: message.into(),
-            agent_failure: None,
-            observation: None,
-        }
-    }
-
-    fn from_execution(task_id: impl Into<String>, failure: ExecutionFailure) -> Self {
-        Self {
-            task_id: task_id.into(),
-            status: failure.status,
-            message: failure.message,
-            agent_failure: failure.agent_failure,
-            observation: failure.observation.map(Box::new),
-        }
-    }
-
-    fn into_react(self) -> echo_agent::error::ReactError {
-        use echo_agent::error::AgentError;
-        if let Some(observation) = self.observation {
-            return (*observation).into_react_error();
-        }
-        match self.status {
-            SubagentStatus::Cancelled => {
-                echo_agent::error::ReactError::Agent(Box::new(AgentError::Cancelled(self.message)))
-            }
-            SubagentStatus::TimedOut => {
-                echo_agent::error::ReactError::Agent(Box::new(AgentError::Timeout(self.message)))
-            }
-            SubagentStatus::Running | SubagentStatus::Completed | SubagentStatus::Failed => {
-                echo_agent::error::ReactError::Other(self.message)
-            }
-        }
-    }
-}
-
-type TaskDispatchResult = Result<TaskDispatchSuccess, TaskDispatchFailure>;
-
-/// Pick the largest deterministic subset of the ready frontier that has no
-/// writer ownership conflicts. Read-only tasks never consume ownership.
-fn select_ownership_safe_wave(ready: Vec<PlanTask>) -> Vec<PlanTask> {
-    let mut selected = Vec::new();
-    let mut selected_writers: Vec<super::planner::FileOwnership> = Vec::new();
-    for task in ready {
-        let ownership = super::planner::file_ownership(&task);
-        if matches!(ownership, super::planner::FileOwnership::ReadOnly) {
-            selected.push(task);
-            continue;
-        }
-        if selected_writers
-            .iter()
-            .all(|selected| !ownership.conflicts_with(selected))
-        {
-            selected_writers.push(ownership);
-            selected.push(task);
-        }
-    }
-    selected
-}
-
-struct EkoRuntimeDagController<W: TaskDispatcher> {
-    store: Arc<TaskRuntimeStore>,
-    blocking: TaskRuntimeOperation,
-    dispatcher: Arc<W>,
-    reviewer_llm: Option<Arc<dyn echo_agent::llm::LlmClient>>,
-    write_sem: Arc<Semaphore>,
-    shell_sem: Arc<Semaphore>,
-    llm_sem: Arc<Semaphore>,
-    file_write_locks: Arc<std::sync::Mutex<HashMap<String, Arc<TokioMutex<()>>>>>,
-    trace_sink: Option<ExecSink>,
-    cancel: CancellationToken,
-    resolution_metadata: std::sync::Mutex<HashMap<String, RuntimeTaskProductSettlement>>,
-    dispatch_failures: std::sync::Mutex<HashMap<String, TaskDispatchFailure>>,
 }
 
 #[derive(Clone)]
@@ -1985,826 +1086,120 @@ impl TaskRuntimeOperation {
     }
 }
 
-impl<W: TaskDispatcher> EkoRuntimeDagController<W> {
-    fn plan_task(runtime_task: &echo_agent::tasks::Task) -> echo_agent::error::Result<PlanTask> {
-        PlanTask::try_from(runtime_task.clone()).map_err(echo_agent::error::ReactError::Other)
-    }
-
-    async fn review_stop_disposition(
-        &self,
-        run_id: &str,
-    ) -> echo_agent::error::Result<echo_agent::tasks::RuntimeStopDisposition> {
-        let run_id = run_id.to_string();
-        let run = self
-            .blocking
-            .run("load run review disposition", move |store| {
-                store
-                    .get_run(&run_id)?
-                    .ok_or(StoreError::RunNotFound(run_id))
+pub(crate) fn tool_call_may_mutate_workspace(
+    agent: &echo_agent::agent::ReactAgent,
+    tool_name: &str,
+) -> bool {
+    agent
+        .tool_manager()
+        .get_tool(tool_name)
+        .is_some_and(|tool| {
+            tool.permissions().iter().any(|permission| {
+                matches!(
+                    permission,
+                    echo_agent::prelude::ToolPermission::Write
+                        | echo_agent::prelude::ToolPermission::Execute
+                )
             })
-            .await?;
-        Ok(if run.attended_mode == AttendedMode::Unattended {
-            echo_agent::tasks::RuntimeStopDisposition::Fail
-        } else {
-            echo_agent::tasks::RuntimeStopDisposition::Pause
         })
-    }
-
-    async fn note(
-        &self,
-        run_id: &str,
-        task_id: Option<&str>,
-        message: impl Into<String>,
-    ) -> echo_agent::error::Result<()> {
-        let run_id = run_id.to_string();
-        let task_id = task_id.map(str::to_string);
-        let message = message.into();
-        self.blocking
-            .run("append runtime task note", move |store| {
-                store.note(&run_id, task_id.as_deref(), &message)
-            })
-            .await
-    }
-
-    fn stage_resolution_metadata(
-        &self,
-        claim_id: &str,
-        metadata: RuntimeTaskProductSettlement,
-    ) -> echo_agent::error::Result<()> {
-        let mut metadata_by_claim = self
-            .resolution_metadata
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match metadata_by_claim.entry(claim_id.to_string()) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(metadata);
-                Ok(())
-            }
-            std::collections::hash_map::Entry::Occupied(_) => {
-                Err(echo_agent::error::ReactError::Other(format!(
-                    "resolution metadata for claim '{claim_id}' was staged more than once"
-                )))
-            }
-        }
-    }
 }
 
-#[async_trait::async_trait]
-impl<W: TaskDispatcher + 'static> echo_agent::tasks::RuntimeDagController
-    for EkoRuntimeDagController<W>
-{
-    type DispatchOutput = TaskDispatchSuccess;
-
-    async fn load_snapshot(
-        &self,
-        run_id: &str,
-    ) -> echo_agent::error::Result<echo_agent::tasks::RuntimePlanSnapshot> {
-        let run_id = run_id.to_string();
-        self.blocking
-            .run("load exact revisioned task graph", move |store| {
-                store.load_runtime_plan_snapshot(&run_id)
-            })
-            .await
+fn verification_check_from_agent_tool(name: &str, args: &serde_json::Value) -> Option<String> {
+    let normalized = name.to_ascii_lowercase().replace('-', "_");
+    if !matches!(
+        normalized.as_str(),
+        "shell" | "bash" | "terminal" | "run_code" | "execute_command"
+    ) {
+        return None;
     }
+    ["command", "cmd", "code", "script"]
+        .iter()
+        .find_map(|key| args.get(*key).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
 
-    async fn claim_task(
-        &self,
-        run_id: &str,
-        task: &echo_agent::tasks::Task,
-        expected_revision: u64,
-    ) -> echo_agent::error::Result<echo_agent::tasks::RuntimeTaskClaimOutcome> {
-        let run_id = run_id.to_string();
-        let task = task.clone();
-        self.blocking
-            .run("claim runtime task", move |store| {
-                store.claim_runtime_task(&run_id, &task, expected_revision)
-            })
-            .await
+fn file_access_from_agent_tool(name: &str, args: &serde_json::Value) -> Option<(bool, String)> {
+    let normalized = name.to_ascii_lowercase().replace('-', "_");
+    let write = normalized.contains("write")
+        || normalized.contains("edit")
+        || normalized.contains("delete")
+        || normalized.contains("patch");
+    let read = normalized.contains("read")
+        || normalized.contains("search")
+        || normalized.contains("glob")
+        || normalized.contains("grep");
+    if !write && !read {
+        return None;
     }
+    ["path", "file_path", "target", "directory"]
+        .iter()
+        .find_map(|key| args.get(*key).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|path| (write, path.to_string()))
+}
 
-    async fn claim_is_current(
-        &self,
-        run_id: &str,
-        task_id: &str,
-        claim: &echo_agent::tasks::TaskClaim,
-    ) -> echo_agent::error::Result<bool> {
-        let run_id = run_id.to_string();
-        let task_id = task_id.to_string();
-        let claim = claim.clone();
-        self.blocking
-            .run("check runtime task claim", move |store| {
-                store.runtime_task_claim_is_current(&run_id, &task_id, &claim)
-            })
-            .await
-    }
-
-    async fn request_task_interruption(
-        &self,
-        run_id: &str,
-        task: &echo_agent::tasks::Task,
-        claim: &echo_agent::tasks::TaskClaim,
-        disposition: echo_agent::tasks::RuntimeInterruptionDisposition,
-    ) -> echo_agent::error::Result<bool> {
-        let capabilities = Arc::new(super::task_tools::TaskCapabilityCatalog::default());
-        super::revisioned_runtime::build_task_revision_service(self.store.clone(), capabilities)
-            .request_runtime_task_interruption(run_id, &task.spec.id, claim, disposition)
-            .await
-            .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
-    }
-
-    fn select_ready_wave(
-        &self,
-        tasks: &[echo_agent::tasks::Task],
-        ready_task_ids: Vec<String>,
-    ) -> Vec<String> {
-        let ready = ready_task_ids
-            .iter()
-            .filter_map(|task_id| {
-                tasks
-                    .iter()
-                    .find(|task| task.spec.id == *task_id)
-                    .cloned()
-                    .and_then(|task| match PlanTask::try_from(task) {
-                        Ok(task) => Some(task),
-                        Err(error) => {
-                            tracing::error!(task_id, %error, "invalid EKO task extension in ready frontier");
-                            None
-                        }
-                    })
-            })
-            .collect::<Vec<_>>();
-        select_ownership_safe_wave(ready)
-            .into_iter()
-            .map(|task| task.id)
-            .collect()
-    }
-
-    async fn dispatch_task(
-        &self,
-        context: echo_agent::tasks::TaskSubagentContext,
-        runtime_task: echo_agent::tasks::Task,
-    ) -> echo_agent::error::Result<Self::DispatchOutput> {
-        let task = Self::plan_task(&runtime_task)?;
-        if context.task_id() != Some(task.id.as_str()) {
-            return Err(echo_agent::error::ReactError::Other(
-                "runtime task context does not match the dispatched task".into(),
-            ));
-        }
-        let claim = context.claim().cloned().ok_or_else(|| {
-            echo_agent::error::ReactError::Other("runtime task context has no claim".into())
-        })?;
-        let run_id = context.run_id().to_owned();
-        let active_task_id = task.id.clone();
-        let execution_id = context.execution_id().ok_or_else(|| {
-            echo_agent::error::ReactError::Other("runtime task context has no execution ID".into())
-        })?;
-        let recovery_run_id = run_id.clone();
-        let recovery_task_id = task.id.clone();
-        let recovery_execution_id = execution_id.clone();
-        let recovery_revision = claim.revision;
-        let recovery_attempt = claim.attempt;
-        let recovery = self
-            .blocking
-            .run("load recoverable Subagent outcome", move |store| {
-                store.recoverable_subagent_outcome_for_attempt(
-                    &recovery_run_id,
-                    &recovery_task_id,
-                    &recovery_execution_id,
-                    recovery_revision,
-                    recovery_attempt,
+async fn prepare_project_agent(
+    agent: &crate::agent_handle::AgentHandle,
+    environment: Option<super::store::ProjectExecutionEnvironment>,
+    working_dir: Option<std::path::PathBuf>,
+    resource_guards: Vec<echo_agent::tools::InvocationResourceGuard>,
+    captured_resources: Option<&crate::chat_resources::ChatResources>,
+) -> Result<Option<crate::infra::PreparedProjectContext>, String> {
+    if environment.is_none() {
+        let Some(resources) = captured_resources else {
+            // Independent embeddings without an application host retain their
+            // existing context contract; no provider or product owner is guessed.
+            return Ok(None);
+        };
+        let (files, executor, token_limit) = agent
+            .read(|agent| {
+                (
+                    agent.file_system(),
+                    agent.sandbox_manager().cloned(),
+                    agent.config().get_token_limit(),
                 )
             })
             .await;
-        match recovery {
-            Ok(Some(recovered)) => {
-                tracing::info!(
-                    run_id = %run_id,
-                    task_id = %task.id,
-                    execution_id,
-                    "task_runtime: reusing durable Subagent outcome after restart"
-                );
-                let note_run_id = run_id.clone();
-                let note_task_id = task.id.clone();
-                if let Err(error) = self
-                    .blocking
-                    .run("note recovered Subagent outcome", move |store| {
-                        store.note(
-                            &note_run_id,
-                            Some(&note_task_id),
-                            "reused completed Subagent outcome; continuing at review boundary",
-                        )
-                    })
-                    .await
-                {
-                    tracing::warn!(run_id = %run_id, task_id = %task.id, %error, "failed to note recovered Subagent outcome");
-                }
-                return Ok(TaskDispatchSuccess {
-                    task_id: task.id,
-                    outcome: recovered.outcome,
-                    full_output: recovered.full_output,
-                    suggested_tasks: Vec::new(),
-                });
-            }
-            Ok(None) => {}
-            Err(error) => tracing::warn!(
-                run_id = %run_id,
-                task_id = %task.id,
-                %error,
-                "failed to inspect durable Subagent outcome; dispatching normally"
-            ),
-        }
-
-        let claim_id = claim.claim_id.clone();
-        self.dispatcher
-            .dispatch(
-                self.store.clone(),
-                self.blocking.clone(),
-                context,
-                claim,
-                task,
-                self.write_sem.clone(),
-                self.shell_sem.clone(),
-                self.llm_sem.clone(),
-                self.file_write_locks.clone(),
-                self.trace_sink.clone(),
-            )
-            .await
-            .map_err(|failure| {
-                if failure.task_id != active_task_id {
-                    return echo_agent::error::ReactError::Other(format!(
-                        "dispatcher returned failure for task '{}' while '{}' was active",
-                        failure.task_id, active_task_id
-                    ));
-                }
-                if failure.agent_failure.is_some() {
-                    self.dispatch_failures
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(claim_id, failure.clone());
-                }
-                failure.into_react()
-            })
+        let files = files.ok_or_else(|| {
+            "captured project invocation file provider is unavailable".to_string()
+        })?;
+        let executor = executor
+            .ok_or_else(|| "captured project invocation executor is unavailable".to_string())?;
+        let local_state_dir = resources.workspace_io_receipt.as_ref().map(|receipt| {
+            crate::workspace::layout::WorkspaceLayout::state_dir(receipt.data_root())
+        });
+        // Read once through this invocation's original provider/namespace, then
+        // let the existing Turn projector republish the immutable facts after
+        // Execute reset. Product-data identity comes only from its own receipt.
+        return crate::infra::prepare_dynamic_project_context(
+            Some(resources.execution_scope.root()),
+            local_state_dir.as_deref(),
+            files,
+            executor,
+            resource_guards,
+            token_limit,
+        )
+        .await
+        .map(Some);
     }
-
-    async fn resolve_dispatch(
-        &self,
-        run_id: &str,
-        claim: echo_agent::tasks::TaskClaim,
-        runtime_task: echo_agent::tasks::Task,
-        dispatch: echo_agent::error::Result<Self::DispatchOutput>,
-    ) -> echo_agent::error::Result<echo_agent::tasks::RuntimeTaskResolutionRequest> {
-        let task = Self::plan_task(&runtime_task)?;
-        let dispatched = match dispatch {
-            Ok(dispatched) => dispatched,
-            Err(error) => {
-                if matches!(
-                    &error,
-                    echo_agent::error::ReactError::ExecutionNotSettled { .. }
-                ) {
-                    return Err(error);
-                }
-                let typed_failure = self
-                    .dispatch_failures
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&claim.claim_id)
-                    .and_then(|failure| failure.agent_failure);
-                let message = typed_failure
-                    .as_ref()
-                    .map(|failure| failure.message.clone())
-                    .unwrap_or_else(|| error.to_string());
-                let status = typed_failure
-                    .as_ref()
-                    .map(|failure| {
-                        Ok(match failure.terminal_kind {
-                            echo_agent::error::AgentTerminalKind::Cancelled => {
-                                echo_agent::subagent::SubagentStatus::Cancelled
-                            }
-                            echo_agent::error::AgentTerminalKind::TimedOut => {
-                                echo_agent::subagent::SubagentStatus::TimedOut
-                            }
-                            echo_agent::error::AgentTerminalKind::Failed
-                            | echo_agent::error::AgentTerminalKind::PermissionDenied => {
-                                echo_agent::subagent::SubagentStatus::Failed
-                            }
-                        })
-                    })
-                    .unwrap_or_else(|| echo_agent::subagent::subagent_status_from_error(&error))?;
-                let request = if typed_failure.as_ref().is_some_and(|failure| {
-                    super::compact_context::is_required_context_unavailable(failure)
-                }) {
-                    // 沿原 exact-claim interruption/CAS 结算为 Paused，不能只设 Blocked
-                    // （原 resume_runtime_task 只恢复 Paused），也不能伪装物理未结算。
-                    let _requested =
-                        echo_agent::tasks::RuntimeDagController::request_task_interruption(
-                            self,
-                            run_id,
-                            &runtime_task,
-                            &claim,
-                            echo_agent::tasks::RuntimeInterruptionDisposition::Paused {
-                                reason: message.clone(),
-                            },
-                        )
-                        .await?;
-                    echo_agent::tasks::RuntimeTaskResolutionRequest::Blocked {
-                        error: message.clone(),
-                        disposition: echo_agent::tasks::RuntimeStopDisposition::Pause,
-                    }
-                } else if let Some(failure) = typed_failure.as_ref().filter(|failure| {
-                    failure.retryable
-                        && failure.category == echo_agent::error::AgentFailureCategory::Llm
-                }) {
-                    echo_agent::tasks::RuntimeTaskResolutionRequest::Requeue {
-                        failure_fingerprint: Some(
-                            super::turn_lifecycle::agent_failure_fingerprint(failure),
-                        ),
-                        error: failure.message.clone(),
-                        exhaustion: if failure.terminal_kind
-                            == echo_agent::error::AgentTerminalKind::TimedOut
-                        {
-                            echo_agent::tasks::RuntimeRetryExhaustion::TimedOut
-                        } else {
-                            echo_agent::tasks::RuntimeRetryExhaustion::Failed
-                        },
-                    }
-                } else {
-                    match status {
-                        echo_agent::subagent::SubagentStatus::Running => {
-                            echo_agent::tasks::RuntimeTaskResolutionRequest::Failed {
-                                error: message.clone(),
-                            }
-                        }
-                        echo_agent::subagent::SubagentStatus::Cancelled => {
-                            echo_agent::tasks::RuntimeTaskResolutionRequest::Cancelled
-                        }
-                        echo_agent::subagent::SubagentStatus::TimedOut => {
-                            echo_agent::tasks::RuntimeTaskResolutionRequest::TimedOut {
-                                error: format!("Subagent timed out: {message}"),
-                            }
-                        }
-                        echo_agent::subagent::SubagentStatus::Completed
-                        | echo_agent::subagent::SubagentStatus::Failed => {
-                            echo_agent::tasks::RuntimeTaskResolutionRequest::Failed {
-                                error: message.clone(),
-                            }
-                        }
-                    }
-                };
-                let mut result =
-                    SubagentOutcome::terminal(status, message.clone(), vec![message.clone()]);
-                if let Some(failure) = typed_failure.as_ref() {
-                    attach_agent_failure_evidence(&mut result, failure);
-                }
-                self.stage_resolution_metadata(
-                    &claim.claim_id,
-                    RuntimeTaskProductSettlement {
-                        summary: Some(message.clone()),
-                        execution_summary: Some(task_execution_summary_candidate(
-                            run_id,
-                            &task,
-                            result,
-                            Vec::new(),
-                            vec![message],
-                        )),
-                        review: None,
-                        diagnostic_note: None,
-                        typed_terminal: typed_failure,
-                    },
-                )?;
-                return Ok(request);
-            }
-        };
-
-        let TaskDispatchSuccess {
-            task_id,
-            mut outcome,
-            full_output,
-            suggested_tasks,
-        } = dispatched;
-        if task_id != task.id {
-            return Err(echo_agent::error::ReactError::Other(format!(
-                "dispatcher returned task '{task_id}' for active task '{}'",
-                task.id
-            )));
-        }
-
-        match assess_task_execution(&task, &outcome) {
-            CompletionAssessment::ExecutionFailed { reason } => {
-                self.stage_resolution_metadata(
-                    &claim.claim_id,
-                    RuntimeTaskProductSettlement {
-                        summary: Some(reason.clone()),
-                        execution_summary: Some(task_execution_summary_candidate(
-                            run_id,
-                            &task,
-                            outcome,
-                            suggested_tasks,
-                            vec![format!("execution failed: {reason}")],
-                        )),
-                        review: None,
-                        diagnostic_note: None,
-                        typed_terminal: None,
-                    },
-                )?;
-                Ok(echo_agent::tasks::RuntimeTaskResolutionRequest::Requeue {
-                    failure_fingerprint: None,
-                    error: format!("execution failed: {reason}"),
-                    exhaustion: echo_agent::tasks::RuntimeRetryExhaustion::Failed,
-                })
-            }
-            CompletionAssessment::AcceptancePending {
-                missing_checks,
-                missing_artifacts,
-            } => {
-                let reason = format!(
-                    "acceptance pending: missing execution checks [{}], missing artifacts [{}]",
-                    missing_checks.join(", "),
-                    missing_artifacts.join(", "),
-                );
-                let disposition = self.review_stop_disposition(run_id).await?;
-                self.stage_resolution_metadata(
-                    &claim.claim_id,
-                    RuntimeTaskProductSettlement {
-                        summary: Some(reason.clone()),
-                        execution_summary: Some(task_execution_summary_candidate(
-                            run_id,
-                            &task,
-                            outcome,
-                            suggested_tasks,
-                            vec![reason.clone()],
-                        )),
-                        review: None,
-                        diagnostic_note: Some(reason.clone()),
-                        typed_terminal: None,
-                    },
-                )?;
-                Ok(echo_agent::tasks::RuntimeTaskResolutionRequest::Blocked {
-                    error: reason,
-                    disposition,
-                })
-            }
-            CompletionAssessment::Executed => {
-                if !echo_agent::tasks::RuntimeDagController::claim_is_current(
-                    self, run_id, &task.id, &claim,
-                )
-                .await?
-                {
-                    return Ok(echo_agent::tasks::RuntimeTaskResolutionRequest::Failed {
-                        error: "dispatch completed after its claim was superseded".to_string(),
-                    });
-                }
-                let summary = outcome.summary.clone();
-                let review_output = if full_output.trim().is_empty() {
-                    summary.as_str()
-                } else {
-                    full_output.as_str()
-                };
-                let review = run_review_gate(
-                    self.blocking.clone(),
-                    self.reviewer_llm.clone(),
-                    run_id,
-                    &task,
-                    review_output,
-                )
-                .await;
-                let (block_reason, review_candidate) = match review {
-                    ReviewGateOutcome::Pass(review) => (None, review),
-                    ReviewGateOutcome::NeedsFix(_fix_task, review) => (
-                        Some("review needs fix; awaiting explicit retry".to_string()),
-                        Some(review),
-                    ),
-                    ReviewGateOutcome::Suspend { reason, review } => {
-                        (Some(format!("review suspended: {reason}")), review)
-                    }
-                    ReviewGateOutcome::Skipped => (
-                        Some("reviewer unavailable; blocked pending LLM".to_string()),
-                        None,
-                    ),
-                };
-                if let Some(reason) = block_reason {
-                    let disposition = self.review_stop_disposition(run_id).await?;
-                    self.stage_resolution_metadata(
-                        &claim.claim_id,
-                        RuntimeTaskProductSettlement {
-                            summary: Some(reason.clone()),
-                            execution_summary: Some(task_execution_summary_candidate(
-                                run_id,
-                                &task,
-                                outcome,
-                                suggested_tasks,
-                                vec![reason.clone()],
-                            )),
-                            review: review_candidate,
-                            diagnostic_note: Some(reason.clone()),
-                            typed_terminal: None,
-                        },
-                    )?;
-                    return Ok(echo_agent::tasks::RuntimeTaskResolutionRequest::Blocked {
-                        error: reason,
-                        disposition,
-                    });
-                }
-
-                if !echo_agent::tasks::RuntimeDagController::claim_is_current(
-                    self, run_id, &task.id, &claim,
-                )
-                .await?
-                {
-                    return Ok(echo_agent::tasks::RuntimeTaskResolutionRequest::Failed {
-                        error: "review completed after its claim was superseded".to_string(),
-                    });
-                }
-                let execution_id = subagent_execution_id(run_id, &task.id, &claim);
-                match integrate_reviewed_task(
-                    self.dispatcher.clone(),
-                    self.store.clone(),
-                    self.blocking.clone(),
-                    run_id,
-                    &task,
-                    &execution_id,
-                    &summary,
-                    self.cancel.clone(),
-                    self.trace_sink.clone(),
-                )
-                .await
-                {
-                    Ok((completion_summary, changed_files)) => {
-                        if !changed_files.is_empty() {
-                            outcome.touched_files.written = changed_files;
-                        }
-                        let execution_summary = task_execution_summary_candidate(
-                            run_id,
-                            &task,
-                            outcome,
-                            suggested_tasks,
-                            vec![completion_summary.clone()],
-                        );
-                        self.stage_resolution_metadata(
-                            &claim.claim_id,
-                            RuntimeTaskProductSettlement {
-                                summary: Some(completion_summary),
-                                execution_summary: Some(execution_summary),
-                                review: review_candidate,
-                                diagnostic_note: None,
-                                typed_terminal: None,
-                            },
-                        )?;
-                        Ok(echo_agent::tasks::RuntimeTaskResolutionRequest::Completed)
-                    }
-                    Err(error) => {
-                        let error = format!("worktree integration failed: {error}");
-                        outcome.status = SubagentStatus::Failed;
-                        if !outcome.remaining_work.contains(&error) {
-                            outcome.remaining_work.push(error.clone());
-                        }
-                        self.stage_resolution_metadata(
-                            &claim.claim_id,
-                            RuntimeTaskProductSettlement {
-                                summary: Some(error.clone()),
-                                execution_summary: Some(task_execution_summary_candidate(
-                                    run_id,
-                                    &task,
-                                    outcome,
-                                    suggested_tasks,
-                                    vec![error.clone()],
-                                )),
-                                review: review_candidate,
-                                diagnostic_note: Some(error.clone()),
-                                typed_terminal: None,
-                            },
-                        )?;
-                        Ok(echo_agent::tasks::RuntimeTaskResolutionRequest::Failed { error })
-                    }
-                }
-            }
-        }
-    }
-
-    async fn settle_resolution(
-        &self,
-        run_id: &str,
-        claim: &echo_agent::tasks::TaskClaim,
-        runtime_task: &echo_agent::tasks::Task,
-        request: echo_agent::tasks::RuntimeTaskResolutionRequest,
-    ) -> echo_agent::error::Result<echo_agent::tasks::RuntimeTaskResolution> {
-        let product = self
-            .resolution_metadata
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&claim.claim_id)
-            .unwrap_or_default();
-        // The attempt's rich payload is only eligible when the durable
-        // settlement accepts it; the committed receipt below decides what the
-        // live stream may claim.
-        let staged_payload = staged_task_payload(&product);
-        let run_id = run_id.to_string();
-        let wake_run_id = run_id.clone();
-        let task_id = runtime_task.spec.id.clone();
-        let agent_role = Self::plan_task(runtime_task)?.agent_role;
-        let claim = claim.clone();
-        let (receipt, run) = self
-            .blocking
-            .run("settle runtime task resolution", move |store| {
-                let receipt = store
-                    .settle_runtime_task_resolution(&run_id, &task_id, &claim, request, product)?;
-                let run = store.get_run(&run_id)?;
-                Ok((receipt, run))
-            })
-            .await?;
-        let committed_payload = committed_task_payload(&receipt, staged_payload);
-        // The live event projects the committed task status. A duplicate
-        // re-delivery or superseded claim is a no-op. A superseded attempt
-        // cannot borrow the current claim's status to emit another terminal
-        // event or wake a continuation. A late result that commits an
-        // interruption still surfaces the interruption that actually won.
-        let terminal_event = match receipt.committed_status.as_ref() {
-            Some(status) => runtime_event_for_committed_status(status),
-            None => None,
-        };
-        let terminal_event = if receipt.settlement.is_duplicate()
-            || receipt.resolution == echo_agent::tasks::RuntimeTaskResolution::Superseded
-        {
-            None
-        } else {
-            terminal_event
-        };
-        if let Some(run) = run
-            && let Some(terminal_event) = terminal_event
-        {
-            emit_exec(
-                self.trace_sink.as_ref(),
-                ExecEvent::task(
-                    run.workspace_id,
-                    run.conversation_id,
-                    run.run_id,
-                    runtime_task.spec.id.clone(),
-                    terminal_event,
-                    committed_payload,
-                )
-                .with_agent(agent_role),
-            );
-            // A settled plan task is a concrete wake-up: if the run deferred
-            // its continuation (active cells or in-flight subagent work) and
-            // the runtime is now quiet, resume the next RunTurn instead of
-            // waiting for the last background cell.
-            crate::tasks::task_runtime::continuation::wake_deferred_when_runtime_quiet(
-                &self.store,
-                &wake_run_id,
-            );
-        }
-        Ok(receipt.resolution)
-    }
-
-    async fn abandon_claim(
-        &self,
-        run_id: &str,
-        claim: &echo_agent::tasks::TaskClaim,
-        runtime_task: &echo_agent::tasks::Task,
-        abandonment: echo_agent::tasks::RuntimeClaimAbandonment,
-    ) -> echo_agent::error::Result<echo_agent::tasks::RuntimeTaskSettlementOutcome> {
-        let (status, summary) = match abandonment {
-            echo_agent::tasks::RuntimeClaimAbandonment::Interrupted { disposition } => {
-                match disposition {
-                    echo_agent::tasks::RuntimeInterruptionDisposition::Cancelled => (
-                        echo_agent::tasks::TaskStatus::Cancelled,
-                        "dispatch cancelled before resolution".to_string(),
-                    ),
-                    echo_agent::tasks::RuntimeInterruptionDisposition::Paused { reason } => (
-                        echo_agent::tasks::TaskStatus::Paused(reason.clone()),
-                        reason,
-                    ),
-                }
-            }
-            echo_agent::tasks::RuntimeClaimAbandonment::Failed { error } => {
-                (echo_agent::tasks::TaskStatus::Failed(error.clone()), error)
-            }
-        };
-        let agent_role = Self::plan_task(runtime_task)?.agent_role;
-        let run_id = run_id.to_string();
-        let wake_run_id = run_id.clone();
-        let task_id = runtime_task.spec.id.clone();
-        let claim = claim.clone();
-        let (outcome, committed_summary, run) = self
-            .blocking
-            .run("settle abandoned runtime task claim", move |store| {
-                let (outcome, committed_summary) = store.settle_runtime_task_claim_evidence(
-                    &run_id,
-                    &task_id,
-                    &claim,
-                    status,
-                    Some(summary),
-                )?;
-                let run = store.get_run(&run_id)?;
-                Ok((outcome, committed_summary, run))
-            })
-            .await?;
-        if let echo_agent::tasks::RuntimeTaskSettlementOutcome::Settled { status } = &outcome
-            && let Some(run) = run
-        {
-            // The exact-claim CAS may commit a stronger durable interruption.
-            // Project its status and transaction-owned summary together,
-            // never the failed fallback that lost the exact-claim CAS.
-            let terminal_event = match status {
-                echo_agent::tasks::TaskStatus::Cancelled => RuntimeEventKind::TaskCancelled,
-                echo_agent::tasks::TaskStatus::Paused(_) => RuntimeEventKind::TaskBlocked,
-                echo_agent::tasks::TaskStatus::Failed(_) => RuntimeEventKind::TaskFailed,
-                _ => {
-                    return Err(echo_agent::error::ReactError::Other(
-                        "abandoned claim returned a non-terminal settlement".to_string(),
-                    ));
-                }
-            };
-            let status_detail = match status {
-                echo_agent::tasks::TaskStatus::Paused(reason)
-                | echo_agent::tasks::TaskStatus::Failed(reason) => Some(reason.as_str()),
-                _ => None,
-            };
-            let payload = serde_json::json!({
-                "summary": committed_summary,
-                "terminal_status": committed_task_status_label(status),
-                "status_detail": status_detail,
-            });
-            emit_exec(
-                self.trace_sink.as_ref(),
-                ExecEvent::task(
-                    run.workspace_id,
-                    run.conversation_id,
-                    run.run_id,
-                    runtime_task.spec.id.clone(),
-                    terminal_event,
-                    payload,
-                )
-                .with_agent(agent_role),
-            );
-            crate::tasks::task_runtime::continuation::wake_deferred_when_runtime_quiet(
-                &self.store,
-                &wake_run_id,
-            );
-        }
-        Ok(outcome)
-    }
-
-    async fn failed_task_disposition(
-        &self,
-        run_id: &str,
-        _task: &echo_agent::tasks::Task,
-        all_unfinished_failed_or_blocked: bool,
-    ) -> echo_agent::error::Result<echo_agent::tasks::RuntimeStopDisposition> {
-        if all_unfinished_failed_or_blocked {
-            Ok(echo_agent::tasks::RuntimeStopDisposition::Fail)
-        } else {
-            self.review_stop_disposition(run_id).await
-        }
-    }
-
-    async fn interruption_disposition(
-        &self,
-        run_id: &str,
-    ) -> echo_agent::error::Result<echo_agent::tasks::RuntimeInterruptionDisposition> {
-        let run_id = run_id.to_string();
-        let run = self
-            .blocking
-            .run("load runtime interruption intent", move |store| {
-                store
-                    .get_run(&run_id)?
-                    .ok_or(StoreError::RunNotFound(run_id))
-            })
-            .await?;
-        Ok(if run.status == TaskRunStatus::Paused {
-            echo_agent::tasks::RuntimeInterruptionDisposition::Paused {
-                reason: "paused by user".to_string(),
-            }
-        } else {
-            echo_agent::tasks::RuntimeInterruptionDisposition::Cancelled
-        })
-    }
-
-    async fn settle_interruption(
-        &self,
-        run_id: &str,
-        expected_revision: u64,
-        disposition: echo_agent::tasks::RuntimeInterruptionDisposition,
-    ) -> echo_agent::error::Result<echo_agent::tasks::RuntimeInterruptionSettlementOutcome> {
-        let run_id = run_id.to_string();
-        let wake_run_id = run_id.clone();
-        let outcome = self
-            .blocking
-            .run("settle runtime task interruption", move |store| {
-                store.settle_runtime_task_interruption(&run_id, expected_revision, disposition)
-            })
-            .await?;
-        crate::tasks::task_runtime::continuation::wake_deferred_when_runtime_quiet(
-            &self.store,
-            &wake_run_id,
-        );
-        Ok(outcome)
-    }
-
-    async fn note_stalled(&self, run_id: &str, reason: &str) -> echo_agent::error::Result<()> {
-        self.note(run_id, None, reason.to_string()).await
-    }
+    let Some(environment) = environment else {
+        return Ok(None);
+    };
+    // Read facts before the model driver, then bind the immutable result to
+    // its actual turn. Mutating current messages alone would be undone by
+    // Execute/checkpoint restore; no shared Agent preparation lock is needed.
+    let token_limit = agent.read(|agent| agent.config().get_token_limit()).await;
+    crate::infra::prepare_dynamic_project_context(
+        working_dir.as_deref(),
+        Some(&environment.state_dir),
+        environment.files,
+        environment.executor,
+        resource_guards,
+        token_limit,
+    )
+    .await
+    .map(Some)
 }
-
-#[cfg(test)]
-#[path = "native_projection_tests.rs"]
-mod native_projection_tests;

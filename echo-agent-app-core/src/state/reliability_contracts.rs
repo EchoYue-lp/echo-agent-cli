@@ -218,15 +218,12 @@ async fn isolated_app_state_at(
         .system_prompt("reliability contract fixture")
         .build()
         .map(AgentHandle::new)?;
-    let seed_pool = Arc::new(
-        crate::agent_pool::AgentPool::new_for_test(primary.clone(), None, None, 4, false).await,
-    );
     let mcp = Arc::new(crate::mcp_config_runtime::McpConfigRuntime::new(
         root.join("mcp.json"),
         Default::default(),
     ));
     let mut state = AppState::from_shared(
-        primary,
+        primary.clone(),
         None,
         Arc::new(crate::hitl::HitlDispatcher::new()),
         None,
@@ -244,6 +241,20 @@ async fn isolated_app_state_at(
         root.join("agent-router"),
     ));
     state.agent_deliveries = Arc::new(crate::agent_router::AgentDeliverySupervisor::default());
+    let seed_cells = crate::tasks::task_runtime::command_cells::CommandCellRuntimeService::new(
+        Arc::new(echo_agent::sandbox::SandboxManager::local_sandbox()),
+        state.storage.chat_events.clone(),
+        state.session.product_data_io.clone(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let seed_pool = Arc::new(
+        crate::agent_pool::AgentPool::new_for_test(primary, None, None, 4, false)
+            .await
+            .with_workspace_fork_services_for_test(
+                seed_cells.clone(),
+                state.session.product_data_io.clone(),
+            )?,
+    );
     state.set_pool(seed_pool.clone());
     state.tasks.runtime = Some(Arc::new(
         crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory_with_shadow_root(
@@ -253,6 +264,13 @@ async fn isolated_app_state_at(
     let state = Arc::new(state);
     let mut lifecycle =
         crate::runtime::ApplicationLifecycleOwner::new(tokio_util::sync::CancellationToken::new());
+    let seed_admission = seed_cells.clone();
+    lifecycle.track_external_owner(
+        "reliability fixture seed command runtime",
+        move || seed_admission.begin_shutdown(),
+        async move { seed_cells.shutdown().await },
+    );
+    lifecycle.bind_product_data_io(state.session.product_data_io.clone());
     lifecycle.bind_app_state(state.clone());
     lifecycle.bind_pool(seed_pool);
     if let Some(store) = state.tasks.runtime.clone() {

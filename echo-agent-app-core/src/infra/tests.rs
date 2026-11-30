@@ -1,4 +1,83 @@
 #[cfg(test)]
+mod database_tool_consumer_tests {
+    use super::*;
+    use echo_agent::tools::{ToolContext, ToolParameters, ToolResult};
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn application_factory_database_tools_complete_owned_round_trip() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let working = directory.path().join("project");
+        let data_root = directory.path().join("product-data");
+        std::fs::create_dir(&working)?;
+        let agent = create_agent(
+            &AgentCreateParams {
+                conversation_id: Some("database-consumer".into()),
+                project: Some(working.to_string_lossy().into_owned()),
+                working_dir: Some(working.clone()),
+                workspace_data_root: Some(data_root.clone()),
+                ..Default::default()
+            },
+            &EkoConfig::default(),
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        let names = agent.tool_names();
+        for name in [
+            "sql_query",
+            "list_tables",
+            "describe_table",
+            "sql_execute",
+            "database_sandbox",
+        ] {
+            assert!(
+                names.iter().any(|n| n == name),
+                "application factory omitted {name}"
+            );
+        }
+        let context = ToolContext {
+            working_dir: Some(working),
+            conversation_id: Some("database-consumer".into()),
+            run_id: Some("consumer-task".into()),
+            output_artifacts: Some(tool_output_artifact_config(Some(&data_root))),
+            ..Default::default()
+        };
+        let manager = agent.tool_manager().clone();
+        let invoke = |name: &'static str, args: Value| {
+            let manager = manager.clone();
+            let context = context.clone();
+            async move {
+                let parameters: ToolParameters = serde_json::from_value(args)?;
+                let result = manager
+                    .execute_tool_with_context(name, parameters, &context)
+                    .await?;
+                assert!(result.success, "{name}: {result:?}");
+                Ok::<ToolResult, anyhow::Error>(result)
+            }
+        };
+        let created = invoke("database_sandbox", json!({"action":"create"}))
+            .await?
+            .data
+            .ok_or_else(|| anyhow::anyhow!("no sandbox data"))?;
+        let url = created
+            .get("connection_url")
+            .ok_or_else(|| anyhow::anyhow!("no connection URL"))?;
+        invoke("sql_execute",json!({"connection_url":url,"statements":[
+            {"sql":"CREATE TABLE echo_agent_consumer_example(id INTEGER PRIMARY KEY,label TEXT)"},
+            {"sql":"INSERT INTO echo_agent_consumer_example VALUES(?,?)","parameters":[{"type":"integer","value":1},{"type":"text","value":"应用工具🙂"}]}
+        ]})).await?;
+        let query=invoke("sql_query",json!({"connection_url":url,"query":"SELECT label FROM echo_agent_consumer_example WHERE id=?","parameters":[{"type":"integer","value":1}]})).await?.data.ok_or_else(||anyhow::anyhow!("no query data"))?;
+        assert_eq!(query.get("rows"), Some(&json!([["应用工具🙂"]])));
+        invoke(
+            "database_sandbox",
+            json!({"action":"cleanup","sandbox_id":created.get("sandbox_id")}),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod ssh_operations_consumer_tests {
     //! 验证原模型请求与项目投影，非真实 SSH/模型效果验收。
     use super::*;
@@ -904,10 +983,10 @@ mod resolve_subagent_model_tests {
         let workspace = tempfile::tempdir()?;
         let config = tool_output_artifact_config(Some(workspace.path()));
 
-        assert_eq!(config.root_dir, workspace.path().join(".eclip/artifacts"));
+        assert_eq!(config.root_dir, workspace.path().join(".echo/artifacts"));
         assert!(config.root_dir.starts_with(workspace.path()));
         assert_eq!(config.threshold_bytes, 32 * 1024);
-        assert_eq!(config.max_age_secs, Some(30 * 24 * 60 * 60));
+        assert_eq!(config.max_age_secs, None);
         Ok(())
     }
 
@@ -1175,6 +1254,34 @@ mod resolve_subagent_model_tests {
                 .iter()
                 .any(|name| name == "agent_tool")
         );
+        for retired in [
+            "goal_check",
+            "goal_complete",
+            "task_create",
+            "task_update",
+            "task_list",
+            "task_execute",
+            "create_complex_task",
+        ] {
+            assert!(!subagent.list_tools().iter().any(|name| name == retired));
+        }
+        assert!(subagent.list_tools().iter().any(|name| name == "todo_list"));
+        let message = subagent
+            .tool_manager()
+            .get_tool("subagent_message")
+            .ok_or_else(|| {
+                echo_agent::error::ReactError::Other("original child messaging tool missing".into())
+            })?;
+        let schema = message.parameters();
+        assert!(schema.pointer("/properties/task_id").is_none());
+        assert!(schema.pointer("/properties/execution_id").is_some());
+        assert!(schema.pointer("/properties/intent").is_some());
+        assert!(
+            subagent
+                .list_tools()
+                .iter()
+                .any(|name| name == "todo_update")
+        );
         Ok(())
     }
 
@@ -1337,8 +1444,7 @@ mod resolve_subagent_model_tests {
 mod readonly_factory_consumer_tests {
     use super::*;
     use crate::tasks::task_runtime::{
-        AttendedMode, DomainProfile, ExecutionMode, PlanTask, PlanTaskKind, RunOutcome, TaskPlan,
-        TaskRunStatus, TaskRuntimeStore,
+        AttendedMode, DomainProfile, TaskRunStatus, TaskRuntimeStore,
     };
     use echo_agent::llm::{ChatRequest, ChatResponse};
     use echo_agent::testing::MockLlmClient;
@@ -1364,7 +1470,7 @@ mod readonly_factory_consumer_tests {
                 .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?
                 .push((
                     system_text.contains("READONLY_FACTORY_TMP_PROJECT"),
-                    system_text.contains("# echo-agent-cli(Eclip)AGENTS.md"),
+                    system_text.contains("# echo-agent-cli(Echo)AGENTS.md"),
                 ));
             self.schemas
                 .lock()
@@ -1397,6 +1503,64 @@ mod readonly_factory_consumer_tests {
         }
     }
 
+    /// 无图工厂消费者：保留原共享配额、显式调用策略和只读工具上界，
+    /// 不创建节点/claim；完整AppScope生产接线另由公共driver回归验证。
+    async fn dispatch_readonly_factory(
+        primary: &AgentHandle,
+        run_id: &str,
+        task: &str,
+        maximum: u8,
+        allowed: &[&str],
+    ) -> echo_agent::error::Result<echo_agent::subagent::SubagentResult> {
+        let (registry, parent) = primary
+            .read(|agent| (agent.subagent_registry().clone(), agent.name().to_string()))
+            .await;
+        let executor = echo_agent::subagent::SubagentExecutor::new(
+            registry,
+            echo_agent::subagent::SubagentExecutorConfig {
+                prompt_compiler: Arc::new(crate::subagent_prompt::EkoSubagentPromptCompiler),
+                shared_admission: Some(
+                    crate::tasks::task_runtime::executor::process_subagent_admission(),
+                ),
+                ..Default::default()
+            },
+        );
+        let policy = echo_agent::tasks::NestedDelegationPolicy {
+            can_spawn_subagents: true,
+            delegate_depth: 1,
+            max_delegate_depth: maximum,
+        };
+        let mut parent_context = echo_agent::subagent::SubagentContext::empty();
+        parent_context.allowed_tools =
+            Some(allowed.iter().map(|name| (*name).to_string()).collect());
+        parent_context.tool_access = Some(echo_agent::tools::ToolAccess::ReadOnly);
+        executor
+            .dispatch(echo_agent::subagent::DispatchRequest {
+                agent_name: "reviewer".to_string(),
+                task: task.to_string(),
+                mode_override: Some(echo_agent::subagent::ExecutionMode::Fork),
+                cancel: echo_agent::agent::CancellationToken::new(),
+                parent_agent: parent,
+                parent_context: Some(parent_context),
+                delegation_policy: policy,
+                runtime_context: Some(echo_agent::tools::ExternalRunContext {
+                    conversation_id: Some("same-readonly-conversation".to_string()),
+                    run_id: Some(run_id.to_string()),
+                    turn_id: Some(format!("ordinary-factory-{run_id}")),
+                    execution_id: Some(format!("ordinary-factory-{run_id}")),
+                    message_id: Some("msg_test".to_string()),
+                    delegation_policy: Some(policy),
+                    ..Default::default()
+                }),
+                message: None,
+                prompt_payload: None,
+                prompt_context: None,
+                constraints: Vec::new(),
+                background: false,
+            })
+            .await
+    }
+
     fn isolated_readonly_factory_project() -> std::result::Result<tempfile::TempDir, String> {
         let fixture = tempfile::tempdir().map_err(|error| error.to_string())?;
         let old_root = crate::utils::find_project_root(fixture.path());
@@ -1412,7 +1576,7 @@ mod readonly_factory_consumer_tests {
             old_instructions
                 .repository_level
                 .as_deref()
-                .is_some_and(|text| text.contains("# echo-agent-cli(Eclip)AGENTS.md"))
+                .is_some_and(|text| text.contains("# echo-agent-cli(Echo)AGENTS.md"))
         );
         // TMPDIR位于主仓内；用真实VCS边界代表独立项目，不改生产resolver或删仓库规则。
         let initialized = std::process::Command::new("git")
@@ -1447,12 +1611,12 @@ mod readonly_factory_consumer_tests {
             .as_deref()
             .ok_or_else(|| "隔离项目规则未加载".to_string())?;
         assert!(bound_rules.contains("READONLY_FACTORY_TMP_PROJECT"));
-        assert!(!bound_rules.contains("# echo-agent-cli(Eclip)AGENTS.md"));
+        assert!(!bound_rules.contains("# echo-agent-cli(Echo)AGENTS.md"));
         Ok(fixture)
     }
 
     #[tokio::test]
-    async fn real_builtin_readonly_factory_keeps_delegate_schema_through_task_runtime_fork()
+    async fn real_builtin_readonly_factory_keeps_delegate_schema_through_ordinary_fork()
     -> std::result::Result<(), String> {
         use crate::subagent_policy::{SubagentDepthDefaults, SubagentDepthLimit};
 
@@ -1534,7 +1698,7 @@ mod readonly_factory_consumer_tests {
         store
             .create_run(
                 run_id,
-                "ws_test",
+                &store.active_workspace_id(),
                 "conv_test",
                 "msg_test",
                 DomainProfile::General,
@@ -1543,73 +1707,36 @@ mod readonly_factory_consumer_tests {
                 AttendedMode::Attended,
             )
             .map_err(|error| error.to_string())?;
-        let plan = TaskPlan {
-            plan_id: "readonly-real-factory-plan".to_string(),
-            run_id: run_id.to_string(),
-            revision: 1,
-            domain_profile: DomainProfile::General,
-            domain_binding: None,
-            goal_revision: 1,
-            goal_sha256: crate::tasks::task_runtime::task_goal_sha256(goal),
-            assumptions: Vec::new(),
-            risks: Vec::new(),
-            execution_mode: ExecutionMode::Sequential,
-            tasks: vec![PlanTask {
-                id: "native-depth-probe".to_string(),
-                title: "真实 readonly 工厂曝光".to_string(),
-                description: "调用 tool_search 查找 agent_tool，再正常返回检查结果。".to_string(),
-                kind: PlanTaskKind::ReadOnlyReview,
-                agent_role: "reviewer".to_string(),
-                allowed_tools: vec![
-                    "read_file".to_string(),
-                    "tool_search".to_string(),
-                    "agent_tool".to_string(),
-                ],
-                ..Default::default()
-            }],
-        };
-        store
-            .attach_plan_for_test(&plan)
-            .map_err(|error| error.to_string())?;
         store
             .transition_run(run_id, TaskRunStatus::Running)
             .map_err(|error| error.to_string())?;
+        let snapshot = store
+            .get_run_state(run_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("ordinary Run missing")?;
+        let maximum = snapshot
+            .execution_profile
+            .require_subagent_depth_limit()?
+            .get();
         let primary = AgentHandle::new(primary);
-        let outcome = crate::tasks::task_runtime::execute_run(
-            store.clone(),
-            Some(primary.clone()),
-            None,
-            None,
-            None,
-            None,
+        let outcome = dispatch_readonly_factory(
+            &primary,
             run_id,
-            echo_agent::agent::CancellationToken::new(),
-            crate::tasks::task_runtime::memory_bridge::MemoryPolicy::None,
-            None,
+            "调用tool_search查找agent_tool，再返回检查结果。",
+            maximum,
+            &["read_file", "tool_search", "agent_tool"],
         )
         .await;
-        // 原执行真正结算后再做断言，失败不能把工厂或活动 owner 留在后台。
         drop(primary);
         drop(consumers);
         let outcome = outcome.map_err(|error| error.to_string())?;
-        assert!(
-            matches!(&outcome, RunOutcome::Completed),
-            "真实 TaskRuntime 结果={outcome:?}; 模型请求数={}; 已结算 Subagent={:?}",
-            transport.inner.call_count(),
-            store
-                .list_subagent_runs(run_id)
-                .map_err(|error| error.to_string())?
-        );
-        let runs = store
-            .list_subagent_runs(run_id)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(runs.len(), 1);
         assert_eq!(
-            runs.first()
-                .ok_or_else(|| "真实 Fork 执行记录缺失".to_string())?
-                .subagent_name,
-            "reviewer"
+            outcome.outcome.status,
+            echo_agent::subagent::SubagentStatus::Completed,
+            "真实普通委派结果={outcome:?}; 模型请求数={}",
+            transport.inner.call_count()
         );
+        assert_eq!(outcome.agent_name, "reviewer");
         let mut dispatches = Vec::new();
         while let Ok(event) = events.try_recv() {
             if let echo_agent::subagent::SubagentEvent::DispatchStarted { agent, mode, .. } =
@@ -1645,7 +1772,7 @@ mod readonly_factory_consumer_tests {
             .and_then(|tools| tools.iter().find(|tool| tool.function.name == "agent_tool"));
         assert!(
             dispatch.is_some(),
-            "真实 builtin reviewer 经 readonly factory→TaskRuntime→Fork 后，tool_search 未把合法 agent_tool 送进模型 schema"
+            "真实 builtin reviewer 经 readonly factory→普通委派→Fork 后，tool_search 未把合法 agent_tool 送进模型 schema"
         );
         let dispatch = dispatch.ok_or_else(|| "只读委派 schema 缺失".to_string())?;
         let target_names = dispatch
@@ -1893,7 +2020,7 @@ mod readonly_factory_consumer_tests {
             store
                 .create_run(
                     &run_id,
-                    "ws_test",
+                    &store.active_workspace_id(),
                     "same-readonly-conversation",
                     "msg_test",
                     DomainProfile::General,
@@ -1901,36 +2028,6 @@ mod readonly_factory_consumer_tests {
                     "",
                     AttendedMode::Attended,
                 )
-                .map_err(|error| error.to_string())?;
-            let plan = TaskPlan {
-                plan_id: format!("readonly-depth-plan-{maximum}"),
-                run_id: run_id.clone(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                domain_binding: None,
-                goal_revision: 1,
-                goal_sha256: crate::tasks::task_runtime::task_goal_sha256(goal),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: "native-depth-probe".to_string(),
-                    title: "真实只读深度".to_string(),
-                    description: "沿模型实际工具调用递归只读审查，到边界后正常结算。".to_string(),
-                    kind: PlanTaskKind::ReadOnlyReview,
-                    agent_role: "reviewer".to_string(),
-                    allowed_tools: vec![
-                        "read_file".to_string(),
-                        "tool_search".to_string(),
-                        "agent_tool".to_string(),
-                        "i2_scope_probe".to_string(),
-                        "i2_write_probe".to_string(),
-                    ],
-                    ..Default::default()
-                }],
-            };
-            store
-                .attach_plan_for_test(&plan)
                 .map_err(|error| error.to_string())?;
             let snapshot = store
                 .get_run_state(&run_id)
@@ -1954,22 +2051,27 @@ mod readonly_factory_consumer_tests {
                 .lock()
                 .map_err(|error| error.to_string())?
                 .len();
-            let outcome = crate::tasks::task_runtime::execute_run(
-                store.clone(),
-                Some(primary.clone()),
-                None,
-                None,
-                None,
-                None,
+            let outcome = dispatch_readonly_factory(
+                &primary,
                 &run_id,
-                echo_agent::agent::CancellationToken::new(),
-                crate::tasks::task_runtime::memory_bridge::MemoryPolicy::None,
-                None,
+                "沿模型实际工具调用递归只读审查，到边界后正常结算。",
+                snapshot
+                    .execution_profile
+                    .require_subagent_depth_limit()?
+                    .get(),
+                &[
+                    "read_file",
+                    "tool_search",
+                    "agent_tool",
+                    "i2_scope_probe",
+                    "i2_write_probe",
+                ],
             )
             .await
             .map_err(|error| error.to_string())?;
-            assert!(
-                matches!(&outcome, RunOutcome::Completed),
+            assert_eq!(
+                outcome.outcome.status,
+                echo_agent::subagent::SubagentStatus::Completed,
                 "max={maximum}, outcome={outcome:?}"
             );
             assert_eq!(
@@ -2130,7 +2232,7 @@ mod provider_identity_tests {
         captured.lock().await.push((headers.clone(), body.clone()));
         // 模拟本次网关的关键边界，遗漏真实应用身份时必须失败。
         if headers.get("user-agent").and_then(|v| v.to_str().ok())
-            != Some(concat!("Eclip/", env!("CARGO_PKG_VERSION")))
+            != Some(concat!("Echo/", env!("CARGO_PKG_VERSION")))
         {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -2183,7 +2285,7 @@ mod provider_identity_tests {
     }
 
     #[tokio::test]
-    async fn eclip_identity_reaches_all_runtime_protocols_and_streams() -> anyhow::Result<()> {
+    async fn echo_identity_reaches_all_runtime_protocols_and_streams() -> anyhow::Result<()> {
         use futures::StreamExt;
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let root = format!("http://{}/v1", listener.local_addr()?);
@@ -2718,5 +2820,238 @@ printf 'native-manager-%s-effect' "$role"
         let closed = fixture.finish().await;
         outcome?;
         closed
+    }
+}
+
+#[cfg(test)]
+mod sqlite_factory_consumer_tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_factory_errors_preserve_blocking_file_without_fallback() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let blocked = directory.path().join("not-a-directory");
+        std::fs::write(&blocked, b"original")?;
+        assert!(create_runtime_state_store_in(&blocked).is_err());
+        assert!(create_conversation_store_in(&blocked).is_err());
+        assert_eq!(std::fs::read(&blocked)?, b"original");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_default_factories_participate_in_one_joint_owner() -> anyhow::Result<()> {
+        use echo_agent::memory::{
+            EnsureConversationProjectionRequest, NewConversation, PersistenceCallContext,
+            TranscriptProjectionBatch,
+        };
+        use echo_agent::state::{
+            AgentCheckpoint, PendingTranscriptProjection, RuntimeCheckpointCasRequest,
+            RuntimeStateExpectedVersion, RuntimeTranscriptCommitOutcome,
+            TranscriptProjectionCheckpoint, TranscriptProjectionMessage,
+        };
+        let root = tempfile::tempdir()?;
+        let conversations = create_conversation_store_in(root.path())?;
+        let runtime = create_runtime_state_store_in(root.path())?;
+        let id = "default-factory-joint";
+        let epoch = conversations
+            .ensure_projection_epoch(EnsureConversationProjectionRequest {
+                conversation: NewConversation {
+                    conversation_id: id.into(),
+                    user_id: "local".into(),
+                    agent_type: None,
+                    title: None,
+                },
+                expected_tombstone_epoch: None,
+            })
+            .await?
+            .authority
+            .epoch;
+        let messages = vec![echo_agent::llm::types::Message::user("shared owner".into())];
+        let batch = TranscriptProjectionBatch::prepare(
+            id,
+            epoch,
+            id,
+            0,
+            echo_agent::memory::project_messages(id, &messages)?,
+        )?;
+        let before = TranscriptProjectionCheckpoint {
+            generation_id: id.into(),
+            next_ordinal: 0,
+            projected: Vec::new(),
+            context_only: None,
+        };
+        let after = TranscriptProjectionCheckpoint {
+            generation_id: id.into(),
+            next_ordinal: 1,
+            context_only: None,
+            projected: vec![TranscriptProjectionMessage {
+                ordinal: 0,
+                digest: echo_agent::memory::transcript_projection_message_digest(
+                    &batch
+                        .items
+                        .first()
+                        .ok_or_else(|| anyhow::anyhow!("batch item"))?
+                        .message,
+                )?,
+            }],
+        };
+        let mut checkpoint = AgentCheckpoint::new(id);
+        checkpoint.payload = AgentCheckpoint::prepare_managed_payload(
+            messages,
+            Some(before.clone()),
+            Some(PendingTranscriptProjection {
+                batch,
+                cursor_before: before,
+                cursor_after: after,
+                base_runtime_revision: 1,
+                prepared_at: chrono::Utc::now(),
+                attempt: 1,
+                last_attempt_class: None,
+                last_error: None,
+            }),
+        )?;
+        let context = PersistenceCallContext::with_timeout(std::time::Duration::from_secs(10))?;
+        let outcome = runtime
+            .commit_transcript_checkpoint_with_context(
+                context,
+                conversations.as_ref(),
+                &RuntimeCheckpointCasRequest {
+                    managed_import: None,
+                    scope_id: id.into(),
+                    runtime_state_id: id.into(),
+                    conversation_epoch: Some(epoch),
+                    expected_scope_revision: 0,
+                    expected_state_version: RuntimeStateExpectedVersion::Absent,
+                    checkpoint,
+                },
+            )
+            .await?;
+        assert!(
+            matches!(
+                outcome,
+                Some(RuntimeTranscriptCommitOutcome::Committed { .. })
+            ),
+            "factories did not inject the same SQLite owner"
+        );
+        assert_eq!(conversations.get_messages(id).await?.len(), 1);
+        assert!(
+            runtime
+                .get_checkpoint(id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("checkpoint"))?
+                .payload
+                .pending_transcript_projection
+                .is_none()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod no_graph_factory_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn actual_factory_keeps_work_and_agent_tools_without_graph_defaults() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+            root.path().join("state.sqlite"),
+            "no-graph-factory",
+            "global",
+        )?;
+        crate::state::sqlite::ensure_workspace_schema(&database)?;
+        let runtime = Arc::new(
+            crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace_sqlite(
+                database.clone(),
+                "global",
+            )?,
+        );
+        let retention = runtime.test_resource_scope();
+        let created = create_agent_with_diagnostics(
+            &AgentCreateParams {
+                context_prepared_by_invocation: true,
+                working_dir: Some(root.path().to_path_buf()),
+                workspace_data_root: Some(root.path().to_path_buf()),
+                conversation_store: Some(Arc::new(
+                    echo_agent::memory::SqliteConversationStore::from_database(database.clone())?,
+                )),
+                state_store: Some(Arc::new(
+                    echo_agent::state::SqliteRuntimeStateStore::from_database(database)?,
+                )),
+                task_runtime_store: Some(runtime.clone()),
+                ..Default::default()
+            },
+            &EkoConfig::default(),
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        let registry = created.agent.subagent_registry().clone();
+        let names = created.agent.tool_names();
+        for name in [
+            "goal_check",
+            "goal_complete",
+            "task_create",
+            "task_update",
+            "task_list",
+            "task_execute",
+            "create_complex_task",
+        ] {
+            assert!(
+                !names.iter().any(|actual| actual == name),
+                "root leaked retired graph tool {name}"
+            );
+        }
+        for name in [
+            "todo_update",
+            "todo_list",
+            "agent_tool",
+            "check_run_status",
+            "cancel_run",
+        ] {
+            assert!(
+                names.iter().any(|actual| actual == name),
+                "root lost retained capability {name}"
+            );
+        }
+        for (role, readonly) in [("reviewer", true), ("implementer", false)] {
+            let child = registry
+                .get_agent(role)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("actual factory role {role} missing"))?;
+            let names = child.tool_names();
+            for name in [
+                "goal_check",
+                "goal_complete",
+                "task_create",
+                "task_update",
+                "task_list",
+                "task_execute",
+                "create_complex_task",
+            ] {
+                assert!(
+                    !names.iter().any(|actual| actual == name),
+                    "child {role} leaked retired graph tool {name}"
+                );
+            }
+            assert!(names.iter().any(|name| name == "todo_list"));
+            assert_eq!(names.iter().any(|name| name == "todo_update"), !readonly);
+            assert!(
+                names.iter().any(|name| name == "agent_tool"),
+                "readonly and delegation are separate policies"
+            );
+        }
+        created.model_consumers.retire_registry_entries().await;
+        created
+            .command_cell_runtime
+            .shutdown()
+            .await
+            .map_err(anyhow::Error::msg)?;
+        runtime
+            .shutdown_operations()
+            .await
+            .map_err(anyhow::Error::msg)?;
+        drop((created, runtime, retention));
+        Ok(())
     }
 }
