@@ -7,7 +7,6 @@ import { PrimaryWorkspace } from './PrimaryWorkspace';
 vi.mock('../chat/ChatPanel', () => ({ ChatPanel: () => <div>chat-listener-surface</div> }));
 vi.mock('../analysis/AnalysisPanel', () => ({ default: () => <div>analysis-surface</div> }));
 vi.mock('../papers/PaperPanel', () => ({ PaperPanel: () => <div>research-surface</div> }));
-vi.mock('../workflow/WorkflowPanel', () => ({ WorkflowPanel: () => <div>workflow-surface</div> }));
 vi.mock('../extract/ExtractPanel', () => ({ ExtractPanel: () => <div>extract-surface</div> }));
 
 describe('PrimaryWorkspace', () => {

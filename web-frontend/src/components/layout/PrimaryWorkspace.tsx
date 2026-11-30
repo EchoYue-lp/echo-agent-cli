@@ -1,9 +1,8 @@
-import { ArrowLeft, BookOpen, FileJson, FlaskConical, Workflow } from 'lucide-react';
+import { ArrowLeft, BookOpen, FileJson, FlaskConical } from 'lucide-react';
 import { useWorkspaceViewStore } from '../../stores/workspaceViewStore';
 import { ChatPanel } from '../chat/ChatPanel';
 import AnalysisPanel from '../analysis/AnalysisPanel';
 import { PaperPanel } from '../papers/PaperPanel';
-import { WorkflowPanel } from '../workflow/WorkflowPanel';
 import { ExtractPanel } from '../extract/ExtractPanel';
 
 export function PrimaryWorkspace() {
@@ -15,11 +14,9 @@ export function PrimaryWorkspace() {
       ? { label: '分析', icon: <FlaskConical size={14} />, content: <AnalysisPanel /> }
       : activeView === 'research'
         ? { label: '研究', icon: <BookOpen size={14} />, content: <PaperPanel /> }
-        : activeView === 'workflow'
-          ? { label: '工作流', icon: <Workflow size={14} />, content: <WorkflowPanel /> }
-          : activeView === 'extract'
-            ? { label: '结构化提取', icon: <FileJson size={14} />, content: <ExtractPanel /> }
-            : null;
+        : activeView === 'extract'
+          ? { label: '结构化提取', icon: <FileJson size={14} />, content: <ExtractPanel /> }
+          : null;
 
   return (
     <div className="relative h-full min-h-0 min-w-0">

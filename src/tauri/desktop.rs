@@ -1,4 +1,4 @@
-//! Eclip — Tauri desktop runtime.
+//! Echo — Tauri desktop runtime.
 //!
 //! Shared by the dedicated `echo-agent-tauri` binary and by the package-name
 //! binary when Tauri CLI builds the app with `--no-default-features --features gui`.
@@ -29,7 +29,7 @@ fn install_panic_hook() {
             let _ = std::fs::create_dir_all(parent);
         }
         let message = format!(
-            "Eclip crashed at {}\n\
+            "Echo crashed at {}\n\
              Location: {:?}\n\n\
              {}\n\n\
              Please report this issue or check your configuration.\n",
@@ -53,11 +53,11 @@ fn install_panic_hook() {
             let _ = Command::new("osascript")
                 .arg("-e")
                 .arg(
-                    "display dialog \"Eclip crashed during startup.\\n\\n\
+                    "display dialog \"Echo crashed during startup.\\n\\n\
                      Details have been written to the crash log.\\n\\n\
                      Run from Terminal to see full output:\\n\
-                     /Applications/Eclip.app/Contents/MacOS/echo-agent-tauri\" \
-                     with title \"Eclip\" buttons {\"OK\"} default button \"OK\"",
+                     /Applications/Echo.app/Contents/MacOS/echo-agent-tauri\" \
+                     with title \"Echo\" buttons {\"OK\"} default button \"OK\"",
                 )
                 .output();
         }
@@ -110,10 +110,10 @@ pub async fn run_desktop_entry() -> anyhow::Result<()> {
         let _ = std::fs::write(
             &log_path,
             format!(
-                "Eclip starting at {}\n\
+                "Echo starting at {}\n\
                  If you see this file, the app is running but may have failed to display.\n\
                  Try running from Terminal:\n\
-                 /Applications/Eclip.app/Contents/MacOS/echo-agent-tauri\n",
+                 /Applications/Echo.app/Contents/MacOS/echo-agent-tauri\n",
                 chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
             ),
         );
@@ -124,7 +124,7 @@ pub async fn run_desktop_entry() -> anyhow::Result<()> {
         Err(error) => {
             let log_path = crash_log_path();
             let message = format!(
-                "Eclip failed at {}\n\nError: {:?}\n",
+                "Echo failed at {}\n\nError: {:?}\n",
                 chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
                 error
             );
@@ -137,10 +137,10 @@ pub async fn run_desktop_entry() -> anyhow::Result<()> {
                 let _ = Command::new("osascript")
                     .arg("-e")
                     .arg(format!(
-                        "display dialog \"Eclip failed.\\n\\n\
+                        "display dialog \"Echo failed.\\n\\n\
                          Error: {}\\n\\n\
                          Crash log: {}\" \
-                         with title \"Eclip\" buttons {{\"OK\"}} default button \"OK\"",
+                         with title \"Echo\" buttons {{\"OK\"}} default button \"OK\"",
                         format!("{:?}", error).replace('"', "\\\""),
                         log_path.display()
                     ))
@@ -204,7 +204,7 @@ async fn run_desktop() -> anyhow::Result<()> {
         mcp_config_path,
     )
     .await?;
-    let conversation_store = infra::create_conversation_store();
+    let conversation_store = Some(infra::create_conversation_store()?);
     let mut services = echo_agent_app_core::api::runtime::ApplicationServices::compose(
         &runtime,
         args.config.as_deref(),
@@ -339,7 +339,7 @@ where
 /// Configuration inputs consumed by the existing desktop bootstrap. Console
 /// interaction flags are deliberately absent rather than silently ignored.
 #[derive(Parser, Debug)]
-#[command(name = "echo-agent-tauri", version, about = "Eclip desktop assistant")]
+#[command(name = "echo-agent-tauri", version, about = "Echo desktop assistant")]
 struct DesktopArgs {
     /// Configured model ID or unique model name; otherwise use the default.
     #[arg(long, short = 'm', env = "MODEL_NAME")]
@@ -353,7 +353,7 @@ struct DesktopArgs {
     #[arg(long)]
     mcp_config: Option<String>,
 
-    /// Eclip configuration file (eko.yaml).
+    /// Echo configuration file (eko.yaml).
     #[arg(long)]
     config: Option<String>,
 }
@@ -364,7 +364,7 @@ fn parse_desktop_args(
     let args = args
         .into_iter()
         // Finder may add a process-serial-number argument when launching a
-        // macOS application bundle. It is platform metadata, not an Eclip flag.
+        // macOS application bundle. It is platform metadata, not an Echo flag.
         .filter(|arg| !arg.to_string_lossy().starts_with("-psn_"));
     DesktopArgs::try_parse_from(args)
 }

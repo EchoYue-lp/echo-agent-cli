@@ -4,7 +4,7 @@ import { useWorkspaceViewStore } from './workspaceViewStore';
 describe('useWorkspaceViewStore', () => {
   beforeEach(() => useWorkspaceViewStore.setState({ activeView: 'chat' }));
 
-  it.each(['analysis', 'research', 'workflow', 'extract'] as const)(
+  it.each(['analysis', 'research', 'extract'] as const)(
     'opens the %s workbench independently from contextual panes',
     (view) => {
       useWorkspaceViewStore.getState().open(view);
