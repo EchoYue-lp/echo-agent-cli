@@ -2,9 +2,11 @@
 import type { FeishuConfigResponse } from './FeishuConfigResponse';
 import type { QqConfigResponse } from './QqConfigResponse';
 import type { SessionConfigResponse } from './SessionConfigResponse';
+import type { WeixinConfigResponse } from './WeixinConfigResponse';
 
 export type ChannelsConfigResponse = {
   qq: QqConfigResponse;
   feishu: FeishuConfigResponse;
+  weixin: WeixinConfigResponse;
   session: SessionConfigResponse;
 };

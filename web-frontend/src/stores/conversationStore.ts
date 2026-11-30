@@ -1,16 +1,26 @@
+import { bindToolExecutionScope } from '../lib/toolExecutionScope';
+import { mergeResourceHistoryPage } from '../lib/resourceHistoryRead';
+import { parseNativeHistoryJson } from '../lib/nativeHistoryJson';
+import {
+  verifyHistoryBody,
+  nativeFragmentKey,
+  mergeApprovedNativeFragment,
+  verifiedNativeActivityRecord,
+  type NativeDisplaySession,
+} from '../lib/nativeHistoryRead';
 import { restoredAgentInput } from '../lib/agentCommunication';
 import { create } from 'zustand';
 import { useChatStore } from './chatStore';
 import {
   sessionApi,
   conversationApi,
-  toolExecutionApi,
   type ConversationForkRequest,
   type ConversationForkReceipt,
   type ProductDataScope,
 } from '../api/endpoints';
 import { useWorkspaceStore } from './workspaceStore';
 import { productDataScope, sameProductDataScope } from '../lib/productDataScope';
+import { errorMessage } from '../lib/tauri-bridge';
 import { useToastStore } from './toastStore';
 import { useToolExecutionStore } from './toolExecutionStore';
 import { ingestSubagentExecEvent, useSubagentRunStore } from './subagentRunStore';
@@ -26,18 +36,168 @@ import { transcriptToolExecution } from '../types/api';
 import { GLOBAL_WORKSPACE_ID, viewAddress, type ViewAddress } from '../lib/viewAddress';
 import type {
   ChatMessage,
+  ConversationHistoryPage,
+  ConversationHistoryPageMeta,
   ConversationListItem,
+  ConversationRestorePhase,
   ExecutionStep,
   SavedMessage,
   SideConversationEntry,
   TranscriptToolRecord,
   ToolExecution,
+  ConversationHistoryMessageRef,
+  HistoryMetadataNode,
+  NativePresentationRecord,
+  NativeHistoryActivityRead,
+  NativeHistoryDisplayFragment,
 } from '../types/api';
 
 let listGeneration = 0;
 let loadGeneration = 0;
 let loadingConversationId: string | null = null;
 const allowProjection = () => true;
+const nativeReadSessions = new Map<string, NativeDisplaySession>();
+const nativeReadControllers = new Map<string, AbortController>();
+
+function hydratePageToolSummaries(
+  tools: readonly ToolExecution[],
+  scope: ProductDataScope,
+  conversationId: string,
+  databaseId: string | undefined
+): void {
+  const local = tools.filter(
+    (tool) => tool.workspace_id === scope.workspaceId && tool.conversation_id === conversationId
+  );
+  const bound = bindToolExecutionScope(local, scope, conversationId, databaseId);
+  useToolExecutionStore.getState().hydrateConversation(scope.workspaceId, conversationId, bound);
+}
+
+function ingestHistoryActivities(records: readonly NativePresentationRecord[]): void {
+  for (const record of records)
+    if (record.payload.kind === 'subagent')
+      ingestSubagentExecEvent(record.payload.data.event, {
+        event_id: record.event_id,
+        stream_id: record.cursor.stream_id,
+        sequence: record.cursor.sequence,
+        timestamp: record.timestamp,
+      });
+}
+
+function cancelNativeReads(): void {
+  for (const controller of nativeReadControllers.values()) controller.abort();
+  nativeReadControllers.clear();
+  nativeReadSessions.clear();
+}
+
+async function readVerifiedHistoryBody(
+  scope: ProductDataScope,
+  conversationId: string,
+  reference: ConversationHistoryMessageRef,
+  owns: () => boolean
+): Promise<string> {
+  let cursor: string | null = null;
+  const parts: string[] = [];
+  let bytes = 0n;
+  const seen = new Set<string>();
+  let complete = false;
+  while (!complete) {
+    const page = await conversationApi.historyContent(scope, conversationId, reference.ref, cursor);
+    if (!owns()) throw new Error('历史读取已取消或归属变化');
+    if (page.ref !== reference.ref || page.bytes !== reference.bytes)
+      throw new Error('历史正文原引用发生变化');
+    parts.push(page.content);
+    bytes += BigInt(new TextEncoder().encode(page.content).byteLength);
+    if (bytes > BigInt(reference.bytes)) throw new Error('历史正文超过原引用');
+    complete = page.complete;
+    if (complete) break;
+    if (!page.next_cursor || seen.has(page.next_cursor) || !page.content)
+      throw new Error('历史正文游标没有前进');
+    cursor = page.next_cursor;
+    seen.add(cursor);
+  }
+  const body = parts.join('');
+  await verifyHistoryBody(body, reference);
+  return body;
+}
+
+function primeNativeHistory(messages: readonly ChatMessage[]): void {
+  const pending = messages
+    .filter((message) => message.nativeHistory?.state === 'unloaded')
+    .reverse();
+  const consume = async () => {
+    for (let message = pending.shift(); message; message = pending.shift()) {
+      await useConversationStore.getState().loadNativeHistoryMessage(message.id);
+    }
+  };
+  void Promise.allSettled([consume(), consume()]);
+}
+
+/**
+ * 首屏与向前翻页的产品页大小。后端必须按稳定游标取这一页（索引定位），
+ * 不允许整段读取后在内存里切片。
+ */
+export const HISTORY_PAGE_LIMIT = 50;
+
+/**
+ * 分页视图的内存上限。实时流式路径的 MAX_MESSAGES 保护不由本文件改写；
+ * 历史视图按用户显式请求向前增长，达到本上限时停止继续读取并明确呈现，
+ * 而不是静默丢弃已装载的页面或冒充"已到最早"。
+ */
+export const HISTORY_VIEW_MESSAGE_LIMIT = 1000;
+
+/**
+ * 分页读取状态。游标、快照与请求归属都绑定当前 workspace、会话和后端快照；
+ * `restore` 与正文呈现相互独立：正文可读不等于模型上下文已恢复。
+ */
+export interface ConversationHistoryReadState {
+  /** 本页读取所属会话；null 表示没有已装载的历史页。 */
+  conversationId: string | null;
+  workspaceId: string;
+  /** Original first-page generation; a same-ID replacement must restore anew. */
+  workspaceGeneration?: string;
+  /** 后端不透明快照身份；null 表示后端未提供分页边界（视为完整 transcript）。 */
+  snapshotId: string | null;
+  hasMore: boolean;
+  /** 下一页排他游标，由后端生成；前端原样回传。 */
+  nextBeforeId: string | null;
+  pages: number;
+  loadingOlder: boolean;
+  /** 旧页读取失败信息；失败不清空已成功装载的页面。 */
+  olderError: string | null;
+  /** 后端快照与当前视图不一致：旧游标已失效，需要重新打开会话。 */
+  snapshotStale: boolean;
+  /** false 表示本页工具/子代理详情仍需按需读取，不能报告为完整历史。 */
+  presentationComplete: boolean;
+  pendingDetailCount: number;
+  /** 达到视图内存上限后停止继续向前读取。 */
+  windowLimited: boolean;
+  /**
+   * 已装载页面的最早展示身份。实时窗口裁剪或清理会改变可见首条，
+   * 与游标链不再对应时必须停止继续合并，避免错序或缺页。
+   */
+  oldestMessageId: string | null;
+  /** 正文呈现与模型上下文恢复是两个独立事实。 */
+  restore: ConversationRestorePhase;
+  restoreError: string | null;
+}
+
+export const initialHistoryReadState: ConversationHistoryReadState = {
+  conversationId: null,
+  workspaceId: GLOBAL_WORKSPACE_ID,
+  snapshotId: null,
+  hasMore: false,
+  nextBeforeId: null,
+  pages: 0,
+  loadingOlder: false,
+  olderError: null,
+  snapshotStale: false,
+  presentationComplete: true,
+  pendingDetailCount: 0,
+  windowLimited: false,
+  oldestMessageId: null,
+  restore: 'idle',
+  restoreError: null,
+};
 
 /**
  * 把当前读取范围与完整性交给子智能体投影。
@@ -113,6 +273,8 @@ interface ConversationState {
   /** Whether we're loading a conversation */
   isLoading: boolean;
   loadingId: string | null;
+  /** 有界历史分页状态；绑定当前 workspace、会话与后端快照。 */
+  history: ConversationHistoryReadState;
 
   /** Initialize: load from backend */
   init: (workspaceId: string) => Promise<void>;
@@ -132,9 +294,44 @@ interface ConversationState {
   ) => Promise<boolean>;
   /** 保留已经显示的会话，撤销另一条尚未投影的选择；自身恢复仍保持加载。 */
   retainCurrentSelection: (id: string) => boolean;
+  /**
+   * 向前读取更早一页。用后端稳定身份合并，保持滚动锚点；
+   * 失败保留已装载页面，可由 `retryEarlierHistory` 重试。
+   */
+  loadEarlierHistory: () => Promise<boolean>;
+  /** 清除分页错误并重试上一游标；快照已失效时要求重新打开会话。 */
+  retryEarlierHistory: () => Promise<boolean>;
+  /** 按后端内容引用读取一条超大正文的全文。 */
+  loadHistoryMessageContent: (messageId: string) => Promise<boolean>;
+  loadNativeHistoryMessage: (messageId: string, all?: boolean) => Promise<boolean>;
+  cancelNativeHistoryMessage: (messageId: string) => void;
+  loadNativeHistoryActivity: (messageId: string, reference: string) => Promise<boolean>;
+  cancelNativeHistoryActivity: (messageId: string, reference: string) => void;
+  loadHistoryResource: (
+    messageId: string,
+    key: string,
+    field?: { collection: 'parts' | 'attachments'; position: string; name: string }
+  ) => Promise<boolean>;
+  cancelHistoryResource: (messageId: string, key: string) => void;
+  loadHistoryMessageDetails: (messageId: string) => Promise<boolean>;
+  loadHistoryMetadataPage: (
+    messageId: string,
+    reference?: string,
+    more?: boolean
+  ) => Promise<boolean>;
+  readHistoryMetadataValue: (
+    messageId: string,
+    reference: ConversationHistoryMessageRef
+  ) => Promise<string | null>;
   /** Branch the canonical transcript immediately before one user turn. */
-  branchCurrent: (userTurnIndex: number) => Promise<{ id: string; targetContent: string }>;
+  branchCurrent: (messageId: string) => Promise<{
+    id: string;
+    targetContent: string;
+    /** Ephemeral original target-view token; it grants no backend authority. */
+    canSend: () => boolean;
+  }>;
   /** Copy through a completed reply, refresh the list, and open the ordinary fork. */
+  operationAnchor: (messageId: string) => import('../api/endpoints').ConversationOperationAnchor;
   forkCurrent: (
     fork: ConversationForkRequest,
     canOpen?: () => boolean
@@ -325,6 +522,23 @@ export function restoredMessageId(
   return message.message_id ?? `loaded-${conversationId}-${index}`;
 }
 
+/**
+ * 分页消息身份：优先使用后端稳定的 `history_message_id`，其次沿用既有
+ * `message_id`。页级键把同一页内的位置身份与其它页隔开，避免"第 3 条"
+ * 在不同页里被当成同一条消息合并。
+ */
+export function restoredHistoryMessageId(
+  conversationId: string,
+  index: number,
+  message: SavedMessage,
+  pageKey: string | null
+): string {
+  const stable = message.history_message_id?.trim() || message.message_id?.trim();
+  if (pageKey) return `history:${pageKey}:${stable ?? index}`;
+  if (message.history_message_id?.trim()) return `history:${stable}`;
+  return restoredMessageId(conversationId, index, message);
+}
+
 /** Restore display references without turning transcript text into runtime state. */
 function restoreTranscriptTools(
   saved: SavedMessage[],
@@ -332,7 +546,8 @@ function restoreTranscriptTools(
   workspaceId: string,
   conversationId: string,
   tools: Readonly<Record<string, ToolExecution>>,
-  nativeToolMessageIds: ReadonlyMap<string, string>
+  nativeToolMessageIds: ReadonlyMap<string, string>,
+  pageKey: string | null = null
 ): ChatMessage[] {
   const callCounts = new Map<string, number>();
   for (const message of saved) {
@@ -379,7 +594,12 @@ function restoreTranscriptTools(
     const records = (source.tool_calls ?? []).map((call, callIndex): TranscriptToolRecord => {
       const unique = callCounts.get(call.id) === 1;
       const record: TranscriptToolRecord = {
-        id: `transcript:${JSON.stringify([workspaceId, conversationId, sourceIndex, callIndex, call.id])}`,
+        canonicalDetailAvailable: source.canonical_detail_available,
+        id: `transcript:${JSON.stringify(
+          pageKey
+            ? [pageKey, workspaceId, conversationId, sourceIndex, callIndex, call.id]
+            : [workspaceId, conversationId, sourceIndex, callIndex, call.id]
+        )}`,
         workspaceId,
         conversationId,
         messageId: nativeToolMessageIds.get(call.id) ?? legacyOwner,
@@ -439,6 +659,7 @@ function restoreTranscriptTools(
         referenced.owner.kind === 'chat' &&
         referenced.owner.message_id === legacyOwner;
       records.push({
+        canonicalDetailAvailable: source.canonical_detail_available,
         id,
         workspaceId,
         conversationId,
@@ -460,7 +681,11 @@ function restoreTranscriptTools(
     const message = byIndex.get(sourceIndex);
     if (message) return [message];
     if (source.role !== 'tool' || pairedResults.has(sourceIndex)) return [];
-    const id = `transcript-result:${JSON.stringify([workspaceId, conversationId, sourceIndex])}`;
+    const id = `transcript-result:${JSON.stringify(
+      pageKey
+        ? [pageKey, workspaceId, conversationId, sourceIndex]
+        : [workspaceId, conversationId, sourceIndex]
+    )}`;
     const meta = resultMeta.at(sourceIndex);
     return [
       {
@@ -472,6 +697,7 @@ function restoreTranscriptTools(
         timestamp: canonicalMessageTimestamp(source),
         transcriptTools: [
           {
+            canonicalDetailAvailable: source.canonical_detail_available,
             id,
             workspaceId,
             conversationId,
@@ -501,6 +727,213 @@ function projectSideInitialPrompt(conversationId: string, messageId: string, pro
   ]);
 }
 
+/**
+ * 把后端一页 SavedMessage 投影为展示消息。
+ *
+ * 首屏(`pageKey=null`)保持既有身份语义；更早页面用页级键隔离位置身份，
+ * 因此同一 turn 出现在不同页时不会被误判成同一条消息。
+ */
+function projectSavedHistoryPage({
+  saved,
+  workspaceId,
+  conversationId,
+  tools,
+  presentations,
+  nativeBindings,
+  pageKey,
+  snapshotId,
+  workspaceGeneration,
+}: {
+  saved: SavedMessage[];
+  workspaceId: string;
+  conversationId: string;
+  tools: Readonly<Record<string, ToolExecution>>;
+  presentations: ReturnType<typeof savedPresentationBySource>;
+  nativeBindings: ReadonlyMap<string, string>;
+  pageKey: string | null;
+  snapshotId: string;
+  workspaceGeneration: string;
+}): ChatMessage[] {
+  const chatMessages: ChatMessage[] = saved
+    .filter((message) => message.role === 'user' || message.role === 'assistant')
+    .map((m, idx) => {
+      const base: ChatMessage = {
+        // 首屏用稳定身份（有后端 id 时），否则沿用会话 id + 索引；
+        // 时间只读后端原始 created_at，不用加载时刻冒消息顺序。
+        id: restoredHistoryMessageId(conversationId, idx, m, pageKey),
+        role: m.role as 'user' | 'assistant',
+        content: m.content || '',
+        internalAgent: m.internal_agent ?? false,
+        presentationRecords: m.turn_source
+          ? presentations.get(nativeSourceKey(m.turn_source))?.records
+          : undefined,
+        presentationUnavailable:
+          m.presentation_unavailable ||
+          (m.turn_source && presentations.get(nativeSourceKey(m.turn_source)) === null) ||
+          false,
+        assistantBlocks: m.assistant_blocks,
+        finalAnswerConfirmed: m.final_answer_confirmed,
+        executionStatus: m.execution_status,
+        finalAnswerSource: m.final_answer_source,
+        turnSource: m.turn_source,
+        canonicalDetailAvailable: m.canonical_detail_available,
+        finalAnswerExecutionId: m.final_answer_confirmed
+          ? m.execution_status?.execution_id
+          : undefined,
+        isStreaming: false,
+        // 会话时间只读原canonical行，来源payload的创建时间不覆盖接收顺序。
+        timestamp: canonicalMessageTimestamp(m),
+        ...(m.agent_input ? restoredAgentInput(m.agent_input, workspaceId, conversationId) : {}),
+      };
+      if (m.history_message_id) {
+        base.historyMessageId = m.history_message_id;
+        base.historySnapshotId = snapshotId;
+        base.historyWorkspaceGeneration = workspaceGeneration;
+      }
+      if (m.native_message_info && m.native_display_ref) {
+        base.nativeHistory = {
+          displayRef: m.native_display_ref,
+          cursor: null,
+          state: 'unloaded',
+          hasMore: true,
+          error: null,
+          pendingDetailCount: 1,
+          parts: [],
+          info: m.native_message_info,
+        };
+      }
+      if (m.deferred_fields) {
+        base.deferredHistoryFields = m.deferred_fields;
+        base.metadataLoadState = 'unloaded';
+      }
+      // 超预算正文只有引用：正文为空不代表原消息为空，必须显式标为未加载。
+      if (m.content_ref) {
+        base.contentRef = m.content_ref;
+        base.contentLoadState = 'unloaded';
+      }
+
+      // Restore chronological order using stable tool execution IDs.
+      if (m.execution_steps && m.execution_steps.length > 0) {
+        base.executionSteps = m.execution_steps.reduce<ExecutionStep[]>((steps, step) => {
+          if (step.type === 'assistant' && step.index != null) {
+            steps.push({ type: 'assistant', index: step.index });
+          }
+          if (step.type === 'tool' && step.call_id) {
+            steps.push({ type: 'tool', callId: step.call_id });
+          }
+          return steps;
+        }, []);
+      }
+
+      // Restore attachments (data URLs) so images/files render on reload.
+      if (m.attachments && m.attachments.length > 0) {
+        base.attachments = m.attachments.map((a) => ({
+          name: a.name,
+          mime_type: a.mime_type,
+          url: a.url,
+          size: a.size,
+          source: a.source,
+        }));
+      }
+
+      return base;
+    });
+
+  return restoreTranscriptTools(
+    saved,
+    chatMessages,
+    workspaceId,
+    conversationId,
+    tools,
+    nativeBindings,
+    pageKey
+  );
+}
+
+/** 只替换消息列表，保留实时/恢复标志：翻页不是一次新的历史装载。 */
+function mergeOlderHistoryMessages(older: ChatMessage[]): { merged: ChatMessage[]; added: number } {
+  const current = useChatStore.getState().messages;
+  const seenIds = new Set(current.map((message) => message.id));
+  // 页级展示身份各自独立，因此去重还要比对后端稳定消息身份，
+  // 否则同一后端消息在首屏和旧页会出现两次。
+  const seenHistoryIds = new Set(
+    current.flatMap((message) => (message.historyMessageId ? [message.historyMessageId] : []))
+  );
+  const unique = older.filter((message) => {
+    if (seenIds.has(message.id)) return false;
+    if (message.historyMessageId && seenHistoryIds.has(message.historyMessageId)) return false;
+    return true;
+  });
+  if (unique.length === 0) return { merged: current, added: 0 };
+  const merged = [...unique, ...current];
+  // replaceMessages 会重置实时标志、usage 与 HITL 队列（历史装载语义），
+  // 翻页只需把更早消息插到前面，因此这里只更新消息数组。
+  useChatStore.setState({ messages: merged });
+  return { merged, added: unique.length };
+}
+
+/** 只更新一条已装载消息的正文状态；不触发历史装载或实时标志重置。 */
+function updateHistoryMessage(
+  messageId: string,
+  patch: Partial<Pick<ChatMessage, 'content' | 'contentRef' | 'contentLoadState' | 'nativeHistory'>>
+): void {
+  const chatStore = useChatStore.getState();
+  const index = chatStore.messages.findIndex((message) => message.id === messageId);
+  if (index < 0) return;
+  const messages = [...chatStore.messages];
+  const current = messages[index];
+  if (!current) return;
+  messages[index] = { ...current, ...patch };
+  useChatStore.setState({ messages });
+}
+
+function historyWindowFull(): boolean {
+  return useChatStore.getState().messages.length >= HISTORY_VIEW_MESSAGE_LIMIT;
+}
+
+/** 分页失败与快照失效共用同一份可观察状态；不修改已装载的消息。 */
+function historyFailurePatch(error: string, stale: boolean): Partial<ConversationHistoryReadState> {
+  return {
+    loadingOlder: false,
+    olderError: error,
+    snapshotStale: stale,
+    // 快照失效时旧游标已不可继续使用；保留已装载页面但不谎称还能翻页。
+    ...(stale ? { hasMore: false, nextBeforeId: null } : {}),
+  };
+}
+
+function firstPageHistoryState(
+  record: {
+    conversation_id?: string;
+    workspace_generation?: string;
+    history?: ConversationHistoryPageMeta | null;
+  },
+  workspaceId: string,
+  conversationId: string,
+  restore: ConversationRestorePhase,
+  restoreError: string | null = null,
+  oldestMessageId: string | null = null
+): ConversationHistoryReadState {
+  const meta = record.history ?? null;
+  const nextBeforeId = meta?.next_before_id ?? null;
+  return {
+    ...initialHistoryReadState,
+    conversationId,
+    workspaceId,
+    workspaceGeneration: record.workspace_generation,
+    snapshotId: meta?.snapshot_id ?? null,
+    // 有更多页但没有后端游标属于接口违约：不伪造可翻页状态。
+    hasMore: Boolean(meta?.has_more && nextBeforeId != null),
+    nextBeforeId,
+    pages: 1,
+    presentationComplete: meta?.presentation_complete ?? true,
+    pendingDetailCount: meta?.pending_detail_count ?? 0,
+    oldestMessageId,
+    restore,
+    restoreError,
+  };
+}
+
 // ── Store ──
 
 export const useConversationStore = create<ConversationState>((set, get) => ({
@@ -512,12 +945,14 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   newConversationEpoch: 0,
   isLoading: false,
   loadingId: null,
+  history: initialHistoryReadState,
 
   init: async (workspaceId: string) => {
     const generation = listGeneration + 1;
     listGeneration = generation;
     if (get().workspaceId !== workspaceId) {
       loadGeneration += 1;
+      cancelNativeReads();
       loadingConversationId = null;
       set({ workspaceId, isLoading: false });
     } else {
@@ -565,6 +1000,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   detachForWorkspace: (workspaceId: string) => {
     listGeneration += 1;
     loadGeneration += 1;
+    cancelNativeReads();
     loadingConversationId = null;
     // 切工作区等于丢弃上一个 generation 的展示集合，避免旧会话记录被新范围统计。
     useSubagentRunStore.getState().clear();
@@ -577,6 +1013,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       activeId: null,
       newConversationEpoch: state.newConversationEpoch + 1,
       isLoading: false,
+      history: initialHistoryReadState,
     }));
   },
 
@@ -646,7 +1083,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           // observer 也可能导航或新建草稿，不能让旧创建回执覆盖它。
           if (ownsCreation()) {
             bindSubagentRead(savedId, 'complete');
-            set({ activeId: savedId });
+            set({ activeId: savedId, history: initialHistoryReadState });
           }
         }
       }
@@ -685,10 +1122,1101 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     if (useChatStore.getState().isHistoryView) return false;
     if (state.loadingId !== null) {
       loadGeneration += 1;
+      cancelNativeReads();
       loadingConversationId = null;
       set({ isLoading: false, loadingId: null });
     }
     return true;
+  },
+
+  loadEarlierHistory: async () => {
+    const state = get();
+    const history = state.history;
+    const conversationId = state.activeId;
+    const workspaceId = state.workspaceId;
+    // 只有当前视图自己的、未失效的游标才能继续向前读取；并发与重复点击在这里收敛。
+    if (!conversationId || !history.hasMore || history.loadingOlder) return false;
+    if (history.conversationId !== conversationId || history.workspaceId !== workspaceId)
+      return false;
+    if (history.snapshotStale || history.nextBeforeId == null) return false;
+    const visibleOldest = useChatStore.getState().messages.at(0)?.id ?? null;
+    if (history.oldestMessageId != null && visibleOldest !== history.oldestMessageId) {
+      // 实时窗口裁剪/清理已改写可见前缀：此时合并会更早页面会造成缺页或错序。
+      set({
+        history: {
+          ...history,
+          loadingOlder: false,
+          hasMore: false,
+          nextBeforeId: null,
+          oldestMessageId: null,
+          olderError: '当前视图已不含已装载的最早页面，请重新打开会话后继续读取',
+        },
+      });
+      return false;
+    }
+    if (historyWindowFull()) {
+      set({
+        history: {
+          ...history,
+          loadingOlder: false,
+          hasMore: false,
+          windowLimited: true,
+          // 上限有专门的呈现行，不再叠加一条可重试错误。
+          olderError: null,
+        },
+      });
+      return false;
+    }
+    const generation = loadGeneration;
+    const scope = productDataScope(useWorkspaceStore.getState().current);
+    const snapshotId = history.snapshotId;
+    const before = history.nextBeforeId;
+    // 页级键把本页位置身份与首屏、其它页隔开。
+    const pageKey = `page:${snapshotId ?? 'legacy'}:${before}`;
+    const ownsRequest = () =>
+      generation === loadGeneration &&
+      get().workspaceId === workspaceId &&
+      get().activeId === conversationId &&
+      sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current));
+    set({ history: { ...history, loadingOlder: true, olderError: null } });
+    try {
+      const page: ConversationHistoryPage = await conversationApi.historyPage(
+        scope,
+        conversationId,
+        { snapshotId: snapshotId ?? '', before, limit: HISTORY_PAGE_LIMIT }
+      );
+      // 迟到的旧页（切换会话/工作区/A→B→A）不得改写当前视图。
+      if (!ownsRequest()) return false;
+      const current = get().history;
+      if (
+        page.conversation_id !== conversationId ||
+        page.workspace_id !== workspaceId ||
+        page.workspace_generation !== scope.workspaceGeneration ||
+        (snapshotId != null && page.snapshot_id !== snapshotId)
+      ) {
+        set({
+          history: {
+            ...current,
+            ...historyFailurePatch('历史快照已变化，请重新打开会话以继续读取', true),
+          },
+        });
+        return false;
+      }
+      hydratePageToolSummaries(page.tool_summaries, scope, conversationId, page.database_id);
+      const presentations = savedPresentationBySource(page.messages);
+      const nativeBindings = nativeToolMessageBindings(
+        page.messages,
+        presentations,
+        workspaceId,
+        conversationId
+      );
+      for (const value of presentations.values()) {
+        for (const entry of value?.records ?? []) {
+          if (entry.payload.kind === 'subagent')
+            ingestSubagentExecEvent(entry.payload.data.event, {
+              event_id: entry.event_id,
+              stream_id: entry.cursor.stream_id,
+              sequence: entry.cursor.sequence,
+              timestamp: entry.timestamp,
+            });
+        }
+      }
+      const older = projectSavedHistoryPage({
+        saved: page.messages,
+        workspaceId,
+        conversationId,
+        tools: useToolExecutionStore.getState().tools,
+        presentations,
+        nativeBindings,
+        pageKey,
+        snapshotId: page.snapshot_id,
+        workspaceGeneration: page.workspace_generation,
+      });
+      const { merged } = mergeOlderHistoryMessages(older);
+      primeNativeHistory(older);
+      const cursorMissing = page.has_more && page.next_before_id == null;
+      const currentHistory = get().history;
+      set({
+        history: {
+          ...currentHistory,
+          conversationId,
+          workspaceId,
+          snapshotId: page.snapshot_id,
+          pages: currentHistory.pages + 1,
+          hasMore: Boolean(page.has_more && page.next_before_id != null),
+          nextBeforeId: page.next_before_id ?? null,
+          loadingOlder: false,
+          olderError: cursorMissing ? '后端未返回分页游标，已停止继续读取' : null,
+          snapshotStale: false,
+          // 任一已装载页不完整，整个已装载历史就不能自称为完整。
+          presentationComplete:
+            currentHistory.presentationComplete && (page.presentation_complete ?? true),
+          pendingDetailCount: currentHistory.pendingDetailCount + (page.pending_detail_count ?? 0),
+          oldestMessageId: merged.at(0)?.id ?? currentHistory.oldestMessageId,
+        },
+      });
+      return true;
+    } catch (error) {
+      if (!ownsRequest()) return false;
+      const current = get().history;
+      set({
+        history: {
+          ...current,
+          ...historyFailurePatch(errorMessage(error), false),
+        },
+      });
+      return false;
+    }
+  },
+
+  retryEarlierHistory: async () => {
+    const history = get().history;
+    // 快照已失效时旧游标不可复用，必须重新打开会话。
+    if (!history.olderError || history.snapshotStale) return false;
+    set({ history: { ...history, olderError: null } });
+    return get().loadEarlierHistory();
+  },
+
+  loadHistoryMessageContent: async (messageId) => {
+    const state = get();
+    const conversationId = state.activeId;
+    const workspaceId = state.workspaceId;
+    if (!conversationId) return false;
+    const target = useChatStore.getState().messages.find((message) => message.id === messageId);
+    const descriptor = target?.contentRef;
+    const ref = descriptor?.ref;
+    if (!target || !descriptor || !ref) return false;
+    if (target.contentLoadState === 'loading' || target.contentLoadState === 'loaded') return false;
+    const generation = loadGeneration;
+    const scope = productDataScope(useWorkspaceStore.getState().current);
+    const ownsRequest = () => {
+      const current = useChatStore.getState().messages.find((message) => message.id === messageId);
+      return Boolean(
+        current &&
+        !current.isStreaming &&
+        current.historySnapshotId === target.historySnapshotId &&
+        current.contentRef === descriptor &&
+        current.content === target.content &&
+        current.assistantBlocks === target.assistantBlocks &&
+        current.executionStatus === target.executionStatus &&
+        current.finalAnswerSource === target.finalAnswerSource &&
+        generation === loadGeneration &&
+        get().workspaceId === workspaceId &&
+        get().activeId === conversationId &&
+        sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current))
+      );
+    };
+    if (target.isStreaming) return false;
+    updateHistoryMessage(messageId, { contentLoadState: 'loading' });
+    try {
+      let content = '';
+      let cursor: string | null = null;
+      let complete = false;
+      const seenCursors = new Set<string>();
+      let receivedBytes = 0n;
+      const expectedBytes = descriptor.bytes;
+      if (!/^(0|[1-9]\d*)$/.test(expectedBytes))
+        throw new Error('历史正文长度不是精确十进制字符串');
+      while (!complete) {
+        const page = await conversationApi.historyContent(scope, conversationId, ref, cursor);
+        if (!ownsRequest()) return false;
+        if (page.ref !== ref || page.bytes !== expectedBytes)
+          throw new Error('历史正文引用或长度与请求不一致');
+        receivedBytes += BigInt(new TextEncoder().encode(page.content).byteLength);
+        if (receivedBytes > BigInt(expectedBytes)) throw new Error('历史正文超过原引用长度');
+        content += page.content;
+        complete = page.complete;
+        cursor = page.next_cursor ?? null;
+        if (!complete && (!cursor || seenCursors.has(cursor) || page.content.length === 0))
+          throw new Error('历史正文分页没有前进');
+        if (cursor) seenCursors.add(cursor);
+      }
+      if (receivedBytes !== BigInt(expectedBytes)) throw new Error('历史正文没有闭合原引用长度');
+      if (descriptor.sha256) {
+        // 本机数据库损坏也可能保留合法文本与长度；完整读取后再核对原摘要。
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content));
+        const actual = Array.from(new Uint8Array(digest), (byte) =>
+          byte.toString(16).padStart(2, '0')
+        ).join('');
+        if (actual !== descriptor.sha256) throw new Error('历史正文摘要与原引用不一致');
+      }
+      if (!ownsRequest()) return false;
+      const current = useChatStore.getState().messages.find((message) => message.id === messageId);
+      const resource = current?.nativeHistory?.resources?.find(
+        (item) =>
+          item.page.display_content_kind === 'authoritative' &&
+          item.page.content_ref?.ref === descriptor.ref
+      );
+      if (current && resource) {
+        const projected = mergeResourceHistoryPage(current, resource.page, content);
+        updateHistoryMessage(messageId, {
+          content,
+          contentLoadState: 'loaded',
+          nativeHistory: projected.nativeHistory,
+        });
+      } else updateHistoryMessage(messageId, { content, contentLoadState: 'loaded' });
+      return true;
+    } catch (error) {
+      if (ownsRequest()) {
+        updateHistoryMessage(messageId, { contentLoadState: 'failed' });
+        useToastStore.getState().addToast('error', '读取完整正文失败，请重试');
+        console.error('[conversationStore] 历史正文读取失败:', error);
+      }
+      return false;
+    }
+  },
+
+  cancelNativeHistoryMessage: (messageId) => {
+    nativeReadControllers.get(messageId)?.abort();
+    const messages = useChatStore.getState().messages.map((message) =>
+      message.id === messageId && message.nativeHistory
+        ? {
+            ...message,
+            nativeHistory: {
+              ...message.nativeHistory,
+              state: message.nativeHistory.cursor ? ('partial' as const) : ('unloaded' as const),
+            },
+          }
+        : message
+    );
+    useChatStore.setState({ messages });
+  },
+
+  loadNativeHistoryMessage: async (messageId, all = false) => {
+    const target = useChatStore.getState().messages.find((message) => message.id === messageId);
+    const history = target?.nativeHistory;
+    const conversationId = get().activeId;
+    const workspaceId = get().workspaceId;
+    if (
+      !target ||
+      !history ||
+      !conversationId ||
+      !target.historyMessageId ||
+      !target.historySnapshotId ||
+      !target.historyWorkspaceGeneration ||
+      history.state === 'loading' ||
+      history.state === 'loaded' ||
+      target.isStreaming
+    )
+      return false;
+    const generation = loadGeneration;
+    const scope = { workspaceId, workspaceGeneration: target.historyWorkspaceGeneration };
+    const controller = new AbortController();
+    nativeReadControllers.set(messageId, controller);
+    let observedProjection = target;
+    const ownsScope = () =>
+      generation === loadGeneration &&
+      get().activeId === conversationId &&
+      get().workspaceId === workspaceId &&
+      sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current));
+    const owns = () => {
+      const current = useChatStore.getState().messages.find((message) => message.id === messageId);
+      return Boolean(
+        !controller.signal.aborted &&
+        ownsScope() &&
+        current &&
+        !current.isStreaming &&
+        current.historySnapshotId === target.historySnapshotId &&
+        current.nativeHistory?.displayRef === history.displayRef &&
+        current.content === observedProjection.content &&
+        current.assistantBlocks === observedProjection.assistantBlocks &&
+        current.executionStatus === observedProjection.executionStatus &&
+        current.finalAnswerConfirmed === observedProjection.finalAnswerConfirmed &&
+        current.finalAnswerSource === observedProjection.finalAnswerSource
+      );
+    };
+    const sessionKey = JSON.stringify([
+      generation,
+      workspaceId,
+      conversationId,
+      target.historySnapshotId,
+      messageId,
+    ]);
+    let session = nativeReadSessions.get(sessionKey) ?? {
+      applied: new Set<string>(),
+      cursors: new Set<string>(),
+    };
+    let requestCursor = history.cursor;
+    if (requestCursor === null) session = { ...session, cursors: new Set<string>() };
+    const publishState = (
+      state: NonNullable<ChatMessage['nativeHistory']>['state'],
+      error: string | null = null
+    ) => {
+      useChatStore.setState({
+        messages: useChatStore
+          .getState()
+          .messages.map((message) =>
+            message.id === messageId && message.nativeHistory
+              ? { ...message, nativeHistory: { ...message.nativeHistory, state, error } }
+              : message
+          ),
+      });
+    };
+    publishState('loading');
+    try {
+      do {
+        const page = await conversationApi.nativeDisplayPage(
+          scope,
+          conversationId,
+          {
+            snapshotId: target.historySnapshotId,
+            historyMessageId: target.historyMessageId,
+            displayRef: history.displayRef,
+            cursor: requestCursor,
+          },
+          controller.signal
+        );
+        if (!owns()) return false;
+        if (
+          page.workspace_id !== workspaceId ||
+          page.workspace_generation !== scope.workspaceGeneration ||
+          page.conversation_id !== conversationId ||
+          page.snapshot_id !== target.historySnapshotId ||
+          page.history_message_id !== target.historyMessageId ||
+          page.native_display_ref !== history.displayRef ||
+          !Array.isArray(page.fragments) ||
+          !Array.isArray(page.tool_summaries)
+        )
+          throw new Error('原生展示页不属于原消息快照');
+        const current = useChatStore
+          .getState()
+          .messages.find((message) => message.id === messageId);
+        if (!current?.nativeHistory) return false;
+        const operations: Array<{
+          fragment: NativeHistoryDisplayFragment;
+          body: string;
+          resourceBody?: string;
+        }> = [];
+        const pending = {
+          ...session,
+          applied: new Set(session.applied),
+          cursors: new Set(session.cursors),
+          buffer: session.buffer
+            ? { ...session.buffer, chunks: [...session.buffer.chunks] }
+            : undefined,
+        };
+        const parts = [...current.nativeHistory.parts];
+        for (let fragment of page.fragments) {
+          const key = nativeFragmentKey(fragment);
+          if (pending.applied.has(key)) continue;
+          const info = fragment.display_fragment;
+          let body = '';
+          let resourceBody: string | undefined;
+          if (
+            fragment.resource_page?.content_ref &&
+            fragment.resource_page.display_content_kind === 'parts'
+          ) {
+            const content = await readVerifiedHistoryBody(
+              scope,
+              conversationId,
+              fragment.resource_page.content_ref,
+              () => Boolean(owns())
+            );
+            if (!owns()) return false;
+            resourceBody = content;
+          }
+          if (info.kind === 'approved_part' || info.kind === 'final_content') {
+            if (!info.body_ref) throw new Error('批准正文缺少原物理引用');
+            const text =
+              info.kind === 'final_content'
+                ? fragment.message.content
+                : fragment.message.assistant_blocks?.at(0)?.content;
+            if (typeof text !== 'string') throw new Error('批准片段缺少正文');
+            if (pending.buffer && pending.buffer.key !== key)
+              throw new Error('前一批准正文尚未闭合');
+            const buffer =
+              pending.buffer?.key === key
+                ? pending.buffer
+                : {
+                    key,
+                    reference: info.body_ref,
+                    chunks: [],
+                    bytes: 0n,
+                    startCursor: requestCursor,
+                    startCursors: new Set(pending.cursors),
+                  };
+            if (
+              buffer.reference.ref !== info.body_ref.ref ||
+              buffer.reference.bytes !== info.body_ref.bytes ||
+              buffer.reference.sha256 !== info.body_ref.sha256
+            )
+              throw new Error('同一批准正文的原引用变化');
+            buffer.chunks.push(text);
+            buffer.bytes += BigInt(new TextEncoder().encode(text).byteLength);
+            if (buffer.bytes > BigInt(info.body_ref.bytes)) throw new Error('批准正文超过原长度');
+            pending.buffer = buffer;
+            if (!info.body_complete) {
+              continue;
+            }
+            const completedBody = buffer.chunks.join('');
+            await verifyHistoryBody(completedBody, info.body_ref);
+            if (!owns()) return false;
+            body = completedBody;
+            pending.buffer = undefined;
+          }
+          if (
+            fragment.message.execution_status_ref &&
+            fragment.display_fragment.kind === 'final_content' &&
+            info.body_complete
+          ) {
+            const status = parseNativeHistoryJson(
+              await readVerifiedHistoryBody(
+                scope,
+                conversationId,
+                fragment.message.execution_status_ref,
+                () => Boolean(owns())
+              )
+            ) as SavedMessage['execution_status'];
+            if (!owns()) return false;
+            fragment = { ...fragment, message: { ...fragment.message, execution_status: status } };
+          }
+          operations.push({ fragment, body, resourceBody });
+          pending.applied.add(key);
+          parts.push(...fragment.native_parts);
+        }
+        if (pending.buffer && !page.has_more) throw new Error('批准正文读取结束但原字节尚未闭合');
+        const continueReading = page.has_more && (all || pending.buffer !== undefined);
+        if (
+          page.has_more &&
+          (!page.next_cursor ||
+            page.next_cursor === requestCursor ||
+            pending.cursors.has(page.next_cursor))
+        )
+          throw new Error('原生展示页没有有效续读进度');
+        if (page.next_cursor) pending.cursors.add(page.next_cursor);
+        if (!owns()) return false;
+        const latest = useChatStore.getState().messages.find((message) => message.id === messageId);
+        if (!latest?.nativeHistory) return false;
+        let projected = latest;
+        for (const operation of operations) {
+          if (operation.resourceBody !== undefined && operation.fragment.resource_page)
+            projected = mergeResourceHistoryPage(
+              projected,
+              operation.fragment.resource_page,
+              operation.resourceBody
+            );
+          projected = mergeApprovedNativeFragment(projected, operation.fragment, operation.body);
+        }
+        projected = {
+          ...projected,
+          nativeHistory: {
+            ...projected.nativeHistory!,
+            cursor: page.next_cursor,
+            hasMore: page.has_more,
+            state: continueReading
+              ? 'loading'
+              : page.has_more
+                ? 'partial'
+                : page.display_state === 'pending'
+                  ? 'pending'
+                  : 'loaded',
+            pendingDetailCount: page.pending_detail_count,
+            error: null,
+            parts,
+          },
+        };
+        hydratePageToolSummaries(page.tool_summaries, scope, conversationId, page.database_id);
+        ingestHistoryActivities(projected.presentationRecords ?? []);
+        nativeReadSessions.set(sessionKey, pending);
+        session = pending;
+        observedProjection = projected;
+        useChatStore.setState({
+          messages: useChatStore
+            .getState()
+            .messages.map((message) => (message.id === messageId ? projected : message)),
+        });
+        requestCursor = page.next_cursor;
+        if (!continueReading) break;
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      } while (owns());
+      return owns();
+    } catch (error) {
+      if (owns()) {
+        if (session.buffer) {
+          const restart = session.buffer.startCursor;
+          nativeReadSessions.set(sessionKey, {
+            ...session,
+            buffer: undefined,
+            cursors: new Set(session.buffer.startCursors),
+          });
+          useChatStore.setState({
+            messages: useChatStore
+              .getState()
+              .messages.map((message) =>
+                message.id === messageId && message.nativeHistory
+                  ? { ...message, nativeHistory: { ...message.nativeHistory, cursor: restart } }
+                  : message
+              ),
+          });
+        }
+        publishState('failed', error instanceof Error ? error.message : String(error));
+      }
+      return false;
+    } finally {
+      if (nativeReadControllers.get(messageId) === controller) {
+        nativeReadControllers.delete(messageId);
+        if (ownsScope()) {
+          const current = useChatStore
+            .getState()
+            .messages.find((message) => message.id === messageId);
+          if (current?.nativeHistory?.state === 'loading')
+            publishState(current.nativeHistory.cursor ? 'partial' : 'unloaded');
+        }
+      }
+    }
+  },
+
+  cancelNativeHistoryActivity: (messageId, reference) => {
+    nativeReadControllers.get(JSON.stringify(['activity', messageId, reference]))?.abort();
+    useChatStore.setState({
+      messages: useChatStore.getState().messages.map((message) =>
+        message.id === messageId && message.nativeHistory
+          ? {
+              ...message,
+              nativeHistory: {
+                ...message.nativeHistory,
+                activities: message.nativeHistory.activities?.map((item) =>
+                  item.body_ref.reference === reference
+                    ? { ...item, state: 'unloaded' as const }
+                    : item
+                ),
+              },
+            }
+          : message
+      ),
+    });
+  },
+
+  loadNativeHistoryActivity: async (messageId, reference) => {
+    const target = useChatStore.getState().messages.find((message) => message.id === messageId);
+    const history = target?.nativeHistory;
+    const item = history?.activities?.find((value) => value.body_ref.reference === reference);
+    const conversationId = get().activeId;
+    if (
+      !target ||
+      !history ||
+      !item ||
+      !conversationId ||
+      !target.historyMessageId ||
+      !target.historySnapshotId ||
+      !target.historyWorkspaceGeneration ||
+      item.state === 'loading' ||
+      item.state === 'loaded' ||
+      target.isStreaming
+    )
+      return false;
+    const generation = loadGeneration;
+    const scope = {
+      workspaceId: get().workspaceId,
+      workspaceGeneration: target.historyWorkspaceGeneration,
+    };
+    const controller = new AbortController();
+    const controllerKey = JSON.stringify(['activity', messageId, reference]);
+    nativeReadControllers.set(controllerKey, controller);
+    const owns = () => {
+      const current = useChatStore.getState().messages.find((message) => message.id === messageId);
+      return Boolean(
+        !controller.signal.aborted &&
+        generation === loadGeneration &&
+        get().activeId === conversationId &&
+        get().workspaceId === scope.workspaceId &&
+        sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current)) &&
+        current &&
+        current.historySnapshotId === target.historySnapshotId &&
+        current.nativeHistory?.displayRef === history.displayRef &&
+        !current.isStreaming &&
+        current.content === target.content &&
+        current.turnSource === target.turnSource &&
+        current.executionStatus === target.executionStatus
+      );
+    };
+    const updateState = (state: NativeHistoryActivityRead['state'], error: string | null = null) =>
+      useChatStore.setState({
+        messages: useChatStore.getState().messages.map((message) =>
+          message.id === messageId && message.nativeHistory
+            ? {
+                ...message,
+                nativeHistory: {
+                  ...message.nativeHistory,
+                  activities: message.nativeHistory.activities?.map((value) =>
+                    value.body_ref.reference === reference ? { ...value, state, error } : value
+                  ),
+                },
+              }
+            : message
+        ),
+      });
+    updateState('loading');
+    try {
+      const parts: string[] = [];
+      let bytes = 0n;
+      let cursor: string | null = null;
+      let complete = false;
+      const seen = new Set<string>();
+      while (!complete) {
+        const page = await conversationApi.nativeActivityBody(
+          scope,
+          conversationId,
+          {
+            snapshotId: target.historySnapshotId,
+            historyMessageId: target.historyMessageId,
+            displayRef: history.displayRef,
+            reference,
+            cursor,
+          },
+          controller.signal
+        );
+        if (!owns()) return false;
+        if (
+          page.workspace_id !== scope.workspaceId ||
+          page.workspace_generation !== scope.workspaceGeneration ||
+          page.conversation_id !== conversationId ||
+          page.snapshot_id !== target.historySnapshotId ||
+          page.history_message_id !== target.historyMessageId ||
+          page.native_display_ref !== history.displayRef ||
+          page.reference !== reference ||
+          page.bytes !== item.body_ref.bytes ||
+          page.format !== 'json' ||
+          item.body_ref.codec !== 'json'
+        )
+          throw new Error('活动正文不属于原快照与引用');
+        parts.push(page.content);
+        bytes += BigInt(new TextEncoder().encode(page.content).byteLength);
+        if (bytes > BigInt(item.body_ref.bytes)) throw new Error('活动正文超过原字节长度');
+        complete = page.complete;
+        if (!complete) {
+          if (!page.next_cursor || seen.has(page.next_cursor) || !page.content)
+            throw new Error('活动正文读取没有前进');
+          cursor = page.next_cursor;
+          seen.add(cursor);
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+      }
+      const body = parts.join('');
+      await verifyHistoryBody(body, {
+        ref: reference,
+        bytes: item.body_ref.bytes,
+        sha256: item.body_ref.sha256,
+      });
+      if (!owns()) return false;
+      const record = verifiedNativeActivityRecord(parseNativeHistoryJson(body), item);
+      const current = useChatStore.getState().messages.find((message) => message.id === messageId);
+      if (!current?.nativeHistory) return false;
+      ingestHistoryActivities([record]);
+      useChatStore.setState({
+        messages: useChatStore.getState().messages.map((message) =>
+          message.id === messageId
+            ? {
+                ...message,
+                presentationRecords: [
+                  ...(message.presentationRecords ?? []).filter(
+                    (prior) =>
+                      prior.event_id !== record.event_id ||
+                      prior.content_hash !== record.content_hash
+                  ),
+                  record,
+                ],
+              }
+            : message
+        ),
+      });
+      updateState('loaded');
+      return true;
+    } catch (error) {
+      if (owns()) updateState('failed', error instanceof Error ? error.message : String(error));
+      return false;
+    } finally {
+      if (nativeReadControllers.get(controllerKey) === controller)
+        nativeReadControllers.delete(controllerKey);
+    }
+  },
+
+  readHistoryMetadataValue: async (messageId, reference) => {
+    const target = useChatStore.getState().messages.find((message) => message.id === messageId);
+    const conversationId = get().activeId;
+    if (!target || !conversationId || !target.historyWorkspaceGeneration) return null;
+    const generation = loadGeneration;
+    const scope = {
+      workspaceId: get().workspaceId,
+      workspaceGeneration: target.historyWorkspaceGeneration,
+    };
+    const owns = () =>
+      generation === loadGeneration &&
+      get().activeId === conversationId &&
+      get().workspaceId === scope.workspaceId &&
+      sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current));
+    try {
+      return await readVerifiedHistoryBody(scope, conversationId, reference, owns);
+    } catch {
+      return null;
+    }
+  },
+
+  cancelHistoryResource: (messageId, key) => {
+    nativeReadControllers.get(JSON.stringify(['resource', messageId, key]))?.abort();
+    useChatStore.setState({
+      messages: useChatStore.getState().messages.map((message) =>
+        message.id === messageId && message.nativeHistory
+          ? {
+              ...message,
+              nativeHistory: {
+                ...message.nativeHistory,
+                resources: message.nativeHistory.resources?.map((item) =>
+                  item.key === key
+                    ? {
+                        ...item,
+                        state:
+                          item.body === undefined && item.page.content_ref
+                            ? ('unloaded' as const)
+                            : ('loaded' as const),
+                      }
+                    : item
+                ),
+              },
+            }
+          : message
+      ),
+    });
+  },
+
+  loadHistoryResource: async (messageId, key, field) => {
+    const target = useChatStore.getState().messages.find((message) => message.id === messageId);
+    const resource = target?.nativeHistory?.resources?.find((item) => item.key === key);
+    const conversationId = get().activeId;
+    if (
+      !target?.nativeHistory ||
+      !resource ||
+      !conversationId ||
+      !target.historyWorkspaceGeneration ||
+      !target.historySnapshotId ||
+      !target.historyMessageId ||
+      resource.state === 'loading' ||
+      target.isStreaming
+    )
+      return false;
+    const selected =
+      field &&
+      resource.page[field.collection].find((item) => item.position === field.position)?.fields[
+        field.name
+      ];
+    const reference = field
+      ? selected?.state === 'deferred'
+        ? selected.reference
+        : undefined
+      : resource.page.content_ref;
+    if (!reference) return false;
+    const generation = loadGeneration;
+    const scope = {
+      workspaceId: get().workspaceId,
+      workspaceGeneration: target.historyWorkspaceGeneration,
+    };
+    const controller = new AbortController();
+    const controllerKey = JSON.stringify(['resource', messageId, key]);
+    nativeReadControllers.set(controllerKey, controller);
+    const owns = () => {
+      const current = useChatStore.getState().messages.find((message) => message.id === messageId);
+      return Boolean(
+        !controller.signal.aborted &&
+        generation === loadGeneration &&
+        get().activeId === conversationId &&
+        get().workspaceId === scope.workspaceId &&
+        sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current)) &&
+        current?.historySnapshotId === target.historySnapshotId &&
+        !current?.isStreaming &&
+        current?.content === target.content
+      );
+    };
+    const updateState = (
+      state: 'unloaded' | 'loading' | 'loaded' | 'failed',
+      error: string | null = null
+    ) =>
+      useChatStore.setState({
+        messages: useChatStore.getState().messages.map((message) =>
+          message.id === messageId && message.nativeHistory
+            ? {
+                ...message,
+                nativeHistory: {
+                  ...message.nativeHistory,
+                  resources: message.nativeHistory.resources?.map((item) =>
+                    item.key === key ? { ...item, state, error } : item
+                  ),
+                },
+              }
+            : message
+        ),
+      });
+    updateState('loading');
+    try {
+      const body = await readVerifiedHistoryBody(scope, conversationId, reference, owns);
+      if (!owns()) return false;
+      const current = useChatStore.getState().messages.find((message) => message.id === messageId);
+      const latest = current?.nativeHistory?.resources?.find((item) => item.key === key);
+      if (!current || !latest) return false;
+      let page = latest.page;
+      if (field) {
+        if (reference.field !== 'metadata_json' && reference.field !== 'metadata_text')
+          throw new Error('资源原字段缺少明确物理用途');
+        const value =
+          reference.field === 'metadata_json' ? parseNativeHistoryJson(body, true) : body;
+        page = {
+          ...page,
+          [field.collection]: page[field.collection].map((item) =>
+            item.position === field.position
+              ? {
+                  ...item,
+                  fields: { ...item.fields, [field.name]: { state: 'loaded', value, reference } },
+                }
+              : item
+          ),
+        };
+      }
+      const projected = mergeResourceHistoryPage(current, page, field ? latest.body : body);
+      useChatStore.setState({
+        messages: useChatStore
+          .getState()
+          .messages.map((message) => (message.id === messageId ? projected : message)),
+      });
+      return true;
+    } catch (error) {
+      if (owns()) updateState('failed', error instanceof Error ? error.message : String(error));
+      return false;
+    } finally {
+      if (nativeReadControllers.get(controllerKey) === controller)
+        nativeReadControllers.delete(controllerKey);
+    }
+  },
+
+  loadHistoryMetadataPage: async (messageId, selectedReference, more = false) => {
+    const target = useChatStore.getState().messages.find((message) => message.id === messageId);
+    const history = target?.nativeHistory;
+    const conversationId = get().activeId;
+    const reference = selectedReference ?? history?.info.metadata_extensions?.reference.view_ref;
+    if (
+      !target ||
+      !history ||
+      !conversationId ||
+      !target.historyMessageId ||
+      !target.historySnapshotId ||
+      !target.historyWorkspaceGeneration ||
+      !reference ||
+      history.metadataView?.loading
+    )
+      return false;
+    const previous = history.metadataView;
+    const generation = loadGeneration;
+    const scope = {
+      workspaceId: get().workspaceId,
+      workspaceGeneration: target.historyWorkspaceGeneration,
+    };
+    const owns = () =>
+      generation === loadGeneration &&
+      get().activeId === conversationId &&
+      get().workspaceId === scope.workspaceId &&
+      sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current));
+    const update = (metadataView: NonNullable<typeof history.metadataView>) =>
+      useChatStore.setState({
+        messages: useChatStore
+          .getState()
+          .messages.map((message) =>
+            message.id === messageId && message.nativeHistory
+              ? { ...message, nativeHistory: { ...message.nativeHistory, metadataView } }
+              : message
+          ),
+      });
+    update({
+      reference,
+      path: previous?.path ?? '',
+      cursor: previous?.cursor ?? null,
+      hasMore: previous?.hasMore ?? false,
+      nodes: previous?.nodes ?? [],
+      loading: true,
+      error: null,
+    });
+    try {
+      const page = await conversationApi.historyMetadataPage(scope, conversationId, {
+        snapshotId: target.historySnapshotId,
+        viewRef: reference,
+        after: more && previous?.reference === reference ? previous.cursor : null,
+        limit: 50,
+      });
+      if (!owns()) return false;
+      if (
+        page.workspace_id !== scope.workspaceId ||
+        page.workspace_generation !== scope.workspaceGeneration ||
+        page.conversation_id !== conversationId ||
+        page.history_message_id !== target.historyMessageId ||
+        page.snapshot_id !== target.historySnapshotId ||
+        page.view_ref !== reference ||
+        !page.node ||
+        (page.has_more &&
+          (!page.next_after ||
+            (more && previous?.reference === reference && page.next_after === previous.cursor)))
+      )
+        throw new Error('来源详情页的原身份或续读位置不一致');
+      const nodes = page.items as HistoryMetadataNode[];
+      if (
+        nodes.some(
+          (node) =>
+            !node ||
+            typeof node.path !== 'string' ||
+            !node.reference?.view_ref ||
+            !/^(0|[1-9]\d*)$/.test(node.position)
+        )
+      )
+        throw new Error('来源详情节点无效');
+      update({
+        reference,
+        path: page.node.path,
+        cursor: page.next_after,
+        hasMore: page.has_more,
+        nodes: more && previous?.reference === reference ? [...previous.nodes, ...nodes] : nodes,
+        loading: false,
+        error: null,
+      });
+      return true;
+    } catch (error) {
+      if (owns())
+        update({
+          reference,
+          path: previous?.path ?? '',
+          cursor: previous?.cursor ?? null,
+          hasMore: previous?.hasMore ?? false,
+          nodes: previous?.nodes ?? [],
+          loading: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      return false;
+    }
+  },
+
+  loadHistoryMessageDetails: async (messageId) => {
+    const target = useChatStore.getState().messages.find((message) => message.id === messageId);
+    const conversationId = get().activeId;
+    if (!target || !conversationId || target.isStreaming || target.metadataLoadState === 'loading')
+      return false;
+    const generation = loadGeneration;
+    const scope = {
+      workspaceId: get().workspaceId,
+      workspaceGeneration:
+        target.historyWorkspaceGeneration ??
+        productDataScope(useWorkspaceStore.getState().current).workspaceGeneration,
+    };
+    const owns = () => {
+      const current = useChatStore.getState().messages.find((message) => message.id === messageId);
+      return Boolean(
+        current &&
+        !current.isStreaming &&
+        current.historySnapshotId === target.historySnapshotId &&
+        current.content === target.content &&
+        current.assistantBlocks === target.assistantBlocks &&
+        current.executionStatus === target.executionStatus &&
+        current.finalAnswerSource === target.finalAnswerSource &&
+        current.turnSource === target.turnSource &&
+        generation === loadGeneration &&
+        get().activeId === conversationId &&
+        get().workspaceId === scope.workspaceId &&
+        sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current))
+      );
+    };
+    const update = (patch: Partial<ChatMessage>) =>
+      useChatStore.setState({
+        messages: useChatStore
+          .getState()
+          .messages.map((message) =>
+            message.id === messageId ? { ...message, ...patch } : message
+          ),
+      });
+    update({ metadataLoadState: 'loading' });
+    try {
+      let loadedAttachments: ChatMessage['attachments'];
+      const reference = target.deferredHistoryFields?.attachments_json;
+      if (reference) {
+        const value: unknown = JSON.parse(
+          await readVerifiedHistoryBody(scope, conversationId, reference, owns)
+        );
+        if (!value || typeof value !== 'object' || Array.isArray(value))
+          throw new Error('附件元信息不是原对象');
+        const list = (value as { attachments?: unknown }).attachments;
+        if (list !== undefined) {
+          if (
+            !Array.isArray(list) ||
+            list.some(
+              (attachment) =>
+                !attachment ||
+                typeof attachment !== 'object' ||
+                typeof attachment.name !== 'string' ||
+                typeof attachment.mime_type !== 'string' ||
+                typeof attachment.url !== 'string' ||
+                !Number.isSafeInteger(attachment.size) ||
+                attachment.size < 0
+            )
+          )
+            throw new Error('附件元信息字段无效');
+          loadedAttachments = list;
+        }
+      }
+      const loadedArguments = new Map<string, string>();
+      const tools = target.transcriptTools ?? [];
+      for (let index = 0; index < tools.length; index += 1) {
+        const tool = tools[index];
+        if (tool?.requestedArgumentsRef && tool.requestedArguments === undefined) {
+          loadedArguments.set(
+            tool.id,
+            await readVerifiedHistoryBody(scope, conversationId, tool.requestedArgumentsRef, owns)
+          );
+        }
+      }
+      let blocks = target.assistantBlocks;
+      for (const raw of target.nativeHistory?.parts ?? []) {
+        if (!raw || typeof raw !== 'object') continue;
+        const part = raw as {
+          request_id?: string;
+          block_id?: string;
+          reasoning?: ConversationHistoryMessageRef | null;
+          sequence?: string;
+        };
+        if (!part.reasoning) continue;
+        const value: unknown = JSON.parse(
+          await readVerifiedHistoryBody(scope, conversationId, part.reasoning, owns)
+        );
+        for (let index = 0; index < (blocks?.length ?? 0); index += 1) {
+          const view = blocks?.[index];
+          if (
+            view &&
+            view.block.request_id === part.request_id &&
+            view.block.block_id === part.block_id
+          )
+            blocks = blocks?.map((block, position) =>
+              position === index ? { ...view, block: { ...view.block, reasoning: value } } : block
+            );
+        }
+      }
+      if (!owns()) return false;
+      const current = useChatStore.getState().messages.find((message) => message.id === messageId);
+      if (!current) return false;
+      const patch: Partial<ChatMessage> = { metadataLoadState: 'loaded' };
+      if (loadedAttachments !== undefined) {
+        const originalAttachments = target.attachments ?? [];
+        patch.attachments = [
+          ...(current.attachments ?? []).filter(
+            (attachment) => !originalAttachments.includes(attachment)
+          ),
+          ...loadedAttachments,
+        ];
+      }
+      if (blocks !== target.assistantBlocks) patch.assistantBlocks = blocks;
+      if (loadedArguments.size)
+        patch.transcriptTools = current.transcriptTools?.map((tool) =>
+          loadedArguments.has(tool.id) && tool.requestedArguments === undefined
+            ? { ...tool, requestedArguments: loadedArguments.get(tool.id) }
+            : tool
+        );
+      update(patch);
+      return true;
+    } catch {
+      if (owns()) update({ metadataLoadState: 'failed' });
+      return false;
+    }
   },
 
   loadConversation: async (
@@ -698,38 +2226,81 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     onProjected?: () => void
   ) => {
     const workspaceId = get().workspaceId;
+    const expectedScope = productDataScope(useWorkspaceStore.getState().current);
     const generation = loadGeneration + 1;
     loadGeneration = generation;
+    cancelNativeReads();
     loadingConversationId = id;
     // Keep the current view and its live projection until the requested record
     // has loaded successfully. A parse error must not erase the prior view.
     set({ isLoading: true, loadingId: id });
 
+    const ownsLoad = () =>
+      generation === loadGeneration &&
+      get().workspaceId === workspaceId &&
+      canProject() &&
+      sameProductDataScope(expectedScope, productDataScope(useWorkspaceStore.getState().current));
     try {
-      const [record, tools] = await Promise.all([
-        conversationApi.get(workspaceId, id),
-        toolExecutionApi.list(workspaceId, id),
-      ]);
-      if (generation !== loadGeneration || get().workspaceId !== workspaceId || !canProject())
-        return false;
+      if (expectedScope.workspaceId !== workspaceId) throw new Error('所选历史工作区已变化');
+      const record = await conversationApi.get(workspaceId, id, {
+        limit: HISTORY_PAGE_LIMIT,
+        workspaceGeneration: expectedScope.workspaceGeneration,
+      });
+      if (
+        record.workspace_id !== workspaceId ||
+        record.workspace_generation !== expectedScope.workspaceGeneration ||
+        record.conversation_id !== id ||
+        !record.history?.snapshot_id ||
+        !Array.isArray(record.tool_summaries)
+      ) {
+        throw new Error('历史首屏缺少匹配的工作区、会话或冻结快照身份');
+      }
+      const tools = record.tool_summaries;
+      if (!ownsLoad()) return false;
       // 普通历史读取先投影已验证正文；上下文恢复不再阻塞首屏。
       // Fork/支线接纳仍可显式要求恢复后才替换来源视图。
-      const restoreContext = async () => {
+      // 恢复结果是独立事实：正文投影成功不代表模型上下文可用。
+      const restoreContext = async (): Promise<{
+        ready: boolean;
+        error: string | null;
+      }> => {
         try {
-          await conversationApi.restore(workspaceId, id);
-          return true;
+          const restored = await conversationApi.restore(
+            expectedScope,
+            id,
+            record.history!.snapshot_id
+          );
+          if (
+            restored.success !== true ||
+            restored.workspace_id !== workspaceId ||
+            restored.workspace_generation !== record.workspace_generation ||
+            restored.conversation_id !== id ||
+            restored.snapshot_id !== record.history!.snapshot_id ||
+            !['ready', 'active'].includes(restored.readiness)
+          ) {
+            throw new Error('上下文恢复回执不属于已显示的历史快照');
+          }
+          return { ready: true, error: null };
         } catch (error) {
-          if (generation === loadGeneration && get().workspaceId === workspaceId && canProject()) {
+          if (ownsLoad()) {
             console.error('Failed to restore agent context:', error);
             useToastStore.getState().addToast('error', '会话上下文恢复失败，已切换为只读历史视图');
           }
-          return false;
+          return {
+            ready: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
         }
       };
       let restoreReady = false;
-      if (deferProjectionUntilRestored) restoreReady = await restoreContext();
-      if (generation !== loadGeneration || get().workspaceId !== workspaceId || !canProject())
-        return false;
+      let restoreError: string | null = null;
+      if (deferProjectionUntilRestored) {
+        const restored = await restoreContext();
+        restoreReady = restored.ready;
+        restoreError = restored.error;
+        if (!restoreReady) return false;
+      }
+      if (!ownsLoad()) return false;
       // Keep the source projection until hydration and navigation admission
       // both finish; closing a fork observer must not erase the current chat.
       useChatStore.getState().clearMessages();
@@ -738,7 +2309,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       useSubagentRunStore.getState().clear();
       bindSubagentRead(id, 'loading');
       set({ activeId: null });
-      useToolExecutionStore.getState().hydrateConversation(workspaceId, id, tools);
+      hydratePageToolSummaries(tools, expectedScope, id, record.database_id);
 
       const presentations = savedPresentationBySource(record.messages);
       const nativeBindings = nativeToolMessageBindings(
@@ -763,125 +2334,145 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       bindSubagentRead(id, read.status, read.reasons);
       // Convert user/assistant messages for display. Tool-role payloads stay in
       // the agent context; the GUI renders tools from lightweight summaries.
-      const chatMessages: ChatMessage[] = record.messages
-        .filter((message) => message.role === 'user' || message.role === 'assistant')
-        .map((m, idx) => {
-          const base: ChatMessage = {
-            // P2-7: 此前用 `loaded-${Date.now()}-${idx}`, 每次加载产生不同 id,
-            // React key 变化导致消息列表全量重渲染。改用会话 id + 索引；
-            // 时间只读后端原始 created_at，不用加载时刻冒消息顺序。
-            id: restoredMessageId(id, idx, m),
-            role: m.role as 'user' | 'assistant',
-            content: m.content || '',
-            internalAgent: m.internal_agent ?? false,
-            presentationRecords: m.turn_source
-              ? presentations.get(nativeSourceKey(m.turn_source))?.records
-              : undefined,
-            presentationUnavailable:
-              m.presentation_unavailable ||
-              (m.turn_source && presentations.get(nativeSourceKey(m.turn_source)) === null) ||
-              false,
-            assistantBlocks: m.assistant_blocks,
-            finalAnswerConfirmed: m.final_answer_confirmed,
-            executionStatus: m.execution_status,
-            finalAnswerSource: m.final_answer_source,
-            turnSource: m.turn_source,
-            finalAnswerExecutionId: m.final_answer_confirmed
-              ? m.execution_status?.execution_id
-              : undefined,
-            isStreaming: false,
-            // 会话时间只读原canonical行，来源payload的创建时间不覆盖接收顺序。
-            timestamp: canonicalMessageTimestamp(m),
-            ...(m.agent_input ? restoredAgentInput(m.agent_input, workspaceId, id) : {}),
-          };
-
-          // Restore chronological order using stable tool execution IDs.
-          if (m.execution_steps && m.execution_steps.length > 0) {
-            base.executionSteps = m.execution_steps.reduce<ExecutionStep[]>((steps, step) => {
-              if (step.type === 'assistant' && step.index != null) {
-                steps.push({ type: 'assistant', index: step.index });
-              }
-              if (step.type === 'tool' && step.call_id) {
-                steps.push({ type: 'tool', callId: step.call_id });
-              }
-              return steps;
-            }, []);
-          }
-
-          // Restore attachments (data URLs) so images/files render on reload.
-          if (m.attachments && m.attachments.length > 0) {
-            base.attachments = m.attachments.map((a) => ({
-              name: a.name,
-              mime_type: a.mime_type,
-              url: a.url,
-              size: a.size,
-              source: a.source,
-            }));
-          }
-
-          return base;
-        });
+      const chatMessages = projectSavedHistoryPage({
+        saved: record.messages,
+        workspaceId,
+        conversationId: id,
+        tools: useToolExecutionStore.getState().tools,
+        presentations,
+        nativeBindings,
+        pageKey: null,
+        snapshotId: record.history?.snapshot_id ?? '',
+        workspaceGeneration: record.workspace_generation,
+      });
 
       const chatStore = useChatStore.getState();
-      chatStore.replaceMessages(
-        restoreTranscriptTools(
-          record.messages,
-          chatMessages,
-          workspaceId,
-          id,
-          useToolExecutionStore.getState().tools,
-          nativeBindings
-        )
-      );
+      chatStore.replaceMessages(chatMessages);
       chatStore.setHistoryView(!restoreReady);
 
       set((state) => ({
         activeId: id,
         isLoading: !deferProjectionUntilRestored,
         loadingId: deferProjectionUntilRestored ? null : id,
+        // 首页边界只由后端元数据决定；恢复阶段与正文呈现分开记录。
+        history: firstPageHistoryState(
+          record,
+          workspaceId,
+          id,
+          deferProjectionUntilRestored ? (restoreReady ? 'ready' : 'failed') : 'restoring',
+          restoreError,
+          useChatStore.getState().messages.at(0)?.id ?? null
+        ),
         sideConversations: state.sideConversations.map((entry) =>
           entry.conversation_id === id ? { ...entry, unread_count: 0 } : entry
         ),
       }));
       // 来源已经接纳时通知导航；原restore的耗时不能继续挡住工作台→聊天切换。
       try {
+        primeNativeHistory(chatMessages);
         onProjected?.();
       } catch (error) {
         console.warn('历史投影导航观察失败', error);
       }
       if (!deferProjectionUntilRestored) {
-        restoreReady = await restoreContext();
-        if (generation !== loadGeneration || get().workspaceId !== workspaceId || !canProject())
-          return false;
+        const restored = await restoreContext();
+        restoreReady = restored.ready;
+        restoreError = restored.error;
+        if (!ownsLoad()) return false;
         chatStore.setHistoryView(!restoreReady);
-        set({ isLoading: false, loadingId: null });
+        const subject = get().history;
+        set({
+          isLoading: false,
+          loadingId: null,
+          history:
+            subject.conversationId === id && subject.workspaceId === workspaceId
+              ? {
+                  ...subject,
+                  restore: restoreReady ? 'ready' : 'failed',
+                  restoreError,
+                }
+              : subject,
+        });
       }
       loadingConversationId = null;
       return true;
     } catch (e) {
       console.error('Failed to load conversation:', e);
-      if (generation === loadGeneration && get().workspaceId === workspaceId && canProject()) {
+      if (ownsLoad()) {
         loadingConversationId = null;
         set({ isLoading: false, loadingId: null });
         useToastStore.getState().addToast('error', '无法加载会话或工具历史；原始记录保留，请重试');
       }
       return false;
     } finally {
-      if (generation === loadGeneration && get().workspaceId === workspaceId && !canProject()) {
+      if (
+        generation === loadGeneration &&
+        get().workspaceId === workspaceId &&
+        (!canProject() ||
+          !sameProductDataScope(
+            expectedScope,
+            productDataScope(useWorkspaceStore.getState().current)
+          ))
+      ) {
         loadingConversationId = null;
         set({ isLoading: false, loadingId: null });
       }
     }
   },
 
-  branchCurrent: async (userTurnIndex: number) => {
+  operationAnchor: (messageId: string) => {
+    const message = useChatStore.getState().messages.find((item) => item.id === messageId);
+    if (!message) throw new Error('所选消息已离开当前历史窗口');
+    if (message.historyMessageId) {
+      if (!message.historySnapshotId) throw new Error('历史消息缺少原快照，请重新打开会话');
+      return {
+        kind: 'history',
+        history_message_id: message.historyMessageId,
+        snapshot_id: message.historySnapshotId,
+      };
+    }
+    if (message.id.startsWith('loaded-')) throw new Error('历史消息缺少稳定身份，请重新打开会话');
+    return { kind: 'live', message_id: message.id };
+  },
+
+  branchCurrent: async (messageId: string) => {
     const activeId = get().activeId;
     const workspaceId = get().workspaceId;
     if (!activeId) throw new Error('No active conversation to branch');
-    const result = await conversationApi.branch(workspaceId, activeId, userTurnIndex);
-    set({ activeId: result.id, isLoading: false });
+    const scope = productDataScope(useWorkspaceStore.getState().current);
+    const generation = loadGeneration;
+    const epoch = get().newConversationEpoch;
+    const ownsView = () =>
+      get().activeId === activeId &&
+      get().workspaceId === workspaceId &&
+      get().newConversationEpoch === epoch &&
+      sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current));
+    const ownsSource = () => generation === loadGeneration && ownsView();
+    const anchor = get().operationAnchor(messageId);
+    const result = await conversationApi.branch(scope, activeId, anchor);
+    if (
+      result.success !== true ||
+      result.source_id !== activeId ||
+      !result.id ||
+      typeof result.target_content !== 'string'
+    )
+      throw new Error('分支回执不属于原会话');
+    if (!ownsSource()) throw new Error('分支已创建，当前视图已变化；请从原会话列表打开');
     await get().init(workspaceId);
-    return { id: result.id, targetContent: result.target_content };
+    if (!ownsSource()) throw new Error('分支已创建，当前视图已变化；请从原会话列表打开');
+    const targetId = result.id;
+    const targetLoadGeneration = loadGeneration + 1;
+    const canSend = () =>
+      loadGeneration === targetLoadGeneration &&
+      get().activeId === targetId &&
+      get().workspaceId === workspaceId &&
+      get().newConversationEpoch === epoch &&
+      !useWorkspaceStore.getState().isLoading &&
+      sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current)) &&
+      conversationCanSend(get(), scope);
+    const opened = await get().loadConversation(targetId, ownsView, true);
+    if (!opened) throw new Error('分支已创建，上下文尚未恢复；原视图保留，请从会话列表重开');
+    return { id: targetId, targetContent: result.target_content, canSend };
   },
 
   forkCurrent: async (fork, canOpen = () => true) => {
@@ -907,13 +2498,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       generation === loadGeneration &&
       !useWorkspaceStore.getState().isLoading &&
       sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current));
-    const result = await conversationApi.branch(
-      workspaceId,
-      sourceId,
-      preparation.user_turn_index,
-      true,
-      fork
-    );
+    const result = await conversationApi.branch(scope, sourceId, preparation.anchor, true, fork);
     if (
       result.request_id !== preparation.request_id ||
       result.source_id !== sourceId ||
@@ -1166,6 +2751,9 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   deleteConversation: async (id: string) => {
     // P1-12: 此前 catch 吞错后仍执行本地删除 → 后端还在但前端已移除,
     // 刷新后数据"恢复"又"丢失", 体验混乱。改为 API 失败则不更新本地 + 报错。
+    const workspaceId = get().workspaceId;
+    const scope = productDataScope(useWorkspaceStore.getState().current);
+    const epoch = get().newConversationEpoch;
     const initialChildIds = new Set(
       get()
         .sideConversations.filter((entry) => entry.parent_conversation_id === id)
@@ -1175,17 +2763,26 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       conversationId === id || (conversationId != null && initialChildIds.has(conversationId));
     if (removesConversation(get().activeId) || removesConversation(loadingConversationId)) {
       loadGeneration += 1;
+      cancelNativeReads();
       loadingConversationId = null;
       set({ isLoading: false, loadingId: null });
     }
+    const generation = loadGeneration;
+    const ownsProjection = () =>
+      get().workspaceId === workspaceId &&
+      get().newConversationEpoch === epoch &&
+      generation === loadGeneration &&
+      !useWorkspaceStore.getState().isLoading &&
+      sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current));
     try {
-      const receipt = await conversationApi.delete(get().workspaceId, id);
+      const receipt = await conversationApi.delete(workspaceId, id);
+      if (!ownsProjection()) return;
       if (receipt.cleanup_pending) {
         useToastStore.getState().addToast('warning', '会话已删除，剩余本地清理将在下次启动时继续');
       }
     } catch (e) {
       console.error('Failed to delete conversation:', e);
-      useToastStore.getState().addToast('error', '删除会话失败，请重试');
+      if (ownsProjection()) useToastStore.getState().addToast('error', '删除会话失败，请重试');
       return;
     }
 
@@ -1219,6 +2816,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       useToolExecutionStore.getState().clear();
       useSubagentRunStore.getState().clear();
       bindSubagentRead(null, 'complete');
+      set({ history: initialHistoryReadState });
     }
   },
 
@@ -1242,6 +2840,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
 
   startNew: async () => {
     loadGeneration += 1;
+    cancelNativeReads();
     loadingConversationId = null;
     // The backend is the canonical transcript writer. Only refresh metadata for
     // an already-persisted conversation; a blank draft must not be materialized
@@ -1262,6 +2861,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       activeId: null,
       newConversationEpoch: state.newConversationEpoch + 1,
       isLoading: false,
+      history: initialHistoryReadState,
     }));
 
     if (pendingSave) {
@@ -1275,6 +2875,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
 
   clearCurrent: async () => {
     loadGeneration += 1;
+    cancelNativeReads();
     const generation = loadGeneration;
     const { workspaceId, activeId, newConversationEpoch } = get();
     loadingConversationId = null;
@@ -1301,13 +2902,34 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     useToolExecutionStore.getState().clear();
     useSubagentRunStore.getState().clear();
     bindSubagentRead(null, 'complete');
-    set({ activeId: null, isLoading: false });
+    set({ activeId: null, isLoading: false, history: initialHistoryReadState });
   },
 
   getGroupedConversations: () => {
     return groupByDate(get().conversations);
   },
 }));
+
+/** Presentation details may remain deferred; only the original context restore grants send readiness. */
+export function conversationCanSend(
+  state: Pick<ConversationState, 'activeId' | 'workspaceId' | 'history' | 'isLoading'>,
+  scope: ProductDataScope
+): boolean {
+  if (state.isLoading || state.workspaceId !== scope.workspaceId) return false;
+  const history = state.history;
+  if (
+    !state.activeId ||
+    history.pages === 0 ||
+    history.conversationId !== state.activeId ||
+    history.workspaceId !== state.workspaceId
+  )
+    return true;
+  return (
+    history.restore === 'ready' &&
+    (history.workspaceGeneration === undefined ||
+      history.workspaceGeneration === scope.workspaceGeneration)
+  );
+}
 
 /** 复用既有加载/新会话epoch，为异步只读呈现补件保留原view身份。 */
 export function captureConversationView(): () => boolean {

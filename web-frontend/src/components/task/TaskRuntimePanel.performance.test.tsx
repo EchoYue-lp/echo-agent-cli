@@ -1,23 +1,29 @@
 /// <reference types="node" />
 // @vitest-environment jsdom
 // Opt-in real-component observations. The input is exported by the Rust
-// TaskRevisionService harness, never an unvalidated oversized setState graph.
+// WorkArrangementStore harness, never an unvalidated oversized setState graph.
 import { createHash } from 'node:crypto';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { Profiler, type ProfilerOnRenderCallback } from 'react';
 import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { PlanRevision, TaskRun, TodoItem } from '../../generated';
+import type { TaskRun } from '../../generated';
+import type { WorkTodo } from '../../types/ordinaryWork';
 import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { useSubagentRunStore } from '../../stores/subagentRunStore';
-import { TaskRuntimePanel } from './TaskRuntimePanel';
+import { TaskRuntimePanel, taskTimestamp } from './TaskRuntimePanel';
 
-type Snapshot = { stage: string; run: TaskRun; plan: PlanRevision; todos: TodoItem[] };
+type Snapshot = { stage: string; run: TaskRun; todos: WorkTodo[] };
 type Fixture = {
+  schema_version: 2;
+  model: 'echo-ordinary-work-v1';
   qualification: string;
   objects: number;
-  graph_depth: number;
+  work_todos: number;
   snapshots: Snapshot[];
+  ordinary_invocation_history: number;
+  event_history_axis: string;
+  update_workload: { single_row: number; batch_rows: number; atomicity: string };
 };
 
 const fixturePath = process.env.EKO_PERF_GUI_FIXTURE;
@@ -37,28 +43,52 @@ function loadFixture(): Fixture {
     required('EKO_PERF_GUI_FIXTURE_SHA256')
   );
   const fixture = JSON.parse(bytes.toString('utf8')) as Fixture;
-  expect(fixture.qualification).toBe('commit_task_plan + TaskRevisionService.apply_patch');
+  expect(fixture.schema_version).toBe(2);
+  expect(fixture.model).toBe('echo-ordinary-work-v1');
+  expect(fixture.qualification).toBe('WorkArrangementStore.update + original SQLite row CAS');
+  expect(fixture).not.toHaveProperty('graph_depth');
+  expect(fixture.work_todos).toBe(fixture.objects);
+  expect(fixture.ordinary_invocation_history).toBe(0);
+  expect(fixture.event_history_axis).toBe('not varied');
+  expect(fixture.update_workload).toEqual({
+    single_row: 1,
+    batch_rows: fixture.objects,
+    atomicity: 'one original CAS per Todo',
+  });
   expect([1, 10, 50, 100]).toContain(fixture.objects);
-  expect(fixture.graph_depth).toBe(1);
   expect(fixture.snapshots.map((snapshot) => snapshot.stage)).toEqual([
     'initial',
     'single-row',
     'batch',
     'run-state',
   ]);
+  const original = fixture.snapshots.at(0);
+  if (!original) throw new Error('original persisted work snapshot is absent');
   for (const [index, snapshot] of fixture.snapshots.entries()) {
-    expect(snapshot.plan.revision).toBe(Math.min(index + 1, 3));
-    expect(snapshot.plan.run_id).toBe(snapshot.run.run_id);
-    expect(snapshot.plan.goal_sha256).toBe(snapshot.run.goal_sha256);
-    expect(snapshot.plan.goal_revision).toBe(snapshot.run.goal_revision);
-    expect(snapshot.plan.tasks.length).toBe(fixture.objects);
+    expect(snapshot).not.toHaveProperty('plan');
+    expect(snapshot.run).not.toHaveProperty('plan_id');
+    expect(snapshot.run.run_id).toBe(original.run.run_id);
+    expect(snapshot.run.goal_revision).toBe(original.run.goal_revision);
+    expect(snapshot.run.goal_sha256).toBe(original.run.goal_sha256);
     expect(snapshot.run.status).toBe(index === 3 ? 'running' : 'paused');
     expect(snapshot.todos.length).toBe(fixture.objects);
-    expect(new Set(snapshot.plan.tasks.map((task) => task.id)).size).toBe(fixture.objects);
-    for (const task of snapshot.plan.tasks) {
-      const todo = snapshot.todos.find((candidate) => candidate.task_id === task.id);
-      expect(todo?.title).toBe(task.title);
-      expect(todo?.run_id).toBe(snapshot.run.run_id);
+    expect(new Set(snapshot.todos.map((todo) => todo.todo_id)).size).toBe(fixture.objects);
+    for (const [position, todo] of snapshot.todos.entries()) {
+      expect(todo).not.toHaveProperty('task_id');
+      expect(todo).not.toHaveProperty('owner_agent');
+      const seeded = original.todos.at(position);
+      if (!seeded) throw new Error('original work row is absent');
+      expect(todo.todo_id).toBe(seeded.todo_id);
+      expect(todo.owner).toEqual(seeded.owner);
+      expect(todo.owner.database_id).not.toBe('');
+      expect(todo.owner.scope_generation).toBe(todo.owner.product_data_generation);
+      expect(todo.owner.owner_conversation_id).toBe(snapshot.run.conversation_id);
+      const expectedRevision =
+        index === 0 ? '1' : index === 1 ? (position === 0 ? '2' : '1') : position === 0 ? '3' : '2';
+      expect(todo.revision).toBe(expectedRevision);
+      expect(todo.owner.owner_run_id).toBe(snapshot.run.run_id);
+      expect(todo.owner.scope_id).toBe(snapshot.run.workspace_id);
+      expect(todo.revision).toMatch(/^[1-9]\d*$/);
     }
   }
   return fixture;
@@ -67,14 +97,13 @@ function loadFixture(): Fixture {
 function publish(snapshot: Snapshot): void {
   useTaskRuntimeStore.setState({
     activeRun: snapshot.run,
-    plan: snapshot.plan,
     todos: snapshot.todos,
     artifacts: [],
     events: [],
     recoveryBlockers: [],
     continuation: null,
     backgroundCells: [],
-    completionGate: null,
+    pendingToolDetailKeys: [],
     error: null,
   });
 }
@@ -99,7 +128,7 @@ afterEach(() => {
 
 describe.runIf(Boolean(fixturePath))('TaskRuntimePanel qualified performance observations', () => {
   for (const operation of ['mount', 'single-row', 'batch', 'run-state'] as const) {
-    it(`records ${operation} of a Rust-accepted graph with matching DOM`, () => {
+    it(`records ${operation} of a Rust-persisted ordinary work with matching DOM`, () => {
       const fixture = loadFixture();
       const initial = fixture.snapshots.find(
         (snapshot) =>
@@ -138,10 +167,16 @@ describe.runIf(Boolean(fixturePath))('TaskRuntimePanel qualified performance obs
         if (!rendered) throw new Error('rendered snapshot missing');
         expect(screen.getByText(rendered.run.goal)).toBeTruthy();
         expect(
-          screen.getByText(rendered.run.status === 'running' ? '执行中' : '已暂停')
+          screen.getByText(
+            `${rendered.run.status === 'running' ? '执行中' : '已暂停'} · 更新于 ${taskTimestamp(rendered.run.updated_at)}`
+          )
         ).toBeTruthy();
         for (const todo of rendered.todos) {
-          expect(screen.getByTitle(todo.title)).toBeTruthy();
+          expect(
+            screen.getByText(
+              `${{ pending: '待处理', in_progress: '进行中', completed: '已勾选完成' }[todo.status]} · ${todo.content}`
+            )
+          ).toBeTruthy();
         }
         expect(commits.length).toBeGreaterThan(0);
         appendFileSync(
@@ -163,7 +198,7 @@ describe.runIf(Boolean(fixturePath))('TaskRuntimePanel qualified performance obs
             correctness: {
               ok: true,
               tasks: fixture.objects,
-              plan_revision: rendered.plan.revision,
+              ordinary_work_revisions: rendered.todos.map((todo) => todo.revision),
             },
             clock: 'performance.now; milliseconds converted to ns, not ns precision',
             viewport: { width: 1400, height: 900 },

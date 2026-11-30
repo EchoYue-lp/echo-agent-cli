@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
+import { toolDisplayFixture } from '../../testing/toolDisplayFixture';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { ToolExecution, ToolExecutionDetailManifest } from '../../types/api';
+import type { ToolExecution, ToolExecutionCanonicalManifest } from '../../types/api';
 const mocks = vi.hoisted(() => ({ detail: vi.fn(), open: vi.fn() }));
 vi.mock('../../api/endpoints', async (original) => ({
   ...(await original<typeof import('../../api/endpoints')>()),
@@ -12,6 +13,8 @@ import { ToolExecutionGroup } from './ToolExecutionGroup';
 import { useToolExecutionStore } from '../../stores/toolExecutionStore';
 const tool: ToolExecution = {
   id: 'original-tool',
+  database_id: 'original-tool-db',
+  workspace_generation: 'original-generation',
   call_id: 'call',
   workspace_id: 'w',
   conversation_id: 'source',
@@ -29,7 +32,7 @@ const target = {
   conversation_id: 'target-chat',
   workspace_generation: 'generation-1',
 };
-function manifest(): ToolExecutionDetailManifest {
+function canonicalManifest(): ToolExecutionCanonicalManifest {
   return {
     id: tool.id,
     status: 'succeeded',
@@ -56,6 +59,9 @@ function manifest(): ToolExecutionDetailManifest {
     },
   };
 }
+function manifest() {
+  return toolDisplayFixture(canonicalManifest());
+}
 beforeEach(() => {
   mocks.detail.mockReset();
   mocks.open.mockReset().mockResolvedValue(undefined);
@@ -72,7 +78,15 @@ it('shows the exact typed send result outside collapsed tool details and only na
   expect(link.closest('[data-activity-kind]')?.getAttribute('data-activity-kind')).toBe('message');
   expect(screen.getByText('persisted')).toBeDefined();
   expect(mocks.open).not.toHaveBeenCalled();
-  expect(mocks.detail).toHaveBeenCalledExactlyOnceWith('w', 'original-detail');
+  expect(mocks.detail).toHaveBeenCalledExactlyOnceWith(
+    {
+      workspaceId: 'w',
+      workspaceGeneration: 'original-generation',
+      databaseId: 'original-tool-db',
+      conversationId: 'source',
+    },
+    'original-detail'
+  );
   fireEvent.click(link);
   expect(mocks.open).toHaveBeenCalledExactlyOnceWith(target);
   expect(screen.queryByText('已读')).toBeNull();
@@ -97,7 +111,15 @@ it('resolves a cold transcript call to its distinct exact detail identity before
   const link = await screen.findByRole('button', {
     name: /发送消息.*已发送消息到会话 · target-chat/,
   });
-  expect(mocks.detail).toHaveBeenCalledExactlyOnceWith('w', 'original-detail');
+  expect(mocks.detail).toHaveBeenCalledExactlyOnceWith(
+    {
+      workspaceId: 'w',
+      workspaceGeneration: 'original-generation',
+      databaseId: 'original-tool-db',
+      conversationId: 'source',
+    },
+    'original-detail'
+  );
   fireEvent.click(link);
   expect(mocks.open).toHaveBeenCalledExactlyOnceWith(target);
 });
@@ -124,8 +146,8 @@ it('does not attach another owner detail to the same cold transcript call', asyn
 });
 it('does not treat JSON-shaped output as a typed receipt or invent a clickable target', async () => {
   const detail = manifest();
-  detail.result!.output = JSON.stringify(detail.result!.data);
-  detail.result!.data = null;
+  Object.assign(detail.result!, { output: detail.result!.data_json });
+  detail.result!.data_json = null;
   mocks.detail.mockResolvedValue(detail);
   render(<ToolExecutionGroup toolIds={[tool.id]} />);
   await waitFor(() => expect(mocks.detail).toHaveBeenCalledOnce());
@@ -134,14 +156,14 @@ it('does not treat JSON-shaped output as a typed receipt or invent a clickable t
 });
 it('keeps a terminal delivery failure reason and original tool details available', async () => {
   const detail = manifest();
-  detail.result!.data = {
-    ...(detail.result!.data as Record<string, unknown>),
+  detail.result!.data_json = JSON.stringify({
+    ...JSON.parse(detail.result!.data_json!),
     status: 'completed',
     phase: 'completed',
     outcome: 'failed',
     duplicate: true,
     detail: '原目标执行失败，原投递没有重放',
-  };
+  });
   mocks.detail.mockResolvedValue(detail);
   render(<ToolExecutionGroup toolIds={[tool.id]} />);
   await screen.findByRole('button', { name: /发送消息.*消息投递失败 · target-chat/ });
@@ -151,7 +173,7 @@ it('keeps a terminal delivery failure reason and original tool details available
   expect(mocks.open).not.toHaveBeenCalled();
 });
 it('rejects a late detail response after the original binding changes', async () => {
-  let resolve: (detail: ToolExecutionDetailManifest) => void = () => undefined;
+  let resolve: (detail: ReturnType<typeof manifest>) => void = () => undefined;
   mocks.detail
     .mockReturnValueOnce(
       new Promise((done) => {

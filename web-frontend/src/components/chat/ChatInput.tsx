@@ -21,7 +21,7 @@ import { workspaceLocationLabel, workspaceIsRemote } from '../../lib/workspacePr
 import { useWorkspaceViewStore } from '../../stores/workspaceViewStore';
 import { permissionsApi, providerApi } from '../../api/endpoints';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
-import { useConversationStore } from '../../stores/conversationStore';
+import { conversationCanSend, useConversationStore } from '../../stores/conversationStore';
 import { productDataScope } from '../../lib/productDataScope';
 import type { ChatSendSubmission } from '../../hooks/useTauriChat';
 import type { ConversationInputReceipt } from '../../generated';
@@ -41,6 +41,7 @@ import {
   filterCommands,
   groupByCategory,
   parseGuiSlashCommand,
+  retiredGuiSlashCommandMessage,
   type SlashCommand,
 } from '../../lib/slashCommands';
 import { CHAT_GUTTER } from '../../lib/layoutMetrics';
@@ -771,13 +772,29 @@ export function ChatInput({
 
   // ── Send ──
 
-  const historyLoading = useConversationStore((state) => state.isLoading);
+  const workspaceTransitioning = useWorkspaceStore((state) => state.isLoading);
+  const sendReady = useConversationStore((state) =>
+    conversationCanSend(state, {
+      workspaceId: selectedWorkspaceId,
+      workspaceGeneration: selectedWorkspaceGeneration,
+    })
+  );
   const handleSend = async () => {
-    if (useConversationStore.getState().isLoading) return;
+    const scope = productDataScope(useWorkspaceStore.getState().current);
+    if (
+      useWorkspaceStore.getState().isLoading ||
+      !conversationCanSend(useConversationStore.getState(), scope)
+    )
+      return;
     const draftText = textRef.current;
     const trimmed = draftText.trim();
     const files = filesRef.current;
     if (!trimmed && files.length === 0) return;
+    const retired = retiredGuiSlashCommandMessage(trimmed);
+    if (retired) {
+      useToastStore.getState().addToast('error', retired);
+      return;
+    }
     const target = readDraftTarget();
     const previous = submissionRef.current;
     // A first send can acquire its canonical conversation before Started comes
@@ -1163,13 +1180,24 @@ export function ChatInput({
               <button
                 onClick={handleSend}
                 disabled={
-                  historyLoading ||
+                  workspaceTransitioning ||
+                  !sendReady ||
                   !hasContent ||
-                  (!displayModel && !(pendingFiles.length === 0 && parseGuiSlashCommand(text))) ||
+                  (!displayModel &&
+                    !retiredGuiSlashCommandMessage(text) &&
+                    !(pendingFiles.length === 0 && parseGuiSlashCommand(text))) ||
                   currentSubmissionPending
                 }
-                aria-label={displayModel || parseGuiSlashCommand(text) ? '发送' : '请先配置模型'}
-                title={displayModel || parseGuiSlashCommand(text) ? '发送' : '请先配置模型'}
+                aria-label={
+                  displayModel || parseGuiSlashCommand(text) || retiredGuiSlashCommandMessage(text)
+                    ? '发送'
+                    : '请先配置模型'
+                }
+                title={
+                  displayModel || parseGuiSlashCommand(text) || retiredGuiSlashCommandMessage(text)
+                    ? '发送'
+                    : '请先配置模型'
+                }
                 className="absolute bottom-3 right-4 flex h-8 w-8 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--text-on-accent)] transition-all hover:shadow-[var(--shadow-glow)] disabled:opacity-20 disabled:hover:shadow-none"
               >
                 <ArrowUp size={16} strokeWidth={2.5} />

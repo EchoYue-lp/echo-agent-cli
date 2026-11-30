@@ -8,7 +8,7 @@ function completedRun(overrides: Partial<SubagentRunState> = {}): SubagentRunSta
   return {
     subagentRunId: 'task-1:1',
     runId: 'run-1',
-    taskId: 'task-1',
+
     agent: 'explorer',
     status: 'completed',
     startedAt: 1,

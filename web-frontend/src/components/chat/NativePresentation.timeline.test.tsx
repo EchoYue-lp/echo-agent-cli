@@ -97,8 +97,8 @@ function child(parent = 'parent'): ExecEvent {
     conversation_id: 'conversation',
     run_id: 'run',
     scope: 'subagent',
-    task_id: 'task',
-    subagent_run_id: 'child',
+
+    execution_id: 'child',
     event: 'started',
     agent: '原子代理',
     payload: { message_id: 'turn', task: '检查原序' },
@@ -117,9 +117,6 @@ function child(parent = 'parent'): ExecEvent {
       agent_name: '原子代理',
       parent_execution_id: parent,
       agent_path: null,
-      task_id: 'task',
-      attempt: 1,
-      plan_revision: 1,
     },
   };
 }

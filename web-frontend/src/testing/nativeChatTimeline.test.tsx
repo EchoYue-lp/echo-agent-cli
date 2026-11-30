@@ -339,7 +339,9 @@ describe('现有native probe的真实聊天组件producer', () => {
       !publication.message.final_answer_source
     )
       throw new Error('控制缺失');
-    publication.message.final_answer_source.sequence += 1;
+    publication.message.final_answer_source.sequence = (
+      BigInt(publication.message.final_answer_source.sequence) + 1n
+    ).toString();
     const api = await createTimelineMeasurement(read(f), identity, testOptions);
     await api.prepare('run-state', 'measurement', 0);
     await expect(api.execute()).rejects.toThrow('publication');

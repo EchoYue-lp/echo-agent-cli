@@ -37,10 +37,8 @@ describe('tool action mapping', () => {
     ['read_file', '读取文件', 'read'],
     ['grep', '搜索内容', 'search'],
     ['web_search', '搜索网页', 'search'],
-    ['task_create', '创建任务', 'task'],
-    ['task_update', '更新任务', 'task'],
-    ['task_list', '读取任务', 'task'],
-    ['task_execute', '执行任务', 'task'],
+    ['todo_update', '更新工作安排', 'tool'],
+    ['todo_list', '读取工作安排', 'read'],
     ['agent_tool', '派发子智能体', 'subagent'],
     ['agent_wait', '等待结果', 'wait'],
     ['agent_message', '发送消息', 'message'],
@@ -57,9 +55,16 @@ describe('tool action mapping', () => {
     expect(toolActivityKind('mcp__custom__lookup')).toBe('tool');
   });
 
-  it('never turns a task read into a task update', () => {
-    expect(toolActionLabel('task_list')).not.toBe(toolActionLabel('task_update'));
+  it('keeps ordinary work-list reads distinct from updates', () => {
+    expect(toolActionLabel('todo_list')).not.toBe(toolActionLabel('todo_update'));
   });
+  it.each(['task_create', 'task_update', 'task_list', 'task_execute'])(
+    'does not give the retired graph tool %s a product action label',
+    (name) => {
+      expect(toolActionLabel(name)).toBe(name);
+      expect(toolActivityKind(name)).toBe('tool');
+    }
+  );
 });
 
 describe('formatToolSummary', () => {

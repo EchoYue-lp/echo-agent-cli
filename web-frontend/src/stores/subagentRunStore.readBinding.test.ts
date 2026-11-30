@@ -111,8 +111,8 @@ describe('子智能体读取绑定', () => {
         conversation_id: 'conv-1',
         run_id: 'run-1',
         scope: 'subagent',
-        task_id: null,
-        subagent_run_id: 'child-1',
+
+        execution_id: 'child-1',
         event: 'subagent_stream_gap',
         agent: 'explorer',
         payload: { stream_id: 'framework-stream', requested_after: 0, available_from: 10 },

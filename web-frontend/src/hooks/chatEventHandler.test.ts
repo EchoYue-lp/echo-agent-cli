@@ -1,6 +1,6 @@
 import type { AgentEvent, ChatEventEnvelope, HitlRequestIdentity } from '../types/api';
 import fixtureText from '../fixtures/chat-event-envelope-v4.json?raw';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TaskRun } from '../generated';
 import { useChatStore } from '../stores/chatStore';
 import { useTaskRuntimeStore } from '../stores/taskRuntimeStore';
@@ -471,13 +471,14 @@ describe('chat and TaskRuntime lifecycle separation', () => {
     expect(useChatStore.getState().isStreaming).toBe(false);
   });
 
-  it('queues concurrent HITL requests and removes only the exact request id', () => {
+  it('requests current reconciliation for concurrent deliveries and keeps accepted-body FIFO ownership', () => {
     const context = {
       assistantIdRef: { current: null as string | null },
       currentMessageKeyRef: { current: 'turn' as string | null },
       currentMessageIdRef: { current: 'message' as string | null },
       isCancelledRef: { current: false },
       currentThinkingIdRef: { current: null as string | null },
+      onHitlCurrentChanged: vi.fn(),
     };
 
     handleChatEvent(
@@ -512,6 +513,21 @@ describe('chat and TaskRuntime lifecycle separation', () => {
       context
     );
 
+    expect(useChatStore.getState().pendingHitlRequests).toEqual([]);
+    expect(context.onHitlCurrentChanged).toHaveBeenCalledTimes(3);
+    useChatStore.getState().enqueueHitlRequest({
+      kind: 'approval',
+      requestId: 'approval-1',
+      identity: hitlIdentity('approval-1', 'approval'),
+      toolName: 'write_file',
+      args: { path: 'first.txt' },
+    });
+    useChatStore.getState().enqueueHitlRequest({
+      kind: 'input',
+      requestId: 'input-2',
+      identity: hitlIdentity('input-2', 'input'),
+      prompt: 'Describe the second change',
+    });
     expect(useChatStore.getState().pendingHitlRequests).toEqual([
       expect.objectContaining({ kind: 'approval', requestId: 'approval-1' }),
       expect.objectContaining({ kind: 'input', requestId: 'input-2' }),

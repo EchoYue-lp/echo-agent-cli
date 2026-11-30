@@ -15,7 +15,8 @@ const mocks = vi.hoisted(() => {
   });
   return { prepare: vi.fn(), fork: vi.fn(), auth: vi.fn() };
 });
-vi.mock('../../api/endpoints', () => ({
+vi.mock('../../api/endpoints', async (original) => ({
+  ...(await original<typeof import('../../api/endpoints')>()),
   conversationApi: { prepareFork: mocks.prepare },
   sessionApi: {},
   toolExecutionApi: {},
@@ -57,7 +58,11 @@ const source: ReplyForkSource = {
   conversationId: 'source-conversation',
   conversationEpoch: 3,
   navigationEpoch: 4,
-  userTurnIndex: 2,
+  anchor: {
+    kind: 'history',
+    history_message_id: '9007199254740993',
+    snapshot_id: 'original-snapshot',
+  },
   requestId: 'stable-request-id',
 };
 const preparation: ConversationForkPreparation = {
@@ -65,7 +70,11 @@ const preparation: ConversationForkPreparation = {
   workspace_id: 'global',
   workspace_generation: 'global',
   source_id: source.conversationId,
-  user_turn_index: 2,
+  anchor: {
+    kind: 'history',
+    history_message_id: '9007199254740993',
+    snapshot_id: 'original-snapshot',
+  },
   prefix_sha256: 'canonical-prefix',
   message_count: 8,
   worktree: {
@@ -192,7 +201,7 @@ describe('回复分叉目的地', () => {
     expect(mocks.prepare).toHaveBeenCalledWith(
       source.scope,
       source.conversationId,
-      2,
+      source.anchor,
       source.requestId
     );
     expect(mocks.fork.mock.calls.at(0)?.at(0)).toEqual({

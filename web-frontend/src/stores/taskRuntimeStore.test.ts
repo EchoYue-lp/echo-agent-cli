@@ -7,18 +7,14 @@ const mocks = vi.hoisted(() => ({
   updateGoal: vi.fn(),
   configureContinuation: vi.fn(),
   resumeRun: vi.fn(),
-  retryBlockedTask: vi.fn(),
-  resolveRecoveryTask: vi.fn(),
-  updateTasks: vi.fn(),
   latestRunForConversation: vi.fn(),
-  getPlan: vi.fn(),
-  listTodos: vi.fn(),
+  listWorkTodos: vi.fn(),
+  listAgentInvocations: vi.fn(),
   listArtifacts: vi.fn(),
   listRecoveryBlockers: vi.fn(),
   getContinuation: vi.fn(),
   listBackgroundCells: vi.fn(),
-  getCompletionGate: vi.fn(),
-  skipGoalRequirement: vi.fn(),
+  resolveRecoveryExecution: vi.fn(),
   getRun: vi.fn(),
   listEvents: vi.fn(),
   listToolExecutions: vi.fn(),
@@ -29,13 +25,133 @@ vi.mock('../api/endpoints', () => ({
   toolExecutionApi: { list: mocks.listToolExecutions },
 }));
 
-import type { PlanRevision, RunContinuationState, TaskRun, RuntimeTaskEvent } from '../generated';
+import type { RunContinuationState, TaskRun, RuntimeTaskEvent } from '../generated';
+import type { AgentInvocation, WorkTodoPage } from '../types/ordinaryWork';
 import type { ProductDataScope, TaskEventPage, TaskRunPage } from '../api/endpoints';
-import { subagentRunStoreKey, useSubagentRunStore } from './subagentRunStore';
+import { useSubagentRunStore } from './subagentRunStore';
 import { useTaskRuntimeStore, taskRuntimePresentation } from './taskRuntimeStore';
 import { useToolExecutionStore } from './toolExecutionStore';
+import { useChatPreviewStore } from './chatPreviewStore';
+import { useConversationStore } from './conversationStore';
+import { useWorkspaceStore } from './workspaceStore';
 
 const originalRefresh = useTaskRuntimeStore.getState().refresh;
+
+describe('real continuation receipt preview admission', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useChatPreviewStore.setState(useChatPreviewStore.getInitialState(), true);
+    useTaskRuntimeStore.getState().reset();
+    useWorkspaceStore.setState({ current: null, isLoading: false });
+    useConversationStore.setState({
+      workspaceId: 'global',
+      activeId: 'conversation-1',
+      newConversationEpoch: 0,
+    });
+    useTaskRuntimeStore.setState({
+      activeRun: { ...run('paused'), workspace_id: 'global' },
+      taskScope: { workspaceId: 'global', workspaceGeneration: 'global' },
+      refresh: vi.fn().mockResolvedValue(undefined),
+    });
+  });
+  afterEach(() => {
+    useTaskRuntimeStore.setState({ refresh: originalRefresh });
+    useChatPreviewStore.getState().close();
+    useConversationStore.setState({ activeId: null });
+  });
+
+  it('arms only after the actual foreground continuation receipt, using its original new turn identity', async () => {
+    const accepted = deferred<{ kind: 'continuation_resumed'; run_id: string; turn_id: string }>();
+    mocks.resumeRun.mockReturnValue(accepted.promise);
+    const action = useTaskRuntimeStore.getState().resumeTaskRun();
+    expect(useChatPreviewStore.getState().owner).toBeNull();
+    accepted.resolve({
+      kind: 'continuation_resumed',
+      run_id: 'run-1',
+      turn_id: 'actual-resumed-turn',
+    });
+    await action;
+    expect(useChatPreviewStore.getState().owner).toEqual({
+      workspace_id: 'global',
+      workspace_generation: 'global',
+      conversation_id: 'conversation-1',
+      turn_id: 'actual-resumed-turn',
+      message_id: 'actual-resumed-turn',
+    });
+    expect(useChatPreviewStore.getState().observation).toBeNull();
+    expect(useTaskRuntimeStore.getState().activeRun?.status).toBe('paused');
+  });
+
+  it('does not arm for a planned resume without an original foreground turn', async () => {
+    mocks.resumeRun.mockResolvedValue({ kind: 'resumed', run_id: 'run-1', turn_id: null });
+    await useTaskRuntimeStore.getState().resumeTaskRun();
+    expect(useChatPreviewStore.getState().owner).toBeNull();
+  });
+
+  it.each(['close', 'cancel'] as const)(
+    'does not reopen preview from a late continuation receipt after %s in the same view',
+    async (transition) => {
+      const accepted = deferred<{
+        kind: 'continuation_resumed';
+        run_id: string;
+        turn_id: string;
+      }>();
+      mocks.resumeRun.mockReturnValue(accepted.promise);
+      mocks.cancelRun.mockResolvedValue({ success: true, run_id: 'run-1' });
+      const originalEpoch = useChatPreviewStore.getState().activation;
+      const action = useTaskRuntimeStore.getState().resumeTaskRun();
+      expect(mocks.resumeRun).toHaveBeenCalledWith('global', 'run-1', 'global');
+      if (transition === 'cancel') await useTaskRuntimeStore.getState().cancel('run-1');
+      else useChatPreviewStore.getState().close();
+      expect(useChatPreviewStore.getState().activation).toBeGreaterThan(originalEpoch);
+      const receipt = {
+        kind: 'continuation_resumed' as const,
+        run_id: 'run-1',
+        turn_id: 'late-same-view-turn',
+      };
+      accepted.resolve(receipt);
+      expect(await action).toEqual(receipt);
+      expect(useChatPreviewStore.getState().owner).toBeNull();
+      expect(useChatPreviewStore.getState().closed).toBe(true);
+      expect(useTaskRuntimeStore.getState().activeRun?.status).toBe('paused');
+    }
+  );
+
+  it('rejects a late same-ID receipt after leaving and revisiting the original view', async () => {
+    const accepted = deferred<{ kind: 'continuation_resumed'; run_id: string; turn_id: string }>();
+    mocks.resumeRun.mockReturnValue(accepted.promise);
+    const action = useTaskRuntimeStore.getState().resumeTaskRun();
+    useConversationStore.setState({ activeId: 'other-conversation' });
+    useConversationStore.setState({ activeId: 'conversation-1', newConversationEpoch: 1 });
+    accepted.resolve({ kind: 'continuation_resumed', run_id: 'run-1', turn_id: 'late-turn' });
+    await action;
+    expect(useChatPreviewStore.getState().owner).toBeNull();
+  });
+
+  it('records an interrupted-run follow-up without changing the old run or arming its preview', async () => {
+    const interrupted = { ...run('interrupted'), workspace_id: 'global' };
+    useTaskRuntimeStore.setState({ activeRun: interrupted });
+    const receipt = {
+      kind: 'followup_queued' as const,
+      previous_run_id: interrupted.run_id,
+      delivery: {
+        message_id: 'accepted-followup',
+        target: { workspace_id: 'global', conversation_id: 'conversation-1' },
+        phase: 'mailbox_accepted' as const,
+        outcome: null,
+        drained: false,
+        reason: null,
+        persisted_at: '2026-11-17T10:00:00Z',
+        duplicate: false,
+        durability: { status: 'confirmed' as const },
+      },
+    };
+    mocks.resumeRun.mockResolvedValueOnce(receipt);
+    await expect(useTaskRuntimeStore.getState().resumeTaskRun()).resolves.toEqual(receipt);
+    expect(useTaskRuntimeStore.getState().activeRun).toEqual(interrupted);
+    expect(useChatPreviewStore.getState().owner).toBeNull();
+  });
+});
 
 function run(status: TaskRun['status']): TaskRun {
   return {
@@ -49,7 +165,7 @@ function run(status: TaskRun['status']): TaskRun {
     goal: 'analyze project',
     goal_revision: 1,
     goal_sha256: 'goal-sha256',
-    plan_id: 'plan-1',
+
     route: 'formal_plan',
     attended_mode: 'attended',
     created_at: '2026-07-24T00:00:00Z',
@@ -68,19 +184,71 @@ function deferred<T>() {
 }
 
 function eventPage(events: RuntimeTaskEvent[] = [], after = '0', hasMore = false): TaskEventPage {
-  return { events, next_after_sequence: events.at(-1)?.seq ?? after, has_more: hasMore };
+  return {
+    tool_database_id: 'test-tool-db',
+    tool_product_data_generation: 'product-generation-1',
+    events,
+    next_after_sequence: events.at(-1)?.seq ?? after,
+    has_more: hasMore,
+  };
 }
 
 function note(seq: string, runId = 'run-1'): RuntimeTaskEvent {
   return {
     seq,
     run_id: runId,
-    task_id: null,
+
     step_id: null,
     event_type: 'note',
     payload: { message: `记录 ${seq} 中文 🧭` },
     timestamp: '2026-07-30T01:00:00Z',
   };
+}
+
+function childInvocation(): AgentInvocation {
+  return {
+    owner: {
+      database_id: 'test-tool-db',
+      product_data_generation: 'product-generation-1',
+      scope_generation: 'product-generation-1',
+      scope_id: 'workspace-1',
+      owner_run_id: 'run-1',
+      owner_conversation_id: 'conversation-1',
+    },
+    revision: '1',
+    execution_id: 'run-1:task-1:1:1',
+    session_id: 'stable-child-session',
+    agent_id: 'reader',
+    agent_role: 'explorer',
+    conversation_id: 'child-conversation-1',
+    parent_run_id: 'run-1',
+    parent_execution_id: null,
+    turn_id: 'child-turn-1',
+    status: 'settled',
+    outcome: 'completed',
+    result: null,
+  };
+}
+
+// Mirrors the flattened Rust AgentInvocation JSON. The stable session owner is
+// intentionally distinct from this call's parent; this is no producer capture.
+function continuedChildInvocation(): AgentInvocation {
+  return JSON.parse(`{
+    "owner": {
+      "database_id": "test-tool-db",
+      "product_data_generation": "product-generation-1",
+      "scope_id": "workspace-1",
+      "scope_generation": "product-generation-1",
+      "owner_run_id": "first-parent",
+      "owner_conversation_id": "first-parent-conversation"
+    },
+    "revision": "3", "producer_epoch": "original-producer",
+    "execution_id": "continued-execution", "session_id": "stable-child-session",
+    "agent_id": "reader", "agent_role": "explorer",
+    "conversation_id": "stable-child-conversation", "parent_run_id": "later-parent",
+    "parent_execution_id": null, "turn_id": "continued-child-turn",
+    "status": "settled", "outcome": "failed", "result": null
+  }`) as AgentInvocation;
 }
 
 describe('taskRuntimeStore recovery controls', () => {
@@ -101,22 +269,6 @@ describe('taskRuntimeStore recovery controls', () => {
       time_budget_seconds: null,
     });
     mocks.resumeRun.mockResolvedValue({ kind: 'resumed', run_id: 'run-1' });
-    mocks.retryBlockedTask.mockResolvedValue({
-      kind: 'recovery_retry_recorded',
-      run_id: 'run-1',
-      task_id: 'task-1',
-      next_attempt: 2,
-    });
-    mocks.resolveRecoveryTask.mockResolvedValue(undefined);
-    mocks.skipGoalRequirement.mockResolvedValue({
-      run_id: 'run-1',
-      goal_revision: 1,
-      plan_revision: 1,
-      ready: true,
-      requirements: [],
-      blockers: [],
-    });
-    mocks.updateTasks.mockResolvedValue({ run_id: 'run-1', revision: 4 });
     useTaskRuntimeStore.getState().reset();
     useTaskRuntimeStore.setState({
       activeRun: run('paused'),
@@ -202,98 +354,96 @@ describe('taskRuntimeStore recovery controls', () => {
     expect(refresh).not.toHaveBeenCalled();
   });
 
-  it('routes recovery retry through the supervised retry facade', async () => {
-    await useTaskRuntimeStore.getState().retryBlockedTask('task-1');
-
-    expect(mocks.retryBlockedTask).toHaveBeenCalledWith(
-      'workspace-1',
-      'run-1',
-      'task-1',
-      'generation-1'
-    );
-    expect(mocks.resolveRecoveryTask).not.toHaveBeenCalled();
-    expect(refresh).toHaveBeenCalledWith('workspace-1', 'run-1');
-  });
-
-  it('keeps skip as an explicit recovery decision', async () => {
-    await useTaskRuntimeStore.getState().resolveRecoveryTask('task-1', 'skip');
-
-    expect(mocks.resolveRecoveryTask).toHaveBeenCalledWith(
-      'workspace-1',
-      'run-1',
-      'task-1',
-      'skip',
-      'generation-1'
-    );
-    expect(refresh).toHaveBeenCalledWith('workspace-1', 'run-1');
-  });
-
-  it('binds a requirement skip to the current Goal revision and refreshes the gate', async () => {
+  it('resolves only the original execution barrier with a checked reason and captured scope, without replay or resume', async () => {
     useTaskRuntimeStore.setState({
-      activeRun: run('paused'),
+      recoveryBlockers: [
+        {
+          run_id: 'run-1',
+          execution_id: 'original-execution',
+          call_id: 'original-call',
+          tool_name: 'shell',
+          reason: 'unknown effect',
+        },
+      ],
     });
+    mocks.resolveRecoveryExecution.mockResolvedValue(undefined);
+    const beforeRun = useTaskRuntimeStore.getState().activeRun;
+    expect(
+      await useTaskRuntimeStore
+        .getState()
+        .resolveRecoveryExecution(
+          'original-execution',
+          'original-call',
+          ' 已人工核对原外部效果 ',
+          'run-1'
+        )
+    ).toBe(true);
+    expect(mocks.resolveRecoveryExecution).toHaveBeenCalledExactlyOnceWith(
+      'workspace-1',
+      'generation-1',
+      'run-1',
+      'original-execution',
+      'original-call',
+      '已人工核对原外部效果'
+    );
+    expect(refresh).toHaveBeenCalledWith('workspace-1', 'run-1');
+    expect(mocks.resumeRun).not.toHaveBeenCalled();
+    expect(useTaskRuntimeStore.getState().activeRun).toBe(beforeRun);
+  });
 
-    await useTaskRuntimeStore
+  it('requires a checked reason and the original blocker before invoking recovery resolution', async () => {
+    useTaskRuntimeStore.setState({
+      recoveryBlockers: [
+        {
+          run_id: 'run-1',
+          execution_id: 'original-execution',
+          call_id: 'original-call',
+          tool_name: 'shell',
+          reason: 'unknown effect',
+        },
+      ],
+    });
+    await expect(
+      useTaskRuntimeStore
+        .getState()
+        .resolveRecoveryExecution('original-execution', 'original-call', '  ', 'run-1')
+    ).rejects.toThrow('人工检查说明');
+    await expect(
+      useTaskRuntimeStore
+        .getState()
+        .resolveRecoveryExecution('another-execution', 'original-call', '已检查', 'run-1')
+    ).rejects.toThrow('阻塞已变化');
+    expect(mocks.resolveRecoveryExecution).not.toHaveBeenCalled();
+    expect(mocks.resumeRun).not.toHaveBeenCalled();
+  });
+
+  it('keeps a late recovery resolution receipt out of a replacement same-ID host scope', async () => {
+    useTaskRuntimeStore.setState({
+      recoveryBlockers: [
+        {
+          run_id: 'run-1',
+          execution_id: 'original-execution',
+          call_id: 'original-call',
+          tool_name: 'shell',
+          reason: 'unknown effect',
+        },
+      ],
+    });
+    const receipt = deferred<void>();
+    mocks.resolveRecoveryExecution.mockReturnValueOnce(receipt.promise);
+    const resolving = useTaskRuntimeStore
       .getState()
-      .skipGoalRequirement('req:manual-review', '用户确认该项不适用');
-
-    expect(mocks.skipGoalRequirement).toHaveBeenCalledWith(
-      'workspace-1',
-      'run-1',
-      1,
-      'req:manual-review',
-      '用户确认该项不适用',
-      'generation-1'
-    );
-    expect(useTaskRuntimeStore.getState().completionGate?.ready).toBe(true);
-    expect(refresh).toHaveBeenCalledWith('workspace-1', 'run-1');
-  });
-
-  it('surfaces rejected supervised recovery retry without refreshing', async () => {
-    mocks.retryBlockedTask.mockRejectedValueOnce(new Error('TaskRuntime admission is closed'));
-
-    await useTaskRuntimeStore.getState().retryBlockedTask('task-1');
-
-    expect(useTaskRuntimeStore.getState().error).toBe('TaskRuntime admission is closed');
-    expect(refresh).not.toHaveBeenCalled();
-  });
-
-  it('updates a task through one revisioned plan patch', async () => {
+      .resolveRecoveryExecution('original-execution', 'original-call', '已检查', 'run-1');
     useTaskRuntimeStore.setState({
-      plan: { run_id: 'run-1', revision: 3 } as PlanRevision,
+      taskScope: { workspaceId: 'workspace-1', workspaceGeneration: 'replacement-host' },
+      error: 'new-view-notice',
     });
-
-    await useTaskRuntimeStore.getState().updateTask('task-1', { title: 'Refined title' });
-
-    expect(mocks.updateTasks).toHaveBeenCalledWith(
-      'workspace-1',
-      'run-1',
-      {
-        base_revision: 3,
-        reason: '更新任务：task-1',
-        operations: [
-          {
-            op: 'update',
-            task_id: 'task-1',
-            patch: {
-              title: 'Refined title',
-              description: null,
-              kind: null,
-              agent_role: null,
-              depends_on: null,
-              files: null,
-              allowed_tools: null,
-              required_artifacts: null,
-              execution_checks: null,
-              acceptance_criteria: null,
-              max_retries: null,
-            },
-          },
-        ],
-      },
-      'generation-1'
-    );
-    expect(refresh).toHaveBeenCalledWith('workspace-1', 'run-1');
+    receipt.resolve();
+    expect(await resolving).toBe(true);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(mocks.resumeRun).not.toHaveBeenCalled();
+    expect(useTaskRuntimeStore.getState().error).toBe('new-view-notice');
+    expect(useTaskRuntimeStore.getState().activeRun?.status).toBe('paused');
   });
 });
 
@@ -301,26 +451,24 @@ describe('taskRuntimeStore conversation loading', () => {
   beforeEach(() => {
     useTaskRuntimeStore.setState({ refresh: originalRefresh });
     useTaskRuntimeStore.getState().reset();
+    useTaskRuntimeStore
+      .getState()
+      .bindScope({ workspaceId: 'workspace-1', workspaceGeneration: 'generation-1' });
     vi.resetAllMocks();
     mocks.pauseRun.mockResolvedValue({ success: true, run_id: 'run-1' });
-    mocks.getPlan.mockResolvedValue(null);
-    mocks.listTodos.mockResolvedValue([]);
+    useTaskRuntimeStore
+      .getState()
+      .bindScope({ workspaceId: 'workspace-1', workspaceGeneration: 'generation-1' });
+    mocks.listWorkTodos.mockResolvedValue({ items: [], next_after_id: null });
+    mocks.listAgentInvocations.mockResolvedValue({ items: [], next_after_id: null });
     mocks.listArtifacts.mockResolvedValue([]);
     mocks.listRecoveryBlockers.mockResolvedValue([]);
     mocks.getContinuation.mockResolvedValue(null);
     mocks.listBackgroundCells.mockResolvedValue([]);
-    mocks.getCompletionGate.mockResolvedValue({
-      run_id: 'run-1',
-      goal_revision: 1,
-      plan_revision: 0,
-      ready: false,
-      requirements: [],
-      blockers: [],
-    });
     mocks.listEvents.mockImplementation((_workspace: string, _run: string, after = '0') =>
       Promise.resolve(eventPage([], after))
     );
-    mocks.listToolExecutions.mockResolvedValue([]);
+    mocks.listToolExecutions.mockResolvedValue({ summaries: [], pending_detail_count: 0 });
     useSubagentRunStore.getState().clear();
     useToolExecutionStore.getState().clear();
   });
@@ -328,6 +476,195 @@ describe('taskRuntimeStore conversation loading', () => {
   afterEach(() => {
     useTaskRuntimeStore.getState().reset();
   });
+
+  it('reads a later parent call from its stable first owner and preserves the real child failure', async () => {
+    const parent = {
+      ...run('completed'),
+      run_id: 'later-parent',
+      conversation_id: 'later-conversation',
+    };
+    const call = continuedChildInvocation();
+    mocks.latestRunForConversation.mockResolvedValueOnce(parent);
+    mocks.listAgentInvocations.mockResolvedValueOnce({ items: [call], next_after_id: null });
+    mocks.listEvents.mockResolvedValueOnce(
+      eventPage([
+        {
+          ...note('1', parent.run_id),
+          event_type: 'tool_completed',
+          step_id: 'continued-call',
+          payload: {
+            execution_id: call.execution_id,
+            call_id: 'continued-call',
+            tool_name: 'read_file',
+          },
+        },
+      ])
+    );
+    mocks.listToolExecutions.mockResolvedValueOnce({
+      summaries: [
+        {
+          id: 'continued-detail',
+          detail_ref: 'continued-detail',
+          database_id: call.owner.database_id,
+          workspace_id: parent.workspace_id,
+          conversation_id: call.conversation_id,
+          run_id: parent.run_id,
+          owner: { kind: 'subagent', subagent_run_id: call.execution_id },
+          call_id: 'continued-call',
+          name: 'read_file',
+          args_preview: '',
+          status: 'failed',
+          started_at: 100,
+          finished_at: 120,
+          duration_ms: 20,
+        },
+      ],
+      pending_detail_count: 0,
+    });
+
+    await useTaskRuntimeStore
+      .getState()
+      .loadByConversation(parent.workspace_id, parent.conversation_id);
+
+    expect(useTaskRuntimeStore.getState().error).toBeNull();
+    expect(useTaskRuntimeStore.getState().toolReadError).toBeNull();
+    expect(useTaskRuntimeStore.getState().invocations).toEqual([call]);
+    expect(useTaskRuntimeStore.getState().toolDatabaseOwner).toMatchObject({
+      workspace_generation: 'generation-1',
+      product_data_generation: 'product-generation-1',
+    });
+    expect(
+      useSubagentRunStore.getState().runs['later-parent\u0000continued-execution']
+    ).toMatchObject({
+      runId: parent.run_id,
+      conversationId: parent.conversation_id,
+      childConversationId: 'stable-child-conversation',
+      status: 'failed',
+      invocation: call,
+    });
+    expect(useToolExecutionStore.getState().tools['continued-detail']).toMatchObject({
+      conversation_id: 'stable-child-conversation',
+      run_id: 'later-parent',
+      status: 'failed',
+    });
+    expect(call.owner.owner_run_id).toBe('first-parent');
+    expect(call.owner.owner_conversation_id).toBe('first-parent-conversation');
+  });
+
+  it.each(['database', 'scope', 'parent', 'product generation', 'scope generation'] as const)(
+    'rejects a continued invocation with a foreign %s before reading or projecting child details',
+    async (foreign) => {
+      const parent = {
+        ...run('completed'),
+        run_id: 'later-parent',
+        conversation_id: 'later-conversation',
+      };
+      const call = continuedChildInvocation();
+      if (foreign === 'database') call.owner.database_id = 'foreign-database';
+      if (foreign === 'scope') call.owner.scope_id = 'foreign-scope';
+      if (foreign === 'parent') call.parent_run_id = 'foreign-parent';
+      if (foreign === 'product generation') call.owner.product_data_generation = 'foreign-product';
+      if (foreign === 'scope generation') call.owner.scope_generation = 'foreign-product';
+      mocks.latestRunForConversation.mockResolvedValueOnce(parent);
+      mocks.listAgentInvocations.mockResolvedValueOnce({ items: [call], next_after_id: null });
+      await useTaskRuntimeStore
+        .getState()
+        .loadByConversation(parent.workspace_id, parent.conversation_id);
+      expect(useTaskRuntimeStore.getState().error).toContain(
+        '普通工作/调用当前页不属于原父运行、数据库或产品代际'
+      );
+      expect(mocks.listToolExecutions).not.toHaveBeenCalled();
+      expect(useSubagentRunStore.getState().runs).toEqual({});
+    }
+  );
+
+  it('reads the shared conversation Todo through a new run while the old run remains Interrupted', async () => {
+    const original = { ...run('interrupted'), run_id: 'first-parent' };
+    const next = { ...original, run_id: 'later-parent', status: 'completed' as const };
+    const todo = {
+      owner: { ...childInvocation().owner, owner_run_id: original.run_id },
+      revision: '7',
+      todo_id: 'same-conversation-todo',
+      content: '检查已保存结果',
+      status: 'in_progress' as const,
+    };
+    mocks.latestRunForConversation.mockResolvedValueOnce(original).mockResolvedValueOnce(next);
+    mocks.listWorkTodos
+      .mockResolvedValueOnce({ items: [todo], next_after_id: null })
+      .mockResolvedValueOnce({
+        items: [
+          {
+            ...todo,
+            owner: { ...todo.owner, owner_run_id: next.run_id },
+            revision: '8',
+            status: 'completed',
+          },
+        ],
+        next_after_id: null,
+      });
+    await useTaskRuntimeStore
+      .getState()
+      .loadByConversation(original.workspace_id, original.conversation_id);
+    expect(useTaskRuntimeStore.getState().activeRun?.status).toBe('interrupted');
+    await useTaskRuntimeStore
+      .getState()
+      .loadByConversation(next.workspace_id, next.conversation_id);
+    expect(useTaskRuntimeStore.getState().activeRun?.run_id).toBe(next.run_id);
+    expect(useTaskRuntimeStore.getState().todos).toEqual([
+      expect.objectContaining({ todo_id: todo.todo_id, revision: '8', status: 'completed' }),
+    ]);
+    expect(original.status).toBe('interrupted');
+    expect(todo.revision).toBe('7');
+  });
+
+  it.each(['database', 'product generation'] as const)(
+    'does not read or ingest a replacement %s behind the same parent run',
+    async (replacement) => {
+      const parent = {
+        ...run('completed'),
+        run_id: 'later-parent',
+        conversation_id: 'later-conversation',
+      };
+      const call = continuedChildInvocation();
+      mocks.latestRunForConversation.mockResolvedValueOnce(parent);
+      mocks.listAgentInvocations.mockResolvedValueOnce({ items: [call], next_after_id: null });
+      await useTaskRuntimeStore
+        .getState()
+        .loadByConversation(parent.workspace_id, parent.conversation_id);
+      const originalOwner = useTaskRuntimeStore.getState().toolDatabaseOwner;
+      const replaced = continuedChildInvocation();
+      const page = eventPage([
+        {
+          ...note('1', parent.run_id),
+          event_type: 'tool_completed',
+          step_id: 'continued-call',
+          payload: {
+            execution_id: call.execution_id,
+            call_id: 'continued-call',
+            tool_name: 'read_file',
+          },
+        },
+      ]);
+      if (replacement === 'database') {
+        page.tool_database_id = 'replacement-database';
+        replaced.owner.database_id = page.tool_database_id;
+      } else {
+        page.tool_product_data_generation = 'replacement-generation';
+        replaced.owner.scope_generation = page.tool_product_data_generation;
+        replaced.owner.product_data_generation = page.tool_product_data_generation;
+      }
+      mocks.getRun.mockResolvedValueOnce(parent);
+      mocks.listEvents.mockResolvedValueOnce(page);
+      mocks.listAgentInvocations.mockResolvedValueOnce({ items: [replaced], next_after_id: null });
+      await useTaskRuntimeStore.getState().refresh(parent.workspace_id, parent.run_id);
+      expect(useTaskRuntimeStore.getState().error).toContain(
+        '同一运行的工具数据库或原工作空间代际发生变化'
+      );
+      expect(useTaskRuntimeStore.getState().toolDatabaseOwner).toBe(originalOwner);
+      expect(mocks.listToolExecutions).not.toHaveBeenCalled();
+      expect(useTaskRuntimeStore.getState().invocations).toEqual([call]);
+    }
+  );
 
   it('keeps Goal activities while paging more than 500 later events', async () => {
     mocks.latestRunForConversation.mockResolvedValue(run('completed'));
@@ -361,6 +698,7 @@ describe('taskRuntimeStore conversation loading', () => {
 
     await useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1');
 
+    expect(useTaskRuntimeStore.getState().error).toBeNull();
     expect(useTaskRuntimeStore.getState().activeRun?.status).toBe('running');
     expect(useTaskRuntimeStore.getState().pollingInterval).not.toBeNull();
 
@@ -394,78 +732,275 @@ describe('taskRuntimeStore conversation loading', () => {
 
     await useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1');
 
-    expect(mocks.getContinuation).toHaveBeenCalledWith('workspace-1', 'run-1', undefined);
+    expect(mocks.getContinuation).toHaveBeenCalledWith('workspace-1', 'run-1', 'generation-1');
     expect(useTaskRuntimeStore.getState().continuation).toEqual(continuation);
   });
 
-  it('hydrates the prior Subagent GUI from the run event history', async () => {
-    mocks.latestRunForConversation.mockResolvedValueOnce(run('running'));
-    mocks.getPlan.mockResolvedValueOnce({
-      tasks: [
-        {
-          id: 'task-1',
-          title: 'CLI 层架构分析',
-          description: '分析 CLI 层',
-          agent_role: 'explorer',
-        },
-      ],
-    } as PlanRevision);
+  it('restores persisted Subagent tool execution summaries only for exact tool boundaries on the loaded event page', async () => {
+    useTaskRuntimeStore
+      .getState()
+      .bindScope({ workspaceId: 'workspace-1', workspaceGeneration: 'generation-1' });
     mocks.listEvents.mockResolvedValueOnce(
       eventPage([
-        ...[1, 2, 3, 4].map((seq) => note(String(seq))),
         {
-          seq: '5',
-          run_id: 'run-1',
-          task_id: 'task-1',
-          step_id: 'run-1:task-1:1:1',
-          event_type: 'subagent_assigned',
-          payload: { execution_id: 'run-1:task-1:1:1', agent_name: 'explorer' },
-          timestamp: '2026-07-30T01:02:03Z',
+          ...note('1'),
+          event_type: 'tool_completed',
+          step_id: 'call-1',
+          payload: { execution_id: 'run-1:task-1:1:1', call_id: 'call-1', tool_name: 'read_file' },
         },
       ])
     );
-
-    await useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1');
-
-    expect(mocks.listEvents).toHaveBeenCalledWith('workspace-1', 'run-1', '0', undefined);
-    expect(useTaskRuntimeStore.getState().lastSeq).toBe('5');
-    expect(
-      useSubagentRunStore.getState().runs[subagentRunStoreKey('run-1', 'run-1:task-1:1:1')]
-    ).toMatchObject({
-      status: 'running',
-      agent: 'explorer',
-      messageId: 'message-1',
-      conversationId: 'conversation-1',
-    });
-  });
-
-  it('restores persisted Subagent tool execution summaries with the run', async () => {
     mocks.latestRunForConversation.mockResolvedValueOnce(run('completed'));
-    mocks.listToolExecutions.mockResolvedValueOnce([
-      {
-        id: 'tool-detail-1',
-        workspace_id: 'workspace-1',
-        call_id: 'call-1',
-        owner: { kind: 'subagent', subagent_run_id: 'run-1:task-1:1:1' },
-        conversation_id: 'conversation-1',
-        run_id: 'run-1',
-        name: 'read_file',
-        args_preview: '{"path":"src/main.rs"}',
-        status: 'succeeded',
-        started_at: 100,
-        finished_at: 120,
-        duration_ms: 20,
-        detail_ref: 'tool-detail-1',
-      },
-    ]);
+    mocks.listAgentInvocations.mockResolvedValueOnce({
+      items: [childInvocation()],
+      next_after_id: null,
+    });
+    mocks.listToolExecutions.mockResolvedValueOnce({
+      summaries: [
+        {
+          id: 'tool-detail-1',
+          database_id: 'test-tool-db',
+          workspace_id: 'workspace-1',
+          call_id: 'call-1',
+          owner: { kind: 'subagent', subagent_run_id: 'run-1:task-1:1:1' },
+          conversation_id: 'child-conversation-1',
+          run_id: 'run-1',
+          name: 'read_file',
+          args_preview: '{"path":"src/main.rs"}',
+          status: 'succeeded',
+          started_at: 100,
+          finished_at: 120,
+          duration_ms: 20,
+          detail_ref: 'tool-detail-1',
+        },
+      ],
+      pending_detail_count: 0,
+    });
 
     await useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1');
 
-    expect(mocks.listToolExecutions).toHaveBeenCalledWith('workspace-1', 'conversation-1');
+    expect(mocks.listToolExecutions).toHaveBeenCalledWith(
+      {
+        workspaceId: 'workspace-1',
+        workspaceGeneration: 'generation-1',
+        databaseId: 'test-tool-db',
+        conversationId: 'child-conversation-1',
+      },
+      [{ owner: { kind: 'subagent', subagent_run_id: 'run-1:task-1:1:1' }, call_id: 'call-1' }]
+    );
     expect(useToolExecutionStore.getState().tools['tool-detail-1']).toMatchObject({
       name: 'read_file',
       status: 'succeeded',
+      conversation_id: 'child-conversation-1',
+      run_id: 'run-1',
       owner: { kind: 'subagent', subagent_run_id: 'run-1:task-1:1:1' },
+      database_id: 'test-tool-db',
+      workspace_generation: 'generation-1',
+    });
+  });
+
+  it('surfaces a child summary whose conversation does not match the original invocation', async () => {
+    mocks.listEvents.mockResolvedValueOnce(
+      eventPage([
+        {
+          ...note('1'),
+          event_type: 'tool_completed',
+          step_id: 'call-1',
+          payload: { execution_id: 'run-1:task-1:1:1', call_id: 'call-1', tool_name: 'read_file' },
+        },
+      ])
+    );
+    mocks.latestRunForConversation.mockResolvedValueOnce(run('completed'));
+    mocks.listAgentInvocations.mockResolvedValueOnce({
+      items: [childInvocation()],
+      next_after_id: null,
+    });
+    mocks.listToolExecutions.mockResolvedValueOnce({
+      summaries: [
+        {
+          id: 'foreign-tool-detail',
+          database_id: 'test-tool-db',
+          workspace_id: 'workspace-1',
+          call_id: 'call-1',
+          owner: { kind: 'subagent', subagent_run_id: 'run-1:task-1:1:1' },
+          conversation_id: 'unrelated-child-conversation',
+          run_id: 'run-1',
+          name: 'read_file',
+          args_preview: '',
+          status: 'succeeded',
+          started_at: 100,
+          finished_at: 120,
+          duration_ms: 20,
+          detail_ref: 'foreign-tool-detail',
+        },
+      ],
+      pending_detail_count: 0,
+    });
+
+    await useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1');
+
+    expect(useTaskRuntimeStore.getState().toolReadError).toContain(
+      '子工具摘要不属于原运行、调用、子会话或物理数据库'
+    );
+    expect(useTaskRuntimeStore.getState().activeRun).toMatchObject({
+      run_id: 'run-1',
+      status: 'completed',
+    });
+    expect(useTaskRuntimeStore.getState().events).toHaveLength(1);
+    expect(useToolExecutionStore.getState().tools['foreign-tool-detail']).toBeUndefined();
+  });
+
+  it('finds the exact child owner on a later invocation page before reading its tool summary', async () => {
+    mocks.listEvents.mockResolvedValueOnce(
+      eventPage([
+        {
+          ...note('1'),
+          event_type: 'tool_completed',
+          step_id: 'call-1',
+          payload: { execution_id: 'run-1:task-1:1:1', call_id: 'call-1', tool_name: 'read_file' },
+        },
+      ])
+    );
+    mocks.latestRunForConversation.mockResolvedValueOnce(run('completed'));
+    mocks.listAgentInvocations
+      .mockResolvedValueOnce({ items: [], next_after_id: 'invocation-page-2' })
+      .mockResolvedValueOnce({ items: [childInvocation()], next_after_id: null });
+    mocks.listToolExecutions.mockResolvedValueOnce({
+      summaries: [
+        {
+          id: 'paged-child-tool',
+          database_id: 'test-tool-db',
+          workspace_id: 'workspace-1',
+          call_id: 'call-1',
+          owner: { kind: 'subagent', subagent_run_id: 'run-1:task-1:1:1' },
+          conversation_id: 'child-conversation-1',
+          run_id: 'run-1',
+          name: 'read_file',
+          args_preview: '',
+          status: 'failed',
+          started_at: 100,
+          finished_at: 120,
+          duration_ms: 20,
+          detail_ref: 'paged-child-tool',
+        },
+      ],
+      pending_detail_count: 0,
+    });
+
+    await useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1');
+
+    expect(mocks.listAgentInvocations).toHaveBeenNthCalledWith(
+      2,
+      { workspaceId: 'workspace-1', workspaceGeneration: 'generation-1' },
+      'run-1',
+      undefined,
+      'invocation-page-2',
+      100
+    );
+    expect(useToolExecutionStore.getState().tools['paged-child-tool']).toMatchObject({
+      conversation_id: 'child-conversation-1',
+      status: 'failed',
+    });
+  });
+
+  it('reconciles a prior pending child detail while preserving the next missing call', async () => {
+    const firstPage = eventPage(
+      [
+        {
+          ...note('1'),
+          event_type: 'tool_completed',
+          step_id: 'call-1',
+          payload: { execution_id: 'run-1:task-1:1:1', call_id: 'call-1', tool_name: 'read_file' },
+        },
+      ],
+      '0',
+      true
+    );
+    mocks.listEvents.mockResolvedValueOnce(firstPage);
+    mocks.latestRunForConversation.mockResolvedValueOnce(run('running'));
+    mocks.getRun.mockResolvedValue(run('running'));
+    mocks.listAgentInvocations.mockResolvedValue({
+      items: [childInvocation()],
+      next_after_id: null,
+    });
+    mocks.listToolExecutions
+      .mockResolvedValueOnce({ summaries: [], pending_detail_count: 1 })
+      .mockResolvedValueOnce({
+        summaries: [
+          {
+            id: 'late-original-detail',
+            database_id: 'test-tool-db',
+            workspace_id: 'workspace-1',
+            call_id: 'call-1',
+            owner: { kind: 'subagent', subagent_run_id: 'run-1:task-1:1:1' },
+            conversation_id: 'child-conversation-1',
+            run_id: 'run-1',
+            name: 'read_file',
+            args_preview: '',
+            status: 'succeeded',
+            started_at: 100,
+            finished_at: 120,
+            duration_ms: 20,
+            detail_ref: 'late-original-detail',
+          },
+        ],
+        pending_detail_count: 1,
+      });
+
+    await useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1');
+    const pendingKey = JSON.stringify(['run-1', 'run-1:task-1:1:1', 'call-1']);
+    expect(useTaskRuntimeStore.getState().pendingToolDetailKeys).toEqual([pendingKey]);
+
+    mocks.listEvents.mockResolvedValueOnce(
+      eventPage(
+        [
+          {
+            ...note('2'),
+            event_type: 'tool_completed',
+            step_id: 'call-2',
+            payload: {
+              execution_id: 'run-1:task-1:1:1',
+              call_id: 'call-2',
+              tool_name: 'read_file',
+            },
+          },
+        ],
+        '1',
+        false
+      )
+    );
+    mocks.listToolExecutions.mockResolvedValueOnce({
+      summaries: [
+        {
+          id: 'late-original-detail',
+          database_id: 'test-tool-db',
+          workspace_id: 'workspace-1',
+          call_id: 'call-1',
+          owner: { kind: 'subagent', subagent_run_id: 'run-1:task-1:1:1' },
+          conversation_id: 'child-conversation-1',
+          run_id: 'run-1',
+          name: 'read_file',
+          args_preview: '',
+          status: 'succeeded',
+          started_at: 100,
+          finished_at: 120,
+          duration_ms: 20,
+          detail_ref: 'late-original-detail',
+        },
+      ],
+      pending_detail_count: 1,
+    });
+    await useTaskRuntimeStore.getState().refresh('workspace-1', 'run-1');
+
+    expect(mocks.listToolExecutions).toHaveBeenCalledTimes(2);
+    expect(useTaskRuntimeStore.getState().toolReadError).toBeNull();
+    expect(useTaskRuntimeStore.getState().pendingToolDetailKeys).toEqual([
+      JSON.stringify(['run-1', 'run-1:task-1:1:1', 'call-2']),
+    ]);
+    expect(useToolExecutionStore.getState().tools['late-original-detail']).toMatchObject({
+      call_id: 'call-1',
+      conversation_id: 'child-conversation-1',
+      status: 'succeeded',
     });
   });
 
@@ -519,32 +1054,9 @@ describe('taskRuntimeStore conversation loading', () => {
     async (view) => {
       const original = { ...run('paused'), domain_profile: 'general' as const };
       const live = { ...original, run_id: 'run-live' };
-      const plan: PlanRevision = {
-        plan_id: 'plan-1',
-        run_id: original.run_id,
-        revision: 1,
-        domain_profile: 'general',
-        domain_binding: null,
-        goal_revision: 1,
-        goal_sha256: original.goal_sha256,
-        assumptions: [],
-        risks: [],
-        execution_mode: 'parallel',
-        tasks: [],
-      };
-      const oldGate = {
-        run_id: original.run_id,
-        goal_revision: 1,
-        plan_revision: 1,
-        ready: true,
-        requirements: [],
-        blockers: [],
-      };
-      mocks.getPlan.mockImplementation((_workspace: string, runId: string) =>
+      const plan: WorkTodoPage = { items: [], next_after_id: null };
+      mocks.listWorkTodos.mockImplementation((_workspace: string, runId: string) =>
         Promise.resolve({ ...plan, run_id: runId })
-      );
-      mocks.getCompletionGate.mockImplementation((_workspace: string, runId: string) =>
-        Promise.resolve({ ...oldGate, run_id: runId })
       );
       mocks.latestRunForConversation.mockResolvedValue(view === 'history' ? live : original);
       useTaskRuntimeStore.getState().bindScope(scope);
@@ -554,19 +1066,18 @@ describe('taskRuntimeStore conversation loading', () => {
         await useTaskRuntimeStore.getState().loadByRun(scope, original.run_id);
       }
 
-      const oldPlan = deferred<PlanRevision>();
-      const readsBefore = mocks.getPlan.mock.calls.length;
-      mocks.getPlan.mockReturnValueOnce(oldPlan.promise);
+      const oldPlan = deferred<WorkTodoPage>();
+      const readsBefore = mocks.listWorkTodos.mock.calls.length;
+      mocks.listWorkTodos.mockReturnValueOnce(oldPlan.promise);
       const oldLoad =
         view === 'history'
           ? useTaskRuntimeStore.getState().loadByRun(scope, original.run_id)
           : useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1');
-      await vi.waitFor(() => expect(mocks.getPlan).toHaveBeenCalledTimes(readsBefore + 1));
+      await vi.waitFor(() => expect(mocks.listWorkTodos).toHaveBeenCalledTimes(readsBefore + 1));
       // 除 plan 外的旧快照已返回；后面只释放这一个旧请求，不手写更新后的store状态。
-      expect(mocks.getCompletionGate).toHaveBeenLastCalledWith(
-        'workspace-1',
-        original.run_id,
-        'generation-1'
+      expect(mocks.listWorkTodos).toHaveBeenCalledWith(
+        { workspaceId: 'workspace-1', workspaceGeneration: 'generation-1' },
+        original.run_id
       );
       const revised = {
         ...original,
@@ -574,17 +1085,8 @@ describe('taskRuntimeStore conversation loading', () => {
         goal_revision: 2,
         goal_sha256: 'revised-goal-sha256',
       };
-      const currentGate = {
-        ...oldGate,
-        goal_revision: 2,
-        ready: false,
-        blockers: [
-          { code: 'plan_goal_mismatch', task_id: null, requirement_id: null, detail: '旧计划' },
-        ],
-      };
       mocks.updateGoal.mockResolvedValue(revised);
       mocks.getRun.mockResolvedValue(revised);
-      mocks.getCompletionGate.mockResolvedValue(currentGate);
       mocks.listEvents.mockResolvedValue(eventPage([note('1')], '0'));
 
       await expect(
@@ -604,7 +1106,6 @@ describe('taskRuntimeStore conversation loading', () => {
 
       const current = taskRuntimePresentation(useTaskRuntimeStore.getState());
       expect(current.activeRun).toEqual(revised);
-      expect(current.completionGate).toEqual(currentGate);
       expect(current.lastSeq).toBe('1');
       expect(current.events.map((event) => event.seq)).toEqual(['1']);
       expect(current.error).toBeNull();
@@ -628,19 +1129,19 @@ describe('taskRuntimeStore conversation loading', () => {
         useTaskRuntimeStore.setState({ activeRun: { ...original, run_id: 'live-other' } });
         await useTaskRuntimeStore.getState().loadByRun(scope, original.run_id);
       }
-      const pendingPlan = deferred<PlanRevision | null>();
-      const readsBefore = mocks.getPlan.mock.calls.length;
-      mocks.getPlan.mockReturnValueOnce(pendingPlan.promise);
+      const pendingPlan = deferred<WorkTodoPage>();
+      const readsBefore = mocks.listWorkTodos.mock.calls.length;
+      mocks.listWorkTodos.mockReturnValueOnce(pendingPlan.promise);
       const initial =
         view === 'history'
           ? useTaskRuntimeStore.getState().loadByRun(scope, original.run_id)
           : useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1');
-      await vi.waitFor(() => expect(mocks.getPlan).toHaveBeenCalledTimes(readsBefore + 1));
+      await vi.waitFor(() => expect(mocks.listWorkTodos).toHaveBeenCalledTimes(readsBefore + 1));
       mocks.getRun.mockRejectedValueOnce(new Error('受控刷新失败'));
       await useTaskRuntimeStore.getState().refresh('workspace-1', original.run_id);
       expect(taskRuntimePresentation(useTaskRuntimeStore.getState()).error).toBe('受控刷新失败');
 
-      pendingPlan.resolve(null);
+      pendingPlan.resolve({ items: [], next_after_id: null });
       await initial;
       expect(taskRuntimePresentation(useTaskRuntimeStore.getState()).activeRun).toEqual(original);
       expect(taskRuntimePresentation(useTaskRuntimeStore.getState()).error).toBeNull();
@@ -654,7 +1155,7 @@ describe('taskRuntimeStore conversation loading', () => {
     async (view) => {
       mocks.latestRunForConversation.mockResolvedValue(run('paused'));
       mocks.getRun.mockResolvedValue(run('paused'));
-      mocks.getPlan.mockRejectedValueOnce(new Error('受控初始载入失败'));
+      mocks.listWorkTodos.mockRejectedValueOnce(new Error('受控初始载入失败'));
       useTaskRuntimeStore.getState().bindScope(scope);
       if (view === 'history') {
         await useTaskRuntimeStore.getState().loadByRun(scope, 'run-1');
@@ -678,20 +1179,8 @@ describe('taskRuntimeStore conversation loading', () => {
         goal_revision: 2,
         goal_sha256: 'goal-2',
       };
-      const plan: PlanRevision = {
-        plan_id: 'plan-1',
-        run_id: original.run_id,
-        revision: 1,
-        domain_profile: 'general',
-        domain_binding: null,
-        goal_revision: 1,
-        goal_sha256: original.goal_sha256,
-        assumptions: [],
-        risks: [],
-        execution_mode: 'parallel',
-        tasks: [],
-      };
-      mocks.getPlan.mockResolvedValue(plan);
+      const plan: WorkTodoPage = { items: [], next_after_id: null };
+      mocks.listWorkTodos.mockResolvedValue(plan);
       mocks.getRun.mockResolvedValue(original);
       mocks.latestRunForConversation.mockResolvedValue(
         view === 'history' ? { ...original, run_id: 'run-live' } : original
@@ -700,14 +1189,14 @@ describe('taskRuntimeStore conversation loading', () => {
       await useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1');
       if (view === 'history' || view === 'shared')
         await useTaskRuntimeStore.getState().loadByRun(scope, original.run_id);
-      const oldPlan = deferred<PlanRevision>();
-      const readsBefore = mocks.getPlan.mock.calls.length;
-      mocks.getPlan.mockReturnValueOnce(oldPlan.promise);
+      const oldPlan = deferred<WorkTodoPage>();
+      const readsBefore = mocks.listWorkTodos.mock.calls.length;
+      mocks.listWorkTodos.mockReturnValueOnce(oldPlan.promise);
       const pending =
         view === 'conversation'
           ? useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1')
           : useTaskRuntimeStore.getState().loadByRun(scope, original.run_id);
-      await vi.waitFor(() => expect(mocks.getPlan).toHaveBeenCalledTimes(readsBefore + 1));
+      await vi.waitFor(() => expect(mocks.listWorkTodos).toHaveBeenCalledTimes(readsBefore + 1));
 
       mocks.updateGoal.mockResolvedValue(revised);
       mocks.getRun.mockRejectedValueOnce(new Error('受控 CAS 后刷新失败'));
@@ -723,18 +1212,9 @@ describe('taskRuntimeStore conversation loading', () => {
       const current = taskRuntimePresentation(useTaskRuntimeStore.getState());
       expect(current.activeRun).toEqual(revised);
       expect(current.error).toBe('受控 CAS 后刷新失败');
-      expect(current.plan?.goal_revision).toBe(1);
-      expect(current.completionGate?.ready).toBe(false);
+      expect(current.todos).toEqual([]);
       expect(useTaskRuntimeStore.getState().pollingInterval).not.toBeNull();
       mocks.getRun.mockResolvedValue(revised);
-      mocks.getCompletionGate.mockResolvedValue({
-        run_id: original.run_id,
-        goal_revision: 2,
-        plan_revision: 1,
-        ready: false,
-        requirements: [],
-        blockers: [],
-      });
       if (view === 'history' || view === 'shared')
         await useTaskRuntimeStore.getState().refreshHistory();
       else await useTaskRuntimeStore.getState().refresh('workspace-1', original.run_id);
@@ -761,33 +1241,23 @@ describe('taskRuntimeStore conversation loading', () => {
     await useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1');
     mocks.listEvents.mockResolvedValueOnce(eventPage([note('1')], '0', true));
     await useTaskRuntimeStore.getState().loadByRun(scope, original.run_id);
-    const oldPlan = deferred<PlanRevision | null>();
-    mocks.getPlan.mockReturnValueOnce(oldPlan.promise);
+    const oldPlan = deferred<WorkTodoPage>();
+    mocks.listWorkTodos.mockReturnValueOnce(oldPlan.promise);
     mocks.listEvents.mockResolvedValueOnce(eventPage([note('1')], '0', true));
-    const readsBefore = mocks.getPlan.mock.calls.length;
+    const readsBefore = mocks.listWorkTodos.mock.calls.length;
     const pending = useTaskRuntimeStore.getState().loadByRun(scope, original.run_id);
-    await vi.waitFor(() => expect(mocks.getPlan).toHaveBeenCalledTimes(readsBefore + 1));
+    await vi.waitFor(() => expect(mocks.listWorkTodos).toHaveBeenCalledTimes(readsBefore + 1));
     mocks.updateGoal.mockResolvedValue(revised);
     mocks.getRun.mockResolvedValue(revised);
-    const gate = {
-      run_id: original.run_id,
-      goal_revision: 2,
-      plan_revision: 0,
-      ready: false,
-      requirements: [],
-      blockers: [],
-    };
-    mocks.getCompletionGate.mockResolvedValue(gate);
     mocks.listEvents.mockResolvedValueOnce(eventPage([note('4')], '3'));
     await useTaskRuntimeStore
       .getState()
       .updateGoal(original.run_id, 1, revised.goal, '保持同一目标');
     const loadingAfterAccepted = useTaskRuntimeStore.getState().loadingRun;
-    oldPlan.resolve(null);
+    oldPlan.resolve({ items: [], next_after_id: null });
     await pending;
 
     expect(useTaskRuntimeStore.getState().historySnapshot?.activeRun).toEqual(revised);
-    expect(useTaskRuntimeStore.getState().historySnapshot?.completionGate).toEqual(gate);
     expect(useTaskRuntimeStore.getState().historySnapshot?.lastSeq).toBe('1');
     expect(useTaskRuntimeStore.getState().historySnapshot?.hasMoreEvents).toBe(true);
     expect(useTaskRuntimeStore.getState().lastSeq).toBe('4');
@@ -795,7 +1265,6 @@ describe('taskRuntimeStore conversation loading', () => {
     mocks.latestRunForConversation.mockResolvedValue({ ...original, run_id: 'run-next' });
     await useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1');
     expect(taskRuntimePresentation(useTaskRuntimeStore.getState()).activeRun).toEqual(revised);
-    expect(taskRuntimePresentation(useTaskRuntimeStore.getState()).completionGate).toEqual(gate);
   });
 
   it.each(['conversation', 'history'] as const)(
@@ -805,19 +1274,7 @@ describe('taskRuntimeStore conversation loading', () => {
       const receipt = deferred<TaskRun>();
       const revised = { ...original, goal_revision: 2, goal_sha256: 'goal-2', goal: 'Goal 2' };
       const newer = { ...original, goal_revision: 3, goal_sha256: 'goal-3', goal: 'Goal 3' };
-      const plan: PlanRevision = {
-        plan_id: 'plan-1',
-        run_id: original.run_id,
-        revision: 8,
-        domain_profile: 'general',
-        domain_binding: null,
-        goal_revision: 3,
-        goal_sha256: newer.goal_sha256,
-        assumptions: [],
-        risks: [],
-        execution_mode: 'parallel',
-        tasks: [],
-      };
+      const plan: WorkTodoPage = { items: [], next_after_id: null };
       mocks.latestRunForConversation.mockResolvedValue(original);
       mocks.getRun.mockResolvedValue(original);
       useTaskRuntimeStore.getState().bindScope(scope);
@@ -828,23 +1285,14 @@ describe('taskRuntimeStore conversation loading', () => {
         .getState()
         .updateGoal(original.run_id, 1, revised.goal, '较早提交');
       mocks.getRun.mockResolvedValue(newer);
-      mocks.getPlan.mockResolvedValue(plan);
-      mocks.getCompletionGate.mockResolvedValue({
-        run_id: original.run_id,
-        goal_revision: 3,
-        plan_revision: 8,
-        ready: false,
-        requirements: [],
-        blockers: [],
-      });
+      mocks.listWorkTodos.mockResolvedValue(plan);
       if (view === 'history') await useTaskRuntimeStore.getState().refreshHistory();
       else await useTaskRuntimeStore.getState().refresh('workspace-1', original.run_id);
-      const observed: Array<{ goal: number; plan: number }> = [];
+      const observed: Array<{ goal: number }> = [];
       const unsubscribe = useTaskRuntimeStore.subscribe((state) => {
         const current = view === 'history' ? state.historySnapshot : state;
         observed.push({
           goal: current?.activeRun?.goal_revision ?? 0,
-          plan: current?.plan?.revision ?? 0,
         });
       });
       try {
@@ -854,13 +1302,13 @@ describe('taskRuntimeStore conversation loading', () => {
         unsubscribe();
       }
       expect(observed.length).toBeGreaterThan(0);
-      expect(observed.every((item) => item.goal >= 3 && item.plan >= 8)).toBe(true);
+      expect(observed.every((item) => item.goal >= 3)).toBe(true);
       const current =
         view === 'history'
           ? useTaskRuntimeStore.getState().historySnapshot
           : useTaskRuntimeStore.getState();
       expect(current?.activeRun).toEqual(newer);
-      expect(current?.plan).toEqual(plan);
+      expect(current?.todos).toEqual(plan.items);
     }
   );
 
@@ -932,14 +1380,6 @@ describe('taskRuntimeStore conversation loading', () => {
     await useTaskRuntimeStore.getState().loadByRun(scope, 'run-b');
     await useTaskRuntimeStore.getState().loadByRun(scope, 'run-1');
     mocks.getRun.mockResolvedValue(revised);
-    mocks.getCompletionGate.mockResolvedValue({
-      run_id: revised.run_id,
-      goal_revision: 2,
-      plan_revision: 0,
-      ready: false,
-      requirements: [],
-      blockers: [],
-    });
     committed.resolve(revised);
     await expect(action).resolves.toBe(true);
     expect(useTaskRuntimeStore.getState().activeRun).toEqual(revised);
@@ -1139,9 +1579,11 @@ describe('taskRuntimeStore conversation loading', () => {
         update === 'goal-receipt'
           ? useTaskRuntimeStore.getState().updateGoal(first.run_id, 1, 'revised A', '用户修改')
           : null;
-      const nextPlan = deferred<PlanRevision | null>();
-      mocks.getPlan.mockImplementation((_workspace: string, runId: string) =>
-        runId === successor.run_id ? nextPlan.promise : Promise.resolve(null)
+      const nextPlan = deferred<WorkTodoPage>();
+      mocks.listWorkTodos.mockImplementation((_workspace: string, runId: string) =>
+        runId === successor.run_id
+          ? nextPlan.promise
+          : Promise.resolve({ items: [], next_after_id: null })
       );
       mocks.latestRunForConversation.mockResolvedValueOnce(successor);
       mocks.getRun.mockImplementation((_workspace: string, runId: string) =>
@@ -1152,7 +1594,10 @@ describe('taskRuntimeStore conversation loading', () => {
           ? useTaskRuntimeStore.getState().loadByConversation('workspace-1', 'conversation-1')
           : useTaskRuntimeStore.getState().loadByRun(scope, successor.run_id);
       await vi.waitFor(() =>
-        expect(mocks.getPlan).toHaveBeenCalledWith('workspace-1', successor.run_id, 'generation-1')
+        expect(mocks.listWorkTodos).toHaveBeenCalledWith(
+          { workspaceId: 'workspace-1', workspaceGeneration: 'generation-1' },
+          successor.run_id
+        )
       );
       if (action) {
         const revised = { ...first, goal: 'revised A', goal_revision: 2 };
@@ -1165,7 +1610,7 @@ describe('taskRuntimeStore conversation loading', () => {
       } else {
         await useTaskRuntimeStore.getState().refresh('workspace-1', first.run_id);
       }
-      nextPlan.resolve(null);
+      nextPlan.resolve({ items: [], next_after_id: null });
       await nextRead;
       const state = useTaskRuntimeStore.getState();
       expect(state.activeRun?.run_id).toBe(

@@ -4,6 +4,5 @@ import type { CompletionBlockerCode } from './CompletionBlockerCode';
 export type RunCompletionBlocker = {
   code: CompletionBlockerCode;
   requirement_id: string | null;
-  task_id: string | null;
   detail: string;
 };

@@ -10,6 +10,7 @@ import {
   mergeHydratedToolExecutions,
   mergeTaskRuntimeToolExecutions,
   taskRuntimeToolExecutions,
+  toolExecutionIdsForOwner,
   useToolExecutionStore,
 } from './toolExecutionStore';
 
@@ -18,6 +19,7 @@ const run = {
   workspace_id: 'workspace-1',
   conversation_id: 'conversation-1',
 } as TaskRun;
+const childConversations = new Map([['run-1:task-1:1:1', 'conversation-1']]);
 
 function runtimeEvents(): RuntimeTaskEvent[] {
   return [
@@ -68,8 +70,26 @@ describe('TaskRuntime tool execution recovery', () => {
     ]);
   });
 
+  it('routes a durable parent-run boundary to the invocation-bound child conversation', () => {
+    const childConversations = new Map([['run-1:task-1:1:1', 'child-conversation']]);
+    expect(taskRuntimeToolExecutions(run, runtimeEvents(), childConversations)).toEqual([
+      expect.objectContaining({
+        conversation_id: 'child-conversation',
+        run_id: 'run-1',
+        owner: { kind: 'subagent', subagent_run_id: 'run-1:task-1:1:1' },
+      }),
+    ]);
+    ingestTaskRuntimeToolExecutions(run, runtimeEvents(), childConversations);
+    expect(Object.values(useToolExecutionStore.getState().tools)).toEqual([
+      expect.objectContaining({
+        conversation_id: 'child-conversation',
+        run_id: 'run-1',
+      }),
+    ]);
+  });
+
   it('keeps the full repository summary instead of a runtime fallback', () => {
-    const fallback = taskRuntimeToolExecutions(run, runtimeEvents());
+    const fallback = taskRuntimeToolExecutions(run, runtimeEvents(), childConversations);
     const persisted: ToolExecution = {
       id: 'detail-1',
       workspace_id: 'workspace-1',
@@ -90,7 +110,7 @@ describe('TaskRuntime tool execution recovery', () => {
   });
 
   it('never overwrites a canonical detail terminal with a flattened runtime boundary', () => {
-    const fallback = taskRuntimeToolExecutions(run, runtimeEvents());
+    const fallback = taskRuntimeToolExecutions(run, runtimeEvents(), childConversations);
     const recovered: ToolExecution = {
       id: 'detail-recovered',
       workspace_id: 'workspace-1',
@@ -112,8 +132,8 @@ describe('TaskRuntime tool execution recovery', () => {
 
   it('preserves the start timestamp when a terminal event arrives incrementally', () => {
     const events = runtimeEvents();
-    ingestTaskRuntimeToolExecutions(run, events.slice(0, 1));
-    ingestTaskRuntimeToolExecutions(run, events.slice(1));
+    ingestTaskRuntimeToolExecutions(run, events.slice(0, 1), childConversations);
+    ingestTaskRuntimeToolExecutions(run, events.slice(1), childConversations);
 
     const [tool] = Object.values(useToolExecutionStore.getState().tools);
     expect(tool).toMatchObject({ status: 'succeeded', duration_ms: 1500 });
@@ -137,7 +157,7 @@ describe('TaskRuntime tool execution recovery', () => {
     };
     useToolExecutionStore.getState().ingest(recovered);
 
-    ingestTaskRuntimeToolExecutions(run, runtimeEvents());
+    ingestTaskRuntimeToolExecutions(run, runtimeEvents(), childConversations);
 
     expect(useToolExecutionStore.getState().tools['detail-recovered']).toMatchObject({
       status: 'cancelled',
@@ -193,10 +213,10 @@ describe('TaskRuntime tool execution recovery', () => {
   });
 
   it('does not merge identical owner and call ids from separate TaskRuns', () => {
-    const first = taskRuntimeToolExecutions(run, runtimeEvents())[0];
+    const first = taskRuntimeToolExecutions(run, runtimeEvents(), childConversations)[0];
     const secondRun = { ...run, run_id: 'run-2' } as TaskRun;
     const secondEvents = runtimeEvents().map((event) => ({ ...event, run_id: 'run-2' }));
-    const second = taskRuntimeToolExecutions(secondRun, secondEvents)[0];
+    const second = taskRuntimeToolExecutions(secondRun, secondEvents, childConversations)[0];
 
     expect(first).toBeDefined();
     expect(second).toBeDefined();
@@ -269,6 +289,37 @@ describe('tool recovery settlement identity', () => {
       ...overrides,
     };
   }
+
+  it('replaces a runtime boundary with a late original child detail and keeps its failure', () => {
+    const [started] = runtimeEvents();
+    if (!started) throw new Error('runtime boundary fixture is missing');
+    ingestTaskRuntimeToolExecutions(run, [started], childConversations);
+    expect(Object.values(useToolExecutionStore.getState().tools)).toEqual([
+      expect.objectContaining({ id: 'runtime-tool:run-1:run-1:task-1:1:1:call-1' }),
+    ]);
+
+    const canonical = summary({
+      id: 'late-child-detail',
+      detail_ref: 'late-child-detail',
+      database_id: 'tool-database',
+      workspace_generation: 'generation-1',
+      conversation_id: 'conversation-1',
+      run_id: 'run-1',
+      owner: { kind: 'subagent', subagent_run_id: 'run-1:task-1:1:1' },
+      status: 'failed',
+    });
+    const [, finished] = runtimeEvents();
+    if (!finished) throw new Error('runtime terminal fixture is missing');
+    ingestTaskRuntimeToolExecutions(run, [finished], childConversations, [canonical]);
+
+    expect(Object.values(useToolExecutionStore.getState().tools)).toEqual([canonical]);
+    expect(
+      toolExecutionIdsForOwner(
+        useToolExecutionStore.getState().idsByOwner,
+        'subagent:run-1:run-1:task-1:1:1'
+      )
+    ).toEqual(['late-child-detail']);
+  });
 
   it('does not reopen a failed live tool after a late start event', () => {
     const terminal = summary();
@@ -356,7 +407,7 @@ describe('tool recovery settlement identity', () => {
   });
 
   it('does not let a runtime fallback select one of several persisted Subagent details', () => {
-    const [boundary] = taskRuntimeToolExecutions(run, runtimeEvents());
+    const [boundary] = taskRuntimeToolExecutions(run, runtimeEvents(), childConversations);
     if (!boundary) throw new Error('runtime boundary fixture is missing');
     const first = {
       ...boundary,
@@ -372,12 +423,12 @@ describe('tool recovery settlement identity', () => {
     };
     expect(mergeTaskRuntimeToolExecutions([first, second], [boundary])).toEqual([first, second]);
     useToolExecutionStore.getState().replaceAll([first, second]);
-    ingestTaskRuntimeToolExecutions(run, runtimeEvents());
+    ingestTaskRuntimeToolExecutions(run, runtimeEvents(), childConversations);
     expect(Object.values(useToolExecutionStore.getState().tools)).toEqual([first, second]);
   });
 
   it('preserves interleaved persisted tool order and appends only runtime-only records', () => {
-    const [boundary] = taskRuntimeToolExecutions(run, runtimeEvents());
+    const [boundary] = taskRuntimeToolExecutions(run, runtimeEvents(), childConversations);
     if (!boundary) throw new Error('runtime boundary fixture is missing');
     const first = { ...boundary, id: 'detail-a1', detail_ref: 'detail-a1' };
     const middle = { ...boundary, id: 'detail-b', detail_ref: 'detail-b', call_id: 'call-b' };
@@ -451,16 +502,16 @@ describe('tool recovery settlement identity', () => {
     expect(start).toBeDefined();
     expect(finish).toBeDefined();
     if (!start || !finish) throw new Error('runtime event fixture is incomplete');
-    expect(taskRuntimeToolExecutions(run, [finish, start])).toEqual([
+    expect(taskRuntimeToolExecutions(run, [finish, start], childConversations)).toEqual([
       expect.objectContaining({ status: 'succeeded', duration_ms: 1500 }),
     ]);
-    ingestTaskRuntimeToolExecutions(run, [finish, start]);
+    ingestTaskRuntimeToolExecutions(run, [finish, start], childConversations);
     expect(Object.values(useToolExecutionStore.getState().tools)).toEqual([
       expect.objectContaining({ status: 'succeeded', duration_ms: 1500 }),
     ]);
     useToolExecutionStore.getState().clear();
-    ingestTaskRuntimeToolExecutions(run, [finish]);
-    ingestTaskRuntimeToolExecutions(run, [start]);
+    ingestTaskRuntimeToolExecutions(run, [finish], childConversations);
+    ingestTaskRuntimeToolExecutions(run, [start], childConversations);
     expect(Object.values(useToolExecutionStore.getState().tools)).toEqual([
       expect.objectContaining({ status: 'succeeded', duration_ms: 1500 }),
     ]);

@@ -8,7 +8,7 @@ import type { JsonValue } from './serde_json/JsonValue';
 export type RuntimeArtifact = {
   id: string;
   run_id: string;
-  task_id: string | null;
+  execution_id: string | null;
   kind: ArtifactKind;
   title: string;
   path: string | null;

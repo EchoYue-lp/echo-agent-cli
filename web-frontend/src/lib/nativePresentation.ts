@@ -1,3 +1,4 @@
+import { nativeSequence, compareNativeSequence } from './nativeSequence';
 import type {
   ChatEventEnvelope,
   NativeJournalCursor,
@@ -21,7 +22,10 @@ export function isNativeJournalCursor(
   value: NativeJournalCursor | null | undefined
 ): value is NativeJournalCursor {
   return Boolean(
-    value && value.stream_id && Number.isSafeInteger(value.sequence) && value.sequence > 0
+    value &&
+    value.stream_id &&
+    nativeSequence(value.sequence) !== undefined &&
+    nativeSequence(value.sequence)! > 0n
   );
 }
 
@@ -33,7 +37,7 @@ export function earliestNativeJournalCursor(
   if (!isNativeJournalCursor(next)) return previous;
   if (!isNativeJournalCursor(previous)) return next;
   if (previous.stream_id !== next.stream_id) return null;
-  return next.sequence < previous.sequence ? next : previous;
+  return compareNativeSequence(next.sequence, previous.sequence) === -1 ? next : previous;
 }
 
 /** Keep the same Unicode preview contract as the original journal projection. */
@@ -132,8 +136,6 @@ export function presentationRecordFromEnvelope(
       ].includes(event.event)
     )
       payload = { kind: 'subagent', data: { event } };
-    else if (event.scope === 'run' && event.event === 'plan_revision_committed')
-      payload = { kind: 'task_revision', data: { event } };
     else return null;
   } else return null;
   return {
@@ -164,11 +166,7 @@ export function recordBelongsToTurn(
     return false;
   // 运行级提交通常没有父execution见证；root/cursor只能排序，不能授权归属。
   // 无精确关联的记录由会话级运行活动区去重展示，不能复制到同root每个续接轮。
-  if (record.payload.kind === 'task_revision')
-    return (
-      record.scope.turn_id === source.turn_id &&
-      record.payload.data.event.framework_event?.parent_execution_id === source.execution_id
-    );
+
   if (record.payload.kind === 'question_request' || record.payload.kind === 'question_released') {
     const scope = record.payload.data.identity.scope;
     return (
@@ -303,7 +301,9 @@ export function nativeToolMessageBindings(
         !record.event_id ||
         !record.content_hash ||
         !isNativeJournalCursor(record.cursor) ||
-        record.cursor.sequence > value.through_sequence ||
+        ![0, -1].includes(
+          compareNativeSequence(record.cursor.sequence, value.through_sequence) ?? 1
+        ) ||
         !recordBelongsToTurn(record, value.source)
       )
         continue;

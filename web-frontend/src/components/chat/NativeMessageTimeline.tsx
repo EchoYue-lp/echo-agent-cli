@@ -1,3 +1,4 @@
+import { compareNativeSequence, sameNativeSequence } from '../../lib/nativeSequence';
 import { type ReactElement, useId, useState } from 'react';
 import { ChevronDown, ChevronRight, ListTree } from 'lucide-react';
 import {
@@ -51,14 +52,6 @@ type ProcessEntry =
     }
   | { type: 'subagent'; key: string; run: SubagentRunState; cursor: NativeJournalCursor }
   | {
-      type: 'task';
-      key: string;
-      runId: string;
-      revision: number | null;
-      taskCount: number | null;
-      cursor: NativeJournalCursor;
-    }
-  | {
       type: 'question';
       key: string;
       identity: HitlRequestIdentity;
@@ -86,7 +79,7 @@ function messageTimelineItems(message: ChatMessage): TimelineItem[] {
     message.finalAnswerExecutionId === source.execution_id &&
     status.execution_id === source.execution_id &&
     status.request_id === source.request_id &&
-    status.sequence === source.sequence
+    sameNativeSequence(status.sequence, source.sequence)
       ? source
       : undefined;
   const renderedBlockIds = new Set<string>();
@@ -116,7 +109,7 @@ function messageTimelineItems(message: ChatMessage): TimelineItem[] {
         (identity) =>
           identity.request_id === block.request_id &&
           identity.block_id === block.block_id &&
-          identity.sequence === block.sequence &&
+          sameNativeSequence(identity.sequence, block.sequence) &&
           identity.publication_event_id === view.publication_event_id
       )
     )
@@ -179,6 +172,11 @@ const QUESTION_OUTCOME_VIEWS: Record<HitlRequestOutcome, ActivityStatusView> = {
 function QuestionActivityRow({ entry }: { entry: Extract<ProcessEntry, { type: 'question' }> }) {
   const pending = useChatStore((state) => state.pendingHitlRequests);
   const submitted = useChatStore((state) => state.submittedHitlIdentities);
+  const current = useChatStore((state) => state.currentGuiHitl);
+  const observation =
+    current && !current.reading && !current.error
+      ? current.items.find((item) => sameHitlIdentity(item.identity, entry.identity))
+      : undefined;
   const isPending = pending.some((request) => sameHitlIdentity(request.identity, entry.identity));
   const isSubmitted = submitted.some((identity) => sameHitlIdentity(identity, entry.identity));
   const status: ActivityStatusView =
@@ -186,16 +184,22 @@ function QuestionActivityRow({ entry }: { entry: Extract<ProcessEntry, { type: '
       ? { text: '请求结果冲突', tone: 'warning' }
       : entry.outcome
         ? QUESTION_OUTCOME_VIEWS[entry.outcome]
-        : entry.released
-          ? { text: '请求已结束 · 结果未记录', tone: 'neutral' }
-          : isPending && !isSubmitted
-            ? {
-                text: entry.identity.kind === 'approval' ? '等待确认' : '等待你回答',
-                tone: 'warning',
-              }
-            : isSubmitted
-              ? { text: '回复已提交，等待确认', tone: 'neutral' }
-              : { text: '请求已结束 · 结果未记录', tone: 'neutral' };
+        : observation?.status === 'unknown'
+          ? { text: '原请求状态待确认', tone: 'neutral' }
+          : observation?.status === 'pending' && !observation.gui_eligible
+            ? { text: '请求仍在等待 · 当前界面不可回复', tone: 'neutral' }
+            : observation?.status === 'pending' && !isPending
+              ? { text: '等待回复 · 原请求尚未载入', tone: 'warning' }
+              : entry.released && !isPending
+                ? { text: '请求结果未记录', tone: 'neutral' }
+                : isPending && !isSubmitted
+                  ? {
+                      text: entry.identity.kind === 'approval' ? '等待确认' : '等待你回答',
+                      tone: 'warning',
+                    }
+                  : isSubmitted
+                    ? { text: '回复已提交，等待确认', tone: 'neutral' }
+                    : { text: '请求结果未记录', tone: 'neutral' };
   const preview = previewText(entry.prompt, 96);
   return (
     <ActivityRow
@@ -210,10 +214,6 @@ function QuestionActivityRow({ entry }: { entry: Extract<ProcessEntry, { type: '
   );
 }
 
-function safeCount(value: unknown): number | null {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
 /** 只按同一原journal游标定位；缺cursor或中间有未定位atom时返回null，不猜位置。 */
 function insertionPosition(
   atoms: readonly { cursor?: NativeJournalCursor | null }[],
@@ -223,7 +223,8 @@ function insertionPosition(
   let after = atoms.length;
   atoms.forEach((atom, index) => {
     if (!isNativeJournalCursor(atom.cursor) || atom.cursor.stream_id !== anchor.stream_id) return;
-    if (atom.cursor.sequence <= anchor.sequence) before = index;
+    if ([0, -1].includes(compareNativeSequence(atom.cursor.sequence, anchor.sequence) ?? 1))
+      before = index;
     else if (after === atoms.length) after = index;
   });
   if (
@@ -265,6 +266,7 @@ export function projectNativeTimeline(
                 record.payload.kind === 'tool_call' && record.payload.data.call_id === callId
             );
             if (matches.length === 1) cursor = matches.at(0)?.cursor;
+            else if (transcript?.journalSource) cursor = transcript.journalSource;
           }
           return { type: 'entry' as const, entry, cursor };
         })
@@ -335,7 +337,7 @@ export function projectNativeTimeline(
   const seenQuestions = new Set<string>();
   const questions = records
     .filter((record) => record.payload.kind === 'question_request')
-    .sort((left, right) => left.cursor.sequence - right.cursor.sequence);
+    .sort((left, right) => compareNativeSequence(left.cursor.sequence, right.cursor.sequence) ?? 0);
   for (const record of questions) {
     if (record.payload.kind !== 'question_request') continue;
     // GUI and IM can both deliver the same original pair. They share one row.
@@ -356,29 +358,7 @@ export function projectNativeTimeline(
     });
     insertions.set(position, entries);
   }
-  // 计划提交是运行级事实，但有原journal cursor：按 cursor 插入对应轮次，
-  // 不按名称或相邻时间并入 task_create 工具调用。
-  for (const record of records) {
-    if (record.payload.kind !== 'task_revision') continue;
-    const event = record.payload.data.event;
-    if (event.scope !== 'run' || event.event !== 'plan_revision_committed') continue;
-    const position = insertionPosition(atoms, record.cursor);
-    if (position === null) continue;
-    const payload =
-      event.payload && typeof event.payload === 'object'
-        ? (event.payload as { revision?: unknown; task_count?: unknown })
-        : {};
-    const entries = insertions.get(position) ?? [];
-    entries.push({
-      type: 'task',
-      key: `task-revision:${record.event_id}`,
-      runId: event.run_id,
-      revision: safeCount(payload.revision),
-      taskCount: safeCount(payload.task_count),
-      cursor: record.cursor,
-    });
-    insertions.set(position, entries);
-  }
+
   const items: TimelineItem[] = [];
   const append = (entry: ProcessEntry) => {
     const previous = items.at(-1);
@@ -387,7 +367,7 @@ export function projectNativeTimeline(
   };
   for (let index = 0; index <= atoms.length; index += 1) {
     for (const entry of (insertions.get(index) ?? []).sort(
-      (a, b) => a.cursor.sequence - b.cursor.sequence
+      (a, b) => compareNativeSequence(a.cursor.sequence, b.cursor.sequence) ?? 0
     ))
       append(entry);
     const atom = atoms.at(index);
@@ -419,20 +399,6 @@ function processEntryRows(
           total={reasoningTotal}
           content={entry.content}
           kind="reasoning"
-        />
-      );
-    }
-    if (entry.type === 'task') {
-      const detail =
-        entry.revision != null && entry.taskCount != null
-          ? `计划已提交 · 第 ${entry.revision} 版，共 ${entry.taskCount} 项`
-          : '计划已提交';
-      return (
-        <ActivityRow
-          key={entry.key}
-          kind="task"
-          summary={detail}
-          title={`运行 ${entry.runId} · ${detail}`}
         />
       );
     }

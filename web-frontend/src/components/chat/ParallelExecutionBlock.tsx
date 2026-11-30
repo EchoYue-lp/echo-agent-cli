@@ -66,7 +66,6 @@ export const ParallelExecutionBlock = memo(function ParallelExecutionBlock({
   messageId,
 }: ParallelExecutionBlockProps) {
   const activeRun = useTaskRuntimeStore((s) => s.activeRun);
-  const plan = useTaskRuntimeStore((s) => s.plan);
   const runs = useSubagentRunStore((s) => s.runs);
   const messages = useChatStore((s) => s.messages);
   const { lastAssistantMessageId, knownMessageIds } = useMemo(() => {
@@ -98,11 +97,7 @@ export const ParallelExecutionBlock = memo(function ParallelExecutionBlock({
   return (
     <>
       {visibleRuns.map((w) => (
-        <SubagentStreamBlock
-          key={`${w.runId}:${w.subagentRunId}`}
-          run={w}
-          taskTitle={plan?.tasks.find((task) => task.id === w.taskId)?.title}
-        />
+        <SubagentStreamBlock key={`${w.runId}:${w.subagentRunId}`} run={w} />
       ))}
     </>
   );

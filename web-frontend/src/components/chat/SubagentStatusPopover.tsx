@@ -8,7 +8,7 @@ import {
   Loader2,
   XCircle,
 } from 'lucide-react';
-import type { SubagentStatus } from '../../generated';
+import type { SubagentStatus } from '../../stores/subagentRunStore';
 import {
   SUBAGENT_PAGE_SIZE,
   sortSubagentRuns,
@@ -34,6 +34,12 @@ const GROUP_TITLE: Record<SubagentGroup, string> = {
 };
 
 const STATUS_TEXT: Record<SubagentStatus, string> = {
+  accepted: '已接纳',
+  paused: '已暂停',
+  unknown: '状态待确认',
+  interrupted: '已中断',
+  rejected: '准入拒绝',
+
   running: '运行中',
   completed: '已完成',
   failed: '失败',
@@ -98,11 +104,7 @@ function SubagentRow({
             <span className="truncate text-[12px] text-[var(--text-primary)]">
               {record.agent || '子智能体'}
             </span>
-            {typeof record.attempt === 'number' && record.attempt > 1 && (
-              <span className="shrink-0 rounded bg-[var(--bg-tertiary)] px-1 text-[9px] text-[var(--text-tertiary)]">
-                第 {record.attempt} 次
-              </span>
-            )}
+
             <span className="ml-auto shrink-0 text-[10px] text-[var(--text-tertiary)]">
               {unconfirmedRunning ? '运行状态待确认' : STATUS_TEXT[record.status]}
             </span>

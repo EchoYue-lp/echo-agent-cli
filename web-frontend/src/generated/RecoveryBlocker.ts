@@ -6,7 +6,6 @@
  */
 export type RecoveryBlocker = {
   run_id: string;
-  task_id: string;
   execution_id: string | null;
   call_id: string | null;
   tool_name: string | null;

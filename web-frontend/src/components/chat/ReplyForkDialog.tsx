@@ -6,6 +6,8 @@ import {
   type ConversationForkPreparation,
   type ConversationForkRequest,
   type ConversationForkReceipt,
+  type ConversationOperationAnchor,
+  sameConversationAnchor,
   type ProductDataScope,
   type ProjectSource,
 } from '../../api/endpoints';
@@ -23,7 +25,7 @@ export interface ReplyForkSource {
   conversationId: string;
   conversationEpoch: number;
   navigationEpoch: number;
-  userTurnIndex: number;
+  anchor: ConversationOperationAnchor;
   requestId: string;
 }
 
@@ -108,7 +110,7 @@ export function ReplyForkDialog({
       preparing.current = conversationApi.prepareFork(
         source.scope,
         source.conversationId,
-        source.userTurnIndex,
+        source.anchor,
         source.requestId
       );
     void preparing.current.then(
@@ -119,7 +121,7 @@ export function ReplyForkDialog({
           value.source_id !== source.conversationId ||
           value.workspace_id !== source.scope.workspaceId ||
           value.workspace_generation !== source.scope.workspaceGeneration ||
-          value.user_turn_index !== source.userTurnIndex
+          !sameConversationAnchor(value.anchor, source.anchor)
         ) {
           setError('分叉来源回执不匹配，请关闭后重新打开');
           return;

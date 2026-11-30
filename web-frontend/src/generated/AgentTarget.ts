@@ -11,12 +11,10 @@ export type AgentTarget =
       workspace_generation: string | null;
     }
   | {
-      type: 'task_subagent';
+      type: 'agent_invocation';
       workspace_id: string;
-      run_id: string;
-      task_id: string;
-      plan_revision: number;
+      parent_run_id: string;
+      session_id: string;
       execution_id: string;
-      attempt: number;
-      workspace_generation: string | null;
+      scope_generation: string;
     };

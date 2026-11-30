@@ -1,4 +1,6 @@
-import { useEffect, useState } from 'react';
+import { toolExecutionScope } from '../../lib/toolExecutionScope';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { readToolMetadata } from '../../lib/toolExecutionRead';
 import { toolExecutionApi } from '../../api/endpoints';
 import { sentAgentReceipt, receiptConversation } from '../../lib/agentCommunication';
 import { openAgentConversation } from '../../lib/openAgentConversation';
@@ -19,8 +21,11 @@ export function AgentSentMessage({
   tool: ToolExecution;
   transcript?: TranscriptToolRecord;
 }) {
+  const scope = useMemo(() => toolExecutionScope(tool), [tool]);
   const binding = JSON.stringify([
     tool.workspace_id,
+    tool.workspace_generation ?? null,
+    tool.database_id ?? null,
     tool.conversation_id,
     tool.id,
     tool.call_id,
@@ -31,13 +36,25 @@ export function AgentSentMessage({
     binding: string;
     manifest: ToolExecutionDetailManifest;
   } | null>(null);
+  const readGeneration = useRef(0);
+  const [dataRead, setDataRead] = useState<{
+    binding: string;
+    json: string;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
   useEffect(() => {
+    readGeneration.current += 1;
     let current = true;
-    if (tool.status === 'succeeded' && tool.detail_ref) {
+    if (tool.status === 'succeeded' && tool.detail_ref && scope) {
       void toolExecutionApi
-        .detail(tool.workspace_id, tool.detail_ref)
+        .detail(scope, tool.detail_ref)
         .then((manifest) => {
-          if (current && manifest.id === tool.id && manifest.invocation.name === tool.name)
+          if (
+            current &&
+            manifest.id === tool.id &&
+            (!manifest.invocation || manifest.invocation.name === tool.name)
+          )
             setDetail({ binding, manifest });
         })
         .catch(() => {
@@ -46,11 +63,56 @@ export function AgentSentMessage({
     }
     return () => {
       current = false;
+      readGeneration.current += 1;
     };
-  }, [binding, tool.workspace_id, tool.detail_ref, tool.id, tool.name, tool.status]);
-  const receipt = sentAgentReceipt(detail?.binding === binding ? detail.manifest : null);
+  }, [binding, scope, tool.workspace_id, tool.detail_ref, tool.id, tool.name, tool.status]);
+  const manifest = detail?.binding === binding ? detail.manifest : null;
+  const scopedRead = dataRead?.binding === binding ? dataRead : null;
+  const receipt = sentAgentReceipt(manifest, tool.name, scopedRead?.json || undefined);
   const target = receipt ? receiptConversation(receipt) : null;
-  if (!receipt || !target) return <InlineToolCall toolId={tool.id} transcript={transcript} />;
+  const loadReceipt = async () => {
+    const reference = manifest?.result?.data_ref;
+    if (!manifest || !scope || !reference || scopedRead?.loading) return;
+    const generation = readGeneration.current;
+    const owns = () => generation === readGeneration.current;
+    setDataRead({ binding, json: '', loading: true, error: null });
+    try {
+      const json = await readToolMetadata(scope, tool.detail_ref, reference, owns);
+      if (!owns()) return;
+      if (!sentAgentReceipt(manifest, tool.name, json))
+        throw new Error('原结果未提供可导航的消息投递记录');
+      setDataRead({ binding, json, loading: false, error: null });
+    } catch (error) {
+      if (owns())
+        setDataRead({
+          binding,
+          json: '',
+          loading: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+    }
+  };
+  if (!receipt || !target)
+    return (
+      <>
+        <InlineToolCall toolId={tool.id} transcript={transcript} />
+        {manifest?.result?.data_deferred && (
+          <button
+            type="button"
+            disabled={scopedRead?.loading}
+            className="ml-5 text-xs text-[var(--text-tertiary)]"
+            onClick={() => void loadReceipt()}
+          >
+            读取消息投递记录
+          </button>
+        )}
+        {scopedRead?.error && (
+          <p role="status" className="ml-5 text-xs">
+            {scopedRead.error}
+          </p>
+        )}
+      </>
+    );
   const label = ['failed', 'rejected', 'cancelled'].includes(receipt.outcome ?? '')
     ? '消息投递失败'
     : receipt.outcome === 'unknown'

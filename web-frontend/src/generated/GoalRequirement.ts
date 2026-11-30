@@ -9,8 +9,6 @@
 export type GoalRequirement = {
   requirement_id: string;
   goal_revision: number;
-  plan_revision: number;
-  task_id: string;
   title: string;
   description: string;
   requirement_sha256: string;

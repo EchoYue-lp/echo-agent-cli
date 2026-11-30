@@ -16,6 +16,7 @@ import { useSubagentRunStore } from '../../stores/subagentRunStore';
 import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { useChatStore } from '../../stores/chatStore';
 import { useToolExecutionStore } from '../../stores/toolExecutionStore';
+import { AssistantPreview } from './AssistantPreview';
 
 interface MessageBubbleProps {
   message: ChatMessage;
@@ -27,6 +28,7 @@ interface MessageBubbleProps {
   hideProcess?: boolean;
   hideBody?: boolean;
   hideParallel?: boolean;
+  hidePreview?: boolean;
 }
 
 function formatFileSize(bytes: number): string {
@@ -132,6 +134,7 @@ export const MessageBubble = memo(function MessageBubble({
   hideProcess = false,
   hideBody = false,
   hideParallel = false,
+  hidePreview = false,
 }: MessageBubbleProps) {
   const isUser = message.role === 'user' && !message.internalAgent;
   const [editing, setEditing] = useState(false);
@@ -276,7 +279,8 @@ export const MessageBubble = memo(function MessageBubble({
   }
 
   // Canonical history includes empty assistant rows for tool calls. Render only
-  // their visible projections; ChatPanel owns the single empty-stream status.
+  // their visible projections; an owned preview remains separately subscribed
+  // while the canonical assistant row has no body yet.
   if (
     !isUser &&
     !hasBody &&
@@ -288,7 +292,7 @@ export const MessageBubble = memo(function MessageBubble({
     !hasExecutionProcess &&
     !message.internalAgent
   ) {
-    return null;
+    return hidePreview ? null : <AssistantPreview messageIds={[message.id]} />;
   }
 
   return (
@@ -475,6 +479,9 @@ export const MessageBubble = memo(function MessageBubble({
               ))}
 
             {/* Final text — no left border, plain markdown flow */}
+            {!hidePreview && !message.internalAgent && (
+              <AssistantPreview messageIds={[message.id]} />
+            )}
             {hasBody && (
               <div className="group/msg relative">
                 {editing ? (

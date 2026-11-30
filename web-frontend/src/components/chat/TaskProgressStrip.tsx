@@ -1,13 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight, ListTodo } from 'lucide-react';
-import type { TodoItem, TodoStatus } from '../../generated';
+import type { WorkTodo } from '../../types/ordinaryWork';
+import type { WorkTodoStatus } from '../../lib/workArrangementPresentation';
 import {
   TASK_PAGE_SIZE,
   TODO_STATUS_LABEL,
   taskProgressSegments,
   type ConversationTaskProgress,
 } from '../../lib/conversationRuntimePresentation';
-import { useElementWidth } from '../../hooks/useElementWidth';
 
 /**
  * 输入框上方的任务条。
@@ -17,19 +17,12 @@ import { useElementWidth } from '../../hooks/useElementWidth';
  * 高度内滚动，保证输入框、停止按钮和 HITL 始终可达。
  */
 
-const NARROW_WIDTH = 560;
-
-function statusTone(status: TodoStatus): string {
+function statusTone(status: WorkTodoStatus): string {
   switch (status) {
-    case 'running':
+    case 'in_progress':
       return 'text-[var(--accent)]';
     case 'completed':
       return 'text-[var(--color-success)]';
-    case 'failed':
-    case 'timed_out':
-      return 'text-[var(--color-error)]';
-    case 'blocked':
-      return 'text-[var(--color-warning)]';
     default:
       return 'text-[var(--text-tertiary)]';
   }
@@ -38,75 +31,51 @@ function statusTone(status: TodoStatus): string {
 export function TaskProgressStrip({
   progress,
   todos,
-  onLocateTask,
+  onMore,
 }: {
   progress: ConversationTaskProgress;
-  todos: readonly TodoItem[];
-  onLocateTask: (taskId: string) => void;
+  todos: readonly WorkTodo[];
+  onMore?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [visibleCount, setVisibleCount] = useState(TASK_PAGE_SIZE);
-  const sectionRef = useRef<HTMLElement | null>(null);
-  const width = useElementWidth(sectionRef);
-  const compact = width > 0 && width < NARROW_WIDTH;
 
   useEffect(() => {
     if (!expanded) setVisibleCount(TASK_PAGE_SIZE);
   }, [expanded]);
-  // 版本错配或计划消失时收起，避免展开面板指向已经不存在的计划。
+  // 来源未就绪时收起，避免展示不属于当前运行的工作安排。
   useEffect(() => {
-    if (progress.state !== 'ready') setExpanded(false);
+    if (!['ready', 'incomplete'].includes(progress.state)) setExpanded(false);
   }, [progress.state]);
 
   if (progress.state === 'hidden') return null;
 
   const scopedTodos = todos.slice();
   const visibleTodos = scopedTodos.slice(0, visibleCount);
-  const segments = taskProgressSegments(progress.counts, { compact });
+  const segments = taskProgressSegments(progress.counts);
 
   return (
-    <section
-      ref={sectionRef}
-      className="mb-1 w-full text-xs"
-      aria-label="当前任务进度"
-      data-state={progress.state}
-    >
+    <section className="mb-1 w-full text-xs" aria-label="当前工作安排" data-state={progress.state}>
       <div className="flex items-center gap-2">
         <span className="flex shrink-0 items-center gap-1 text-[var(--text-tertiary)]">
           <ListTodo size={12} aria-hidden="true" />
-          任务
+          工作安排
         </span>
-        {progress.state === 'generating' && (
-          <span className="min-w-0 flex-1 truncate text-[var(--text-tertiary)]">
-            任务计划生成中
-          </span>
-        )}
-        {progress.state === 'stale' && (
-          <span className="min-w-0 flex-1 truncate text-[var(--color-warning)]">
-            目标已更新，计划待同步
-          </span>
-        )}
-        {progress.state === 'no-plan' && (
-          <span className="min-w-0 flex-1 truncate text-[var(--text-tertiary)]">
-            当前目标还没有可用计划
-          </span>
-        )}
-        {progress.state === 'ready' && (
+        {['ready', 'incomplete'].includes(progress.state) && (
           <span className="min-w-0 flex-1 truncate text-[var(--text-secondary)]">
             {segments.map((segment, index) => (
               <span key={segment.status}>
                 {index > 0 && <span className="mx-1 text-[var(--text-tertiary)]">·</span>}
-                <span
-                  className={segment.status === 'attention' ? 'text-[var(--color-warning)]' : ''}
-                >
+                <span className="">
                   {segment.count} {segment.label}
                 </span>
               </span>
             ))}
-            {segments.length === 0 && '暂无任务'}
+            {segments.length === 0 && '当前页没有工作项'}
+            {progress.state === 'incomplete' && <span> · 仅当前已读页</span>}
           </span>
         )}
-        {progress.state === 'ready' && (
+        {['ready', 'incomplete'].includes(progress.state) && (
           <button
             type="button"
             onClick={() => setExpanded((value) => !value)}
@@ -119,7 +88,7 @@ export function TaskProgressStrip({
           </button>
         )}
       </div>
-      {expanded && progress.state === 'ready' && (
+      {expanded && ['ready', 'incomplete'].includes(progress.state) && (
         <div
           id="task-progress-list"
           className="mt-1 overflow-y-auto rounded-md border border-[var(--border-secondary)] bg-[var(--bg-secondary)]"
@@ -127,27 +96,23 @@ export function TaskProgressStrip({
         >
           <ul className="divide-y divide-[var(--border-secondary)]">
             {visibleTodos.map((todo) => (
-              <li key={todo.id}>
-                <button
-                  type="button"
-                  onClick={() => onLocateTask(todo.task_id)}
-                  className="flex w-full items-center gap-2 px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
-                >
+              <li key={todo.todo_id}>
+                <div className="flex w-full items-center gap-2 px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none">
                   <span className={`shrink-0 ${statusTone(todo.status)}`}>
                     {TODO_STATUS_LABEL[todo.status]}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-[var(--text-secondary)]">
-                    {todo.title}
+                    {todo.content}
                   </span>
-                  {todo.owner_agent && (
-                    <span className="max-w-[120px] shrink-0 truncate text-[10px] text-[var(--text-tertiary)]">
-                      {todo.owner_agent}
-                    </span>
-                  )}
-                </button>
+                </div>
               </li>
             ))}
           </ul>
+          {progress.state === 'incomplete' && (
+            <button type="button" onClick={onMore}>
+              继续读取工作安排
+            </button>
+          )}
           {scopedTodos.length > visibleTodos.length && (
             <button
               type="button"

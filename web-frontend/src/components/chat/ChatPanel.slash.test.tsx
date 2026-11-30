@@ -70,7 +70,7 @@ const run: TaskRun = {
   goal_revision: 2,
   goal_sha256: 'hash',
   status: 'paused',
-  plan_id: null,
+
   route: 'diagnostic',
   attended_mode: 'attended',
   domain_profile: 'general',
@@ -130,6 +130,9 @@ beforeEach(() => {
       workspaceGeneration: workspace.product_data_generation,
     },
     todos: [],
+    nextTodoAfterId: null,
+    invocations: [],
+    nextInvocationAfterId: null,
     continuation: null,
     backgroundCells: [],
     error: null,
@@ -189,7 +192,42 @@ function send(input: HTMLTextAreaElement, text: string) {
   fireEvent.keyDown(input, { key: 'Enter' });
 }
 
-describe('Eclip slash commands through the real composer', () => {
+describe('Echo slash commands through the real composer', () => {
+  it.each([
+    { model: false, attachment: false },
+    { model: true, attachment: false },
+    { model: false, attachment: true },
+    { model: true, attachment: true },
+  ])(
+    'rejects retired workflow before model or attachment submission: %j',
+    async ({ model, attachment }) => {
+      if (!model) mocks.models.mockResolvedValue({ default_model_id: null, models: [] });
+      const input = await editor();
+      if (attachment) {
+        const chooser = document.querySelector<HTMLInputElement>('input[type="file"]');
+        if (!chooser) throw new Error('original attachment chooser unavailable');
+        fireEvent.change(chooser, {
+          target: { files: [new File(['原附件'], 'retired-workflow.txt', { type: 'text/plain' })] },
+        });
+      }
+      const settingsBefore = useUiStore.getState().settingsOpen;
+      const command = model ? '/workflow run 原图' : '/workflows create 原图';
+      send(input, command);
+      await waitFor(() =>
+        expect(
+          useToastStore.getState().toasts.some((item) => item.message.includes('已退役工作流'))
+        ).toBe(true)
+      );
+      expect(input.value).toBe(command);
+      expect(useUiStore.getState().settingsOpen).toBe(settingsBefore);
+      expect(mocks.send).not.toHaveBeenCalled();
+      expect(update).not.toHaveBeenCalled();
+      expect(pause).not.toHaveBeenCalled();
+      expect(createSide).not.toHaveBeenCalled();
+      if (attachment) expect(screen.getByText('retired-workflow.txt')).toBeTruthy();
+    }
+  );
+
   it('opens the Goal editor without a model or a model turn', async () => {
     mocks.models.mockResolvedValue({ default_model_id: null, models: [] });
     const input = await editor();
@@ -278,6 +316,22 @@ describe('Eclip slash commands through the real composer', () => {
     await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
     expect(mocks.send.mock.calls[0]?.[0]).toBe('实现新目标');
     expect(mocks.send.mock.calls[0]?.[3].payload.text).toBe('实现新目标');
+  });
+
+  it('starts a new user turn after an Interrupted run instead of editing or resuming the old run', async () => {
+    const interrupted = { ...run, status: 'interrupted' as const };
+    useTaskRuntimeStore.setState({ activeRun: interrupted });
+    const resume = vi.spyOn(useTaskRuntimeStore.getState(), 'resumeTaskRun');
+    mocks.latest.mockResolvedValue(interrupted);
+    mocks.send.mockResolvedValue(true);
+    const input = await editor();
+    send(input, '/goal 接着核验上次结果');
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[0]).toBe('接着核验上次结果');
+    expect(update).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
+    expect(useTaskRuntimeStore.getState().activeRun?.status).toBe('interrupted');
+    resume.mockRestore();
   });
 
   it('opens a new Goal form and sends only after confirmation', async () => {

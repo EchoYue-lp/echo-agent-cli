@@ -1,4 +1,9 @@
 // @vitest-environment jsdom
+import {
+  historyDomainFixture,
+  historyDomainRestore,
+  historyDomainWorkspace,
+} from '../../testing/historyDomainFixture';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import cold from '../../fixtures/native-presentation-cold.json';
@@ -25,9 +30,51 @@ import { useToolExecutionStore } from '../../stores/toolExecutionStore';
 import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { ConversationTimeline } from './ConversationTimeline';
 import { projectNativeTimeline } from './NativeMessageTimeline';
+/** 原领域原件保留；这里只构造合成的新无图transport坐标，不签实际Rust IPC。 */
+function currentDomainMessages(messages: readonly unknown[]): unknown[] {
+  const object = (value: unknown): value is Record<string, unknown> =>
+    value !== null && typeof value === 'object' && !Array.isArray(value);
+  return messages.map((original) => {
+    if (
+      !object(original) ||
+      !object(original.native_presentation) ||
+      !Array.isArray(original.native_presentation.records)
+    )
+      return original;
+    const records = original.native_presentation.records.map((record: unknown) => {
+      if (
+        !object(record) ||
+        !object(record.payload) ||
+        record.payload.kind !== 'subagent' ||
+        !object(record.payload.data) ||
+        !object(record.payload.data.event)
+      )
+        return record;
+      const oldEvent = record.payload.data.event;
+      const metadata = oldEvent.framework_event;
+      if (
+        !object(metadata) ||
+        typeof metadata.execution_id !== 'string' ||
+        metadata.execution_id !== oldEvent.subagent_run_id
+      )
+        throw new Error('原领域夹具缺少独立调用身份');
+      const event: Record<string, unknown> = { ...oldEvent, execution_id: metadata.execution_id };
+      const currentMetadata = { ...metadata };
+      for (const key of ['subagent_run_id', 'task_id']) delete event[key];
+      for (const key of ['task_id', 'plan_revision', 'attempt']) delete currentMetadata[key];
+      event.framework_event = currentMetadata;
+      return { ...record, payload: { ...record.payload, data: { ...record.payload.data, event } } };
+    });
+    return { ...original, native_presentation: { ...original.native_presentation, records } };
+  });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
-  useWorkspaceStore.setState({ current: null, isLoading: false });
+  useWorkspaceStore.setState({
+    current: historyDomainWorkspace(cold.cold.source.workspace_id, 'synthetic-domain-generation'),
+    isLoading: false,
+  });
   useConversationStore.setState({
     workspaceId: cold.cold.source.workspace_id,
     activeId: null,
@@ -37,18 +84,34 @@ beforeEach(() => {
   useSubagentRunStore.getState().clear();
   useToolExecutionStore.getState().clear();
   useTaskRuntimeStore.getState().reset();
-  mocks.get.mockResolvedValue({ messages: cold.messages });
-  mocks.restore.mockResolvedValue({ success: true });
+  mocks.get.mockResolvedValue(
+    historyDomainFixture(
+      currentDomainMessages(cold.messages),
+      cold.cold.source.workspace_id,
+      cold.cold.source.conversation_id,
+      'synthetic-domain-generation'
+    )
+  );
+  mocks.restore.mockResolvedValue(
+    historyDomainRestore(
+      cold.cold.source.workspace_id,
+      cold.cold.source.conversation_id,
+      'synthetic-domain-generation'
+    )
+  );
   mocks.tools.mockResolvedValue([]);
 });
 afterEach(cleanup);
-describe('真实Rust裁剪冷恢复DTO进入原conversationStore与React', () => {
+describe('原Rust领域夹具经合成当前传输身份进入store与React（非真实IPC验收）', () => {
   it('保持原cursor交错、共享补充、子运行及最终结果外的图表', async () => {
     const source = cold.cold.source;
     expect(await useConversationStore.getState().loadConversation(source.conversation_id)).toBe(
       true
     );
-    expect(mocks.get).toHaveBeenCalledWith(source.workspace_id, source.conversation_id);
+    expect(mocks.get).toHaveBeenCalledWith(source.workspace_id, source.conversation_id, {
+      limit: 50,
+      workspaceGeneration: 'synthetic-domain-generation',
+    });
     const messages = useChatStore.getState().messages;
     expect(messages).toHaveLength(3);
     expect(

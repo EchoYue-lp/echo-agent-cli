@@ -261,8 +261,13 @@ describe('canonical chat event v4 contract', () => {
         },
       },
     } as unknown as ChatEventEnvelope;
-    handleChatEventEnvelope(envelope, context());
-    expect(useChatStore.getState().pendingHitlRequests.at(0)).toMatchObject({ identity });
+    const ctx = { ...context(), onHitlCurrentChanged: vi.fn() };
+    handleChatEventEnvelope(envelope, ctx);
+    expect(useChatStore.getState().pendingHitlRequests).toEqual([]);
+    expect(ctx.onHitlCurrentChanged).toHaveBeenCalledWith(
+      'workspace-original',
+      'conversation-original'
+    );
   });
 
   it('keeps a historical HITL event without a target out of the active reply queue', () => {
@@ -487,8 +492,8 @@ describe('canonical chat event v4 contract', () => {
           conversation_id: 'conversation-1',
           run_id: '',
           scope: 'subagent',
-          task_id: null,
-          subagent_run_id: 'execution-1',
+
+          execution_id: 'execution-1',
           event: 'thinking_delta',
           agent: 'explorer',
           payload: { content: 'inspect the repository' },
@@ -507,9 +512,8 @@ describe('canonical chat event v4 contract', () => {
             agent_name: 'explorer',
             parent_execution_id: null,
             agent_path: 'primary/explorer',
-            task_id: null,
+
             attempt: 1,
-            plan_revision: null,
           },
         },
       },

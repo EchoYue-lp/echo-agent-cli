@@ -127,7 +127,7 @@ describe('HITL release replay ownership', () => {
     ctx.isCancelledRef.current = true;
     handleChatEventEnvelope(envelope(original), ctx);
     expect(useChatStore.getState().pendingHitlRequests).toEqual([]);
-    expect(useChatStore.getState().runStatus).toBe('running');
+    expect(useChatStore.getState().runStatus).toBe('waiting_input');
     expect(ctx.isCancelledRef.current).toBe(true);
   });
 });

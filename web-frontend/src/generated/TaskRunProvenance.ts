@@ -5,4 +5,4 @@
  * from `route`: route is diagnostic text, while provenance controls recovery
  * and surface projection without reviving a string-based interaction mode.
  */
-export type TaskRunProvenance = 'conversation_turn' | 'orchestrated';
+export type TaskRunProvenance = 'conversation_turn' | 'long_running';

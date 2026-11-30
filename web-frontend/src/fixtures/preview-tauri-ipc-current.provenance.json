@@ -1,0 +1,26 @@
+{
+  "export_receipt": ".echo-semantic/local/sqlite-goal-20261113-r01/finalization-r01/desktop-light-r175/wire-r175-r01-preview-global.receipt.json",
+  "export_receipt_sha256": "bcad023c9eeeaa516fbbb8deffd6de5fd5d6165a13c69ccb7f6b7e495cc0cc7e",
+  "producer_executable_sha256": "1eaa79f8ef1f93c07a907d50a3182e6d71b03bf51ca26ad60e517c51a4c5ab53",
+  "producer_binding": ".echo-semantic/local/sqlite-goal-20261113-r01/finalization-r01/validation-coordinator/gui-desktop-r175-artifacts/program-dep-source-binding.json",
+  "producer_binding_sha256": "e74506a2cadadfb0299aa680bcdf7f3503c101d6d45fba8010f515a9bdb1fadc",
+  "producer_source_freeze": ".echo-semantic/local/sqlite-goal-20261113-r01/finalization-r01/desktop-light-r175/source-freeze.json",
+  "producer_source_freeze_sha256": "907718e748b3f23e9a0b41e724a3934927d82cf249200be6fe9b742a5a963196",
+  "not_exercised": [
+    "AppHandle_command_invocation",
+    "AppHandle_IPC",
+    "actual_OS_GUI",
+    "real_provider",
+    "phone",
+    "SDKHost",
+    "mainCI",
+    "Git_delivery"
+  ],
+  "schema": "echo-preview-current-wire-provenance-v1",
+  "bytes": 524019,
+  "sha256": "5cf5aba82126224f01cbacefcd90de6e1e64d1942135e13888e2f2d55bcfb57b",
+  "producer_source_sha256": {
+    "chat": "b73244757c1125fe43a9ea8d6acc44a14a958a2ae84ca3253fa476711aa827cb",
+    "chat_preview_tests": "268a8a87fc3263e32567d0868de73728495882bb351e0ef159838f53e1f237ed"
+  }
+}

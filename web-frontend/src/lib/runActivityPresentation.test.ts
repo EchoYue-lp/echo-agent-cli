@@ -15,7 +15,7 @@ function event(
   return {
     seq,
     run_id,
-    task_id: null,
+
     step_id: null,
     event_type,
     payload,
@@ -33,7 +33,7 @@ describe('goalActivities', () => {
           reason: '用户调整范围',
         }),
         event('2', 'run_goal_updated', { new_goal_revision: 9 }, 'other-run'),
-        event('3', 'task_completed', { new_goal_revision: 4 }),
+        event('3', 'completed', { new_goal_revision: 4 }),
         event('4', 'run_goal_updated', null),
       ],
       'run-1'

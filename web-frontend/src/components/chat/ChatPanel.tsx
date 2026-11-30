@@ -1,3 +1,4 @@
+import { prepareHistoryResend } from '../../lib/prepareHistoryResend';
 import {
   agentInputMessages,
   withAgentInputs,
@@ -27,7 +28,11 @@ import { useTauriChat, type ChatSendSubmission } from '../../hooks/useTauriChat'
 import { productDataScope, sameProductDataScope } from '../../lib/productDataScope';
 import { configuredModelPresentation, modelLabel } from '../../lib/modelPresentation';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
-import { useConversationStore } from '../../stores/conversationStore';
+import {
+  captureConversationView,
+  conversationCanSend,
+  useConversationStore,
+} from '../../stores/conversationStore';
 import type { SideConversationSource } from '../../stores/conversationStore';
 import { useToastStore } from '../../stores/toastStore';
 import { readInputForScope, useSubagentRunStore } from '../../stores/subagentRunStore';
@@ -42,6 +47,7 @@ import {
   PAUSE_REASON_LABEL,
   goalPauseAvailability,
   goalResumeAvailability,
+  taskRunFollowupNotice,
 } from '../../lib/taskRunPresentation';
 import { ConversationRuntimeHeader } from './ConversationRuntimeHeader';
 import { TaskProgressStrip } from './TaskProgressStrip';
@@ -59,7 +65,6 @@ import {
   GripVertical,
   MoreHorizontal,
   PanelRightOpen,
-  Workflow,
   X,
 } from 'lucide-react';
 import { taskRuntimeApi, type ProductDataScope } from '../../api/endpoints';
@@ -68,8 +73,11 @@ import type { QueuedChatInput } from '../../hooks/useTauriChat';
 import { useContextPaneStore } from '../../stores/contextPaneStore';
 import { useWorkspaceViewStore } from '../../stores/workspaceViewStore';
 import { useUiStore } from '../../stores/uiStore';
-import { useToolExecutionStore } from '../../stores/toolExecutionStore';
-import { dispatchGuiSlashCommand, parseGuiSlashCommand } from '../../lib/slashCommands';
+import {
+  dispatchGuiSlashCommand,
+  parseGuiSlashCommand,
+  retiredGuiSlashCommandMessage,
+} from '../../lib/slashCommands';
 import { AgentPane } from './AgentPane';
 import { workspaceLocationLabel } from '../../lib/workspacePresentation';
 import { CHAT_GUTTER } from '../../lib/layoutMetrics';
@@ -89,6 +97,10 @@ type GoalCommandSource = Omit<SideConversationSource, 'conversationId'> & {
   requestId: string;
   text: string;
 };
+
+function taskRunIsTerminal(status: TaskRun['status']): boolean {
+  return ['completed', 'cancelled', 'failed', 'interrupted'].includes(status);
+}
 
 function ownsCommandContext(source: GoalCommandSource | SideConversationSource) {
   const workspace = useWorkspaceStore.getState();
@@ -110,6 +122,7 @@ function ownsCommandSource(source: GoalCommandSource | SideConversationSource) {
 export function ChatPanel() {
   const messages = useChatStore((s) => s.messages);
   const pendingHitlRequests = useChatStore((s) => s.pendingHitlRequests);
+  const currentGuiHitl = useChatStore((s) => s.currentGuiHitl);
   const pendingHitlRequest = pendingHitlRequests.at(0) ?? null;
   const focusedHitlIdentity = useChatStore((s) => s.focusedHitlIdentity);
   const hitlFocusVersion = useChatStore((s) => s.hitlFocusVersion);
@@ -152,9 +165,8 @@ export function ChatPanel() {
   const subagentRuns = useSubagentRunStore((state) => state.runs);
   const subagentReadBinding = useSubagentRunStore((state) => state.readBinding);
   const openSubagent = useContextPaneStore((state) => state.openSubagent);
-  const openTask = useContextPaneStore((state) => state.openTask);
-  const taskPlan = useTaskRuntimeStore((state) => state.plan);
   const taskTodos = useTaskRuntimeStore((state) => state.todos);
+  const hasMoreWorkTodos = useTaskRuntimeStore((state) => state.nextTodoAfterId !== null);
   // 顶部摘要只认当前会话范围；右栏查看历史 run 不改变这里。
   const runtimeScope: RuntimePresentationScope = useMemo(() => {
     const scope = productDataScope(currentWorkspace);
@@ -177,11 +189,14 @@ export function ChatPanel() {
       ? activeTaskRun
       : null;
   const taskStripProgress = useMemo(
-    () => conversationTaskProgress(taskStripRun, taskPlan, taskTodos),
-    [taskStripRun, taskPlan, taskTodos]
+    () => conversationTaskProgress(taskStripRun, taskTodos, hasMoreWorkTodos),
+    [taskStripRun, taskTodos, hasMoreWorkTodos]
   );
   const taskStripTodos = useMemo(
-    () => (taskStripRun ? taskTodos.filter((todo) => todo.run_id === taskStripRun.run_id) : []),
+    () =>
+      taskStripRun
+        ? taskTodos.filter((todo) => todo.owner.owner_run_id === taskStripRun.run_id)
+        : [],
     [taskStripRun, taskTodos]
   );
   const subagentSummary = useMemo(
@@ -291,6 +306,9 @@ export function ChatPanel() {
   const {
     sendMessage,
     sendApproval,
+    loadCurrentGuiHitlRequest,
+    refreshCurrentGuiHitlRequests,
+    loadMoreCurrentGuiHitlRequests,
     sendInput,
     sendSelection,
     cancel,
@@ -313,42 +331,62 @@ export function ChatPanel() {
     useContextPaneStore.getState().reset();
   }, [cancel, clearQueuedMessages]);
 
+  const resendInFlight = useRef(false);
   const branchAndResend = async (messageId: string, newContent?: string) => {
-    clearQueuedMessages();
-    await cancel();
-    const chatStore = useChatStore.getState();
-    const messageIndex = chatStore.messages.findIndex((message) => message.id === messageId);
-    if (messageIndex < 0) return;
-    const userMessageIndex = newContent
-      ? messageIndex
-      : chatStore.messages
-          .slice(0, messageIndex)
-          .findLastIndex((message) => message.role === 'user' && !message.internalAgent);
-    if (userMessageIndex < 0 || chatStore.messages[userMessageIndex]?.role !== 'user') return;
-    const userTurnIndex = chatStore.messages
-      .slice(0, userMessageIndex)
-      .filter((message) => message.role === 'user' && !message.internalAgent).length;
-    const userMessage = chatStore.messages[userMessageIndex];
-    if (!userMessage) return;
-    const content = newContent ?? userMessage.content;
-    const attachments = userMessage.attachments;
-    const hasUnavailableAttachment = attachments?.some(
-      (attachment) => !attachment.url.includes(';base64,')
-    );
-    if (hasUnavailableAttachment) {
-      useToastStore.getState().addToast('error', '该历史消息的附件已转为文件引用，无法自动重建');
+    if (resendInFlight.current) return;
+    const conversation = useConversationStore.getState();
+    const scope = productDataScope(useWorkspaceStore.getState().current);
+    const ownsView = captureConversationView();
+    const originalMessages = useChatStore.getState().messages;
+    const selectedIndex = originalMessages.findIndex((message) => message.id === messageId);
+    const userIndex =
+      newContent !== undefined
+        ? selectedIndex
+        : originalMessages
+            .slice(0, selectedIndex)
+            .findLastIndex((message) => message.role === 'user' && !message.internalAgent);
+    const original = originalMessages[userIndex];
+    if (
+      selectedIndex < 0 ||
+      !original ||
+      original.role !== 'user' ||
+      original.internalAgent ||
+      !conversation.activeId ||
+      conversation.isLoading ||
+      conversation.workspaceId !== scope.workspaceId ||
+      useWorkspaceStore.getState().isLoading
+    )
       return;
-    }
+    const ownsSource = (expected = original) => {
+      const current = useChatStore
+        .getState()
+        .messages.find((message) => message.id === original.id);
+      return (
+        ownsView() &&
+        !useWorkspaceStore.getState().isLoading &&
+        sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current)) &&
+        current?.role === 'user' &&
+        !current.internalAgent &&
+        current.content === expected.content &&
+        current.timestamp === original.timestamp &&
+        current.historyMessageId === original.historyMessageId &&
+        current.historySnapshotId === original.historySnapshotId &&
+        current.historyWorkspaceGeneration === original.historyWorkspaceGeneration
+      );
+    };
+    resendInFlight.current = true;
     try {
-      const branch = await useConversationStore.getState().branchCurrent(userTurnIndex);
-      const prefix = chatStore.messages.slice(0, userMessageIndex).map((message, index) => ({
-        ...message,
-        id: `loaded-${branch.id}-${index}`,
-      }));
-      chatStore.replaceMessages(prefix);
-      useToolExecutionStore.getState().clear();
-      useTaskRuntimeStore.getState().reset();
-      useSubagentRunStore.getState().clear();
+      clearQueuedMessages();
+      await cancel();
+      if (!ownsSource()) return;
+      const prepared = await prepareHistoryResend(original.id);
+      if (!ownsSource(prepared)) return;
+      const content = newContent ?? prepared.content;
+      const attachments = prepared.attachments;
+      const branch = await useConversationStore.getState().branchCurrent(original.id);
+      // The branch remains created even if navigation overtook its final await.
+      // Never redirect this original resend into a newly selected Ready view.
+      if (!branch.canSend()) return;
       const resendAttachments = attachments?.flatMap((attachment) => {
         const marker = ';base64,';
         const markerIndex = attachment.url.indexOf(marker);
@@ -366,7 +404,11 @@ export function ChatPanel() {
       await sendMessage(newContent ? content : branch.targetContent, resendAttachments);
     } catch (error) {
       console.error('Failed to branch conversation:', error);
-      useToastStore.getState().addToast('error', '创建会话分支失败，请重试');
+      useToastStore
+        .getState()
+        .addToast('error', error instanceof Error ? error.message : '创建会话分支失败，请重试');
+    } finally {
+      resendInFlight.current = false;
     }
   };
 
@@ -390,14 +432,23 @@ export function ChatPanel() {
       !conversation.activeId
     )
       return;
-    const userTurnIndex = completedReplyForks(useChatStore.getState().messages).get(messageId);
-    if (userTurnIndex == null) return;
+    const userMessageId = completedReplyForks(useChatStore.getState().messages).get(messageId);
+    if (userMessageId == null) return;
+    let anchor;
+    try {
+      anchor = conversation.operationAnchor(userMessageId);
+    } catch (error) {
+      useToastStore
+        .getState()
+        .addToast('error', error instanceof Error ? error.message : '历史锚点不可用');
+      return;
+    }
     setForkSource({
       scope: productDataScope(workspace.current),
       conversationId: conversation.activeId,
       conversationEpoch: conversation.newConversationEpoch,
       navigationEpoch: useUiStore.getState().navigationEpoch,
-      userTurnIndex,
+      anchor,
       requestId: crypto.randomUUID(),
     });
   };
@@ -420,7 +471,7 @@ export function ChatPanel() {
     }
   }, [messages, agentInputs, pendingHitlRequest, isStreaming]);
 
-  const openPrimaryWorkbench = (view: 'analysis' | 'research' | 'workflow' | 'extract') => {
+  const openPrimaryWorkbench = (view: 'analysis' | 'research' | 'extract') => {
     useUiStore.getState().beginNavigation();
     useContextPaneStore.getState().reset();
     openWorkspaceView(view);
@@ -433,6 +484,8 @@ export function ChatPanel() {
   ) => {
     const workspace = productDataScope(useWorkspaceStore.getState().current);
     const conversation = useConversationStore.getState();
+    if (useWorkspaceStore.getState().isLoading || !conversationCanSend(conversation, workspace))
+      return false;
     const sourceConversationId = conversation.activeId;
     const sourceEpoch = conversation.newConversationEpoch;
     const targetIsCurrent = () =>
@@ -448,6 +501,8 @@ export function ChatPanel() {
     )
       return false;
 
+    const retired = retiredGuiSlashCommandMessage(text);
+    if (retired) throw new Error(retired);
     const parsed = parseGuiSlashCommand(text);
     if (
       attachments?.length &&
@@ -490,7 +545,7 @@ export function ChatPanel() {
             const recorded = await recordedCommandGoal(source);
             const state = useTaskRuntimeStore.getState();
             const current = state.activeRun;
-            if (recorded && !['completed', 'cancelled', 'failed'].includes(recorded.status)) {
+            if (recorded && !taskRunIsTerminal(recorded.status)) {
               if (
                 !current ||
                 !state.taskScope ||
@@ -510,7 +565,7 @@ export function ChatPanel() {
             } else if (argument) {
               await requireCommandModel(source);
               const latest = await recordedCommandGoal(source);
-              if (latest && !['completed', 'cancelled', 'failed'].includes(latest.status))
+              if (latest && !taskRunIsTerminal(latest.status))
                 throw new Error('当前会话已有活动目标，请重新提交命令修改；草稿已保留');
               const accepted = await sendMessage(
                 argument,
@@ -564,7 +619,6 @@ export function ChatPanel() {
           analysis: () => openPrimaryWorkbench('analysis'),
           research: () => openPrimaryWorkbench('research'),
           files: openFiles,
-          workflows: () => openPrimaryWorkbench('workflow'),
           extract: () => openPrimaryWorkbench('extract'),
         });
         const commandEpoch = useUiStore.getState().navigationEpoch;
@@ -629,7 +683,7 @@ export function ChatPanel() {
               <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
                 {activeSide
                   ? activeSide.title
-                  : activeConversation?.title || currentWorkspace?.name || 'Eclip'}
+                  : activeConversation?.title || currentWorkspace?.name || 'Echo'}
               </div>
               <div className="truncate text-[10px] text-[var(--text-tertiary)]">
                 {activeSide
@@ -696,7 +750,6 @@ export function ChatPanel() {
                     openAnalysis={() => openPrimaryWorkbench('analysis')}
                     openResearch={() => openPrimaryWorkbench('research')}
                     openFiles={openFiles}
-                    openWorkflow={() => openPrimaryWorkbench('workflow')}
                     openExtract={() => openPrimaryWorkbench('extract')}
                   />
                 )}
@@ -723,6 +776,10 @@ export function ChatPanel() {
             <div className={`w-full ${CHAT_GUTTER}`}>
               <HitlDialog
                 requests={pendingHitlRequests}
+                current={currentGuiHitl}
+                onLoadRequest={loadCurrentGuiHitlRequest}
+                onRefreshRequests={refreshCurrentGuiHitlRequests}
+                onMoreRequests={loadMoreCurrentGuiHitlRequests}
                 focus={focusedHitlIdentity}
                 focusVersion={hitlFocusVersion}
                 conversationLabel={pendingConversationLabel}
@@ -759,19 +816,14 @@ export function ChatPanel() {
                 <TaskProgressStrip
                   progress={taskStripProgress}
                   todos={taskStripTodos}
-                  onLocateTask={(taskId) =>
-                    openTask({
-                      workspaceId: taskStripRun.workspace_id,
-                      workspaceGeneration: productDataScope(currentWorkspace).workspaceGeneration,
-                      runId: taskStripRun.run_id,
-                      taskId,
-                    })
-                  }
+                  onMore={() => void useTaskRuntimeStore.getState().loadMoreWorkTodos()}
                 />
               </div>
             )}
             {activeTaskRun &&
-              !['completed', 'cancelled'].includes(activeTaskRun.status) &&
+              (activeTaskRun.status === 'failed' ||
+                !taskRunIsTerminal(activeTaskRun.status) ||
+                activeTaskRun.status === 'interrupted') &&
               activeTaskRun.conversation_id === activeConversationId &&
               taskScope?.workspaceId === activeTaskRun.workspace_id &&
               sameProductDataScope(taskScope, productDataScope(currentWorkspace)) && (
@@ -977,7 +1029,7 @@ function GoalCreationDialog({
       if (!mounted.current) return;
       const recorded = await recordedCommandGoal(currentSource);
       if (!mounted.current) return;
-      if (recorded && !['completed', 'cancelled', 'failed'].includes(recorded.status))
+      if (recorded && !taskRunIsTerminal(recorded.status))
         throw new Error('当前会话已有活动目标，请使用 /goal 修改；创建草稿已保留');
       if (submitted.current?.text !== goal)
         submitted.current = { text: goal, externalId: crypto.randomUUID() };
@@ -1071,26 +1123,26 @@ function GoalCreationDialog({
 
 // Only the final visible message of a user turn can offer Fork. The backend
 // independently verifies its canonical prefix and replacement admission.
-export function completedReplyForks(messages: readonly ChatMessage[]): Map<string, number> {
-  const replies = new Map<string, number>();
-  let userTurnIndex = -1;
+export function completedReplyForks(messages: readonly ChatMessage[]): Map<string, string> {
+  const replies = new Map<string, string>();
+  let userMessage: ChatMessage | undefined;
   let lastVisible: ChatMessage | undefined;
   const finish = () => {
     if (
-      userTurnIndex >= 0 &&
+      userMessage &&
       lastVisible?.role === 'assistant' &&
       lastVisible.finalAnswerConfirmed === true &&
       !lastVisible.isStreaming &&
       lastVisible.content.trim()
     ) {
-      replies.set(lastVisible.id, userTurnIndex);
+      replies.set(lastVisible.id, userMessage.id);
     }
   };
   for (const message of messages) {
     if (message.internalAgent) continue;
     if (message.role === 'user') {
       finish();
-      userTurnIndex += 1;
+      userMessage = message;
     }
     lastVisible = message;
   }
@@ -1220,8 +1272,7 @@ function GoalBar({
         current = await refreshCurrent();
         if (current.goal_revision !== revision)
           throw new Error('目标版本已变化，请保留草稿并重新核对后编辑');
-        if (['completed', 'cancelled', 'failed'].includes(current.status))
-          throw new Error('运行状态已变化，目标尚未更新');
+        if (taskRunIsTerminal(current.status)) throw new Error('运行状态已变化，目标尚未更新');
         const state = useTaskRuntimeStore.getState();
         const hasVisibleActivity =
           !!state.continuation?.active_turn ||
@@ -1338,8 +1389,14 @@ function GoalBar({
     try {
       const receipt = await useTaskRuntimeStore.getState().resumeTaskRun(target);
       if (!ownsView()) return;
-      if (!receipt || receipt.run_id !== run.run_id)
-        throw new Error(useTaskRuntimeStore.getState().error ?? '恢复请求未被后端接受');
+      if (!receipt) throw new Error(useTaskRuntimeStore.getState().error ?? '恢复请求未被后端接受');
+      if ('previous_run_id' in receipt) {
+        if (receipt.previous_run_id !== run.run_id) throw new Error('接续消息回执不属于原运行');
+        if (!ownsView()) return;
+        setNotice({ text: taskRunFollowupNotice(receipt), failed: false });
+        return;
+      }
+      if (receipt.run_id !== run.run_id) throw new Error('恢复回执不属于原运行');
       const current = await refreshCurrent();
       if (!ownsView()) return;
       setNotice({
@@ -1458,6 +1515,17 @@ function GoalBar({
               >
                 恢复
               </button>
+            ) : run.status === 'interrupted' ? (
+              <button
+                type="button"
+                onClick={() => void resumeGoal()}
+                disabled={!!progress}
+                title="向原会话接续消息；原运行保持中断"
+                className="shrink-0 text-[var(--accent)] disabled:text-[var(--text-tertiary)]"
+                aria-label="在本会话接续已中断运行"
+              >
+                接续
+              </button>
             ) : (
               <button
                 type="button"
@@ -1478,7 +1546,7 @@ function GoalBar({
                 setNotice(null);
                 setEditing(true);
               }}
-              disabled={!!progress}
+              disabled={!!progress || run.status === 'interrupted'}
               className="text-[var(--text-tertiary)] hover:text-[var(--accent)]"
               aria-label="编辑当前目标"
             >
@@ -1487,7 +1555,7 @@ function GoalBar({
             <button
               type="button"
               onClick={() => void endGoal()}
-              disabled={!!progress}
+              disabled={!!progress || run.status === 'interrupted'}
               className="text-[var(--color-error)]"
               aria-label="结束并删除当前目标"
             >
@@ -1524,21 +1592,18 @@ function WorkspaceMenu({
   openAnalysis,
   openResearch,
   openFiles,
-  openWorkflow,
   openExtract,
 }: {
   onSelect: (action: () => void) => void;
   openAnalysis: () => void;
   openResearch: () => void;
   openFiles: () => void;
-  openWorkflow: () => void;
   openExtract: () => void;
 }) {
   const items = [
     { label: '分析', icon: <FlaskConical size={13} />, action: openAnalysis },
     { label: '研究', icon: <BookOpen size={13} />, action: openResearch },
     { label: '文件', icon: <FileCode size={13} />, action: openFiles },
-    { label: '工作流', icon: <Workflow size={13} />, action: openWorkflow },
     { label: '结构化提取', icon: <FileJson size={13} />, action: openExtract },
   ];
   return (

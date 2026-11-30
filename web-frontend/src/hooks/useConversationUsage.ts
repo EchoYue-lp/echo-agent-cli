@@ -1,3 +1,4 @@
+import { compareNativeSequence } from '../lib/nativeSequence';
 import { useEffect, useState } from 'react';
 import { conversationApi } from '../api/endpoints';
 import { useChatStore } from '../stores/chatStore';
@@ -41,7 +42,7 @@ export function useConversationUsage() {
               previous.value &&
               JSON.stringify(previous.value.journal_identity) ===
                 JSON.stringify(value.journal_identity) &&
-              previous.value.through_sequence > value.through_sequence
+              compareNativeSequence(previous.value.through_sequence, value.through_sequence) === 1
             )
               return previous;
             return { key, value, error: null };

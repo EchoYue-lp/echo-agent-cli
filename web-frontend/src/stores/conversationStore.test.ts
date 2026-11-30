@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { webcrypto, createHash } from 'node:crypto';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.hoisted(() => {
@@ -10,6 +11,7 @@ vi.hoisted(() => {
 import { createElement } from 'react';
 import { cleanup, fireEvent, render, screen, within, waitFor } from '@testing-library/react';
 import { useToolExecutionStore } from './toolExecutionStore';
+import { transcriptToolExecution } from '../types/api';
 import { readInputForScope, useSubagentRunStore } from './subagentRunStore';
 import { subagentHeaderLabel, summarizeSubagents } from '../lib/conversationRuntimePresentation';
 import { useToastStore } from './toastStore';
@@ -19,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   getConversation: vi.fn(),
   listWorkspaces: vi.fn(),
   listToolExecutions: vi.fn(),
+  pageToolSummaries: [] as Record<string, unknown>[],
   restoreConversation: vi.fn(),
   branchConversation: vi.fn(),
   listConversations: vi.fn(),
@@ -31,6 +34,10 @@ const mocks = vi.hoisted(() => ({
   setArchived: vi.fn(),
   resetSession: vi.fn(),
   saveConversation: vi.fn(),
+  conversationHistoryPage: vi.fn(),
+  readHistoryContent: vi.fn(),
+  nativeDisplayPage: vi.fn(),
+  nativeActivityBody: vi.fn(),
 }));
 
 vi.mock('../api/endpoints', () => ({
@@ -42,20 +49,38 @@ vi.mock('../api/endpoints', () => ({
     updateSideModel: mocks.updateSideConversationModel,
     retrySide: mocks.retrySideConversation,
     markSideViewed: mocks.markSideConversationViewed,
-    get: (...args: unknown[]) =>
-      mocks.getConversation(...args).then((record: { messages: Record<string, unknown>[] }) => ({
-        ...record,
-        messages: record.messages.map((message, index) => ({
-          created_at: `2026-10-28T00:00:${String(index).padStart(2, '0')}Z`,
-          ...message,
-        })),
-      })),
+    get: (workspaceId: string, id: string, options?: { workspaceGeneration?: string }) =>
+      mocks
+        .getConversation(workspaceId, id, options)
+        .then(
+          (record: {
+            messages: Record<string, unknown>[];
+            history?: Record<string, unknown>;
+            tool_summaries?: Record<string, unknown>[];
+          }) => ({
+            database_id: 'test-tool-db',
+            workspace_id: workspaceId,
+            workspace_generation: options?.workspaceGeneration ?? 'global',
+            conversation_id: id,
+            history: { snapshot_id: `snapshot-${id}`, has_more: false, next_before_id: null },
+            tool_summaries: mocks.pageToolSummaries,
+            ...record,
+            messages: record.messages.map((message, index) => ({
+              created_at: `2026-10-28T00:00:${String(index).padStart(2, '0')}Z`,
+              ...message,
+            })),
+          })
+        ),
     save: mocks.saveConversation,
     update: mocks.updateConversation,
     delete: mocks.deleteConversation,
     setArchived: mocks.setArchived,
     restore: mocks.restoreConversation,
     branch: mocks.branchConversation,
+    historyPage: mocks.conversationHistoryPage,
+    historyContent: mocks.readHistoryContent,
+    nativeDisplayPage: mocks.nativeDisplayPage,
+    nativeActivityBody: mocks.nativeActivityBody,
   },
   toolExecutionApi: { list: mocks.listToolExecutions },
 }));
@@ -64,7 +89,12 @@ import type { ChatMessage, SavedMessage } from '../types/api';
 import type { ConversationForkRequest } from '../api/endpoints';
 import { useWorkspaceStore } from './workspaceStore';
 import { useChatStore } from './chatStore';
-import { chatMessagesToSaved, restoredMessageId, useConversationStore } from './conversationStore';
+import {
+  chatMessagesToSaved,
+  initialHistoryReadState,
+  restoredMessageId,
+  useConversationStore,
+} from './conversationStore';
 
 function deferred<T>() {
   let resolve: (value: T) => void = () => undefined;
@@ -72,6 +102,38 @@ function deferred<T>() {
     resolve = next;
   });
   return { promise, resolve };
+}
+
+function readyReceipt(
+  id: string,
+  snapshotId = `snapshot-${id}`,
+  workspaceId = 'global',
+  workspaceGeneration = 'global'
+) {
+  return {
+    success: true,
+    conversation_id: id,
+    workspace_id: workspaceId,
+    workspace_generation: workspaceGeneration,
+    snapshot_id: snapshotId,
+    readiness: 'ready',
+    message_count: 0,
+  };
+}
+
+function selectWorkspaceOne() {
+  useWorkspaceStore.setState({
+    current: {
+      id: 'workspace-1',
+      name: '测试工作区',
+      root: '/test/workspace',
+      kind: { type: 'local' },
+      metadata: { tags: [], project_location: { kind: 'local', path: '/test/workspace' } },
+      created_at: '2026-11-14T00:00:00Z',
+      last_active: '2026-11-14T00:00:00Z',
+      product_data_generation: 'workspace-1',
+    },
+  });
 }
 
 function forkRequest(): ConversationForkRequest {
@@ -82,7 +144,7 @@ function forkRequest(): ConversationForkRequest {
       workspace_id: 'global',
       workspace_generation: 'global',
       source_id: 'conversation-1',
-      user_turn_index: 0,
+      anchor: { kind: 'live', message_id: 'source-user' },
       prefix_sha256: 'prefix-sha',
       message_count: 2,
       worktree: {
@@ -138,15 +200,31 @@ function sideEntry() {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  for (const value of Object.values(mocks)) if (vi.isMockFunction(value)) value.mockReset();
+  mocks.getConversation.mockResolvedValue({ messages: [] });
   useToastStore.getState().clearAll();
   useWorkspaceStore.setState({
     current: null,
     isLoading: false,
     workspaces: [],
   });
-  mocks.listToolExecutions.mockResolvedValue([]);
-  mocks.restoreConversation.mockResolvedValue(undefined);
+  mocks.pageToolSummaries = [];
+  mocks.listToolExecutions.mockRejectedValue(new Error('首屏不允许调用无页坐标的工具全量接口'));
+  mocks.restoreConversation.mockImplementation(
+    async (
+      scope: { workspaceId: string; workspaceGeneration: string },
+      id: string,
+      snapshotId: string
+    ) => ({
+      success: true,
+      conversation_id: id,
+      workspace_id: scope.workspaceId,
+      workspace_generation: scope.workspaceGeneration,
+      snapshot_id: snapshotId,
+      readiness: 'ready',
+      message_count: 0,
+    })
+  );
   mocks.listConversations.mockResolvedValue([]);
   mocks.listWorkspaces.mockResolvedValue({ workspaces: [], count: 0 });
   mocks.updateConversation.mockResolvedValue(undefined);
@@ -178,6 +256,7 @@ beforeEach(() => {
     conversations: [],
     sideConversations: [],
     archivedConversationIds: [],
+    history: initialHistoryReadState,
   });
 });
 
@@ -499,6 +578,7 @@ describe('conversation message identity', () => {
   });
 
   it('keeps an in-flight conversation load alive while the Side status list refreshes', async () => {
+    selectWorkspaceOne();
     const pendingRecord = deferred<{ messages: SavedMessage[] }>();
     const pendingList = deferred<never[]>();
     mocks.getConversation.mockReturnValueOnce(pendingRecord.promise);
@@ -545,11 +625,30 @@ describe('conversation message identity', () => {
       isLoading: false,
     });
 
-    const result = await useConversationStore.getState().branchCurrent(2);
+    useChatStore.setState({
+      messages: [
+        { id: 'source-user', role: 'user', content: 'canonical user prompt', timestamp: 1 },
+      ],
+    });
+    mocks.getConversation.mockResolvedValueOnce({ messages: [] });
+    const result = await useConversationStore.getState().branchCurrent('source-user');
 
-    expect(mocks.branchConversation).toHaveBeenCalledWith('global', 'conversation-1', 2);
-    expect(result).toEqual({ id: 'branch-1', targetContent: 'canonical user prompt' });
+    expect(mocks.branchConversation).toHaveBeenCalledWith(
+      { workspaceId: 'global', workspaceGeneration: 'global' },
+      'conversation-1',
+      { kind: 'live', message_id: 'source-user' }
+    );
+    expect(result).toEqual({
+      id: 'branch-1',
+      targetContent: 'canonical user prompt',
+      canSend: expect.any(Function),
+    });
     expect(useConversationStore.getState().activeId).toBe('branch-1');
+    expect(result.canSend()).toBe(true);
+    useConversationStore.setState({
+      newConversationEpoch: useConversationStore.getState().newConversationEpoch + 1,
+    });
+    expect(result.canSend()).toBe(false);
   });
 
   it('lists an ordinary fork beside its source and opens its committed reply', async () => {
@@ -576,9 +675,9 @@ describe('conversation message identity', () => {
 
     expect(id).toMatchObject({ id: 'branch-1', opened: true });
     expect(mocks.branchConversation).toHaveBeenCalledWith(
-      'global',
+      { workspaceId: 'global', workspaceGeneration: 'global' },
       'conversation-1',
-      0,
+      forkRequest().preparation.anchor,
       true,
       forkRequest()
     );
@@ -592,7 +691,11 @@ describe('conversation message identity', () => {
       'original question',
       'selected reply',
     ]);
-    expect(mocks.restoreConversation).toHaveBeenCalledWith('global', 'branch-1');
+    expect(mocks.restoreConversation).toHaveBeenCalledWith(
+      { workspaceId: 'global', workspaceGeneration: 'global' },
+      'branch-1',
+      'snapshot-branch-1'
+    );
   });
 
   it('does not replace a newer conversation selection when Fork completes late', async () => {
@@ -821,8 +924,15 @@ describe('conversation message identity', () => {
         undefined,
         workspace.product_data_generation
       );
-      expect(mocks.getConversation).toHaveBeenCalledWith(workspace.id, 'branch-1');
-      expect(mocks.restoreConversation).toHaveBeenCalledWith(workspace.id, 'branch-1');
+      expect(mocks.getConversation).toHaveBeenCalledWith(workspace.id, 'branch-1', {
+        limit: 50,
+        workspaceGeneration: workspace.product_data_generation,
+      });
+      expect(mocks.restoreConversation).toHaveBeenCalledWith(
+        { workspaceId: workspace.id, workspaceGeneration: workspace.product_data_generation },
+        'branch-1',
+        'snapshot-branch-1'
+      );
       expect(useConversationStore.getState().activeId).toBe('branch-1');
     } finally {
       useWorkspaceStore.setState({ switchTo });
@@ -892,7 +1002,11 @@ describe('conversation message identity', () => {
     let observing = true;
     const forking = useConversationStore.getState().forkCurrent(forkRequest(), () => observing);
     await waitFor(() =>
-      expect(mocks.restoreConversation).toHaveBeenCalledWith('global', 'branch-1')
+      expect(mocks.restoreConversation).toHaveBeenCalledWith(
+        { workspaceId: 'global', workspaceGeneration: 'global' },
+        'branch-1',
+        'snapshot-branch-1'
+      )
     );
     observing = false;
     restoration.resolve(undefined);
@@ -916,6 +1030,7 @@ describe('conversation message identity', () => {
   });
 
   it('creates a Side Conversation under the active primary and opens the canonical child', async () => {
+    selectWorkspaceOne();
     mocks.createSideConversation.mockResolvedValueOnce({
       creation: {
         duplicate: false,
@@ -987,6 +1102,7 @@ describe('conversation message identity', () => {
   });
 
   it('does not duplicate a fast completed initial prompt restored with its stable identity', async () => {
+    selectWorkspaceOne();
     mocks.createSideConversation.mockResolvedValueOnce({
       creation: { duplicate: false, entry: sideEntry() },
       first_turn: {
@@ -1027,6 +1143,7 @@ describe('conversation message identity', () => {
   });
 
   it('does not duplicate the canonical prompt when a lost create response is retried', async () => {
+    selectWorkspaceOne();
     mocks.createSideConversation.mockResolvedValueOnce({
       creation: { duplicate: true, entry: sideEntry() },
       first_turn: {
@@ -1130,6 +1247,7 @@ describe('conversation message identity', () => {
   });
 
   it('reloads the active Side Conversation after changing its model', async () => {
+    selectWorkspaceOne();
     mocks.updateSideConversationModel.mockResolvedValueOnce({ success: true });
     mocks.getConversation.mockResolvedValueOnce({ messages: [] });
     useConversationStore.setState({
@@ -1162,8 +1280,15 @@ describe('conversation message identity', () => {
       'side-1',
       'provider:new'
     );
-    expect(mocks.getConversation).toHaveBeenCalledWith('workspace-1', 'side-1');
-    expect(mocks.restoreConversation).toHaveBeenCalledWith('workspace-1', 'side-1');
+    expect(mocks.getConversation).toHaveBeenCalledWith('workspace-1', 'side-1', {
+      limit: 50,
+      workspaceGeneration: 'workspace-1',
+    });
+    expect(mocks.restoreConversation).toHaveBeenCalledWith(
+      { workspaceId: 'workspace-1', workspaceGeneration: 'workspace-1' },
+      'side-1',
+      'snapshot-side-1'
+    );
     expect(useConversationStore.getState().sideConversations[0]?.model_id).toBe('provider:new');
   });
 
@@ -1211,6 +1336,7 @@ describe('conversation message identity', () => {
   });
 
   it('retries a failed initial prompt and reopens the Side Conversation', async () => {
+    selectWorkspaceOne();
     mocks.getConversation.mockResolvedValueOnce({ messages: [] });
     useConversationStore.setState({
       workspaceId: 'workspace-1',
@@ -1238,7 +1364,10 @@ describe('conversation message identity', () => {
     await useConversationStore.getState().retrySideConversation('side-1');
 
     expect(mocks.retrySideConversation).toHaveBeenCalledWith('workspace-1', 'side-1');
-    expect(mocks.getConversation).toHaveBeenCalledWith('workspace-1', 'side-1');
+    expect(mocks.getConversation).toHaveBeenCalledWith('workspace-1', 'side-1', {
+      limit: 50,
+      workspaceGeneration: 'workspace-1',
+    });
     expect(useConversationStore.getState().activeId).toBe('side-1');
   });
 
@@ -1353,6 +1482,71 @@ describe('conversation message identity', () => {
     expect(useConversationStore.getState().conversations).toEqual([]);
   });
 
+  it.each(['workspace', 'same-id-generation', 'same-view-epoch'] as const)(
+    'keeps a new same-ID conversation projection when the original delete returns after %s changes',
+    async (transition) => {
+      selectWorkspaceOne();
+      const originalWorkspace = useWorkspaceStore.getState().current;
+      if (!originalWorkspace) throw new Error('original workspace fixture missing');
+      useConversationStore.setState({
+        workspaceId: 'workspace-1',
+        activeId: 'conversation-1',
+        newConversationEpoch: 1,
+        conversations: [
+          {
+            id: 'conversation-1',
+            title: '原待删除会话',
+            lastMessage: '',
+            messageCount: 1,
+            createdAt: 1,
+            updatedAt: 1,
+            workspaceId: 'workspace-1',
+          },
+        ],
+      });
+      const deleting = deferred<{ cleanup_pending: boolean }>();
+      mocks.deleteConversation.mockReturnValueOnce(deleting.promise);
+      const action = useConversationStore.getState().deleteConversation('conversation-1');
+      expect(mocks.deleteConversation).toHaveBeenCalledWith('workspace-1', 'conversation-1');
+      const targetWorkspace = transition === 'workspace' ? 'workspace-2' : 'workspace-1';
+      useWorkspaceStore.setState({
+        current: {
+          ...originalWorkspace,
+          id: targetWorkspace,
+          product_data_generation:
+            transition === 'same-id-generation'
+              ? 'replacement-generation'
+              : originalWorkspace.product_data_generation,
+        },
+      });
+      const retainedMessages: ChatMessage[] = [
+        { id: 'new-current-message', role: 'user', content: '新视图不可清除', timestamp: 2 },
+      ];
+      useChatStore.setState({ messages: retainedMessages });
+      useConversationStore.setState({
+        workspaceId: targetWorkspace,
+        activeId: 'conversation-1',
+        newConversationEpoch: 2,
+        conversations: [
+          {
+            id: 'conversation-1',
+            title: '后继同名会话',
+            lastMessage: '',
+            messageCount: 1,
+            createdAt: 2,
+            updatedAt: 2,
+            workspaceId: targetWorkspace,
+          },
+        ],
+      });
+      deleting.resolve({ cleanup_pending: false });
+      await action;
+      expect(useConversationStore.getState().activeId).toBe('conversation-1');
+      expect(useConversationStore.getState().conversations[0]?.title).toBe('后继同名会话');
+      expect(useChatStore.getState().messages).toBe(retainedMessages);
+    }
+  );
+
   it('clears an active child when deleting its primary conversation', async () => {
     mocks.deleteConversation.mockResolvedValueOnce({ cleanup_pending: false });
     useConversationStore.setState({
@@ -1435,6 +1629,7 @@ function canonicalHistoryResult(content = '[Error] 原记录正文') {
 function canonicalHistorySummary(overrides: Record<string, unknown> = {}) {
   return {
     id: 'known-detail',
+    database_id: 'test-tool-db',
     workspace_id: 'global',
     conversation_id: 'canonical-history',
     run_id: 'known-run',
@@ -1452,6 +1647,25 @@ function canonicalHistorySummary(overrides: Record<string, unknown> = {}) {
 }
 
 describe('canonical tool transcript recovery', () => {
+  it.each([false, true])(
+    'preserves the ordinary page canonical owner policy %s when exact canonical coordinates already exist',
+    async (available) => {
+      mocks.pageToolSummaries = [canonicalHistorySummary()];
+      mocks.getConversation.mockResolvedValueOnce({
+        messages: [canonicalHistoryCall({ canonical_detail_available: available })],
+      });
+      expect(await useConversationStore.getState().loadConversation('canonical-history')).toBe(
+        true
+      );
+      const record = useChatStore.getState().messages[0]?.transcriptTools?.[0];
+      expect(record?.canonicalDetailAvailable).toBe(available);
+      expect(record?.requestedArguments).toBe('{"command":"echo 中文 🧭"}');
+      if (!record) throw new Error('missing original tool record');
+      expect(Boolean(transcriptToolExecution(record, useToolExecutionStore.getState().tools))).toBe(
+        available
+      );
+    }
+  );
   it.each([
     ['display-row-a', 'display-row-b'],
     [undefined, undefined],
@@ -1510,14 +1724,14 @@ describe('canonical tool transcript recovery', () => {
           { role: 'assistant', content: '后续思考', turn_source: source },
         ],
       });
-      mocks.listToolExecutions.mockResolvedValue([
+      mocks.pageToolSummaries = [
         canonicalHistorySummary({ status: 'succeeded' }),
         canonicalHistorySummary({
           id: 'second-detail',
           detail_ref: 'second-detail',
           call_id: 'tool-only-call',
         }),
-      ]);
+      ];
 
       expect(await useConversationStore.getState().loadConversation('canonical-history')).toBe(
         true
@@ -1553,7 +1767,7 @@ describe('canonical tool transcript recovery', () => {
         canonicalHistoryResult('重复call不能借给任何一条原文'),
       ],
     });
-    mocks.listToolExecutions.mockResolvedValue([canonicalHistorySummary({ status: 'succeeded' })]);
+    mocks.pageToolSummaries = [canonicalHistorySummary({ status: 'succeeded' })];
     await useConversationStore.getState().loadConversation('canonical-history');
     const first = useChatStore.getState().messages[0];
     expect(first?.executionSteps).toEqual([{ type: 'tool', callId: 'known-detail' }]);
@@ -1584,7 +1798,7 @@ describe('canonical tool transcript recovery', () => {
         },
       ],
     });
-    mocks.listToolExecutions.mockResolvedValue([canonicalHistorySummary()]);
+    mocks.pageToolSummaries = [canonicalHistorySummary()];
     await useConversationStore.getState().loadConversation('canonical-history');
     const message = useChatStore.getState().messages[0];
     expect(message?.executionSteps).toEqual([{ type: 'tool', callId: 'known-detail' }]);
@@ -1626,7 +1840,7 @@ describe('canonical tool transcript recovery', () => {
         canonicalHistoryResult(),
       ],
     });
-    mocks.listToolExecutions.mockResolvedValue([canonicalHistorySummary({ status: 'succeeded' })]);
+    mocks.pageToolSummaries = [canonicalHistorySummary({ status: 'succeeded' })];
     await useConversationStore.getState().loadConversation('canonical-history');
     const message = useChatStore.getState().messages[0];
     expect(message?.executionSteps).toEqual([{ type: 'tool', callId: 'known-detail' }]);
@@ -1649,7 +1863,7 @@ describe('canonical tool transcript recovery', () => {
         },
       ],
     });
-    mocks.listToolExecutions.mockResolvedValue([canonicalHistorySummary({ status: 'succeeded' })]);
+    mocks.pageToolSummaries = [canonicalHistorySummary({ status: 'succeeded' })];
     await useConversationStore.getState().loadConversation('canonical-history');
     const message = useChatStore.getState().messages[0];
     if (!message) throw new Error('missing history');
@@ -1666,10 +1880,16 @@ describe('canonical tool transcript recovery', () => {
     mocks.getConversation
       .mockResolvedValueOnce({ messages: [{ role: 'assistant', content: 'A正文' }] })
       .mockResolvedValueOnce({ messages: [{ role: 'assistant', content: 'B正文' }] });
-    mocks.restoreConversation.mockReturnValueOnce(restoreA).mockResolvedValueOnce(undefined);
+    mocks.restoreConversation
+      .mockReturnValueOnce(restoreA)
+      .mockResolvedValueOnce(readyReceipt('conversation-B'));
     const loadingA = useConversationStore.getState().loadConversation('conversation-A');
     await waitFor(() =>
-      expect(mocks.restoreConversation).toHaveBeenCalledWith('global', 'conversation-A')
+      expect(mocks.restoreConversation).toHaveBeenCalledWith(
+        { workspaceId: 'global', workspaceGeneration: 'global' },
+        'conversation-A',
+        'snapshot-conversation-A'
+      )
     );
     await useConversationStore.getState().loadConversation('conversation-B');
     expect(useChatStore.getState().isHistoryView).toBe(false);
@@ -1797,7 +2017,11 @@ describe('canonical tool transcript recovery', () => {
       expect(useToastStore.getState().toasts).toEqual([]);
       if (phase === 'before-restore') expect(mocks.restoreConversation).not.toHaveBeenCalled();
       else
-        expect(mocks.restoreConversation).toHaveBeenCalledExactlyOnceWith('global', 'refused-view');
+        expect(mocks.restoreConversation).toHaveBeenCalledExactlyOnceWith(
+          { workspaceId: 'global', workspaceGeneration: 'global' },
+          'refused-view',
+          'snapshot-refused-view'
+        );
     }
   );
 
@@ -1828,7 +2052,7 @@ describe('canonical tool transcript recovery', () => {
     { name: 'other-tool' },
   ])('does not borrow a status across an identity boundary: %j', async (foreign) => {
     mocks.getConversation.mockResolvedValue({ messages: [canonicalHistoryCall()] });
-    mocks.listToolExecutions.mockResolvedValue([canonicalHistorySummary(foreign)]);
+    mocks.pageToolSummaries = [canonicalHistorySummary(foreign)];
     await useConversationStore.getState().loadConversation('canonical-history');
     const message = useChatStore.getState().messages[0];
     expect(
@@ -1846,7 +2070,7 @@ describe('canonical tool transcript recovery', () => {
     mocks.getConversation.mockResolvedValue({
       messages: [canonicalHistoryCall({ message_id: undefined })],
     });
-    mocks.listToolExecutions.mockResolvedValue([canonicalHistorySummary()]);
+    mocks.pageToolSummaries = [canonicalHistorySummary()];
     await useConversationStore.getState().loadConversation('canonical-history');
     expect(
       useChatStore
@@ -1865,7 +2089,7 @@ describe('canonical tool transcript recovery', () => {
         canonicalHistoryResult('重复身份的原始记录'),
       ],
     });
-    mocks.listToolExecutions.mockResolvedValue([canonicalHistorySummary()]);
+    mocks.pageToolSummaries = [canonicalHistorySummary()];
     await useConversationStore.getState().loadConversation('canonical-history');
     const messages = useChatStore.getState().messages;
     expect(messages).toHaveLength(3);
@@ -1907,7 +2131,7 @@ describe('canonical tool transcript recovery', () => {
         canonicalHistoryResult(),
       ],
     });
-    mocks.listToolExecutions.mockResolvedValue([canonicalHistorySummary()]);
+    mocks.pageToolSummaries = [canonicalHistorySummary()];
     await useConversationStore.getState().loadConversation('canonical-history');
     expect(useChatStore.getState().messages[0]?.executionSteps).toEqual([
       { type: 'tool', callId: 'known-detail' },
@@ -1923,9 +2147,12 @@ describe('canonical tool transcript recovery', () => {
     mocks.getConversation.mockResolvedValue({
       messages: [canonicalHistoryCall(), canonicalHistoryResult('[Error] is not proof of failure')],
     });
-    mocks.listToolExecutions.mockResolvedValue([running]);
+    mocks.pageToolSummaries = [running];
     await useConversationStore.getState().loadConversation('canonical-history');
-    expect(useToolExecutionStore.getState().tools['known-detail']).toEqual(running);
+    expect(useToolExecutionStore.getState().tools['known-detail']).toEqual({
+      ...running,
+      workspace_generation: 'global',
+    });
     const message = useChatStore.getState().messages[0];
     if (!message) throw new Error('missing history');
     render(createElement(MessageBubble, { message }));
@@ -1956,7 +2183,7 @@ describe('canonical tool transcript recovery', () => {
     mocks.getConversation.mockResolvedValue({
       messages: [canonicalHistoryCall(), canonicalHistoryResult()],
     });
-    mocks.listToolExecutions.mockResolvedValue([canonicalHistorySummary()]);
+    mocks.pageToolSummaries = [canonicalHistorySummary()];
     await useConversationStore.getState().loadConversation('canonical-history');
     const message = useChatStore.getState().messages[0];
     expect(message?.executionSteps).toEqual([{ type: 'tool', callId: 'known-detail' }]);
@@ -2166,7 +2393,7 @@ it('does not create or rename a conversation from an Agent observation alone', a
 });
 
 it('shows canonical history while original Agent context restoration is still pending', async () => {
-  const restore = deferred<void>();
+  const restore = deferred<ReturnType<typeof readyReceipt>>();
   mocks.getConversation.mockResolvedValue({
     messages: [{ role: 'assistant', content: '目标历史正文' }],
   });
@@ -2179,7 +2406,7 @@ it('shows canonical history while original Agent context restoration is still pe
     ).toBe(true);
     expect(useChatStore.getState().isHistoryView).toBe(true);
   } finally {
-    restore.resolve();
+    restore.resolve(readyReceipt('slow-restore'));
     await pending;
   }
   expect(useChatStore.getState().isHistoryView).toBe(false);
@@ -2208,12 +2435,16 @@ it('retains the displayed conversation and rejects a stale selection without cle
   third.resolve({ messages: [{ role: 'assistant', content: '第三会话' } as SavedMessage] });
   expect(await selectingThird).toBe(true);
   expect(useConversationStore.getState().activeId).toBe('third');
-  expect(mocks.restoreConversation).toHaveBeenCalledExactlyOnceWith('global', 'third');
+  expect(mocks.restoreConversation).toHaveBeenCalledExactlyOnceWith(
+    { workspaceId: 'global', workspaceGeneration: 'global' },
+    'third',
+    'snapshot-third'
+  );
 });
 
 it('retains the displayed conversation while its own restore remains pending', async () => {
   mocks.getConversation.mockReset();
-  const restore = deferred<void>();
+  const restore = deferred<ReturnType<typeof readyReceipt>>();
   mocks.getConversation.mockResolvedValueOnce({
     messages: [{ role: 'assistant', content: '当前历史正文' }],
   });
@@ -2229,7 +2460,7 @@ it('retains the displayed conversation while its own restore remains pending', a
     });
     expect(useChatStore.getState().isHistoryView).toBe(true);
   } finally {
-    restore.resolve();
+    restore.resolve(readyReceipt('current'));
     await selecting;
   }
   expect(useConversationStore.getState().isLoading).toBe(false);
@@ -2267,4 +2498,1105 @@ it('retries the selected readonly context after another selection interrupted it
   expect(useChatStore.getState().messages.map((message) => message.content)).toEqual([
     '重新接纳的当前正文',
   ]);
+});
+
+// ── 历史分页读取 ──
+
+const HISTORY_PAGE_LIMIT = 50;
+
+function historyMessage(
+  historyMessageId: string,
+  content: string,
+  role: 'user' | 'assistant' = 'user',
+  extra: Record<string, unknown> = {}
+): SavedMessage {
+  return {
+    history_message_id: historyMessageId,
+    role,
+    content,
+    created_at: '2026-11-13T00:00:00Z',
+    ...extra,
+  } as SavedMessage;
+}
+
+function firstPage(
+  messages: SavedMessage[],
+  overrides: Record<string, unknown> = {}
+): Record<string, unknown> {
+  return {
+    id: 'conversation-1',
+    conversation_id: 'conversation-1',
+    title: '分页会话',
+    messages,
+    created_at: '2026-11-13T00:00:00Z',
+    updated_at: '2026-11-13T00:00:00Z',
+    history: {
+      snapshot_id: 'snapshot-1',
+      has_more: false,
+      next_before_id: null,
+      presentation_complete: true,
+      pending_detail_count: 0,
+    },
+    ...overrides,
+  };
+}
+
+function olderPage(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    database_id: 'test-tool-db',
+    workspace_id: 'global',
+    workspace_generation: 'global',
+    tool_summaries: [],
+    conversation_id: 'conversation-1',
+    snapshot_id: 'snapshot-1',
+    messages: [],
+    has_more: false,
+    next_before_id: null,
+    presentation_complete: true,
+    pending_detail_count: 0,
+    ...overrides,
+  };
+}
+
+function contents(): (string | null)[] {
+  return useChatStore.getState().messages.map((message) => message.content);
+}
+
+async function openFirstPage(messages: SavedMessage[], overrides: Record<string, unknown> = {}) {
+  mocks.getConversation.mockResolvedValueOnce(firstPage(messages, overrides));
+  expect(await useConversationStore.getState().loadConversation('conversation-1')).toBe(true);
+}
+
+describe('冻结身份与原生批准正文的真实消费边界', () => {
+  beforeEach(() => vi.stubGlobal('crypto', webcrypto));
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+  const nativeMessage = () =>
+    historyMessage('9007199254740993', '', 'assistant', {
+      content: null,
+      native_display_ref: 'original-display',
+      native_message_info: {
+        native: true,
+        canonical_ordinal: '0',
+        metadata_complete: false,
+        raw_blocks: '1',
+        approved_blocks: '1',
+        execution_status: { state: 'absent' },
+        publication_pending: false,
+        provenance_pending: false,
+      },
+    });
+  const reference = (text: string) => ({
+    ref: 'approved-final',
+    bytes: String(new TextEncoder().encode(text).byteLength),
+    sha256: createHash('sha256').update(text).digest('hex'),
+  });
+  const nativePage = (
+    text: string,
+    body: string,
+    complete = true,
+    cursor: string | null = null
+  ) => {
+    const fragment = {
+      message: {
+        role: 'assistant',
+        created_at: '2026-11-14T00:00:00Z',
+        content: text,
+        final_answer_confirmed: false,
+      },
+      native_parts: [],
+      approved_tool_calls: [],
+      activity_page: null,
+      resource_page: null,
+      display_fragment: {
+        kind: 'final_content',
+        body_complete: complete,
+        body_ref: reference(body),
+      },
+    };
+    return {
+      ...fragment,
+      workspace_id: 'global',
+      workspace_generation: 'global',
+      conversation_id: 'conversation-1',
+      snapshot_id: 'snapshot-1',
+      history_message_id: '9007199254740993',
+      native_display_ref: 'original-display',
+      fragments: [fragment],
+      tool_summaries: [],
+      has_more: cursor !== null,
+      next_cursor: cursor,
+      pending_detail_count: 0,
+      display_state: 'ready',
+    };
+  };
+
+  it('refuses a successful restore receipt for a successor incarnation and stays read-only', async () => {
+    mocks.restoreConversation.mockResolvedValueOnce(
+      readyReceipt('conversation-1', 'successor-snapshot')
+    );
+    await openFirstPage([historyMessage('9007199254740993', '首屏原快照')]);
+    expect(useConversationStore.getState().history.restore).toBe('failed');
+    expect(useChatStore.getState().isHistoryView).toBe(true);
+    expect(contents()).toEqual(['首屏原快照']);
+    expect(
+      useConversationStore.getState().operationAnchor(useChatStore.getState().messages[0]!.id)
+    ).toEqual({
+      kind: 'history',
+      history_message_id: '9007199254740993',
+      snapshot_id: 'snapshot-1',
+    });
+    expect(mocks.listToolExecutions).not.toHaveBeenCalled();
+  });
+
+  it('refuses an old restore after the workspace is replaced under the same ID', async () => {
+    const restore = deferred<ReturnType<typeof readyReceipt>>();
+    mocks.restoreConversation.mockReturnValueOnce(restore.promise);
+    mocks.getConversation.mockResolvedValueOnce(firstPage([historyMessage('9', '原工作区正文')]));
+    const opening = useConversationStore.getState().loadConversation('conversation-1');
+    await waitFor(() => expect(mocks.restoreConversation).toHaveBeenCalled());
+    useWorkspaceStore.setState({
+      current: {
+        id: 'global',
+        name: '后继工作区',
+        root: '/replacement',
+        kind: { type: 'local' },
+        metadata: { tags: [], project_location: { kind: 'local', path: '/replacement' } },
+        product_data_generation: 'successor-generation',
+        created_at: '',
+        last_active: '',
+      },
+    });
+    restore.resolve(readyReceipt('conversation-1', 'snapshot-1'));
+    expect(await opening).toBe(false);
+    expect(useChatStore.getState().isHistoryView).toBe(true);
+    expect(useConversationStore.getState().history.restore).not.toBe('ready');
+  });
+
+  it('retains a new selection when an earlier edit or regenerate branch receipt arrives late', async () => {
+    useConversationStore.setState({ activeId: 'conversation-1' });
+    useChatStore.setState({
+      messages: [{ id: 'source-user', role: 'user', content: '原问题', timestamp: 1 }],
+    });
+    const response = deferred<ReturnType<typeof forkReceipt>>();
+    mocks.branchConversation.mockReturnValueOnce(response.promise);
+    const branching = useConversationStore.getState().branchCurrent('source-user');
+    useConversationStore.setState({ activeId: 'other-conversation' });
+    response.resolve(forkReceipt());
+    await expect(branching).rejects.toThrow('当前视图已变化');
+    expect(useConversationStore.getState().activeId).toBe('other-conversation');
+    expect(mocks.getConversation).not.toHaveBeenCalled();
+    expect(mocks.listConversations).not.toHaveBeenCalled();
+  });
+
+  it('retrieves more than 256 body pages and verifies original byte length and digest', async () => {
+    const body = '汉'.repeat(269);
+    const descriptor = { ...reference(body), ref: 'long-body' };
+    await openFirstPage([
+      historyMessage('9', '', 'assistant', { content: null, content_ref: descriptor }),
+    ]);
+    mocks.readHistoryContent.mockImplementation(
+      async (_scope, _id, _ref, cursor: string | null) => {
+        const position = cursor === null ? 0 : Number(cursor.slice(2));
+        return {
+          ref: descriptor.ref,
+          bytes: descriptor.bytes,
+          content: '汉',
+          complete: position === 268,
+          next_cursor: position === 268 ? null : `p-${position + 1}`,
+        };
+      }
+    );
+    const id = useChatStore.getState().messages[0]!.id;
+    expect(await useConversationStore.getState().loadHistoryMessageContent(id)).toBe(true);
+    expect(mocks.readHistoryContent).toHaveBeenCalledTimes(269);
+    expect(contents()).toEqual([body]);
+  });
+
+  it('drains only the current physical body, verifies it before display, and leaves activity on demand', async () => {
+    const second = deferred<ReturnType<typeof nativePage>>();
+    mocks.nativeDisplayPage
+      .mockResolvedValueOnce(nativePage('原', '原文', false, 'body-2'))
+      .mockReturnValueOnce(second.promise);
+    await openFirstPage([nativeMessage()]);
+    await waitFor(() => expect(mocks.nativeDisplayPage).toHaveBeenCalledTimes(2));
+    expect(contents()).toEqual(['']);
+    second.resolve(nativePage('文', '原文', true, 'activity-1'));
+    await waitFor(() => expect(contents()).toEqual(['原文']));
+    expect(useChatStore.getState().messages[0]?.nativeHistory).toMatchObject({
+      state: 'partial',
+      cursor: 'activity-1',
+    });
+    expect(mocks.nativeDisplayPage).toHaveBeenCalledTimes(2);
+  });
+
+  function approvedPartPage(
+    text: string,
+    body: string,
+    complete: boolean,
+    cursor: string | null,
+    blockId = 'retry-body'
+  ) {
+    const page = nativePage(text, body, complete, cursor);
+    const fragment = {
+      ...page.fragments[0]!,
+      message: {
+        role: 'assistant',
+        created_at: '2026-11-14T00:00:00Z',
+        content: null,
+        assistant_blocks: [
+          {
+            execution_id: 'original-execution',
+            publication_event_id: `original-${blockId}`,
+            content: text,
+            block: {
+              block_id: blockId,
+              request_id: 'original-request',
+              sequence: '9007199254740993',
+              phase: 'commentary',
+              delta: text,
+              complete: true,
+              provider: null,
+              reasoning: null,
+            },
+          },
+        ],
+      },
+      display_fragment: {
+        ...page.display_fragment,
+        kind: 'approved_part',
+        body_ref: { ...reference(body), ref: `original-body-${blockId}` },
+      },
+    };
+    return { ...page, ...fragment, fragments: [fragment] };
+  }
+
+  it('retries a buffered approved body from a non-null cursor after temporary IO failure without rejecting its replayed next cursor', async () => {
+    mocks.nativeDisplayPage
+      .mockResolvedValueOnce(approvedPartPage('已批准前缀', '已批准前缀', true, 'C0', 'prefix'))
+      .mockResolvedValueOnce(approvedPartPage('原', '原文', false, 'C1'))
+      .mockRejectedValueOnce(new Error('temporary original body read failure'))
+      .mockResolvedValueOnce(approvedPartPage('原', '原文', false, 'C1'))
+      .mockResolvedValueOnce(approvedPartPage('文', '原文', true, null));
+    await openFirstPage([nativeMessage()]);
+    const id = useChatStore.getState().messages[0]!.id;
+    await waitFor(() =>
+      expect(useChatStore.getState().messages[0]?.nativeHistory).toMatchObject({
+        state: 'partial',
+        cursor: 'C0',
+      })
+    );
+    expect(await useConversationStore.getState().loadNativeHistoryMessage(id, true)).toBe(false);
+    expect(useChatStore.getState().messages[0]?.nativeHistory).toMatchObject({
+      state: 'failed',
+      cursor: 'C0',
+    });
+    expect(
+      useChatStore.getState().messages[0]?.assistantBlocks?.map((view) => view.content)
+    ).toEqual(['已批准前缀']);
+    expect(await useConversationStore.getState().loadNativeHistoryMessage(id, true)).toBe(true);
+    expect(
+      useChatStore.getState().messages[0]?.assistantBlocks?.map((view) => view.content)
+    ).toEqual(['已批准前缀', '原文']);
+    expect(mocks.nativeDisplayPage.mock.calls.map((call) => call[2].cursor)).toEqual([
+      null,
+      'C0',
+      'C1',
+      'C0',
+      'C1',
+    ]);
+  });
+
+  it('still rejects a real cursor cycle across an unclosed approved body and keeps its already approved prefix', async () => {
+    mocks.nativeDisplayPage
+      .mockResolvedValueOnce(approvedPartPage('已批准前缀', '已批准前缀', true, 'C0', 'prefix'))
+      .mockResolvedValueOnce(approvedPartPage('原', '原文', false, 'C1'))
+      .mockResolvedValueOnce(approvedPartPage('文', '原文', false, 'C0'));
+    await openFirstPage([nativeMessage()]);
+    const id = useChatStore.getState().messages[0]!.id;
+    await waitFor(() =>
+      expect(useChatStore.getState().messages[0]?.nativeHistory?.state).toBe('partial')
+    );
+    expect(await useConversationStore.getState().loadNativeHistoryMessage(id, true)).toBe(false);
+    expect(useChatStore.getState().messages[0]?.nativeHistory).toMatchObject({
+      state: 'failed',
+      cursor: 'C0',
+      error: '原生展示页没有有效续读进度',
+    });
+    expect(
+      useChatStore.getState().messages[0]?.assistantBlocks?.map((view) => view.content)
+    ).toEqual(['已批准前缀']);
+    expect(mocks.nativeDisplayPage).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects same-length corruption instead of showing unverified approved body', async () => {
+    mocks.nativeDisplayPage.mockResolvedValueOnce(nativePage('变造', '原文'));
+    await openFirstPage([nativeMessage()]);
+    await waitFor(() =>
+      expect(useChatStore.getState().messages[0]?.nativeHistory?.state).toBe('failed')
+    );
+    expect(contents()).toEqual(['']);
+    expect(useChatStore.getState().messages[0]?.nativeHistory?.error).toContain('摘要');
+  });
+
+  it('ignores late native history after a live message has taken over the same view row', async () => {
+    const response = deferred<ReturnType<typeof nativePage>>();
+    mocks.nativeDisplayPage.mockReturnValueOnce(response.promise);
+    await openFirstPage([nativeMessage()]);
+    useChatStore.setState({
+      messages: useChatStore
+        .getState()
+        .messages.map((message) => ({ ...message, content: '当前实时正文', isStreaming: true })),
+    });
+    response.resolve(nativePage('原文', '原文'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(contents()).toEqual(['当前实时正文']);
+  });
+
+  it('rebases a verified native body on metadata loaded while its digest is paused', async () => {
+    const digest = webcrypto.subtle.digest.bind(webcrypto.subtle);
+    const barrier = deferred<ArrayBuffer>();
+    const paused = vi
+      .spyOn(webcrypto.subtle, 'digest')
+      .mockImplementationOnce(() => barrier.promise);
+    const attachment = {
+      name: '原附件.txt',
+      mime_type: 'text/plain',
+      size: 6,
+      url: 'data:text/plain;base64,5Y6f5paH',
+    };
+    const originalMetadata = JSON.stringify({ attachments: [attachment] });
+    mocks.nativeDisplayPage.mockResolvedValueOnce(nativePage('原文', '原文'));
+    await openFirstPage([
+      {
+        ...nativeMessage(),
+        assistant_blocks: [],
+        deferred_fields: {
+          attachments_json: {
+            ref: 'original-attachments',
+            bytes: String(new TextEncoder().encode(originalMetadata).byteLength),
+          },
+        },
+      },
+    ]);
+    await waitFor(() => expect(paused).toHaveBeenCalledTimes(1));
+    mocks.readHistoryContent.mockResolvedValueOnce({
+      ref: 'original-attachments',
+      bytes: String(new TextEncoder().encode(originalMetadata).byteLength),
+      content: originalMetadata,
+      complete: true,
+      next_cursor: null,
+    });
+    const id = useChatStore.getState().messages[0]!.id;
+    expect(await useConversationStore.getState().loadHistoryMessageDetails(id)).toBe(true);
+    expect(useChatStore.getState().messages[0]?.attachments).toEqual([attachment]);
+    barrier.resolve(await digest('SHA-256', new TextEncoder().encode('原文')));
+    await waitFor(() => expect(contents()).toEqual(['原文']));
+    expect(useChatStore.getState().messages[0]?.attachments).toEqual([attachment]);
+    expect(useChatStore.getState().messages[0]?.metadataLoadState).toBe('loaded');
+  });
+
+  it('does not let deferred ordinary content overwrite a live takeover during an original body read', async () => {
+    await openFirstPage([
+      historyMessage('9', '', 'assistant', {
+        content: null,
+        content_ref: { ref: 'original-body', bytes: '6' },
+      }),
+    ]);
+    const response = deferred<Record<string, unknown>>();
+    mocks.readHistoryContent.mockReturnValueOnce(response.promise);
+    const id = useChatStore.getState().messages[0]!.id;
+    const reading = useConversationStore.getState().loadHistoryMessageContent(id);
+    useChatStore.setState({
+      messages: useChatStore
+        .getState()
+        .messages.map((message) => ({ ...message, content: '当前实时正文', isStreaming: true })),
+    });
+    response.resolve({
+      ref: 'original-body',
+      bytes: '6',
+      content: '原文',
+      complete: true,
+      next_cursor: null,
+    });
+    expect(await reading).toBe(false);
+    expect(contents()).toEqual(['当前实时正文']);
+  });
+
+  it('does not let late attachment details replace a live message or its native blocks', async () => {
+    const attachment = {
+      name: '旧附件.txt',
+      mime_type: 'text/plain',
+      size: 6,
+      url: 'data:text/plain;base64,5Y6f5paH',
+    };
+    const text = JSON.stringify({ attachments: [attachment] });
+    await openFirstPage([
+      historyMessage('9', '原正文', 'assistant', {
+        deferred_fields: {
+          attachments_json: {
+            ref: 'original-attachments',
+            bytes: String(new TextEncoder().encode(text).byteLength),
+          },
+        },
+      }),
+    ]);
+    const response = deferred<Record<string, unknown>>();
+    mocks.readHistoryContent.mockReturnValueOnce(response.promise);
+    const id = useChatStore.getState().messages[0]!.id;
+    const reading = useConversationStore.getState().loadHistoryMessageDetails(id);
+    const liveBlocks = [
+      {
+        execution_id: 'new-live-execution',
+        content: '实时块',
+        block: {
+          block_id: 'live',
+          request_id: 'live',
+          sequence: 1,
+          phase: 'commentary' as const,
+          delta: '实时块',
+          complete: false,
+          provider: null,
+          reasoning: null,
+        },
+      },
+    ];
+    useChatStore.setState({
+      messages: useChatStore.getState().messages.map((message) => ({
+        ...message,
+        content: '实时正文',
+        isStreaming: true,
+        assistantBlocks: liveBlocks,
+      })),
+    });
+    response.resolve({
+      ref: 'original-attachments',
+      bytes: String(new TextEncoder().encode(text).byteLength),
+      content: text,
+      complete: true,
+      next_cursor: null,
+    });
+    expect(await reading).toBe(false);
+    expect(useChatStore.getState().messages[0]?.assistantBlocks).toBe(liveBlocks);
+    expect(useChatStore.getState().messages[0]?.attachments).toBeUndefined();
+  });
+
+  it('cancels stale native interest and allows a fresh request to succeed without duplicate display', async () => {
+    const old = deferred<ReturnType<typeof nativePage>>();
+    mocks.nativeDisplayPage
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce(nativePage('原文', '原文'));
+    await openFirstPage([nativeMessage()]);
+    const id = useChatStore.getState().messages[0]!.id;
+    useConversationStore.getState().cancelNativeHistoryMessage(id);
+    expect(await useConversationStore.getState().loadNativeHistoryMessage(id)).toBe(true);
+    old.resolve(nativePage('迟到', '迟到'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(contents()).toEqual(['原文']);
+  });
+
+  it('loads a deferred original activity only after its bytes, digest and exact identity header close', async () => {
+    const source = {
+      workspace_id: 'global',
+      conversation_id: 'conversation-1',
+      root_turn_id: 'turn',
+      turn_id: 'turn',
+      execution_id: 'execution',
+    };
+    const record = {
+      cursor: { stream_id: 'journal', sequence: '9007199254740993' },
+      event_id: 'original-activity',
+      content_hash: 'original-content-hash',
+      timestamp: '2026-11-14T00:00:00Z',
+      scope: {
+        workspace_id: 'global',
+        conversation_id: 'conversation-1',
+        root_turn_id: 'turn',
+        turn_id: 'turn',
+        message_id: 'turn',
+      },
+      payload: {
+        kind: 'chart',
+        data: {
+          execution_id: 'execution',
+          publication_event_id: 'original-chart',
+          spec: { mark: 'bar' },
+        },
+      },
+    };
+    const json = JSON.stringify(record).replace(
+      '"sequence":"9007199254740993"',
+      '"sequence":9007199254740993'
+    );
+    const bodyRef = {
+      reference: 'activity-original-body',
+      bytes: String(new TextEncoder().encode(json).byteLength),
+      sha256: createHash('sha256').update(json).digest('hex'),
+      codec: 'json',
+    };
+    const activityPage = {
+      source,
+      journal_identity: { database_id: 'original' },
+      through_sequence: '9007199254740993',
+      first_observed_sequence: '1',
+      prefix_complete: true,
+      has_more: false,
+      next_after: null,
+      complete: false,
+      pending_detail_count: 1,
+      items: [
+        {
+          state: 'deferred',
+          header: {
+            cursor: record.cursor,
+            event_id: record.event_id,
+            content_hash: record.content_hash,
+            timestamp: record.timestamp,
+            scope: record.scope,
+            payload_kind: 'chart',
+          },
+          body_ref: bodyRef,
+        },
+      ],
+    };
+    const page = nativePage('原文', '原文');
+    mocks.nativeDisplayPage.mockResolvedValueOnce({
+      ...page,
+      fragments: page.fragments.map((fragment) => ({
+        ...fragment,
+        message: { ...fragment.message, turn_source: source },
+        activity_page: activityPage,
+      })),
+    });
+    await openFirstPage([nativeMessage()]);
+    await waitFor(() =>
+      expect(useChatStore.getState().messages[0]?.nativeHistory?.activities).toHaveLength(1)
+    );
+    expect(mocks.nativeActivityBody).not.toHaveBeenCalled();
+    const second = deferred<Record<string, unknown>>();
+    const bodyPage = {
+      workspace_id: 'global',
+      workspace_generation: 'global',
+      conversation_id: 'conversation-1',
+      snapshot_id: 'snapshot-1',
+      history_message_id: '9007199254740993',
+      native_display_ref: 'original-display',
+      reference: bodyRef.reference,
+      format: 'json',
+      bytes: bodyRef.bytes,
+    };
+    mocks.nativeActivityBody
+      .mockResolvedValueOnce({
+        ...bodyPage,
+        content: json.slice(0, 20),
+        complete: false,
+        next_cursor: 'activity-body-2',
+      })
+      .mockReturnValueOnce(second.promise);
+    const id = useChatStore.getState().messages[0]!.id;
+    const reading = useConversationStore
+      .getState()
+      .loadNativeHistoryActivity(id, bodyRef.reference);
+    await waitFor(() => expect(mocks.nativeActivityBody).toHaveBeenCalledTimes(2));
+    expect(useChatStore.getState().messages[0]?.presentationRecords ?? []).toEqual([]);
+    second.resolve({ ...bodyPage, content: json.slice(20), complete: true, next_cursor: null });
+    expect(await reading).toBe(true);
+    expect(useChatStore.getState().messages[0]?.presentationRecords?.[0]).toEqual(record);
+    expect(useChatStore.getState().messages[0]?.nativeHistory?.activities?.[0]?.state).toBe(
+      'loaded'
+    );
+  });
+});
+
+describe('历史分页读取', () => {
+  it('首屏按最近一页读取并绑定后端快照、游标与部分页状态', async () => {
+    await openFirstPage([historyMessage('8', '最近一页')], {
+      history: {
+        snapshot_id: 'snapshot-9',
+        has_more: true,
+        next_before_id: '8',
+        presentation_complete: false,
+        pending_detail_count: 3,
+      },
+    });
+
+    expect(mocks.getConversation).toHaveBeenCalledWith('global', 'conversation-1', {
+      limit: HISTORY_PAGE_LIMIT,
+      workspaceGeneration: 'global',
+    });
+    expect(mocks.conversationHistoryPage).not.toHaveBeenCalled();
+    expect(contents()).toEqual(['最近一页']);
+    expect(useConversationStore.getState().history).toMatchObject({
+      conversationId: 'conversation-1',
+      workspaceId: 'global',
+      snapshotId: 'snapshot-9',
+      hasMore: true,
+      nextBeforeId: '8',
+      pages: 1,
+      loadingOlder: false,
+      olderError: null,
+      presentationComplete: false,
+      pendingDetailCount: 3,
+    });
+  });
+
+  it('连续深页按稳定后端身份向前合并、去重并保持时间顺序', async () => {
+    await openFirstPage(
+      [historyMessage('5', '第五条'), historyMessage('6', '第六条', 'assistant')],
+      {
+        history: {
+          snapshot_id: 'snapshot-1',
+          has_more: true,
+          next_before_id: '5',
+        },
+      }
+    );
+    // 翻页期间到达的实时消息必须留在尾部，不被旧页覆盖。
+    useChatStore.getState().addUserMessage('实时新增');
+    const live = contents();
+
+    mocks.conversationHistoryPage.mockResolvedValueOnce(
+      olderPage({
+        messages: [
+          historyMessage('3', '第三条'),
+          historyMessage('4', '第四条'),
+          // 与已装载页面重复的身份：不得重复渲染。
+          historyMessage('5', '第五条'),
+        ],
+        has_more: true,
+        next_before_id: '3',
+      })
+    );
+    expect(await useConversationStore.getState().loadEarlierHistory()).toBe(true);
+    expect(mocks.conversationHistoryPage).toHaveBeenCalledWith(
+      { workspaceId: 'global', workspaceGeneration: 'global' },
+      'conversation-1',
+      { snapshotId: 'snapshot-1', before: '5', limit: HISTORY_PAGE_LIMIT }
+    );
+    expect(contents()).toEqual(['第三条', '第四条', '第五条', '第六条', '实时新增']);
+    expect(useConversationStore.getState().history).toMatchObject({
+      pages: 2,
+      hasMore: true,
+      nextBeforeId: '3',
+      olderError: null,
+    });
+    expect(contents().at(-1)).toBe(live.at(-1));
+
+    mocks.conversationHistoryPage.mockResolvedValueOnce(
+      olderPage({
+        messages: [historyMessage('1', '第一条'), historyMessage('2', '第二条')],
+        has_more: false,
+        next_before_id: null,
+      })
+    );
+    expect(await useConversationStore.getState().loadEarlierHistory()).toBe(true);
+    expect(contents()).toEqual([
+      '第一条',
+      '第二条',
+      '第三条',
+      '第四条',
+      '第五条',
+      '第六条',
+      '实时新增',
+    ]);
+    expect(useConversationStore.getState().history).toMatchObject({
+      pages: 3,
+      hasMore: false,
+      nextBeforeId: null,
+    });
+    // 最后一页不再请求。
+    expect(await useConversationStore.getState().loadEarlierHistory()).toBe(false);
+    expect(mocks.conversationHistoryPage).toHaveBeenCalledTimes(2);
+  });
+
+  it('空页把历史标记为已到最早且不清空已加载消息', async () => {
+    await openFirstPage([historyMessage('2', '仅有一页')], {
+      history: { snapshot_id: 'snapshot-1', has_more: true, next_before_id: '2' },
+    });
+    mocks.conversationHistoryPage.mockResolvedValueOnce(
+      olderPage({ messages: [], has_more: false, next_before_id: null })
+    );
+    expect(await useConversationStore.getState().loadEarlierHistory()).toBe(true);
+    expect(contents()).toEqual(['仅有一页']);
+    expect(useConversationStore.getState().history).toMatchObject({
+      pages: 2,
+      hasMore: false,
+      olderError: null,
+    });
+  });
+
+  it('并发触发只发一次请求，重复页面不会重复合并', async () => {
+    await openFirstPage([historyMessage('4', '第四条')], {
+      history: { snapshot_id: 'snapshot-1', has_more: true, next_before_id: '4' },
+    });
+    const pending = deferred<Record<string, unknown>>();
+    mocks.conversationHistoryPage.mockReturnValueOnce(pending.promise);
+    const first = useConversationStore.getState().loadEarlierHistory();
+    expect(await useConversationStore.getState().loadEarlierHistory()).toBe(false);
+    pending.resolve(
+      olderPage({
+        messages: [historyMessage('2', '第二条'), historyMessage('3', '第三条')],
+        has_more: true,
+        next_before_id: '2',
+      })
+    );
+    expect(await first).toBe(true);
+    expect(mocks.conversationHistoryPage).toHaveBeenCalledTimes(1);
+    expect(contents()).toEqual(['第二条', '第三条', '第四条']);
+  });
+
+  it('分页失败保留已装载页面、游标与可重试状态', async () => {
+    await openFirstPage([historyMessage('4', '第四条')], {
+      history: { snapshot_id: 'snapshot-1', has_more: true, next_before_id: '4' },
+    });
+    mocks.conversationHistoryPage.mockRejectedValueOnce(new Error('读取旧页失败'));
+    expect(await useConversationStore.getState().loadEarlierHistory()).toBe(false);
+    expect(contents()).toEqual(['第四条']);
+    expect(useConversationStore.getState().history).toMatchObject({
+      pages: 1,
+      hasMore: true,
+      nextBeforeId: '4',
+      loadingOlder: false,
+      olderError: '读取旧页失败',
+      snapshotStale: false,
+    });
+
+    mocks.conversationHistoryPage.mockResolvedValueOnce(
+      olderPage({
+        messages: [historyMessage('3', '第三条')],
+        has_more: false,
+        next_before_id: null,
+      })
+    );
+    expect(await useConversationStore.getState().retryEarlierHistory()).toBe(true);
+    expect(contents()).toEqual(['第三条', '第四条']);
+    expect(useConversationStore.getState().history).toMatchObject({
+      pages: 2,
+      olderError: null,
+      hasMore: false,
+    });
+  });
+
+  it('快照不一致时拒绝拼接旧页并明确要求重新打开会话', async () => {
+    await openFirstPage([historyMessage('4', '第四条')], {
+      history: { snapshot_id: 'snapshot-1', has_more: true, next_before_id: '4' },
+    });
+    mocks.conversationHistoryPage.mockResolvedValueOnce(
+      olderPage({
+        snapshot_id: 'snapshot-2',
+        messages: [historyMessage('3', '另一快照的旧页')],
+        has_more: true,
+        next_before_id: '3',
+      })
+    );
+    expect(await useConversationStore.getState().loadEarlierHistory()).toBe(false);
+    expect(contents()).toEqual(['第四条']);
+    expect(useConversationStore.getState().history).toMatchObject({
+      snapshotId: 'snapshot-1',
+      pages: 1,
+      hasMore: false,
+      snapshotStale: true,
+    });
+    expect(useConversationStore.getState().history.olderError).toContain('快照');
+  });
+
+  it('切换会话后迟到的旧页不能覆盖当前视图', async () => {
+    await openFirstPage([historyMessage('4', 'A 的最近一页')], {
+      history: { snapshot_id: 'snapshot-a1', has_more: true, next_before_id: '4' },
+    });
+    const late = deferred<Record<string, unknown>>();
+    mocks.conversationHistoryPage.mockReturnValueOnce(late.promise);
+    const paging = useConversationStore.getState().loadEarlierHistory();
+
+    mocks.getConversation.mockResolvedValueOnce(
+      firstPage([historyMessage('b1', 'B 的正文')], {
+        id: 'conversation-b',
+        conversation_id: 'conversation-b',
+        history: { snapshot_id: 'snapshot-b', has_more: false, next_before_id: null },
+      })
+    );
+    expect(await useConversationStore.getState().loadConversation('conversation-b')).toBe(true);
+    late.resolve(
+      olderPage({ snapshot_id: 'snapshot-a1', messages: [historyMessage('2', 'A 的迟到旧页')] })
+    );
+    expect(await paging).toBe(false);
+    expect(contents()).toEqual(['B 的正文']);
+    expect(useConversationStore.getState()).toMatchObject({ activeId: 'conversation-b' });
+    expect(useConversationStore.getState().history).toMatchObject({
+      conversationId: 'conversation-b',
+      snapshotId: 'snapshot-b',
+      pages: 1,
+    });
+  });
+
+  it('A→B→A 后仍拒绝旧快照的迟到页面', async () => {
+    await openFirstPage([historyMessage('4', 'A 旧快照正文')], {
+      history: { snapshot_id: 'snapshot-a1', has_more: true, next_before_id: '4' },
+    });
+    const late = deferred<Record<string, unknown>>();
+    mocks.conversationHistoryPage.mockReturnValueOnce(late.promise);
+    const paging = useConversationStore.getState().loadEarlierHistory();
+
+    mocks.getConversation.mockResolvedValueOnce(
+      firstPage([historyMessage('b1', 'B 正文')], {
+        id: 'conversation-b',
+        conversation_id: 'conversation-b',
+        history: { snapshot_id: 'snapshot-b', has_more: false, next_before_id: null },
+      })
+    );
+    await useConversationStore.getState().loadConversation('conversation-b');
+    mocks.getConversation.mockResolvedValueOnce(
+      firstPage([historyMessage('9', 'A 新快照正文')], {
+        history: { snapshot_id: 'snapshot-a2', has_more: true, next_before_id: '9' },
+      })
+    );
+    await useConversationStore.getState().loadConversation('conversation-1');
+
+    late.resolve(
+      olderPage({ snapshot_id: 'snapshot-a1', messages: [historyMessage('2', 'A 旧快照旧页')] })
+    );
+    expect(await paging).toBe(false);
+    expect(contents()).toEqual(['A 新快照正文']);
+    expect(useConversationStore.getState().history).toMatchObject({
+      snapshotId: 'snapshot-a2',
+      nextBeforeId: '9',
+      pages: 1,
+    });
+  });
+
+  it('切换工作区丢弃分页状态并拒绝迟到的旧页', async () => {
+    await openFirstPage([historyMessage('4', '工作区一正文')], {
+      history: { snapshot_id: 'snapshot-1', has_more: true, next_before_id: '4' },
+    });
+    const late = deferred<Record<string, unknown>>();
+    mocks.conversationHistoryPage.mockReturnValueOnce(late.promise);
+    const paging = useConversationStore.getState().loadEarlierHistory();
+
+    useConversationStore.getState().detachForWorkspace('workspace-2');
+    expect(useConversationStore.getState().history).toMatchObject({
+      conversationId: null,
+      hasMore: false,
+      pages: 0,
+    });
+    late.resolve(olderPage({ messages: [historyMessage('2', '迟到旧页')] }));
+    expect(await paging).toBe(false);
+    // 工作区切换先丢弃分页状态；迟到的旧页不能把上一工作区的内容重新写回。
+    expect(contents()).toEqual(['工作区一正文']);
+    expect(useConversationStore.getState().history).toMatchObject({ conversationId: null });
+  });
+
+  it('正文已显示但模型尚未恢复时保持只读并区分呈现状态', async () => {
+    const restore = deferred<ReturnType<typeof readyReceipt>>();
+    mocks.restoreConversation.mockReturnValueOnce(restore.promise);
+    mocks.getConversation.mockResolvedValueOnce(
+      firstPage([historyMessage('1', '可读正文')], {
+        history: { snapshot_id: 'snapshot-1', has_more: false, next_before_id: null },
+      })
+    );
+    const opening = useConversationStore.getState().loadConversation('conversation-1');
+    await waitFor(() => expect(contents()).toEqual(['可读正文']));
+    expect(useConversationStore.getState().history).toMatchObject({
+      restore: 'restoring',
+      restoreError: null,
+    });
+    // 正文已可读，但模型上下文未恢复：仍为只读、不可发送。
+    expect(useChatStore.getState().isHistoryView).toBe(true);
+    restore.resolve(readyReceipt('conversation-1', 'snapshot-1'));
+    expect(await opening).toBe(true);
+    expect(useConversationStore.getState().history).toMatchObject({ restore: 'ready' });
+    expect(useChatStore.getState().isHistoryView).toBe(false);
+  });
+
+  it('模型恢复失败时保留正文、标记只读并给出失败原因', async () => {
+    mocks.restoreConversation.mockRejectedValueOnce(new Error('上下文文件缺失'));
+    await openFirstPage([historyMessage('1', '仍可阅读的正文')]);
+    expect(contents()).toEqual(['仍可阅读的正文']);
+    expect(useChatStore.getState().isHistoryView).toBe(true);
+    expect(useConversationStore.getState().history).toMatchObject({
+      restore: 'failed',
+      restoreError: '上下文文件缺失',
+    });
+  });
+
+  it('超大正文返回后端引用，未加载时不冒充完整正文并可按需取全文', async () => {
+    await openFirstPage([
+      historyMessage('7', '', 'assistant', {
+        content: null,
+        content_ref: {
+          ref: 'content-7',
+          bytes: String(new TextEncoder().encode('完整正文'.repeat(10)).byteLength),
+        },
+      }),
+    ]);
+    const [message] = useChatStore.getState().messages;
+    expect(message).toMatchObject({
+      content: '',
+      contentRef: {
+        ref: 'content-7',
+        bytes: String(new TextEncoder().encode('完整正文'.repeat(10)).byteLength),
+      },
+      contentLoadState: 'unloaded',
+    });
+    expect(useConversationStore.getState().history.pages).toBe(1);
+
+    mocks.readHistoryContent.mockResolvedValueOnce({
+      ref: 'content-7',
+      content: '完整正文'.repeat(10),
+      bytes: String(new TextEncoder().encode('完整正文'.repeat(10)).byteLength),
+      complete: true,
+      next_cursor: null,
+    });
+    expect(
+      await useConversationStore.getState().loadHistoryMessageContent(String(message?.id))
+    ).toBe(true);
+    expect(mocks.readHistoryContent).toHaveBeenCalledWith(
+      { workspaceId: 'global', workspaceGeneration: 'global' },
+      'conversation-1',
+      'content-7',
+      null
+    );
+    expect(useChatStore.getState().messages[0]).toMatchObject({
+      content: '完整正文'.repeat(10),
+      contentLoadState: 'loaded',
+    });
+  });
+
+  it('超大正文读取失败保留已装载页面与引用，可再次尝试', async () => {
+    await openFirstPage(
+      [
+        historyMessage('6', '普通正文'),
+        historyMessage('7', '', 'assistant', {
+          content: null,
+          content_ref: {
+            ref: 'content-7',
+            bytes: String(new TextEncoder().encode('读回全文').byteLength),
+          },
+        }),
+      ],
+      { history: { snapshot_id: 'snapshot-1', has_more: true, next_before_id: '6' } }
+    );
+    const target = useChatStore.getState().messages[1];
+    mocks.readHistoryContent.mockRejectedValueOnce(new Error('读取全文失败'));
+    expect(
+      await useConversationStore.getState().loadHistoryMessageContent(String(target?.id))
+    ).toBe(false);
+    expect(contents()).toEqual(['普通正文', '']);
+    expect(useChatStore.getState().messages[1]).toMatchObject({ contentLoadState: 'failed' });
+    expect(useConversationStore.getState().history).toMatchObject({
+      pages: 1,
+      hasMore: true,
+      nextBeforeId: '6',
+      olderError: null,
+    });
+
+    mocks.readHistoryContent.mockResolvedValueOnce({
+      ref: 'content-7',
+      content: '读回全文',
+      bytes: String(new TextEncoder().encode('读回全文').byteLength),
+      complete: true,
+      next_cursor: null,
+    });
+    expect(
+      await useConversationStore.getState().loadHistoryMessageContent(String(target?.id))
+    ).toBe(true);
+    expect(contents()).toEqual(['普通正文', '读回全文']);
+  });
+
+  it('实时窗口裁剪已装载前缀后停止向前合并，避免缺页或错序', async () => {
+    await openFirstPage([historyMessage('5', '第五条')], {
+      history: { snapshot_id: 'snapshot-1', has_more: true, next_before_id: '5' },
+    });
+    mocks.conversationHistoryPage.mockResolvedValueOnce(
+      olderPage({
+        messages: [historyMessage('4', '第四条')],
+        has_more: true,
+        next_before_id: '4',
+      })
+    );
+    expect(await useConversationStore.getState().loadEarlierHistory()).toBe(true);
+    // 模拟实时窗口裁剪掉已装载的最早页面（MAX_MESSAGES 或显式清理）。
+    useChatStore.setState({
+      messages: useChatStore.getState().messages.slice(-1),
+    });
+    expect(await useConversationStore.getState().loadEarlierHistory()).toBe(false);
+    expect(mocks.conversationHistoryPage).toHaveBeenCalledTimes(1);
+    expect(useConversationStore.getState().history).toMatchObject({
+      hasMore: false,
+      nextBeforeId: null,
+      olderError: '当前视图已不含已装载的最早页面，请重新打开会话后继续读取',
+    });
+    expect(contents()).toEqual(['第五条']);
+  });
+
+  it('拒绝缺失冻结快照身份的首屏，保留当前视图且不发送恢复请求', async () => {
+    useChatStore.setState({
+      messages: [{ id: 'current', role: 'user', content: '当前正文', timestamp: 1 }],
+    });
+    mocks.getConversation.mockResolvedValueOnce(
+      firstPage([historyMessage('1', '不合格首屏')], { history: null })
+    );
+    expect(await useConversationStore.getState().loadConversation('conversation-1')).toBe(false);
+    expect(contents()).toEqual(['当前正文']);
+    expect(mocks.restoreConversation).not.toHaveBeenCalled();
+  });
+
+  it('首屏读取失败保留当前视图与已装载分页状态', async () => {
+    await openFirstPage([historyMessage('4', 'A 已显示正文')], {
+      history: { snapshot_id: 'snapshot-a', has_more: true, next_before_id: '4' },
+    });
+    const before = useChatStore.getState().messages;
+    mocks.getConversation.mockRejectedValueOnce(new Error('读取会话失败'));
+    expect(await useConversationStore.getState().loadConversation('conversation-2')).toBe(false);
+    expect(useChatStore.getState().messages).toBe(before);
+    expect(useConversationStore.getState()).toMatchObject({
+      activeId: 'conversation-1',
+      isLoading: false,
+      loadingId: null,
+    });
+    expect(useConversationStore.getState().history).toMatchObject({
+      conversationId: 'conversation-1',
+      snapshotId: 'snapshot-a',
+      hasMore: true,
+      nextBeforeId: '4',
+    });
+  });
+
+  it('旧页消息使用页级身份，避免与首屏合成工具引用冲突', async () => {
+    await openFirstPage(
+      [
+        historyMessage('5', '首屏助手', 'assistant', {
+          tool_calls: [
+            { id: 'call-5', type: 'function', function: { name: 'read', arguments: '{}' } },
+          ],
+        }),
+      ],
+      { history: { snapshot_id: 'snapshot-1', has_more: true, next_before_id: '5' } }
+    );
+    mocks.conversationHistoryPage.mockResolvedValueOnce(
+      olderPage({
+        messages: [
+          historyMessage('3', '旧页助手', 'assistant', {
+            tool_calls: [
+              { id: 'call-3', type: 'function', function: { name: 'read', arguments: '{}' } },
+            ],
+          }),
+        ],
+        has_more: false,
+      })
+    );
+    expect(await useConversationStore.getState().loadEarlierHistory()).toBe(true);
+    const [older, first] = useChatStore.getState().messages;
+    const olderToolIds = (older?.transcriptTools ?? []).map((record) => record.id);
+    const firstToolIds = (first?.transcriptTools ?? []).map((record) => record.id);
+    expect(olderToolIds).toHaveLength(1);
+    expect(firstToolIds).toHaveLength(1);
+    expect(olderToolIds).not.toEqual(firstToolIds);
+    // 页面位置不因分页而改变原顺序。
+    expect(useChatStore.getState().messages.map((message) => message.content)).toEqual([
+      '旧页助手',
+      '首屏助手',
+    ]);
+  });
 });

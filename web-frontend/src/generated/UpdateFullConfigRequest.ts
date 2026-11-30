@@ -10,6 +10,7 @@ import type { ServerUpdate } from './ServerUpdate';
  * PUT /api/config/full — 完整配置更新
  */
 export type UpdateFullConfigRequest = {
+  max_subagent_depth?: number;
   model: ModelUpdate | null;
   agent: AgentUpdate | null;
   mcp: McpUpdate | null;

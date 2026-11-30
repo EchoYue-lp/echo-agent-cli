@@ -146,9 +146,9 @@ describe('顶部子智能体摘要', () => {
     expect(screen.getByText(/历史记录缺少展示补充/)).toBeTruthy();
   });
 
-  it('点击某行打开精确 run/attempt 详情', () => {
+  it('点击某行打开精确 run/execution 详情', () => {
     const { onOpenSubagent } = renderHeader({
-      records: [subagent({ attempt: 2 })],
+      records: [subagent()],
     });
     fireEvent.click(screen.getByRole('button', { name: '子智能体：1 运行中' }));
     fireEvent.click(screen.getByText('coder'));

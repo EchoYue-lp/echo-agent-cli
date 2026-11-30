@@ -1,4 +1,3 @@
-import { ConversationTimeline } from './ConversationTimeline';
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -69,83 +68,6 @@ describe('原生消息时间线', () => {
     expect(screen.getAllByText('原生思考摘要')).toHaveLength(2);
     expect(message.content).toBe('');
     expect(message.isStreaming).toBe(true);
-  });
-
-  it('没有父执行见证的计划提交在同root续接中只显示一次运行活动', () => {
-    const message: ChatMessage = {
-      id: 'task-revision-message',
-      role: 'assistant',
-      content: '',
-      timestamp: 1,
-      turnSource: {
-        workspace_id: 'w',
-        conversation_id: 'c',
-        root_turn_id: 't',
-        turn_id: 't',
-        execution_id: 'e',
-      },
-      assistantBlocks: [
-        {
-          block: {
-            block_id: 'body',
-            request_id: 'r',
-            sequence: 0,
-            phase: 'commentary',
-            delta: '提交后继续',
-            complete: true,
-            provider: null,
-            reasoning: null,
-          },
-          content: '提交后继续',
-          journal_source: { stream_id: 'stream', sequence: 2 },
-        },
-      ],
-      executionSteps: [{ type: 'assistant', index: 0 }],
-      presentationRecords: [
-        {
-          cursor: { stream_id: 'stream', sequence: 1 },
-          event_id: 'revision-event',
-          content_hash: 'hash',
-          timestamp: '2026-01-01T00:00:00Z',
-          scope: {
-            workspace_id: 'w',
-            conversation_id: 'c',
-            root_turn_id: 't',
-            turn_id: 't',
-            message_id: 't',
-          },
-          payload: {
-            kind: 'task_revision',
-            data: {
-              event: {
-                workspace_id: 'w',
-                conversation_id: 'c',
-                run_id: 'run-1',
-                scope: 'run',
-                task_id: null,
-                subagent_run_id: null,
-                event: 'plan_revision_committed',
-                agent: null,
-                payload: { revision: 2, task_count: 6 },
-                framework_event: null,
-              },
-            },
-          },
-        },
-      ],
-    };
-    const continuation: ChatMessage = {
-      ...message,
-      id: 'continuation',
-      turnSource: {
-        ...message.turnSource!,
-        turn_id: 'continuation',
-        execution_id: 'next-execution',
-      },
-    };
-    render(<ConversationTimeline messages={[message, continuation]} containerKey="original" />);
-    expect(screen.getAllByText('计划已提交 · 第 2 版，共 6 项')).toHaveLength(1);
-    expect(screen.getByLabelText('任务运行活动 · 轮次位置未记录')).toBeTruthy();
   });
 
   it('真实人工请求成为提问行，只在原队列仍存在时可打开原弹窗', () => {
@@ -225,7 +147,7 @@ describe('原生消息时间线', () => {
   });
 
   it.each([
-    [undefined, '请求已结束 · 结果未记录'],
+    [undefined, '请求结果未记录'],
     ['approved', '已批准'],
     ['rejected', '已拒绝'],
     ['cancelled', '已取消'],

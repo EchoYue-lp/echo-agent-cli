@@ -9,13 +9,15 @@
  * - 子智能体按执行实例计数（`run_id + subagent_run_id`）。重试会产生新的
  *   attempt，因此不能套用"按 task 取 latest"的详情 helper，否则仍在结算的
  *   旧 attempt 会被隐藏。
- * - 任务统计只认与当前 Goal 版本一致的 plan；版本不一致时给出"待同步"而不是
- *   展示旧计划的完成率。
+ * - 普通工作安排只统计原Run当前页；不要求计划、不把勾选推断为Goal成功。
  * - 读取完整性由冷恢复的展示补充决定，不完整时只能报"状态不完整"，不允许
  *   退化成精确 0 或把未见到记录说成从未启动。
  */
 
-import type { PlanRevision, SubagentStatus, TaskRun, TodoItem, TodoStatus } from '../generated';
+import type { TaskRun } from '../generated';
+import type { SubagentStatus } from '../stores/subagentRunStore';
+import type { WorkTodo } from '../types/ordinaryWork';
+import type { WorkTodoStatus } from './workArrangementPresentation';
 
 /** 当前会话的展示范围；conversationId 为 null 表示尚未落在任何会话上。 */
 export interface RuntimePresentationScope {
@@ -42,11 +44,9 @@ export interface SubagentRuntimeRecord {
   workspaceId?: string;
   conversationId?: string;
   status: SubagentStatus;
-  taskId?: string;
   /** 父侧任务摘要；弹层用它说明这次执行在做什么。 */
   task?: string;
   agent?: string;
-  attempt?: number;
   startedAt: number;
   durationMs?: number;
   /** 已观测的缺口不能因有界事件列表截断而被遗忘。 */
@@ -54,143 +54,51 @@ export interface SubagentRuntimeRecord {
   events?: readonly { event: string }[];
 }
 
-/** Todo 状态的中文口径，与设计文档"任务条"一节逐项对应。 */
-export const TODO_STATUS_LABEL: Record<TodoStatus, string> = {
+/** 普通工作安排只表达模型维护的进度，不是执行成功或Goal验收。 */
+export const TODO_STATUS_LABEL: Record<WorkTodoStatus, string> = {
   pending: '待处理',
-  running: '进行中',
-  blocked: '阻塞',
-  completed: '已完成',
-  failed: '失败',
-  cancelled: '已取消',
-  timed_out: '超时',
-  skipped: '已跳过',
+  in_progress: '进行中',
+  completed: '已勾选完成',
 };
-
-/** 异常状态：不参与"已完成"，窄屏可合并为"需关注"。 */
-const ATTENTION_TODO_STATUSES: TodoStatus[] = ['blocked', 'failed', 'timed_out'];
-
-export type TodoCounts = Record<TodoStatus, number>;
-
+export type TodoCounts = Record<WorkTodoStatus, number>;
 export function emptyTodoCounts(): TodoCounts {
-  return {
-    pending: 0,
-    running: 0,
-    blocked: 0,
-    completed: 0,
-    failed: 0,
-    cancelled: 0,
-    timed_out: 0,
-    skipped: 0,
-  };
+  return { pending: 0, in_progress: 0, completed: 0 };
 }
-
-/**
- * 只统计 canonical Todo 状态。子智能体成功结束或最终回答出现都不改变任务状态，
- * 因此这里不接受执行侧信号。
- */
-export function countTodos(todos: readonly TodoItem[]): TodoCounts {
+export function countTodos(todos: readonly WorkTodo[]): TodoCounts {
   const counts = emptyTodoCounts();
-  for (const todo of todos) {
-    counts[todo.status] += 1;
-  }
+  for (const todo of todos) counts[todo.status] += 1;
   return counts;
 }
-
-/**
- * plan 是否仍对应当前 Goal。三个版本字段必须同时一致：只要 goal 被编辑过，
- * 旧计划就不再描述用户当前目标。
- */
-export function planMatchesGoal(
-  run: Pick<TaskRun, 'run_id' | 'goal_revision' | 'goal_sha256'> | null,
-  plan: PlanRevision | null
-): boolean {
-  if (!run || !plan) return false;
-  return (
-    plan.run_id === run.run_id &&
-    plan.goal_revision === run.goal_revision &&
-    plan.goal_sha256 === run.goal_sha256
-  );
-}
-
-export type ConversationTaskState = 'hidden' | 'generating' | 'stale' | 'no-plan' | 'ready';
-
 export interface ConversationTaskProgress {
-  state: ConversationTaskState;
+  state: 'hidden' | 'loading' | 'ready' | 'incomplete';
   counts: TodoCounts;
   total: number;
 }
-
-const EMPTY_PROGRESS: ConversationTaskProgress = {
-  state: 'hidden',
-  counts: emptyTodoCounts(),
-  total: 0,
-};
-
-/**
- * 底部任务条的取数规则。
- *
- * - 没有 run、run 已结束、或普通对话轮次（route=conversation）且从未有过计划时
- *   都不显示任务条：普通对话不应该被伪造出一份任务列表。
- * - 正式任务 run（route=task 等）尚无计划时显示"计划生成中"。
- * - 有计划但与当前 Goal 版本不一致时显示"待同步"，不展示旧完成率。
- */
 export function conversationTaskProgress(
   run: TaskRun | null,
-  plan: PlanRevision | null,
-  todos: readonly TodoItem[]
+  todos: readonly WorkTodo[],
+  hasMore = false
 ): ConversationTaskProgress {
-  if (!run) return EMPTY_PROGRESS;
-  if (run.status === 'completed' || run.status === 'cancelled') return EMPTY_PROGRESS;
-  if (!plan) {
-    if (run.plan_id === null && run.route === 'conversation') return EMPTY_PROGRESS;
-    return { state: 'generating', counts: emptyTodoCounts(), total: 0 };
-  }
-  if (plan.run_id !== run.run_id) return { state: 'no-plan', counts: emptyTodoCounts(), total: 0 };
-  if (!planMatchesGoal(run, plan)) {
-    return { state: 'stale', counts: emptyTodoCounts(), total: 0 };
-  }
-  const scoped = todos.filter((todo) => todo.run_id === run.run_id);
-  return { state: 'ready', counts: countTodos(scoped), total: scoped.length };
+  if (!run) return { state: 'hidden', counts: emptyTodoCounts(), total: 0 };
+  const scoped = todos.filter(
+    (todo) => todo.owner.owner_run_id === run.run_id && todo.owner.scope_id === run.workspace_id
+  );
+  if (!scoped.length && !hasMore) return { state: 'hidden', counts: emptyTodoCounts(), total: 0 };
+  return {
+    state: hasMore ? 'incomplete' : 'ready',
+    counts: countTodos(scoped),
+    total: scoped.length,
+  };
 }
-
 export interface TaskProgressSegment {
-  status: TodoStatus | 'attention';
+  status: WorkTodoStatus;
   label: string;
   count: number;
 }
-
-const SEGMENT_ORDER: TodoStatus[] = [
-  'completed',
-  'running',
-  'pending',
-  'blocked',
-  'failed',
-  'timed_out',
-  'cancelled',
-  'skipped',
-];
-
-/**
- * 折叠态只展示非零统计。`compact` 用于主栏变窄时：异常状态合并成"需关注"，
- * 展开后仍保留具体状态，且异常计数永远不会算进"已完成"。
- */
-export function taskProgressSegments(
-  counts: TodoCounts,
-  options: { compact?: boolean } = {}
-): TaskProgressSegment[] {
-  const segments: TaskProgressSegment[] = [];
-  let attention = 0;
-  for (const status of SEGMENT_ORDER) {
-    const count = counts[status];
-    if (count <= 0) continue;
-    if (options.compact && ATTENTION_TODO_STATUSES.includes(status)) {
-      attention += count;
-      continue;
-    }
-    segments.push({ status, label: TODO_STATUS_LABEL[status], count });
-  }
-  if (attention > 0) segments.push({ status: 'attention', label: '需关注', count: attention });
-  return segments;
+export function taskProgressSegments(counts: TodoCounts): TaskProgressSegment[] {
+  return (['completed', 'in_progress', 'pending'] as const)
+    .filter((status) => counts[status] > 0)
+    .map((status) => ({ status, label: TODO_STATUS_LABEL[status], count: counts[status] }));
 }
 
 export interface SubagentScopeSummary {
@@ -257,7 +165,8 @@ export function runningSubagentsForRun(
   runId: string
 ): number {
   return scopeSubagentRuns(records, scope).filter(
-    (record) => record.runId === runId && record.status === 'running'
+    (record) =>
+      record.runId === runId && ['accepted', 'running', 'paused', 'unknown'].includes(record.status)
   ).length;
 }
 
@@ -280,8 +189,8 @@ export function summarizeSubagents(
   let finished = 0;
   for (const record of scoped) {
     if (record.status === 'running') running += 1;
-    else if (record.status === 'failed' || record.status === 'timed_out') attention += 1;
-    else finished += 1;
+    else if (['failed', 'timed_out', 'unknown', 'rejected'].includes(record.status)) attention += 1;
+    else if (['completed', 'cancelled', 'interrupted'].includes(record.status)) finished += 1;
   }
   return {
     readStatus,
@@ -318,7 +227,7 @@ export type SubagentGroup = 'running' | 'attention' | 'finished' | 'unknown';
 export function subagentGroupOf(record: SubagentRuntimeRecord): SubagentGroup {
   if (record.status === 'running') return 'running';
   if (record.status === 'failed' || record.status === 'timed_out') return 'attention';
-  if (record.status === 'completed' || record.status === 'cancelled') return 'finished';
+  if (['completed', 'cancelled', 'interrupted'].includes(record.status)) return 'finished';
   return 'unknown';
 }
 

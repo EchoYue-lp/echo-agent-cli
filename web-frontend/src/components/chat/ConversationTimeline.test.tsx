@@ -9,6 +9,10 @@ import { useToolExecutionStore } from '../../stores/toolExecutionStore';
 import { ConversationTimeline } from './ConversationTimeline';
 import { NativeMessageTimeline } from './NativeMessageTimeline';
 import { conversationTimeline } from '../../lib/conversationTimeline';
+import {
+  useConversationStore,
+  type ConversationHistoryReadState,
+} from '../../stores/conversationStore';
 
 vi.hoisted(() => {
   Object.defineProperty(window, 'matchMedia', {
@@ -166,7 +170,7 @@ describe('可信轮次的统一过程呈现', () => {
         {
           seq: '1',
           run_id: 'run-1',
-          task_id: null,
+
           step_id: null,
           event_type: 'run_goal_updated',
           payload: { new_goal_revision: 2, new_goal: '让登录更安全', reason: '用户调整范围' },
@@ -199,7 +203,7 @@ describe('可信轮次的统一过程呈现', () => {
         {
           seq: '1',
           run_id: 'run-other',
-          task_id: null,
+
           step_id: null,
           event_type: 'run_goal_updated',
           payload: { new_goal_revision: 5 },
@@ -273,4 +277,286 @@ it('lets the user collapse the process between two public model outputs without 
   expect(screen.queryByText('中间思考')).toBeNull();
   expect(screen.getByText('第一段模型正文')).toBeDefined();
   expect(screen.getByText('第二段模型正文')).toBeDefined();
+});
+
+// ── 历史分页呈现 ──
+
+function pagedHistory(
+  overrides: Partial<ConversationHistoryReadState> = {}
+): ConversationHistoryReadState {
+  return { ...baseHistoryState(), ...overrides };
+}
+
+function baseHistoryState(): ConversationHistoryReadState {
+  return {
+    conversationId: 'conversation',
+    workspaceId: 'global',
+    snapshotId: 'snapshot-1',
+    hasMore: true,
+    nextBeforeId: '5',
+    pages: 1,
+    loadingOlder: false,
+    olderError: null,
+    snapshotStale: false,
+    presentationComplete: true,
+    pendingDetailCount: 0,
+    windowLimited: false,
+    oldestMessageId: null,
+    restore: 'ready',
+    restoreError: null,
+  };
+}
+
+function historyMessage(id: string, content: string, role: 'user' | 'assistant' = 'user') {
+  return { id, role, content, timestamp: 1 } as ChatMessage;
+}
+
+function bindHistory(overrides: Partial<ConversationHistoryReadState> = {}) {
+  useConversationStore.setState({
+    activeId: 'conversation',
+    history: pagedHistory(overrides),
+  });
+}
+
+afterEach(() => {
+  useConversationStore.setState({
+    activeId: null,
+    history: {
+      conversationId: null,
+      workspaceId: 'global',
+      snapshotId: null,
+      hasMore: false,
+      nextBeforeId: null,
+      pages: 0,
+      loadingOlder: false,
+      olderError: null,
+      snapshotStale: false,
+      presentationComplete: true,
+      pendingDetailCount: 0,
+      windowLimited: false,
+      oldestMessageId: null,
+      restore: 'idle',
+      restoreError: null,
+    },
+  });
+});
+
+describe('历史分页呈现', () => {
+  it('分页边界存在时提供向前加载，点击走真实分页动作', () => {
+    const loadEarlierHistory = vi.fn().mockResolvedValue(true);
+    useConversationStore.setState({ loadEarlierHistory });
+    bindHistory();
+    render(
+      <ConversationTimeline
+        messages={[historyMessage('newest', '最近一页')]}
+        containerKey="conversation"
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: '加载更早消息' }));
+    expect(loadEarlierHistory).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('已到最早记录')).toBeNull();
+  });
+
+  it('读取旧页进行中显示进度，失败后可重试且不清空已装载正文', () => {
+    const retryEarlierHistory = vi.fn().mockResolvedValue(true);
+    useConversationStore.setState({ retryEarlierHistory });
+    bindHistory({ loadingOlder: true });
+    const { rerender } = render(
+      <ConversationTimeline
+        messages={[historyMessage('newest', '已装载正文')]}
+        containerKey="conversation"
+      />
+    );
+    expect(screen.getByText('正在读取更早消息…')).toBeDefined();
+    expect(screen.getByText('已装载正文')).toBeDefined();
+    expect(screen.queryByRole('button', { name: '加载更早消息' })).toBeNull();
+
+    bindHistory({ olderError: '读取旧页失败', pages: 2 });
+    rerender(
+      <ConversationTimeline
+        messages={[historyMessage('newest', '已装载正文')]}
+        containerKey="conversation"
+      />
+    );
+    expect(screen.getByText('读取更早消息失败：读取旧页失败')).toBeDefined();
+    expect(screen.getByText('已装载正文')).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: '重试加载更早消息' }));
+    expect(retryEarlierHistory).toHaveBeenCalledTimes(1);
+  });
+
+  it('快照失效时只提示重新打开会话，不提供使用旧游标的重试', () => {
+    bindHistory({
+      olderError: '历史快照已变化，请重新打开会话以继续读取',
+      snapshotStale: true,
+      hasMore: false,
+      nextBeforeId: null,
+      pages: 2,
+    });
+    render(
+      <ConversationTimeline
+        messages={[historyMessage('newest', '正文')]}
+        containerKey="conversation"
+      />
+    );
+    expect(screen.getByText('历史快照已变化，请重新打开会话以继续读取')).toBeDefined();
+    expect(screen.queryByRole('button', { name: '重试加载更早消息' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '加载更早消息' })).toBeNull();
+  });
+
+  it('正文可读但模型恢复中或失败时分别呈现且不冒充可发送', () => {
+    bindHistory({ restore: 'restoring', pages: 1 });
+    const { rerender } = render(
+      <ConversationTimeline
+        messages={[historyMessage('m', '可读正文')]}
+        containerKey="conversation"
+      />
+    );
+    expect(screen.getByText('会话上下文恢复中：正文可读，暂不能发送')).toBeDefined();
+    expect(screen.getByText('可读正文')).toBeDefined();
+
+    bindHistory({ restore: 'failed', restoreError: '上下文缺失', pages: 1 });
+    rerender(
+      <ConversationTimeline
+        messages={[historyMessage('m', '可读正文')]}
+        containerKey="conversation"
+      />
+    );
+    expect(
+      screen.getByText('会话上下文恢复失败：仅可阅读，暂时不能发送（上下文缺失）')
+    ).toBeDefined();
+    expect(screen.getByText('可读正文')).toBeDefined();
+  });
+
+  it('局部页明确标注工具/子代理详情未加载，不报告为完整历史', () => {
+    bindHistory({ presentationComplete: false, pendingDetailCount: 2 });
+    render(
+      <ConversationTimeline messages={[historyMessage('m', '正文')]} containerKey="conversation" />
+    );
+    expect(screen.getByText('部分工具或子代理详情尚未加载 · 2 项；不代表完整历史')).toBeDefined();
+  });
+
+  it('后端未提供分页边界时不显示分页控件（保持旧全量读取行为）', () => {
+    useConversationStore.setState({
+      activeId: 'conversation',
+      history: {
+        ...baseHistoryState(),
+        snapshotId: null,
+        pages: 1,
+        hasMore: false,
+        nextBeforeId: null,
+        restore: 'ready',
+      },
+    });
+    render(
+      <ConversationTimeline messages={[historyMessage('m', '正文')]} containerKey="conversation" />
+    );
+    expect(screen.queryByText('已到最早记录')).toBeNull();
+    expect(screen.queryByText('加载更早消息')).toBeNull();
+  });
+
+  it('到达最早记录与视图上限分别呈现', () => {
+    bindHistory({ hasMore: false, nextBeforeId: null, pages: 3 });
+    const { rerender } = render(
+      <ConversationTimeline messages={[historyMessage('m', '正文')]} containerKey="conversation" />
+    );
+    expect(screen.getByText('已到最早记录')).toBeDefined();
+
+    bindHistory({
+      hasMore: false,
+      nextBeforeId: null,
+      pages: 20,
+      windowLimited: true,
+      olderError: '已达历史视图内存上限，停止继续向前读取',
+    });
+    rerender(
+      <ConversationTimeline messages={[historyMessage('m', '正文')]} containerKey="conversation" />
+    );
+    expect(
+      screen.getByText('已达历史视图内存上限，更早记录未继续装载；已加载页面保留')
+    ).toBeDefined();
+  });
+
+  it('超预算正文显示未加载提示，读取成功后替换为完整正文', () => {
+    const loadHistoryMessageContent = vi.fn().mockResolvedValue(true);
+    useConversationStore.setState({ loadHistoryMessageContent });
+    bindHistory({ pages: 1 });
+    const oversized: ChatMessage = {
+      ...historyMessage('oversized', ''),
+      role: 'assistant',
+      contentRef: { ref: 'content-1', bytes: '2048' },
+      contentLoadState: 'unloaded',
+    };
+    const { rerender } = render(
+      <ConversationTimeline messages={[oversized]} containerKey="conversation" />
+    );
+    expect(screen.getByText('正文未随历史页下发（2.0 KiB）')).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: '读取完整正文' }));
+    expect(loadHistoryMessageContent).toHaveBeenCalledWith('oversized');
+
+    rerender(
+      <ConversationTimeline
+        messages={[
+          {
+            ...oversized,
+            content: '后端读回的完整正文',
+            contentLoadState: 'loaded',
+          },
+        ]}
+        containerKey="conversation"
+      />
+    );
+    expect(screen.queryByText('正文未随历史页下发（2.0 KiB）')).toBeNull();
+    expect(screen.getByText('后端读回的完整正文')).toBeDefined();
+  });
+
+  it('读取全文失败时保留引用并允许重试', () => {
+    bindHistory({ pages: 1 });
+    const failed: ChatMessage = {
+      ...historyMessage('oversized', ''),
+      role: 'assistant',
+      contentRef: { ref: 'content-1', bytes: '1048576' },
+      contentLoadState: 'failed',
+    };
+    render(<ConversationTimeline messages={[failed]} containerKey="conversation" />);
+    expect(screen.getByText('正文未随历史页下发（1.0 MiB），读取失败')).toBeDefined();
+    expect(screen.getByRole('button', { name: '重试读取完整正文' })).toBeDefined();
+  });
+});
+
+it('向前插入旧页后按原消息位移补偿滚动位置', () => {
+  const container = document.createElement('div');
+  container.style.overflowY = 'auto';
+  document.body.appendChild(container);
+  const rect = (top: number) =>
+    ({ top, bottom: top + 20, left: 0, right: 0, width: 100, height: 20, x: 0, y: top }) as DOMRect;
+  const spy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+    this: HTMLElement
+  ) {
+    const id = this.dataset.historyMessageId;
+    // 插入更早一页后锚点行整体下移 200px，模拟真实文档流位移。
+    const prepended = container.querySelector('[data-history-message-id="older"]') !== null;
+    if (id === 'anchor') return rect(prepended ? 320 : 120);
+    if (id === 'older') return rect(80);
+    return rect(0);
+  });
+
+  try {
+    const { rerender } = render(
+      <ConversationTimeline messages={[historyMessage('anchor', '锚点正文')]} containerKey="c" />,
+      { container }
+    );
+    container.scrollTop = 0;
+    rerender(
+      <ConversationTimeline
+        messages={[historyMessage('older', '更早正文'), historyMessage('anchor', '锚点正文')]}
+        containerKey="c"
+      />
+    );
+    // 锚点元素下移 200px，滚动容器补偿同样的位移，视线保持不动。
+    expect(container.scrollTop).toBe(200);
+    expect(screen.getByText('更早正文')).toBeDefined();
+  } finally {
+    spy.mockRestore();
+    container.remove();
+  }
 });

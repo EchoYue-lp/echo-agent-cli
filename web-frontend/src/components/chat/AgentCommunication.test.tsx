@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { toolDisplayFixture } from '../../testing/toolDisplayFixture';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.hoisted(() => {
@@ -14,7 +15,7 @@ import {
 } from '../../lib/agentCommunication';
 import { chatMessagesToSaved } from '../../stores/conversationStore';
 import { completedReplyForks } from './ChatPanel';
-import type { ChatMessage, ToolExecutionDetailManifest } from '../../types/api';
+import type { ChatMessage, ToolExecutionCanonicalManifest } from '../../types/api';
 
 const input = (changes: Partial<AgentCommunicationInput> = {}): AgentCommunicationInput => ({
   message_id: 'original-message',
@@ -136,13 +137,13 @@ describe('typed inter-agent input view', () => {
     ];
     const combined = withAgentInputs(real, agentInputMessages([input()], 'w', 'c'));
     expect(real).toHaveLength(2);
-    expect(completedReplyForks(combined).get('a')).toBe(0);
+    expect(completedReplyForks(combined).get('a')).toBe('u');
     expect(chatMessagesToSaved(combined).map((m) => m.message_id)).toEqual(['u', 'a']);
   });
 });
 
 describe('typed outbound receipt', () => {
-  const manifest = (): ToolExecutionDetailManifest => ({
+  const canonicalManifest = (): ToolExecutionCanonicalManifest => ({
     id: 'tool',
     status: 'succeeded',
     invocation: {
@@ -177,6 +178,7 @@ describe('typed outbound receipt', () => {
       metadata: {},
     },
   });
+  const manifest = () => toolDisplayFixture(canonicalManifest());
   it('retains the typed target/message/phase without claiming read/applied', () => {
     expect(sentAgentReceipt(manifest())?.phase).toBe('persisted');
     expect(sentAgentReceipt(manifest())?.target).toEqual({
@@ -188,8 +190,8 @@ describe('typed outbound receipt', () => {
   });
   it('does not link string output or failed/missing typed targets', () => {
     const m = manifest();
-    m.result!.data = null;
-    m.result!.output = JSON.stringify(manifest().result!.data);
+    m.result!.data_json = null;
+    Object.assign(m.result!, { output: manifest().result!.data_json });
     expect(sentAgentReceipt(m)).toBeNull();
     expect(sentAgentReceipt({ ...manifest(), status: 'failed' })).toBeNull();
     expect(

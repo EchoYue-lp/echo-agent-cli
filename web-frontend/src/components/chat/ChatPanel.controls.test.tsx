@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { createHash, webcrypto } from 'node:crypto';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { QueuedChatInput } from '../../hooks/useTauriChat';
@@ -24,6 +25,7 @@ const mocks = vi.hoisted(() => {
     update: vi.fn(),
     pause: vi.fn(),
     cancel: vi.fn(),
+    chatCancel: vi.fn(),
     resume: vi.fn(),
     refresh: vi.fn(),
   };
@@ -36,7 +38,7 @@ vi.mock('../../hooks/useTauriChat', () => ({
     sendApproval: vi.fn(),
     sendInput: vi.fn(),
     sendSelection: vi.fn(),
-    cancel: vi.fn(),
+    cancel: mocks.chatCancel,
     clearQueuedMessages: vi.fn(),
     replaceQueuedMessage: mocks.replace,
     removeQueuedMessage: mocks.remove,
@@ -62,9 +64,10 @@ vi.mock('./FailureToast', () => ({ FailureToast: () => null }));
 import { ChatPanel } from './ChatPanel';
 import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
-import { useConversationStore } from '../../stores/conversationStore';
+import { initialHistoryReadState, useConversationStore } from '../../stores/conversationStore';
 import { useChatStore } from '../../stores/chatStore';
 import { useSubagentRunStore } from '../../stores/subagentRunStore';
+import { productDataScope, sameProductDataScope } from '../../lib/productDataScope';
 
 const originalActions = useTaskRuntimeStore.getState();
 const workspace: Workspace = {
@@ -89,7 +92,7 @@ const run: TaskRun = {
   goal_revision: 1,
   goal_sha256: 'goal-a',
   status: 'paused',
-  plan_id: 'plan-a',
+
   route: 'diagnostic',
   attended_mode: 'attended',
   created_at: '2026-10-26T00:00:00Z',
@@ -134,6 +137,33 @@ function beginEdit(text = '新目标 中文 🚀') {
   });
   fireEvent.click(screen.getByRole('button', { name: /^保存$/ }));
 }
+
+/** Small synthetic branch-adapter fixture; real post-restore races above use the actual store. */
+function openedBranchForTest(id: string, targetContent: string) {
+  const scope = productDataScope(useWorkspaceStore.getState().current);
+  const epoch = useConversationStore.getState().newConversationEpoch;
+  useConversationStore.setState({
+    activeId: id,
+    history: {
+      ...initialHistoryReadState,
+      pages: 1,
+      conversationId: id,
+      workspaceId: scope.workspaceId,
+      workspaceGeneration: scope.workspaceGeneration,
+      snapshotId: `synthetic-branch:${id}`,
+      restore: 'ready',
+    },
+  });
+  return {
+    id,
+    targetContent,
+    canSend: () =>
+      useConversationStore.getState().activeId === id &&
+      useConversationStore.getState().newConversationEpoch === epoch &&
+      sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current)) &&
+      useConversationStore.getState().history.restore === 'ready',
+  };
+}
 function cell(phase: BackgroundCellState['phase']): BackgroundCellState {
   return {
     cell_id: 'cell-a',
@@ -174,6 +204,7 @@ beforeEach(() => {
     isLoading: false,
     conversations: [],
     sideConversations: [],
+    history: initialHistoryReadState,
   });
   useChatStore.setState({
     messages: [],
@@ -192,6 +223,9 @@ beforeEach(() => {
       workspaceGeneration: workspace.product_data_generation,
     },
     todos: [],
+    nextTodoAfterId: null,
+    invocations: [],
+    nextInvocationAfterId: null,
     error: null,
     continuation: null,
     backgroundCells: [],
@@ -927,13 +961,233 @@ describe('composer Steer controls', () => {
 });
 
 describe('canonical branch prefix', () => {
+  for (const pauseAt of ['branch-return', 'target-restore'] as const) {
+    it.each(['conversation', 'workspace', 'generation', 'view-epoch', 'same-target'] as const)(
+      `preserves the created branch but sends only to its original opened target after ${pauseAt}: %s`,
+      async (transition) => {
+        mocks.renderRealBubble = true;
+        useTaskRuntimeStore.setState({ activeRun: null });
+        const originalBranch = useConversationStore.getState().branchCurrent;
+        const targetId = 'opened-original-branch';
+        const snapshotId = 'opened-original-branch-S';
+        const restored = {
+          success: true,
+          message_count: 1,
+          workspace_id: workspace.id,
+          workspace_generation: workspace.product_data_generation,
+          conversation_id: targetId,
+          snapshot_id: snapshotId,
+          readiness: 'ready' as const,
+        };
+        const restoreGate = deferred<typeof restored>();
+        const callerGate = deferred<void>();
+        const reachedTarget = deferred<void>();
+        const branchRpc = vi.spyOn(conversationApi, 'branch').mockResolvedValue({
+          success: true,
+          source_id: run.conversation_id,
+          id: targetId,
+          message_count: 1,
+          target_content: '原目标用户问题',
+        });
+        vi.spyOn(conversationApi, 'list').mockResolvedValue([]);
+        vi.spyOn(conversationApi, 'get').mockResolvedValue({
+          id: targetId,
+          conversation_id: targetId,
+          database_id: 'original-branch-db',
+          workspace_id: workspace.id,
+          workspace_generation: workspace.product_data_generation,
+          tool_summaries: [],
+          title: '原已创建分支',
+          created_at: '',
+          updated_at: '',
+          messages: [
+            {
+              role: 'user',
+              content: '保留前缀',
+              created_at: '2026-11-16T00:00:00Z',
+              history_message_id: 'target-prefix',
+            },
+          ],
+          history: { snapshot_id: snapshotId, has_more: false, next_before_id: null },
+        });
+        const restoreRpc = vi
+          .spyOn(conversationApi, 'restore')
+          .mockImplementation(async () =>
+            pauseAt === 'target-restore' ? restoreGate.promise : restored
+          );
+        const returnGate = vi.fn(async (id: string) => {
+          const receipt = await originalBranch(id);
+          reachedTarget.resolve();
+          await callerGate.promise;
+          return receipt;
+        });
+        useConversationStore.setState({ branchCurrent: returnGate });
+        useChatStore.setState({
+          messages: [
+            { id: 'original-user', role: 'user', content: '原目标用户问题', timestamp: 1 },
+            {
+              id: 'original-answer',
+              role: 'assistant',
+              content: '原确认回答',
+              finalAnswerConfirmed: true,
+              timestamp: 2,
+            },
+          ],
+        });
+        try {
+          render(<ChatPanel />);
+          fireEvent.click(screen.getByRole('button', { name: '重新生成' }));
+          await waitFor(() => expect(restoreRpc).toHaveBeenCalledTimes(1));
+          if (pauseAt === 'branch-return') {
+            await reachedTarget.promise;
+            expect(useConversationStore.getState().activeId).toBe(targetId);
+            expect(useConversationStore.getState().history.restore).toBe('ready');
+          }
+          if (transition !== 'same-target')
+            act(() => {
+              const targetWorkspace = transition === 'workspace' ? 'workspace-b' : workspace.id;
+              const targetGeneration =
+                transition === 'generation'
+                  ? 'replacement-generation'
+                  : workspace.product_data_generation;
+              useWorkspaceStore.setState({
+                current: {
+                  ...workspace,
+                  id: targetWorkspace,
+                  product_data_generation: targetGeneration,
+                },
+              });
+              useConversationStore.setState({
+                workspaceId: targetWorkspace,
+                activeId: transition === 'view-epoch' ? targetId : 'new-ready-conversation',
+                newConversationEpoch: transition === 'view-epoch' ? 2 : 1,
+                isLoading: false,
+                history: {
+                  ...initialHistoryReadState,
+                  workspaceId: targetWorkspace,
+                  conversationId: transition === 'view-epoch' ? targetId : 'new-ready-conversation',
+                  pages: 1,
+                  snapshotId: 'new-Ready-S',
+                  restore: 'ready',
+                },
+              });
+              useChatStore.setState({
+                messages: [
+                  {
+                    id: 'new-view-user',
+                    role: 'user',
+                    content: '新就绪视图不可错发',
+                    timestamp: 3,
+                  },
+                ],
+              });
+            });
+          await act(async () => {
+            restoreGate.resolve(restored);
+            callerGate.resolve();
+          });
+          if (transition === 'same-target') {
+            await waitFor(() =>
+              expect(mocks.send).toHaveBeenCalledExactlyOnceWith('原目标用户问题', undefined)
+            );
+            expect(useConversationStore.getState().activeId).toBe(targetId);
+          } else {
+            expect(mocks.send).not.toHaveBeenCalled();
+            expect(useChatStore.getState().messages[0]?.content).toBe('新就绪视图不可错发');
+          }
+          expect(branchRpc).toHaveBeenCalledTimes(1);
+        } finally {
+          useConversationStore.setState({ branchCurrent: originalBranch });
+        }
+      }
+    );
+  }
+
+  it.each(['workspace', 'generation', 'conversation-epoch', 'same-row-version'] as const)(
+    'does not branch or send a same-ID replacement after original cancel pauses across %s',
+    async (transition) => {
+      mocks.renderRealBubble = true;
+      useTaskRuntimeStore.setState({ activeRun: null });
+      const originalBranch = useConversationStore.getState().branchCurrent;
+      const branch = vi.fn().mockResolvedValue({ id: 'wrong-branch', targetContent: '新视图内容' });
+      useConversationStore.setState({ branchCurrent: branch });
+      const cancellation = deferred<void>();
+      mocks.chatCancel.mockReturnValue(cancellation.promise);
+      useChatStore.setState({
+        messages: [
+          {
+            id: 'history:1',
+            role: 'user',
+            content: '原用户问题',
+            timestamp: 1,
+            historyMessageId: '1',
+            historySnapshotId: 'original-S',
+            historyWorkspaceGeneration: workspace.product_data_generation,
+          },
+          {
+            id: 'history:2',
+            role: 'assistant',
+            content: '原已确认回答',
+            finalAnswerConfirmed: true,
+            timestamp: 2,
+          },
+        ],
+      });
+      try {
+        render(<ChatPanel />);
+        fireEvent.click(screen.getByRole('button', { name: '重新生成' }));
+        expect(mocks.chatCancel).toHaveBeenCalledTimes(1);
+        act(() => {
+          if (transition === 'workspace') {
+            useWorkspaceStore.setState({
+              current: { ...workspace, id: 'workspace-b', product_data_generation: 'generation-b' },
+            });
+            useConversationStore.setState({ workspaceId: 'workspace-b' });
+          } else if (transition === 'generation')
+            useWorkspaceStore.setState({
+              current: { ...workspace, product_data_generation: 'replacement-generation' },
+            });
+          else if (transition === 'conversation-epoch')
+            useConversationStore.setState({ newConversationEpoch: 2 });
+          const generation = useWorkspaceStore.getState().current?.product_data_generation;
+          useChatStore.setState({
+            messages: [
+              {
+                id: 'history:1',
+                role: 'user',
+                content: '新视图同名问题',
+                timestamp: 3,
+                historyMessageId: '1',
+                historySnapshotId: 'replacement-S',
+                historyWorkspaceGeneration: generation,
+              },
+              {
+                id: 'history:2',
+                role: 'assistant',
+                content: '新视图回答',
+                finalAnswerConfirmed: true,
+                timestamp: 4,
+              },
+            ],
+          });
+        });
+        await act(async () => cancellation.resolve());
+        expect(branch).not.toHaveBeenCalled();
+        expect(mocks.send).not.toHaveBeenCalled();
+        expect(useChatStore.getState().messages[0]?.content).toBe('新视图同名问题');
+      } finally {
+        useConversationStore.setState({ branchCurrent: originalBranch });
+      }
+    }
+  );
+
   it('重新生成后续回复时保留前缀native与工具顺序，不把新steps随旧round一起清空', async () => {
     mocks.renderRealBubble = true;
     useTaskRuntimeStore.setState({ activeRun: null });
     const original = useConversationStore.getState().branchCurrent;
     const branch = vi
       .fn()
-      .mockResolvedValue({ id: 'branch-canonical', targetContent: '第二轮问题' });
+      .mockImplementation(async () => openedBranchForTest('branch-canonical', '第二轮问题'));
     useConversationStore.setState({ branchCurrent: branch });
     useChatStore.setState({
       isStreaming: false,
@@ -994,6 +1248,335 @@ describe('canonical branch prefix', () => {
       useConversationStore.setState({ branchCurrent: original });
     }
   });
+});
+
+describe('历史重发的原附件完整性', () => {
+  beforeEach(() => vi.stubGlobal('crypto', webcrypto));
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('drains only the selected message resource page then restores a 400k original data URL before regenerating', async () => {
+    mocks.renderRealBubble = true;
+    useTaskRuntimeStore.setState({ activeRun: null });
+    const original = useConversationStore.getState().branchCurrent;
+    const branch = vi
+      .fn()
+      .mockImplementation(async () => openedBranchForTest('resend-branch', '原图片问题'));
+    useConversationStore.setState({ branchCurrent: branch });
+    const url = 'data:image/png;base64,' + 'a'.repeat(400000);
+    const reference = {
+      ref: 'original-resource-url',
+      bytes: String(new TextEncoder().encode(url).byteLength),
+      sha256: createHash('sha256').update(url).digest('hex'),
+      field: 'metadata_text' as const,
+    };
+    const historyId = '9007199254740993';
+    const user = {
+      id: 'original-user',
+      role: 'user' as const,
+      content: '原图片问题',
+      timestamp: 1,
+      historyMessageId: historyId,
+      historySnapshotId: 'original-snapshot',
+      historyWorkspaceGeneration: workspace.product_data_generation,
+      nativeHistory: {
+        displayRef: 'original-display',
+        cursor: 'original-attachment-page',
+        state: 'partial' as const,
+        hasMore: true,
+        error: null,
+        pendingDetailCount: 1,
+        parts: [],
+        info: {
+          native: false,
+          canonical_ordinal: '0',
+          metadata_complete: false,
+          raw_blocks: null,
+          approved_blocks: null,
+          execution_status: { state: 'absent' as const },
+          publication_pending: false,
+          provenance_pending: true,
+        },
+      },
+    };
+    useChatStore.setState({
+      messages: [
+        user,
+        {
+          id: 'original-answer',
+          role: 'assistant',
+          content: '原回答',
+          timestamp: 2,
+          finalAnswerConfirmed: true,
+        },
+      ],
+    });
+    const fields = {
+      name: { state: 'loaded', value: '原图片.png' },
+      mime_type: { state: 'loaded', value: 'image/png' },
+      size: { state: 'loaded', value: '6' },
+      source: { state: 'loaded', value: 'upload' },
+      url: { state: 'deferred', reference },
+    };
+    const fragment = {
+      message: { role: 'user', content: null, created_at: '2026-11-14T00:00:00Z' },
+      native_parts: [],
+      approved_tool_calls: [],
+      activity_page: null,
+      display_fragment: { kind: 'resources', body_complete: true, body_ref: null },
+      resource_page: {
+        history_message_id: historyId,
+        version_id: 'original-version',
+        display_content_kind: 'absent',
+        text_joiner: '',
+        display_content: null,
+        content_ref: null,
+        parts: [],
+        attachments: [
+          {
+            position: '0',
+            original_node: {
+              kind: 'object',
+              path: '/attachments/0',
+              position: '0',
+              name: null,
+              child_count: '5',
+              value: null,
+              reference: { view_ref: 'original-node' },
+            },
+            fields,
+          },
+        ],
+        has_more: false,
+        next_after: null,
+        complete: false,
+        pending_detail_count: 1,
+      },
+    };
+    const native = vi.spyOn(conversationApi, 'nativeDisplayPage').mockResolvedValueOnce({
+      ...fragment,
+      workspace_id: workspace.id,
+      workspace_generation: workspace.product_data_generation,
+      conversation_id: run.conversation_id,
+      snapshot_id: 'original-snapshot',
+      history_message_id: historyId,
+      native_display_ref: 'original-display',
+      fragments: [fragment],
+      tool_summaries: [],
+      has_more: false,
+      next_cursor: null,
+      pending_detail_count: 1,
+      display_state: 'pending',
+    } as Awaited<ReturnType<typeof conversationApi.nativeDisplayPage>>);
+    const result = deferred<{
+      ref: string;
+      bytes: string;
+      content: string;
+      complete: boolean;
+      next_cursor: null;
+    }>();
+    const read = vi.spyOn(conversationApi, 'historyContent').mockReturnValueOnce(result.promise);
+    try {
+      render(<ChatPanel />);
+      fireEvent.click(screen.getByRole('button', { name: '重新生成' }));
+      await waitFor(() => expect(read).toHaveBeenCalled());
+      expect(native).toHaveBeenCalledTimes(1);
+      expect(branch).not.toHaveBeenCalled();
+      expect(mocks.send).not.toHaveBeenCalled();
+      await act(async () =>
+        result.resolve({
+          ref: reference.ref,
+          bytes: reference.bytes,
+          content: url,
+          complete: true,
+          next_cursor: null,
+        })
+      );
+      await waitFor(() => expect(mocks.send).toHaveBeenCalled());
+      expect(mocks.send).toHaveBeenCalledExactlyOnceWith('原图片问题', [
+        {
+          name: '原图片.png',
+          mime_type: 'image/png',
+          size: 6,
+          source: 'upload',
+          data: 'a'.repeat(400000),
+        },
+      ]);
+    } finally {
+      useConversationStore.setState({ branchCurrent: original });
+    }
+  });
+
+  it.each(['regenerate', 'edit'] as const)(
+    'reads original deferred attachments before %s creates a branch or sends',
+    async (mode) => {
+      mocks.renderRealBubble = true;
+      useTaskRuntimeStore.setState({ activeRun: null });
+      const original = useConversationStore.getState().branchCurrent;
+      const branch = vi
+        .fn()
+        .mockImplementation(async () => openedBranchForTest('resend-branch', '原问题'));
+      useConversationStore.setState({ branchCurrent: branch });
+      const attachment = {
+        name: '原图片.png',
+        mime_type: 'image/png',
+        size: 6,
+        url: 'data:image/png;base64,5Y6f5paH',
+        source: 'upload' as const,
+      };
+      const raw = JSON.stringify({ attachments: [attachment] });
+      const reference = {
+        ref: 'original-attachments',
+        bytes: String(new TextEncoder().encode(raw).byteLength),
+        sha256: createHash('sha256').update(raw).digest('hex'),
+      };
+      useChatStore.setState({
+        messages: [
+          {
+            id: 'original-user',
+            role: 'user',
+            content: '原问题',
+            timestamp: 1,
+            historyMessageId: '9007199254740993',
+            historySnapshotId: 'original-snapshot',
+            historyWorkspaceGeneration: workspace.product_data_generation,
+            deferredHistoryFields: { attachments_json: reference },
+          },
+          {
+            id: 'original-answer',
+            role: 'assistant',
+            content: '原回答',
+            timestamp: 2,
+            finalAnswerConfirmed: true,
+          },
+        ],
+      });
+      const result = deferred<{
+        ref: string;
+        bytes: string;
+        content: string;
+        complete: boolean;
+        next_cursor: null;
+      }>();
+      const read = vi.spyOn(conversationApi, 'historyContent').mockReturnValueOnce(result.promise);
+      try {
+        render(<ChatPanel />);
+        if (mode === 'regenerate')
+          fireEvent.click(screen.getByRole('button', { name: '重新生成' }));
+        else {
+          fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+          fireEvent.change(screen.getByRole('textbox'), { target: { value: '编辑后的原问题' } });
+          fireEvent.click(screen.getByRole('button', { name: '发送' }));
+        }
+        await waitFor(() => expect(read).toHaveBeenCalled());
+        expect(branch).not.toHaveBeenCalled();
+        expect(mocks.send).not.toHaveBeenCalled();
+        await act(async () =>
+          result.resolve({
+            ref: reference.ref,
+            bytes: reference.bytes,
+            content: raw,
+            complete: true,
+            next_cursor: null,
+          })
+        );
+        await waitFor(() => expect(mocks.send).toHaveBeenCalled());
+        expect(branch).toHaveBeenCalledExactlyOnceWith('original-user');
+        expect(mocks.send).toHaveBeenCalledExactlyOnceWith(
+          mode === 'regenerate' ? '原问题' : '编辑后的原问题',
+          [
+            {
+              name: attachment.name,
+              mime_type: attachment.mime_type,
+              size: attachment.size,
+              data: '5Y6f5paH',
+              source: 'upload',
+            },
+          ]
+        );
+      } finally {
+        useConversationStore.setState({ branchCurrent: original });
+      }
+    }
+  );
+
+  it.each(['source-change', 'unavailable-blob'] as const)(
+    'refuses branch and send after %s while original attachment loading is pending',
+    async (failure) => {
+      mocks.renderRealBubble = true;
+      useTaskRuntimeStore.setState({ activeRun: null });
+      const original = useConversationStore.getState().branchCurrent;
+      const branch = vi.fn().mockResolvedValue({ id: 'must-not-create', targetContent: '原问题' });
+      useConversationStore.setState({ branchCurrent: branch });
+      const raw = JSON.stringify({
+        attachments: [
+          {
+            name: '原文件.txt',
+            mime_type: 'text/plain',
+            size: 6,
+            url:
+              failure === 'unavailable-blob'
+                ? 'artifact://original-file'
+                : 'data:text/plain;base64,5Y6f5paH',
+          },
+        ],
+      });
+      const reference = {
+        ref: 'original-attachments',
+        bytes: String(new TextEncoder().encode(raw).byteLength),
+        sha256: createHash('sha256').update(raw).digest('hex'),
+      };
+      useChatStore.setState({
+        messages: [
+          {
+            id: 'original-user',
+            role: 'user',
+            content: '原问题',
+            timestamp: 1,
+            historyMessageId: '9',
+            historySnapshotId: 'original-snapshot',
+            historyWorkspaceGeneration: workspace.product_data_generation,
+            deferredHistoryFields: { attachments_json: reference },
+          },
+          {
+            id: 'answer',
+            role: 'assistant',
+            content: '原回答',
+            timestamp: 2,
+            finalAnswerConfirmed: true,
+          },
+        ],
+      });
+      const result = deferred<{
+        ref: string;
+        bytes: string;
+        content: string;
+        complete: boolean;
+        next_cursor: null;
+      }>();
+      const read = vi.spyOn(conversationApi, 'historyContent').mockReturnValueOnce(result.promise);
+      try {
+        render(<ChatPanel />);
+        fireEvent.click(screen.getByRole('button', { name: '重新生成' }));
+        await waitFor(() => expect(read).toHaveBeenCalled());
+        if (failure === 'source-change')
+          act(() => useConversationStore.setState({ activeId: 'new-conversation' }));
+        await act(async () =>
+          result.resolve({
+            ref: reference.ref,
+            bytes: reference.bytes,
+            content: raw,
+            complete: true,
+            next_cursor: null,
+          })
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(branch).not.toHaveBeenCalled();
+        expect(mocks.send).not.toHaveBeenCalled();
+      } finally {
+        useConversationStore.setState({ branchCurrent: original });
+      }
+    }
+  );
 });
 
 it.each([
@@ -1133,6 +1716,46 @@ describe('composer Goal 暂停与恢复', () => {
       })
     );
     await waitFor(() => expect(screen.getByText('目标已恢复运行')).toBeTruthy());
+  });
+
+  it('Interrupted remains terminal while the exact follow-up receipt is shown', async () => {
+    updateRun({ status: 'interrupted' });
+    mocks.resume.mockResolvedValueOnce({
+      kind: 'followup_queued',
+      previous_run_id: run.run_id,
+      delivery: {
+        message_id: 'accepted-interrupted-followup',
+        target: { workspace_id: workspace.id, conversation_id: run.conversation_id },
+        phase: 'mailbox_accepted',
+        outcome: null,
+        drained: false,
+        reason: null,
+        persisted_at: '2026-11-17T10:00:00Z',
+        duplicate: true,
+        durability: { status: 'confirmed' },
+      },
+    });
+    render(<ChatPanel />);
+    expect(screen.queryByRole('button', { name: '恢复当前目标' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '在本会话接续已中断运行' }));
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('接续消息已存在'));
+    expect(screen.getByRole('status').textContent).toContain('accepted-interrupted-followup');
+    expect(mocks.refresh).not.toHaveBeenCalled();
+    expect(liveRun()?.status).toBe('interrupted');
+    expect(
+      (screen.getByRole('button', { name: '编辑当前目标' }) as HTMLButtonElement).disabled
+    ).toBe(true);
+  });
+
+  it('does not present an Interrupted TaskRun as a live pause or resume target', () => {
+    updateRun({ status: 'interrupted' });
+    render(<ChatPanel />);
+    expect(screen.getByRole('button', { name: '在本会话接续已中断运行' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '恢复当前目标' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '暂停当前目标' })).toBeNull();
+    expect(
+      (screen.getByRole('button', { name: '结束并删除当前目标' }) as HTMLButtonElement).disabled
+    ).toBe(true);
   });
 
   it('恢复失败时保留目标条与原错误', async () => {

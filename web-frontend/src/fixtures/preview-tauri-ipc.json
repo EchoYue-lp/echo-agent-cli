@@ -1,0 +1,576 @@
+{
+  "before_critic_release_wire_count": 6,
+  "before_eof_wire_count": 5,
+  "captured_scope": {
+    "conversation_id": "gui-preview-conversation",
+    "database_id": "db-0d3ccc58-623c-4b64-8f09-4db4556f7267",
+    "workspace_generation": "global",
+    "workspace_id": "global"
+  },
+  "expected_text": "预览先到🙂，规范正文等待原 EOF 与 critic。",
+  "input_frontier": {
+    "items": [],
+    "queue_revision": 17
+  },
+  "input_terminal": {
+    "attempt": 1,
+    "attempt_id": "ade77846-62c1-46ef-8ca0-f4fc4a670c5a",
+    "drained": true,
+    "duplicate": false,
+    "identity": {
+      "address": {
+        "conversation_id": "gui-preview-conversation",
+        "workspace_id": "global"
+      },
+      "input_id": "gui-preview-input",
+      "payload_sha256": "0a38a99823e2d9a7d4ac905f16e3544a14615c3e6a0374679b8d36a4e46ec79a",
+      "revision": 1
+    },
+    "outcome": "completed",
+    "phase": "turn_settled",
+    "queue_revision": 17,
+    "reason": null,
+    "turn_id": "gui-preview-turn"
+  },
+  "input_terminal_settle_calls": 1,
+  "packets": [
+    {
+      "channel": "chat://event",
+      "payload": {
+        "content_hash": "sha256_4ddbbdabff657d2dc4980184779d659d060bb59b30e64d8958b24af23d8f13fd",
+        "conversation_id": "gui-preview-conversation",
+        "event_id": "chat_evt_7c2c6f906d1c254916495da8b1a48608b58565e6b8fd0396658de6b3d9feaabf",
+        "message_id": "gui-preview-turn",
+        "payload": {
+          "event": {
+            "agent": null,
+            "conversation_id": "gui-preview-conversation",
+            "event": "run_started",
+            "framework_event": null,
+            "payload": {
+              "conversation_id": "gui-preview-conversation",
+              "goal": "Show the controlled preview answer.",
+              "route": "agent_task_plan"
+            },
+            "run_id": "gui-preview-run",
+            "scope": "run",
+            "subagent_run_id": null,
+            "task_id": null,
+            "workspace_id": "global"
+          },
+          "source": "execution"
+        },
+        "root_turn_id": "gui-preview-turn",
+        "schema_version": 2,
+        "sequence": 4,
+        "stream_id": "[\"global\",\"gui-preview-conversation\"]",
+        "timestamp": "2026-11-16T02:40:43.934637Z",
+        "turn_id": "gui-preview-turn",
+        "workspace_id": "global"
+      }
+    },
+    {
+      "channel": "chat://event",
+      "payload": {
+        "content_hash": "sha256_389283f28fd08481fcb8cf27301fd3db9a6225e2d93e50cbcc335638f158266d",
+        "conversation_id": "gui-preview-conversation",
+        "event_id": "chat_evt_c19819e72cfc34b5037513bb21048cec22c29916a06a9dcb4901988718b3087d",
+        "message_id": "gui-preview-turn",
+        "payload": {
+          "event": {
+            "content_hash": "sha256:8bda3cbdb640ccdd69700c9e29aca78ae2404a6c8d1fbb3722770467f4b6e516",
+            "conversation_id": "gui-preview-conversation",
+            "event_id": "evt_37529ffa3910700eb9544764ae945d8a0ef54c81118ddbf00a3f8043817217ad",
+            "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+            "message_id": "gui-preview-turn",
+            "parent_event_id": null,
+            "payload": {
+              "data": {
+                "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+                "phase": "Thinking",
+                "reason": null,
+                "request_id": null,
+                "sequence": 0,
+                "status": "started"
+              },
+              "type": "execution_status"
+            },
+            "run_id": "gui-preview-run",
+            "schema_version": 5,
+            "sequence": 1,
+            "stream_id": "db651ddb-8687-4134-a6e5-9924753c7580",
+            "timestamp": "2026-11-16T02:40:44.327459Z",
+            "turn_id": "gui-preview-turn"
+          },
+          "source": "agent"
+        },
+        "root_turn_id": "gui-preview-turn",
+        "schema_version": 2,
+        "sequence": 7,
+        "stream_id": "[\"global\",\"gui-preview-conversation\"]",
+        "timestamp": "2026-11-16T02:40:44.341717Z",
+        "turn_id": "gui-preview-turn",
+        "workspace_id": "global"
+      }
+    },
+    {
+      "channel": "chat://event",
+      "payload": {
+        "content_hash": "sha256_1332fc82a80c90587e34bcfbf5fcf71b0e3b4965e9ff4f9699b001a0fcde45db",
+        "conversation_id": "gui-preview-conversation",
+        "event_id": "chat_evt_9bef314cf213d0d5741792ddb8f857c7f7b9f0c022272fcd2e93e5b40d475e22",
+        "message_id": "gui-preview-turn",
+        "payload": {
+          "event": {
+            "content_hash": "sha256:0ba1dd233db55b5392ab4e65080daebc924494d7e6756cffe055f404365d9f73",
+            "conversation_id": "gui-preview-conversation",
+            "event_id": "evt_613eed0db70f3de527b141de4345cb1a8868dd635952b6608c6a1079467f5a88",
+            "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+            "message_id": "gui-preview-turn",
+            "parent_event_id": null,
+            "payload": {
+              "data": {
+                "attempt": 1,
+                "conversation_id": "gui-preview-conversation",
+                "detail": null,
+                "error_class": null,
+                "generation_id": "gui-preview-conversation",
+                "operation_id": "transcript-projection-v2:dedc11e052b792ab5078f9eb7aca25242c937c3c99fba9f7b67a36640b349017",
+                "status": "settled"
+              },
+              "type": "transcript_projection_settlement"
+            },
+            "run_id": "gui-preview-run",
+            "schema_version": 5,
+            "sequence": 2,
+            "stream_id": "db651ddb-8687-4134-a6e5-9924753c7580",
+            "timestamp": "2026-11-16T02:40:44.345390Z",
+            "turn_id": "gui-preview-turn"
+          },
+          "source": "agent"
+        },
+        "root_turn_id": "gui-preview-turn",
+        "schema_version": 2,
+        "sequence": 8,
+        "stream_id": "[\"global\",\"gui-preview-conversation\"]",
+        "timestamp": "2026-11-16T02:40:44.345789Z",
+        "turn_id": "gui-preview-turn",
+        "workspace_id": "global"
+      }
+    },
+    {
+      "channel": "chat://preview",
+      "payload": {
+        "conversation_id": "gui-preview-conversation",
+        "database_id": "db-0d3ccc58-623c-4b64-8f09-4db4556f7267",
+        "identity": {
+          "conversation_id": "gui-preview-conversation",
+          "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+          "message_id": "gui-preview-turn",
+          "parent_event_id": null,
+          "run_id": "gui-preview-run",
+          "stream_id": "db651ddb-8687-4134-a6e5-9924753c7580",
+          "turn_id": "gui-preview-turn"
+        },
+        "observation_id": "83663f8f-4816-49ba-883a-24148ff67982",
+        "preview": {
+          "kind": "begin",
+          "request": {
+            "request_id": "5427f1e8-6ccb-4ce9-a5c8-bedd32757344",
+            "request_index": "1"
+          }
+        },
+        "schema_version": 1,
+        "workspace_generation": "global",
+        "workspace_id": "global"
+      }
+    },
+    {
+      "channel": "chat://preview",
+      "payload": {
+        "conversation_id": "gui-preview-conversation",
+        "database_id": "db-0d3ccc58-623c-4b64-8f09-4db4556f7267",
+        "identity": {
+          "conversation_id": "gui-preview-conversation",
+          "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+          "message_id": "gui-preview-turn",
+          "parent_event_id": null,
+          "run_id": "gui-preview-run",
+          "stream_id": "db651ddb-8687-4134-a6e5-9924753c7580",
+          "turn_id": "gui-preview-turn"
+        },
+        "observation_id": "83663f8f-4816-49ba-883a-24148ff67982",
+        "preview": {
+          "block_id": "5427f1e8-6ccb-4ce9-a5c8-bedd32757344:assistant",
+          "delta": "预览先到🙂，规范正文等待原 EOF 与 critic。",
+          "kind": "text",
+          "piece_index": "0",
+          "request": {
+            "request_id": "5427f1e8-6ccb-4ce9-a5c8-bedd32757344",
+            "request_index": "1"
+          },
+          "source_request_id": "5427f1e8-6ccb-4ce9-a5c8-bedd32757344"
+        },
+        "schema_version": 1,
+        "workspace_generation": "global",
+        "workspace_id": "global"
+      }
+    },
+    {
+      "channel": "chat://event",
+      "payload": {
+        "content_hash": "sha256_eb72cb70c1df3befdc8f783e6eff08ab9952c7fcec9feb810aace482390b09f7",
+        "conversation_id": "gui-preview-conversation",
+        "event_id": "chat_evt_e4708d45cc9f2dc9b642827c0a55c39faf8aa051e1b53179a04b2d7d3f04440e",
+        "message_id": "gui-preview-turn",
+        "payload": {
+          "event": {
+            "content_hash": "sha256:d086f7f093b8ea7327f2b83788bbb4f8a4e25adf40a2d591bbe1c86f918c7940",
+            "conversation_id": "gui-preview-conversation",
+            "event_id": "evt_02ceed6df4a6eaeeb90104d0837f4868a63a115baae785e9c216feba80a645d1",
+            "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+            "message_id": "gui-preview-turn",
+            "parent_event_id": null,
+            "payload": {
+              "data": {
+                "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+                "phase": "Thinking",
+                "reason": null,
+                "request_id": "5427f1e8-6ccb-4ce9-a5c8-bedd32757344",
+                "sequence": 1,
+                "status": "waiting"
+              },
+              "type": "execution_status"
+            },
+            "run_id": "gui-preview-run",
+            "schema_version": 5,
+            "sequence": 3,
+            "stream_id": "db651ddb-8687-4134-a6e5-9924753c7580",
+            "timestamp": "2026-11-16T02:40:44.360534Z",
+            "turn_id": "gui-preview-turn"
+          },
+          "source": "agent"
+        },
+        "root_turn_id": "gui-preview-turn",
+        "schema_version": 2,
+        "sequence": 9,
+        "stream_id": "[\"global\",\"gui-preview-conversation\"]",
+        "timestamp": "2026-11-16T02:40:44.361064Z",
+        "turn_id": "gui-preview-turn",
+        "workspace_id": "global"
+      }
+    },
+    {
+      "channel": "chat://event",
+      "payload": {
+        "content_hash": "sha256_6d1cbbfc17868b342bd2b2a10b5284978147d166b246a6f44b3ff42e0299f451",
+        "conversation_id": "gui-preview-conversation",
+        "event_id": "chat_evt_b40a9efe30676ab373944181155ceace36c2e672c8b8c4e78532d150d50b84de",
+        "message_id": "gui-preview-turn",
+        "payload": {
+          "event": {
+            "content_hash": "sha256:1da55dc1437db558aae9c5550772af1cf614a5a1f89efc2669b77e5db3ffad8f",
+            "conversation_id": "gui-preview-conversation",
+            "event_id": "evt_7afa0f7d8eb0e6964259602afffb79825732cdd2c497aa5760823ce1e5581957",
+            "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+            "message_id": "gui-preview-turn",
+            "parent_event_id": null,
+            "payload": {
+              "data": {
+                "cache_creation_prompt_tokens": 0,
+                "cached_prompt_tokens": 0,
+                "completion_tokens": 0,
+                "model": "mock-model",
+                "observation": {
+                  "attempt_id": "77d1a4ea-bfba-41e3-86c3-593b47355e6b",
+                  "call_id": "5427f1e8-6ccb-4ce9-a5c8-bedd32757344",
+                  "first_output_ms": 0,
+                  "last_output_ms": 0,
+                  "outcome": "completed",
+                  "output_samples": 1,
+                  "request_duration_ms": 5,
+                  "timing_comparable": false
+                },
+                "prompt_tokens": 0,
+                "total_tokens": 0,
+                "usage_reported": false
+              },
+              "type": "llm_usage"
+            },
+            "run_id": "gui-preview-run",
+            "schema_version": 5,
+            "sequence": 4,
+            "stream_id": "db651ddb-8687-4134-a6e5-9924753c7580",
+            "timestamp": "2026-11-16T02:40:44.366364Z",
+            "turn_id": "gui-preview-turn"
+          },
+          "source": "agent"
+        },
+        "root_turn_id": "gui-preview-turn",
+        "schema_version": 2,
+        "sequence": 10,
+        "stream_id": "[\"global\",\"gui-preview-conversation\"]",
+        "timestamp": "2026-11-16T02:40:44.366771Z",
+        "turn_id": "gui-preview-turn",
+        "workspace_id": "global"
+      }
+    },
+    {
+      "channel": "chat://preview",
+      "payload": {
+        "conversation_id": "gui-preview-conversation",
+        "database_id": "db-0d3ccc58-623c-4b64-8f09-4db4556f7267",
+        "identity": {
+          "conversation_id": "gui-preview-conversation",
+          "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+          "message_id": "gui-preview-turn",
+          "parent_event_id": null,
+          "run_id": "gui-preview-run",
+          "stream_id": "db651ddb-8687-4134-a6e5-9924753c7580",
+          "turn_id": "gui-preview-turn"
+        },
+        "observation_id": "83663f8f-4816-49ba-883a-24148ff67982",
+        "preview": {
+          "kind": "reset",
+          "reason": "finished",
+          "request": null
+        },
+        "schema_version": 1,
+        "workspace_generation": "global",
+        "workspace_id": "global"
+      }
+    },
+    {
+      "channel": "chat://event",
+      "payload": {
+        "content_hash": "sha256_5a81b0100a7eb4edd59d7cd76817a61e53d1530e5066e297d761383d16689319",
+        "conversation_id": "gui-preview-conversation",
+        "event_id": "chat_evt_52210710b958dea484c24327e3038954313d02d59aa4da6a978851fe5068308b",
+        "message_id": "gui-preview-turn",
+        "payload": {
+          "event": {
+            "content_hash": "sha256:52f15a37dbe0b4c15dfdcbe8820e10bff2a12cc95dd1e28fc1bc4f2bae4b80e0",
+            "conversation_id": "gui-preview-conversation",
+            "event_id": "evt_727cfb44570ede819e3edd7cf61b466543b6340654529a7735375ee4542deaa3",
+            "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+            "message_id": "gui-preview-turn",
+            "parent_event_id": null,
+            "payload": {
+              "data": {
+                "attempt": 1,
+                "conversation_id": "gui-preview-conversation",
+                "detail": null,
+                "error_class": null,
+                "generation_id": "gui-preview-conversation",
+                "operation_id": "transcript-projection-v2:b087492207dfd5e2a0b527ae7a216f0ed012f9e7b4344990d08e93545ac508b2",
+                "status": "settled"
+              },
+              "type": "transcript_projection_settlement"
+            },
+            "run_id": "gui-preview-run",
+            "schema_version": 5,
+            "sequence": 5,
+            "stream_id": "db651ddb-8687-4134-a6e5-9924753c7580",
+            "timestamp": "2026-11-16T02:40:44.380486Z",
+            "turn_id": "gui-preview-turn"
+          },
+          "source": "agent"
+        },
+        "root_turn_id": "gui-preview-turn",
+        "schema_version": 2,
+        "sequence": 11,
+        "stream_id": "[\"global\",\"gui-preview-conversation\"]",
+        "timestamp": "2026-11-16T02:40:44.382149Z",
+        "turn_id": "gui-preview-turn",
+        "workspace_id": "global"
+      }
+    },
+    {
+      "channel": "chat://event",
+      "payload": {
+        "content_hash": "sha256_4f7d9b7b051f0554e696e982c6e1ec9d92eafa672a7f9ae0e9261ecd0316f964",
+        "conversation_id": "gui-preview-conversation",
+        "event_id": "chat_evt_e2b05df60e7ed77032ac6bce3c411c74bed192ada2c412ad582c313594830704",
+        "message_id": "gui-preview-turn",
+        "payload": {
+          "event": {
+            "content_hash": "sha256:270f3bb425197954237442fd17b70ceb778b839b5817762e04a04d79b24595c2",
+            "conversation_id": "gui-preview-conversation",
+            "event_id": "evt_a84c2f20e212f96ef00bea1d00512df9b0209c6653d91940d235d692417667b7",
+            "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+            "message_id": "gui-preview-turn",
+            "parent_event_id": null,
+            "payload": {
+              "data": {
+                "block": {
+                  "block_id": "5427f1e8-6ccb-4ce9-a5c8-bedd32757344:assistant",
+                  "complete": true,
+                  "delta": "预览先到🙂，规范正文等待原 EOF 与 critic。",
+                  "phase": "unknown",
+                  "provider": "",
+                  "reasoning": null,
+                  "request_id": "5427f1e8-6ccb-4ce9-a5c8-bedd32757344",
+                  "sequence": 0
+                }
+              },
+              "type": "assistant_message"
+            },
+            "run_id": "gui-preview-run",
+            "schema_version": 5,
+            "sequence": 6,
+            "stream_id": "db651ddb-8687-4134-a6e5-9924753c7580",
+            "timestamp": "2026-11-16T02:40:44.383336Z",
+            "turn_id": "gui-preview-turn"
+          },
+          "source": "agent"
+        },
+        "root_turn_id": "gui-preview-turn",
+        "schema_version": 2,
+        "sequence": 12,
+        "stream_id": "[\"global\",\"gui-preview-conversation\"]",
+        "timestamp": "2026-11-16T02:40:44.383700Z",
+        "turn_id": "gui-preview-turn",
+        "workspace_id": "global"
+      }
+    },
+    {
+      "channel": "chat://event",
+      "payload": {
+        "content_hash": "sha256_0a6ddcfd1001b580301c6a3504ca74357c86df772b34add728326965aa6b221e",
+        "conversation_id": "gui-preview-conversation",
+        "event_id": "chat_evt_4ab156c77d2c12e30f9a52d17b66845e1f92893157ac480dd5b392b90c6056d7",
+        "message_id": "gui-preview-turn",
+        "payload": {
+          "event": {
+            "content_hash": "sha256:cc8a235cd5699d0b7ef18dd03a297195dcd4455604886292c00391af6e07b142",
+            "conversation_id": "gui-preview-conversation",
+            "event_id": "evt_df7d33bc66a670018605544b0f5a813ce8fb2711388cb4bb99d5661459b2ddfd",
+            "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+            "message_id": "gui-preview-turn",
+            "parent_event_id": null,
+            "payload": {
+              "data": "预览先到🙂，规范正文等待原 EOF 与 critic。",
+              "type": "final_answer"
+            },
+            "run_id": "gui-preview-run",
+            "schema_version": 5,
+            "sequence": 7,
+            "stream_id": "db651ddb-8687-4134-a6e5-9924753c7580",
+            "timestamp": "2026-11-16T02:40:44.385249Z",
+            "turn_id": "gui-preview-turn"
+          },
+          "source": "agent"
+        },
+        "root_turn_id": "gui-preview-turn",
+        "schema_version": 2,
+        "sequence": 13,
+        "stream_id": "[\"global\",\"gui-preview-conversation\"]",
+        "timestamp": "2026-11-16T02:40:44.386278Z",
+        "turn_id": "gui-preview-turn",
+        "workspace_id": "global"
+      }
+    },
+    {
+      "channel": "chat://event",
+      "payload": {
+        "content_hash": "sha256_c7d3f8d29dd78faf78833155595d7d060a1b0441d11af49dc00085278753b953",
+        "conversation_id": "gui-preview-conversation",
+        "event_id": "chat_evt_0c5b98e3844fed099e8be1073f50bae75d2e96b91c99d52754444b89bb434d5a",
+        "message_id": "gui-preview-turn",
+        "payload": {
+          "event": {
+            "content_hash": "sha256:7597d181bb6752ccb367aac9e3547ce0f082d299759e394f1b4135a51b5e9efa",
+            "conversation_id": "gui-preview-conversation",
+            "event_id": "evt_7431f55751bf651a4a4762dfc9a56a885d7c39910ea541a9d2bc5747bcee58f2",
+            "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+            "message_id": "gui-preview-turn",
+            "parent_event_id": null,
+            "payload": {
+              "data": {
+                "execution_id": "eko-task-driver:f2b99bfe-f911-463d-b95b-aaa5f23b9d35",
+                "phase": "Terminal",
+                "reason": null,
+                "request_id": "5427f1e8-6ccb-4ce9-a5c8-bedd32757344",
+                "sequence": 2,
+                "status": "settled"
+              },
+              "type": "execution_status"
+            },
+            "run_id": "gui-preview-run",
+            "schema_version": 5,
+            "sequence": 8,
+            "stream_id": "db651ddb-8687-4134-a6e5-9924753c7580",
+            "timestamp": "2026-11-16T02:40:44.387672Z",
+            "turn_id": "gui-preview-turn"
+          },
+          "source": "agent"
+        },
+        "root_turn_id": "gui-preview-turn",
+        "schema_version": 2,
+        "sequence": 14,
+        "stream_id": "[\"global\",\"gui-preview-conversation\"]",
+        "timestamp": "2026-11-16T02:40:44.388019Z",
+        "turn_id": "gui-preview-turn",
+        "workspace_id": "global"
+      }
+    },
+    {
+      "channel": "chat://event",
+      "payload": {
+        "content_hash": "sha256_67f8890931aa1d70848c77e80b440d7ea5996b445e342ed092bb2553f001d092",
+        "conversation_id": "gui-preview-conversation",
+        "event_id": "chat_evt_bb2408ac69644c08ac7a7a3d9e9d68b25bab447d92c4c8f406a2f2c0cdf500c8",
+        "message_id": "gui-preview-turn",
+        "payload": {
+          "event": {
+            "agent": null,
+            "conversation_id": "gui-preview-conversation",
+            "event": "run_completed",
+            "framework_event": null,
+            "payload": {
+              "status": "completed"
+            },
+            "run_id": "gui-preview-run",
+            "scope": "run",
+            "subagent_run_id": null,
+            "task_id": null,
+            "workspace_id": "global"
+          },
+          "source": "execution"
+        },
+        "root_turn_id": "gui-preview-turn",
+        "schema_version": 2,
+        "sequence": 15,
+        "stream_id": "[\"global\",\"gui-preview-conversation\"]",
+        "timestamp": "2026-11-16T02:40:44.393799Z",
+        "turn_id": "gui-preview-turn",
+        "workspace_id": "global"
+      }
+    },
+    {
+      "channel": "chat://event",
+      "payload": {
+        "content_hash": "sha256_4f102f83b5cc7e5f985038b703f6969bb326c1a92fa7c9441a6a8a05db8f5a7e",
+        "conversation_id": "gui-preview-conversation",
+        "event_id": "chat_evt_7390ed59912320c6d9737640bed389586f276aaf4277f0530c4adcac050fdf29",
+        "message_id": "gui-preview-turn",
+        "payload": {
+          "event": {
+            "observed_path": "formal_plan"
+          },
+          "source": "execution_path"
+        },
+        "root_turn_id": "gui-preview-turn",
+        "schema_version": 2,
+        "sequence": 16,
+        "stream_id": "[\"global\",\"gui-preview-conversation\"]",
+        "timestamp": "2026-11-16T02:40:44.399050Z",
+        "turn_id": "gui-preview-turn",
+        "workspace_id": "global"
+      }
+    }
+  ],
+  "qualification": "controlled Mock provider plus real LlmCritic/public foreground/AgentTurnDriver/Journaled/Cancellation/Tauri sink; no OS GUI or live provider",
+  "schema_version": 1,
+  "task_terminal": "completed"
+}

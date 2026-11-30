@@ -12,13 +12,36 @@ import {
 } from './SubagentDetailView';
 
 describe('SubagentDetailView', () => {
-  it('renders an inline exact-attempt composer for a running Subagent', () => {
+  it('renders an inline exact-invocation composer with its original control receipt', () => {
     const run: SubagentRunState = {
-      subagentRunId: 'run-1:task-1:3:2:claim-1',
+      subagentRunId: 'original-execution',
       runId: 'run-1',
-      taskId: 'task-1',
-      planRevision: 3,
-      attempt: 2,
+      workspaceId: 'workspace-1',
+      agentSessionId: 'original-session',
+      controlScope: { workspaceId: 'workspace-1', workspaceGeneration: 'original-host-receipt' },
+      invocation: {
+        owner: {
+          database_id: 'db',
+          product_data_generation: 'product-gen',
+          scope_generation: 'product-gen',
+          scope_id: 'workspace-1',
+          owner_run_id: 'run-1',
+          owner_conversation_id: 'parent',
+        },
+        revision: '3',
+        execution_id: 'original-execution',
+        session_id: 'original-session',
+        agent_id: 'original-agent',
+        agent_role: 'implementer',
+        conversation_id: 'child',
+        parent_run_id: 'run-1',
+        parent_execution_id: null,
+        turn_id: 'child-turn',
+        status: 'running',
+        outcome: null,
+        result: null,
+      },
+
       agent: 'implementer',
       status: 'running',
       startedAt: 1,
@@ -30,7 +53,9 @@ describe('SubagentDetailView', () => {
     expect(html).toContain('aria-label="Subagent 消息"');
     expect(html).toContain('aria-label="发送 Subagent 消息"');
     expect(html).toContain('aria-label="中断 Subagent"');
-    expect(html).toContain('attempt 2');
+    expect(html).not.toContain('attempt 2');
+    expect(run.invocation?.execution_id).toBe(run.subagentRunId);
+    expect(run).not.toHaveProperty('planRevision');
     expect(html).not.toContain('window.prompt');
   });
 
@@ -38,7 +63,7 @@ describe('SubagentDetailView', () => {
     const run: SubagentRunState = {
       subagentRunId: 'task-1:1',
       runId: 'run-1',
-      taskId: 'task-1',
+
       agent: 'explorer',
       task: '重构支付模块并补齐退款边界单测',
       status: 'running',
@@ -61,7 +86,7 @@ describe('SubagentDetailView', () => {
     const run: SubagentRunState = {
       subagentRunId: 'task-1:1',
       runId: 'run-1',
-      taskId: 'task-1',
+
       agent: 'explorer',
       task: '重构支付模块并补齐退款边界单测',
       status: 'completed',
@@ -96,7 +121,7 @@ describe('SubagentDetailView', () => {
     const run: SubagentRunState = {
       subagentRunId: 'task-1:3',
       runId: 'run-1',
-      taskId: 'task-1',
+
       agent: 'explorer',
       status: 'running',
       startedAt: 1,
@@ -127,7 +152,7 @@ describe('SubagentDetailView', () => {
     const run: SubagentRunState = {
       subagentRunId: 'task-1:2',
       runId: 'run-1',
-      taskId: 'task-1',
+
       agent: 'explorer',
       status: 'failed',
       startedAt: 1,
@@ -149,9 +174,7 @@ describe('SubagentDetailView', () => {
       subagentRunId: 'run-1:task-1:3:2:claim-1',
       runId: 'run-1',
       workspaceId: 'workspace-1',
-      taskId: 'task-1',
-      planRevision: 3,
-      attempt: 2,
+
       agent: 'reviewer',
       status: 'failed',
       startedAt: 1,

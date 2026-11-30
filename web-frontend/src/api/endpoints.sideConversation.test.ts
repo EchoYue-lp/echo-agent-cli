@@ -87,7 +87,7 @@ describe('GUI-only Side Conversation IPC adapter', () => {
         title: null,
         model_id: null,
       })
-    ).rejects.toThrow('requires the Eclip desktop GUI');
+    ).rejects.toThrow('requires the Echo desktop GUI');
     expect(bridge.apiInvoke).not.toHaveBeenCalled();
   });
 
@@ -97,7 +97,11 @@ describe('GUI-only Side Conversation IPC adapter', () => {
       workspace_id: 'workspace-1',
       workspace_generation: 'source-generation',
       source_id: 'conversation-1',
-      user_turn_index: 2,
+      anchor: {
+        kind: 'history',
+        history_message_id: '9007199254740993',
+        snapshot_id: 'original-snapshot',
+      },
       prefix_sha256: 'canonical-prefix',
       message_count: 8,
       worktree: {
@@ -121,22 +125,37 @@ describe('GUI-only Side Conversation IPC adapter', () => {
     const fixed = await conversationApi.prepareFork(
       { workspaceId: 'workspace-1', workspaceGeneration: 'source-generation' },
       'conversation-1',
-      2,
+      preparation.anchor,
       'stable-request'
     );
     const fork = { preparation: fixed, destination: 'new_worktree' as const };
-    const receipt = await conversationApi.branch('workspace-1', 'conversation-1', 2, true, fork);
+    const receipt = await conversationApi.branch(
+      { workspaceId: 'workspace-1', workspaceGeneration: 'source-generation' },
+      'conversation-1',
+      { kind: 'history', history_message_id: '9007199254740993', snapshot_id: 'original-snapshot' },
+      true,
+      fork
+    );
     expect(bridge.apiInvoke).toHaveBeenNthCalledWith(1, 'prepare_conversation_fork', {
       workspaceId: 'workspace-1',
       workspaceGeneration: 'source-generation',
       id: 'conversation-1',
-      userTurnIndex: 2,
+      anchor: {
+        kind: 'history',
+        history_message_id: '9007199254740993',
+        snapshot_id: 'original-snapshot',
+      },
       requestId: 'stable-request',
     });
     expect(bridge.apiInvoke).toHaveBeenNthCalledWith(2, 'branch_conversation', {
       workspaceId: 'workspace-1',
+      workspaceGeneration: 'source-generation',
       id: 'conversation-1',
-      userTurnIndex: 2,
+      anchor: {
+        kind: 'history',
+        history_message_id: '9007199254740993',
+        snapshot_id: 'original-snapshot',
+      },
       includeTurn: true,
       fork,
     });
@@ -148,18 +167,37 @@ describe('GUI-only Side Conversation IPC adapter', () => {
 
   it('distinguishes completed-turn Fork from edit/regenerate on the shared branch IPC', async () => {
     bridge.apiInvoke.mockResolvedValue({ success: true, id: 'branch-1' });
-    await conversationApi.branch('workspace-1', 'conversation-1', 2);
-    await conversationApi.branch('workspace-1', 'conversation-1', 2, true);
+    await conversationApi.branch(
+      { workspaceId: 'workspace-1', workspaceGeneration: 'source-generation' },
+      'conversation-1',
+      { kind: 'history', history_message_id: '9007199254740993', snapshot_id: 'original-snapshot' }
+    );
+    await conversationApi.branch(
+      { workspaceId: 'workspace-1', workspaceGeneration: 'source-generation' },
+      'conversation-1',
+      { kind: 'history', history_message_id: '9007199254740993', snapshot_id: 'original-snapshot' },
+      true
+    );
     expect(bridge.apiInvoke).toHaveBeenNthCalledWith(1, 'branch_conversation', {
       workspaceId: 'workspace-1',
+      workspaceGeneration: 'source-generation',
       id: 'conversation-1',
-      userTurnIndex: 2,
+      anchor: {
+        kind: 'history',
+        history_message_id: '9007199254740993',
+        snapshot_id: 'original-snapshot',
+      },
       includeTurn: false,
     });
     expect(bridge.apiInvoke).toHaveBeenNthCalledWith(2, 'branch_conversation', {
       workspaceId: 'workspace-1',
+      workspaceGeneration: 'source-generation',
       id: 'conversation-1',
-      userTurnIndex: 2,
+      anchor: {
+        kind: 'history',
+        history_message_id: '9007199254740993',
+        snapshot_id: 'original-snapshot',
+      },
       includeTurn: true,
     });
   });

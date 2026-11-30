@@ -1,4 +1,5 @@
 import type { RunPauseReason, TaskRun } from '../generated';
+import type { TaskRunFollowupReceipt } from '../api/endpoints';
 
 /** 只读来源标签：命名空间由 EKO 的渠道/occurrence 入口拥有，不改变 Run 状态。 */
 export function taskRunSourceLabel(run: Pick<TaskRun, 'conversation_id'>): string {
@@ -23,48 +24,53 @@ export const PAUSE_REASON_LABEL: Record<RunPauseReason, string> = {
 
 export interface GoalControlAvailability {
   enabled: boolean;
-  /** 不可用时给用户看的原因；可用时为 null。 */
   reason: string | null;
 }
 
-/** 暂停只是发出信号：只有原运行确认进入 paused 才能显示"恢复"。 */
 export function goalPauseAvailability(run: Pick<TaskRun, 'status'>): GoalControlAvailability {
   switch (run.status) {
     case 'running':
     case 'pending':
       return { enabled: true, reason: null };
     case 'paused':
-      return { enabled: false, reason: '当前目标已暂停' };
+    case 'interrupted':
+      return { enabled: false, reason: '当前运行已结束或暂停' };
     case 'failed':
       return { enabled: false, reason: '原运行已失败，请在任务详情中处理' };
     default:
-      return { enabled: false, reason: '当前目标已结束' };
+      return { enabled: false, reason: '当前运行已结束' };
   }
 }
 
-/**
- * 恢复的可用性。
- *
- * 已知仍在结算的子执行、活动轮次或命令单元先等结算：此时恢复会被原 controller
- * 拒绝，提前放行只会让用户看到无意义的失败。执行配置本身（是否需要计划）不在
- * 前端判断，交由原 resume 分流裁决。
- */
 export function goalResumeAvailability(input: {
   status: TaskRun['status'];
   unsettledSubagents: number;
   activeTurn: boolean;
   runningCells: number;
 }): GoalControlAvailability {
-  if (input.status === 'failed') {
-    return { enabled: false, reason: '原运行已失败，请在任务详情中处理' };
-  }
-  if (input.status !== 'paused') {
-    return { enabled: false, reason: '当前目标仍在运行' };
-  }
-  if (input.unsettledSubagents > 0) {
+  if (input.status === 'failed' || input.status === 'interrupted')
+    return {
+      enabled: false,
+      reason:
+        input.status === 'interrupted'
+          ? '原运行已中断，接续工作将建立新运行'
+          : '原运行已失败，请在任务详情中处理',
+    };
+  if (input.status !== 'paused') return { enabled: false, reason: '当前运行尚未暂停' };
+  if (input.unsettledSubagents > 0)
     return { enabled: false, reason: `等待 ${input.unsettledSubagents} 个子智能体结算` };
-  }
-  if (input.activeTurn) return { enabled: false, reason: '等待运行结算' };
-  if (input.runningCells > 0) return { enabled: false, reason: '等待命令单元结算' };
+  if (input.activeTurn) return { enabled: false, reason: '等待当前轮次结束' };
+  if (input.runningCells > 0) return { enabled: false, reason: '等待命令单元结束' };
   return { enabled: true, reason: null };
+}
+
+export function taskRunFollowupNotice(receipt: TaskRunFollowupReceipt): string {
+  const delivery = receipt.delivery;
+  const durability = delivery.durability;
+  const durabilityLabel =
+    durability.status === 'degraded'
+      ? `${durability.status}：${durability.error}`
+      : durability.status;
+  const admission = delivery.duplicate ? '接续消息已存在' : '接续消息已接纳';
+  return `${admission}：${delivery.message_id}（阶段 ${delivery.phase}，耐久性 ${durabilityLabel}）。原运行保持中断。`;
 }
