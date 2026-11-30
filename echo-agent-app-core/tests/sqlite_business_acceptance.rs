@@ -84,7 +84,10 @@ fn fresh_root() -> Result<PathBuf> {
 #[cfg(target_os = "macos")]
 fn make_backup_acl_inheritable(path: &Path) -> Result<()> {
     let status = std::process::Command::new("/bin/chmod")
-        .args(["+a", "everyone allow list,search,readattr,file_inherit,directory_inherit"])
+        .args([
+            "+a",
+            "everyone allow list,search,readattr,file_inherit,directory_inherit",
+        ])
         .arg(path)
         .status()?;
     ensure!(status.success(), "failed to configure inherited ACL");
