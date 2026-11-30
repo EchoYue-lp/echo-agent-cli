@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,25 +12,29 @@ use echo_agent::human_loop::{
 };
 use echo_agent::memory::NewConversation;
 use echo_agent::tools::cell::{CommandCellOwner, CommandCellRequest};
+use echo_agent_app_core::api::agent_control::{
+    AgentControlService, AgentMessageRequest, AgentTarget, OrdinaryInvocationTarget,
+};
 use echo_agent_app_core::api::agent_pool::agent_execution_resource_snapshot;
 use echo_agent_app_core::api::chat_driver::{ChatDriverEvent, ChatSink, TurnOutcome};
 use echo_agent_app_core::api::chat_event_log::{
-    ChatEventEnvelope, ChatSurface, bind_surface_chat_sink,
+    ChatEventEnvelope, ChatSurface, bind_scoped_surface_chat_sink,
 };
 use echo_agent_app_core::api::chat_resources::ChatResources;
 use echo_agent_app_core::api::config;
 use echo_agent_app_core::api::foreground_turn::ForegroundTurnSurface;
 use echo_agent_app_core::api::prepared_turn::{PreparedUserTurn, UserTurnInput};
 use echo_agent_app_core::api::runtime::{AgentRuntime, ApplicationServices};
+use echo_agent_app_core::api::tasks::task_runtime::agent_invocation_store::{
+    AgentInvocationOutcome, AgentInvocationStatus, AgentInvocationStore,
+};
 use echo_agent_app_core::api::tasks::task_runtime::command_cells::CommandCellWatchReceipt;
 use echo_agent_app_core::api::tasks::task_runtime::store::RunTurnClaimOutcome;
 use echo_agent_app_core::api::tasks::task_runtime::{
-    AttendedMode, DomainProfile, ExecutionMode, PlanTask, RunTurnOrigin, RunTurnStatus,
-    SubagentControlActorSource, SubagentControlIdentity, SubagentControlService, TaskPlan,
-    TaskRunStatus, TurnVisibility, commit_task_plan, process_execution_resource_snapshot,
-    task_goal_sha256,
+    AttendedMode, DomainProfile, RunTurnOrigin, RunTurnStatus, RuntimeEventKind, TaskRunStatus,
+    TurnVisibility, process_execution_resource_snapshot,
 };
-use echo_agent_app_core::api::workspace::{WorkspaceExecutionScope, WorkspaceKind};
+use echo_agent_app_core::api::workspace::WorkspaceKind;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -40,6 +45,9 @@ const CELL_WAVE_SECONDS: u64 = 60;
 const RESTART_COUNT: u64 = 2;
 const COMMAND_CELL_WATCH_SECONDS: u64 = 60;
 const COMMAND_CELL_WATCH_READY_WAIT: Duration = Duration::from_secs(120);
+const CONTROL_RUN_ID: &str = "lh6-control-run";
+const CONTROL_TURN_ID: &str = "lh6-control-turn";
+const RETRY_FINGERPRINT: &str = "lh6-injected-provider-5xx";
 
 #[derive(Debug, Parser)]
 #[command(name = "lh6-product-soak")]
@@ -193,8 +201,7 @@ struct Ledger {
     resource_failures: u64,
     surface_counts: SurfaceCounts,
     peak_resources: PeakResources,
-    journal_sha256: Option<String>,
-    task_events_sha256: Option<String>,
+    workspace_database_sha256: BTreeMap<String, String>,
 }
 
 impl Ledger {
@@ -207,7 +214,7 @@ impl Ledger {
         required_duration_seconds: u64,
     ) -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             status: "running".to_string(),
             tier,
             cli_commit,
@@ -235,8 +242,7 @@ impl Ledger {
             resource_failures: 0,
             surface_counts: SurfaceCounts::default(),
             peak_resources: PeakResources::default(),
-            journal_sha256: None,
-            task_events_sha256: None,
+            workspace_database_sha256: BTreeMap::new(),
         }
     }
 
@@ -515,6 +521,7 @@ async fn main() -> Result<()> {
     let final_context = context
         .take()
         .ok_or_else(|| anyhow!("product context is missing at shutdown"))?;
+    let database_paths = final_context.workspace_database_paths().await?;
     final_context.shutdown().await?;
 
     ensure!(ledger.controlled_restarts == RESTART_COUNT);
@@ -536,9 +543,15 @@ async fn main() -> Result<()> {
     ensure!(ledger.peak_resources.agent_active > 0);
     ledger.actual_duration_millis =
         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let data_root = echo_agent_app_core::api::data_root::user_data_path("");
-    ledger.journal_sha256 = Some(hash_tree(&data_root.join("chat-events"))?);
-    ledger.task_events_sha256 = Some(hash_matching_files(&args.output_dir, "events.jsonl")?);
+    for (workspace, path) in database_paths {
+        let mut bytes = std::fs::File::open(&path)
+            .with_context(|| format!("open settled workspace database {}", path.display()))?;
+        let mut sha256 = Sha256::new();
+        std::io::copy(&mut bytes, &mut sha256)?;
+        ledger
+            .workspace_database_sha256
+            .insert(workspace, format!("{:x}", sha256.finalize()));
+    }
     ledger.status = tier.completion_status().to_string();
     ledger.completed_at = Some(chrono::Utc::now().to_rfc3339());
     write_ledger(&ledger_path, &ledger)?;
@@ -552,7 +565,7 @@ async fn bootstrap(
     app_config: &echo_agent_app_core::api::config::EkoConfig,
     hitl: Arc<AutoHitlProvider>,
 ) -> Result<ProductContext> {
-    let conversation_store = echo_agent_app_core::api::infra::create_conversation_store();
+    let conversation_store = Some(echo_agent_app_core::api::infra::create_conversation_store()?);
     let params = echo_agent_app_core::api::infra::AgentCreateParams {
         model: None,
         system_prompt: None,
@@ -593,6 +606,23 @@ async fn bootstrap(
 }
 
 impl ProductContext {
+    async fn workspace_database_paths(&self) -> Result<BTreeMap<String, PathBuf>> {
+        let mut paths = BTreeMap::new();
+        for index in 0..WORKSPACE_COUNT {
+            let workspace = format!("lh6-workspace-{index}");
+            let runtime = self
+                .services
+                .app_state
+                .chat_runtime_for_scope(&workspace)
+                .await?;
+            let database = runtime.sqlite_database().map_err(anyhow::Error::msg)?;
+            ensure!(database.workspace_id() == Some(workspace.as_str()));
+            ensure!(!paths.values().any(|existing| existing == database.path()));
+            paths.insert(workspace, database.path().to_owned());
+        }
+        Ok(paths)
+    }
+
     async fn shutdown(mut self) -> Result<()> {
         self.hitl_registration.take();
         self.services
@@ -658,6 +688,7 @@ async fn run_provider_wave(
             index,
             wave,
             require_command_cell_watch && index == 0,
+            wave == 0 && index == 1,
         )
     });
     let joined = futures::future::join_all(futures);
@@ -680,6 +711,9 @@ async fn run_provider_wave(
                 ledger.command_cell_watch_ready = ledger
                     .command_cell_watch_ready
                     .saturating_add(evidence.command_cell_watch_ready);
+                ledger.subagent_controls = ledger
+                    .subagent_controls
+                    .saturating_add(evidence.subagent_controls);
                 match evidence.surface {
                     ForegroundTurnSurface::Gui => {
                         ledger.surface_counts.gui = ledger.surface_counts.gui.saturating_add(1)
@@ -711,6 +745,7 @@ struct TurnEvidence {
     surface: ForegroundTurnSurface,
     terminal_events: u64,
     command_cell_watch_ready: u64,
+    subagent_controls: u64,
 }
 
 async fn drive_one(
@@ -719,6 +754,7 @@ async fn drive_one(
     index: usize,
     wave: u64,
     require_command_cell_watch: bool,
+    require_subagent_control: bool,
 ) -> Result<TurnEvidence> {
     let scoped = context
         .services
@@ -749,19 +785,20 @@ async fn drive_one(
     let renderer: Arc<dyn ChatSink> = Arc::new(MetricsSink {
         metrics: metrics.clone(),
     });
-    let sink = bind_surface_chat_sink(
+    let chat_events = scoped.chat_events();
+    let sink = bind_scoped_surface_chat_sink(
         chat_surface,
         renderer,
-        context.services.app_state.storage.chat_events.clone(),
-        context.services.app_state.storage.tool_executions.clone(),
-        address.workspace_id.clone(),
+        &scoped,
         Some(address.conversation_id.clone()),
         turn_id.clone(),
-    );
+    )?;
     let prompt = if require_command_cell_watch {
         format!(
             "LH6 acceptance wave {wave}. Use shell with background=true to run exactly `sleep {COMMAND_CELL_WATCH_SECONDS}; printf LH6_CELL_{wave}`. Immediately call watch_cell for that cell. While it runs, compute 17*19, then report the typed cell terminal phase and exit code after the deterministic command-cell-watch result."
         )
+    } else if require_subagent_control {
+        "Use tool_search if needed and invoke agent_tool exactly once with agent_name=summarizer, mode=sync and background=false. Ask the summarizer to return the marker LH6_CHILD_RESULT without using tools. Wait for its result and report the marker.".into()
     } else {
         format!(
             "Reply exactly `LH6_OK_{wave}_{index}` and do not call tools. This is a real-provider reliability probe."
@@ -819,12 +856,7 @@ async fn drive_one(
         );
         tokio::time::timeout(COMMAND_CELL_WATCH_READY_WAIT, async {
             loop {
-                let replay = context
-                    .services
-                    .app_state
-                    .storage
-                    .chat_events
-                    .replay(
+                let replay = chat_events.replay(
                         &address.workspace_id,
                         Some(&address.conversation_id),
                         &turn_id,
@@ -847,16 +879,15 @@ async fn drive_one(
             )
         })??;
     }
-    let snapshot = metrics.lock().unwrap_or_else(|error| error.into_inner());
+    let terminal_events = metrics
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .terminal_events;
     ensure!(
-        snapshot.terminal_events == 1,
+        terminal_events == 1,
         "foreground terminal was not exact-once"
     );
-    let replay = context
-        .services
-        .app_state
-        .storage
-        .chat_events
+    let replay = chat_events
         .replay(
             &address.workspace_id,
             Some(&address.conversation_id),
@@ -890,12 +921,133 @@ async fn drive_one(
         }),
         "foreground event crossed its exact address"
     );
+    let subagent_controls = if require_subagent_control {
+        let executor = agent.read(|agent| agent.subagent_executor().clone()).await;
+        let app = &context.services.app_state;
+        let control = AgentControlService::for_invocations(
+            &scoped,
+            &executor,
+            app.agent_router.clone(),
+            app.workspace.registry.clone(),
+        )?;
+        let store = scoped
+            .task_runtime()
+            .context("workspace TaskRuntime is unavailable")?;
+        verify_subagent_control(&control, &store, address, &turn_id, &current_turn_events).await?;
+        1
+    } else {
+        0
+    };
     Ok(TurnEvidence {
         surface: foreground_surface,
-        terminal_events: snapshot.terminal_events,
+        terminal_events,
         command_cell_watch_ready: u64::try_from(durable_command_cell_watch_ready)
             .unwrap_or(u64::MAX),
+        subagent_controls,
     })
+}
+
+async fn verify_subagent_control(
+    control: &AgentControlService,
+    store: &echo_agent_app_core::api::tasks::TaskRuntimeStore,
+    address: &Address,
+    turn_id: &str,
+    events: &[&ChatEventEnvelope],
+) -> Result<()> {
+    let mut results = events.iter().filter_map(|event| {
+        let ChatDriverEvent::Agent(envelope) = &event.payload else {
+            return None;
+        };
+        match &envelope.payload {
+            AgentEvent::ToolResult { name, result, .. }
+                if name == "agent_tool" && envelope.turn_id.as_str() == turn_id =>
+            {
+                Some(result)
+            }
+            _ => None,
+        }
+    });
+    let result = results
+        .next()
+        .context("foreground journal has no original agent_tool result")?;
+    ensure!(
+        result.success && results.next().is_none(),
+        "expected one successful agent_tool result"
+    );
+    let mut output: serde_json::Value = serde_json::from_str(&result.output)?;
+    let original = output
+        .as_object_mut()
+        .context("agent_tool result is not an object")?;
+    let execution = original
+        .remove("execution_id")
+        .context("agent_tool result has no execution_id")?;
+    let session = original
+        .remove("session_id")
+        .context("agent_tool result has no session_id")?;
+    let execution = execution.as_str().context("invalid child execution ID")?;
+    let session = session.as_str().context("invalid child session ID")?;
+    original.remove("delegated_invocations");
+    let (call, saved) = AgentInvocationStore::read_execution_result(store, execution)?
+        .context("original child execution is absent from the workspace database")?;
+    let parent = store
+        .get_run(&call.invocation.parent_run_id)?
+        .context("original parent Run is absent")?;
+    ensure!(
+        call.owner.scope_id == address.workspace_id
+            && call.invocation.execution_id == execution
+            && call.invocation.session_id == session
+            && call.invocation.agent_role == "summarizer"
+            && parent.workspace_id == address.workspace_id
+            && parent.conversation_id == address.conversation_id
+            && parent.root_message_id == turn_id,
+        "child result crossed its original workspace, conversation, or root turn"
+    );
+    ensure!(
+        call.invocation.status == AgentInvocationStatus::Settled
+            && call.invocation.outcome == Some(AgentInvocationOutcome::Completed)
+            && saved.as_ref() == Some(&output),
+        "child SQL terminal result differs from the original tool result"
+    );
+    let target = AgentTarget::AgentInvocation {
+        target: OrdinaryInvocationTarget {
+            workspace_id: call.owner.scope_id.clone(),
+            parent_run_id: call.invocation.parent_run_id.clone(),
+            session_id: session.to_owned(),
+            execution_id: execution.to_owned(),
+            scope_generation: call.owner.product_data_generation.clone(),
+        },
+    };
+    let inspected = control.inspect(target.clone()).await?;
+    ensure!(
+        inspected.status == "settled" && inspected.outcome.as_deref() == Some("completed"),
+        "inspection did not preserve the actual child result"
+    );
+    let request = AgentMessageRequest {
+        target: target.clone(),
+        command_id: Some(format!("{turn_id}-late-guidance")),
+        text: "LH6 late guidance must not launch work".into(),
+        message_id: None,
+        correlation_id: None,
+        delivery: Default::default(),
+        from: None,
+    };
+    let rejected = control.message(request.clone()).await?;
+    let replay = control.message(request).await?;
+    ensure!(
+        rejected.target == target
+            && rejected.status == "rejected"
+            && !rejected.duplicate
+            && replay.target == target
+            && replay.status == "rejected"
+            && replay.command_id == rejected.command_id
+            && replay.duplicate,
+        "settled child accepted late guidance or changed its rejection on repeat"
+    );
+    ensure!(
+        AgentInvocationStore::read_execution_result(store, execution)? == Some((call, saved)),
+        "late guidance changed the original settled child result"
+    );
+    Ok(())
 }
 
 async fn run_cell_wave(
@@ -904,20 +1056,6 @@ async fn run_cell_wave(
     ledger: &mut Ledger,
 ) -> Result<()> {
     for (index, address) in addresses.iter().enumerate() {
-        let scope = WorkspaceExecutionScope::workspace(
-            &echo_agent_app_core::api::workspace::WorkspaceId::from_name(&address.workspace_id),
-            context
-                .services
-                .app_state
-                .workspace
-                .registry
-                .open(
-                    &echo_agent_app_core::api::workspace::WorkspaceId::from_name(
-                        &address.workspace_id,
-                    ),
-                )?
-                .root,
-        );
         let scoped_runtime = context
             .services
             .app_state
@@ -932,7 +1070,8 @@ async fn run_cell_wave(
         let registry = context
             .runtime
             .command_cell_runtime
-            .scoped(scope, Some(task_runtime));
+            .for_chat_events(scoped_runtime.chat_events())
+            .scoped(scoped_runtime.execution_scope().clone(), Some(task_runtime));
         let root_turn_id = format!("lh6-cell-wave-{}-{index}", ledger.command_cells);
         let receipt = registry
             .launch(CommandCellRequest {
@@ -994,7 +1133,7 @@ async fn inject_control_events(
     let store = scoped
         .task_runtime()
         .ok_or_else(|| anyhow!("workspace TaskRuntime is unavailable"))?;
-    let run_id = "lh6-control-run";
+    let run_id = CONTROL_RUN_ID;
     if store.get_run(run_id)?.is_none() {
         store.create_run(
             run_id,
@@ -1002,40 +1141,15 @@ async fn inject_control_events(
             &address.conversation_id,
             "lh6-control-root",
             DomainProfile::General,
-            "Exercise provider retry, compaction, and Subagent control",
+            "Exercise provider retry and compaction",
             "task",
             AttendedMode::Attended,
         )?;
-        commit_task_plan(
-            store.clone(),
-            TaskPlan {
-                domain_binding: None,
-                plan_id: "lh6-control-plan".to_string(),
-                run_id: run_id.to_string(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: task_goal_sha256(
-                    "Exercise provider retry, compaction, and Subagent control",
-                ),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: "lh6-control-task".to_string(),
-                    title: "Control one Subagent attempt".to_string(),
-                    description: "Exercise durable control receipt".to_string(),
-                    ..PlanTask::default()
-                }],
-            },
-        )
-        .await
-        .map_err(|error| anyhow!(error.to_string()))?;
         store.transition_run(run_id, TaskRunStatus::Running)?;
-        store.configure_run_continuation(run_id, true, true, None, None)?;
+        store.configure_run_continuation(run_id, true, false, None, None)?;
         match store.claim_run_turn(
             run_id,
-            "lh6-control-turn",
+            CONTROL_TURN_ID,
             RunTurnOrigin::User,
             TurnVisibility::Internal,
         )? {
@@ -1044,97 +1158,56 @@ async fn inject_control_events(
                 return Err(anyhow!("LH6 control turn was not submitted: {reason:?}"));
             }
         }
-        store.record_run_turn_compaction(run_id, "lh6-control-turn", "lh6-compaction")?;
+        store.record_run_turn_compaction(run_id, CONTROL_TURN_ID, "lh6-compaction")?;
         store.finish_run_turn(
             run_id,
             echo_agent_app_core::api::tasks::task_runtime::store::RunTurnCompletion {
-                turn_id: "lh6-control-turn",
+                turn_id: CONTROL_TURN_ID,
                 status: RunTurnStatus::Ended,
                 elapsed_seconds: 1,
                 final_message_id: Some("lh6-control-message"),
                 error_fingerprint: None,
             },
         )?;
-        ledger.compactions = ledger.compactions.saturating_add(1);
-        store.schedule_provider_retry(run_id, "lh6-injected-provider-5xx")?;
-        ledger.provider_retry_injections = ledger.provider_retry_injections.saturating_add(1);
-        let control = SubagentControlService::new(store.clone());
-        control.queue_guidance(
-            SubagentControlIdentity {
-                run_id: run_id.to_string(),
-                task_id: "lh6-control-task".to_string(),
-                execution_id: "pending:lh6-control-run:lh6-control-task:1:1".to_string(),
-                plan_revision: 1,
-                attempt: 1,
-                command_id: "lh6-control-command".to_string(),
-            },
-            "Inspect the durable LH6 control boundary",
-            SubagentControlActorSource::Cli,
-        )?;
-        ledger.subagent_controls = ledger.subagent_controls.saturating_add(1);
-    } else {
-        let state = store
-            .get_run_state(run_id)?
-            .ok_or_else(|| anyhow!("LH6 control run state is missing"))?;
-        ledger.compactions = ledger.compactions.max(
-            state
-                .continuation
-                .as_ref()
-                .map(|continuation| u64::from(continuation.compaction_count))
-                .unwrap_or(0),
-        );
-        ledger.provider_retry_injections = ledger.provider_retry_injections.max(1);
-        ledger.subagent_controls = ledger.subagent_controls.max(1);
+        store.schedule_provider_retry(run_id, RETRY_FINGERPRINT)?;
     }
+    let events = store.list_events(run_id, 0)?;
+    ledger.compactions = u64::try_from(
+        events
+            .iter()
+            .filter(|event| {
+                event.event_type == RuntimeEventKind::RunTurnCompacted
+                    && event
+                        .payload
+                        .get("turn_id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(CONTROL_TURN_ID)
+            })
+            .count(),
+    )?;
+    ledger.provider_retry_injections = u64::try_from(
+        events
+            .iter()
+            .filter(|event| {
+                event.event_type == RuntimeEventKind::RunProviderRetryScheduled
+                    && event
+                        .payload
+                        .get("error_fingerprint")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(RETRY_FINGERPRINT)
+            })
+            .count(),
+    )?;
+    ensure!(
+        ledger.compactions == 1 && ledger.provider_retry_injections == 1,
+        "control Run lost its original compaction or retry event"
+    );
     Ok(())
 }
 
 fn write_ledger(path: &Path, ledger: &Ledger) -> Result<()> {
     echo_agent::utils::fs::atomic_write(path, &serde_json::to_vec_pretty(ledger)?)
         .map_err(anyhow::Error::from)
-}
-
-fn hash_tree(root: &Path) -> Result<String> {
-    hash_files(root, |_| true)
-}
-
-fn hash_matching_files(root: &Path, filename: &str) -> Result<String> {
-    hash_files(root, |path| {
-        path.file_name().and_then(|name| name.to_str()) == Some(filename)
-    })
-}
-
-fn hash_files(root: &Path, include: impl Fn(&Path) -> bool + Copy) -> Result<String> {
-    fn collect(
-        root: &Path,
-        current: &Path,
-        include: impl Fn(&Path) -> bool + Copy,
-        files: &mut Vec<PathBuf>,
-    ) -> Result<()> {
-        if !current.exists() {
-            return Ok(());
-        }
-        for entry in std::fs::read_dir(current)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                collect(root, &path, include, files)?;
-            } else if path.is_file() && include(&path) {
-                files.push(path.strip_prefix(root)?.to_path_buf());
-            }
-        }
-        Ok(())
-    }
-    let mut files = Vec::new();
-    collect(root, root, include, &mut files)?;
-    files.sort();
-    let mut hasher = Sha256::new();
-    for relative in files {
-        hasher.update(relative.to_string_lossy().as_bytes());
-        hasher.update([0]);
-        hasher.update(std::fs::read(root.join(relative))?);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn git_repo_root() -> Result<PathBuf> {
@@ -1309,8 +1382,7 @@ mod tests {
         for evidence in [
             "surface_counts",
             "peak_resources",
-            "journal_sha256",
-            "task_events_sha256",
+            "workspace_database_sha256",
         ] {
             assert!(
                 value.get(evidence).is_some(),

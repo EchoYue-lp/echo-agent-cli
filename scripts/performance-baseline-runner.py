@@ -33,6 +33,30 @@ def encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
 
+def gui_contract():
+    """The producer/runner share the one pure wire validator with the reader."""
+    import importlib.util
+    from types import SimpleNamespace
+    path = Path(__file__).with_name("performance_baseline_native.py")
+    spec = importlib.util.spec_from_file_location("ordinary_gui_contract", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def require(condition, message):
+        if not condition:
+            raise ValueError(message)
+
+    return module, SimpleNamespace(require=require, hashlib=hashlib)
+
+
+def file_reference(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("qualified GUI producer input must be a regular file")
+    path = path.resolve()
+    data = path.read_bytes()
+    return {"path": str(path), "sha256": digest(data), "bytes": len(data)}
+
+
 def write_new(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as handle:
@@ -549,6 +573,10 @@ def child(binary, test, workspace, environment, output, override=None, cwd=None)
                "load_before": before_load, "load_after": os.getloadavg(),
                "stdout": {"path": str(stdout.resolve()), "sha256": digest(stdout.read_bytes())},
                "stderr": {"path": str(stderr.resolve()), "sha256": digest(stderr.read_bytes())}}
+    if environment.get("EKO_PERF_CASE") == "gui":
+        receipt.update({"schema_version": 2, "cwd": str(cwd or workspace.parent),
+                        "environment_overrides": {"EKO_PERF_ROOT": str(workspace), "EKO_PERF_FIXED_ROOT": str(workspace),
+                            "EKO_DATA_DIR": str(workspace / "global-data"), "RUST_TEST_THREADS": "1", **environment}})
     write_new(output / "process.json", receipt)
     text = stdout.read_text(errors="replace")
     if process.returncode != 0 or (override is None and not re.search(r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;", text)):
@@ -564,7 +592,7 @@ def workload_units(case):
     units = {"objects": "entries/runs/conversations only where named in fixture",
              "events": "journal records, never task count",
              "memory_history_mutations": "complete writes: two operation records and one audit entry each",
-             "gui": "accepted graph nodes; depth <= 10"}
+             "gui": "actual ordinary WorkTodo rows; same N, one row update plus N row CAS updates"}
     if case in NATIVE_HISTORY_CASES:
         units.update({"native_history_messages": "eligible canonical Message values in one ordinary caller batch; never cloned rows",
                       "native_history_events": "observed ordinary ChatEventLog records; --events=0 selects actual default retention fixture, never zero records; not TaskRuntime or run count",
@@ -606,6 +634,10 @@ def seed(args):
     if qualified["profiles"]["retained_binaries"].get(str(args.binary.resolve())) != digest(args.binary.read_bytes()):
         raise ValueError("seed executable differs from qualified retained binary")
     qualify_before_child(args.metadata, qualified["profiles"], {name: qualified[name] for name in ("framework", "eko")}, args.binary.resolve())
+    if args.case == "gui":
+        native, _ = gui_contract()
+        if args.test != native.GUI_SELECTOR or args.objects not in (1, 10, 50, 100) or args.post_steps:
+            raise ValueError("ordinary GUI producer selector/count or unbound post-step differs")
     with workspace_owner(workspace, create=True):
         env = {"EKO_PERF_ACTION": "seed", "EKO_PERF_CASE": args.case, "EKO_PERF_OBJECTS": str(args.objects),
                "EKO_PERF_HISTORY": str(args.history), "EKO_PERF_EVENTS": str(args.events),
@@ -625,6 +657,11 @@ def seed(args):
         fixture = json.loads((workspace / "fixture.json").read_text())
         if fixture["case"] != args.case:
             raise ValueError("generation label differs from real harness fixture")
+        if args.case == "gui":
+            native, api = gui_contract()
+            native.validate_gui_fixture(api, json.loads((workspace / "gui.json").read_text()))
+            if fixture["objects"] != args.objects:
+                raise ValueError("ordinary GUI producer workload differs from original request")
         files = inventory(workspace)
         remember_workspace(workspace)
         shutil.copytree(workspace, snapshot, copy_function=shutil.copy2)
@@ -637,6 +674,19 @@ def seed(args):
                     "generation": {"case": args.case, "fixture_facts": fixture,
                                    "units": workload_units(args.case)},
                     "host": host_identity(workspace)}
+        if args.case == "gui":
+            producer = Path(qualified["eko"]["root"]) / native.GUI_PRODUCER
+            records = [row for row in qualified["eko"]["files"] if row.get("path") == native.GUI_PRODUCER]
+            if len(records) != 1 or file_reference(producer)["sha256"] != records[0]["sha256"]:
+                raise ValueError("ordinary GUI producer differs from its compiled source")
+            manifest["generation"]["fixture_qualification"] = {
+                "schema_version": native.GUI_SCHEMA_VERSION, "model": native.GUI_MODEL,
+                "fixture": file_reference(snapshot / "gui.json"), "source_sha256": qualified["source_sha256"],
+                "metadata_document": file_reference(args.metadata),
+                "producer_source": file_reference(producer), "binary": file_reference(args.binary),
+                "selector": args.test, "seed_environment": env,
+                "seed_process": file_reference(args.output / "seed/process.json"),
+                "validation_process": file_reference(args.output / "validate/process.json")}
         manifest["comparison"] = {"units": manifest["generation"]["units"],
                                   "features": qualified["profiles"]["features"],
                                   "profile": qualified["profiles"]["profile"],
@@ -788,8 +838,8 @@ def gui(args):
         started = time.monotonic_ns(); restore(workspace, snapshot, manifest); copy_ns = time.monotonic_ns() - started
         fixture = workspace / "gui.json"
         facts = json.loads(fixture.read_text())
-        if facts["objects"] not in [1, 10, 50, 100]:
-            raise ValueError("GUI graph outside product protocol")
+        native, api = gui_contract()
+        native.validate_gui_fixture(api, facts)
         samples = args.output / "samples.jsonl"
         env = {"EKO_PERF_GUI_FIXTURE": str(fixture), "EKO_PERF_GUI_FIXTURE_SHA256": digest(fixture.read_bytes()),
                "EKO_PERF_ACTION": "sample",
@@ -799,6 +849,16 @@ def gui(args):
         args_list = [str(args.node.resolve()), str(args.vitest.resolve()), "run",
                      "src/components/task/TaskRuntimePanel.performance.test.tsx", "--pool=forks", "--maxWorkers=1", "--fileParallelism=false"]
         qualify_before_child(args.source, source["profiles"], {name: source[name] for name in ("framework", "eko")})
+        # The same strict source/raw-receipt qualification runs before a GUI
+        # child. A v1 graph fixture or sidecar cannot enter the new renderer.
+        import importlib.util
+        reader_path = Path(__file__).with_name("performance-baseline-report.py")
+        spec = importlib.util.spec_from_file_location("ordinary_gui_qualified_reader", reader_path)
+        reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader)
+        if manifest["metadata"]["source"] != source:
+            raise ValueError("ordinary GUI source/profile differs from original dataset")
+        native.qualify_fixture(reader._native_api(), manifest, args.manifest, set())
         observation = child(args.node, "GUI", workspace, env, args.output / process_id, override=args_list, cwd=args.frontend.resolve())
         remember_workspace(workspace)
         rows = [json.loads(line) for line in samples.read_text().splitlines()]

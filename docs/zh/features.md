@@ -1,8 +1,6 @@
-# EKO 功能总览
+# Echo 功能总览
 
-本页按当前生产代码整理功能，不按历史设计文件整理。判定“已实现”要求定义存在、
-已接入应用入口，并且可从至少一个真实 surface 调用；仅有类型、测试夹具或未注册模块
-不计入。
+2026-11-20：本页按当前源码与已确认的个人桌面合同列出功能。Echo 无应用 DAG 或 Workflow 图执行；主 Agent 维护普通 Todo、直接工作或按需委派。当前源码功能、性能、真实 GUI/Provider 与发布资格分别验收，源码存在不代表完整通过。当前边界见 [ADR 0072](adr/0072-personal-desktop-lightweight-execution.md)。
 
 GUI是当前唯一产品主入口；IM收发与cron后台触发继续保留。独立TUI、REPL、CLI/JSONL
 及standalone channels入口已退出；GUI内置终端、Agent shell、MCP、Task/Subagent、附件、
@@ -23,7 +21,7 @@ native与发布各自验收，文稿同步不把保留能力统称“全验收�
 | Channel 会话   | app-core 原 owner 管理 sender-scoped 产品 ID 与 incarnation Agent/checkpoint/cache ID，reset 保留历史                                                                                                                                    | `echo-agent-app-core/src/channel_runtime.rs`、`channel_runtime/input_pump.rs`                                            |
 | 前台 turn 控制 | admission、steer、cancel、settlement 由 app-core 统一拥有                                                                                                                                                                                | `echo-agent-app-core/src/foreground_turn.rs`                                                                             |
 | 会话追加输入   | 保留交互surface共用 durable frontier、tracked drain 与 exact terminal                                                                                                                                                                    | `echo-agent-app-core/src/conversation_input.rs`                                                                          |
-| 会话历史       | framework `FileConversationStore` 为权威，EKO 只做 workspace 绑定和 UI 投影                                                                                                                                                              | `echo-agent-app-core/src/workspace/runtime.rs`                                                                           |
+| 会话历史       | 同 owner 的 SQLite 会话/运行存储分别保存消息与当前窗口，应用按原 workspace/scope 投影                                                                                                                                                              | `echo-agent-app-core/src/workspace/runtime.rs`                                                                           |
 | 分叉会话       | GUI 完成回复下方提供“复制 / 重新生成 / 分叉会话”；Fork 包含该回复所在的完整回合和工具记录，打开带 `(branch)` 标题的独立普通会话，刷新当前工作区列表并保留原会话；后续回合及隐藏内部消息不复制。编辑/重新生成仍在目标用户回合前分叉并重发 | `src/tauri/commands/conversations.rs`、`web-frontend/src/components/chat/ChatPanel.tsx`                                  |
 | 支线对话       | GUI 专属侧栏布局；committed context 快照、一级 Subagent 关系、独立模型/turn 与隐藏内部消息，channel无专用入口                                                                                                                            | `echo-agent-app-core/src/side_conversation.rs`、`web-frontend/src/components/chat/SideConversationDialog.tsx`            |
 | 会话归档       | 侧边栏只显示未归档会话；“设置 -> 项目数据 -> 归档”可恢复或永久删除                                                                                                                                                                       | `echo-agent-app-core/src/conversation_archive.rs`、`web-frontend/src/components/sessions/ArchivedConversationsPanel.tsx` |
@@ -46,29 +44,19 @@ Subagent 继续使用原有可展开执行过程，附件、错误、内部消�
 补齐工具 owner。原请求索引按固定批次补建，不能以缺少前缀的缓存证明来源。
 调用重复、来源冲突或原前缀不完整时继续标明缺失，不从工具结果文字推断成功。
 
-## 任务与 Subagent
+## 主 Agent、Todo 与普通委派
 
-| 能力              | 当前实现                                                                                                                 | 主要依据                                                         |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------- |
-| 统一任务关系      | `task_create/task_update/task_list/task_execute` 使用同一个 revisioned TaskRun graph                                     | `echo-agent-app-core/src/tasks/task_runtime/register.rs`         |
-| 动态 DAG          | 原子 plan、revision patch、claim、重试、取消、safe-point reload                                                          | `echo-agent-app-core/src/tasks/task_runtime/store/runtime.rs`    |
-| 长程继续          | Goal、RunTurn、budget、provider retry、boot admission、checkpoint-backed hot state                                       | `echo-agent-app-core/src/tasks/task_runtime/continuation.rs`     |
-| Subagent 执行     | direct、planned、fork、teammate、team 共用 prompt compiler；typed message、有效工具面和 workspace 由 invocation 统一编译 | `echo-agent-app-core/src/subagent_prompt.rs`                     |
-| Subagent 控制     | message、follow-up、interrupt、attempt identity 与 durable outcome                                                       | `echo-agent-app-core/src/tasks/task_runtime/subagent_control.rs` |
-| 后台 command cell | bounded async admission、typed cursor wait、owner cancel、boot orphan closure                                            | framework cell runtime + app-core `command_cells.rs`             |
-| Worktree 隔离     | 逻辑任务复用、content-aware cleanup、review/merge/discard                                                                | `echo-agent-app-core/src/tasks/task_runtime/worktree.rs`         |
+| 能力 | 当前职责 | 主要依据 |
+| --- | --- | --- |
+| 工作安排 | 主 Agent 自行执行或委派，普通 Todo 无节点、依赖、执行者或 claim | `tasks/task_runtime/task_tools.rs`、`work_arrangement.rs` |
+| 会话 Todo | 同一 conversation 跨 Run 共享列表，勾选不创造调用或目标成功 | `tasks/task_runtime/work_arrangement.rs` |
+| 普通子调用 | 稳定 session 可多次 execution，子上下文独立，沿原角色/工具/深度与数据库 owner | `agent_pool/`、`delegation_scope.rs` |
+| 消息与控制 | 前台等待结果，后台 accepted；消息在原安全边界消费，取消等待物理退出 | `agent_control.rs`、`foreground_turn.rs` |
+| 结果保存 | 原执行路径直接保存 ToolCall/Run/子调用结果，UI/Trace 只观察 | `chat_resources.rs`、`tool_execution_projection.rs` |
+| 中断接续 | 无实际 owner 的旧活动运行标 Interrupted，新 Run 读取已存记录继续；不自动重发未知写入 | `tasks/task_runtime/boot_reconciler.rs` |
+| 后台 command cell | 保留 bounded admission、typed cursor wait、原 owner 取消与物理收尾 | framework cell runtime、`command_cells.rs` |
 
-插件 Subagent 同样使用 `EkoSubagentPromptCompiler` 并共享 framework tool visibility policy；
-注册期 prompt 声明 concrete tool surface，invocation 再合并有效 allowlist、workspace 与 typed
-附件，fork/team/teammate 只继承过滤后的 user 与 final-assistant 消息。TaskRuntime 的
-可选 follow-up JSON 复用 framework framing，不在应用层重复解析 Markdown fence。
-
-TaskRuntime 的框架/应用边界是稳定的：框架拥有 DAG、状态迁移和通用 task tools；
-EKO 拥有文件投影、workspace、review、worktree、资源策略和各 surface 的呈现。
-具体 authority、原子 settlement 和 blocking I/O 约束见
-[RuntimeTaskService 适配决策](./architecture/runtime.md)。
-Task 依赖只存在于单个 revisioned TaskRun 的 `PlanRevision.tasks[].depends_on`；background
-launcher不维护跨TaskRun metadata DAG或轮询器。依赖图由同一TaskRuntime/框架任务工具读取；独立CLI的`/tasks dag`不再是当前入口，不据此新增GUI图编辑器。
+Echo 不注册或消费 task_create/task_update/task_list/task_execute、PlanTask、图 claim 或 Workflow 图执行，也不把普通 Todo 编译为另一工作流。用户提出的检查和 Review 仍应真实执行并保存结果；Goal 完成是主 Agent 的判断，取消通用 Goal/Review/pin 证明门禁。Framework 独立可选 DAG 和合理存储能力继续保留。
 
 ## 工具与扩展
 
@@ -79,10 +67,9 @@ launcher不维护跨TaskRun metadata DAG或轮询器。依赖图由同一TaskRun
 | 代码执行与分析   | `run_code` 使用 EKO 锁定的 Python analytics runtime                                                                               | `echo-agent-app-core/src/analysis_runtime.rs`          |
 | Terminal         | 本地/系统 OpenSSH 交互终端与 Agent shell 分离；源码已准备，原生/远端待验                                                          | `echo-agent-app-core/src/terminal.rs`                  |
 | Browser/Chrome   | 托管 Chromium、Chrome extension backend、tab/session/observation 与保留入口／Subagent的同owner控制                                | Browser runtime + Extension dispatcher                 |
-| 工作流           | 一份 file-backed catalog 与 framework Graph executor；GUI/channel 共用服务                                                        | `echo-agent-app-core/src/workflow_service.rs`          |
 | 结构化抽取       | pooled Agent `extract_json`、JSON Schema 输入/输出验证、typed 多 surface outcome                                                  | `echo-agent-app-core/src/structured_extraction.rs`     |
 | MCP              | 一份用户 `mcp.json`、真实 reconcile、scope-keyed health、plugin name ownership                                                    | `McpConfigRuntime` + Extension control                 |
-| Tool output      | summary/detail 分离、opaque detail ref、cursor page、文件/JSONL 恢复                                                              | `echo-agent-app-core/src/tool_execution_projection.rs` |
+| Tool output      | 原执行路径直存、summary/detail 分离、opaque detail ref 和有界 cursor 读取                                                              | `echo-agent-app-core/src/tool_execution_projection.rs` |
 | Agent 协作控制面 | discriminated Conversation/TaskSubagent target、bounded list/inspect/message/followup/wait/interrupt                              | `echo-agent-app-core/src/agent_control.rs`             |
 | Hooks/Webhooks   | 生命周期事件、command/Subagent/MCP actions、配置热重载                                                                            | `echo-agent-app-core/src/hook_config_loader.rs`        |
 | Plugins          | framework prepared generation、captured target fanout、typed generation receipt、Subagents/scope-qualified monitors/themes/styles | `echo-agent-app-core/src/plugin_runtime/runtime.rs`    |
@@ -119,7 +106,7 @@ store。
 | 学术研究     | paper library、scholarly search、Zotero、Europe PMC、citation audit/export                                                     | `echo-agent-app-core/src/research.rs`                                         |
 | 医学研究     | PICO/PECO、screening、RoB、GRADE、PRISMA、适用性风险                                                                           | `web-frontend/src/components/papers/ReviewWorkbench.tsx`                      |
 | Sandbox      | GUI 已挂载配置、可用性检查和真实本地 sandbox execution                                                                         | `src/tauri/commands/panels.rs`                                                |
-| 定时任务     | file-backed cron scheduler、GUI与保留渠道控制与原样 prompt                                                                     | `echo-agent-app-core/src/scheduler/`                                          |
+| 定时任务     | SQLite definition/occurrence、GUI与渠道控制及原样 prompt                                                                     | `echo-agent-app-core/src/scheduler/`                                          |
 | 记忆与自进化 | generation-bound layered memory、safe-point hot projection、`/reflect`、Review Inbox、Curator、rule/Skill promotion、dashboard | `echo-agent-app-core/src/evolution/`、`echo-agent-app-core/src/reflection.rs` |
 
 GUI 设置已挂载渠道与定时任务页面，配置、控制及历史继续使用原 ChannelRuntime、scheduler
@@ -139,7 +126,7 @@ GUI 设置已挂载渠道与定时任务页面，配置、控制及历史继续�
   `(workspace, conversation)` 地址；同名 conversation 不会跨 workspace 混写或误删。
 - Trace、usage/cache、context budget、Tool/Subagent execution 与 TaskRuntime event 均有
   typed projection；长输出按需加载，不进入首屏完整状态。
-- 所有 EKO 数据以普通文件、JSON 或 JSONL 保存；应用不依赖 SQLite。
+- 应用结构化状态使用 SQLite 当前业务表与必要历史，无内部 JSONL 回读；配置、凭据、AGENTS/Skill/Hook 源和托管大文件继续各自职责。默认应用备份不承诺完整外部项目环境恢复。
 
 设置页使用统一的表单字号、间距、控件高度与错误反馈，基础配置常显，QQ、飞书和个人微信
 继续在独立 IM 渠道页管理。模型编辑沿原弹窗设置初始焦点，按 Esc 关闭后回到触发按钮；
@@ -153,8 +140,8 @@ watcher retained cell、按 typed cursor drain 到真实终态，再向全部 su
 绝不隐式停止 command 本身。
 
 EKO 不再随应用捆绑 Skill，也不维护默认启用集、方法论 baseline 或内置 catalog。
-SkillsHub 管理用户安装到 `~/.eclip/skills/` 的独立 Skill；当前项目
-`<project>/.eclip/skills/` 由项目运行时直接发现；Plugin 中的 Skill 由插件 generation 提供。
+SkillsHub 管理用户安装到 `~/.echo/skills/` 的独立 Skill；当前项目
+`<project>/.echo/skills/` 由项目运行时直接发现；Plugin 中的 Skill 由插件 generation 提供。
 `enabled-skills.json` 只记录用户 Skill 的启用选择，禁用项不会注册
 progressive activation entry 或 IntentRouter 候选。
 

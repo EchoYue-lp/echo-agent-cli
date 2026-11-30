@@ -78,7 +78,6 @@ mod tests {
     use crate::infra::TASK_MANAGEMENT_GUIDE;
     use crate::project::prompt::CORE_ASSISTANT_PROMPT;
     use crate::subagent_loader::discover_subagents;
-    use crate::tasks::task_runtime::profiles::ProfileTemplate;
 
     fn assert_compliant(report: PromptAuditReport) -> Result<(), String> {
         if report.is_compliant() {
@@ -111,9 +110,9 @@ mod tests {
                 name: "task_management",
                 max_tokens: 900,
                 required_phrases: &[
-                    "## Task And Delegation Tools",
-                    "### Task Graph Contract",
-                    "### Complex Run Contract",
+                    "## Work And Delegation",
+                    "### Scope And Results",
+                    "### Supervision And Control",
                     "verification",
                 ],
                 forbidden_phrases: DEMO_PHRASES,
@@ -162,18 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn general_and_bound_domain_cover_evidence_without_compiled_professional_methods()
-    -> Result<(), String> {
-        let template = ProfileTemplate::general();
-        assert_compliant(audit_prompt(
-            &PromptContractSpec {
-                name: template.key,
-                max_tokens: 320,
-                required_phrases: &["evidence", "complete"],
-                forbidden_phrases: DEMO_PHRASES,
-            },
-            template.prompt_suffix,
-        ))?;
+    fn bound_domain_preserves_original_method_and_goal_evidence() -> Result<(), String> {
         let binding = crate::domain_plugin::test_binding(true)?;
         let prompt = binding.prompt_instructions();
         assert!(prompt.contains(&binding.snapshot.method));

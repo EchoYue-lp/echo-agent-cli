@@ -10,16 +10,195 @@ import re
 
 OPERATIONS = ("mount", "single-row", "batch", "run-state")
 
-PROTOCOL_SHA = "0b880f96ab8cbbb8794d054d2e9527893c0fa93830e6f1bdcd17830961026cf9"
+LEGACY_GRAPH_PROTOCOL_SHA = "0b880f96ab8cbbb8794d054d2e9527893c0fa93830e6f1bdcd17830961026cf9"
+
+PROTOCOL_SHA = "3dc8bc5c4477bd6c8979f984dbc02b2f3e9ba7c4f1d730408d1d035905774b4c"
 
 CHAT_PROTOCOL_SHA = "3dc8bc5c4477bd6c8979f984dbc02b2f3e9ba7c4f1d730408d1d035905774b4c"
 
-FROZEN_GUI_BYTES = {
+# Historical graph inputs retain their original identity; none qualifies v2.
+LEGACY_GRAPH_FROZEN_GUI_BYTES = {
     1: "8a9e7d9081ea8ba1cc0e8676d297f9ddd7efd1e8086822e6923a00fbd9883b47",
     10: "89d526cbb339566f1fccddbe474db383211078aafdbce7331f5e6e1c21adcef3",
     50: "99629db908638bf4b1ea1f8217bdd0d3c0ee6589c7518482b34bd4530b52a84b",
     100: "3e7754fe8a1c757f0282b26899d9d8046e81c12e537499c68af730db6cc59f13",
 }
+
+GUI_SCHEMA_VERSION = 2
+GUI_MODEL = "echo-ordinary-work-v1"
+GUI_QUALIFICATION = "WorkArrangementStore.update + original SQLite row CAS"
+GUI_PRODUCER = "echo-agent-app-core/tests/performance_baseline.rs"
+GUI_SELECTOR = "performance_baseline_eko"
+GUI_MARKER = "ECHO_ORDINARY_GUI_FIXTURE:"
+
+
+def validate_gui_fixture(api, fixture):
+    """Only validate the actual versioned Rust wire; never schedule work."""
+    api.require(isinstance(fixture, dict) and set(fixture) == {
+        "schema_version", "model", "qualification", "objects", "work_todos", "snapshots",
+        "ordinary_invocation_history", "event_history_axis", "update_workload"},
+        "ordinary GUI fixture fields differ; retired graph wire cannot qualify")
+    api.require(type(fixture["schema_version"]) is int and fixture["schema_version"] == GUI_SCHEMA_VERSION and
+                fixture["model"] == GUI_MODEL and fixture["qualification"] == GUI_QUALIFICATION,
+                "ordinary GUI fixture version/model/producer differs")
+    count = fixture["objects"]
+    api.require(type(count) is int and count in (1, 10, 50, 100) and
+                type(fixture["work_todos"]) is int and fixture["work_todos"] == count,
+                "ordinary GUI workload count differs")
+    api.require(type(fixture["ordinary_invocation_history"]) is int and fixture["ordinary_invocation_history"] == 0 and
+                fixture["event_history_axis"] == "not varied" and fixture["update_workload"] == {
+                    "single_row": 1, "batch_rows": count, "atomicity": "one original CAS per Todo"},
+                "ordinary GUI invocation/history or row CAS workload differs")
+    api.require(type(fixture["update_workload"]["single_row"]) is int and
+                type(fixture["update_workload"]["batch_rows"]) is int, "ordinary GUI row counts must be exact integers")
+    snapshots = fixture["snapshots"]
+    stages = ("initial", "single-row", "batch", "run-state")
+    api.require(isinstance(snapshots, list) and len(snapshots) == 4 and
+                all(isinstance(row, dict) and set(row) == {"stage", "run", "todos"} for row in snapshots) and
+                [row["stage"] for row in snapshots] == list(stages), "ordinary GUI four snapshots differ")
+    original_run = None
+    original_owner = None
+    for position, snapshot in enumerate(snapshots):
+        run = snapshot["run"]
+        api.require(isinstance(run, dict) and not {"plan_id", "plan_revision", "tasks", "dependencies"} & set(run),
+                    "ordinary GUI run contains retired graph authority")
+        api.require(run.get("run_id") == "gui-run" and run.get("conversation_id") == "gui-conversation" and
+                    isinstance(run.get("workspace_id"), str) and bool(run["workspace_id"].strip()) and
+                    run.get("status") == ("running" if position == 3 else "paused"),
+                    "ordinary GUI original Run identity/status differs")
+        goal = run.get("goal")
+        api.require(isinstance(goal, str) and bool(goal.strip()) and
+                    run.get("goal_sha256") == api.hashlib.sha256(goal.encode("utf-8")).hexdigest() and
+                    type(run.get("goal_revision")) is int and run["goal_revision"] > 0,
+                    "ordinary GUI original Goal SHA/revision differs")
+        stable_run = {key: value for key, value in run.items() if key not in ("status", "updated_at")}
+        if original_run is None:
+            original_run = stable_run
+        api.require(stable_run == original_run, "ordinary GUI update changed its original Run/Goal")
+        todos = snapshot["todos"]
+        api.require(isinstance(todos, list) and len(todos) == count, "ordinary GUI omitted or duplicated logical work")
+        for index, todo in enumerate(todos):
+            api.require(isinstance(todo, dict) and set(todo) == {"owner", "revision", "todo_id", "content", "status"},
+                        "ordinary GUI Todo fields differ")
+            expected_content = f"基准任务 {index:03} 🧪：核验文件与工作安排"
+            if position == 1 and index == 0:
+                expected_content += " · single-row"
+            elif position >= 2:
+                expected_content += " · batch"
+            expected_revision = "1" if position == 0 or (position == 1 and index > 0) else (
+                "2" if position == 1 or index > 0 else "3")
+            api.require(todo["todo_id"] == f"task-{index:03}" and todo["content"] == expected_content and
+                        todo["status"] == "pending" and todo["revision"] == expected_revision,
+                        "ordinary GUI Todo identity/content/status/row revision differs")
+            owner = todo["owner"]
+            api.require(isinstance(owner, dict) and set(owner) == {"database_id", "product_data_generation", "scope_id",
+                        "scope_generation", "owner_run_id", "owner_conversation_id"} and
+                        all(isinstance(value, str) and bool(value.strip()) for value in owner.values()),
+                        "ordinary GUI original Todo owner missing")
+            api.require(owner["owner_run_id"] == run["run_id"] and owner["owner_conversation_id"] == run["conversation_id"] and
+                        owner["scope_id"] == run["workspace_id"] and owner["scope_generation"] == owner["product_data_generation"],
+                        "ordinary GUI Todo drifted from original Run/database scope")
+            if original_owner is None:
+                original_owner = owner
+            api.require(owner == original_owner, "ordinary GUI Todo changed original database/generation")
+    return {row["stage"]: row for row in snapshots}
+
+
+def _gui_process(api, parent, descriptor, action, qualification, dataset, inputs):
+    path, _ = absolute_file(api, parent, descriptor, inputs)
+    _, receipt = qualification_document(api, path, inputs)
+    required = {"args", "exit", "wall_including_launch_setup_and_validation_ns", "user_cpu_seconds", "system_cpu_seconds",
+                "peak_rss_bytes", "scope", "input_block_operations", "output_block_operations", "block_io_limit",
+                "load_before", "load_after", "stdout", "stderr", "schema_version", "cwd", "environment_overrides"}
+    api.require(isinstance(receipt, dict) and required == set(receipt), "ordinary GUI producer original receipt fields differ")
+    expected_args = [qualification["binary"]["path"], GUI_SELECTOR, "--exact", "--ignored", "--nocapture", "--test-threads=1"]
+    expected_env = {"EKO_PERF_ROOT": dataset["fixed_workspace"], "EKO_PERF_FIXED_ROOT": dataset["fixed_workspace"],
+                    "EKO_DATA_DIR": str(Path(dataset["fixed_workspace"]) / "global-data"), "RUST_TEST_THREADS": "1",
+                    **qualification["seed_environment"], "EKO_PERF_ACTION": action}
+    api.require(type(receipt.get("schema_version")) is int and receipt["schema_version"] == 2 and receipt.get("args") == expected_args and
+                receipt.get("cwd") == str(Path(dataset["fixed_workspace"]).parent) and
+                receipt.get("environment_overrides") == expected_env,
+                "ordinary GUI producer original command/cwd/environment differs")
+    api.require(type(receipt.get("exit")) is int and receipt["exit"] == 0 and
+                not any(name in receipt for name in ("signal", "abort_reason", "error", "truncated")),
+                "ordinary GUI producer failed/aborted or has unsupported process facts")
+    api.require(isinstance(receipt["wall_including_launch_setup_and_validation_ns"], str) and
+                re.fullmatch(r"[0-9]+", receipt["wall_including_launch_setup_and_validation_ns"]) is not None and
+                all(type(receipt[key]) is int and receipt[key] >= 0 for key in
+                    ("peak_rss_bytes", "input_block_operations", "output_block_operations")) and
+                all(type(receipt[key]) in (int, float) and math.isfinite(receipt[key]) and receipt[key] >= 0
+                    for key in ("user_cpu_seconds", "system_cpu_seconds")) and
+                all(isinstance(receipt[key], list) and len(receipt[key]) == 3 and
+                    all(type(value) in (int, float) and math.isfinite(value) and value >= 0 for value in receipt[key])
+                    for key in ("load_before", "load_after")), "ordinary GUI producer original preparation/resource facts invalid")
+    api.require(receipt["scope"] == "child process and waited descendants; includes setup/harness" and
+                receipt["block_io_limit"] == "OS operation counters; not physical byte throughput; may be zero on macOS/APFS",
+                "ordinary GUI producer process counter scope differs")
+    stdout, _ = absolute_file(api, parent, receipt.get("stdout"), inputs)
+    stderr, _ = absolute_file(api, parent, receipt.get("stderr"), inputs)
+    text = stdout.read_text(encoding="utf-8")
+    api.require(stderr.read_bytes() == b"" and
+                len(re.findall(r"(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;", text)) == 1 and
+                len(re.findall(r"(?m)^test performance_baseline_eko \.\.\. ", text)) == 1,
+                "ordinary GUI producer raw streams do not prove its exact successful selector")
+    return receipt
+
+
+def qualify_gui_producer(api, dataset, dataset_path, fixture_path, fixture_sha, inputs):
+    qualification = dataset.get("generation", {}).get("fixture_qualification")
+    api.require(isinstance(qualification, dict) and set(qualification) == {"schema_version", "model", "fixture", "source_sha256",
+                "metadata_document", "producer_source", "binary", "selector", "seed_environment", "seed_process", "validation_process"} and
+                type(qualification.get("schema_version")) is int and qualification["schema_version"] == GUI_SCHEMA_VERSION and
+                qualification.get("model") == GUI_MODEL and qualification.get("selector") == GUI_SELECTOR,
+                "ordinary GUI has no original v2 producer qualification")
+    source = dataset.get("metadata", {}).get("source", {})
+    api.require(isinstance(source.get("source_sha256"), str) and qualification.get("source_sha256") == source["source_sha256"],
+                "ordinary GUI producer source differs from dataset source/profile")
+    api.require(source["source_sha256"] == api.canonical_sha256({"framework": source.get("framework", {}).get("sha256"),
+                "eko": source.get("eko", {}).get("sha256"), "profiles": source.get("profiles")}),
+                "ordinary GUI source digest does not bind exact source/profile")
+    metadata_path, _ = absolute_file(api, dataset_path, qualification.get("metadata_document"), inputs)
+    _, metadata = qualification_document(api, metadata_path, inputs)
+    api.require(metadata == dataset.get("metadata"), "ordinary GUI original source/profile document differs")
+    described, described_sha = absolute_file(api, dataset_path, qualification.get("fixture"), inputs)
+    api.require(described == fixture_path and described_sha == fixture_sha, "ordinary GUI producer fixture bytes differ")
+    producer = qualification.get("producer_source", {})
+    root = Path(source.get("eko", {}).get("root", ""))
+    expected = [row for row in source.get("eko", {}).get("files", []) if row.get("path") == GUI_PRODUCER]
+    api.require(root.is_absolute() and len(expected) == 1 and producer.get("path") == str(root / GUI_PRODUCER) and
+                producer.get("sha256") == expected[0].get("sha256"), "ordinary GUI producer is not the exact compiled Rust source")
+    absolute_file(api, dataset_path, producer, inputs)
+    binary = qualification.get("binary", {})
+    retained = source.get("profiles", {}).get("retained_binaries", {})
+    api.require(binary.get("path") in retained and binary.get("sha256") == retained[binary["path"]],
+                "ordinary GUI producer binary differs from retained source/profile")
+    absolute_file(api, dataset_path, binary, inputs)
+    profiles = source.get("profiles", {})
+    compiled = api.compile_qualification(metadata_path, profiles.get("compile_receipt"), inputs, profiles,
+        {name: source.get(name, {}).get("root") for name in ("framework", "eko")},
+        binary_path=Path(binary["path"]), binary_sha=binary["sha256"],
+        source_records={name: source.get(name, {}) for name in ("framework", "eko")})
+    api.require(compiled.get("status") == "recognized_success", "ordinary GUI producer compile/source/profile is unqualified")
+    env = qualification.get("seed_environment", {})
+    api.require(isinstance(env, dict) and set(env) == {"EKO_PERF_ACTION", "EKO_PERF_CASE", "EKO_PERF_OBJECTS", "EKO_PERF_HISTORY",
+                "EKO_PERF_EVENTS", "EKO_PERF_TAIL", "EKO_PERF_CHECKPOINT"} and env.get("EKO_PERF_ACTION") == "seed" and
+                env.get("EKO_PERF_CASE") == "gui" and env.get("EKO_PERF_OBJECTS") == str(dataset["generation"]["fixture_facts"]["objects"]) and
+                all(isinstance(value, str) for value in env.values()), "ordinary GUI producer workload environment differs")
+    api.require(dataset["generation"]["fixture_facts"].get("fixed_root") == dataset["fixed_workspace"] and
+                dataset["generation"]["fixture_facts"].get("case") == "gui", "ordinary GUI original fixed root/case differs")
+    seed = _gui_process(api, dataset_path, qualification.get("seed_process"), "seed", qualification, dataset, inputs)
+    _gui_process(api, dataset_path, qualification.get("validation_process"), "validate", qualification, dataset, inputs)
+    stdout, _ = absolute_file(api, dataset_path, seed["stdout"], inputs)
+    marker_lines = [line for line in stdout.read_text(encoding="utf-8").splitlines() if GUI_MARKER in line]
+    api.require(len(marker_lines) == 1 and marker_lines[0].count(GUI_MARKER) == 1,
+                "ordinary GUI fixture lacks its unique original Rust stdout marker")
+    marker = api.decode_json(marker_lines[0].split(GUI_MARKER, 1)[1])
+    api.require(isinstance(marker, dict) and set(marker) == {"schema_version", "model", "path", "bytes", "sha256"} and
+                type(marker["schema_version"]) is int and marker["schema_version"] == GUI_SCHEMA_VERSION and
+                marker["model"] == GUI_MODEL and marker["path"] == str(Path(dataset["fixed_workspace"]) / "gui.json") and
+                type(marker["bytes"]) is int and marker["bytes"] == fixture_path.stat().st_size and
+                marker["sha256"] == fixture_sha == api.sha256_file(fixture_path),
+                "ordinary GUI Rust marker does not bind the actual artifact bytes/model/root")
 
 def absolute_file(api, parent, descriptor, inputs):
     api.require(isinstance(descriptor, dict) and isinstance(descriptor.get("path"), str) and
@@ -188,7 +367,7 @@ def success_step(api, parent, descriptor, inputs):
     return final, step
 
 def qualify_fixture(api, dataset, dataset_path, inputs):
-    """Freeze/identity checks, not a second TaskRevisionService/DAG validator."""
+    """Freeze/identity checks for actual producers, never a work scheduler."""
     if dataset.get("generation", {}).get("case") == "native-chat-timeline":
         api.require(dataset.get("protocol_sha256") == CHAT_PROTOCOL_SHA and
                     api.canonical_sha256(dataset.get("protocol")) == CHAT_PROTOCOL_SHA,
@@ -270,7 +449,8 @@ def qualify_fixture(api, dataset, dataset_path, inputs):
                     "chat fixture omits real consumer paths")
         return {"sha256": fixture_sha, "objects": 1, "file": "native-chat.json", "workload": "native-chat-timeline",
                 "stages": {s["operation"]: s for s in stages}}
-    api.require(dataset.get("protocol_sha256") == PROTOCOL_SHA and dataset.get("protocol", {}).get("warmup") == 5 and
+    api.require(dataset.get("protocol_sha256") == PROTOCOL_SHA and
+                api.canonical_sha256(dataset.get("protocol")) == PROTOCOL_SHA and dataset.get("protocol", {}).get("warmup") == 5 and
                 dataset["protocol"].get("hotSamples") == 30 and dataset["protocol"].get("processColdSamples") == 10,
                 "native samples changed the frozen warm/hot/cold protocol")
     api.require(dataset.get("generation", {}).get("case") == "gui" and
@@ -282,15 +462,12 @@ def qualify_fixture(api, dataset, dataset_path, inputs):
     fixture_path, fixture_sha = absolute_file(api, dataset_path, {"path": str(snapshot / "gui.json"),
                                                             "sha256": fixture_records[0]["sha256"]}, inputs)
     _, fixture = qualification_document(api, fixture_path, inputs)
-    api.require(fixture.get("qualification") ==
-                "commit_task_plan + TaskRevisionService.apply_patch" and fixture.get("objects") in (1, 10, 50, 100) and
-                fixture.get("graph_depth") == 1 and fixture.get("max_tasks") == 100 and fixture.get("max_depth") == 10,
-                "native input is not the frozen Rust-accepted GUI graph")
-    api.require(FROZEN_GUI_BYTES.get(fixture["objects"]) == fixture_sha,
-                "native fixture bytes are not one of the four frozen Rust owner-qualified inputs")
-    stages = {item["stage"]: item for item in fixture.get("snapshots", [])}
-    api.require(set(stages) == {"initial", "single-row", "batch", "run-state"}, "native four snapshots missing")
-    return {"sha256": fixture_sha, "objects": fixture["objects"], "stages": stages, "file": "gui.json"}
+    stages = validate_gui_fixture(api, fixture)
+    api.require(dataset.get("generation", {}).get("fixture_facts", {}).get("objects") == fixture["objects"],
+                "ordinary GUI manifest workload differs from actual fixture")
+    qualify_gui_producer(api, dataset, dataset_path, fixture_path, fixture_sha, inputs)
+    return {"sha256": fixture_sha, "objects": fixture["objects"], "stages": stages, "file": "gui.json",
+            "schema_version": GUI_SCHEMA_VERSION, "model": GUI_MODEL}
 
 def capture_command_identity(api, command, retained):
     selector = "tauri::commands::conversations::native_history_tests::native_timeline_actual_backend_capture::native_unknown_actual_backend_replay_capture"

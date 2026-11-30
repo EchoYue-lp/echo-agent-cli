@@ -49,6 +49,9 @@ pub mod auto_memory {
 pub mod chat_driver {
     pub use crate::chat_driver::*;
 }
+pub mod chat_preview {
+    pub use crate::chat_preview::*;
+}
 pub mod chat_event_log {
     pub use crate::chat_event_log::*;
 }
@@ -234,9 +237,6 @@ pub mod utils {
 }
 pub mod webhook {
     pub use crate::webhook::*;
-}
-pub mod workflow_service {
-    pub use crate::workflow_service::*;
 }
 pub mod workspace {
     pub use crate::workspace::*;

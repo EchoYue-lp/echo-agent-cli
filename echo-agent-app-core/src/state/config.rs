@@ -356,12 +356,17 @@ pub struct StorageState {
     /// Bounded ordinary-chat replay stream. Formal task history remains owned
     /// by TaskRuntimeStore; long-term transcript remains ConversationStore.
     pub chat_events: Arc<crate::chat_event_log::ChatEventLog>,
+    pub(crate) trace_store: Arc<dyn echo_agent::trace::RunStore>,
+    pub(crate) business_database: echo_agent::sqlite::SqliteDatabase,
+    pub(crate) product_data_root: std::path::PathBuf,
+    pub(crate) artifact_config: echo_agent::tools::artifact::ToolOutputArtifactConfig,
+    pub(crate) verified_application_files:
+        Result<Option<Arc<dyn crate::application_backup::VerifiedApplicationFileResolver>>, String>,
 }
 
-/// 历史记录状态：审计日志 + 工作流
+/// 历史记录状态：审计日志与结构化提取。
 pub struct HistoryState {
     pub audit_logs: RwLock<Vec<AuditLogEntry>>,
-    pub workflows: Arc<crate::workflow_service::WorkflowService>,
     pub structured_extraction: Arc<crate::structured_extraction::StructuredExtractionService>,
 }
 
@@ -395,8 +400,8 @@ impl SchedulerState {
 pub struct TaskState {
     pub service: Option<Arc<crate::tasks::BackgroundTaskService>>,
     pub cancel_token: CancellationToken,
-    /// TaskRuntime canonical file-backed store for complex-task runs, plans,
-    /// todos, events, artifacts, reviews, and execution summaries.
+    /// TaskRuntime SQLite authority for ordinary runs, conversation Todo,
+    /// invocation results, and bounded history.
     /// Backs TaskRuntime query commands. Bootstrap propagates authority errors;
     /// `None` is retained only for explicit embedding/test construction.
     pub runtime: Option<Arc<crate::tasks::task_runtime::TaskRuntimeStore>>,
@@ -418,17 +423,6 @@ impl TaskRunBootReport {
     fn is_settled(&self) -> bool {
         self.blocked == 0 && self.failed_scopes.is_empty()
     }
-}
-
-/// Whether a TaskRun belongs to a cron occurrence slot.
-///
-/// Cron runs carry the scheduler's conversation prefix, derived from the
-/// durable occurrence id. Ordinary recovery must not resume them: the slot is
-/// owned by the cron delivery that admitted it, not by the ordinary
-/// continuation launcher.
-fn is_cron_owned_task_run(run: &crate::tasks::task_runtime::TaskRun) -> bool {
-    run.conversation_id
-        .starts_with(crate::scheduler::CRON_CONVERSATION_PREFIX)
 }
 
 /// Webhook 状态

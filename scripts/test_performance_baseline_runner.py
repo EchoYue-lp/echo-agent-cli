@@ -13,6 +13,41 @@ SPEC.loader.exec_module(RUNNER)
 
 
 class SnapshotOwnershipControls(unittest.TestCase):
+    def test_gui_uses_the_same_versioned_native_wire_validator(self):
+        from test_performance_baseline_native import ordinary_fixture
+        native, api = RUNNER.gui_contract()
+        self.assertEqual(native.GUI_SCHEMA_VERSION, 2)
+        self.assertEqual(native.GUI_MODEL, "echo-ordinary-work-v1")
+        self.assertIn("WorkTodo", RUNNER.workload_units("gui")["gui"])
+        fixture = ordinary_fixture(10)
+        native.validate_gui_fixture(api, fixture)
+        fixture["snapshots"][1]["todos"][0]["revision"] = "1"
+        with self.assertRaisesRegex(ValueError, "row revision"):
+            native.validate_gui_fixture(api, fixture)
+
+    def test_gui_keeps_all_original_warmup_and_measurement_rows(self):
+        manifest = {"dataset_sha256": "synthetic-dataset", "protocol_sha256": "synthetic-protocol"}
+        def row(phase, index):
+            return {"scenario": "gui/TaskRuntimePanel/mount", "mode": "jsdom/react-test-development",
+                "phase": phase, "sample_index": index, "outcome": "success", "elapsed_ns": "1", "correctness": {"ok": True},
+                "dataset_sha256": "synthetic-dataset", "protocol_sha256": "synthetic-protocol",
+                "source_sha256": "synthetic-source", "environment_id": "synthetic-environment", "process_observation_id": "synthetic-process"}
+        rows = [row("warmup", number) for number in range(5)] + [row("measurement", number) for number in range(30)]
+        RUNNER.validate_rows(rows, manifest, "synthetic-source", "synthetic-environment", "synthetic-process", "gui", "measurement", 0)
+        for bad in (rows[:-1], rows + [dict(rows[-1])]):
+            with self.assertRaisesRegex(RuntimeError, "omitted/duplicated"):
+                RUNNER.validate_rows(bad, manifest, "synthetic-source", "synthetic-environment", "synthetic-process", "gui", "measurement", 0)
+
+    def test_gui_source_descriptors_bind_exact_bytes_and_reject_symlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "original"; path.write_text("synthetic source proof only\n")
+            descriptor = RUNNER.file_reference(path)
+            self.assertEqual(descriptor["sha256"], RUNNER.digest(path.read_bytes()))
+            self.assertEqual(descriptor["bytes"], path.stat().st_size)
+            link = Path(directory) / "alias"; link.symlink_to(path)
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                RUNNER.file_reference(link)
+
     def test_native_units_are_separate_from_the_original_workloads(self):
         old = RUNNER.workload_units("conversation")
         self.assertNotIn("native_history_messages", old)

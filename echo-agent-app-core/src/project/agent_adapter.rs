@@ -4,17 +4,20 @@
 //! ReactAgent and invocation still own execution, cancellation and stream EOF.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use echo_agent::agent::{
     Agent, AgentEvent, AgentInvocationContext, AgentSteerError, AgentSteerReceipt,
     CancellationToken,
 };
 use echo_agent::error::{ReactError, Result};
+use echo_agent::human_loop::service::PermissionService;
 use echo_agent::llm::types::Message;
 use echo_agent::sandbox::SandboxExecutor;
 use echo_agent::tools::filesystem::FileSystem;
 use futures::{future::BoxFuture, stream::BoxStream};
+
+pub(crate) type DefaultSubagentPermissions = Arc<OnceLock<Arc<PermissionService>>>;
 
 struct ProjectAgentAdapter {
     handle: crate::agent_handle::AgentHandle,
@@ -23,6 +26,7 @@ struct ProjectAgentAdapter {
     executor: Arc<dyn SandboxExecutor>,
     local_state_dir: Option<PathBuf>,
     default_cwd: Option<PathBuf>,
+    default_permissions: Option<DefaultSubagentPermissions>,
 }
 
 /// Adapt the fresh default/Plugin instances admitted by their existing
@@ -35,6 +39,25 @@ pub(crate) async fn boxed_project_agent(
     local_state_dir: Option<PathBuf>,
     default_cwd: Option<PathBuf>,
 ) -> Box<dyn Agent> {
+    boxed_project_agent_with_default_permissions(
+        handle,
+        files,
+        executor,
+        local_state_dir,
+        default_cwd,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn boxed_project_agent_with_default_permissions(
+    handle: crate::agent_handle::AgentHandle,
+    files: Arc<dyn FileSystem>,
+    executor: Arc<dyn SandboxExecutor>,
+    local_state_dir: Option<PathBuf>,
+    default_cwd: Option<PathBuf>,
+    default_permissions: Option<DefaultSubagentPermissions>,
+) -> Box<dyn Agent> {
     let delegate = handle.to_boxed_agent().await;
     Box::new(ProjectAgentAdapter {
         handle,
@@ -43,6 +66,7 @@ pub(crate) async fn boxed_project_agent(
         executor,
         local_state_dir,
         default_cwd,
+        default_permissions,
     })
 }
 
@@ -69,9 +93,70 @@ impl ProjectAgentAdapter {
         // Only this invocation's physical preparation borrows these guards.
         // They are never retained in the shared adapter or a later invocation.
         let guards = invocation.resource_guards.clone();
+        let permissions = self
+            .default_permissions
+            .as_ref()
+            .and_then(|binding| binding.get())
+            .cloned();
+        #[cfg(test)]
+        let permission_probe_observation = if std::env::var_os(
+            "ECHO_TEST_DEFAULT_CHILD_PERMISSION_OBSERVE",
+        )
+        .is_some_and(|value| value == "1")
+        {
+            let runtime = invocation.runtime.as_ref();
+            Some(serde_json::json!({
+                "phase":"original_project_adapter_prepare",
+                "agent_handle_diagnostic":format!("{:p}", self.handle.inner()),
+                "agent_session_id":runtime.and_then(|value| value.agent_session_id.as_ref()),
+                "conversation_id":runtime.and_then(|value| value.conversation_id.as_ref()),
+                "parent_conversation_id":runtime.and_then(|value| value.parent_conversation_id.as_ref()),
+                "parent_turn_id":runtime.and_then(|value| value.parent_turn_id.as_ref()),
+                "parent_message_id":runtime.and_then(|value| value.parent_message_id.as_ref()),
+                "parent_run_id":runtime.and_then(|value| value.run_id.as_ref()),
+                "execution_id":runtime.and_then(|value| value.execution_id.as_ref()),
+                "turn_id":runtime.and_then(|value| value.turn_id.as_ref()),
+                "message_id":runtime.and_then(|value| value.message_id.as_ref()),
+                "session_resume":runtime.is_some_and(|value| value.agent_session_resume),
+                "rules_runtime":"not_observed_no_extra_rules_lock_await",
+                "source":"same original ReactAgent inside its existing private prepare closure"
+            }))
+        } else {
+            None
+        };
         self.handle
             .write_async(|agent| {
                 Box::pin(async move {
+                    if let Some(permissions) = permissions {
+                        if let Some(attached) = agent.permission_service() {
+                            if !Arc::ptr_eq(attached, &permissions) {
+                                return Err(ReactError::Other(
+                                    "default subagent has a foreign permission service".into(),
+                                ));
+                            }
+                        } else {
+                            agent.set_permission_service(permissions.clone());
+                        }
+                        // Mirror policy locally for this invocation without
+                        // publishing a mode change or clearing shared grants.
+                        agent
+                            .config_mut()
+                            .set_permission_mode(permissions.current_mode());
+                    }
+                    #[cfg(test)]
+                    if let Some(mut observation) = permission_probe_observation {
+                        observation["role"] = serde_json::json!(agent.config().get_agent_name());
+                        observation["local_permission_mode"] =
+                            serde_json::json!(agent.get_permission_mode());
+                        observation["permission_service_present"] =
+                            serde_json::json!(agent.permission_service().is_some());
+                        observation["service_permission_mode"] = serde_json::json!(
+                            agent
+                                .permission_service()
+                                .map(|service| service.current_mode())
+                        );
+                        println!("ECHO_DEFAULT_CHILD_PERMISSION_OBSERVATION:{}", observation);
+                    }
                     let prepared = crate::infra::prepare_dynamic_project_context(
                         cwd.as_deref(),
                         state.as_deref(),
@@ -351,6 +436,7 @@ mod tests {
                 executor: Arc::new(echo_agent::sandbox::SandboxManager::local_sandbox()),
                 local_state_dir: Some(state),
                 default_cwd: Some(host.to_path_buf()),
+                default_permissions: None,
             },
             calls,
         ))
@@ -487,9 +573,7 @@ mod tests {
             "inspect the bound project",
             "task",
             crate::tasks::task_runtime::AttendedMode::Attended,
-            crate::tasks::task_runtime::TaskRunExecutionProfile::orchestrated(
-                crate::tasks::task_runtime::RunPlanPolicy::AllowDirect,
-            ),
+            crate::tasks::task_runtime::TaskRunExecutionProfile::long_running(),
             Some(&binding),
         )?;
         let projection =

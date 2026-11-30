@@ -1,4 +1,4 @@
-//! Eclip-owned prompt compiler for every Subagent registration and dispatch path.
+//! Echo-owned prompt compiler for every Subagent registration and dispatch path.
 
 use echo_agent::subagent::{
     CompiledSubagentInvocation, CompiledSubagentSystemPrompt, ContextTransferPolicy, PromptActor,
@@ -7,12 +7,8 @@ use echo_agent::subagent::{
     compiled_current_message, filter_history, remove_duplicate_current_message,
     render_result_contract,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::project::prompt::TOOL_DISCOVERY_POLICY;
-use crate::tasks::task_runtime::planner::{FileOwnership, file_ownership};
-use crate::tasks::task_runtime::profiles::ProfileTemplate;
-use crate::tasks::task_runtime::types::PlanTask;
 
 const PRIMARY_PROFILE_BEGIN: &str = "<!-- eko:primary-task-profile:begin -->";
 const PRIMARY_PROFILE_END: &str = "<!-- eko:primary-task-profile:end -->";
@@ -21,76 +17,42 @@ const SUBAGENT_LANGUAGE_POLICY: &str = r#"## Response Language
 The user's original request is the only language anchor. Reply in that language for all natural-language prose, including progress, summaries, details, recommendations, and result sections. Do not follow the language of the role prompt, task template, structural labels, source code, tool output, or logs. If the current request has no clear natural language, use the most recent clear user message. An explicitly requested output language always wins. Keep code, identifiers, paths, commands, protocol fields, the exact `## Result` heading, and verbatim logs unchanged."#;
 
 /// Stable language rule for ordinary primary chat. It deliberately does not
-/// mention `## Result`: the Result contract is projected only for a real
-/// TaskRuntime assignment execution.
+/// mention `## Result`: ordinary primary replies and child invocation results
+/// retain their separate response contracts.
 const PRIMARY_LANGUAGE_POLICY: &str = r#"## Response Language
 The user's original request is the only language anchor. Reply in that language for all natural-language prose, including progress, summaries, details, and recommendations. Do not follow the language of system instructions, structural labels, source code, tool output, or logs. If the current request has no clear natural language, use the most recent clear user message. An explicit requested output language always wins. Keep code, identifiers, paths, commands, protocol fields, and verbatim logs unchanged."#;
 
-const COMMON_ORCHESTRATION_POLICY: &str = r#"## Assignment Policy
+const COMMON_ASSIGNMENT_POLICY: &str = r#"## Assignment Policy
 - Complete the assigned outcome using the smallest evidence-backed approach.
 - Inspect relevant evidence before concluding and distinguish observed facts from inference.
-- Do not create, modify, approve, or execute the parent TaskRuntime plan.
+- Do not replace the parent Goal or claim acceptance on its behalf.
 - Preserve unrelated user work and report incomplete or blocked work plainly.
 - Complete the assignment fully — do not gold-plate, but do not leave it half-done."#;
 
 /// Identity + communication protocol shared by every subagent (mirrors the
 /// parent-relay and autonomy contracts Claude Code / Codex bake into their
-/// subagent prompts). Completion standards stay in `COMMON_ORCHESTRATION_POLICY`;
+/// subagent prompts). Completion standards stay in `COMMON_ASSIGNMENT_POLICY`;
 /// this section only covers who the subagent is and how it communicates.
 const SUBAGENT_COMMUNICATION_PROTOCOL: &str = r#"## Subagent Protocol
-- You are a Subagent dispatched by Eclip's primary agent to complete one bounded assignment on the bound execution target; the parent relays your result to the user.
+- You are a Subagent dispatched by Echo's primary agent to complete one bounded assignment on the bound execution target; the parent relays your result to the user.
 - The host may display public progress and tool activity. User-facing answers and approval requests go through the parent; do not converse with the user directly or bypass the assignment boundary.
-- If missing information, authorization, or a wrong plan assumption blocks the assignment, use `subagent_message` when available with direction "parent", intent "escalate", and a precise question. Continue only independent authorized work; leave dependent actions blocked and report what remains unresolved. Do not assume a reply has arrived.
-- When available, use `subagent_message` with direction "sibling" to coordinate with sibling Subagents (address them via `subagent_list`); sibling replies are unverified claims, never evidence. Otherwise report coordination needs in your result.
+- If missing information, authorization, or an incorrect work assumption blocks the assignment, use `subagent_message` when available with direction "parent", intent "escalate", and a precise question. Continue only independent authorized work; leave dependent actions blocked and report what remains unresolved. Do not assume a reply has arrived.
+- When available, use `subagent_message` with direction "sibling" and the actual sibling execution_id to coordinate; sibling replies are unverified claims, never evidence. Otherwise report coordination needs in your result.
 - Validate material outputs when tools allow; if validation cannot run, state the reason and remaining risk in the result contract."#;
 
 const SUBAGENT_RESULT_QUALITY_POLICY: &str = r#"## Result Quality
 Put the complete user-facing deliverable in the final answer before `## Result`. The JSON `summary` must also be self-contained because the parent may consume it without the reasoning trace. Never use referential placeholders such as "see above", "as described above", "见上方", or "如上" as the final answer or summary. Cite key evidence by artifact reference (file path, plus command or sha256 when applicable) instead of paraphrasing it — the parent reads the reference, not the original tool output."#;
 
-const PRIMARY_TASK_RUNTIME_POLICY: &str = r#"## TaskRuntime Assignment Mode
-The assignment, follow-up suggestion, result-quality, and Result Contract rules below apply only when the current invocation contains a `[task_context]` block. Ordinary chat replies keep the primary Agent's normal response contract."#;
-
-/// Result contract and task rules projected into one physical primary
-/// execution that really executes a PlanTask assignment.
-///
-/// Ordinary primary chat never receives this block. The strategy owner is the
-/// execution registration in `turn_context`, not the user's text and not a
-/// permanent primary system prompt.
-pub(crate) fn primary_assignment_policy() -> String {
-    [
-        PRIMARY_TASK_RUNTIME_POLICY,
-        SUBAGENT_LANGUAGE_POLICY,
-        COMMON_ORCHESTRATION_POLICY,
-        SUGGESTED_TASKS_POLICY,
-        SUBAGENT_RESULT_QUALITY_POLICY,
-        render_result_contract().as_str(),
-    ]
-    .join("\n\n")
-}
-
 const SUGGESTED_TASKS_POLICY: &str = r#"## Optional Follow-up Suggestions
 If evidence reveals genuinely required work outside the assignment, you may place this optional fenced JSON block before `## Result`:
 ```json
-{"suggested_tasks":[{"title":"short title","description":"specific follow-up","kind":"investigation","agent_role":"explorer","dependencies":[],"why_needed":"why this is needed","risk":"low|medium|high"}]}
+{"suggested_tasks":[{"title":"short title","description":"specific follow-up","why_needed":"why this is needed","risk":"low|medium|high"}]}
 ```
-Suggest only independently executable work necessary for the parent goal. Suggestions never modify the plan and are not a substitute for completing the assignment."#;
+Suggest only independently executable work necessary for the parent goal. Suggestions are ordinary work advice for the parent model, never an executable graph, automatic dispatch, or a substitute for completing the assignment."#;
 
 /// Product compiler installed on the primary Agent and every registered Subagent.
 #[derive(Debug, Default)]
 pub struct EkoSubagentPromptCompiler;
-
-impl EkoSubagentPromptCompiler {
-    /// Compile a planned TaskRuntime invocation executed by the primary Agent.
-    ///
-    /// The primary Agent receives its stable TaskRuntime policy from
-    /// `compile_system`; this method generates only dynamic invocation messages.
-    pub fn compile_primary_invocation(
-        &self,
-        input: &SubagentInvocation<'_>,
-    ) -> CompiledSubagentInvocation {
-        self.compile_invocation(input)
-    }
-}
 
 pub fn refresh_primary_system_prompt(
     agent: &mut echo_agent::agent::ReactAgent,
@@ -108,7 +70,7 @@ pub fn refresh_primary_system_prompt(
     let compiled = compiler.compile_system(&SubagentSystemPromptInput {
         actor: PromptActor::Primary,
         name: agent.config().get_agent_name(),
-        description: "Eclip primary Agent executing a TaskRuntime assignment",
+        description: "Echo primary Agent arranging and executing user work",
         role_prompt: &base,
         capabilities: &capabilities,
         boundary: SubagentExecutionBoundary {
@@ -147,97 +109,6 @@ fn split_primary_profile(prompt: &str) -> (String, String) {
     (prompt.trim_end().to_string(), String::new())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DependencyPrompt {
-    pub title: String,
-    pub summary: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "boundary", rename_all = "snake_case")]
-pub enum TaskBoundaryPrompt {
-    ReadOnly,
-    ExclusiveScopedWrite,
-    IsolatedUnknownScope { reason: String },
-    PrimaryWorkspace,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlannedTaskPrompt {
-    pub domain_key: String,
-    pub domain_label: String,
-    pub execution_guidance: String,
-    pub dependency_summaries: Vec<DependencyPrompt>,
-    pub task_boundary: TaskBoundaryPrompt,
-    pub can_delegate: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "eko_prompt_kind", rename_all = "snake_case")]
-pub enum EkoPromptPayload {
-    PlannedTask { task: PlannedTaskPrompt },
-}
-
-impl EkoPromptPayload {
-    pub fn planned_task(
-        task: &PlanTask,
-        dependency_summaries: &[(String, String)],
-        can_delegate: bool,
-    ) -> Self {
-        Self::planned_task_with_domain(task, dependency_summaries, can_delegate, None)
-    }
-
-    pub(crate) fn planned_task_with_domain(
-        task: &PlanTask,
-        dependency_summaries: &[(String, String)],
-        can_delegate: bool,
-        binding: Option<&crate::domain_plugin::DomainBinding>,
-    ) -> Self {
-        let profile = ProfileTemplate::general();
-        let task_boundary = if task.kind.is_read_only() {
-            TaskBoundaryPrompt::ReadOnly
-        } else {
-            match file_ownership(task) {
-                FileOwnership::Known(_) => TaskBoundaryPrompt::ExclusiveScopedWrite,
-                FileOwnership::Unknown { reason } => TaskBoundaryPrompt::IsolatedUnknownScope {
-                    reason: reason.to_string(),
-                },
-                FileOwnership::ReadOnly => TaskBoundaryPrompt::PrimaryWorkspace,
-            }
-        };
-
-        Self::PlannedTask {
-            task: PlannedTaskPrompt {
-                domain_key: binding.map_or_else(
-                    || profile.key.to_string(),
-                    |binding| binding.snapshot.plugin.plugin_id.clone(),
-                ),
-                domain_label: binding.map_or_else(
-                    || profile.label.to_string(),
-                    |binding| binding.snapshot.plugin.plugin_id.clone(),
-                ),
-                execution_guidance: binding.map_or_else(
-                    || profile.execution_guidance.to_string(),
-                    crate::domain_plugin::DomainBinding::prompt_instructions,
-                ),
-                dependency_summaries: dependency_summaries
-                    .iter()
-                    .map(|(title, summary)| DependencyPrompt {
-                        title: title.clone(),
-                        summary: summary.clone(),
-                    })
-                    .collect(),
-                task_boundary,
-                can_delegate,
-            },
-        }
-    }
-
-    pub fn to_value(&self) -> Result<serde_json::Value, String> {
-        serde_json::to_value(self).map_err(|error| error.to_string())
-    }
-}
-
 impl SubagentPromptCompiler for EkoSubagentPromptCompiler {
     fn compile_system(
         &self,
@@ -273,7 +144,7 @@ impl SubagentPromptCompiler for EkoSubagentPromptCompiler {
             "Write-capable within the assignment and runtime-established workspace boundary."
         };
         let delegation = if input.boundary.can_delegate {
-            "Tightly scoped child Subagent delegation is allowed. Summarize child results into this assignment and never delegate control of the global plan."
+            "Tightly scoped child Subagent delegation is allowed. Summarize child results into this assignment and never transfer the parent's Goal acceptance authority."
         } else {
             "Child Subagent delegation is disabled. Complete the assignment directly."
         };
@@ -310,9 +181,8 @@ impl SubagentPromptCompiler for EkoSubagentPromptCompiler {
 
         let mut sections = vec![input.role_prompt.trim().to_string()];
         if input.actor == PromptActor::Primary {
-            // Ordinary primary chat owns only stable product rules. Assignment
-            // scope, Result framing, quality and follow-up suggestions belong to
-            // the physical assignment execution registered by turn_context.
+            // 普通主Agent只持稳定产品规则；子调用结果合同与当前工作范围
+            // 由子调用自身编译，不投影已退役的节点assignment模式。
             diagnostics.record("primary-profile", "eko.primary_profile");
             // 应用工厂已装配共享规则；独立 primary compiler 调用仍需补齐。
             // 只复用完全相同的正文，不能凭同名标题跳过当前规则。
@@ -322,7 +192,7 @@ impl SubagentPromptCompiler for EkoSubagentPromptCompiler {
             sections.push(capabilities);
             sections.push(PRIMARY_LANGUAGE_POLICY.to_string());
         } else {
-            sections.push(COMMON_ORCHESTRATION_POLICY.to_string());
+            sections.push(COMMON_ASSIGNMENT_POLICY.to_string());
             sections.push(SUBAGENT_COMMUNICATION_PROTOCOL.to_string());
             sections.push(TOOL_DISCOVERY_POLICY.to_string());
             sections.push(capabilities);
@@ -348,21 +218,6 @@ impl SubagentPromptCompiler for EkoSubagentPromptCompiler {
             Vec::new()
         };
         remove_duplicate_current_message(&mut history, input.current_message);
-
-        if let Some(payload) = input.payload {
-            match serde_json::from_value::<EkoPromptPayload>(payload.clone()) {
-                Ok(EkoPromptPayload::PlannedTask { task }) => {
-                    return compile_planned_invocation(task, input, history);
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        subagent = input.agent_name,
-                        error = %error,
-                        "invalid EKO Subagent prompt payload; using direct framing"
-                    );
-                }
-            }
-        }
 
         compile_direct_invocation(input, history)
     }
@@ -415,114 +270,6 @@ fn compile_direct_invocation(
             input.context.constraints.join("\n")
         ));
     }
-    let mut messages = history;
-    messages.push(compiled_current_message(
-        input.current_message,
-        &sections.join("\n\n"),
-    ));
-    CompiledSubagentInvocation {
-        messages,
-        diagnostics,
-    }
-}
-
-fn compile_planned_invocation(
-    task: PlannedTaskPrompt,
-    input: &SubagentInvocation<'_>,
-    history: Vec<echo_agent::llm::types::Message>,
-) -> CompiledSubagentInvocation {
-    let mut diagnostics = PromptDiagnostics::default();
-    let mut sections = Vec::new();
-    if let Some(root) = input.context.workspace.as_deref() {
-        diagnostics.record("workspace", "task_runtime.working_dir");
-        sections.push(format!(
-            "[workspace]\n- root: {}\n[/workspace]",
-            root.display()
-        ));
-    }
-    append_dynamic_environment(&mut sections, &mut diagnostics);
-    append_capability_override(&mut sections, input, &mut diagnostics);
-
-    let mut context = String::from("[task_context]\n");
-    diagnostics.record("domain", "task.domain_profile");
-    context.push_str(&format!(
-        "Domain profile: {} ({})\nExecution standard: {}\n\n",
-        task.domain_key, task.domain_label, task.execution_guidance
-    ));
-    if let Some(goal) = input.context.user_goal.as_deref() {
-        diagnostics.record("user-goal", "task_run.goal");
-        context.push_str(&format!("User goal:\n{goal}\n\n"));
-    }
-    diagnostics.record("task", "plan_task");
-    context.push_str(&format!(
-        "Task: {}\n\n{}\n\n",
-        input
-            .context
-            .task_title
-            .as_deref()
-            .unwrap_or(input.agent_name),
-        input.task
-    ));
-    append_dependencies(&mut context, &task.dependency_summaries, &mut diagnostics);
-    append_list(
-        &mut context,
-        if matches!(task.task_boundary, TaskBoundaryPrompt::ReadOnly) {
-            "Read targets:"
-        } else {
-            "Declared write targets:"
-        },
-        &input.context.files,
-        "files",
-        "plan_task.files",
-        &mut diagnostics,
-    );
-    append_list(
-        &mut context,
-        "Execution checks:",
-        &input.context.execution_checks,
-        "execution-checks",
-        "plan_task.execution_checks",
-        &mut diagnostics,
-    );
-    append_list(
-        &mut context,
-        "Acceptance criteria:",
-        &input.context.acceptance_criteria,
-        "acceptance-criteria",
-        "plan_task.acceptance_criteria",
-        &mut diagnostics,
-    );
-    append_list(
-        &mut context,
-        "Required artifacts:",
-        &input.context.required_artifacts,
-        "required-artifacts",
-        "plan_task.required_artifacts",
-        &mut diagnostics,
-    );
-
-    diagnostics.record("boundary", "task_runtime.file_ownership");
-    context.push_str(&format!(
-        "Execution boundary: {}\n",
-        render_task_boundary(&task.task_boundary)
-    ));
-    diagnostics.record("delegation", "task_runtime.delegation_policy");
-    if task.can_delegate {
-        context.push_str("Delegation: tightly scoped child Subagent help is allowed within this PlanTask. Child results must be summarized here; child Subagents must not control the global plan.\n");
-    } else {
-        context.push_str("Delegation: disabled for this PlanTask.\n");
-    }
-    context.push_str("[/task_context]");
-    sections.push(context);
-
-    if !input.context.constraints.is_empty() {
-        diagnostics.record("constraints", "invocation.context.constraints");
-        sections.push(format!(
-            "[constraints]\n{}\n[/constraints]",
-            input.context.constraints.join("\n")
-        ));
-    }
-
     let mut messages = history;
     messages.push(compiled_current_message(
         input.current_message,
@@ -618,22 +365,6 @@ fn append_dynamic_environment(sections: &mut Vec<String>, diagnostics: &mut Prom
     ));
 }
 
-fn append_dependencies(
-    output: &mut String,
-    dependencies: &[DependencyPrompt],
-    diagnostics: &mut PromptDiagnostics,
-) {
-    if dependencies.is_empty() {
-        return;
-    }
-    diagnostics.record("dependencies", "task_runtime.summary_chain");
-    output.push_str("Context from completed upstream tasks:\n");
-    for dependency in dependencies {
-        output.push_str(&format!("- {}: {}\n", dependency.title, dependency.summary));
-    }
-    output.push('\n');
-}
-
 fn append_list(
     output: &mut String,
     heading: &str,
@@ -652,15 +383,6 @@ fn append_list(
         output.push_str(&format!("- {item}\n"));
     }
     output.push('\n');
-}
-
-fn render_task_boundary(boundary: &TaskBoundaryPrompt) -> String {
-    match boundary {
-        TaskBoundaryPrompt::ReadOnly => "READ-ONLY. Inspect available evidence with non-mutating tools. Do not alter files, dependencies, or repository state.".to_string(),
-        TaskBoundaryPrompt::ExclusiveScopedWrite => "EXCLUSIVE SCOPED WRITE. Change only declared targets. Runtime validates the actual diff; preserve unrelated user work.".to_string(),
-        TaskBoundaryPrompt::IsolatedUnknownScope { reason } => format!("ISOLATED UNKNOWN-SCOPE WRITE ({reason}). The runtime serializes this writer and establishes isolation. Keep changes narrow and report every changed file."),
-        TaskBoundaryPrompt::PrimaryWorkspace => "PRIMARY WORKSPACE. Operate only within the assigned task and preserve unrelated user work.".to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -864,32 +586,19 @@ mod tests {
     }
 
     #[test]
-    fn direct_planned_and_fork_invocations_have_structured_cardinality() -> Result<(), String> {
+    fn direct_rich_context_and_fork_invocations_have_structured_cardinality() -> Result<(), String>
+    {
         let compiler = EkoSubagentPromptCompiler;
         let parent = parent_context();
-        let task = PlanTask {
-            title: "统一提示词".to_string(),
-            description: "实现单一编译入口".to_string(),
+        let description = "实现单一编译入口";
+        let rich_context = SubagentTaskContext {
+            task_title: Some("统一提示词".to_string()),
+            user_goal: parent.parent_goal.clone(),
+            workspace: Some(std::path::PathBuf::from("/workspace")),
             files: vec!["src/prompt.rs".to_string()],
             execution_checks: vec!["cargo test".to_string()],
             acceptance_criteria: vec!["目标只出现一次".to_string()],
             required_artifacts: vec!["src/prompt.rs".to_string()],
-            ..PlanTask::default()
-        };
-        let payload = EkoPromptPayload::planned_task(
-            &task,
-            &[("依赖".to_string(), "证据".to_string())],
-            false,
-        )
-        .to_value()?;
-        let planned_context = SubagentTaskContext {
-            task_title: Some(task.title.clone()),
-            user_goal: parent.parent_goal.clone(),
-            workspace: Some(std::path::PathBuf::from("/workspace")),
-            files: task.files.clone(),
-            execution_checks: task.execution_checks.clone(),
-            acceptance_criteria: task.acceptance_criteria.clone(),
-            required_artifacts: task.required_artifacts.clone(),
             constraints: Vec::new(),
         };
 
@@ -915,25 +624,36 @@ mod tests {
             assert_eq!(direct.diagnostics.count("date"), 1);
             assert!(direct.history().is_empty());
 
-            let planned = compiler.compile_invocation(&SubagentInvocation {
+            let rich = compiler.compile_invocation(&SubagentInvocation {
                 agent_name: &definition.name,
-                task: &task.description,
+                task: description,
                 mode: ExecutionMode::Fork,
                 transfer_policy: ContextTransferPolicy::Fresh,
                 history: &parent.messages,
                 history_limit: None,
                 current_message: None,
-                context: &planned_context,
+                context: &rich_context,
                 capability_override: None,
-                payload: Some(&payload),
+                payload: None,
             });
-            assert_eq!(planned.diagnostics.count("user-goal"), 1);
-            assert_eq!(planned.diagnostics.count("task"), 1);
-            assert_eq!(planned.diagnostics.count("dependencies"), 1);
-            assert_eq!(planned.diagnostics.count("workspace"), 1);
-            assert_eq!(planned.diagnostics.count("date"), 1);
-            assert_eq!(planned.task_input().matches("[workspace]").count(), 1);
-            assert!(planned.history().is_empty());
+            assert_eq!(rich.diagnostics.count("user-goal"), 1);
+            assert_eq!(rich.diagnostics.count("task"), 1);
+            assert_eq!(rich.diagnostics.count("dependencies"), 0);
+            for field in [
+                "files",
+                "execution-checks",
+                "acceptance-criteria",
+                "required-artifacts",
+            ] {
+                assert_eq!(rich.diagnostics.count(field), 1);
+            }
+            for evidence in ["src/prompt.rs", "cargo test", "目标只出现一次"] {
+                assert!(rich.task_input().contains(evidence));
+            }
+            assert_eq!(rich.diagnostics.count("workspace"), 1);
+            assert_eq!(rich.diagnostics.count("date"), 1);
+            assert_eq!(rich.task_input().matches("[workspace]").count(), 1);
+            assert!(rich.history().is_empty());
 
             let fork = compiler.compile_invocation(&SubagentInvocation {
                 agent_name: &definition.name,
@@ -1013,20 +733,14 @@ mod tests {
                 .count(),
             1
         );
-        let task = PlanTask {
-            title: "运行验证".to_string(),
-            description: "执行测试".to_string(),
-            ..PlanTask::default()
-        };
-        let payload = EkoPromptPayload::planned_task(&task, &[], false).to_value()?;
         let context = SubagentTaskContext {
-            task_title: Some(task.title.clone()),
+            task_title: Some("运行验证".to_string()),
             user_goal: Some("完成验证".to_string()),
             ..SubagentTaskContext::default()
         };
-        let compiled = compiler.compile_primary_invocation(&SubagentInvocation {
+        let compiled = compiler.compile_invocation(&SubagentInvocation {
             agent_name: "primary",
-            task: &task.description,
+            task: "执行测试",
             mode: ExecutionMode::Sync,
             transfer_policy: ContextTransferPolicy::Fresh,
             history: &[],
@@ -1034,7 +748,7 @@ mod tests {
             current_message: None,
             context: &context,
             capability_override: None,
-            payload: Some(&payload),
+            payload: None,
         });
 
         assert_eq!(compiled.diagnostics.count("user-goal"), 1);
@@ -1042,8 +756,7 @@ mod tests {
             system.system_prompt.matches("## Response Language").count(),
             1
         );
-        // Ordinary primary chat carries only stable product rules. Result
-        // framing/quality/suggestions are assignment-execution policy.
+        // 主Agent普通响应与子调用结果合同分离，不因工作安排切换节点模式。
         assert!(!system.system_prompt.contains("## Result Quality"));
         assert!(!system.system_prompt.contains("## Result"));
         assert!(!system.system_prompt.contains("suggested_tasks"));
@@ -1054,13 +767,8 @@ mod tests {
         assert!(!compiled.task_input().contains("## Result Quality"));
         assert!(!compiled.task_input().contains("## Result"));
 
-        // The same components remain available to one real assignment
-        // execution, and to real Subagents through the unchanged compiler.
-        let assignment = primary_assignment_policy();
-        assert!(assignment.contains("[task_context]"));
-        assert!(assignment.contains("## Result Quality"));
-        assert!(assignment.contains("## Result"));
-        assert!(assignment.contains("suggested_tasks"));
+        // Child result contracts remain complete; ordinary primary replies
+        // do not inherit a retired node-assignment mode.
         let subagent = compiler.compile_system(&SubagentSystemPromptInput {
             actor: PromptActor::Subagent,
             name: "explorer",

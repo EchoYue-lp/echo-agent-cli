@@ -1,5 +1,7 @@
 # 任务运行历史与详情
 
+当前合同采用 [个人桌面轻量执行](../adr/0072-personal-desktop-lightweight-execution.md)：Echo 无应用 DAG，Goal 完成是主 Agent 根据真实结果的判断，Run/Todo/工具/投递分别表达事实。本文不续签旧源码测试或人工 GUI 资格。
+
 侧栏“新建任务”创建普通 Conversation；“最近任务”同时呈现普通会话和 IM／cron 的原
 TaskRun。上下文面板的“运行历史”读取当前工作空间的正式 TaskRun。普通轻量聊天回合
 沿原可见性规则，IM／cron 运行即使无计划、失败或取消也可见；不能把“没有计划”或
@@ -29,31 +31,30 @@ Run 的状态与事件，不补造会话。定时历史“查看任务结果”�
 失败或保留的快照不匹配所选 run／工作空间／代次／会话时，不把旧选择当作新成功，也不
 继续打开聊天或任务面板，原读取错误仍可见。无 transcript 的合法原 Run 继续直接读取。
 
-该侧栏修复的候选定向验证与正式接收后在真实前端执行的两套件各为 47 项通过，原失败
+历史侧栏修复切点的候选定向验证与正式接收后两套件各为 47 项通过，原失败
 和两份通过分别保留；它们覆盖侧栏组件的 store 合同模拟以及定时历史的真实 Zustand／
-模拟 API 接缝。当前前端定向通过不等于新版 Tauri 的实际点击验收，原生步骤仍见下文。
+模拟 API 接缝。该历史切点不等于当前源码或新版 Tauri 的实际点击验收，原生步骤仍见下文。
 
-## 计划、Goal 与报告来源
+## 普通工作安排、调用与结果
 
-详情复用后端 TaskRun、PlanTask、SubagentRun、产物和原操作回执；PlanTask 仍按每页 20 项呈现，原详情 Modal、搜索、筛选和键盘焦点继续保留。未知进度和时间显示未知，执行完成与计划任务提交完成分别表示。
+详情读取原轻量 TaskRun、会话 Todo、session/invocation、工具结果与必要产物。Todo 在同一 conversation 的后续新 Run 中共享，不要求执行者、依赖、节点或 claim；稳定子会话可跨父 Run 继续，每次 execution 保持独立真实身份。应用不呈现或调度 PlanTask/DAG，也不通过 Workflow 提供旁路。
 
-运行目标与 composer 使用同一个 canonical Goal；普通 Steer 由主模型理解，不自动改 Goal。现有用户显式 Goal 控制继续沿原 revision/CAS／安全点处理，列表不新增写入口、队列或 Goal 权威。旧计划没有绑定当前 Goal revision/hash 时，仍可作为历史查看，但不计当前目标进度。
+运行目标与 composer 使用同一 canonical Goal；普通 Steer 由主模型理解，不自动改 Goal。显式 Goal 修改沿原 revision/CAS 与安全点更新，不新增写入口、队列或 Goal 权威。工作清单完成、工具 success、Turn 结束、Run 终态和投递状态分别显示；检查/Review 实际结果可回看，不再显示通用 completion gate 或要求历史来源 pin 证明目标满足。
 
-完成报告来自后端原 completion gate。独立查询可能跨越 Goal 或计划提交，因此界面在显示“通过”前核对原 run_id、Goal revision、plan revision 以及计划的 Goal 绑定。版本不匹配时明确显示需刷新，不将旧通过标记复用于当前目标；后端当前版本报告的原阻塞与失败不被隐藏。这是呈现资格核对，不新增验收执行器，也不从当前 Todo 或最后一个 Subagent 推算 TaskRun 成功。
+历史页同时携原工具数据库 ID 和产品数据 generation。前端分别核 surface workspace generation 与原物理数据库代际，不能把 global surface token 当作数据库代际；缺身份或错目标明确报错，不回退旧快照为新成功。
 
 ## 事件与操作回执
 
-执行记录沿原 journal 的 after_sequence 和 limit 分页，每次最多 256 项，精确保留字符串序号与 has_more。存在未读页时，界面提示详情可能不完整；缺口、错 run、坏 cursor 或恢复错误保持明确错误与已知位置，不用空结果冒完整。前端最多保留 500 条事件只限制内存，不代替服务端分页或原 journal，也不表示早期记录已从磁盘删除。
+执行记录沿 SQLite 当前事实的必要历史，以 after_sequence 和 limit 分页，每次最多 256 项，精确保留字符串序号与 has_more。存在未读页时，界面提示详情可能不完整；缺口、错 run、坏 cursor 或恢复错误保持明确错误与已知位置，不用空结果冒完整。前端最多保留 500 条事件只限制内存，不代替服务端分页或原持久记录，也不表示早期记录已从磁盘删除。
 
-暂停、取消、继续与重试消费原 typed receipt。accepted/no-op/rejected 与物理执行停止、运行终态分别呈现。任务重试还核回执的 task_id；A→B→A 即使身份文字相同，也属于新的面板访问，第一回访问尚未返回的回执不能覆盖新请求。原执行仍由后端 owner 结算，关闭详情或停止观察不表示已取消底层工作。用户修改 Goal 已获得成功 CAS 回执时，同一工作空间 generation 和 run 的规范目标仍须立即更新；浏览切换不能丢弃已提交的目标事实，旧失败或普通操作不获这一例外。
+暂停、取消、继续与重试消费原 typed receipt。accepted/no-op/rejected 与物理执行停止、运行终态分别呈现。同一调用的合法重试保原 execution 和真实效果；已中断的旧 Run 不原地复活，用户继续使用新 Run，效果未知写入不自动重发。A→B→A 即使身份文字相同，也属于新的面板访问，第一回访问尚未返回的回执不能覆盖新请求。原执行仍由后端 owner 结算，关闭详情或停止观察不表示已取消底层工作。用户修改 Goal 已获得成功 CAS 回执时，同一工作空间 generation 和 run 的规范目标仍须立即更新；浏览切换不能丢弃已提交的目标事实，旧失败或普通操作不获这一例外。
 
 ## 验收边界
 
 CLI `6282b1a` 已保存按 `5132d6b` 对账的指南；该文档切片没有重跑产品测试。本次侧栏
 后继修复另取得上述正式前端定向结果，不能将旧文档观察当成该修复或原生通过。
 历史 jsdom／类型检查、Rust 查询／journal／IPC 和原生人工结果各自保留输入与覆盖范围，
-不能互相替代。列表性能须用原 TaskRevisionService/PlanValidator 接受并冻结的数据，
-区分 1/10/50/100 个合法 PlanTask、10/100/1000 个运行与独立 10k/100k 事件历史；本页不承诺性能收益。
+不能互相替代。旧 PlanTask/PlanValidator 专属载体按已确认应用退役记录需求变更，不称旧命令通过；仍成立的数据保真、owner、必要去重及性能预算继续验收。当前原 Goal 的 1k/10k/100k、5,292,436B、5000 HTTP 与原预算保留，统一功能通过后才安静测量，本页不承诺性能收益。
 
 最终新版的精确待验是：从侧栏和定时历史分别打开原无 transcript／无计划 Failed Run，
 确认显示相同 run_id、工作空间、Failed 状态和错误；打开一个有 transcript 的原 Run，

@@ -15,9 +15,6 @@ use echo_agent_app_core::api::structured_extraction::{
     StructuredExtractionRequest, StructuredExtractionValidation,
 };
 use echo_agent_app_core::api::tasks::task_runtime::compact_context::RUNTIME_RECOVERY_MARKER;
-use echo_agent_app_core::api::workflow_service::{
-    StoredWorkflow, WorkflowExecution, WorkflowMutationReceipt, WorkflowServiceError,
-};
 use serde::Serialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -51,16 +48,6 @@ async fn current_evolution_control(state: &TauriState) -> Result<ScopedEvolution
         integration,
         generation,
     })
-}
-
-fn map_workflow_error(error: WorkflowServiceError) -> IpcError {
-    match error {
-        WorkflowServiceError::NotFound(id) => {
-            IpcError::NotFound(format!("Workflow '{id}' not found"))
-        }
-        WorkflowServiceError::InvalidDefinition(message) => IpcError::Validation(message),
-        other => IpcError::Internal(other.to_string()),
-    }
 }
 
 fn map_structured_extraction_error(error: StructuredExtractionError) -> IpcError {
@@ -135,7 +122,7 @@ pub async fn add_permission_rule(
         matcher: matcher.clone(),
         behavior,
         source,
-        description: Some("Eclip application permission rule".to_string()),
+        description: Some("Echo application permission rule".to_string()),
     };
     let permission_service = state
         .app_state
@@ -468,84 +455,12 @@ pub async fn get_auto_memory_observations(
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// Workflow
-// ════════════════════════════════════════════════════════════════════════════
-
-#[tauri::command]
-pub async fn list_workflows(
-    state: tauri::State<'_, TauriState>,
-) -> Result<Vec<StoredWorkflow>, IpcError> {
-    state
-        .app_state
-        .history
-        .workflows
-        .list()
-        .map_err(map_workflow_error)
-}
-
-#[tauri::command]
-pub async fn get_workflow(
-    state: tauri::State<'_, TauriState>,
-    id: String,
-) -> Result<StoredWorkflow, IpcError> {
-    state
-        .app_state
-        .history
-        .workflows
-        .get(&id)
-        .map_err(map_workflow_error)
-}
-
-#[tauri::command]
-pub async fn create_workflow(
-    state: tauri::State<'_, TauriState>,
-    name: Option<String>,
-    definition: String,
-) -> Result<StoredWorkflow, IpcError> {
-    state
-        .app_state
-        .history
-        .workflows
-        .create(name.unwrap_or_default(), definition)
-        .map_err(map_workflow_error)
-}
-
-#[tauri::command]
-pub async fn delete_workflow(
-    state: tauri::State<'_, TauriState>,
-    id: String,
-) -> Result<WorkflowMutationReceipt, IpcError> {
-    state
-        .app_state
-        .history
-        .workflows
-        .delete(&id)
-        .map_err(map_workflow_error)?;
-    Ok(WorkflowMutationReceipt { success: true })
-}
-
-#[tauri::command]
-pub async fn execute_workflow(
-    state: tauri::State<'_, TauriState>,
-    id: String,
-    input: Option<serde_json::Value>,
-) -> Result<WorkflowExecution, IpcError> {
-    state
-        .app_state
-        .history
-        .workflows
-        .execute(&id, input)
-        .await
-        .map_err(map_workflow_error)
-}
-
-// ════════════════════════════════════════════════════════════════════════════
 // Sandbox
 // ════════════════════════════════════════════════════════════════════════════
 
 /// Isolation floor every GUI sandbox entry point must clear.
 ///
-/// Eclip is a local personal assistant on the user's own machine, so this floor is
+/// Echo is a local personal assistant on the user's own machine, so this floor is
 /// **not** about separating tenants from each other. A process-only backend
 /// inherits the user's whole filesystem, network and credentials: if the framework
 /// mis-renders a command, mis-evaluates the policy, or a shell/code language is
@@ -591,7 +506,7 @@ fn eko_local_sandbox_backend_label(local_available: bool) -> &'static str {
 
 fn eko_local_sandbox_unavailable_message() -> &'static str {
     if cfg!(target_os = "windows") {
-        "Native Windows sandbox is not supported by Eclip. Run Eclip inside WSL2 so it can use Linux bubblewrap (bwrap)."
+        "Native Windows sandbox is not supported by Echo. Run Echo inside WSL2 so it can use Linux bubblewrap (bwrap)."
     } else {
         "Local sandbox backend is unavailable. On macOS this requires sandbox-exec; on Linux/WSL2 this requires bubblewrap (bwrap)."
     }
@@ -935,36 +850,104 @@ pub async fn get_context_stats(
 // Run diagnostics
 // ════════════════════════════════════════════════════════════════════════════
 
+async fn scoped_trace_store(
+    state: &echo_agent_app_core::api::AppState,
+    workspace_id: &str,
+    workspace_generation: &str,
+    expected_database_id: Option<&str>,
+) -> Result<(Arc<dyn echo_agent::trace::RunStore>, String), IpcError> {
+    let control = state
+        .workspace_control_for_generation(workspace_id, workspace_generation)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    // The database retains the original I/O lease. A cancelled outer future
+    // cannot release this host while SQLite's blocking worker still reads it.
+    let database = control
+        .runtime()
+        .sqlite_database()
+        .map_err(IpcError::Validation)?;
+    let database_id = database.database_id().to_owned();
+    if expected_database_id.is_some_and(|expected| expected != database_id) {
+        return Err(IpcError::Validation("Trace引用不属于原物理数据库".into()));
+    }
+    let store = tokio::task::spawn_blocking(move || {
+        let _control = control;
+        echo_agent::trace::SqliteRunStore::for_database(database)
+            .map(|store| Arc::new(store) as Arc<dyn echo_agent::trace::RunStore>)
+    })
+    .await
+    .map_err(|error| IpcError::Internal(error.to_string()))?
+    .map_err(|error| IpcError::Internal(error.to_string()))?;
+    Ok((store, database_id))
+}
+
 #[tauri::command]
 pub async fn list_diagnostic_runs(
     state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
 ) -> Result<serde_json::Value, IpcError> {
-    let run_store = state
-        .app_state
-        .connection
-        .primary_agent()
-        .read(|agent| agent.run_store().cloned())
+    let (store, database_id) =
+        scoped_trace_store(&state.app_state, &workspace_id, &workspace_generation, None).await?;
+    let runs = echo_agent_app_core::api::observability::list_diagnostic_runs(store.as_ref())
         .await
-        .ok_or_else(|| IpcError::Internal("No run store configured".to_string()))?;
-    let summaries =
-        echo_agent_app_core::api::observability::list_diagnostic_runs(run_store.as_ref())
-            .await
-            .map_err(|error| IpcError::Internal(error.to_string()))?;
-    serde_json::to_value(summaries).map_err(|error| IpcError::Internal(error.to_string()))
+        .map_err(|error| IpcError::Internal(error.to_string()))?;
+    Ok(
+        serde_json::json!({"workspace_id":workspace_id,"workspace_generation":workspace_generation,"database_id":database_id,"runs":runs}),
+    )
 }
 
 #[tauri::command]
 pub async fn get_run_diagnostics(
     state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    database_id: String,
+    diagnostic_id: String,
+    cursor: Option<String>,
+) -> Result<serde_json::Value, IpcError> {
+    let (store, _) = scoped_trace_store(
+        &state.app_state,
+        &workspace_id,
+        &workspace_generation,
+        Some(&database_id),
+    )
+    .await?;
+    let prompt_assembly = state
+        .app_state
+        .observability
+        .prompt_assembly
+        .read()
+        .await
+        .clone();
+    let diagnostics =
+        echo_agent_app_core::api::observability::diagnostics::load_run_diagnostics_page(
+            store.as_ref(),
+            &diagnostic_id,
+            cursor.as_deref(),
+            prompt_assembly,
+        )
+        .await
+        .map_err(|error| IpcError::Internal(error.to_string()))?
+        .ok_or_else(|| IpcError::NotFound(format!("Run diagnostics not found: {diagnostic_id}")))?;
+    serde_json::to_value(diagnostics).map_err(|error| IpcError::Internal(error.to_string()))
+}
+
+#[tauri::command]
+pub async fn get_run_diagnostics_full(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    database_id: String,
     diagnostic_id: String,
 ) -> Result<serde_json::Value, IpcError> {
-    let run_store = state
-        .app_state
-        .connection
-        .primary_agent()
-        .read(|agent| agent.run_store().cloned())
-        .await
-        .ok_or_else(|| IpcError::Internal("No run store configured".to_string()))?;
+    let (store, _) = scoped_trace_store(
+        &state.app_state,
+        &workspace_id,
+        &workspace_generation,
+        Some(&database_id),
+    )
+    .await?;
     let prompt_assembly = state
         .app_state
         .observability
@@ -973,7 +956,7 @@ pub async fn get_run_diagnostics(
         .await
         .clone();
     let diagnostics = echo_agent_app_core::api::observability::load_run_diagnostics(
-        run_store.as_ref(),
+        store.as_ref(),
         &diagnostic_id,
         prompt_assembly,
     )
@@ -981,6 +964,37 @@ pub async fn get_run_diagnostics(
     .map_err(|error| IpcError::Internal(error.to_string()))?
     .ok_or_else(|| IpcError::NotFound(format!("Run diagnostics not found: {diagnostic_id}")))?;
     serde_json::to_value(diagnostics).map_err(|error| IpcError::Internal(error.to_string()))
+}
+
+#[tauri::command]
+pub async fn read_run_diagnostic_event_content(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    database_id: String,
+    reference: echo_agent::trace::TraceEventContentRef,
+    offset: String,
+    limit: usize,
+) -> Result<echo_agent::trace::TraceEventContentPage, IpcError> {
+    if reference.snapshot.scope_id != workspace_id || reference.snapshot.store_id != database_id {
+        return Err(IpcError::Validation(
+            "Trace事件引用与所选scope不一致".into(),
+        ));
+    }
+    let (store, _) = scoped_trace_store(
+        &state.app_state,
+        &workspace_id,
+        &workspace_generation,
+        Some(&database_id),
+    )
+    .await?;
+    let offset = offset
+        .parse::<u64>()
+        .map_err(|error| IpcError::Validation(format!("Invalid trace byte offset: {error}")))?;
+    store
+        .read_event_content(&reference, offset, limit)
+        .await
+        .map_err(|error| IpcError::Internal(error.to_string()))
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1279,14 +1293,16 @@ pub async fn get_evolution_dashboard(
         .read(|agent| agent.run_store().cloned())
         .await;
     let store = control.generation.memory_store();
-    let echo_agent_dir = control.generation.echo_agent_dir();
-    let change_log = echo_agent::evolution::JsonlChangeLog::new(
-        echo_agent_dir.join("evolution").join("change-log.jsonl"),
-    )
-    .map_err(|error| IpcError::Internal(error.to_string()))?;
+    // The dashboard audits through the workspace's SQLite change log, the same
+    // authority the review owner writes to. No JSONL change log is created.
+    let change_log = control
+        .integration
+        .change_log()
+        .map_err(|error| IpcError::Internal(error.to_string()))?;
 
-    let dashboard = echo_agent_app_core::api::evolution::Dashboard::new(store, change_log)
-        .with_run_store(run_store);
+    let dashboard =
+        echo_agent_app_core::api::evolution::Dashboard::with_change_log(store, change_log)
+            .with_run_store(run_store);
     let metrics = dashboard.generate_metrics().await;
     let trigger_delivery = Some(control.integration.trigger_delivery_status());
 
@@ -2498,7 +2514,7 @@ mod scoped_control_tests {
         git(&["add", "--", "notes.txt"])?;
         git(&[
             "-c",
-            "user.name=Eclip Test",
+            "user.name=Echo Test",
             "-c",
             "user.email=eko@example.invalid",
             "-c",
@@ -2648,7 +2664,7 @@ mod scoped_control_tests {
                 "-c",
                 "commit.gpgsign=false",
                 "-c",
-                "user.name=Eclip Fixture",
+                "user.name=Echo Fixture",
                 "-c",
                 "user.email=fixture@eko.invalid",
                 "commit",
@@ -2861,7 +2877,7 @@ mod scoped_control_tests {
                 "-c",
                 "commit.gpgsign=false",
                 "-c",
-                "user.name=Eclip Fixture",
+                "user.name=Echo Fixture",
                 "-c",
                 "user.email=fixture@eko.invalid",
                 "commit",
