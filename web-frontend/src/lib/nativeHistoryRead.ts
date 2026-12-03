@@ -207,24 +207,6 @@ export function mergeApprovedNativeFragment(
     next.transcriptTools = tools;
     if (tools.some((tool) => tool.requestedArgumentsRef)) next.metadataLoadState = 'unloaded';
   }
-  if (next.transcriptTools?.length) {
-    const steps = [
-      ...(next.assistantBlocks ?? []).map((view, index) => ({
-        step: { type: 'assistant' as const, index },
-        cursor: view.journal_source,
-      })),
-      ...next.transcriptTools.map((tool) => ({
-        step: { type: 'tool' as const, callId: tool.id },
-        cursor: tool.journalSource,
-      })),
-    ];
-    steps.sort((a, b) =>
-      a.cursor && b.cursor && a.cursor.stream_id === b.cursor.stream_id
-        ? (compareNativeSequence(a.cursor.sequence, b.cursor.sequence) ?? 0)
-        : 0
-    );
-    next.executionSteps = steps.map((value) => value.step);
-  }
   if (saved.native_presentation) {
     const previous = next.presentationRecords ?? [];
     const keys = new Set(
@@ -251,6 +233,47 @@ export function mergeApprovedNativeFragment(
       ...(next.presentationRecords ?? []),
       ...records,
     ]);
+    if (next.dialogueHistory) {
+      const tools = [...(next.transcriptTools ?? [])];
+      for (const record of records) {
+        if (record.payload.kind !== 'tool_call') continue;
+        const { call_id, name, publication_event_id } = record.payload.data;
+        const id = JSON.stringify([
+          'approved-native-tool',
+          page.source,
+          call_id,
+          publication_event_id,
+        ]);
+        if (
+          tools.some(
+            (tool) =>
+              tool.callId === call_id && tool.journalSource?.stream_id === record.cursor.stream_id
+          )
+        )
+          continue;
+        const summary = fragment.tool_summaries?.find(
+          (tool) =>
+            tool.owner.kind === 'chat' &&
+            tool.owner.message_id === page.source.root_turn_id &&
+            tool.call_id === call_id &&
+            tool.workspace_id === page.source.workspace_id &&
+            tool.conversation_id === page.source.conversation_id &&
+            tool.name === name
+        );
+        tools.push({
+          id,
+          workspaceId: page.source.workspace_id,
+          conversationId: page.source.conversation_id,
+          messageId: page.source.root_turn_id,
+          callId: call_id,
+          name,
+          sourceKind: summary ? 'invocation' : undefined,
+          canonicalDetailAvailable: Boolean(summary) && next.canonicalDetailAvailable !== false,
+          journalSource: record.cursor,
+        });
+      }
+      next.transcriptTools = tools;
+    }
     if (next.nativeHistory) {
       const deferred = [...(next.nativeHistory.activities ?? [])];
       for (const item of page.items)
@@ -261,6 +284,24 @@ export function mergeApprovedNativeFragment(
           deferred.push({ source: page.source, ...item, state: 'unloaded', error: null });
       next.nativeHistory = { ...next.nativeHistory, activities: deferred };
     }
+  }
+  if (next.transcriptTools?.length) {
+    const steps = [
+      ...(next.assistantBlocks ?? []).map((view, index) => ({
+        step: { type: 'assistant' as const, index },
+        cursor: view.journal_source,
+      })),
+      ...next.transcriptTools.map((tool) => ({
+        step: { type: 'tool' as const, callId: tool.id },
+        cursor: tool.journalSource,
+      })),
+    ];
+    steps.sort((a, b) =>
+      a.cursor && b.cursor && a.cursor.stream_id === b.cursor.stream_id
+        ? (compareNativeSequence(a.cursor.sequence, b.cursor.sequence) ?? 0)
+        : 0
+    );
+    next.executionSteps = steps.map((value) => value.step);
   }
   if (next.canonicalDetailAvailable === false && next.transcriptTools)
     next.transcriptTools = next.transcriptTools.map((record) => ({

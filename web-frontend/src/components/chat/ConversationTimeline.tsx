@@ -69,7 +69,13 @@ function formatHistoryBytes(value: string): string {
  * 超预算正文只有后端引用：未读取前绝不显示成"空回复"或已完整。
  * 读取全文必须再走一次真实 IPC，失败保留引用并可重试。
  */
-function NativeHistoryNotice({ message }: { message: ChatMessage }) {
+function NativeHistoryNotice({
+  message,
+  expanded = false,
+}: {
+  message: ChatMessage;
+  expanded?: boolean;
+}) {
   const native = message.nativeHistory;
   const deferred = message.deferredHistoryFields;
   const hasDetails = Boolean(
@@ -86,7 +92,7 @@ function NativeHistoryNotice({ message }: { message: ChatMessage }) {
   return (
     <div role="status" className="space-y-1 py-1 text-xs text-[var(--text-tertiary)]">
       {pending && (
-        <p>
+        <p hidden={message.dialogueHistory && native.state === 'unloaded'}>
           {native.state === 'loading'
             ? '正在读取原批准正文与活动…'
             : native.state === 'failed'
@@ -110,10 +116,20 @@ function NativeHistoryNotice({ message }: { message: ChatMessage }) {
           <button
             type="button"
             onClick={() =>
-              void useConversationStore.getState().loadNativeHistoryMessage(message.id, true)
+              void useConversationStore
+                .getState()
+                .loadNativeHistoryMessage(message.id, !message.dialogueHistory)
             }
           >
-            {native.state === 'failed' ? '重试读取原生历史' : '读取其余批准正文与活动'}
+            {native.state === 'failed'
+              ? '重试读取原生历史'
+              : message.dialogueHistory && native.state === 'unloaded'
+                ? message.role === 'user'
+                  ? '读取原输入与附件'
+                  : expanded
+                    ? '继续读取执行过程'
+                    : '执行过程'
+                : '读取其余批准正文与活动'}
           </button>
         ))}
       <NativeHistoryDetails message={message} />
@@ -185,14 +201,20 @@ function NativeHistoryNotice({ message }: { message: ChatMessage }) {
   );
 }
 
-function HistoryContentNotice({ message }: { message: ChatMessage }) {
+function HistoryContentNotice({
+  message,
+  showProcess = true,
+}: {
+  message: ChatMessage;
+  showProcess?: boolean;
+}) {
   const ref = message.contentRef;
   const state = message.contentLoadState;
-  if (!ref || state === 'loaded' || state === 'inline')
-    return <NativeHistoryNotice message={message} />;
+  const process = showProcess ? <NativeHistoryNotice message={message} /> : null;
+  if (!ref || state === 'loaded' || state === 'inline') return process;
   return (
     <div role="status" className="min-w-0 space-y-1 py-1 text-xs text-[var(--text-tertiary)]">
-      <NativeHistoryNotice message={message} />
+      {process}
       <p>
         正文未随历史页下发（{formatHistoryBytes(ref.bytes)}）
         {state === 'failed' ? '，读取失败' : state === 'loading' ? '，正在读取' : ''}
@@ -222,7 +244,8 @@ function HistoryContentNotice({ message }: { message: ChatMessage }) {
 function HistoryPageControls({ history }: { history: ConversationHistoryReadState }) {
   // 没有装载过页面（或只有一页且无更多）时不渲染分页区，保持旧视图干净。
   if (history.pages <= 0) return null;
-  const partial = !history.presentationComplete || history.pendingDetailCount > 0;
+  const partial =
+    !history.dialogueOnly && (!history.presentationComplete || history.pendingDetailCount > 0);
   return (
     <div className="space-y-1 pb-2" data-history-page-controls>
       {history.loadingOlder && (
@@ -360,6 +383,9 @@ function TurnTimeline({
       : []
   );
   const { qualifiedFinal, conflicted } = turnFinalPresentation(item);
+  const dialogue = item.messages.filter(
+    (message) => message.dialogueHistory && message.nativeHistory
+  );
   const ids = [
     ...new Set(
       item.messages.flatMap(
@@ -397,7 +423,20 @@ function TurnTimeline({
   return (
     <section className="min-w-0 py-1" aria-label="助手轮次" data-turn-key={item.key}>
       <ExecutionProcessGroup
-        completed={Boolean(qualifiedFinal)}
+        completed={Boolean(qualifiedFinal) || dialogue.length > 0}
+        onToggle={
+          dialogue.length
+            ? (expanded) => {
+                const store = useConversationStore.getState();
+                for (const message of dialogue) {
+                  if (expanded && message.nativeHistory?.state === 'unloaded')
+                    void store.loadNativeHistoryMessage(message.id, false);
+                  else if (!expanded && message.nativeHistory?.state === 'loading')
+                    store.cancelNativeHistoryMessage(message.id);
+                }
+              }
+            : undefined
+        }
         activityCount={timelineActivityCount(projection.items)}
         unrestored={
           presentation.missingCount > 0 ||
@@ -412,6 +451,9 @@ function TurnTimeline({
           ).length
         }
       >
+        {dialogue.map((message) => (
+          <NativeHistoryNotice key={message.id} message={message} expanded />
+        ))}
         <NativeMessageTimeline
           messages={item.messages}
           projection={projection}
@@ -438,7 +480,7 @@ function TurnTimeline({
         .filter((message) => message.id !== qualifiedFinal?.id)
         .map((message) => (
           <div key={message.id} data-history-message-id={message.id}>
-            <HistoryContentNotice message={message} />
+            <HistoryContentNotice message={message} showProcess={!dialogue.includes(message)} />
             <MessageBubble
               message={message}
               hideParallel
@@ -450,7 +492,10 @@ function TurnTimeline({
         ))}
       {qualifiedFinal && (
         <div data-history-message-id={qualifiedFinal.id}>
-          <HistoryContentNotice message={qualifiedFinal} />
+          <HistoryContentNotice
+            message={qualifiedFinal}
+            showProcess={!dialogue.includes(qualifiedFinal)}
+          />
           <MessageBubble
             message={qualifiedFinal}
             hideParallel
@@ -565,9 +610,12 @@ export function ConversationTimeline({
               />
             ) : (
               <>
-                {item.associationUnavailable && (
+                {(item.associationUnavailable ||
+                  (item.message.dialogueHistory && item.message.presentationUnavailable)) && (
                   <div role="status" className="text-xs text-[var(--text-tertiary)]">
-                    轮次关联未恢复
+                    {item.message.dialogueHistory && item.message.role === 'assistant'
+                      ? '回复来源未能确认'
+                      : '轮次关联未恢复'}
                   </div>
                 )}
                 <HistoryContentNotice message={item.message} />

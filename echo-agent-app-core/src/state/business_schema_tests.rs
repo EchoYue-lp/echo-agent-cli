@@ -36,13 +36,14 @@ const BUSINESS_TABLES: &[&str] = &[
     "echo_agent_tool_output_chunk",
     "echo_agent_trace_run",
     "echo_agent_trace_event",
-    "echo_agent_retention_ref",
     "echo_agent_conversation_delete_operation",
     "echo_agent_agent_inbox_target",
     "echo_agent_agent_group",
 ];
 
-const JOURNAL_TABLES: &[&str] = &[
+const RETIRED_AND_OPTIONAL_TABLES: &[&str] = &[
+    "echo_agent_history_entry",
+    "echo_agent_retention_ref",
     "echo_agent_plan_task",
     "echo_agent_task_dependency",
     "echo_agent_subagent_run",
@@ -78,6 +79,14 @@ fn every_designed_business_table_exists_with_prefix_and_closed_references() -> a
                 .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             assert_eq!(exists, 1, "missing business table {table}");
         }
+        let ordinary: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_list WHERE schema='main' AND type='table' AND name LIKE 'echo_agent_%'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+        assert_eq!(ordinary, 53);
         let unprefixed: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' \
@@ -103,7 +112,7 @@ fn echo_database_does_not_create_optional_journal_tables() -> anyhow::Result<()>
     let database = open_workspace_database()?;
     crate::state::sqlite::ensure_workspace_schema(&database)?;
     database.read_blocking(None, |connection| {
-        for table in JOURNAL_TABLES {
+        for table in RETIRED_AND_OPTIONAL_TABLES {
             let exists: i64 = connection
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name=?1",

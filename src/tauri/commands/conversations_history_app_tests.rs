@@ -746,6 +746,104 @@ async fn independent_activity_receipt_with_matching_local_invocation_never_grant
 }
 
 #[tokio::test]
+async fn native_history_pages_fit_transport_budget_without_losing_frozen_rows() -> anyhow::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let app = fixture(root.path()).await?;
+    let control = app.app.workspace_control_for_scope("global").await?;
+    let generation = control.generation();
+    let store = control
+        .runtime()
+        .conversation_store()
+        .context("store missing")?;
+    let conversation = "dense-native-history";
+    let messages = (0..105)
+        .map(|index| {
+            let request_id = format!("response-{index:04}");
+            let blocks = (0..3)
+                .map(|output_index| AssistantMessageBlock {
+                    provider_source: Some(echo_agent::llm::types::ProviderOutputSource {
+                        protocol: echo_agent::llm::LlmApiProtocol::Responses,
+                        request_id: request_id.clone(),
+                        item_id: format!("item-{output_index}"),
+                        output_index,
+                        content_index: Some(0),
+                        content_kind: Some("output_text".into()),
+                        phase: None,
+                    }),
+                    block_id: format!("block-{output_index}"),
+                    request_id: request_id.clone(),
+                    sequence: u64::from(output_index),
+                    phase: AssistantPhase::Commentary,
+                    delta: format!("原始正文{index}-{output_index}"),
+                    complete: true,
+                    provider: Some("fixture".into()),
+                    reasoning: None,
+                })
+                .collect::<Vec<_>>();
+            let mut message = Message::assistant(format!("正文{index}"));
+            message.approved_assistant_blocks = Some(blocks.clone());
+            message.assistant_blocks = Some(blocks);
+            message
+        })
+        .collect();
+    seed_rows(&store, conversation, messages).await?;
+    let expected = store
+        .get_messages(conversation)
+        .await?
+        .iter()
+        .filter_map(|row| row.id.map(|id| id.to_string()))
+        .collect::<Vec<_>>();
+    let first = get_conversation_inner(
+        &app.app,
+        "global".into(),
+        conversation.into(),
+        Some(50),
+        Some(generation.clone()),
+        std::future::ready(Ok(())),
+    )
+    .await?;
+    assert!(serde_json::to_vec(&first)?.len() <= history::RESPONSE_BYTE_BUDGET);
+    let first_ids = ids(&first)?;
+    assert!(!first_ids.is_empty() && first_ids.len() < 50);
+    let snapshot = first
+        .pointer("/history/snapshot_id")
+        .and_then(serde_json::Value::as_str)
+        .context("first snapshot missing")?;
+    let mut before = first
+        .pointer("/history/next_before_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let mut pages = vec![first_ids];
+    while let Some(cursor) = before {
+        let page = history::load_page(
+            &app.app,
+            "global",
+            &generation,
+            conversation,
+            Some(snapshot.into()),
+            Some(cursor.clone()),
+            Some(50),
+        )
+        .await?;
+        assert!(serde_json::to_vec(&page)?.len() <= history::RESPONSE_BYTE_BUDGET);
+        assert_eq!(page["snapshot_id"].as_str(), Some(snapshot));
+        assert_eq!(page["frozen_message_count"].as_str(), Some("105"));
+        let page_ids = ids(&page)?;
+        assert!(!page_ids.is_empty());
+        pages.push(page_ids);
+        before = page["next_before_id"].as_str().map(str::to_owned);
+        assert_ne!(before.as_deref(), Some(cursor.as_str()));
+    }
+    assert_eq!(
+        pages.into_iter().rev().flatten().collect::<Vec<_>>(),
+        expected
+    );
+    drop((store, control));
+    app.close().await
+}
+
+#[tokio::test]
 async fn actual_history_pages_freeze_append_and_reject_replacement_delete_without_gaps()
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
@@ -1486,6 +1584,323 @@ async fn seed_approved_display_in_scope(
 }
 
 #[tokio::test]
+async fn cold_dialogue_uses_original_final_and_defers_execution() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let app = fixture(root.path()).await?;
+    let control = app.app.workspace_control_for_scope("global").await?;
+    let generation = control.generation();
+    let store = control
+        .runtime()
+        .conversation_store()
+        .context("store missing")?;
+    let conversation = "cold-dialogue";
+    let final_body = "模型确认的最终回复";
+    seed_approved_display(&app, &store, conversation, final_body, true, None).await?;
+    {
+        use echo_agent_app_core::api::tasks::task_runtime::{
+            RuntimeEventKind, executor::ExecEvent,
+        };
+        control.runtime().chat_events().append(
+            "global",
+            Some(conversation),
+            "synthetic-root",
+            ChatDriverEvent::Execution(Box::new(
+                ExecEvent::invocation(
+                    "global",
+                    conversation,
+                    "synthetic-run",
+                    "synthetic-subagent",
+                    RuntimeEventKind::Failed,
+                    serde_json::json!({"error": "synthetic failure"}),
+                )
+                .with_agent("explorer"),
+            )),
+        )?;
+    }
+    let response = crate::tauri::commands::conversations::get_conversation_selected(
+        &app.app,
+        "global".into(),
+        conversation.into(),
+        None,
+        Some(generation.clone()),
+        true,
+        std::future::ready(Ok(())),
+    )
+    .await?;
+    let messages = response["messages"]
+        .as_array()
+        .context("dialogue messages missing")?;
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        messages[0]["content"].as_str(),
+        Some("sanitized synthetic request")
+    );
+    assert_eq!(messages[1]["content"].as_str(), Some(final_body));
+    assert_eq!(messages[1]["final_answer_confirmed"], true);
+    assert!(messages[1].get("assistant_blocks").is_none());
+    assert!(messages[1].get("native_presentation").is_none());
+    assert_eq!(response["tool_summaries"], serde_json::json!([]));
+    assert!(response["usage"].is_null());
+    let response_bytes = serde_json::to_vec(&response)?;
+    assert!(response_bytes.len() <= history::RESPONSE_BYTE_BUDGET);
+    assert!(!std::str::from_utf8(&response_bytes)?.contains("RAW-MUST-NEVER-BECOME-DISPLAY"));
+    let display_ref = messages[1]["native_display_ref"]
+        .as_str()
+        .context("detail reference missing")?;
+    let history_message_id = messages[1]["history_message_id"]
+        .as_str()
+        .context("message id missing")?;
+    let snapshot_id = response["history"]["snapshot_id"]
+        .as_str()
+        .context("snapshot missing")?;
+    let subagents = history::load_subagent_history(
+        &app.app,
+        "global",
+        &generation,
+        conversation,
+        snapshot_id,
+        None,
+    )
+    .await?;
+    let subagent_records = subagents["records"]
+        .as_array()
+        .context("subagent records missing")?;
+    assert_eq!(subagent_records.len(), 1);
+    assert_eq!(
+        subagent_records[0]["payload"]["data"]["event"]["execution_id"],
+        "synthetic-subagent"
+    );
+    assert!(subagents["next_cursor"].is_null());
+    let expanded = history::display::load_display_page(
+        &app.app,
+        "global",
+        &generation,
+        history::display::NativeDisplayRequest {
+            conversation_id: conversation,
+            history_message_id,
+            snapshot_id,
+            display_ref,
+            cursor: None,
+        },
+    )
+    .await?;
+    assert!(
+        expanded["fragments"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
+    let first = history::load_selected_page(
+        &app.app,
+        "global",
+        &generation,
+        conversation,
+        None,
+        None,
+        Some(1),
+        history::HistorySelection::Dialogue,
+    )
+    .await?;
+    assert_eq!(ids(&first)?, vec![history_message_id.to_string()]);
+    let frozen_snapshot = first["snapshot_id"].as_str().context("missing snapshot")?;
+    let before = first["next_before_id"].as_str().context("missing cursor")?;
+    let acquired = store
+        .ensure_projection_epoch(echo_agent::memory::EnsureConversationProjectionRequest {
+            conversation: new_conversation(conversation),
+            expected_tombstone_epoch: None,
+        })
+        .await?;
+    let appended = Message::user("快照后输入".to_string());
+    store
+        .apply_transcript_projection(echo_agent::memory::TranscriptProjectionBatch::prepare(
+            conversation,
+            acquired.authority.epoch,
+            "history-test",
+            2,
+            vec![echo_agent::memory::project_message(
+                conversation,
+                &appended,
+            )?],
+        )?)
+        .await?;
+    let older = history::load_selected_page(
+        &app.app,
+        "global",
+        &generation,
+        conversation,
+        Some(frozen_snapshot.into()),
+        Some(before.into()),
+        Some(1),
+        history::HistorySelection::Dialogue,
+    )
+    .await?;
+    assert!(serde_json::to_vec(&older)?.len() <= history::RESPONSE_BYTE_BUDGET);
+    assert_eq!(ids(&older)?, vec![ids(&response)?[0].clone()]);
+    assert_eq!(
+        older["messages"][0]["content"],
+        "sanitized synthetic request"
+    );
+    assert_eq!(older["has_more"], false);
+    drop(store);
+    drop(control);
+    app.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_dialogue_reads_visible_legacy_text_without_large_metadata() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let app = fixture(root.path()).await?;
+    let control = app.app.workspace_control_for_scope("global").await?;
+    let generation = control.generation();
+    let store = control
+        .runtime()
+        .conversation_store()
+        .context("store missing")?;
+    let conversation = "legacy-display";
+    store
+        .create_conversation(new_conversation(conversation))
+        .await?;
+    let display = "原始可见回复".repeat(2500);
+    let rows = [
+        echo_agent::memory::StoredMessage {
+            id: None,
+            conversation_id: conversation.into(),
+            role: "assistant".into(),
+            content: Some("MODEL-ONLY-TEXT".into()),
+            attachments_json: Some(
+                serde_json::json!({
+                    "display_content": display,
+                    "unused_attachment_data": "A".repeat(150_000),
+                })
+                .to_string(),
+            ),
+            tool_calls_json: None,
+            tool_result_json: None,
+            created_at: "2026-12-01T00:00:00Z".into(),
+        },
+        echo_agent::memory::StoredMessage {
+            id: None,
+            conversation_id: conversation.into(),
+            role: "assistant".into(),
+            content: Some("INTERNAL-CONTENT".into()),
+            attachments_json: Some(
+                serde_json::json!({
+                    "eko_visibility": "internal_agent",
+                    "unused_attachment_data": "B".repeat(150_000),
+                })
+                .to_string(),
+            ),
+            tool_calls_json: None,
+            tool_result_json: None,
+            created_at: "2026-12-01T00:00:01Z".into(),
+        },
+    ];
+    store.save_messages(conversation, &rows).await?;
+    let page = history::load_selected_page(
+        &app.app,
+        "global",
+        &generation,
+        conversation,
+        None,
+        None,
+        Some(10),
+        history::HistorySelection::Dialogue,
+    )
+    .await?;
+    assert_eq!(ids(&page)?.len(), 1);
+    let encoded = serde_json::to_string(&page)?;
+    assert!(encoded.len() <= history::RESPONSE_BYTE_BUDGET);
+    assert!(!encoded.contains("MODEL-ONLY-TEXT") && !encoded.contains("INTERNAL-CONTENT"));
+    let original = page["messages"][0]["content_ref"]["ref"]
+        .as_str()
+        .context("missing body")?;
+    let body = history::read_content(
+        &app.app,
+        "global",
+        &generation,
+        conversation,
+        original,
+        None,
+    )
+    .await?;
+    assert_eq!(body["content"], display);
+    assert_eq!(body["complete"], true);
+    drop((store, control));
+    app.close().await
+}
+
+#[tokio::test]
+async fn cold_dialogue_keeps_failed_turn_source_without_approving_final_text() -> anyhow::Result<()>
+{
+    use echo_agent::agent::{
+        AgentEvent, AgentPhase, EventEnvelope, EventIdentity, ExecutionStatus, ExecutionStatusKind,
+    };
+
+    let root = tempfile::tempdir()?;
+    let app = fixture(root.path()).await?;
+    let control = app.app.workspace_control_for_scope("global").await?;
+    let store = control
+        .runtime()
+        .conversation_store()
+        .context("store missing")?;
+    let conversation = "failed-history";
+    let turn = "failed-turn";
+    let status = ExecutionStatus {
+        adapter_generated: false,
+        execution_id: "failed-execution".into(),
+        request_id: Some("failed-request".into()),
+        sequence: 1,
+        phase: AgentPhase::Terminal,
+        status: ExecutionStatusKind::Failed,
+        reason: Some("synthetic failure".into()),
+    };
+    let event_identity = EventIdentity::new("failed-history-stream", turn)?
+        .with_conversation_id(conversation)?
+        .with_message_id(turn)?
+        .with_execution_id(status.execution_id.clone())?;
+    control.runtime().chat_events().append(
+        "global",
+        Some(conversation),
+        turn,
+        ChatDriverEvent::Agent(Box::new(EventEnvelope::new(
+            &event_identity,
+            1,
+            None,
+            AgentEvent::ExecutionStatus(status.clone()),
+        )?)),
+    )?;
+    let mut message = Message::assistant("UNCONFIRMED-CANDIDATE".to_string());
+    message.execution_status = Some(status);
+    seed_rows(
+        &store,
+        conversation,
+        vec![Message::user("执行失败的用户输入".into()), message],
+    )
+    .await?;
+    let response = crate::tauri::commands::conversations::get_conversation_selected(
+        &app.app,
+        "global".into(),
+        conversation.into(),
+        None,
+        Some(control.generation()),
+        true,
+        std::future::ready(Ok(())),
+    )
+    .await?;
+    assert_eq!(response["messages"][0]["content"], "执行失败的用户输入");
+    let failed = &response["messages"][1];
+    assert_eq!(failed["execution_status"]["status"], "failed");
+    assert_eq!(failed["turn_source"]["root_turn_id"], turn);
+    assert_eq!(failed["final_answer_confirmed"], false);
+    assert_eq!(failed["presentation_unavailable"], false);
+    assert!(failed["content"].is_null());
+    assert!(failed["native_display_ref"].is_string());
+    assert!(!serde_json::to_string(&response)?.contains("UNCONFIRMED-CANDIDATE"));
+    drop((store, control));
+    app.close().await
+}
+
+#[tokio::test]
 async fn workspace_history_approves_only_its_captured_log_with_conflicting_global_coordinates()
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
@@ -1723,6 +2138,49 @@ async fn structured_user_resources_keep_small_text_cards_and_deferred_original_b
         .conversation_store()
         .context("store missing")?;
     let image = seed_resource_display(&store, "bounded-resources").await?;
+    let dialogue = history::load_selected_page(
+        &app.app,
+        "global",
+        &generation,
+        "bounded-resources",
+        None,
+        None,
+        None,
+        history::HistorySelection::Dialogue,
+    )
+    .await?;
+    assert_eq!(dialogue["messages"][0]["content"], "合成资源说明🙂");
+    assert!(dialogue["messages"][0]["native_display_ref"].is_string());
+    assert!(dialogue["messages"][0]["attachments"].is_null());
+    assert!(!serde_json::to_string(&dialogue)?.contains("opaque-file-payload"));
+
+    let long_input = "长正文🙂".repeat(9000);
+    seed_rows(
+        &store,
+        "bounded-long-input",
+        vec![Message::user(long_input.clone())],
+    )
+    .await?;
+    let dialogue = history::load_selected_page(
+        &app.app,
+        "global",
+        &generation,
+        "bounded-long-input",
+        None,
+        None,
+        None,
+        history::HistorySelection::Dialogue,
+    )
+    .await?;
+    let reference = &dialogue["messages"][0]["content_ref"];
+    assert_eq!(reference["bytes"], long_input.len().to_string());
+    assert_eq!(
+        reference["sha256"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            long_input.as_bytes()
+        ))
+    );
+
     let first = history::load_page(
         &app.app,
         "global",

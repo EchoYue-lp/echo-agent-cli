@@ -177,8 +177,8 @@ interface ChatState {
   focusHitlRequest: (identity: HitlRequestIdentity | null) => void;
   markHitlSubmitted: (identity: HitlRequestIdentity) => void;
   addChartMessage: (spec: unknown, messageId?: string | null) => void;
-  clearMessages: () => void;
-  replaceMessages: (messages: ChatMessage[]) => void;
+  clearMessages: (preserveHitl?: boolean) => void;
+  replaceMessages: (messages: ChatMessage[], preserveHitl?: boolean) => void;
   setHistoryView: (v: boolean) => void;
   /** 更新上下文窗口占用快照（由 llm_usage 事件驱动，仅 usageReported=true）。 */
   setContextWindow: (usage: ContextWindowUsage) => void;
@@ -767,8 +767,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       };
     }),
 
-  clearMessages: () =>
-    set({
+  clearMessages: (preserveHitl = false) =>
+    set((state) => ({
       messages: [],
       transcriptSaves: {},
       agentInputs: [],
@@ -778,35 +778,49 @@ export const useChatStore = create<ChatState>((set, get) => ({
       isCancelled: false,
       isThinking: false,
       isHistoryView: false,
-      pendingHitlRequests: [],
-      currentGuiHitl: null,
-      focusedHitlIdentity: null,
-      submittedHitlIdentities: [],
+      ...(preserveHitl
+        ? {}
+        : {
+            pendingHitlRequests: [],
+            currentGuiHitl: null,
+            focusedHitlIdentity: null,
+            submittedHitlIdentities: [],
+          }),
       contextWindow: null,
       contextInvalidated: false,
       usageAccumulator: { totalInput: 0, totalCached: 0 },
-      runStatus: 'idle',
+      runStatus:
+        preserveHitl && state.pendingHitlRequests[0]
+          ? waitingStatus(state.pendingHitlRequests[0])
+          : 'idle',
       activity: null,
-    }),
+    })),
 
-  replaceMessages: (messages) =>
-    set({
+  replaceMessages: (messages, preserveHitl = false) =>
+    set((state) => ({
       messages: trimToMax(messages),
       transcriptSaves: {},
       isStreaming: false,
       isCancelled: false,
       isHistoryView: true,
-      pendingHitlRequests: [],
-      currentGuiHitl: null,
-      focusedHitlIdentity: null,
-      submittedHitlIdentities: [],
+      ...(preserveHitl
+        ? {}
+        : {
+            pendingHitlRequests: [],
+            currentGuiHitl: null,
+            focusedHitlIdentity: null,
+            submittedHitlIdentities: [],
+          }),
       // 加载历史会话时清空实时上下文占用（历史视图无 live llm_usage，显示旧值会误导）。
       contextWindow: null,
       contextInvalidated: false,
       usageAccumulator: { totalInput: 0, totalCached: 0 },
-      runStatus: 'idle',
+      runStatus:
+        preserveHitl && state.pendingHitlRequests[0]
+          ? waitingStatus(state.pendingHitlRequests[0])
+          : 'idle',
       activity: null,
-    }),
+    })),
 
   setHistoryView: (v) => set({ isHistoryView: v }),
 

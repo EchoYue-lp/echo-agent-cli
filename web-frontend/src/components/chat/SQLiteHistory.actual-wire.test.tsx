@@ -179,9 +179,11 @@ afterEach(() => {
 async function loadCase(name: string) {
   const captured = original.cases[name]!;
   await act(async () =>
-    expect(await useConversationStore.getState().loadConversation(captured.conversation_id)).toBe(
-      true
-    )
+    expect(
+      await useConversationStore
+        .getState()
+        .loadConversation(captured.conversation_id, undefined, false, undefined, false)
+    ).toBe(true)
   );
   await waitFor(() =>
     expect(

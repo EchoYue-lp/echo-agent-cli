@@ -438,6 +438,7 @@ workspaces/
 
 - [文档入口](docs/README.md) — `zh` 主源、`en` 审阅翻译和迁移状态
 - [中文文档](docs/zh/README.md) — Echo 长期文档主源（迁移完成后承载全部页面）
+- [SQLite 表结构与用途](docs/zh/architecture/sqlite-tables.md)
 - [English documentation](docs/en/README.md) — reviewed English release tree
 - [文档 parity gate](scripts/check-docs-parity.mjs) — 发布前的 fail-closed 检查
 

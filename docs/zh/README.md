@@ -27,6 +27,7 @@ Task/Subagent／HITL／附件／记忆／恢复继续保留。包名、identifie
 - [个人桌面轻量执行与应用备份](adr/0072-personal-desktop-lightweight-execution.md)：当前原 Goal 的执行与恢复边界。
 - [主 Agent 与应用 DAG 退役](adr/0071-main-agent-without-app-dag.md)：普通 Todo、子会话与独立 Framework 图能力的边界。
 - [当前架构](architecture/overview.md)与 [SQLite 持久化](architecture/persistence.md)。
+- [SQLite 表结构与用途](architecture/sqlite-tables.md)。
 - [功能总览](features.md)与 [运行历史](guides/task-run-history.md)：实现、当前源码验证与人工资格分列。
 
 历史 ADR 和原失败保留各自切点；新决定取代的保证不再作为当前产品要求，文档登记不代表功能或性能完成。

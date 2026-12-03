@@ -1,4 +1,5 @@
 import { bindToolExecutionScope } from '../lib/toolExecutionScope';
+import { isSubagentSession } from '../lib/conversationIdentity';
 import { mergeResourceHistoryPage } from '../lib/resourceHistoryRead';
 import { parseNativeHistoryJson } from '../lib/nativeHistoryJson';
 import {
@@ -120,6 +121,18 @@ async function readVerifiedHistoryBody(
   return body;
 }
 
+function primeDialogueBodies(messages: readonly ChatMessage[]): void {
+  const latest = messages.at(-1);
+  const latestInput = messages.findLast(
+    (message) => message.role === 'user' && !message.internalAgent
+  );
+  const finalAnswer = messages.findLast((message) => message.finalAnswerConfirmed);
+  for (const message of new Set([latest, latestInput, finalAnswer])) {
+    if (message?.contentRef)
+      void useConversationStore.getState().loadHistoryMessageContent(message.id);
+  }
+}
+
 function primeNativeHistory(messages: readonly ChatMessage[]): void {
   const pending = messages
     .filter((message) => message.nativeHistory?.state === 'unloaded')
@@ -155,6 +168,8 @@ export interface ConversationHistoryReadState {
   workspaceId: string;
   /** Original first-page generation; a same-ID replacement must restore anew. */
   workspaceGeneration?: string;
+  dialogueOnly?: boolean;
+  viewGeneration?: number;
   /** 后端不透明快照身份；null 表示后端未提供分页边界（视为完整 transcript）。 */
   snapshotId: string | null;
   hasMore: boolean;
@@ -227,7 +242,6 @@ export interface ConversationMeta {
   id: string;
   title: string;
   lastMessage: string;
-  messageCount: number;
   createdAt: number;
   updatedAt: number;
   /** Workspace this conversation belongs to */
@@ -249,7 +263,6 @@ function conversationMeta(item: ConversationListItem, workspaceId: string): Conv
     id: item.conversation_id,
     title: item.title ?? '',
     lastMessage: '',
-    messageCount: item.message_count,
     createdAt: new Date(item.created_at).getTime(),
     updatedAt: new Date(item.updated_at).getTime(),
     workspaceId,
@@ -273,6 +286,8 @@ interface ConversationState {
   /** Whether we're loading a conversation */
   isLoading: boolean;
   loadingId: string | null;
+  /** Selected conversation whose transcript failed while current requests remain readable. */
+  failedHistoryId: string | null;
   /** 有界历史分页状态；绑定当前 workspace、会话与后端快照。 */
   history: ConversationHistoryReadState;
 
@@ -290,7 +305,8 @@ interface ConversationState {
     id: string,
     canProject?: () => boolean,
     deferProjectionUntilRestored?: boolean,
-    onProjected?: () => void
+    onProjected?: () => void,
+    dialogue?: boolean
   ) => Promise<boolean>;
   /** 保留已经显示的会话，撤销另一条尚未投影的选择；自身恢复仍保持加载。 */
   retainCurrentSelection: (id: string) => boolean;
@@ -743,6 +759,7 @@ function projectSavedHistoryPage({
   pageKey,
   snapshotId,
   workspaceGeneration,
+  dialogueOnly,
 }: {
   saved: SavedMessage[];
   workspaceId: string;
@@ -753,6 +770,7 @@ function projectSavedHistoryPage({
   pageKey: string | null;
   snapshotId: string;
   workspaceGeneration: string;
+  dialogueOnly?: boolean;
 }): ChatMessage[] {
   const chatMessages: ChatMessage[] = saved
     .filter((message) => message.role === 'user' || message.role === 'assistant')
@@ -761,6 +779,7 @@ function projectSavedHistoryPage({
         // 首屏用稳定身份（有后端 id 时），否则沿用会话 id + 索引；
         // 时间只读后端原始 created_at，不用加载时刻冒消息顺序。
         id: restoredHistoryMessageId(conversationId, idx, m, pageKey),
+        dialogueHistory: dialogueOnly,
         role: m.role as 'user' | 'assistant',
         content: m.content || '',
         internalAgent: m.internal_agent ?? false,
@@ -907,6 +926,7 @@ function firstPageHistoryState(
     conversation_id?: string;
     workspace_generation?: string;
     history?: ConversationHistoryPageMeta | null;
+    dialogue_only?: boolean;
   },
   workspaceId: string,
   conversationId: string,
@@ -921,6 +941,8 @@ function firstPageHistoryState(
     conversationId,
     workspaceId,
     workspaceGeneration: record.workspace_generation,
+    dialogueOnly: record.dialogue_only,
+    viewGeneration: loadGeneration,
     snapshotId: meta?.snapshot_id ?? null,
     // 有更多页但没有后端游标属于接口违约：不伪造可翻页状态。
     hasMore: Boolean(meta?.has_more && nextBeforeId != null),
@@ -945,6 +967,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   newConversationEpoch: 0,
   isLoading: false,
   loadingId: null,
+  failedHistoryId: null,
   history: initialHistoryReadState,
 
   init: async (workspaceId: string) => {
@@ -1013,6 +1036,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       activeId: null,
       newConversationEpoch: state.newConversationEpoch + 1,
       isLoading: false,
+      loadingId: null,
+      failedHistoryId: null,
       history: initialHistoryReadState,
     }));
   },
@@ -1119,12 +1144,16 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     if (state.activeId !== id) return false;
     if (state.loadingId === id) return true;
     // 原恢复已被其它选择打断，或此前恢复失败：沿正常 load 重试，不能把只读正文当成可发送现场。
-    if (useChatStore.getState().isHistoryView) return false;
-    if (state.loadingId !== null) {
+    if (
+      useChatStore.getState().isHistoryView &&
+      (!state.history.dialogueOnly || state.history.snapshotStale)
+    )
+      return false;
+    if (state.loadingId !== null || state.failedHistoryId !== null) {
       loadGeneration += 1;
       cancelNativeReads();
       loadingConversationId = null;
-      set({ isLoading: false, loadingId: null });
+      set({ isLoading: false, loadingId: null, failedHistoryId: null });
     }
     return true;
   },
@@ -1183,7 +1212,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       const page: ConversationHistoryPage = await conversationApi.historyPage(
         scope,
         conversationId,
-        { snapshotId: snapshotId ?? '', before, limit: HISTORY_PAGE_LIMIT }
+        {
+          snapshotId: snapshotId ?? '',
+          before,
+          limit: HISTORY_PAGE_LIMIT,
+          ...(history.dialogueOnly && { dialogue: true }),
+        }
       );
       // 迟到的旧页（切换会话/工作区/A→B→A）不得改写当前视图。
       if (!ownsRequest()) return false;
@@ -1231,9 +1265,11 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         pageKey,
         snapshotId: page.snapshot_id,
         workspaceGeneration: page.workspace_generation,
+        dialogueOnly: page.dialogue_only,
       });
       const { merged } = mergeOlderHistoryMessages(older);
-      primeNativeHistory(older);
+      if (!page.dialogue_only) primeNativeHistory(older);
+      else primeDialogueBodies(older);
       const cursorMissing = page.has_more && page.next_before_id == null;
       const currentHistory = get().history;
       set({
@@ -1297,9 +1333,10 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         current.historySnapshotId === target.historySnapshotId &&
         current.contentRef === descriptor &&
         current.content === target.content &&
-        current.assistantBlocks === target.assistantBlocks &&
-        current.executionStatus === target.executionStatus &&
-        current.finalAnswerSource === target.finalAnswerSource &&
+        (target.dialogueHistory ||
+          (current.assistantBlocks === target.assistantBlocks &&
+            current.executionStatus === target.executionStatus &&
+            current.finalAnswerSource === target.finalAnswerSource)) &&
         generation === loadGeneration &&
         get().workspaceId === workspaceId &&
         get().activeId === conversationId &&
@@ -1418,7 +1455,10 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         !current.isStreaming &&
         current.historySnapshotId === target.historySnapshotId &&
         current.nativeHistory?.displayRef === history.displayRef &&
-        current.content === observedProjection.content &&
+        (current.content === observedProjection.content ||
+          (target.dialogueHistory &&
+            current.contentRef === target.contentRef &&
+            current.contentLoadState === 'loaded')) &&
         current.assistantBlocks === observedProjection.assistantBlocks &&
         current.executionStatus === observedProjection.executionStatus &&
         current.finalAnswerConfirmed === observedProjection.finalAnswerConfirmed &&
@@ -2223,7 +2263,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     id: string,
     canProject = allowProjection,
     deferProjectionUntilRestored = canProject !== allowProjection,
-    onProjected?: () => void
+    onProjected?: () => void,
+    dialogue = true
   ) => {
     const workspaceId = get().workspaceId;
     const expectedScope = productDataScope(useWorkspaceStore.getState().current);
@@ -2233,7 +2274,11 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     loadingConversationId = id;
     // Keep the current view and its live projection until the requested record
     // has loaded successfully. A parse error must not erase the prior view.
-    set({ isLoading: true, loadingId: id });
+    set({
+      isLoading: true,
+      loadingId: id,
+      failedHistoryId: null,
+    });
 
     const ownsLoad = () =>
       generation === loadGeneration &&
@@ -2245,6 +2290,10 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       const record = await conversationApi.get(workspaceId, id, {
         limit: HISTORY_PAGE_LIMIT,
         workspaceGeneration: expectedScope.workspaceGeneration,
+        ...(dialogue &&
+          !deferProjectionUntilRestored && {
+            dialogue: true,
+          }),
       });
       if (
         record.workspace_id !== workspaceId ||
@@ -2303,7 +2352,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       if (!ownsLoad()) return false;
       // Keep the source projection until hydration and navigation admission
       // both finish; closing a fork observer must not erase the current chat.
-      useChatStore.getState().clearMessages();
+      const hitlScope = useChatStore.getState().currentGuiHitl?.scope;
+      const preserveHitl =
+        hitlScope?.conversation_id === id &&
+        hitlScope.workspace_id === expectedScope.workspaceId &&
+        hitlScope.workspace_generation === expectedScope.workspaceGeneration;
+      useChatStore.getState().clearMessages(preserveHitl);
       useTaskRuntimeStore.getState().reset();
       useToolExecutionStore.getState().clear();
       useSubagentRunStore.getState().clear();
@@ -2344,22 +2398,29 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         pageKey: null,
         snapshotId: record.history?.snapshot_id ?? '',
         workspaceGeneration: record.workspace_generation,
+        dialogueOnly: record.dialogue_only,
       });
 
       const chatStore = useChatStore.getState();
-      chatStore.replaceMessages(chatMessages);
+      chatStore.replaceMessages(chatMessages, preserveHitl);
       chatStore.setHistoryView(!restoreReady);
 
       set((state) => ({
         activeId: id,
-        isLoading: !deferProjectionUntilRestored,
-        loadingId: deferProjectionUntilRestored ? null : id,
+        isLoading: !deferProjectionUntilRestored && !record.dialogue_only,
+        loadingId: deferProjectionUntilRestored || record.dialogue_only ? null : id,
         // 首页边界只由后端元数据决定；恢复阶段与正文呈现分开记录。
         history: firstPageHistoryState(
           record,
           workspaceId,
           id,
-          deferProjectionUntilRestored ? (restoreReady ? 'ready' : 'failed') : 'restoring',
+          record.dialogue_only
+            ? 'idle'
+            : deferProjectionUntilRestored
+              ? restoreReady
+                ? 'ready'
+                : 'failed'
+              : 'restoring',
           restoreError,
           useChatStore.getState().messages.at(0)?.id ?? null
         ),
@@ -2369,12 +2430,13 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       }));
       // 来源已经接纳时通知导航；原restore的耗时不能继续挡住工作台→聊天切换。
       try {
-        primeNativeHistory(chatMessages);
+        if (!record.dialogue_only) primeNativeHistory(chatMessages);
+        else primeDialogueBodies(chatMessages);
         onProjected?.();
       } catch (error) {
         console.warn('历史投影导航观察失败', error);
       }
-      if (!deferProjectionUntilRestored) {
+      if (!deferProjectionUntilRestored && !record.dialogue_only) {
         const restored = await restoreContext();
         restoreReady = restored.ready;
         restoreError = restored.error;
@@ -2400,7 +2462,11 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       console.error('Failed to load conversation:', e);
       if (ownsLoad()) {
         loadingConversationId = null;
-        set({ isLoading: false, loadingId: null });
+        set({
+          isLoading: false,
+          loadingId: null,
+          failedHistoryId: deferProjectionUntilRestored ? null : id,
+        });
         useToastStore.getState().addToast('error', '无法加载会话或工具历史；原始记录保留，请重试');
       }
       return false;
@@ -2694,7 +2760,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       ),
     }));
     if (get().activeId === conversationId) {
-      await get().loadConversation(conversationId);
+      await get().loadConversation(conversationId, allowProjection, false, undefined, false);
     }
   },
 
@@ -2703,7 +2769,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     const receipt = await conversationApi.retrySide(workspaceId, conversationId);
     if (get().workspaceId !== workspaceId) return;
     await get().init(workspaceId);
-    await get().loadConversation(conversationId);
+    await get().loadConversation(conversationId, allowProjection, false, undefined, false);
     projectSideInitialPrompt(
       conversationId,
       receipt.first_turn?.message_key ?? `side-start:${receipt.creation.entry.group_id}`,
@@ -2761,11 +2827,15 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     );
     const removesConversation = (conversationId: string | null) =>
       conversationId === id || (conversationId != null && initialChildIds.has(conversationId));
-    if (removesConversation(get().activeId) || removesConversation(loadingConversationId)) {
+    if (
+      removesConversation(get().activeId) ||
+      removesConversation(loadingConversationId) ||
+      removesConversation(get().failedHistoryId)
+    ) {
       loadGeneration += 1;
       cancelNativeReads();
       loadingConversationId = null;
-      set({ isLoading: false, loadingId: null });
+      set({ isLoading: false, loadingId: null, failedHistoryId: null });
     }
     const generation = loadGeneration;
     const ownsProjection = () =>
@@ -2861,6 +2931,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       activeId: null,
       newConversationEpoch: state.newConversationEpoch + 1,
       isLoading: false,
+      loadingId: null,
+      failedHistoryId: null,
       history: initialHistoryReadState,
     }));
 
@@ -2879,7 +2951,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     const generation = loadGeneration;
     const { workspaceId, activeId, newConversationEpoch } = get();
     loadingConversationId = null;
-    set({ isLoading: false, loadingId: null });
+    set({ isLoading: false, loadingId: null, failedHistoryId: null });
     try {
       if (activeId) await sessionApi.reset(workspaceId, activeId);
     } catch (e) {
@@ -2910,12 +2982,27 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   },
 }));
 
+export function selectedHitlConversation(
+  state: Pick<ConversationState, 'activeId' | 'isLoading' | 'loadingId' | 'failedHistoryId'>
+): string | null {
+  return (state.isLoading ? state.loadingId : state.failedHistoryId) ?? state.activeId;
+}
+
 /** Presentation details may remain deferred; only the original context restore grants send readiness. */
 export function conversationCanSend(
-  state: Pick<ConversationState, 'activeId' | 'workspaceId' | 'history' | 'isLoading'>,
+  state: Pick<
+    ConversationState,
+    'activeId' | 'workspaceId' | 'history' | 'isLoading' | 'failedHistoryId'
+  >,
   scope: ProductDataScope
 ): boolean {
-  if (state.isLoading || state.workspaceId !== scope.workspaceId) return false;
+  if (
+    state.isLoading ||
+    state.failedHistoryId ||
+    (state.activeId && isSubagentSession(state.activeId)) ||
+    state.workspaceId !== scope.workspaceId
+  )
+    return false;
   const history = state.history;
   if (
     !state.activeId ||
@@ -2929,6 +3016,74 @@ export function conversationCanSend(
     (history.workspaceGeneration === undefined ||
       history.workspaceGeneration === scope.workspaceGeneration)
   );
+}
+
+export function conversationCanSubmit(
+  state: Parameters<typeof conversationCanSend>[0],
+  scope: ProductDataScope
+): boolean {
+  return (
+    conversationCanSend(state, scope) ||
+    (Boolean(state.activeId) &&
+      !isSubagentSession(state.activeId ?? '') &&
+      !state.isLoading &&
+      !state.failedHistoryId &&
+      state.workspaceId === scope.workspaceId &&
+      state.history.workspaceId === scope.workspaceId &&
+      state.history.workspaceGeneration === scope.workspaceGeneration &&
+      state.history.conversationId === state.activeId &&
+      state.history.dialogueOnly === true &&
+      !state.history.snapshotStale)
+  );
+}
+
+let dialogueRestore: { generation: number; promise: Promise<boolean> } | undefined;
+
+export async function ensureConversationReady(scope: ProductDataScope): Promise<boolean> {
+  const state = useConversationStore.getState();
+  if (conversationCanSend(state, scope)) return true;
+  if (!conversationCanSubmit(state, scope)) return false;
+  const id = state.activeId;
+  const snapshot = state.history.snapshotId;
+  if (!id || !snapshot) return false;
+  const generation = loadGeneration;
+  if (dialogueRestore?.generation === generation) return dialogueRestore.promise;
+  const owns = () =>
+    generation === loadGeneration &&
+    useConversationStore.getState().activeId === id &&
+    useConversationStore.getState().history.snapshotId === snapshot &&
+    sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current));
+  const status = (restore: ConversationRestorePhase, restoreError: string | null) => {
+    useConversationStore.setState((current) => ({
+      history: { ...current.history, restore, restoreError },
+    }));
+  };
+  status('restoring', null);
+  const promise = (async () => {
+    try {
+      const reply = await conversationApi.restore(scope, id, snapshot);
+      if (!owns()) return false;
+      if (
+        reply.success !== true ||
+        reply.workspace_id !== scope.workspaceId ||
+        reply.workspace_generation !== scope.workspaceGeneration ||
+        reply.conversation_id !== id ||
+        reply.snapshot_id !== snapshot ||
+        !['ready', 'active'].includes(reply.readiness)
+      )
+        throw new Error('上下文恢复回执不属于已显示的历史快照');
+      status('ready', null);
+      useChatStore.getState().setHistoryView(false);
+      return true;
+    } catch (error) {
+      if (owns()) status('failed', errorMessage(error));
+      return false;
+    } finally {
+      if (dialogueRestore?.generation === generation) dialogueRestore = undefined;
+    }
+  })();
+  dialogueRestore = { generation, promise };
+  return promise;
 }
 
 /** 复用既有加载/新会话epoch，为异步只读呈现补件保留原view身份。 */

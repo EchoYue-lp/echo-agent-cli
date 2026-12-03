@@ -303,6 +303,7 @@ pub(super) fn content_reference(
     )
 }
 
+#[cfg(test)]
 pub(super) async fn load_page(
     state: &echo_agent_app_core::api::AppState,
     workspace_id: &str,
@@ -312,6 +313,29 @@ pub(super) async fn load_page(
     before: Option<String>,
     limit: Option<usize>,
 ) -> Result<serde_json::Value, IpcError> {
+    load_selected_page(
+        state,
+        workspace_id,
+        generation,
+        conversation_id,
+        snapshot_id,
+        before,
+        limit,
+        HistorySelection::Full,
+    )
+    .await
+}
+
+pub(super) async fn load_selected_page(
+    state: &echo_agent_app_core::api::AppState,
+    workspace_id: &str,
+    generation: &str,
+    conversation_id: &str,
+    snapshot_id: Option<String>,
+    before: Option<String>,
+    limit: Option<usize>,
+    selection: HistorySelection,
+) -> Result<serde_json::Value, IpcError> {
     let read = read_page(
         state,
         workspace_id,
@@ -320,9 +344,10 @@ pub(super) async fn load_page(
         snapshot_id,
         before,
         limit,
+        selection,
     )
     .await?;
-    project_page(state, workspace_id, generation, conversation_id, read).await
+    project_page(state, workspace_id, generation, conversation_id, read, Ok).await
 }
 
 /// 只携带本次有限读取的结果、原冻结身份和原control；不持有数据库事务。
@@ -333,6 +358,24 @@ pub(super) struct HistoryPageRead {
     snapshot_id: String,
     page_before: Option<String>,
     page_limit: usize,
+    selection: HistorySelection,
+    side: Option<echo_agent_app_core::api::side_conversation::SideConversationEntry>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HistorySelection {
+    Full,
+    Dialogue,
+    Message(i64),
+}
+
+pub(super) fn sqlite_history(
+    store: &dyn echo_agent::memory::ConversationStore,
+) -> Result<&echo_agent::memory::SqliteConversationStore, IpcError> {
+    store
+        .transaction_participant()
+        .and_then(|adapter| adapter.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
+        .ok_or_else(|| IpcError::Internal("历史读取需要原 SQLite 会话库".into()))
 }
 
 pub(super) async fn read_page(
@@ -343,6 +386,7 @@ pub(super) async fn read_page(
     snapshot_id: Option<String>,
     before: Option<String>,
     limit: Option<usize>,
+    selection: HistorySelection,
 ) -> Result<HistoryPageRead, IpcError> {
     let control = state
         .workspace_control_for_generation(workspace_id, generation)
@@ -368,20 +412,42 @@ pub(super) async fn read_page(
     }
     let context = read_context()?;
     let page_limit = page_limit(limit)?;
+    let page_limit = match selection {
+        HistorySelection::Dialogue => page_limit.min(40),
+        _ => page_limit,
+    };
     let page_before = before.clone();
-    let page = store
-        .get_history_page(
-            context,
-            echo_agent::memory::StoreHistoryPageRequest {
-                conversation_id: conversation_id.into(),
-                snapshot: scoped.as_ref().map(|value| value.store_snapshot.clone()),
-                before,
-                limit: page_limit,
-                byte_budget: RESPONSE_BYTE_BUDGET / 2,
-            },
+    let request = echo_agent::memory::StoreHistoryPageRequest {
+        conversation_id: conversation_id.into(),
+        snapshot: scoped.as_ref().map(|value| value.store_snapshot.clone()),
+        before,
+        limit: page_limit,
+        byte_budget: RESPONSE_BYTE_BUDGET / 2,
+    };
+    let side = if matches!(selection, HistorySelection::Dialogue) {
+        echo_agent_app_core::api::side_conversation::SideConversationService::new(
+            std::sync::Arc::clone(&state.agent_router),
         )
+        .relation_for_child(std::sync::Arc::clone(&store), workspace_id, conversation_id)
         .await
-        .map_err(|error| IpcError::Validation(error.to_string()))?;
+        .map_err(|error| IpcError::Internal(error.to_string()))?
+    } else {
+        None
+    };
+    let page = match selection {
+        HistorySelection::Full => store.get_history_page(context, request).await,
+        HistorySelection::Dialogue => {
+            sqlite_history(store.as_ref())?
+                .dialogue_history_page(context, request, side.is_some())
+                .await
+        }
+        HistorySelection::Message(id) => {
+            sqlite_history(store.as_ref())?
+                .history_message(context, request, id)
+                .await
+        }
+    }
+    .map_err(|error| IpcError::Validation(error.to_string()))?;
     if page.snapshot.conversation_id != conversation_id
         || page.has_more != page.next_before_id.is_some()
         || scoped
@@ -408,6 +474,8 @@ pub(super) async fn read_page(
         snapshot_id,
         page_before,
         page_limit,
+        selection,
+        side,
     })
 }
 
@@ -416,8 +484,553 @@ pub(super) async fn project_page(
     workspace_id: &str,
     generation: &str,
     conversation_id: &str,
-    read: HistoryPageRead,
+    mut read: HistoryPageRead,
+    response_for_page: impl Fn(serde_json::Value) -> Result<serde_json::Value, IpcError>,
 ) -> Result<serde_json::Value, IpcError> {
+    loop {
+        let message_count = read.page.messages.len();
+        let selection = read.selection;
+        let retry_snapshot = read.snapshot_id.clone();
+        let retry_before = read.page_before.clone();
+        let (page, is_side) = if matches!(selection, HistorySelection::Dialogue) {
+            render_dialogue_page(state, workspace_id, generation, conversation_id, read).await?
+        } else {
+            render_page(state, workspace_id, generation, conversation_id, read).await?
+        };
+        let response = response_for_page(page)?;
+        if within_response_budget(&response)? {
+            if is_side {
+                state
+                    .mark_side_conversation_viewed(workspace_id, conversation_id)
+                    .await
+                    .map_err(IpcError::Internal)?;
+            }
+            return Ok(response);
+        }
+        if message_count <= 1 {
+            return Err(response_budget_error());
+        }
+
+        // Native references and tool summaries expand after the Store's byte budget.
+        // Read a smaller suffix from the original boundary so the Store issues the next cursor.
+        read = read_page(
+            state,
+            workspace_id,
+            generation,
+            conversation_id,
+            Some(retry_snapshot),
+            retry_before,
+            Some(message_count / 2),
+            selection,
+        )
+        .await?;
+    }
+}
+
+pub(super) async fn load_subagent_history(
+    state: &echo_agent_app_core::api::AppState,
+    workspace: &str,
+    generation: &str,
+    conversation: &str,
+    snapshot_id: &str,
+    cursor: Option<String>,
+) -> Result<serde_json::Value, IpcError> {
+    use echo_agent_app_core::api::chat_event_log as chat;
+    let scoped: ScopedSnapshot = decode_token(snapshot_id)?;
+    scoped.validate_scope(workspace, generation, conversation)?;
+    let control = state
+        .workspace_control_for_generation(workspace, generation)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    let store = control
+        .runtime()
+        .conversation_store()
+        .ok_or_else(|| IpcError::Internal("Conversation store not available".into()))?;
+    let context = read_context()?;
+    let snapshot = store
+        .validate_history_snapshot(context, conversation, &scoped.store_snapshot)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    let page = chat::read_subagent_history_page(
+        &control.runtime().chat_events(),
+        context,
+        chat::NativeHistoryManifestScope {
+            workspace_id: workspace.into(),
+            workspace_generation: generation.into(),
+            store_snapshot: snapshot,
+        },
+        cursor,
+    )
+    .await
+    .map_err(|error| IpcError::Validation(error.to_string()))?;
+    store
+        .validate_history_snapshot(context, conversation, &scoped.store_snapshot)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    state
+        .workspace_control_for_generation(workspace, generation)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    if state.tasks.cancel_token.is_cancelled() {
+        return Err(IpcError::Validation("子智能体历史读取已取消".into()));
+    }
+    let mut response = serde_json::json!({
+        "workspace_id":workspace, "workspace_generation":generation,
+        "conversation_id":conversation, "snapshot_id":snapshot_id,
+        "records":page.records, "next_cursor":page.next_cursor, "incomplete":page.incomplete,
+    });
+    native::message_integer_coordinates(&mut response["records"]);
+    ensure_response_budget(&response)?;
+    Ok(response)
+}
+
+async fn render_dialogue_page(
+    state: &echo_agent_app_core::api::AppState,
+    workspace: &str,
+    generation: &str,
+    conversation: &str,
+    read: HistoryPageRead,
+) -> Result<(serde_json::Value, bool), IpcError> {
+    use echo_agent::memory::{
+        StoreHistoryField, StoreHistoryMetadataNodesRequest, StoreHistoryMetadataSelector,
+    };
+    use echo_agent_app_core::api::chat_event_log as chat;
+    use serde_json::json;
+
+    let HistoryPageRead {
+        control,
+        context,
+        page,
+        snapshot_id,
+        side,
+        ..
+    } = read;
+    let store = control
+        .runtime()
+        .conversation_store()
+        .ok_or_else(|| IpcError::Internal("Conversation store not available".into()))?;
+    let log = control.runtime().chat_events();
+    let cancel = &state.tasks.cancel_token;
+    let scope = chat::NativeHistoryManifestScope {
+        workspace_id: workspace.into(),
+        workspace_generation: generation.into(),
+        store_snapshot: page.snapshot.clone(),
+    };
+    let ids = page
+        .messages
+        .iter()
+        .filter_map(|row| row.id)
+        .collect::<Vec<_>>();
+    let internal = state
+        .internal_message_ids_for_history_page(
+            workspace,
+            conversation,
+            page.snapshot.conversation_epoch,
+            &ids,
+        )
+        .await
+        .map_err(IpcError::Internal)?;
+    let mut assistant_page = page.clone();
+    assistant_page
+        .messages
+        .retain(|row| row.role == "assistant");
+    let selected = chat::read_native_history_manifest_selectors(
+        store.as_ref(),
+        context,
+        &scope,
+        &assistant_page,
+        RESPONSE_BYTE_BUDGET / 2,
+        cancel,
+    )
+    .await;
+    let selected = match selected {
+        Ok(selected) => selected.selectors,
+        Err(_) => {
+            let mut verified = Vec::new();
+            for row in std::mem::take(&mut assistant_page.messages) {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                assistant_page.messages.push(row);
+                if let Ok(selected) = chat::read_native_history_manifest_selectors(
+                    store.as_ref(),
+                    context,
+                    &scope,
+                    &assistant_page,
+                    RESPONSE_BYTE_BUDGET / 2,
+                    cancel,
+                )
+                .await
+                {
+                    verified.extend(selected.selectors);
+                }
+                assistant_page.messages.clear();
+            }
+            verified
+        }
+    };
+    let mut selectors = selected
+        .into_iter()
+        .map(|selector| (selector.message_id.clone(), selector))
+        .collect::<std::collections::HashMap<_, _>>();
+
+    let inputs = page
+        .messages
+        .iter()
+        .filter(|row| {
+            row.role == "user"
+                || (row.role == "assistant"
+                    && row.id.is_some_and(|id| {
+                        page.message_info.get(&id.to_string()).is_some_and(|info| {
+                            matches!(info.execution_coordinates, StoreHistoryField::Absent)
+                        })
+                    }))
+        })
+        .filter_map(|row| {
+            let id = row.id?.to_string();
+            page.message_info.get(&id).filter(|info| {
+                !info.metadata_complete
+                    && info
+                        .metadata_extensions
+                        .as_ref()
+                        .is_some_and(|root| root.child_count != "0")
+            })?;
+            let needs_part_text =
+                row.role == "user" && row.content.is_none() && !page.content_refs.contains_key(&id);
+            Some((id, needs_part_text))
+        })
+        .collect::<Vec<_>>();
+    let mut input_nodes = std::collections::HashMap::new();
+    for batch in inputs.chunks(20) {
+        let selectors = batch
+            .iter()
+            .flat_map(|(id, needs_part_text)| {
+                [
+                    Some("/eko_visibility"),
+                    Some("/display_content"),
+                    needs_part_text.then_some("/content/0/text"),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|path| StoreHistoryMetadataSelector {
+                    message_id: id.clone(),
+                    path: path.into(),
+                })
+            })
+            .collect();
+        if let Ok(response) = store
+            .get_history_metadata_nodes(
+                context,
+                StoreHistoryMetadataNodesRequest {
+                    conversation_id: conversation.into(),
+                    snapshot: page.snapshot.snapshot_id.clone(),
+                    selectors,
+                    byte_budget: RESPONSE_BYTE_BUDGET / 2,
+                },
+            )
+            .await
+        {
+            for row in response.items {
+                input_nodes
+                    .entry(row.message_id)
+                    .or_insert_with(std::collections::HashMap::new)
+                    .insert(row.path, row.node.and_then(|node| node.value));
+            }
+        }
+    }
+
+    let mut messages = Vec::new();
+    for row in page.messages {
+        let id = row
+            .id
+            .ok_or_else(|| IpcError::Internal("历史消息缺少身份".into()))?;
+        let key = id.to_string();
+        let info = page
+            .message_info
+            .get(&key)
+            .ok_or_else(|| IpcError::Internal("历史消息缺少来源头".into()))?;
+        if !info.native {
+            if side.is_none() && internal.contains(&id) {
+                continue;
+            }
+            let attachments = row
+                .attachments_json
+                .as_deref()
+                .and_then(AttachmentsPayload::parse);
+            let mut value = json!({
+                "role":row.role, "history_message_id":key, "created_at":row.created_at,
+                "content":row.content, "final_answer_confirmed":false,
+                "message_id":attachments.as_ref().and_then(|v| v.message_id.as_ref()),
+                "attachments":attachments.as_ref().map(|v| &v.attachments),
+            });
+            if let Some(reference) = page.content_refs.get(&key) {
+                value["content_ref"] = content_reference(&snapshot_id, "content", reference)?;
+            }
+            if let Some(reference) = page
+                .deferred_fields
+                .get(&key)
+                .and_then(|fields| fields.get("attachments_json"))
+            {
+                value["deferred_fields"]["attachments_json"] =
+                    content_reference(&snapshot_id, "attachments_json", reference)?;
+            }
+            messages.push(value);
+            continue;
+        }
+        if row.role == "user" {
+            if !info.metadata_complete {
+                if side.is_none() && internal.contains(&id) {
+                    continue;
+                }
+                let mut value = json!({
+                    "role":"user", "history_message_id":key, "created_at":row.created_at,
+                    "content":null, "metadata_complete":false,
+                    "internal_agent":internal.contains(&id),
+                });
+                {
+                    let nodes = input_nodes.remove(&key);
+                    let visibility = nodes
+                        .as_ref()
+                        .and_then(|nodes| nodes.get("/eko_visibility"));
+                    if side.is_none() && visibility.is_some_and(|field| field.is_some()) {
+                        continue;
+                    }
+                    let display = nodes.as_ref().and_then(|nodes| {
+                        nodes
+                            .get("/display_content")
+                            .and_then(Option::as_ref)
+                            .or_else(|| nodes.get("/content/0/text").and_then(Option::as_ref))
+                    });
+                    match display {
+                        Some(StoreHistoryField::Loaded { value: text, .. }) if text.is_string() => {
+                            value["content"] = text.clone();
+                        }
+                        Some(StoreHistoryField::Deferred { reference }) => {
+                            value["content_ref"] =
+                                content_reference(&snapshot_id, "metadata_text", reference)?;
+                        }
+                        _ if side.is_some()
+                            || visibility.is_some()
+                            || info
+                                .metadata_extensions
+                                .as_ref()
+                                .is_some_and(|root| root.child_count == "0") =>
+                        {
+                            value["content"] = json!(row.content);
+                            if let Some(reference) = page.content_refs.get(&key) {
+                                value["content_ref"] =
+                                    content_reference(&snapshot_id, "content", reference)?;
+                            }
+                        }
+                        _ => value["presentation_unavailable"] = true.into(),
+                    }
+                    value["native_message_info"] = native::message_info(&snapshot_id, &key, info)?;
+                    value["native_display_ref"] = encode_token(&display::NativeDisplayRef {
+                        snapshot_id: snapshot_id.clone(),
+                        history_message_id: key,
+                        page_before: None,
+                        page_limit: 1,
+                        dialogue: true,
+                    })?
+                    .into();
+                }
+                messages.push(value);
+                continue;
+            }
+            let input = super::project_stored_message(row)?;
+            if side.is_none()
+                && (internal.contains(&id) || input.internal_agent)
+                && input.agent_input.is_none()
+            {
+                continue;
+            }
+            let mut value = json!({
+                "role":"user", "history_message_id":key, "message_id":input.message_id,
+                "created_at":input.created_at, "agent_input":input.agent_input,
+                "attachments":input.attachments, "content":input.content,
+            });
+            if let Some(reference) = page.content_refs.get(&key) {
+                value["content_ref"] = content_reference(&snapshot_id, "content", reference)?;
+            }
+            if let Some(branch) = &side
+                && page.message_info.get(&key).is_some_and(|info| {
+                    u64::try_from(branch.snapshot_message_count).ok()
+                        == Some(info.canonical_ordinal)
+                })
+            {
+                value["message_id"] = format!("side-start:{}", branch.group_id).into();
+            }
+            messages.push(value);
+            continue;
+        }
+        if side.is_none()
+            && (internal.contains(&id)
+                || echo_agent_app_core::api::side_conversation::is_internal_agent_message(
+                    row.attachments_json.as_deref(),
+                ))
+        {
+            continue;
+        }
+        if matches!(info.execution_coordinates, StoreHistoryField::Absent) {
+            // Plain display rows carry no native final-answer authority.
+            let nodes = input_nodes.remove(&key);
+            let visibility_read = nodes
+                .as_ref()
+                .and_then(|nodes| nodes.get("/eko_visibility"));
+            if side.is_none() && visibility_read.is_some_and(|field| field.is_some()) {
+                continue;
+            }
+            let mut reference = page
+                .content_refs
+                .get(&key)
+                .map(|reference| ("content", reference));
+            let mut content = row.content.clone();
+            if let Some(attachments) = row
+                .attachments_json
+                .as_deref()
+                .and_then(AttachmentsPayload::parse)
+                && let Some(display) = attachments.display_content
+            {
+                content = Some(display);
+                reference = None;
+            }
+            if let Some(display) = nodes
+                .as_ref()
+                .and_then(|nodes| nodes.get("/display_content"))
+                .and_then(Option::as_ref)
+            {
+                match display {
+                    StoreHistoryField::Loaded { value, .. } if value.is_string() => {
+                        content = value.as_str().map(str::to_owned);
+                        reference = None;
+                    }
+                    StoreHistoryField::Deferred { reference: field } => {
+                        content = None;
+                        reference = Some(("metadata_text", field));
+                    }
+                    _ => {}
+                }
+            }
+            let visibility_missing = side.is_none()
+                && info.native
+                && !info.metadata_complete
+                && info
+                    .metadata_extensions
+                    .as_ref()
+                    .is_some_and(|root| root.child_count != "0")
+                && visibility_read.is_none();
+            let mut value = json!({
+                "role":"assistant", "history_message_id":key, "created_at":row.created_at,
+                "content":content, "final_answer_confirmed":false,
+            });
+            if visibility_missing {
+                value["content"] = serde_json::Value::Null;
+                value["presentation_unavailable"] = true.into();
+            } else if let Some((field, reference)) = reference
+                && content.is_none()
+            {
+                value["content_ref"] = content_reference(&snapshot_id, field, reference)?;
+            }
+            messages.push(value);
+            continue;
+        }
+        let approval = if let Some(selector) = selectors.remove(&key) {
+            // Only the original verified publication can authorize a final answer.
+            let selection = chat::NativeApprovedPartSelection {
+                scope: scope.clone(),
+                selector,
+                approved: None,
+            };
+            chat::approve_native_history_display_page(
+                &log,
+                store.as_ref(),
+                context,
+                &selection,
+                cancel,
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+        let execution_status = match &info.execution_status {
+            echo_agent::memory::StoreHistoryField::Loaded { value, .. } => Some(value),
+            _ => None,
+        };
+        let final_confirmed = approval
+            .as_ref()
+            .is_some_and(|value| value.final_answer_confirmed);
+        let turn_source = approval
+            .as_ref()
+            .and_then(|value| value.turn_source.as_ref());
+        let mut value = json!({
+            "role":"assistant", "history_message_id":key, "created_at":row.created_at,
+            "content":null, "turn_source":turn_source, "execution_status":execution_status,
+            "final_answer_confirmed":final_confirmed,
+            "final_answer_source":approval.as_ref().and_then(|value| value.final_answer_source.as_ref()),
+            "presentation_unavailable":!final_confirmed && (turn_source.is_none() || execution_status.is_none()),
+            "native_message_info": {"native":true,"canonical_ordinal":info.canonical_ordinal.to_string()},
+        });
+        if turn_source.is_some() {
+            value["native_display_ref"] = encode_token(&display::NativeDisplayRef {
+                snapshot_id: snapshot_id.clone(),
+                history_message_id: key.clone(),
+                page_before: None,
+                page_limit: 1,
+                dialogue: true,
+            })?
+            .into();
+        }
+        if let Some(reference) = approval
+            .as_ref()
+            .filter(|_| final_confirmed)
+            .and_then(|value| value.approved_content.as_ref())
+        {
+            let inline = row.content.as_ref().filter(|text| {
+                use sha2::Digest;
+                reference.bytes == u64::try_from(text.len()).ok()
+                    && reference.sha256.as_deref()
+                        == Some(hex::encode(sha2::Sha256::digest(text.as_bytes())).as_str())
+            });
+            if let Some(text) = inline {
+                value["content"] = text.as_str().into();
+            } else {
+                value["content_ref"] = content_reference(&snapshot_id, "content", reference)?;
+            }
+        }
+        native::message_integer_coordinates(&mut value);
+        messages.push(value);
+    }
+    store
+        .validate_history_snapshot(context, conversation, &page.snapshot.snapshot_id)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    state
+        .workspace_control_for_generation(workspace, generation)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    if cancel.is_cancelled() {
+        return Err(IpcError::Validation("会话历史读取已取消".into()));
+    }
+    Ok((
+        json!({
+            "dialogue_only":true, "workspace_id":workspace, "workspace_generation":generation,
+            "conversation_id":conversation, "database_id":page.snapshot.database_id, "snapshot_id":snapshot_id,
+            "frozen_message_count":page.snapshot.frozen_message_count, "messages":messages,
+            "has_more":page.has_more, "next_before_id":page.next_before_id, "tool_summaries":[],
+            "presentation_complete":false, "pending_detail_count":0,
+        }),
+        side.is_some(),
+    ))
+}
+
+async fn render_page(
+    state: &echo_agent_app_core::api::AppState,
+    workspace_id: &str,
+    generation: &str,
+    conversation_id: &str,
+    read: HistoryPageRead,
+) -> Result<(serde_json::Value, bool), IpcError> {
     let HistoryPageRead {
         control,
         context,
@@ -425,6 +1038,7 @@ pub(super) async fn project_page(
         snapshot_id,
         page_before,
         page_limit,
+        ..
     } = read;
     let store = control
         .runtime()
@@ -541,10 +1155,6 @@ pub(super) async fn project_page(
                 message.message_id = Some(format!("side-start:{}", side.group_id));
             }
         }
-        state
-            .mark_side_conversation_viewed(workspace_id, conversation_id)
-            .await
-            .map_err(IpcError::Internal)?;
     }
     if complete_ids.len() != projected.len() {
         return Err(IpcError::Internal("历史页投影与消息身份不一致".into()));
@@ -608,6 +1218,7 @@ pub(super) async fn project_page(
                     history_message_id: id.clone(),
                     page_before: page_before.clone(),
                     page_limit,
+                    dialogue: false,
                 })?
                 .into(),
             );
@@ -711,8 +1322,7 @@ pub(super) async fn project_page(
         "database_id":page.snapshot.database_id,"snapshot_id":snapshot_id,"frozen_message_count":page.snapshot.frozen_message_count,"messages":messages,"has_more":page.has_more,"next_before_id":page.next_before_id,
         "presentation_complete":pending == 0,"pending_detail_count":pending,"tool_summaries":tools.summaries,
     });
-    ensure_response_budget(&response)?;
-    Ok(response)
+    Ok((response, side.is_some()))
 }
 
 pub(super) fn content_ref_allowed(
@@ -883,13 +1493,19 @@ pub(super) fn page_limit(limit: Option<usize>) -> Result<usize, IpcError> {
 }
 
 pub(super) fn ensure_response_budget(value: &impl serde::Serialize) -> Result<(), IpcError> {
-    let bytes = serde_json::to_vec(value).map_err(|error| IpcError::Internal(error.to_string()))?;
-    if bytes.len() > RESPONSE_BYTE_BUDGET {
-        return Err(IpcError::Validation(
-            "历史响应超过512KiB预算，需要按引用读取正文或详情".into(),
-        ));
+    if !within_response_budget(value)? {
+        return Err(response_budget_error());
     }
     Ok(())
+}
+
+fn within_response_budget(value: &impl serde::Serialize) -> Result<bool, IpcError> {
+    let bytes = serde_json::to_vec(value).map_err(|error| IpcError::Internal(error.to_string()))?;
+    Ok(bytes.len() <= RESPONSE_BYTE_BUDGET)
+}
+
+fn response_budget_error() -> IpcError {
+    IpcError::Validation("历史响应超过512KiB预算，需要按引用读取正文或详情".into())
 }
 
 /// 调用者先在原 managed-replacement 准入内验证 snapshot，再传入过滤后的完整

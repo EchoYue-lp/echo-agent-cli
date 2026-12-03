@@ -17,11 +17,18 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, ensure};
 use echo_agent::sqlite::{CODEC_MESSAGE_CONTENT, load_message, rusqlite::Connection};
 use echo_agent::tools::artifact::ToolOutputArtifactRef;
+use echo_agent::utils::fs::{
+    ExistingRegularFileGuard, open_existing_directory_guard, open_existing_regular_guard,
+    read_existing, read_existing_matching, verify_existing_directory,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const SCHEMA_VERSION: u32 = 1;
+const LEGACY_SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 const MANIFEST_PATH: &str = "application-backup/manifest.json";
+const HOT_MEMORY_FILE: &str = "MEMORY.md";
+const LEARNED_RULES_FILE: &str = "learned-rules.md";
 const FILE_CHUNK_BYTES: usize = 64 * 1024;
 const MANAGED_ARTIFACT_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -157,6 +164,7 @@ pub struct RestoredExternalDependency {
 pub struct ApplicationBackupRestore {
     pub data_root: PathBuf,
     pub external_dependencies: Vec<RestoredExternalDependency>,
+    pub memory_files: Option<BackupMemoryFiles>,
 }
 
 fn local_dependency_status(path: &Path, directory: bool) -> ExternalDependencyStatus {
@@ -204,12 +212,48 @@ impl ExternalDependency {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BackupMemoryFile {
+    Absent,
+    Present { bytes: u64, sha256: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupMemoryFiles {
+    pub memory: BackupMemoryFile,
+    pub learned_rules: BackupMemoryFile,
+}
+
+impl BackupMemoryFiles {
+    fn entries(&self) -> [(&'static str, &BackupMemoryFile); 2] {
+        [
+            (HOT_MEMORY_FILE, &self.memory),
+            (LEARNED_RULES_FILE, &self.learned_rules),
+        ]
+    }
+}
+
+fn deserialize_memory_files<'de, D>(deserializer: D) -> Result<Option<BackupMemoryFiles>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    BackupMemoryFiles::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApplicationBackupScope {
     pub scope_id: String,
     pub database: BackupDatabase,
     pub managed_files: Vec<ManagedFile>,
     pub external_dependencies: Vec<ExternalDependency>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_memory_files",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub memory_files: Option<BackupMemoryFiles>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +407,131 @@ fn verified_path(
     Ok(canonical_path)
 }
 
+/// Keep the original file open while the database snapshot is made. Desktop
+/// writers cooperate with the snapshot guards and editors can replace the file.
+struct CapturedMemoryFile {
+    identity: ExistingRegularFileGuard,
+    bytes: Vec<u8>,
+    modified: SystemTime,
+}
+
+fn capture_memory_file(path: &Path) -> anyhow::Result<Option<CapturedMemoryFile>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.is_file(),
+        "memory source must be a regular file: {}",
+        path.display()
+    );
+    let identity = open_existing_regular_guard(path)?;
+    let bytes = read_existing_matching(path, &identity)?;
+    std::str::from_utf8(&bytes)
+        .with_context(|| format!("memory source is not UTF-8: {}", path.display()))?;
+    Ok(Some(CapturedMemoryFile {
+        identity,
+        bytes,
+        modified: metadata.modified()?,
+    }))
+}
+
+fn capture_memory_snapshot<T>(
+    source_root: &Path,
+    bundle_root: &Path,
+    snapshot: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<(T, BackupMemoryFiles)> {
+    let root_identity = open_existing_directory_guard(source_root)?;
+    let memory_path = source_root.join(HOT_MEMORY_FILE);
+    let rules_path = source_root.join(LEARNED_RULES_FILE);
+    let memory = capture_memory_file(&memory_path)?;
+    let rules = capture_memory_file(&rules_path)?;
+    let snapshot = snapshot()?;
+    verify_existing_directory(source_root, &root_identity)?;
+    let memory =
+        copy_captured_memory_file(&memory_path, bundle_root.join(HOT_MEMORY_FILE), memory)?;
+    let learned_rules =
+        copy_captured_memory_file(&rules_path, bundle_root.join(LEARNED_RULES_FILE), rules)?;
+    Ok((
+        snapshot,
+        BackupMemoryFiles {
+            memory,
+            learned_rules,
+        },
+    ))
+}
+
+fn copy_captured_memory_file(
+    source: &Path,
+    destination: PathBuf,
+    captured: Option<CapturedMemoryFile>,
+) -> anyhow::Result<BackupMemoryFile> {
+    let changed = || {
+        format!(
+            "memory changed while taking the backup, retry: {}",
+            source.display()
+        )
+    };
+    let Some(captured) = captured else {
+        match fs::symlink_metadata(source) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BackupMemoryFile::Absent);
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => anyhow::bail!(changed()),
+        }
+    };
+    ensure!(
+        read_existing_matching(source, &captured.identity).with_context(changed)? == captured.bytes
+            && fs::symlink_metadata(source)?.modified()? == captured.modified,
+        "{}",
+        changed()
+    );
+    let declaration = BackupMemoryFile::Present {
+        bytes: u64::try_from(captured.bytes.len())?,
+        sha256: format!("{:x}", Sha256::digest(&captured.bytes)),
+    };
+    write_new_synced(&destination, &captured.bytes)?;
+    Ok(declaration)
+}
+
+fn read_packaged_memory(
+    root: &Path,
+    name: &str,
+    declaration: &BackupMemoryFile,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let path = root.join(name);
+    match declaration {
+        BackupMemoryFile::Absent => match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+            Ok(_) => anyhow::bail!("package contains memory declared absent: {name}"),
+        },
+        BackupMemoryFile::Present { bytes, sha256 } => {
+            let path = checked_regular_path(root, Path::new(name))
+                .with_context(|| format!("open packaged memory file: {name}"))?;
+            let data = read_existing(&path)
+                .with_context(|| format!("read packaged memory file: {name}"))?;
+            ensure!(
+                u64::try_from(data.len())? == *bytes
+                    && format!("{:x}", Sha256::digest(&data)).eq_ignore_ascii_case(sha256),
+                "packaged memory file length/SHA mismatch: {name}"
+            );
+            std::str::from_utf8(&data)
+                .with_context(|| format!("packaged memory file is not UTF-8: {name}"))?;
+            Ok(Some(data))
+        }
+    }
+}
+
+fn write_new_synced(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
+    output.write_all(bytes)?;
+    output.sync_all()?;
+    Ok(())
+}
+
 fn validate_database(data_root: &Path, scope: &ApplicationBackupScope) -> anyhow::Result<PathBuf> {
     let path = checked_regular_path(data_root, &scope.database.relative_path)?;
     ensure!(
@@ -403,6 +572,7 @@ fn validate_database(data_root: &Path, scope: &ApplicationBackupScope) -> anyhow
             && inventory.product_data_generation == receipt.product_data_generation,
         "application backup current session records disagree with the SQLite identity"
     );
+    crate::chat_event_log::validate_snapshot_activity_bodies(&transaction)?;
     validate_snapshot_files(&transaction, scope)?;
     transaction.commit()?;
     Ok(path)
@@ -857,6 +1027,13 @@ impl VerifiedApplicationBackup {
                 )?;
                 expected_files.insert(file.relative_path.clone());
             }
+            if let Some(memory_files) = &scope.memory_files {
+                for (name, declaration) in memory_files.entries() {
+                    if read_packaged_memory(&mapping.data_root, name, declaration)?.is_some() {
+                        expected_files.insert(PathBuf::from(name));
+                    }
+                }
+            }
         }
         let mut actual_files = BTreeSet::new();
         collect_package_files(&mapping.data_root, &mapping.data_root, &mut actual_files)?;
@@ -911,13 +1088,34 @@ impl VerifiedApplicationBackup {
         let manifest: ApplicationBackupManifest =
             serde_json::from_slice(&fs::read(&canonical_manifest)?)?;
         ensure!(
-            manifest.schema_version == SCHEMA_VERSION && manifest.scopes.len() == 1,
+            matches!(
+                manifest.schema_version,
+                LEGACY_SCHEMA_VERSION | SCHEMA_VERSION
+            ) && manifest.scopes.len() == 1,
             "unsupported application backup manifest or scope count"
         );
         let mut scopes = BTreeSet::new();
         let mut managed = BTreeSet::new();
         let mut package_paths = BTreeSet::new();
         for scope in &manifest.scopes {
+            ensure!(
+                scope.memory_files.is_some() == (manifest.schema_version == SCHEMA_VERSION),
+                "application backup memory declaration does not match the manifest version"
+            );
+            if let Some(memory_files) = &scope.memory_files {
+                for (name, declaration) in memory_files.entries() {
+                    if let BackupMemoryFile::Present { sha256, .. } = declaration {
+                        ensure!(
+                            sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit()),
+                            "invalid application backup memory SHA: {name}"
+                        );
+                        ensure!(
+                            package_paths.insert(PathBuf::from(name)),
+                            "duplicate application backup memory path: {name}"
+                        );
+                    }
+                }
+            }
             ensure!(
                 !scope.scope_id.trim().is_empty() && scopes.insert(scope.scope_id.clone()),
                 "duplicate/empty backup scope"
@@ -1110,13 +1308,10 @@ impl VerifiedApplicationBackup {
             "managed attachment reference is ambiguous in the verified package"
         );
         let Some(file) = entries.first() else {
-            if original_path.starts_with(self.data_root.join("artifacts/user-input")) {
-                return self.resolve_current_file(
-                    ManagedFileKind::UserInput,
-                    original_path,
-                    None,
-                    None,
-                );
+            if let Some(input) =
+                self.resolve_current_file(ManagedFileKind::UserInput, original_path, None, None)?
+            {
+                return Ok(Some(input));
             }
             return self.resolve_current_file(kind, original_path, None, None);
         };
@@ -1168,13 +1363,20 @@ impl VerifiedApplicationBackup {
             "managed artifact source is ambiguous across package file kinds"
         );
         let Some(file) = entries.first() else {
-            let current_kind =
-                if original_path.starts_with(self.data_root.join("artifacts").join("user-input")) {
-                    ManagedFileKind::UserInput
-                } else {
-                    ManagedFileKind::ToolOutput
-                };
-            return self.resolve_current_file(current_kind, original_path, None, expected_sha256);
+            if let Some(input) = self.resolve_current_file(
+                ManagedFileKind::UserInput,
+                original_path,
+                None,
+                expected_sha256,
+            )? {
+                return Ok(Some(input));
+            }
+            return self.resolve_current_file(
+                ManagedFileKind::ToolOutput,
+                original_path,
+                None,
+                expected_sha256,
+            );
         };
         if let Some(expected_sha256) = expected_sha256 {
             ensure!(
@@ -1366,7 +1568,15 @@ pub fn create_application_backup(
         "captured SQLite database is outside its application data root"
     );
     let db_relative = PathBuf::from("state.sqlite");
-    let backup = database.backup_to(root.join(&db_relative))?;
+    let (backup, memory_files) = {
+        let review = runtime
+            .review_integration()
+            .context("captured application data root has no memory owner")?;
+        let _memory_guard = review.try_memory_backup_guard(runtime)?;
+        capture_memory_snapshot(&source_root, root, || {
+            Ok(database.backup_to(root.join(&db_relative))?)
+        })?
+    };
     let (db_bytes, db_sha) = digest_file(&backup.path)?;
     ensure!(
         db_bytes == backup.bytes,
@@ -1387,6 +1597,7 @@ pub fn create_application_backup(
         },
         managed_files: Vec::new(),
         external_dependencies: Vec::new(),
+        memory_files: Some(memory_files),
     };
     let captured_resolver = runtime
         .verified_application_file_resolver()
@@ -1503,7 +1714,7 @@ pub fn create_application_backup(
         ))
     });
     let manifest = ApplicationBackupManifest {
-        schema_version: 1,
+        schema_version: SCHEMA_VERSION,
         scopes: vec![scope],
     };
     let path = root.join(MANIFEST_PATH);
@@ -1552,6 +1763,13 @@ pub fn restore_application_backup(
         for file in &scope.managed_files {
             copy_manifest_file(&verified.data_root, staged_root, file)?;
         }
+        if let Some(memory_files) = &scope.memory_files {
+            for (name, declaration) in memory_files.entries() {
+                if let Some(bytes) = read_packaged_memory(&verified.data_root, name, declaration)? {
+                    write_new_synced(&staged_root.join(name), &bytes)?;
+                }
+            }
+        }
     }
     let destination_manifest = staged_root.join(MANIFEST_PATH);
     fs::create_dir_all(
@@ -1588,6 +1806,7 @@ pub fn restore_application_backup(
     Ok(ApplicationBackupRestore {
         data_root,
         external_dependencies,
+        memory_files: verified.manifest.scopes[0].memory_files.clone(),
     })
 }
 
@@ -2101,7 +2320,7 @@ mod tests {
         let snapshot = original.backup_to(package_root.join("state.sqlite"))?;
         let (bytes, sha256) = digest_file(&snapshot.path)?;
         let manifest = ApplicationBackupManifest {
-            schema_version: SCHEMA_VERSION,
+            schema_version: LEGACY_SCHEMA_VERSION,
             scopes: vec![ApplicationBackupScope {
                 scope_id: workspace.into(),
                 database: BackupDatabase {
@@ -2116,6 +2335,7 @@ mod tests {
                 },
                 managed_files: Vec::new(),
                 external_dependencies: Vec::new(),
+                memory_files: None,
             }],
         };
         fs::write(
@@ -2232,7 +2452,7 @@ mod tests {
         let (user_input_bytes, user_input_sha256) = digest_file(&user_input_stored)?;
         let (tool_output_bytes, tool_output_sha256) = digest_file(&tool_output_stored)?;
         let manifest = ApplicationBackupManifest {
-            schema_version: SCHEMA_VERSION,
+            schema_version: LEGACY_SCHEMA_VERSION,
             scopes: vec![ApplicationBackupScope {
                 scope_id: "workspace-test".into(),
                 database: BackupDatabase {
@@ -2269,6 +2489,7 @@ mod tests {
                     },
                 ],
                 external_dependencies: Vec::new(),
+                memory_files: None,
             }],
         };
         let manifest_path = root.join(MANIFEST_PATH);
@@ -2506,6 +2727,7 @@ mod tests {
         let target = temp.path().join("restored");
         let result = serde_json::to_value(restore_application_backup(&package_root, &target)?)?;
         assert!(target.join("state.sqlite").is_file());
+        assert_eq!(result.get("memory_files"), Some(&serde_json::Value::Null));
         assert_eq!(
             result.pointer("/external_dependencies/0/status"),
             Some(&serde_json::json!("missing"))
@@ -2514,6 +2736,109 @@ mod tests {
             result.pointer("/external_dependencies/1/status"),
             Some(&serde_json::json!("reconnect_required"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn memory_snapshot_detects_external_edits_and_file_creation() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let bundle = temp.path().join("bundle");
+        fs::create_dir(&source)?;
+        fs::create_dir(&bundle)?;
+        let memory = source.join(HOT_MEMORY_FILE);
+        let rules = source.join(LEARNED_RULES_FILE);
+        fs::write(&memory, b"memory before snapshot")?;
+        let result = capture_memory_snapshot(&source, &bundle, || {
+            fs::write(&memory, b"memory during snapshot")?;
+            Ok(())
+        });
+        assert!(format!("{:#}", result.unwrap_err()).contains("memory changed"));
+        assert!(!bundle.join(HOT_MEMORY_FILE).exists());
+
+        let result = capture_memory_snapshot(&source, &bundle, || {
+            fs::write(&rules, b"rule created during snapshot")?;
+            Ok(())
+        });
+        assert!(format!("{:#}", result.unwrap_err()).contains("memory changed"));
+        assert!(!bundle.join(LEARNED_RULES_FILE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn backup_memory_v2_restores_current_files_and_rejects_damage() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let bundle = temp.path().join("package");
+        fs::create_dir(&source)?;
+        fs::create_dir(&bundle)?;
+        let (original, _, _, _) = package(&bundle)?;
+        let hot_memory = "仓库发布规则\n";
+        let learned_rules = "# Rules\nConfirm production releases.\n";
+        fs::write(source.join(HOT_MEMORY_FILE), hot_memory)?;
+        fs::write(source.join(LEARNED_RULES_FILE), learned_rules)?;
+        let (_, memory_files) = capture_memory_snapshot(&source, &bundle, || Ok(()))?;
+        let manifest_path = bundle.join(MANIFEST_PATH);
+        let mut manifest: ApplicationBackupManifest =
+            serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        manifest.schema_version = SCHEMA_VERSION;
+        manifest.scopes[0].memory_files = Some(memory_files.clone());
+        fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        fs::remove_dir_all(&source)?;
+
+        let restored = temp.path().join("restored");
+        let receipt = restore_application_backup(&bundle, &restored)?;
+        assert_eq!(receipt.memory_files, Some(memory_files));
+        assert_eq!(
+            fs::read_to_string(restored.join(HOT_MEMORY_FILE))?,
+            hot_memory
+        );
+        assert_eq!(
+            fs::read_to_string(restored.join(LEARNED_RULES_FILE))?,
+            learned_rules
+        );
+        let verified =
+            VerifiedApplicationBackup::open_restored_root(&restored)?.context("restored backup")?;
+        assert!(
+            verified
+                .resolve_declared(ManagedFileKind::Attachment, &original)?
+                .is_some()
+        );
+
+        let edited_memory = "Only ask before shipping to production.\n";
+        fs::write(restored.join(HOT_MEMORY_FILE), edited_memory)?;
+        fs::remove_file(restored.join(LEARNED_RULES_FILE))?;
+        let next_bundle = temp.path().join("second-package");
+        fs::create_dir(&next_bundle)?;
+        package(&next_bundle)?;
+        let (_, memory_files) = capture_memory_snapshot(&restored, &next_bundle, || Ok(()))?;
+        assert_eq!(memory_files.learned_rules, BackupMemoryFile::Absent);
+        let next_manifest_path = next_bundle.join(MANIFEST_PATH);
+        let mut next_manifest: ApplicationBackupManifest =
+            serde_json::from_slice(&fs::read(&next_manifest_path)?)?;
+        next_manifest.schema_version = SCHEMA_VERSION;
+        next_manifest.scopes[0].memory_files = Some(memory_files);
+        fs::write(&next_manifest_path, serde_json::to_vec(&next_manifest)?)?;
+        fs::remove_dir_all(restored)?;
+        let second_restore = temp.path().join("second-restore");
+        restore_application_backup(&next_bundle, &second_restore)?;
+        assert_eq!(
+            fs::read_to_string(second_restore.join(HOT_MEMORY_FILE))?,
+            edited_memory
+        );
+        assert!(!second_restore.join(LEARNED_RULES_FILE).exists());
+
+        let target = temp.path().join("must-not-publish");
+        fs::write(next_bundle.join(LEARNED_RULES_FILE), b"undeclared rule")?;
+        assert!(restore_application_backup(&next_bundle, &target).is_err());
+        assert!(!target.exists());
+        fs::remove_file(next_bundle.join(LEARNED_RULES_FILE))?;
+        fs::write(next_bundle.join(HOT_MEMORY_FILE), b"wrong data")?;
+        assert!(restore_application_backup(&next_bundle, &target).is_err());
+        assert!(!target.exists());
+        fs::remove_file(next_bundle.join(HOT_MEMORY_FILE))?;
+        assert!(restore_application_backup(&next_bundle, &target).is_err());
+        assert!(!target.exists());
         Ok(())
     }
 
@@ -2796,7 +3121,7 @@ mod tests {
             &mut managed_files,
         )?;
         let mut manifest = ApplicationBackupManifest {
-            schema_version: SCHEMA_VERSION,
+            schema_version: LEGACY_SCHEMA_VERSION,
             scopes: vec![ApplicationBackupScope {
                 scope_id: scope_id.into(),
                 database: BackupDatabase {
@@ -2811,6 +3136,7 @@ mod tests {
                 },
                 managed_files,
                 external_dependencies: Vec::new(),
+                memory_files: None,
             }],
         };
         fs::create_dir_all(manifest_path.parent().context("manifest parent")?)?;

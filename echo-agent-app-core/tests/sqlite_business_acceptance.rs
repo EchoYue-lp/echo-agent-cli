@@ -2587,6 +2587,35 @@ async fn verify_rebackup_resources(
     )
 }
 
+const ORIGINAL_HOT_MEMORY: &str = "# Memory\n\n- Release notes use the project template.\n";
+const REVISED_HOT_MEMORY: &str =
+    "# Memory\n\n- Production release notes include a rollback section.\n";
+const ORIGINAL_LEARNED_RULES: &str =
+    "# Agent Rules\n\n- Production releases require confirmation.\n";
+
+fn verify_restored_memory_files(
+    data_root: &Path,
+    hot_memory: &str,
+    learned_rules: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        fs::read_to_string(data_root.join("MEMORY.md"))? == hot_memory,
+        "restored hot memory differs at the active data root"
+    );
+    let rules_path = data_root.join("learned-rules.md");
+    match learned_rules {
+        Some(expected) => ensure!(
+            fs::read_to_string(&rules_path)? == expected,
+            "restored learned rules differ at the active data root"
+        ),
+        None => ensure!(
+            matches!(fs::symlink_metadata(&rules_path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "a deleted learned-rules file reappeared after the second restore"
+        ),
+    }
+    Ok(())
+}
+
 async fn rebackup_production_probe(restore_user: &Path, scenario: &Value) -> Result<Value> {
     use echo_agent_app_core::api::runtime::{
         ApplicationLifecycleOwner, ApplicationLifecycleReason,
@@ -2595,6 +2624,17 @@ async fn rebackup_production_probe(restore_user: &Path, scenario: &Value) -> Res
     let runtime_state = infra::create_runtime_state_store_in(restore_user)?;
     let database = database(conversations.as_ref())?;
     let scope = manifest_text(scenario, "scope")?;
+    let memory = Arc::new(memory::SqliteMemoryKv::new(database.clone(), scope)?);
+    let review = Arc::new(
+        ReviewIntegration::new_scoped(
+            ReviewConfig::default(),
+            restore_user.to_path_buf(),
+            memory,
+            scope.to_string(),
+            "global".to_string(),
+        )
+        .with_evolution_store(Arc::new(EvolutionStore::new(database.clone(), scope)?)),
+    );
     let created = infra::create_agent_with_diagnostics(
         &AgentCreateParams {
             model: Some("synthetic-model".into()),
@@ -2632,7 +2672,8 @@ async fn rebackup_production_probe(restore_user: &Path, scenario: &Value) -> Res
         )),
         ProductDataIoService::new(),
     )?
-    .with_command_cell_runtime(command_runtime.clone())?;
+    .with_command_cell_runtime(command_runtime.clone())?
+    .with_review_integration(Some(review));
     let mut lifecycle = ApplicationLifecycleOwner::new(echo_agent::agent::CancellationToken::new());
     lifecycle.bind_primary_agent(primary.clone());
     lifecycle.bind_command_cell_runtime(command_runtime.clone());
@@ -2700,6 +2741,11 @@ async fn rebackup_production_probe(restore_user: &Path, scenario: &Value) -> Res
             let missing_error = missing_result.expect_err("rebackup published a missing inherited file");
             ensure!(!missing_destination.exists(),"missing inherited source left a published package");
             ensure!(file_sha256(&inherited_path)? == inherited.sha256,"negative control changed original retained bytes");
+            verify_restored_memory_files(
+                restore_user, ORIGINAL_HOT_MEMORY, Some(ORIGINAL_LEARNED_RULES),
+            )?;
+            fs::write(restore_user.join("MEMORY.md"), REVISED_HOT_MEMORY)?;
+            fs::remove_file(restore_user.join("learned-rules.md"))?;
             let destination = PathBuf::from(manifest_text(scenario,"b2")?);
             echo_agent_app_core::api::application_backup::create_application_backup(&captured,&destination)?;
             let package = echo_agent_app_core::api::application_backup::VerifiedApplicationBackup::open_restored_root(&destination)?
@@ -2740,7 +2786,9 @@ async fn rebackup_production_probe(restore_user: &Path, scenario: &Value) -> Res
             }
             let new_read = verify_rebackup_resources(&captured,manifest_field(scenario,"new_resources")?,true).await?;
             ensure!(sql_counts(&database)? == *manifest_field(scenario,"counts")?, "second restore changed exact row counts");
-            json!({"old":old_read,"new":new_read,"old_and_new_three_kinds_read":true})
+            verify_restored_memory_files(restore_user, REVISED_HOT_MEMORY, None)?;
+            json!({"old":old_read,"new":new_read,"old_and_new_three_kinds_read":true,
+                "edited_hot_memory_and_removed_rule_verified":true})
         };
         ensure!(serde_json::to_value(state.agent_router.pending(&pending_target).await?)?
             == *manifest_field(scenario,"router_pending")?, "rebackup consumed a Pending message");
@@ -2868,6 +2916,11 @@ async fn restore_business_backup_probe() -> Result<()> {
             &restore_user,
         )?
         .context("restored application package manifest missing")?;
+    verify_restored_memory_files(
+        &restore_user,
+        ORIGINAL_HOT_MEMORY,
+        Some(ORIGINAL_LEARNED_RULES),
+    )?;
     let typed_inventory =
         echo_agent_app_core::api::state::inspect_run_component_file(&restored_database_path)
             .map_err(|error| {
@@ -3261,6 +3314,18 @@ async fn fresh_root_production_assembly() -> Result<()> {
         .workspace_id()
         .context("global identified scope")?
         .to_string();
+    let memory: Arc<dyn Store> = Arc::new(memory::SqliteMemoryKv::new(database.clone(), &scope)?);
+    let evolution = Arc::new(EvolutionStore::new(database.clone(), &scope)?);
+    let review = Arc::new(
+        ReviewIntegration::new_scoped(
+            ReviewConfig::default(),
+            user.clone(),
+            memory.clone(),
+            scope.clone(),
+            "global".to_string(),
+        )
+        .with_evolution_store(evolution),
+    );
     let created = infra::create_agent_with_diagnostics(
         &AgentCreateParams {
             model: Some("synthetic-model".to_string()),
@@ -3297,7 +3362,8 @@ async fn fresh_root_production_assembly() -> Result<()> {
         )),
         ProductDataIoService::new(),
     )?
-    .with_command_cell_runtime(command_cell_runtime.clone())?;
+    .with_command_cell_runtime(command_cell_runtime.clone())?
+    .with_review_integration(Some(review.clone()));
 
     // Direct AppState composition still needs its real application lifecycle
     // owner. TaskRuntime retains only a Weak projection for driver admission;
@@ -3622,10 +3688,6 @@ async fn fresh_root_production_assembly() -> Result<()> {
     )?;
     let native = seed_and_verify_native(&*conversations, &*runtime, &database).await?;
 
-    let memory: Arc<dyn Store> = Arc::new(memory::SqliteMemoryKv::new(database.clone(), &scope)?);
-    let evolution = Arc::new(EvolutionStore::new(database.clone(), &scope)?);
-    let review = ReviewIntegration::new(ReviewConfig::default(), user.clone(), memory.clone())
-        .with_evolution_store(evolution);
     let lease = review.lease_generation()?;
     lease
         .layer_manager()?
@@ -3793,11 +3855,7 @@ async fn fresh_root_production_assembly() -> Result<()> {
         let captured = state.chat_runtime_for_scope(&scope).await?;
         seed_rebackup_resources(&captured, "old").await?
     };
-    // Quiesce the real owners before capturing the database/resource boundary.
-    review
-        .shutdown_background_reviews()
-        .await
-        .map_err(anyhow::Error::msg)?;
+    // Quiesce writers while retaining the workspace memory owner for the backup.
     state.shutdown_agent_deliveries().await?;
     state
         .shutdown_command_cells()
@@ -3811,6 +3869,8 @@ async fn fresh_root_production_assembly() -> Result<()> {
         .shutdown_operations()
         .await
         .map_err(anyhow::Error::msg)?;
+    fs::write(user.join("MEMORY.md"), ORIGINAL_HOT_MEMORY)?;
+    fs::write(user.join("learned-rules.md"), ORIGINAL_LEARNED_RULES)?;
     let files = inventory(&user)?;
     // Some scenario reads lazily register their routing target row. This sample
     // documents that expected behaviour; the snapshot baseline is taken after
@@ -3958,6 +4018,10 @@ async fn fresh_root_production_assembly() -> Result<()> {
 
     // All source owners are dropped before the source directory is retained
     // under a different name. Only data created by this test is moved.
+    review
+        .shutdown_background_reviews()
+        .await
+        .map_err(anyhow::Error::msg)?;
     let application_shutdown = application_lifecycle
         .settle(
             echo_agent_app_core::api::runtime::ApplicationLifecycleReason::Shutdown,
@@ -4101,6 +4165,11 @@ async fn fresh_root_production_assembly() -> Result<()> {
         rebackup_read.pointer("/result/details/old_and_new_three_kinds_read")
             == Some(&Value::Bool(true)),
         "second independent child did not read all old/new managed resource kinds"
+    );
+    ensure!(
+        rebackup_read.pointer("/result/details/edited_hot_memory_and_removed_rule_verified")
+            == Some(&Value::Bool(true)),
+        "second independent child did not locate the updated memory and removed rule"
     );
     drop(r1_business_closed);
     drop(r1_closed);

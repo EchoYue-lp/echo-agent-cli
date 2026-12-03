@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const PROMOTION_RECEIPT_VERSION: u32 = 1;
-const PROMOTION_KIND: &str = "rule_promotion";
+pub(super) const PROMOTION_KIND: &str = "rule_promotion";
+pub(super) const RULE_EDIT_KIND: &str = "learned_rule_edit";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -725,7 +726,11 @@ impl RulePromoter {
             }))
     }
 
-    fn format_rule_text_from_parts(&self, content: &str, memory_type: MemoryType) -> String {
+    pub(super) fn format_rule_text_from_parts(
+        &self,
+        content: &str,
+        memory_type: MemoryType,
+    ) -> String {
         let prefix = match memory_type {
             MemoryType::ProjectFact => "Project fact",
             MemoryType::WorkflowPattern => "Workflow pattern",
@@ -734,6 +739,25 @@ impl RulePromoter {
             _ => "Rule",
         };
         format!("- **{prefix}**: {}", content.trim_end())
+    }
+
+    pub(super) fn validate_revised_rule(
+        &self,
+        content: &str,
+        memory_type: MemoryType,
+    ) -> Result<String, RulePromotionError> {
+        let rule = self.format_rule_text_from_parts(content, memory_type);
+        let verdict = self
+            .security_guard
+            .check_rule_promotion(&rule, InputTrustLevel::Trusted);
+        if !verdict.allowed {
+            return Err(RulePromotionError::Security(
+                verdict
+                    .reason
+                    .unwrap_or_else(|| "invalid learned rule".to_string()),
+            ));
+        }
+        Ok(rule)
     }
 
     #[cfg(test)]
@@ -766,7 +790,7 @@ impl RulePromoter {
     }
 }
 
-fn digest_text(value: &str) -> String {
+pub(super) fn digest_text(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
 
@@ -790,7 +814,7 @@ fn stable_promotion_id(
     format!("rp_{}", hex::encode(hasher.finalize()))
 }
 
-fn promotion_marker(promotion_id: &str) -> String {
+pub(super) fn promotion_marker(promotion_id: &str) -> String {
     format!("<!-- PROMOTED_TO_RULE: {promotion_id} -->")
 }
 
@@ -802,7 +826,9 @@ fn promotion_rule_end(promotion_id: &str) -> String {
     format!("<!-- EKO_RULE_PROMOTION:{promotion_id}:END -->")
 }
 
-fn split_promotion_marker(current: &str) -> Result<(String, Option<String>), RulePromotionError> {
+pub(super) fn split_promotion_marker(
+    current: &str,
+) -> Result<(String, Option<String>), RulePromotionError> {
     let marker_prefix = "<!-- PROMOTED_TO_RULE";
     let marker_count = current.matches(marker_prefix).count();
     if marker_count == 0 {
@@ -849,6 +875,55 @@ fn split_promotion_marker(current: &str) -> Result<(String, Option<String>), Rul
     Ok((source.trim_end().to_string(), Some(id.to_string())))
 }
 
+/// Replace exactly the published block, preserving unrelated rules and user text.
+pub(super) fn edit_rule_block(
+    file: &str,
+    promotion_id: &str,
+    before_sha256: &str,
+    replacement: Option<&str>,
+) -> anyhow::Result<String> {
+    let begin = promotion_rule_begin(promotion_id);
+    let end = promotion_rule_end(promotion_id);
+    anyhow::ensure!(
+        file.matches(&begin).count() == 1 && file.matches(&end).count() == 1,
+        "linked learned rule is missing or duplicated"
+    );
+    let block = extract_rule_block(file, &begin, &end)
+        .ok_or_else(|| anyhow::anyhow!("linked learned rule block is malformed"))?;
+    anyhow::ensure!(
+        digest_text(block) == before_sha256,
+        "linked learned rule changed; reload the memory"
+    );
+    let start = file.find(&begin).expect("unique opening delimiter");
+    let finish = file.find(&end).expect("unique closing delimiter") + end.len();
+    let updated = replacement
+        .map(|rule| format!("{begin}\n{rule}\n{end}"))
+        .unwrap_or_default();
+    let mut next = file.to_owned();
+    next.replace_range(start..finish, &updated);
+    Ok(next)
+}
+
+pub(super) fn published_rule<'a>(file: &'a str, promotion_id: &str) -> Option<&'a str> {
+    let begin = promotion_rule_begin(promotion_id);
+    let end = promotion_rule_end(promotion_id);
+    if file.matches(&begin).count() == 1 && file.matches(&end).count() == 1 {
+        extract_rule_block(file, &begin, &end)
+    } else {
+        None
+    }
+}
+
+pub(super) fn rule_block_matches(file: &str, promotion_id: &str, expected: Option<&str>) -> bool {
+    match expected {
+        Some(rule) => published_rule(file, promotion_id) == Some(rule),
+        None => {
+            !file.contains(&promotion_rule_begin(promotion_id))
+                && !file.contains(&promotion_rule_end(promotion_id))
+        }
+    }
+}
+
 fn extract_rule_block<'a>(content: &'a str, begin: &str, end: &str) -> Option<&'a str> {
     let after_begin = content.split_once(begin)?.1.strip_prefix('\n')?;
     let (block, after_end) = after_begin.split_once(end)?;
@@ -859,7 +934,7 @@ fn extract_rule_block<'a>(content: &'a str, begin: &str, end: &str) -> Option<&'
     }
 }
 
-fn read_optional_text(path: &Path) -> Result<String, RulePromotionError> {
+pub(super) fn read_optional_text(path: &Path) -> Result<String, RulePromotionError> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),

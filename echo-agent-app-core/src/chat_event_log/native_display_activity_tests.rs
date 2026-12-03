@@ -438,6 +438,133 @@ async fn chart_call_aliases_reuse_original_envelope_proof_and_conflicts_stay_unp
     Ok(())
 }
 
+#[tokio::test]
+async fn subagent_navigation_preserves_identity_for_large_tasks_and_results() -> anyhow::Result<()>
+{
+    use crate::tasks::task_runtime::{RuntimeEventKind, executor::SubagentEventMetadata};
+    let (store, log, _) = fixture().await?;
+    for (sequence, kind, field) in [
+        (1, RuntimeEventKind::Started, "task"),
+        (2, RuntimeEventKind::Completed, "output"),
+    ] {
+        let task = "中文🙂".repeat(8 * 1024);
+        let payload = serde_json::json!({(field): task});
+        let event = ExecEvent::invocation(WS, CONV, "run", "child-execution", kind, payload)
+            .with_agent("explorer")
+            .with_framework_event(SubagentEventMetadata {
+                schema_version: echo_agent::agent::AGENT_EVENT_SCHEMA_VERSION,
+                event_id: format!("child-event-{sequence}"),
+                content_hash: format!("sha256:{}", "1".repeat(64)),
+                sequence,
+                stream_id: "child-stream".into(),
+                turn_id: "root".into(),
+                message_id: Some("root".into()),
+                execution_id: "child-execution".into(),
+                parent_event_id: None,
+                timestamp: Utc::now().to_rfc3339(),
+                parent_agent: "parent".into(),
+                agent_name: "explorer".into(),
+                agent_session_id: Some("child-session".into()),
+                child_conversation_id: Some("agent_session-child".into()),
+                child_turn_id: Some("child-turn".into()),
+                child_message_id: Some("child-message".into()),
+                parent_execution_id: None,
+                agent_path: None,
+            });
+        log.append(
+            WS,
+            Some(CONV),
+            "root",
+            ChatDriverEvent::Execution(Box::new(event)),
+        )?;
+    }
+    let history = store
+        .get_history_page(
+            context()?,
+            StoreHistoryPageRequest {
+                conversation_id: CONV.into(),
+                snapshot: None,
+                before: None,
+                limit: 1,
+                byte_budget: 65536,
+            },
+        )
+        .await?;
+    let page = read_subagent_history_page(
+        &log,
+        context()?,
+        NativeHistoryManifestScope {
+            workspace_id: WS.into(),
+            workspace_generation: "activity-generation".into(),
+            store_snapshot: history.snapshot,
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(page.records.len(), 2);
+    assert!(serde_json::to_vec(&page)?.len() < 8192);
+    for (item, expected) in page
+        .records
+        .iter()
+        .zip([RuntimeEventKind::Started, RuntimeEventKind::Completed])
+    {
+        assert!(item.preview_only);
+        let NativePresentationPayload::Subagent { event } = &item.record.payload else {
+            anyhow::bail!("expected the original child activity kind");
+        };
+        assert_eq!(event.event, expected);
+        assert_eq!(
+            event
+                .framework_event
+                .as_ref()
+                .and_then(|source| source.child_conversation_id.as_deref()),
+            Some("agent_session-child"),
+        );
+        assert!(event.payload.get("output").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_rejects_tool_activity_with_a_missing_body_carrier() -> anyhow::Result<()> {
+    let (_, log, _) = fixture().await?;
+    append(
+        &log,
+        2,
+        AgentEvent::ToolCall {
+            call_id: "call".into(),
+            invocation: ToolInvocation {
+                requested_name: "read_file".into(),
+                requested_args: serde_json::json!({}),
+                name: "read_file".into(),
+                args: serde_json::json!({}),
+                rewrites: Vec::new(),
+            },
+        },
+    )?;
+    log.store
+        .get()?
+        .database()
+        .transaction_blocking(None, |connection| {
+            let storage_error =
+                |error: anyhow::Error| echo_agent::error::ReactError::Other(error.to_string());
+            validate_snapshot_activity_bodies(connection).map_err(storage_error)?;
+            assert_eq!(
+                connection
+                    .execute(
+                        "UPDATE echo_agent_chat_control SET activity_body_content_id=NULL
+                     WHERE activity_body_content_id IS NOT NULL",
+                        [],
+                    )
+                    .map_err(|error| storage_error(error.into()))?,
+                1
+            );
+            assert!(validate_snapshot_activity_bodies(connection).is_err());
+            Ok(())
+        })?;
+    Ok(())
+}
+
 #[test]
 fn import_full_loader_checks_every_original_hash_and_scope_without_changing_record_semantics()
 -> anyhow::Result<()> {

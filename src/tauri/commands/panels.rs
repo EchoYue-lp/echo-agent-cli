@@ -9,6 +9,9 @@ use crate::tauri::state::TauriState;
 use echo_agent::sandbox::{IsolationLevel, SandboxCommand, SandboxExecutor};
 use echo_agent::tools::permission::{PermissionRule, RuleBehavior, RuleMatcher, RuleSource};
 use echo_agent_app_core::api::auto_memory::AUTO_MEMORY_ENABLED;
+use echo_agent_app_core::api::evolution::{
+    ManagedMemoryAction, ManagedMemoryMutation, ManagedMemoryPage,
+};
 use echo_agent_app_core::api::state::AuditDecision;
 use echo_agent_app_core::api::structured_extraction::{
     StructuredExtractionError, StructuredExtractionExample, StructuredExtractionOutcome,
@@ -48,6 +51,76 @@ async fn current_evolution_control(state: &TauriState) -> Result<ScopedEvolution
         integration,
         generation,
     })
+}
+
+async fn current_managed_memory_runtime(
+    state: &TauriState,
+    workspace_id: &str,
+    workspace_generation: &str,
+) -> Option<echo_agent_app_core::api::state::ScopedChatRuntime> {
+    let runtime = state.app_state.current_control_runtime().await.ok()?;
+    (runtime.execution_scope().workspace_id() == workspace_id
+        && runtime.workspace_generation() == workspace_generation)
+        .then_some(runtime)
+}
+
+#[tauri::command]
+pub async fn list_managed_memories(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    after: Option<String>,
+    limit: Option<usize>,
+) -> Result<ManagedMemoryPage, IpcError> {
+    let runtime = current_managed_memory_runtime(&state, &workspace_id, &workspace_generation)
+        .await
+        .ok_or_else(|| {
+            IpcError::Validation("The workspace changed. Reload the memory list.".into())
+        })?;
+    let integration = runtime
+        .review_integration()
+        .ok_or_else(|| IpcError::Internal("Workspace memory is unavailable".into()))?;
+    integration
+        .list_managed_memories(&runtime, after.as_deref(), limit)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn mutate_managed_memory(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    memory_id: String,
+    expected_version: String,
+    action: ManagedMemoryAction,
+    request_id: String,
+    content: Option<String>,
+) -> Result<ManagedMemoryMutation, IpcError> {
+    let Some(runtime) =
+        current_managed_memory_runtime(&state, &workspace_id, &workspace_generation).await
+    else {
+        return Ok(ManagedMemoryMutation::stale_scope());
+    };
+    let expected_version = expected_version
+        .parse::<u64>()
+        .map_err(|_| IpcError::Validation("Invalid memory version".into()))?;
+    let request_id = uuid::Uuid::parse_str(&request_id)
+        .map_err(|_| IpcError::Validation("Invalid memory request ID".into()))?;
+    let integration = runtime
+        .review_integration()
+        .ok_or_else(|| IpcError::Internal("Workspace memory is unavailable".into()))?;
+    integration
+        .mutate_managed_memory(
+            &runtime,
+            &memory_id,
+            expected_version,
+            action,
+            request_id,
+            content.as_deref(),
+        )
+        .await
+        .map_err(Into::into)
 }
 
 fn map_structured_extraction_error(error: StructuredExtractionError) -> IpcError {

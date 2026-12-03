@@ -128,6 +128,7 @@ export type ExecutionEvent = GeneratedExecutionAddress & {
   runtime_sequence?: string;
   journal_stream_id?: string;
   journal_sequence?: NativeSequence;
+  history_preview_only?: boolean;
   runtime_replay?: boolean;
   live_observed?: boolean;
   framework_event?: SubagentEventMetadata | null;
@@ -305,7 +306,7 @@ function terminalOutcome(
   ev: ExecutionEvent,
   status: FrameworkSubagentStatus | null
 ): SubagentOutcome | undefined {
-  if (!status || status === 'running') return undefined;
+  if (!status || status === 'running' || ev.history_preview_only) return undefined;
   const summary =
     (typeof ev.summary === 'string' && ev.summary.trim()) ||
     (typeof ev.error === 'string' && ev.error.trim()) ||
@@ -685,13 +686,17 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
             candidate.event === ev.event &&
             candidate.call_id === ev.call_id)
       );
-      if (prev && duplicate != null && duplicate >= 0) {
+      const previousEvent =
+        duplicate != null && duplicate >= 0 ? prev?.events[duplicate] : undefined;
+      const upgradesPreview = previousEvent?.history_preview_only && !ev.history_preview_only;
+      if (prev && duplicate != null && duplicate >= 0 && !upgradesPreview) {
         if (ev.runtime_sequence == null && ev.journal_sequence == null) return s;
         const events = prev.events.map((candidate, index) =>
           index === duplicate
             ? {
                 ...ev,
                 ...candidate,
+                history_preview_only: candidate.history_preview_only,
                 runtime_sequence: ev.runtime_sequence ?? candidate.runtime_sequence,
                 runtime_replay: ev.runtime_replay ?? candidate.runtime_replay,
                 journal_stream_id: ev.journal_stream_id ?? candidate.journal_stream_id,
@@ -710,6 +715,7 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
         ev.sequence != null &&
         prev.events.some(
           (candidate) =>
+            candidate !== previousEvent &&
             candidate.stream_id === ev.stream_id &&
             candidate.sequence != null &&
             (compareNativeSequence(candidate.sequence, ev.sequence) ?? -1) >= 0
@@ -766,6 +772,8 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
         );
       const incoming = {
         ...ev,
+        journal_stream_id: ev.journal_stream_id ?? previousEvent?.journal_stream_id,
+        journal_sequence: ev.journal_sequence ?? previousEvent?.journal_sequence,
         live_observed:
           ev.live_observed ??
           (!ev.runtime_replay &&
@@ -777,7 +785,10 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
               ['tool_started', 'tool_completed'].includes(ev.event)
             )),
       };
-      const events = orderNativeHistory([...run.events, incoming]);
+      const events = orderNativeHistory([
+        ...run.events.filter((candidate) => candidate !== previousEvent),
+        incoming,
+      ]);
       if (events.length > MAX_EVENTS_PER_RUN) events.splice(0, events.length - MAX_EVENTS_PER_RUN);
       // Accumulate LLM usage events separately (uncapped, but bounded by the
       // number of model calls — typically small) for cache-diagnostics panels.
@@ -832,10 +843,19 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
 /** Shared live/replay ingress for the generated Rust execution contract. */
 export function ingestSubagentExecEvent(
   event: GeneratedExecEvent,
-  journal?: { event_id: string; stream_id: string; sequence: NativeSequence; timestamp: string }
+  journal?: {
+    event_id: string;
+    stream_id: string;
+    sequence: NativeSequence;
+    timestamp: string;
+    preview_only?: boolean;
+  }
 ): void {
   const projected = subagentExecutionEventFromWire(event, journal);
-  if (projected) useSubagentRunStore.getState().ingest(projected);
+  if (projected) {
+    if (journal?.preview_only) projected.history_preview_only = true;
+    useSubagentRunStore.getState().ingest(projected);
+  }
 }
 
 export function ingestTaskRuntimeSubagentEvents(

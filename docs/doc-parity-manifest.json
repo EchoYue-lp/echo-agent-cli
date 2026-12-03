@@ -467,6 +467,12 @@
       "legacyRemoved": true
     },
     {
+      "targetPath": "architecture/sqlite-tables.md",
+      "kind": "architecture",
+      "sourceLanguage": "zh",
+      "translationStatus": "not_required"
+    },
+    {
       "legacyPath": "persistence.md",
       "targetPath": "architecture/persistence.md",
       "kind": "architecture",

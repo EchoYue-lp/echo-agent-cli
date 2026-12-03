@@ -21,7 +21,7 @@ import { workspaceLocationLabel, workspaceIsRemote } from '../../lib/workspacePr
 import { useWorkspaceViewStore } from '../../stores/workspaceViewStore';
 import { permissionsApi, providerApi } from '../../api/endpoints';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
-import { conversationCanSend, useConversationStore } from '../../stores/conversationStore';
+import { conversationCanSubmit, useConversationStore } from '../../stores/conversationStore';
 import { productDataScope } from '../../lib/productDataScope';
 import type { ChatSendSubmission } from '../../hooks/useTauriChat';
 import type { ConversationInputReceipt } from '../../generated';
@@ -774,7 +774,7 @@ export function ChatInput({
 
   const workspaceTransitioning = useWorkspaceStore((state) => state.isLoading);
   const sendReady = useConversationStore((state) =>
-    conversationCanSend(state, {
+    conversationCanSubmit(state, {
       workspaceId: selectedWorkspaceId,
       workspaceGeneration: selectedWorkspaceGeneration,
     })
@@ -783,7 +783,7 @@ export function ChatInput({
     const scope = productDataScope(useWorkspaceStore.getState().current);
     if (
       useWorkspaceStore.getState().isLoading ||
-      !conversationCanSend(useConversationStore.getState(), scope)
+      !conversationCanSubmit(useConversationStore.getState(), scope)
     )
       return;
     const draftText = textRef.current;

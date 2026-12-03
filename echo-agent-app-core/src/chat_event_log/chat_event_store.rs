@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS echo_agent_chat_control (
     revision BLOB NOT NULL CHECK (typeof(revision) = 'blob' AND length(revision) = 8),
     position BLOB CHECK (position IS NULL OR (typeof(position) = 'blob' AND length(position) = 8)),
     payload_content_id TEXT NOT NULL REFERENCES echo_agent_content_blob(content_id),
+    activity_body_content_id TEXT REFERENCES echo_agent_content_blob(content_id),
     PRIMARY KEY (workspace_id, conversation_id, control_id)
 );
 CREATE INDEX IF NOT EXISTS idx_chat_control_pending ON echo_agent_chat_control(workspace_id, conversation_id, control_kind, status, position, control_id);
@@ -71,7 +72,6 @@ CREATE TABLE IF NOT EXISTS echo_agent_chat_publication (
     CHECK (selection_present = 1 OR selection_content_id IS NULL),
     PRIMARY KEY (workspace_id, conversation_id, publication_key)
 );
-CREATE INDEX IF NOT EXISTS idx_chat_publication_conversation ON echo_agent_chat_publication(workspace_id, conversation_id, publication_key);
 
 CREATE TABLE IF NOT EXISTS echo_agent_chat_usage (
     turn_id TEXT NOT NULL REFERENCES echo_agent_chat_turn(turn_id),

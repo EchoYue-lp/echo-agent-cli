@@ -1101,6 +1101,44 @@ pub async fn approve_native_history_display_page(
             result.turn_source = record.source();
         }
     }
+    if let Some(status) = expected
+        && matches!(
+            status.status,
+            echo_agent::agent::ExecutionStatusKind::Failed
+                | echo_agent::agent::ExecutionStatusKind::Cancelled
+        )
+    {
+        let terminal_key = native_publication_key("terminal", &status.execution_id)?;
+        let scope_key = native_publication_key("scope", &status.execution_id)?;
+        if let (Some(terminal), Some(scope)) = (
+            sets.get(&terminal_key).map(single).transpose()?.flatten(),
+            sets.get(&scope_key).map(single).transpose()?.flatten(),
+        ) {
+            if imported {
+                verify_import_source(selection, terminal)?;
+                verify_import_source(selection, scope)?;
+            }
+            if matches!(&terminal.payload, WitnessPayload::Status {
+                coordinates,
+                adapter_generated: false,
+            } if coordinates == status)
+                && terminal.same_scope(scope)
+                && terminal.source() == scope.source()
+                && let Some(source) = terminal.source()
+            {
+                if result
+                    .turn_source
+                    .as_ref()
+                    .is_some_and(|existing| existing != &source)
+                {
+                    return Err(ChatEventLogError::InvalidEvent(
+                        "terminal native publication crosses owner".into(),
+                    ));
+                }
+                result.turn_source = Some(source);
+            }
+        }
+    }
     // Final text is independently checked against the original final/status/product facts.
     if let Some(status) = expected {
         let terminal_key = native_publication_key("terminal", &status.execution_id)?;

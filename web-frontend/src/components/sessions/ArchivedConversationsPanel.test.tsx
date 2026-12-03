@@ -39,6 +39,14 @@ describe('ArchivedConversationsPanel', () => {
         updated_at: '2026-09-03T01:00:00Z',
         archived: true,
       },
+      {
+        id: 2,
+        conversation_id: 'agent_session-00000000-0000-4000-8000-000000000001',
+        title: 'Internal explorer',
+        created_at: '2026-09-03T00:00:00Z',
+        updated_at: '2026-09-03T01:00:00Z',
+        archived: true,
+      },
     ]);
     mocks.setArchived.mockResolvedValue({
       success: true,
@@ -57,9 +65,10 @@ describe('ArchivedConversationsPanel', () => {
   });
 
   it('lists archived conversations and exposes restore and permanent delete actions', async () => {
-    const { findByText, getByRole } = render(<ArchivedConversationsPanel />);
+    const { findByText, queryByText, getByRole } = render(<ArchivedConversationsPanel />);
 
     expect(await findByText('Archived task')).toBeTruthy();
+    expect(queryByText('Internal explorer')).toBeNull();
     expect(getByRole('button', { name: '恢复' })).toBeTruthy();
     expect(getByRole('button', { name: '永久删除' })).toBeTruthy();
 

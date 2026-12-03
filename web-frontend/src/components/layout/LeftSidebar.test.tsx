@@ -44,6 +44,7 @@ const mocks = vi.hoisted(() => ({
     conversations: [],
     sideConversations: [],
     activeId: null as string | null,
+    loadingId: null as string | null,
     isLoading: false,
     newConversationEpoch: 0,
     loadConversation: vi.fn(),
@@ -128,6 +129,8 @@ beforeEach(() => {
   mocks.workspace.current = a;
   mocks.workspace.isLoading = false;
   mocks.conversation.workspaceId = 'a';
+  mocks.conversation.conversations = [];
+  mocks.conversation.sideConversations = [];
   mocks.conversation.activeId = null;
   mocks.conversation.newConversationEpoch = 0;
   mocks.ui.navigationEpoch = 0;
@@ -868,6 +871,43 @@ it('shows all active workspace conversations without a recent/archive subheading
   expect(view.getByRole('button', { name: '打开会话 活跃会话6' })).toBeTruthy();
 });
 
+it('keeps internal Subagent sessions out of recent tasks and workspace history', async () => {
+  mocks.workspace.workspaces = [workspace('a')];
+  const rows = [
+    task('primary', { title: '主会话', message_count: 149 }),
+    task('agent_session-00000000-0000-4000-8000-000000000001', { title: '', message_count: 252 }),
+    task('agent_session-00000000-0000-4000-8000-000000000002', { title: '', message_count: 178 }),
+    task('agent_session-00000000-0000-4000-8000-000000000003', { title: '', message_count: 148 }),
+  ];
+  mocks.list.mockImplementation(async (id: string) => (id === 'a' ? rows : []));
+  mocks.conversation.conversations = rows.map((row) => ({
+    id: row.conversation_id,
+    title: row.title,
+    messageCount: row.message_count,
+  })) as never;
+  const view = render(<LeftSidebar onNewTask={() => undefined} />);
+  fireEvent.click(view.getByRole('button', { name: '打开工作空间 a' }));
+
+  expect(await view.findByRole('button', { name: '打开任务 主会话，a' })).toBeTruthy();
+  expect(view.getByRole('button', { name: '打开会话 主会话' })).toBeTruthy();
+  expect(view.queryAllByRole('button', { name: '打开任务 新任务，a' })).toHaveLength(0);
+  expect(view.queryAllByRole('button', { name: '打开会话 新对话' })).toHaveLength(0);
+});
+
+it('filters Subagent sessions from sidebar search by identity rather than title', async () => {
+  mocks.search.mockResolvedValue([
+    task('agent_session-user-label', { title: '项目会话' }),
+    task('agent_session-00000000-0000-4000-8000-000000000001', { title: 'explorer 搜索命中' }),
+  ]);
+  const view = render(<LeftSidebar onNewTask={() => undefined} />);
+  fireEvent.change(view.getByRole('textbox', { name: '搜索任务或工作空间' }), {
+    target: { value: '搜索' },
+  });
+
+  expect(await view.findByText('项目会话')).toBeTruthy();
+  expect(view.queryByText('explorer 搜索命中')).toBeNull();
+});
+
 it('opens admitted workspace history before slow Agent restoration returns', async () => {
   mocks.workspace.current = workspace('a');
   mocks.workspace.workspaces = [workspace('a')];
@@ -904,4 +944,28 @@ it('reopens the selected conversation from another workbench without reloading i
   fireEvent.click(view.getByRole('button', { name: '打开会话 已选择的会话' }));
   expect(mocks.openChat).toHaveBeenCalledTimes(1);
   expect(mocks.load).not.toHaveBeenCalled();
+});
+
+it('shows the chat while the selected conversation is loading so its approvals can be answered', async () => {
+  mocks.workspace.current = workspace('a');
+  mocks.workspace.workspaces = [workspace('a')];
+  mocks.conversation.conversations = [
+    { id: 'waiting', title: '待审批的会话', archived: false },
+  ] as never;
+  let finish!: (loaded: boolean) => void;
+  mocks.load.mockImplementationOnce((id: string) => {
+    mocks.conversation.loadingId = id;
+    return new Promise<boolean>((resolve) => {
+      finish = resolve;
+    });
+  });
+  const view = render(<LeftSidebar onNewTask={() => undefined} />);
+  fireEvent.click(view.getByRole('button', { name: '打开工作空间 a' }));
+  fireEvent.click(view.getByRole('button', { name: '打开会话 待审批的会话' }));
+  expect(mocks.openChat).toHaveBeenCalledOnce();
+  await act(async () => {
+    mocks.conversation.loadingId = null;
+    finish(false);
+  });
+  expect(mocks.openChat).toHaveBeenCalledOnce();
 });

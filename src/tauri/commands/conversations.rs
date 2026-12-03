@@ -2044,7 +2044,7 @@ pub async fn list_conversations(
 
     let filter = echo_agent::memory::ConversationFilter::default();
     let list = store
-        .list_conversations(filter)
+        .list_conversation_summaries(filter)
         .await
         .map_err(|e| IpcError::Internal(format!("list_conversations DB error: {e}")))?;
 
@@ -2076,7 +2076,6 @@ pub async fn list_conversations(
                 "id": item.id,
                 "conversation_id": item.conversation_id,
                 "title": item.title,
-                "message_count": item.message_count,
                 "created_at": item.created_at,
                 "updated_at": item.updated_at,
                 "archived": archived,
@@ -2089,7 +2088,6 @@ pub async fn list_conversations(
             "id": -1,
             "conversation_id": entry.conversation_id,
             "title": entry.title,
-            "message_count": 0,
             "created_at": entry.created_at,
             "updated_at": entry.updated_at,
             "archived": false,
@@ -2182,25 +2180,53 @@ pub async fn get_conversation(
     id: String,
     limit: Option<usize>,
     workspace_generation: Option<String>,
+    dialogue: Option<bool>,
 ) -> Result<serde_json::Value, IpcError> {
-    get_conversation_inner(
+    get_conversation_selected(
         &state.app_state,
         workspace_id,
         id,
         limit,
         workspace_generation,
+        dialogue.unwrap_or(false),
         std::future::ready(Ok(())),
     )
     .await
 }
 
 // 只读首屏的受控竞态测试缝；生产传入ready，不拥有新的操作状态或存储。
+#[cfg(test)]
 async fn get_conversation_inner<F>(
     state: &echo_agent_app_core::api::AppState,
     workspace_id: String,
     id: String,
     limit: Option<usize>,
     workspace_generation: Option<String>,
+    after_metadata: F,
+) -> Result<serde_json::Value, IpcError>
+where
+    F: std::future::Future<Output = Result<(), IpcError>> + Send,
+{
+    get_conversation_selected(
+        state,
+        workspace_id,
+        id,
+        limit,
+        workspace_generation,
+        false,
+        after_metadata,
+    )
+    .await
+}
+
+// 只读首屏的受控竞态测试缝；生产传入ready，不拥有新的操作状态或存储。
+async fn get_conversation_selected<F>(
+    state: &echo_agent_app_core::api::AppState,
+    workspace_id: String,
+    id: String,
+    limit: Option<usize>,
+    workspace_generation: Option<String>,
+    dialogue: bool,
     after_metadata: F,
 ) -> Result<serde_json::Value, IpcError>
 where
@@ -2221,25 +2247,63 @@ where
         .conversation_store()
         .ok_or_else(|| IpcError::Internal("Conversation store not available".into()))?;
     // 原强快照必须早于独立metadata读取；只取一次有界页，之后沿同一S投影。
-    let read =
-        history::read_page(state, &workspace_id, &generation, &id, None, None, limit).await?;
+    let selection = if dialogue {
+        history::HistorySelection::Dialogue
+    } else {
+        history::HistorySelection::Full
+    };
+    let read = history::read_page(
+        state,
+        &workspace_id,
+        &generation,
+        &id,
+        None,
+        None,
+        limit,
+        selection,
+    )
+    .await?;
     let conv = store
         .get_conversation(&id)
         .await
         .map_err(|error| IpcError::Internal(error.to_string()))?
         .ok_or_else(|| IpcError::NotFound(format!("Conversation '{id}' not found")))?;
     after_metadata.await?;
-    let page = history::project_page(state, &workspace_id, &generation, &id, read).await?;
     let cancel = &state.tasks.cancel_token;
-    let (usage, usage_error) = match control
-        .runtime()
-        .chat_events()
-        .conversation_usage_async(&workspace_id, &id, cancel)
-        .await
-    {
-        Ok(usage) => (Some(usage), None),
-        Err(error) => (None, Some(error.to_string())),
+    let (usage, usage_error) = if dialogue {
+        (None, None)
+    } else {
+        match control
+            .runtime()
+            .chat_events()
+            .conversation_usage_async(&workspace_id, &id, cancel)
+            .await
+        {
+            Ok(usage) => (Some(usage), None),
+            Err(error) => (None, Some(error.to_string())),
+        }
     };
+    let response = history::project_page(state, &workspace_id, &generation, &id, read, |page| {
+        let database_id = page
+            .get("database_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| IpcError::Internal("历史页缺少原物理数据库身份".into()))?;
+        Ok(serde_json::json!({
+            "id":conv.id.to_string(), "conversation_id":conv.conversation_id, "title":conv.title,
+            "dialogue_only":dialogue,
+            "workspace_id":workspace_id, "workspace_generation":generation, "database_id":database_id,
+            "messages":page.get("messages"), "tool_summaries":page.get("tool_summaries"),
+            "created_at":conv.created_at, "updated_at":conv.updated_at,
+            "usage":usage, "usage_error":usage_error,
+            "history": {
+                "snapshot_id":page.get("snapshot_id"),"frozen_message_count":page.get("frozen_message_count"), "has_more":page.get("has_more"),
+                "next_before_id":page.get("next_before_id"),
+                "presentation_complete":page.get("presentation_complete"),
+                "pending_detail_count":page.get("pending_detail_count"),
+            },
+        }))
+    })
+    .await?;
     state
         .workspace_control_for_generation(&workspace_id, &generation)
         .await
@@ -2250,8 +2314,8 @@ where
         .map_err(|error| IpcError::Internal(error.to_string()))?
         .ok_or_else(|| IpcError::NotFound("历史读取期间原会话已删除".into()))?;
     ensure_conversation_identity(&conv, &current)?;
-    let snapshot_id = page
-        .get("snapshot_id")
+    let snapshot_id = response
+        .pointer("/history/snapshot_id")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| IpcError::Internal("历史页缺少快照身份".into()))?;
     let snapshot: history::ScopedSnapshot = history::decode_token(snapshot_id)?;
@@ -2262,21 +2326,6 @@ where
     if cancel.is_cancelled() {
         return Err(IpcError::Validation("会话历史读取已取消".into()));
     }
-    let response = serde_json::json!({
-        "id":conv.id.to_string(), "conversation_id":conv.conversation_id, "title":conv.title,
-        "workspace_id":workspace_id, "workspace_generation":generation,
-        "database_id":page.get("database_id").and_then(serde_json::Value::as_str).ok_or_else(||IpcError::Internal("历史页缺少原物理数据库身份".into()))?,
-        "messages":page.get("messages"), "tool_summaries":page.get("tool_summaries"),
-        "created_at":conv.created_at, "updated_at":conv.updated_at,
-        "usage":usage, "usage_error":usage_error,
-        "history": {
-            "snapshot_id":snapshot_id,"frozen_message_count":page.get("frozen_message_count"), "has_more":page.get("has_more"),
-            "next_before_id":page.get("next_before_id"),
-            "presentation_complete":page.get("presentation_complete"),
-            "pending_detail_count":page.get("pending_detail_count"),
-        },
-    });
-    history::ensure_response_budget(&response)?;
     Ok(response)
 }
 
@@ -2288,6 +2337,26 @@ fn ensure_conversation_identity(
         return Err(IpcError::Validation("历史读取期间会话身份已变更".into()));
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_conversation_subagent_history(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    id: String,
+    snapshot_id: String,
+    cursor: Option<String>,
+) -> Result<serde_json::Value, IpcError> {
+    history::load_subagent_history(
+        &state.app_state,
+        &workspace_id,
+        &workspace_generation,
+        &id,
+        &snapshot_id,
+        cursor,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2361,8 +2430,9 @@ pub async fn get_conversation_history_page(
     snapshot_id: String,
     before: String,
     limit: Option<usize>,
+    dialogue: Option<bool>,
 ) -> Result<serde_json::Value, IpcError> {
-    history::load_page(
+    history::load_selected_page(
         &state.app_state,
         &workspace_id,
         &workspace_generation,
@@ -2370,6 +2440,11 @@ pub async fn get_conversation_history_page(
         Some(snapshot_id),
         Some(before),
         limit,
+        if dialogue.unwrap_or(false) {
+            history::HistorySelection::Dialogue
+        } else {
+            history::HistorySelection::Full
+        },
     )
     .await
 }
@@ -4471,7 +4546,7 @@ pub async fn search_conversations(
     let store = scoped_store(&state, &workspace_id).await?;
 
     let results = store
-        .search_conversations(&query, limit.unwrap_or(20))
+        .search_conversation_summaries(&query, limit.unwrap_or(20))
         .await
         .map_err(|e| IpcError::Internal(format!("search_conversations error: {e}")))?;
     let archived_ids = state
@@ -4488,7 +4563,6 @@ pub async fn search_conversations(
                 "id": item.id,
                 "conversation_id": item.conversation_id,
                 "title": item.title,
-                "message_count": item.message_count,
                 "created_at": item.created_at,
                 "updated_at": item.updated_at,
                 "archived": archived_ids.contains(item.conversation_id.as_str()),

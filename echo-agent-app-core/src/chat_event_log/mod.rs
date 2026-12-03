@@ -23,13 +23,15 @@ pub use stream_write_metrics::{ChatStreamWriteMetrics, ChatStreamWriteObservatio
 mod native_anchor_refs;
 mod native_display_activity;
 mod native_source_refs;
+pub(crate) use native_display_activity::validate_snapshot_activity_bodies;
 pub use native_display_activity::{
     NativeDisplayActivityBodyRef, NativeDisplayActivityHeader, NativeDisplayActivityImportBundle,
     NativeDisplayActivityImportReceipt, NativeDisplayActivityItem, NativeDisplayActivityPage,
     NativeDisplayActivityRequest, approve_native_history_activity_page,
-    build_native_display_activity_import_locator, build_native_display_activity_import_receipt,
-    presentation_from_native_activity_import_bundle, read_native_activity_import_bundle_full,
-    read_native_history_activity_body, verify_native_display_activity_import_receipt,
+    approve_native_history_execution_activity_page, build_native_display_activity_import_locator,
+    build_native_display_activity_import_receipt, presentation_from_native_activity_import_bundle,
+    read_native_activity_import_bundle_full, read_native_history_activity_body,
+    read_subagent_history_page, verify_native_display_activity_import_receipt,
 };
 mod native_display;
 pub use native_display::{

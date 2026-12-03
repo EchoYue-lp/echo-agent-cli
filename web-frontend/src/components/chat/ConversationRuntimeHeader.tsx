@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { type ComponentProps, useEffect, useId, useRef, useState } from 'react';
 import type { Workspace } from '../../api/endpoints';
 import { professionalModeFor, type ProfessionalModePresentation } from '../../lib/workspaceKinds';
 import type {
@@ -115,17 +115,24 @@ export function ConversationRuntimeHeader({
   summary,
   runs,
   onOpenSubagent,
+  history,
 }: {
   workspace: Workspace | null;
   switching?: boolean;
   summary: SubagentScopeSummary;
   runs: readonly SubagentRuntimeRecord[];
   onOpenSubagent: (runId: string, subagentRunId: string) => void;
+  history?: ComponentProps<typeof SubagentStatusPopover>['history'];
 }) {
   return (
     <div className="flex min-w-0 shrink items-center gap-1">
       <ProfessionalModeChip workspace={workspace} switching={switching} />
-      <SubagentStatusPopover summary={summary} runs={runs} onOpenSubagent={onOpenSubagent} />
+      <SubagentStatusPopover
+        summary={summary}
+        runs={runs}
+        onOpenSubagent={onOpenSubagent}
+        history={history}
+      />
     </div>
   );
 }

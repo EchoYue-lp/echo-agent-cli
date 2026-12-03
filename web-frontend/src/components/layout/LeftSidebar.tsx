@@ -37,9 +37,11 @@ import { workspaceIdForView, GLOBAL_WORKSPACE_ID } from '../../lib/viewAddress';
 import { workspaceLocationLabel, workspaceIsRemote } from '../../lib/workspacePresentation';
 import { useToastStore } from '../../stores/toastStore';
 import { useWorkspaceViewStore } from '../../stores/workspaceViewStore';
+import { isSubagentSession } from '../../lib/conversationIdentity';
 
 const WORKSPACE_BATCH = 6;
 const RECENT_PER_WORKSPACE = 8;
+
 interface RecentTask {
   workspaceId: string;
   workspaceGeneration: string;
@@ -170,7 +172,9 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
           // 周期刷新只走有界 Run 索引；不周期扫描全部会话 manifest。
           if (readConversations) {
             try {
-              items = await conversationApi.list(scope.id);
+              items = (await conversationApi.list(scope.id)).filter(
+                (item) => !isSubagentSession(item.conversation_id)
+              );
               conversationMetadata.set(key, items);
             } catch {
               failed.add(scope.id);
@@ -223,7 +227,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                 id: -1,
                 conversation_id: run.conversation_id,
                 title: run.goal || conversation?.title || '新任务',
-                message_count: conversation?.message_count ?? 0,
                 created_at: run.created_at,
                 updated_at: run.updated_at,
               },
@@ -378,20 +381,34 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
       )
         return;
       if (task.hasConversation !== false) {
-        const projected = await loadConversation(
+        let opened = false;
+        const openSelectedChat = () => {
+          if (
+            opened ||
+            useUiStore.getState().navigationEpoch !== epoch ||
+            useConversationStore.getState().newConversationEpoch !== draftEpoch
+          )
+            return;
+          opened = true;
+          useWorkspaceViewStore.getState().openChat();
+        };
+        const loading = loadConversation(
           task.conversation.conversation_id,
           undefined,
           false,
-          () => {
-            if (
-              useUiStore.getState().navigationEpoch === epoch &&
-              useConversationStore.getState().newConversationEpoch === draftEpoch
-            ) {
-              useWorkspaceViewStore.getState().openChat();
-            }
-          }
+          openSelectedChat
         );
+        if (
+          !task.run &&
+          useConversationStore.getState().loadingId === task.conversation.conversation_id
+        )
+          openSelectedChat();
+        const projected = await loading;
         if (!projected) return;
+        if (!task.run) {
+          openSelectedChat();
+          return;
+        }
       }
       if (
         useUiStore.getState().navigationEpoch !== epoch ||
@@ -508,7 +525,10 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
   const isSearchingContent = searchQuery.trim().length > 0;
   const visibleSearchResults =
     searchResultScope === currentSearchScope
-      ? searchResults.filter((conversation) => !conversation.archived)
+      ? searchResults.filter(
+          (conversation) =>
+            !conversation.archived && !isSubagentSession(conversation.conversation_id)
+        )
       : [];
 
   const handleSwitch = async (ws: Workspace) => {
@@ -584,12 +604,13 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
     }
     let opened = false;
     const openProjectedChat = () => {
-      if (useUiStore.getState().navigationEpoch !== epoch) return;
+      if (opened || useUiStore.getState().navigationEpoch !== epoch) return;
       opened = true;
       useWorkspaceViewStore.getState().openChat();
     };
-    const loaded = await loadConversation(convId, undefined, false, openProjectedChat);
-    if (loaded && !opened) openProjectedChat();
+    const loading = loadConversation(convId, undefined, false, openProjectedChat);
+    if (useConversationStore.getState().loadingId === convId) openProjectedChat();
+    if (await loading) openProjectedChat();
   };
 
   const handleSearchResult = async (id: string, scope: string) => {
@@ -667,7 +688,10 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
     sideConversations.map((conversation) => conversation.conversation_id)
   );
   const filteredConversations = conversations.filter(
-    (conversation) => !conversation.archived && !sideConversationIds.has(conversation.id)
+    (conversation) =>
+      !conversation.archived &&
+      !sideConversationIds.has(conversation.id) &&
+      !isSubagentSession(conversation.id)
   );
   const visibleConvs = current ? filteredConversations : [];
 
@@ -793,7 +817,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                   </span>
                 </div>
                 <div className="mt-0.5 flex items-center gap-2 text-xs text-[var(--text-tertiary)] pl-[17px]">
-                  <span>{conv.message_count} 条消息</span>
                   <span>{new Date(conv.updated_at).toLocaleDateString()}</span>
                 </div>
               </div>
@@ -1029,11 +1052,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                                 {conv.title || '新对话'}
                               </span>
                             </div>
-                            {conv.messageCount > 0 && (
-                              <div className="mt-0.5 pl-[17px] text-xs text-[var(--text-tertiary)]">
-                                {conv.messageCount} 条消息
-                              </div>
-                            )}
                           </button>
                           <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100">
                             <button
@@ -1048,9 +1066,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                           </div>
                         </div>
                         {children.map((child) => {
-                          const childMeta = conversations.find(
-                            (item) => item.id === child.conversation_id
-                          );
                           return (
                             <div
                               key={child.conversation_id}
@@ -1113,11 +1128,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                                           {child.unread_count > 9 ? '9+' : child.unread_count}
                                         </span>
                                       )}
-                                    {!child.degraded && childMeta && childMeta.messageCount > 0 && (
-                                      <span className="shrink-0 text-[11px] text-[var(--text-tertiary)]">
-                                        {childMeta.messageCount}
-                                      </span>
-                                    )}
                                   </button>
                                   <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100">
                                     {child.launch_error && (

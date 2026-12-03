@@ -56,7 +56,7 @@ store-backed Webhook ChatCompleted仅在共同Task结果/terminal已提交、读
 
 工作区内部状态位于 `WorkspaceLayout::state_dir(root)` 下的当前格式 `state.sqlite`；用户级根由 `EKO_DATA_DIR` 或默认 `~/.echo` 解析。全局业务与工作区业务分别由各自的数据库 owner 管理，不能以执行 cwd 改变已接纳操作的归属。
 
-`state/business_schema.rs` 是应用业务表的唯一注册点。`infra/factory.rs`、`state/app_state.rs` 和 `workspace/runtime.rs` 将该作用域的同一 owner 注入会话、runtime、任务、聊天、投递、调度、演进、工具和 Trace 后端。Echo 使用 `SchemaScope::Core`，不为这些业务创建通用 `echo_agent_journal_*` 表。 当前内部格式8，旧7/6打开先拒、不读旧payload、不做迁移或head回填。Framework Full30/Core24/User Full10/User Core4是基础组件口径，实际应用业务/FTS/辅助表数量按装配另记。 退役前完整业务装配曾核对为普通57表、FTS虚表1/生成aux5，SQLite系统表另计；该原切点不是无图新schema或产品验收，新组件shape与实建计数另取证。产品全局库沿identified global workspace owner，不能仅因在用户根路径就当作Framework User kind。
+`state/business_schema.rs` 是应用业务表的唯一注册点。`infra/factory.rs`、`state/app_state.rs` 和 `workspace/runtime.rs` 将该作用域的同一 owner 注入会话、runtime、任务、聊天、投递、调度、演进、工具和 Trace 后端。Echo 使用 `SchemaScope::Core`，不为这些业务创建通用 `echo_agent_journal_*` 表。 当前内部格式 9，旧格式 8 及更早版本打开时先拒、不读旧payload、不做迁移或head回填。Framework Full30/Core24/User Full10/User Core4是基础组件口径，实际应用业务/FTS/辅助表数量按装配另记。 退役前完整业务装配曾核对为普通57表、FTS虚表1/生成aux5，SQLite系统表另计；该原切点不是无图新schema或产品验收，新组件shape与实建计数另取证。产品全局库沿identified global workspace owner，不能仅因在用户根路径就当作Framework User kind。
 
 业务恢复前由`BusinessRuntimeAuthority`持有原本地producer lease，复用RootTransactionAuthority的同进程和OS sidecar机制，Review、工具Running、聊天恢复不得早于该准入。guard跟随AppState/Runtime/Workspace原drain，不能用逻辑namespace另取producer key。普通基础DB仍shared，reader/在线backup可共存；这是防止同机双进程误恢复的数据保护，不是full-auto/用户权限门控。
 
@@ -118,6 +118,8 @@ Task current读取先验证原logicalscope与小header，再解正文；typed Ru
 
 默认包包含引擎一致 SQLite 快照、应用托管附件/工具输出和简单 manifest。不可变包以只读检查核原数据库身份/格式、完整性、FK、精确内容及包文件长度/SHA；坏包拒绝且原件不变，不把验收打开当作允许改写包。原外部项目、用户数据库与远端环境仅列依赖，缺失不等于包内文件损坏，也不阻止读取已完整恢复的应用数据。
 
+备份清单 v2 为当前工作区的 `MEMORY.md` 和 `learned-rules.md` 记录存在状态、长度与 SHA-256。应用在原工作区的记忆与规则写入保护内采集这两份文件和 SQLite 快照。变更尚未结算或采集期间检测到文件被外部编辑时，当前备份可重试。恢复将文件写入新根的实际读取位置。再次备份采集新根当前内容，已删除的文件保持缺失。v1 包仍可恢复同一受支持的 SQLite 格式，记忆文件状态显示为未采集。
+
 冷启动从同一 SQLite 快照读取普通聊天和长 Run 的已结算后台命令输出引用，保留仍可读取的产物。创建和恢复备份时按原路径及 SHA 核对这些引用，引用仍在且包内缺失输出时拒绝该备份。
 
 在 Unix 上，应用备份和恢复目录从创建时起限制为所有者访问，发布时沿用该权限。macOS 在创建暂存目录时阻止继承父目录的 ACL。
@@ -140,6 +142,8 @@ cron 配置逐 definition 存 `echo_agent_schedule`，通过 `idx_schedule_curre
 
 长期记忆通过 `SqliteMemoryKv` 实现原 `Store` 接口。演进审计注入 `SqliteChangeLog`；变更操作注入后端无关的 `MutationOperationStore`，Curator 注入 `CuratorStateStore` 的 SQL 实现。仅替换 ChangeLog 不足以消除默认操作文件，因此 builder 必须同时注入这些接缝。
 
+桌面「演进」面板按当前工作区分页管理长期记忆。聊天中的 `remember` 保存草稿，用户在面板确认后条目进入现有的激活与召回流程。修订沿用条目 ID，并核对用户看到的版本。忘记已晋升条目时，面板提示关联规则会一并移除。
+
 Curator 技能、候选 authority、last-run 等当前实体分行保存；候选、Evidence Inbox、Review 和变更操作保持原身份、revision 与指纹。启动恢复只查询未完成操作，不把已结算历史重放回当前 KV 或 Curator。显式审计、幂等身份和回滚 lineage 仍按各自保留合同读取，不能因不再重放而任意清除。
 
 Review 终态读改写在同事务中验证 expected revision/phase；迟到 outcome 不得把 settled 覆盖回 prepared。规则晋升继续区分 prepared、effects_applied 与 committed，只有内存标记、规则源文件、审计和投影真实结算后才推进相位。
@@ -157,7 +161,7 @@ Evidence接受/合并/撤销先由Framework原owner生成无持久效果的opaqu
 
 head每个touched key保一行，只有整个数据库generation退役才能清除；不因操作历史裁剪删除或回填。tip仅文本，不pin Root历史；Undo点查原目标不存在应HistoryUnavailable，但不能因此重造head或阻止新Save。正常open只校验required schema、不枚举keys/100k历史；cold/liveowner重开和backup缺head均先拒、不读旧payload、不自动创建遗失权威。Full可选journal仅在required Core校验成功后显式opt-in。
 
-格式8不读取、迁移或回填旧7/6。Framework Full30/Core24/UserFull10/UserCore4，应用workspace普通57=Core24+原投影/业务33；FTS虚表1/aux5不变，SQLite系统表另计。旧29/23/56或临时漏5投影的52统计保留原切点，不能当当前结构数量。
+当前格式 9 使用整体摘要校验短正文，长正文通过增量 BLOB 读取校验窗口。当前 Echo 应用库的表、字段和索引见 [SQLite 表结构与用途](sqlite-tables.md)。
 
 Root prepared、Save/Merge、Undo与mixed Hot步骤的收尾目标是受影响key的snapshot/witness、pending存在性和目标/receipt点查，不在启动或准备时扫全operation历史。跨await的current witness/同值ABA最终复核、稳定receipt与原batch/tip保留；Root具体新API和混合步骤结算待其writer稳定后补，不先写未稳方法名。Hot源文件仍由原外部effect owner和指纹/phase观察，不伪file+SQLatomic。
 
@@ -167,9 +171,11 @@ Root prepared、Save/Merge、Undo与mixed Hot步骤的收尾目标是受影响ke
 
 原 Message 的 raw/approved、`Some(empty)`、reasoning 签名、opaque payload、多模态 Parts 与大整数通过规范字段和内容引用保持。内容去重不合并来源事实，正文、接纳与 runtime 完成是不同资格。
 
-历史首屏只读最近有限消息，深页使用稳定消息身份、冻结 snapshot 和条数/字节预算；snapshot 绑定数据库、作用域、conversation epoch、transcript generation 与冻结上界。追加不改变冻结前缀；替换、删除重建或代际冲突使旧引用明确失效。
+桌面侧栏使用会话摘要，列表和搜索省略逐会话消息计数。普通历史首屏与向上翻页读取 SQLite 消息序号上的有限候选，只展示用户输入、已确认回复和可核验的执行状态。原有纯文本回复沿其保存正文显示。当前格式的分页边界是消息序号，已确认回复通过原发布来源校验。
 
-大正文、native parts、tool-call 来源和工具摘要按所选页及内容引用按需读取。未加载不等于空，未验证不等于批准。历史可读与模型恢复就绪分别呈现，原 pending 与 typed hydrate 未结算前不能发送。前端合页、锚点与迟到响应归属须通过真实消费者验证，不能由后端接口存在推导完成。
+快照绑定数据库、作用域、会话代次、正文投影代次和冻结上界。追加保留冻结前缀，替换、删除重建和代际变化会使旧引用失效。如果最终 IPC 响应超过 512 KiB，读取沿同一快照和游标减少本页条数，下一页从本页最早的存储位置继续。
+
+展开「执行过程」后查询活动和工具摘要，再按条目读取大正文、原参数和输出。顶部子智能体菜单单独读取已保存的子智能体活动。普通历史浏览直接显示已保存正文，继续发送时通过原恢复接口取得上下文。已有待发送队列会在原恢复接口返回就绪后继续派发原输入。当前 HITL 请求由原查询入口独立读取。
 
 Fork/Side 的目标运行身份、epoch、ordinal 和接纳记录独立。同库可引用不可变内容，跨库须复制目标独立恢复所需内容并核对原回执；源关闭后目标仍须可恢复。可见性分类与 Handoff 沿原 scoped owner 和阶段，不反向污染 canonical transcript。
 

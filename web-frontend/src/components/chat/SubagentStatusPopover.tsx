@@ -130,11 +130,17 @@ export function SubagentStatusPopover({
   runs,
   onOpenSubagent,
   disabled = false,
+  history,
 }: {
   summary: SubagentScopeSummary;
   runs: readonly SubagentRuntimeRecord[];
   onOpenSubagent: (runId: string, subagentRunId: string) => void;
   disabled?: boolean;
+  history?: {
+    state: 'idle' | 'loading' | 'failed' | 'loaded';
+    hasMore: boolean;
+    load: () => void;
+  };
 }) {
   const [open, setOpen] = useState(false);
   const [visibleCount, setVisibleCount] = useState(SUBAGENT_PAGE_SIZE);
@@ -164,7 +170,10 @@ export function SubagentStatusPopover({
     if (!open) setVisibleCount(SUBAGENT_PAGE_SIZE);
   }, [open]);
 
-  const label = subagentHeaderLabel(summary);
+  const label =
+    history?.state === 'idle'
+      ? '子智能体'
+      : (subagentHeaderLabel(summary) ?? (history ? '子智能体' : null));
   if (!label) return null;
   const incomplete = summary.readStatus === 'incomplete';
   const ordered = sortSubagentRuns(runs);
@@ -180,7 +189,10 @@ export function SubagentStatusPopover({
         aria-controls={open ? panelId : undefined}
         aria-haspopup="dialog"
         disabled={disabled}
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => {
+          if (!open && (history?.state === 'idle' || history?.state === 'failed')) history.load();
+          setOpen(!open);
+        }}
         className="flex h-7 max-w-[220px] items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none disabled:opacity-40"
         title={label}
       >
@@ -203,22 +215,34 @@ export function SubagentStatusPopover({
           aria-label="子智能体运行状态"
           className="absolute right-0 top-full z-40 mt-1 w-[320px] max-w-[calc(100vw-24px)] rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] p-1.5 shadow-lg"
         >
-          {summary.readStatus === 'loading' && (
+          {(history?.state === 'loading' || (!history && summary.readStatus === 'loading')) && (
             <p className="px-2 py-3 text-center text-[11px] text-[var(--text-tertiary)]">
               正在读取子智能体记录…
             </p>
           )}
-          {incomplete && (
+          {history?.state === 'failed' && (
+            <button
+              type="button"
+              className="w-full px-2 py-2 text-left text-xs"
+              onClick={history.load}
+            >
+              重试读取子智能体记录
+            </button>
+          )}
+          {incomplete && (!history || history.state === 'loaded') && (
             <p className="mb-1 rounded-md bg-[var(--color-warning-bg)] px-2 py-1 text-[11px] text-[var(--color-warning-text)]">
               子智能体状态不完整，以下为已知记录
               {summary.reasons.length > 0 && `：${summary.reasons.join('；')}`}
             </p>
           )}
-          {summary.readStatus !== 'loading' && ordered.length === 0 && (
-            <p className="px-2 py-3 text-center text-[11px] text-[var(--text-tertiary)]">
-              当前会话还没有子智能体记录
-            </p>
-          )}
+          {(history
+            ? history.state === 'loaded' && !history.hasMore
+            : summary.readStatus !== 'loading') &&
+            ordered.length === 0 && (
+              <p className="px-2 py-3 text-center text-[11px] text-[var(--text-tertiary)]">
+                当前会话还没有子智能体记录
+              </p>
+            )}
           <div className="max-h-[min(360px,50vh)] overflow-y-auto">
             {groups.map((group) => {
               const rows = visible.filter((record) => subagentGroupOf(record) === group);
@@ -252,6 +276,15 @@ export function SubagentStatusPopover({
               className="mt-1 w-full rounded-md px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
             >
               显示更多（剩余 {ordered.length - visible.length}）
+            </button>
+          )}
+          {history?.state === 'loaded' && history.hasMore && (
+            <button
+              type="button"
+              className="w-full px-2 py-2 text-left text-xs"
+              onClick={history.load}
+            >
+              读取更多子智能体记录
             </button>
           )}
         </div>

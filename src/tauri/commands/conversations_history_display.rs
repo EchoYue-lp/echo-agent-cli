@@ -14,6 +14,8 @@ pub(super) struct NativeDisplayRef {
     pub history_message_id: String,
     pub page_before: Option<String>,
     pub page_limit: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dialogue: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -57,6 +59,11 @@ pub(in crate::tauri::commands::conversations) struct NativeDisplayRequest<'a> {
     pub cursor: Option<String>,
 }
 
+fn history_row_id(id: &str) -> Result<i64, IpcError> {
+    i64::try_from(super::native::decimal(id)?)
+        .map_err(|_| IpcError::Validation("原生展示消息身份越界".into()))
+}
+
 pub(in crate::tauri::commands::conversations) async fn read_activity_body(
     state: &echo_agent_app_core::api::AppState,
     workspace: &str,
@@ -80,6 +87,11 @@ pub(in crate::tauri::commands::conversations) async fn read_activity_body(
         Some(request.snapshot_id.into()),
         source.page_before,
         Some(source.page_limit),
+        if source.dialogue {
+            super::HistorySelection::Message(history_row_id(request.history_message_id)?)
+        } else {
+            super::HistorySelection::Full
+        },
     )
     .await?;
     read.page.messages.retain(|row| {
@@ -424,7 +436,7 @@ async fn load_display_fragment(
             after: None,
             position: None,
             body_cursor: None,
-            final_read: false,
+            final_read: source.dialogue,
         });
     let after = match &progress {
         DisplayProgress::Part { after, .. } | DisplayProgress::Final { after, .. } => after.clone(),
@@ -454,19 +466,21 @@ async fn load_display_fragment(
     // The opaque source names the original bounded header page. Re-read that
     // same frozen page, then select its exact row; no client metadata approves
     // a message, and deep pages never trigger a full transcript scan.
-    let mut page = store
-        .get_history_page(
-            context,
-            echo_agent::memory::StoreHistoryPageRequest {
-                conversation_id: snapshot.conversation_id.clone(),
-                snapshot: Some(snapshot.store_snapshot.clone()),
-                before: source.page_before.clone(),
-                limit: source.page_limit,
-                byte_budget: super::RESPONSE_BYTE_BUDGET / 2,
-            },
-        )
-        .await
-        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    let request = echo_agent::memory::StoreHistoryPageRequest {
+        conversation_id: snapshot.conversation_id.clone(),
+        snapshot: Some(snapshot.store_snapshot.clone()),
+        before: source.page_before.clone(),
+        limit: source.page_limit,
+        byte_budget: super::RESPONSE_BYTE_BUDGET / 2,
+    };
+    let mut page = if source.dialogue {
+        super::sqlite_history(store.as_ref())?
+            .history_message(context, request, history_row_id(history_message_id)?)
+            .await
+    } else {
+        store.get_history_page(context, request).await
+    }
+    .map_err(|error| IpcError::Validation(error.to_string()))?;
     page.messages.retain(|message| {
         message.id.map(|id| id.to_string()).as_deref() == Some(history_message_id)
     });
@@ -485,13 +499,37 @@ async fn load_display_fragment(
         store_snapshot: page.snapshot.clone(),
     };
     if matches!(row.role.as_str(), "user" | "tool") {
+        if source.dialogue {
+            let id = history_row_id(history_message_id)?;
+            let hidden = state
+                .internal_message_ids_for_history_page(
+                    workspace,
+                    conversation_id,
+                    page.snapshot.conversation_epoch,
+                    &[id],
+                )
+                .await
+                .map_err(IpcError::Internal)?;
+            if hidden.contains(&id) {
+                let side =
+                    echo_agent_app_core::api::side_conversation::SideConversationService::new(
+                        std::sync::Arc::clone(&state.agent_router),
+                    )
+                    .relation_for_child(std::sync::Arc::clone(&store), workspace, conversation_id)
+                    .await
+                    .map_err(|error| IpcError::Internal(error.to_string()))?;
+                if side.is_none() {
+                    return Err(IpcError::Validation("资源消息不在可见会话历史中".into()));
+                }
+            }
+        }
         let resource_after = match progress {
             DisplayProgress::Resources { after } => after,
             DisplayProgress::Part {
                 after: None,
                 position: None,
                 body_cursor: None,
-                final_read: false,
+                ..
             } if next.is_none() => None,
             _ => return Err(IpcError::Validation("资源展示游标不属于原消息类型".into())),
         };
@@ -605,7 +643,11 @@ async fn load_display_fragment(
     .map_err(|error| IpcError::Validation(error.to_string()))?;
     // An independently witnessed final body is readable immediately, without
     // forcing thousands of original activity deltas through IPC first.
-    if next.is_none() && approval.final_answer_confirmed && approval.approved_content.is_some() {
+    if next.is_none()
+        && !source.dialogue
+        && approval.final_answer_confirmed
+        && approval.approved_content.is_some()
+    {
         progress = DisplayProgress::Final {
             after: after.clone(),
             body_cursor: None,
@@ -636,6 +678,7 @@ async fn load_display_fragment(
     let mut activity_source = approval.turn_source.clone();
     let reading_tools = matches!(&progress, DisplayProgress::Tools { .. });
     let reading_activity = matches!(&progress, DisplayProgress::Activity { .. });
+    let source_ref_is_dialogue = source.dialogue;
     let has_tools = selected
         .selector
         .tool_calls
@@ -975,21 +1018,74 @@ async fn load_display_fragment(
             source,
             after: activity_after,
         } => {
-            let activity = chat::approve_native_history_activity_page(
-                &control.runtime().chat_events(),
-                store.as_ref(),
-                context,
-                &selected,
-                &source,
-                chat::NativeDisplayActivityRequest {
-                    after: activity_after,
-                    limit: 50,
-                    byte_budget: 64 * 1024,
-                },
-                cancel,
-            )
-            .await
+            let request = chat::NativeDisplayActivityRequest {
+                after: activity_after,
+                limit: 50,
+                byte_budget: 64 * 1024,
+            };
+            let log = control.runtime().chat_events();
+            let activity = if source_ref_is_dialogue {
+                chat::approve_native_history_execution_activity_page(
+                    &log,
+                    store.as_ref(),
+                    context,
+                    &selected,
+                    &source,
+                    request,
+                    cancel,
+                )
+                .await
+            } else {
+                chat::approve_native_history_activity_page(
+                    &log,
+                    store.as_ref(),
+                    context,
+                    &selected,
+                    &source,
+                    request,
+                    cancel,
+                )
+                .await
+            }
             .map_err(|error| IpcError::Validation(error.to_string()))?;
+            if source_ref_is_dialogue && local_owner_provenance {
+                let lookups = activity
+                    .items
+                    .iter()
+                    .filter_map(|item| {
+                        let chat::NativeDisplayActivityItem::Inline { record } = item else {
+                            return None;
+                        };
+                        let chat::NativePresentationPayload::ToolCall { call_id, .. } =
+                            &record.payload
+                        else {
+                            return None;
+                        };
+                        Some(super::super::super::tool_executions::ToolExecutionLookup {
+                            owner:
+                                echo_agent_app_core::api::tool_execution::ToolExecutionOwner::Chat {
+                                    message_id: source.root_turn_id.clone(),
+                                },
+                            call_id: call_id.clone(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let repository = control.runtime().tool_executions();
+                let activity_workspace = workspace.to_string();
+                let activity_conversation = conversation_id.to_string();
+                let summaries = tokio::task::spawn_blocking(move || {
+                    super::super::super::tool_executions::summaries_for_page(
+                        &repository,
+                        &activity_workspace,
+                        &activity_conversation,
+                        &lookups,
+                    )
+                })
+                .await
+                .map_err(|error| IpcError::Internal(error.to_string()))??;
+                tool_summaries.extend(summaries.summaries);
+                pending = pending.saturating_add(summaries.pending_detail_count);
+            }
             pending = pending.saturating_add(activity.pending_detail_count);
             if activity.has_more {
                 following = Some(cursor(

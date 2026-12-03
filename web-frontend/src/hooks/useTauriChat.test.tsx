@@ -1066,6 +1066,56 @@ describe('useTauriChat foreground turn recovery', () => {
     hook.unmount();
   });
 
+  it('restores a cold conversation before dispatching its saved GUI input', async () => {
+    const id = 'cold-queued-conversation';
+    const snapshotId = 'cold-queued-snapshot';
+    const input = inputProjection('durable-input', id, 'continue after restart');
+    const restoration = deferred<ReturnType<typeof historyDomainRestore>>();
+    useConversationStore.setState({
+      activeId: id,
+      history: {
+        ...initialHistoryReadState,
+        conversationId: id,
+        workspaceGeneration: 'global',
+        snapshotId,
+        pages: 1,
+        dialogueOnly: true,
+      },
+    });
+    mocks.apiInvoke.mockImplementation(async (command: string) => {
+      if (command === 'get_active_chat_turn') return null;
+      if (command === 'list_queued_chat_inputs') return { queue_revision: 7, items: [input] };
+      if (command === 'restore_conversation') return restoration.promise;
+      return { kind: 'queued' };
+    });
+    renderHook(() => useTauriChat());
+    await waitFor(() =>
+      expect(mocks.apiInvoke).toHaveBeenCalledWith('restore_conversation', {
+        workspaceId: 'global',
+        workspaceGeneration: 'global',
+        id,
+        snapshotId,
+      })
+    );
+    expect(mocks.apiInvoke).not.toHaveBeenCalledWith('replay_chat_events', expect.anything());
+    expect(mocks.apiInvoke).not.toHaveBeenCalledWith('send_chat_message', expect.anything());
+    await act(async () =>
+      restoration.resolve(historyDomainRestore('global', id, 'global', snapshotId))
+    );
+    await waitFor(() =>
+      expect(mocks.apiInvoke).toHaveBeenCalledWith('send_chat_message', {
+        request: expect.objectContaining({
+          conversationId: id,
+          inputIdentity: input.receipt.identity,
+          expectedQueueRevision: 7,
+        }),
+      })
+    );
+    expect(
+      mocks.apiInvoke.mock.calls.filter(([command]) => command === 'send_chat_message')
+    ).toHaveLength(1);
+  });
+
   it('abandons only an exact recovery-required channel input', async () => {
     const conversationId = 'conversation-channel-recovery';
     useConversationStore.setState({ activeId: conversationId });

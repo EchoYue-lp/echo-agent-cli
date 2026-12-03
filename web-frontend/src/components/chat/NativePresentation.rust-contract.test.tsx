@@ -105,9 +105,11 @@ afterEach(cleanup);
 describe('原Rust领域夹具经合成当前传输身份进入store与React（非真实IPC验收）', () => {
   it('保持原cursor交错、共享补充、子运行及最终结果外的图表', async () => {
     const source = cold.cold.source;
-    expect(await useConversationStore.getState().loadConversation(source.conversation_id)).toBe(
-      true
-    );
+    expect(
+      await useConversationStore
+        .getState()
+        .loadConversation(source.conversation_id, undefined, false, undefined, false)
+    ).toBe(true);
     expect(mocks.get).toHaveBeenCalledWith(source.workspace_id, source.conversation_id, {
       limit: 50,
       workspaceGeneration: 'synthetic-domain-generation',

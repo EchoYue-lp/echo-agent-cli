@@ -3,7 +3,11 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTauriChat } from './useTauriChat';
 import { useChatStore } from '../stores/chatStore';
-import { useConversationStore } from '../stores/conversationStore';
+import {
+  conversationCanSubmit,
+  initialHistoryReadState,
+  useConversationStore,
+} from '../stores/conversationStore';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import { resetChatEventCursorsForTest } from './chatEventSequencer';
 import type {
@@ -90,6 +94,9 @@ beforeEach(() => {
     workspaceId: 'global',
     activeId: 'conversation',
     isLoading: false,
+    loadingId: null,
+    failedHistoryId: null,
+    history: initialHistoryReadState,
     newConversationEpoch: 0,
   });
   useChatStore.getState().clearMessages();
@@ -118,6 +125,137 @@ function setup(current: CurrentGuiHitlPage, replay = emptyReplay) {
 }
 
 describe('useTauriChat current HITL recovery', () => {
+  it('loads and answers the selected conversation approvals before history finishes and after history fails', async () => {
+    const selected = 'waiting-conversation';
+    const makeApproval = (turn: string): HitlRequestIdentity => ({
+      ...identity,
+      kind: 'approval',
+      request_id: `approval-${turn}`,
+      response_target: `target-${turn}`,
+      scope: { ...identity.scope, conversation_id: selected, turn_id: turn },
+    });
+    const parent = makeApproval('root');
+    const child = makeApproval('child');
+    const page = {
+      ...currentPage(true),
+      conversation_id: selected,
+      items: [parent].map((request) => ({
+        ...currentPage(true).items[0]!,
+        identity: request,
+      })),
+    };
+    let failHistory!: (error: Error) => void;
+    const history = new Promise((_, reject) => {
+      failHistory = reject;
+    });
+    let finishOld!: (page: CurrentGuiHitlPage) => void;
+    const oldPage = new Promise<CurrentGuiHitlPage>((resolve) => {
+      finishOld = resolve;
+    });
+    transport.invoke.mockImplementation(async (command, args) => {
+      if (command === 'get_conversation') return history;
+      if (command === 'get_current_gui_hitl_requests')
+        return args.conversationId === selected ? page : oldPage;
+      if (command === 'get_current_gui_hitl_request')
+        return {
+          ...page,
+          identity: args.identity,
+          revision: 'original-revision',
+          event_id: args.identity.request_id,
+          content_hash: 'original-hash',
+          payload_json: JSON.stringify({
+            source: 'approval_request',
+            event: {
+              identity: args.identity,
+              request_id: args.identity.request_id,
+              prompt: '同意操作？',
+              tool_name: 'fixture',
+              args: {},
+            },
+          }),
+        };
+      if (command === 'send_approval_response')
+        return { submitted: true, response_target: args.responseTarget };
+      if (command === 'replay_chat_events') return emptyReplay;
+      if (command === 'list_queued_chat_inputs') return { queue_revision: 0, items: [] };
+      return null;
+    });
+    const hook = renderHook(() => useTauriChat());
+    await waitFor(() =>
+      expect(transport.invoke).toHaveBeenCalledWith(
+        'get_current_gui_hitl_requests',
+        expect.objectContaining({ conversationId: 'conversation' })
+      )
+    );
+    let opening!: Promise<boolean>;
+    act(() => {
+      opening = useConversationStore.getState().loadConversation(selected);
+    });
+    await waitFor(() =>
+      expect(useChatStore.getState().currentGuiHitl?.items.map((item) => item.identity)).toEqual([
+        parent,
+      ])
+    );
+    expect(useConversationStore.getState().isLoading).toBe(true);
+    await waitFor(() => expect(transport.listeners.has('chat://event')).toBe(true));
+    page.items.push({ ...page.items[0]!, identity: child });
+    await act(async () =>
+      transport.listeners.get('chat://event')?.({
+        payload: {
+          ...requestEnvelope(),
+          conversation_id: selected,
+          payload: {
+            source: 'approval_request',
+            event: {
+              identity: child,
+              request_id: child.request_id,
+              prompt: '同意子智能体的操作？',
+              tool_name: 'fixture',
+              args: {},
+            },
+          },
+        },
+      })
+    );
+    await waitFor(() =>
+      expect(useChatStore.getState().currentGuiHitl?.items.map((item) => item.identity)).toEqual([
+        parent,
+        child,
+      ])
+    );
+    await act(async () => {
+      finishOld(currentPage(true));
+      expect(await hook.result.current.loadCurrentGuiHitlRequest(child)).toBe(true);
+      await hook.result.current.sendApproval(child, true);
+      failHistory(new Error('受控历史读取失败'));
+      expect(await opening).toBe(false);
+    });
+    await waitFor(() => expect(useChatStore.getState().currentGuiHitl?.reading).toBe(false));
+    expect(
+      conversationCanSubmit(useConversationStore.getState(), {
+        workspaceId: 'global',
+        workspaceGeneration: 'global',
+      })
+    ).toBe(false);
+    await act(async () => {
+      expect(await hook.result.current.loadCurrentGuiHitlRequest(parent)).toBe(true);
+      await hook.result.current.sendApproval(parent, false);
+    });
+    expect(
+      transport.invoke.mock.calls
+        .filter(([command]) => command === 'send_approval_response')
+        .map(([, args]) => [
+          args.conversationId,
+          args.expectedActiveTurnId,
+          args.responseTarget,
+          args.approved,
+        ])
+    ).toEqual([
+      [selected, 'child', child.response_target, true],
+      [selected, 'root', parent.response_target, false],
+    ]);
+  });
+
   it('rechecks GUI eligibility for the paired raw duplicate while preserving one canonical history question', async () => {
     const current = currentPage(false);
     setup(current);

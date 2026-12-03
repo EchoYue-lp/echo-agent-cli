@@ -11,6 +11,7 @@ interface ExecutionProcessGroupProps {
   activityCount?: number;
   /** 仅在没有活动计数时使用的补充说明。 */
   statusLabel?: string;
+  onToggle?: (expanded: boolean) => void;
   children: ReactNode;
 }
 
@@ -26,6 +27,7 @@ export const ExecutionProcessGroup = memo(function ExecutionProcessGroup({
   toolFailureCount = 0,
   activityCount,
   statusLabel = '已完成',
+  onToggle,
   children,
 }: ExecutionProcessGroupProps) {
   const [completedExpanded, setCompletedExpanded] = useState(false);
@@ -40,15 +42,21 @@ export const ExecutionProcessGroup = memo(function ExecutionProcessGroup({
     ? activityCount
       ? `已恢复 ${activityCount} 项 · 部分记录未恢复`
       : '历史执行状态未恢复'
-    : activityCount != null
-      ? `执行过程 · ${activityCount} 项活动`
-      : `执行过程 ${statusLabel}`;
+    : onToggle && !activityCount
+      ? '执行过程'
+      : activityCount != null
+        ? `执行过程 · ${activityCount} 项活动`
+        : `执行过程 ${statusLabel}`;
 
   return (
     <div className="my-0.5 min-w-0">
       <button
         type="button"
-        onClick={() => setCompletedExpanded((value) => !value)}
+        onClick={() => {
+          const expanded = !completedExpanded;
+          setCompletedExpanded(expanded);
+          onToggle?.(expanded);
+        }}
         className="flex min-h-7 w-full min-w-0 items-center gap-1.5 py-0.5 text-left text-[12px] text-[var(--text-tertiary)]"
         aria-expanded={completedExpanded}
         aria-label={completedExpanded ? '折叠执行过程' : '展开执行过程'}

@@ -55,20 +55,6 @@ pub(crate) fn ensure_workspace_schema(database: &SqliteDatabase) -> anyhow::Resu
 }
 
 const WORKSPACE_PROJECTION_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS echo_agent_history_entry (
-    conversation_id TEXT NOT NULL REFERENCES echo_agent_conversation(conversation_id) ON DELETE CASCADE,
-    epoch INTEGER NOT NULL CHECK (epoch > 0),
-    projection_generation TEXT NOT NULL,
-    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
-    message_id INTEGER NOT NULL,
-    root_turn_id TEXT,
-    native_source_key TEXT,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (conversation_id, epoch, projection_generation, ordinal),
-    FOREIGN KEY (message_id, conversation_id) REFERENCES echo_agent_message(id, conversation_id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_history_entry_message ON echo_agent_history_entry(message_id);
-
 CREATE TABLE IF NOT EXISTS echo_agent_conversation_visibility (
     conversation_id TEXT PRIMARY KEY REFERENCES echo_agent_conversation(conversation_id) ON DELETE CASCADE,
     archived INTEGER NOT NULL CHECK (archived IN (0, 1)),

@@ -21,7 +21,9 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { evolutionApi } from '../../api/endpoints';
+import { isTauri } from '../../lib/tauri-bridge';
 import { useToastStore } from '../../stores/toastStore';
+import { ManagedMemorySection } from './ManagedMemorySection';
 import type {
   CuratorStatus,
   CuratorTransition,
@@ -437,6 +439,8 @@ export function EvolutionPanel() {
           </div>
         )}
       </section>
+
+      {isTauri() && <ManagedMemorySection />}
 
       <section>
         <div className="flex items-center justify-between mb-3">

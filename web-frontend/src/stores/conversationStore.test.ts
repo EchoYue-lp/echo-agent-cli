@@ -91,6 +91,7 @@ import { useWorkspaceStore } from './workspaceStore';
 import { useChatStore } from './chatStore';
 import {
   chatMessagesToSaved,
+  ensureConversationReady,
   initialHistoryReadState,
   restoredMessageId,
   useConversationStore,
@@ -1300,7 +1301,7 @@ describe('conversation message identity', () => {
           id: 'side-1',
           title: 'Old title',
           lastMessage: '',
-          messageCount: 1,
+
           createdAt: 1,
           updatedAt: 2,
           workspaceId: 'workspace-1',
@@ -1441,7 +1442,7 @@ describe('conversation message identity', () => {
           id: 'conversation-1',
           title: 'First',
           lastMessage: '',
-          messageCount: 2,
+
           createdAt: 1,
           updatedAt: 2,
           workspaceId: 'workspace-1',
@@ -1468,7 +1469,7 @@ describe('conversation message identity', () => {
           id: 'conversation-1',
           title: 'First',
           lastMessage: '',
-          messageCount: 2,
+
           createdAt: 1,
           updatedAt: 2,
           workspaceId: 'workspace-1',
@@ -1497,7 +1498,7 @@ describe('conversation message identity', () => {
             id: 'conversation-1',
             title: '原待删除会话',
             lastMessage: '',
-            messageCount: 1,
+
             createdAt: 1,
             updatedAt: 1,
             workspaceId: 'workspace-1',
@@ -1532,7 +1533,7 @@ describe('conversation message identity', () => {
             id: 'conversation-1',
             title: '后继同名会话',
             lastMessage: '',
-            messageCount: 1,
+
             createdAt: 2,
             updatedAt: 2,
             workspaceId: targetWorkspace,
@@ -1557,7 +1558,7 @@ describe('conversation message identity', () => {
           id: 'conversation-1',
           title: 'Primary',
           lastMessage: '',
-          messageCount: 2,
+
           createdAt: 1,
           updatedAt: 2,
           workspaceId: 'workspace-1',
@@ -1566,7 +1567,7 @@ describe('conversation message identity', () => {
           id: 'side-1',
           title: 'Side',
           lastMessage: '',
-          messageCount: 1,
+
           createdAt: 1,
           updatedAt: 2,
           workspaceId: 'workspace-1',
@@ -2855,6 +2856,46 @@ describe('冻结身份与原生批准正文的真实消费边界', () => {
     expect(contents()).toEqual(['当前实时正文']);
   });
 
+  it.each([true, false])(
+    'keeps dialogue body and activity in either completion order (%s)',
+    async (bodyFirst) => {
+      const text = '最终正文';
+      const descriptor = reference(text);
+      const body = deferred<Record<string, unknown>>();
+      const activity = deferred<ReturnType<typeof approvedPartPage>>();
+      mocks.readHistoryContent.mockReturnValueOnce(body.promise);
+      mocks.nativeDisplayPage.mockReturnValueOnce(activity.promise);
+      await openFirstPage(
+        [{ ...nativeMessage(), final_answer_confirmed: true, content_ref: descriptor }],
+        { dialogue_only: true }
+      );
+      const id = useChatStore.getState().messages[0]!.id;
+      const process = useConversationStore.getState().loadNativeHistoryMessage(id);
+      const finishBody = () =>
+        body.resolve({
+          ref: descriptor.ref,
+          bytes: descriptor.bytes,
+          content: text,
+          complete: true,
+          next_cursor: null,
+        });
+      const finishActivity = () => activity.resolve(approvedPartPage('过程', '过程', true, null));
+      const bodyLoaded = () => expect(contents()).toEqual([text]);
+      if (bodyFirst) {
+        finishBody();
+        await waitFor(bodyLoaded);
+        finishActivity();
+      } else {
+        finishActivity();
+        expect(await process).toBe(true);
+        finishBody();
+      }
+      expect(await process).toBe(true);
+      await waitFor(bodyLoaded);
+      expect(useChatStore.getState().messages[0]?.assistantBlocks?.[0]?.content).toBe('过程');
+    }
+  );
+
   it('rebases a verified native body on metadata loaded while its digest is paused', async () => {
     const digest = webcrypto.subtle.digest.bind(webcrypto.subtle);
     const barrier = deferred<ArrayBuffer>();
@@ -3111,6 +3152,23 @@ describe('冻结身份与原生批准正文的真实消费边界', () => {
 });
 
 describe('历史分页读取', () => {
+  it('shows cold dialogue without activity requests until expanded or a send requires restore', async () => {
+    mocks.getConversation.mockResolvedValueOnce(
+      firstPage([historyMessage('1', '已保存的用户问题')], {
+        dialogue_only: true,
+      })
+    );
+    expect(await useConversationStore.getState().loadConversation('conversation-1')).toBe(true);
+    expect(contents()).toEqual(['已保存的用户问题']);
+    expect(mocks.nativeDisplayPage).not.toHaveBeenCalled();
+    expect(mocks.listToolExecutions).not.toHaveBeenCalled();
+    expect(mocks.restoreConversation).not.toHaveBeenCalled();
+    const scope = { workspaceId: 'global', workspaceGeneration: 'global' };
+    expect(await ensureConversationReady(scope)).toBe(true);
+    expect(mocks.restoreConversation).toHaveBeenCalledTimes(1);
+    expect(useConversationStore.getState().history.restore).toBe('ready');
+  });
+
   it('首屏按最近一页读取并绑定后端快照、游标与部分页状态', async () => {
     await openFirstPage([historyMessage('8', '最近一页')], {
       history: {
@@ -3125,6 +3183,7 @@ describe('历史分页读取', () => {
     expect(mocks.getConversation).toHaveBeenCalledWith('global', 'conversation-1', {
       limit: HISTORY_PAGE_LIMIT,
       workspaceGeneration: 'global',
+      dialogue: true,
     });
     expect(mocks.conversationHistoryPage).not.toHaveBeenCalled();
     expect(contents()).toEqual(['最近一页']);

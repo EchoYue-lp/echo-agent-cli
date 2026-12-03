@@ -146,27 +146,7 @@ async fn switch_opened_workspace_with_connection(
         )
         .await
         .map_err(|error| IpcError::Internal(format!("Failed to switch workspace: {error}")))?;
-    let conversation_count = match app_state.conversation_store().await {
-        Some(store) => {
-            let filter = echo_agent::memory::ConversationFilter::default();
-            match store.list_conversations(filter).await {
-                Ok(conversations) => conversations.len(),
-                Err(error) => {
-                    tracing::error!(%error, "failed to list conversations after workspace switch");
-                    0
-                }
-            }
-        }
-        None => {
-            tracing::error!("conversation store is unavailable after workspace switch");
-            0
-        }
-    };
-    tracing::info!(
-        workspace = %workspace_id,
-        conversation_count,
-        "Switched workspace via IPC"
-    );
+    tracing::info!(workspace = %workspace_id, "Switched workspace via IPC");
     let workspace = app_state.current_workspace().await.ok_or_else(|| {
         IpcError::Internal(format!(
             "Workspace transition for '{}' completed without publishing a current workspace",
@@ -177,7 +157,6 @@ async fn switch_opened_workspace_with_connection(
         "success": true,
         "workspace": workspace,
         "transition": transition,
-        "debug_conversation_count": conversation_count,
     }))
 }
 

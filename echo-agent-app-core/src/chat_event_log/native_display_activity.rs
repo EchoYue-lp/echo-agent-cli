@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::conversation_projection::{NativeHistoryImport, NativeTurnSource};
+use crate::tasks::task_runtime::executor::ExecEvent;
 use echo_agent::agent::CancellationToken;
 use echo_agent::memory::{
     ConversationStore, PersistenceCallContext, SqliteConversationStore, StoreHistoryContentChunk,
@@ -124,6 +125,18 @@ struct StoredActivity {
     body_content_id: String,
     body_bytes: u64,
     body_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attribution: Option<ActivityAttribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subagent_preview: Option<Box<ExecEvent>>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ActivityAttribution {
+    Execution(String),
+    ParentExecution(String),
+    Turn(String),
+    Unknown,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CallGroup {
@@ -164,6 +177,222 @@ struct ActivityBodyToken {
 struct BodyCursor {
     reference_sha256: String,
     offset: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SubagentHistoryCursor {
+    generation: JournalIdentity,
+    snapshot_sha256: String,
+    head: u64,
+    partition: String,
+    position: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SubagentHistoryPage {
+    pub records: Vec<SubagentHistoryRecord>,
+    pub next_cursor: Option<String>,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SubagentHistoryRecord {
+    #[serde(flatten)]
+    record: NativePresentationRecord,
+    preview_only: bool,
+}
+
+fn subagent_preview(event: &ExecEvent) -> Box<ExecEvent> {
+    let mut payload = serde_json::Map::new();
+    for field in ["task", "mode", "isolation", "stream_id"] {
+        if let Some(value) = event.payload.get(field).and_then(serde_json::Value::as_str) {
+            let preview: String = value.chars().take(256).collect();
+            payload.insert(field.into(), preview.into());
+        }
+    }
+    for field in [
+        "duration_ms",
+        "tokens_used",
+        "iterations",
+        "background",
+        "requested_after",
+        "available_from",
+        "latest_sequence",
+    ] {
+        if let Some(value) = event.payload.get(field)
+            && (value.is_number() || value.is_boolean() || value.is_null())
+        {
+            payload.insert(field.into(), value.clone());
+        }
+    }
+    Box::new(ExecEvent {
+        workspace_id: event.workspace_id.clone(),
+        conversation_id: event.conversation_id.clone(),
+        run_id: event.run_id.clone(),
+        scope: event.scope,
+        execution_id: event.execution_id.clone(),
+        event: event.event,
+        agent: event.agent.clone(),
+        payload: payload.into(),
+        framework_event: event.framework_event.clone(),
+    })
+}
+
+/// Subagent navigation reads only already published lifecycle activities.
+pub async fn read_subagent_history_page(
+    log: &ChatEventLog,
+    context: PersistenceCallContext,
+    scope: NativeHistoryManifestScope,
+    cursor: Option<String>,
+) -> Result<SubagentHistoryPage, ChatEventLogError> {
+    let database = log.store.get()?.database().clone();
+    if database.database_id().to_string() != scope.store_snapshot.database_id {
+        return Err(ChatEventLogError::NativeHistoryReadChanged);
+    }
+    database
+        .read(Some(context), move |connection| {
+            Ok(read_subagent_history_in_connection(
+                connection,
+                scope,
+                cursor.as_deref(),
+            ))
+        })
+        .await
+        .map_err(storage)?
+}
+
+fn read_subagent_history_in_connection(
+    connection: &Connection,
+    scope: NativeHistoryManifestScope,
+    cursor: Option<&str>,
+) -> Result<SubagentHistoryPage, ChatEventLogError> {
+    const LIMIT: i64 = 24;
+    let tx = echo_agent::sqlite::rusqlite::Transaction::new_unchecked(
+        connection,
+        echo_agent::sqlite::rusqlite::TransactionBehavior::Deferred,
+    )
+    .map_err(storage)?;
+    let workspace = scope.workspace_id;
+    let conversation = scope.store_snapshot.conversation_id;
+    let owner = chat_event_scope(&workspace, &conversation);
+    let snapshot_sha256 = sha(scope.store_snapshot.snapshot_id.as_bytes());
+    let mut page = SubagentHistoryPage {
+        records: Vec::new(),
+        next_cursor: None,
+        incomplete: false,
+    };
+    let latest = current_chat_position(&tx, &owner)?;
+    if latest == 0 && cursor.is_none() {
+        return Ok(page);
+    }
+    let generation =
+        read_chat_generation(&tx, &owner)?.ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+    let mut seek = match cursor {
+        Some(value) => parse::<SubagentHistoryCursor>("subagent-history-v1", value)?,
+        None => SubagentHistoryCursor {
+            generation: generation.clone(),
+            snapshot_sha256: snapshot_sha256.clone(),
+            head: latest,
+            partition: String::new(),
+            position: 0,
+        },
+    };
+    if seek.generation != generation
+        || seek.snapshot_sha256 != snapshot_sha256
+        || seek.head > latest
+        || seek.position > seek.head
+    {
+        return Err(ChatEventLogError::NativeHistoryReadChanged);
+    }
+    page.incomplete = coverage(&tx, &owner).is_err();
+    let mut statement = tx
+        .prepare(
+            "SELECT c.control_id,c.status,c.position FROM echo_agent_chat_control c
+         JOIN echo_agent_content_blob b ON b.content_id=c.payload_content_id
+         WHERE c.workspace_id=?1 AND c.conversation_id=?2 AND c.control_kind=?3
+           AND (c.status,c.position)>(?4,?5) AND c.position<=?6
+           AND json_extract(CAST(b.payload AS TEXT),'$.header.payload_kind')='subagent'
+         ORDER BY c.status,c.position,c.control_id LIMIT ?7",
+        )
+        .map_err(storage)?;
+    let mut rows = statement
+        .query(params![
+            workspace,
+            conversation,
+            KIND,
+            seek.partition,
+            encode_sequence(seek.position).as_slice(),
+            encode_sequence(seek.head).as_slice(),
+            LIMIT + 1,
+        ])
+        .map_err(storage)?;
+    let mut count = 0;
+    while let Some(row) = rows.next().map_err(storage)? {
+        if count == LIMIT {
+            page.next_cursor = Some(token("subagent-history-v1", &seek)?);
+            break;
+        }
+        let id: String = row.get(0).map_err(storage)?;
+        let partition_key: String = row.get(1).map_err(storage)?;
+        let position =
+            decode_sequence(&row.get::<_, Vec<u8>>(2).map_err(storage)?).map_err(storage)?;
+        let current = read_bounded_control(&tx, &owner, &id)?
+            .ok_or_else(|| storage("selected Subagent history activity disappeared"))?;
+        let stored: StoredActivity = serde_json::from_value(current.payload).map_err(storage)?;
+        let root = &stored.header.scope.root_turn_id;
+        let source = NativeTurnSource {
+            workspace_id: workspace.clone(),
+            conversation_id: conversation.clone(),
+            root_turn_id: root.clone(),
+            turn_id: stored.header.scope.turn_id.clone(),
+            execution_id: String::new(),
+        };
+        validate_header(
+            &stored,
+            &source,
+            &stream_id(&workspace, Some(&conversation), root)?,
+            position,
+        )?;
+        if partition_key != partition(root) || current.position != Some(position) {
+            return Err(invalid(
+                "Subagent history activity has another seek identity",
+            ));
+        }
+        let preview_only = stored.body_bytes > INLINE_BYTES as u64;
+        let record = if preview_only {
+            validate_body_header(&tx, &stored)?;
+            let event = match stored.subagent_preview {
+                Some(event) => event,
+                None => match load_record(&tx, &stored)?.payload {
+                    NativePresentationPayload::Subagent { event } => subagent_preview(&event),
+                    _ => return Err(invalid("Subagent history activity has another kind")),
+                },
+            };
+            NativePresentationRecord {
+                cursor: stored.header.cursor,
+                event_id: stored.header.event_id,
+                content_hash: stored.header.content_hash,
+                timestamp: stored.header.timestamp,
+                scope: stored.header.scope,
+                payload: NativePresentationPayload::Subagent { event },
+            }
+        } else {
+            load_record(&tx, &stored)?
+        };
+        if !matches!(&record.payload, NativePresentationPayload::Subagent { event }
+            if event.workspace_id == workspace && event.conversation_id == conversation)
+        {
+            return Err(invalid("Subagent history activity has another scope"));
+        }
+        page.records.push(SubagentHistoryRecord {
+            record,
+            preview_only,
+        });
+        seek.partition = partition_key;
+        seek.position = position;
+        count += 1;
+    }
+    Ok(page)
 }
 
 fn payload_kind(payload: &NativePresentationPayload) -> &'static str {
@@ -392,35 +621,38 @@ pub(super) fn commit_native_display_activity(
     };
     let body = encoded(&record)?;
     let body_content_id = echo_agent::sqlite::put_content(connection, CODEC_JSON, &body)?;
-    // The public body is a real FK from a typed current publication row.
-    // A content id embedded only in the small JSON header would not survive GC.
-    let body_key = format!(
-        "activity-body:{}:{:016x}",
-        partition(&event.root_turn_id),
-        event.sequence
-    );
-    let retained: Option<(String, i64)> = connection
-        .query_row(
-            "SELECT source_content_id,selection_present FROM echo_agent_chat_publication
+    let direct_body = matches!(record.payload, NativePresentationPayload::ToolCall { .. });
+    if !direct_body {
+        // The public body is a real FK from a typed current publication row.
+        // A content id embedded only in the small JSON header would not survive GC.
+        let body_key = format!(
+            "activity-body:{}:{:016x}",
+            partition(&event.root_turn_id),
+            event.sequence
+        );
+        let retained: Option<(String, i64)> = connection
+            .query_row(
+                "SELECT source_content_id,selection_present FROM echo_agent_chat_publication
          WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key=?3",
-            params![scope.workspace_id(), scope.conversation_id(), body_key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(storage)?;
-    if let Some((content_id, selection_present)) = retained {
-        if content_id != body_content_id || selection_present != 0 {
-            return Err(invalid(
-                "native activity body carrier names another original record",
-            ));
-        }
-    } else {
-        connection.execute(
+                params![scope.workspace_id(), scope.conversation_id(), body_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(storage)?;
+        if let Some((content_id, selection_present)) = retained {
+            if content_id != body_content_id || selection_present != 0 {
+                return Err(invalid(
+                    "native activity body carrier names another original record",
+                ));
+            }
+        } else {
+            connection.execute(
             "INSERT INTO echo_agent_chat_publication
              (workspace_id,conversation_id,publication_key,turn_id,source_content_id,selection_present,selection_content_id,revision)
              VALUES(?1,?2,?3,NULL,?4,0,NULL,?5)",
             params![scope.workspace_id(),scope.conversation_id(),body_key,body_content_id,encode_sequence(1).as_slice()],
         ).map_err(storage)?;
+        }
     }
     let stored = StoredActivity {
         format: FORMAT.into(),
@@ -428,6 +660,13 @@ pub(super) fn commit_native_display_activity(
         body_content_id,
         body_bytes: u64::try_from(body.len()).map_err(storage)?,
         body_sha256: sha(&body),
+        attribution: Some(attribution(&record)),
+        subagent_preview: match &record.payload {
+            NativePresentationPayload::Subagent { event } if body.len() > INLINE_BYTES => {
+                Some(subagent_preview(event))
+            }
+            _ => None,
+        },
     };
     if encoded(&stored)?.len() > MAX_HEADER_BYTES {
         return Err(storage("native activity identity header exceeds its bound"));
@@ -435,27 +674,56 @@ pub(super) fn commit_native_display_activity(
     let id = record_id(event);
     let current = read_bounded_control(connection, scope, &id)?;
     if let Some(current) = current {
-        let old: StoredActivity = serde_json::from_value(current.payload).map_err(storage)?;
+        let mut old: StoredActivity = serde_json::from_value(current.payload).map_err(storage)?;
+        if old.attribution.is_none() {
+            old.attribution = stored.attribution.clone();
+        }
+        if old.subagent_preview.is_none() {
+            old.subagent_preview = stored.subagent_preview.clone();
+        }
         if encoded(&old)? == encoded(&stored)? {
-            return Ok(());
+            return validate_body_header(connection, &old);
         }
         return Err(invalid(
             "native activity sequence names another original record",
         ));
     }
-    write_control(
-        connection,
-        scope,
-        &ChatControlWrite {
-            control_id: &id,
-            turn_id: None,
-            control_kind: KIND,
-            status: &partition(&event.root_turn_id),
-            payload: serde_json::to_value(stored).map_err(storage)?,
-            position: Some(event.sequence),
-            expected_revision: None,
-        },
-    )?;
+    if direct_body {
+        let header_id = echo_agent::sqlite::put_json(connection, CODEC_JSON, &stored)?;
+        connection
+            .execute(
+                "INSERT INTO echo_agent_chat_control
+             (workspace_id,conversation_id,control_id,control_kind,status,revision,position,
+              payload_content_id,activity_body_content_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    scope.workspace_id(),
+                    scope.conversation_id(),
+                    id,
+                    KIND,
+                    partition(&event.root_turn_id),
+                    encode_sequence(1).as_slice(),
+                    encode_sequence(event.sequence).as_slice(),
+                    header_id,
+                    stored.body_content_id
+                ],
+            )
+            .map_err(storage)?;
+    } else {
+        write_control(
+            connection,
+            scope,
+            &ChatControlWrite {
+                control_id: &id,
+                turn_id: None,
+                control_kind: KIND,
+                status: &partition(&event.root_turn_id),
+                payload: serde_json::to_value(stored).map_err(storage)?,
+                position: Some(event.sequence),
+                expected_revision: None,
+            },
+        )?;
+    }
     let root_row = read_bounded_control(connection, scope, &root_key)?
         .ok_or_else(|| storage("native activity root locator disappeared"))?;
     let mut locator = root_row.payload;
@@ -529,25 +797,80 @@ fn validate_header(
     }
     Ok(())
 }
+
+/// Snapshot validation has already verified the content hashes and foreign keys.
+/// Check the nullable carrier against the original activity header as well.
+pub(crate) fn validate_snapshot_activity_bodies(connection: &Connection) -> anyhow::Result<()> {
+    let inconsistent: bool = connection.query_row(
+        "SELECT EXISTS (
+           SELECT 1
+           FROM echo_agent_chat_control AS activity
+           JOIN echo_agent_content_blob AS original
+             ON original.content_id=activity.payload_content_id
+           WHERE activity.control_kind=?1
+             AND CASE
+               WHEN json_extract(CAST(original.payload AS TEXT), '$.header.payload_kind')='tool_call'
+               THEN activity.activity_body_content_id IS NULL
+                 OR activity.activity_body_content_id IS NOT
+                     json_extract(CAST(original.payload AS TEXT), '$.body_content_id')
+               ELSE activity.activity_body_content_id IS NOT NULL
+             END
+         )",
+        [KIND],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        !inconsistent,
+        "native tool activity body lost its current FK"
+    );
+    Ok(())
+}
+
 fn validate_body_header(
     connection: &Connection,
     stored: &StoredActivity,
 ) -> Result<(), ChatEventLogError> {
-    let body_key = format!(
-        "activity-body:{}:{:016x}",
-        partition(&stored.header.scope.root_turn_id),
-        stored.header.cursor.sequence
-    );
-    let carrier:Option<(String,i64,Option<String>)> = connection.query_row(
+    if stored.header.payload_kind == "tool_call" {
+        let id = format!(
+            "{PREFIX}{}:{:016x}",
+            partition(&stored.header.scope.root_turn_id),
+            stored.header.cursor.sequence
+        );
+        let carrier: Option<String> = connection
+            .query_row(
+                "SELECT activity_body_content_id FROM echo_agent_chat_control
+             WHERE workspace_id=?1 AND conversation_id=?2 AND control_id=?3 AND control_kind=?4
+               AND activity_body_content_id IS NOT NULL",
+                params![
+                    stored.header.scope.workspace_id,
+                    stored.header.scope.conversation_id,
+                    id,
+                    KIND
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        if carrier.as_deref() != Some(stored.body_content_id.as_str()) {
+            return Err(storage("native tool activity body lost its current FK"));
+        }
+    } else {
+        let body_key = format!(
+            "activity-body:{}:{:016x}",
+            partition(&stored.header.scope.root_turn_id),
+            stored.header.cursor.sequence
+        );
+        let carrier:Option<(String,i64,Option<String>)> = connection.query_row(
         "SELECT source_content_id,selection_present,selection_content_id FROM echo_agent_chat_publication
          WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key=?3",
         params![stored.header.scope.workspace_id,stored.header.scope.conversation_id,body_key],
         |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
     ).optional().map_err(storage)?;
-    if carrier.as_ref().is_none_or(|(id, present, selection)| {
-        id != &stored.body_content_id || *present != 0 || selection.is_some()
-    }) {
-        return Err(storage("native activity body lost its current FK carrier"));
+        if carrier.as_ref().is_none_or(|(id, present, selection)| {
+            id != &stored.body_content_id || *present != 0 || selection.is_some()
+        }) {
+            return Err(storage("native activity body lost its current FK carrier"));
+        }
     }
     let metadata: Option<(String, i64, Vec<u8>)> = connection
         .query_row(
@@ -580,6 +903,15 @@ fn load_record(
     let record: NativePresentationRecord = serde_json::from_slice(&bytes).map_err(storage)?;
     if encoded(&header(&record))? != encoded(&stored.header)? {
         return Err(invalid("native activity body has another header"));
+    }
+    if stored
+        .attribution
+        .as_ref()
+        .is_some_and(|owner| *owner != attribution(&record))
+    {
+        return Err(invalid(
+            "native activity body has another execution attribution",
+        ));
     }
     Ok(record)
 }
@@ -762,12 +1094,86 @@ fn coverage(
     }
     Ok((first.unwrap_or(1), head))
 }
+fn attribution(record: &NativePresentationRecord) -> ActivityAttribution {
+    let scope = &record.scope;
+    let Some(conversation) = scope.conversation_id.as_deref() else {
+        return ActivityAttribution::Unknown;
+    };
+    match &record.payload {
+        NativePresentationPayload::ToolCall { execution_id, .. }
+        | NativePresentationPayload::Chart { execution_id, .. } => execution_id
+            .clone()
+            .map_or(ActivityAttribution::Unknown, ActivityAttribution::Execution),
+        NativePresentationPayload::Subagent { event }
+            if event.workspace_id == scope.workspace_id
+                && event.conversation_id == conversation =>
+        {
+            event
+                .framework_event
+                .as_ref()
+                .and_then(|metadata| metadata.parent_execution_id.clone())
+                .map_or(
+                    ActivityAttribution::Unknown,
+                    ActivityAttribution::ParentExecution,
+                )
+        }
+        NativePresentationPayload::QuestionRequest { identity, .. }
+        | NativePresentationPayload::QuestionReleased { identity, .. }
+            if identity
+                .scope
+                .workspace_id
+                .as_deref()
+                .is_none_or(|id| id == scope.workspace_id)
+                && identity
+                    .scope
+                    .conversation_id
+                    .as_deref()
+                    .is_none_or(|id| id == conversation) =>
+        {
+            identity
+                .scope
+                .turn_id
+                .clone()
+                .map_or(ActivityAttribution::Unknown, ActivityAttribution::Turn)
+        }
+        _ => ActivityAttribution::Unknown,
+    }
+}
+
+fn matches_execution(
+    scope: &NativePresentationScope,
+    owner: &ActivityAttribution,
+    source: &NativeTurnSource,
+) -> bool {
+    if scope.workspace_id != source.workspace_id
+        || scope.conversation_id.as_deref() != Some(source.conversation_id.as_str())
+        || scope.root_turn_id != source.root_turn_id
+    {
+        return false;
+    }
+    match owner {
+        ActivityAttribution::Execution(execution) => {
+            execution == &source.execution_id
+                && scope.turn_id == source.turn_id
+                && scope.message_id == source.root_turn_id
+        }
+        ActivityAttribution::ParentExecution(execution) => execution == &source.execution_id,
+        ActivityAttribution::Turn(turn) => turn == &source.turn_id,
+        ActivityAttribution::Unknown => false,
+    }
+}
+
+fn belongs_to_execution(record: &NativePresentationRecord, source: &NativeTurnSource) -> bool {
+    matches_execution(&record.scope, &attribution(record), source)
+}
+
 fn local_page(
     connection: &Connection,
     database_id: &str,
     selection: &NativeApprovedPartSelection,
     source: &NativeTurnSource,
     request: &NativeDisplayActivityRequest,
+    execution_only: bool,
 ) -> Result<NativeDisplayActivityPage, ChatEventLogError> {
     super::native_display::verify_display_source_in_connection(connection, source)?;
     let scope = chat_event_scope(&source.workspace_id, &source.conversation_id);
@@ -870,7 +1276,7 @@ fn local_page(
     let mut after = cursor.after;
     let mut after_count = cursor.after_count;
     while let Some(row) = rows.next().map_err(storage)? {
-        if result.items.len() == request.limit {
+        if after_count.saturating_sub(cursor.after_count) >= request.limit as u64 {
             result.has_more = true;
             break;
         }
@@ -887,6 +1293,31 @@ fn local_page(
         let stored: StoredActivity = serde_json::from_value(current.payload).map_err(storage)?;
         validate_header(&stored, source, &stream, sequence)?;
         validate_body_header(connection, &stored)?;
+        let needs_legacy_attribution = execution_only && stored.attribution.is_none();
+        let original = if needs_legacy_attribution || stored.body_bytes <= INLINE_BYTES as u64 {
+            Some(load_record(connection, &stored)?)
+        } else {
+            None
+        };
+        let matches = if let Some(owner) = &stored.attribution {
+            matches_execution(&stored.header.scope, owner, source)
+        } else {
+            original
+                .as_ref()
+                .is_some_and(|record| belongs_to_execution(record, source))
+        };
+        if execution_only && !matches {
+            after = sequence;
+            after_count = after_count
+                .checked_add(1)
+                .ok_or_else(|| invalid("native activity seek count overflow"))?;
+            if after_count > cursor.expected_count {
+                return Err(invalid(
+                    "native activity current rows exceed the original root count",
+                ));
+            }
+            continue;
+        }
         let body_token = ActivityBodyToken {
             format: FORMAT.into(),
             source: source.clone(),
@@ -911,18 +1342,17 @@ fn local_page(
                 codec: "json".into(),
             },
         };
-        let item = if stored.body_bytes <= INLINE_BYTES as u64 {
-            let inline = NativeDisplayActivityItem::Inline {
-                record: load_record(connection, &stored)?,
-            };
-            if encoded(&inline)?.len() <= encoded(&deferred)?.len().max(INLINE_BYTES) {
-                inline
+        let item =
+            if let Some(record) = original.filter(|_| stored.body_bytes <= INLINE_BYTES as u64) {
+                let inline = NativeDisplayActivityItem::Inline { record };
+                if encoded(&inline)?.len() <= encoded(&deferred)?.len().max(INLINE_BYTES) {
+                    inline
+                } else {
+                    deferred
+                }
             } else {
                 deferred
-            }
-        } else {
-            deferred
-        };
+            };
         let deferred_item = matches!(item, NativeDisplayActivityItem::Deferred { .. });
         result.items.push(item);
         let continuation = token(
@@ -990,13 +1420,62 @@ pub async fn approve_native_history_activity_page(
     request: NativeDisplayActivityRequest,
     cancel: &CancellationToken,
 ) -> Result<NativeDisplayActivityPage, ChatEventLogError> {
+    approve_history_activity(
+        log, store, context, selection, source, request, cancel, false,
+    )
+    .await
+}
+
+pub async fn approve_native_history_execution_activity_page(
+    log: &ChatEventLog,
+    store: &dyn ConversationStore,
+    context: PersistenceCallContext,
+    selection: &NativeApprovedPartSelection,
+    source: &NativeTurnSource,
+    request: NativeDisplayActivityRequest,
+    cancel: &CancellationToken,
+) -> Result<NativeDisplayActivityPage, ChatEventLogError> {
+    approve_history_activity(
+        log, store, context, selection, source, request, cancel, true,
+    )
+    .await
+}
+
+async fn approve_history_activity(
+    log: &ChatEventLog,
+    store: &dyn ConversationStore,
+    context: PersistenceCallContext,
+    selection: &NativeApprovedPartSelection,
+    source: &NativeTurnSource,
+    request: NativeDisplayActivityRequest,
+    cancel: &CancellationToken,
+    execution_only: bool,
+) -> Result<NativeDisplayActivityPage, ChatEventLogError> {
     check_request(&request)?;
     approve_source(log, store, context, selection, source, cancel).await?;
     if matches!(
         selection.selector.import,
         NativeProvenanceField::Present { .. } | NativeProvenanceField::Unloaded { .. }
     ) {
-        return imported_page(log, store, context, selection, source, request, cancel).await;
+        let mut page =
+            imported_page(log, store, context, selection, source, request, cancel).await?;
+        if execution_only {
+            page.items.retain(|item| match item {
+                NativeDisplayActivityItem::Inline { record } => {
+                    belongs_to_execution(record, source)
+                }
+                NativeDisplayActivityItem::Deferred { header, .. } => {
+                    header.scope.turn_id == source.turn_id
+                }
+            });
+            page.pending_detail_count = page
+                .items
+                .iter()
+                .filter(|item| matches!(item, NativeDisplayActivityItem::Deferred { .. }))
+                .count();
+            page.complete = !page.has_more && page.pending_detail_count == 0;
+        }
+        return Ok(page);
     }
     let database = log.store.get()?.database().clone();
     let database_id = database.database_id().to_string();
@@ -1010,6 +1489,7 @@ pub async fn approve_native_history_activity_page(
                 &owned_selection,
                 &owned_source,
                 &request,
+                execution_only,
             ))
         })
         .await

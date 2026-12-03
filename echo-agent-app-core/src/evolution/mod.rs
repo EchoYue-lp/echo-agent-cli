@@ -8,6 +8,7 @@ pub mod background_review_owner;
 pub mod dashboard;
 pub mod evidence;
 pub mod hook_fire;
+mod managed_memory;
 pub mod review_integration;
 pub mod rule_promoter;
 pub mod sqlite_ops;
@@ -21,6 +22,10 @@ pub use evidence::{
     EvidenceSource, EvidenceStore, EvidenceTarget, capture_memory_conflict, capture_review_outcome,
 };
 pub use hook_fire::{evolution_hook_observer, fire_evolution_hook};
+pub use managed_memory::{
+    ManagedMemoryAction, ManagedMemoryMutation, ManagedMemoryMutationStatus, ManagedMemoryPage,
+    ManagedMemoryRow, ManagedRuleConflict,
+};
 pub use review_integration::{
     BackgroundReviewPass, BackgroundReviewSettlement, MemoryProjectionSettlementReceipt,
     MemoryProjectionSettlementStatus, ReviewGenerationError, ReviewGenerationLease,

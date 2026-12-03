@@ -65,9 +65,11 @@ describe('原Rust双journal领域夹具经合成传输身份消费（非真实IP
       expect(cold.verification).toContain('real imported history transport');
       expect(cold.messages).toHaveLength(3);
       expect(cold.messages.every((message) => message.presentation_unavailable)).toBe(true);
-      expect(await useConversationStore.getState().loadConversation('target-conversation')).toBe(
-        true
-      );
+      expect(
+        await useConversationStore
+          .getState()
+          .loadConversation('target-conversation', undefined, false, undefined, false)
+      ).toBe(true);
       expect(mocks.get).toHaveBeenCalledWith('target-workspace', 'target-conversation', {
         limit: 50,
         workspaceGeneration: 'synthetic-domain-generation',

@@ -4,6 +4,8 @@ import { useChatStore } from '../stores/chatStore';
 import {
   captureConversationView,
   conversationCanSend,
+  ensureConversationReady,
+  selectedHitlConversation,
   useConversationStore,
 } from '../stores/conversationStore';
 import { useTaskRuntimeStore, type TaskRuntimeState } from '../stores/taskRuntimeStore';
@@ -144,6 +146,7 @@ export function useTauriChat() {
   const activeConversationId = useConversationStore((state) => state.activeId);
   const newConversationEpoch = useConversationStore((state) => state.newConversationEpoch);
   const historyLoading = useConversationStore((state) => state.isLoading);
+  const hitlConversationId = useConversationStore(selectedHitlConversation);
   const workspaceLoading = useWorkspaceStore((state) => state.isLoading);
   const currentWorkspaceId = useWorkspaceStore((state) => workspaceIdForView(state.current?.id));
   const currentWorkspaceGeneration = useWorkspaceStore(
@@ -346,37 +349,46 @@ export function useTauriChat() {
   }, [historyLoading, workspaceLoading]);
 
   useEffect(() => {
-    if (!isTauri() || !activeConversationId || historyLoading) return;
-    const ownsConversation = captureConversationView();
-    const originalScope = productDataScope(useWorkspaceStore.getState().current);
+    if (!isTauri() || !hitlConversationId || workspaceLoading) return;
     const controller = new CurrentGuiHitlController(
       {
         workspace_id: currentWorkspaceId,
         workspace_generation: currentWorkspaceGeneration,
-        conversation_id: activeConversationId,
+        conversation_id: hitlConversationId,
       },
-      () =>
-        ownsConversation() &&
-        sameProductDataScope(originalScope, productDataScope(useWorkspaceStore.getState().current))
+      () => {
+        const conversation = useConversationStore.getState();
+        const workspace = useWorkspaceStore.getState();
+        const scope = productDataScope(workspace.current);
+        return (
+          !workspace.isLoading &&
+          conversation.workspaceId === currentWorkspaceId &&
+          scope.workspaceId === currentWorkspaceId &&
+          scope.workspaceGeneration === currentWorkspaceGeneration &&
+          conversation.newConversationEpoch === newConversationEpoch &&
+          selectedHitlConversation(conversation) === hitlConversationId
+        );
+      }
     );
     currentGuiHitlRef.current = controller;
     void controller.refresh();
     return () => {
       controller.dispose();
       if (currentGuiHitlRef.current === controller) currentGuiHitlRef.current = null;
-      if (useChatStore.getState().currentGuiHitl?.binding === controller.binding)
+      if (useChatStore.getState().currentGuiHitl?.observationId === controller.observationId)
         useChatStore.setState({
           currentGuiHitl: null,
           pendingHitlRequests: [],
           focusedHitlIdentity: null,
+          submittedHitlIdentities: [],
         });
     };
   }, [
-    activeConversationId,
+    hitlConversationId,
     currentWorkspaceId,
     currentWorkspaceGeneration,
     newConversationEpoch,
-    historyLoading,
+    workspaceLoading,
   ]);
 
   const refreshCurrentGuiHitl = useCallback((workspaceId: string, conversationId: string) => {
@@ -423,30 +435,38 @@ export function useTauriChat() {
     const inputId = next.receipt.identity.input_id;
     if (dispatchingInputIdRef.current === inputId) return;
     dispatchingInputIdRef.current = inputId;
-    queueMicrotask(() => {
+    const ownsView = captureConversationView();
+    const scope = productDataScope(useWorkspaceStore.getState().current);
+    const canDispatch = () => {
       const admission = pendingAdmissionRef.current;
-      if (
-        currentWorkspaceIdRef.current !== workspaceId ||
-        useConversationStore.getState().activeId !== conversationId ||
-        activeTurnIdRef.current ||
-        (admission?.workspaceId === workspaceId && admission.conversationId === conversationId)
-      ) {
+      return (
+        ownsView() &&
+        !useWorkspaceStore.getState().isLoading &&
+        sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current)) &&
+        currentWorkspaceIdRef.current === workspaceId &&
+        !activeTurnIdRef.current &&
+        !(admission?.workspaceId === workspaceId && admission.conversationId === conversationId)
+      );
+    };
+    queueMicrotask(async () => {
+      try {
+        if (!canDispatch()) return;
+        const history = useConversationStore.getState().history;
+        if (
+          history.dialogueOnly &&
+          history.conversationId === conversationId &&
+          !(await ensureConversationReady(scope))
+        )
+          return;
+        if (!canDispatch() || frontierRef.current.queue_revision !== snapshot.queue_revision)
+          return;
+        await dispatchMessageRef.current?.(next.payload.text, next.payload.attachments, {
+          identity: next.receipt.identity,
+          queueRevision: snapshot.queue_revision,
+        });
+      } finally {
         if (dispatchingInputIdRef.current === inputId) dispatchingInputIdRef.current = null;
-        return;
       }
-      const dispatch = dispatchMessageRef.current;
-      if (!dispatch) {
-        dispatchingInputIdRef.current = null;
-        return;
-      }
-      void dispatch(next.payload.text, next.payload.attachments, {
-        identity: next.receipt.identity,
-        queueRevision: snapshot.queue_revision,
-      }).finally(() => {
-        if (dispatchingInputIdRef.current === inputId) {
-          dispatchingInputIdRef.current = null;
-        }
-      });
     });
   }, []);
 
@@ -621,8 +641,13 @@ export function useTauriChat() {
       const setupIdentityGeneration = identityGenerationRef.current;
       if (aborted) return;
       const unlisten = await listen<ChatEventEnvelope>('chat://event', (event) => {
-        if (aborted || !isCurrentStreamEvent(event.payload)) return;
+        if (aborted) return;
         const envelope = event.payload;
+        if (!isCurrentStreamEvent(envelope)) {
+          if (envelope.conversation_id && currentGuiHitlEventIdentity(envelope))
+            refreshCurrentGuiHitl(envelope.workspace_id, envelope.conversation_id);
+          return;
+        }
         const sequencer = eventSequencerRef.current;
         const cursor = sequencer.cursor(envelope.stream_id);
         // Paired IM/GUI publishers deliver the same canonical request. The GUI
@@ -826,7 +851,10 @@ export function useTauriChat() {
             ? undefined
             : (activeConversation ?? snapshot?.conversation_id);
           const messageKey = snapshot?.root_turn_id;
-          if (conversationId || messageKey) {
+          const selectedHistory = useConversationStore.getState().history;
+          const dialogueHistory =
+            selectedHistory.dialogueOnly && selectedHistory.conversationId === activeConversation;
+          if ((conversationId || messageKey) && (!dialogueHistory || snapshot)) {
             const streamId = chatStreamId(currentWorkspaceId, conversationId, messageKey);
             const cursor = eventSequencerRef.current.cursor(streamId);
             const replay = await apiInvoke<ChatEventReplay>('replay_chat_events', {
@@ -837,7 +865,7 @@ export function useTauriChat() {
             });
             if (!aborted && setupIdentityGeneration === identityGenerationRef.current) {
               eventSequencerRef.current.ingestReplay(replay, handleEvent);
-              if (cursor > 0) {
+              if (cursor > 0 && !dialogueHistory) {
                 const projectionReplay = await apiInvoke<ChatEventReplay>('replay_chat_events', {
                   workspaceId: currentWorkspaceId,
                   conversationId,

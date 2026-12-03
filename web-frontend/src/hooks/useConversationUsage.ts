@@ -14,6 +14,9 @@ export function useConversationUsage() {
     (state) => state.current?.product_data_generation ?? 'global'
   );
   const conversation = useConversationStore((state) => state.activeId);
+  const coldHistory = useConversationStore(
+    (state) => state.history.dialogueOnly && state.history.restore !== 'ready'
+  );
   const streaming = useChatStore((state) => state.isStreaming);
   const [view, setView] = useState<{
     key: string;
@@ -22,7 +25,7 @@ export function useConversationUsage() {
   } | null>(null);
   const key = JSON.stringify([workspace, generation, conversation]);
   useEffect(() => {
-    if (!conversation) return;
+    if (!conversation || (coldHistory && !streaming)) return;
     let cancelled = false;
     let busy = false;
     const refresh = async () => {
@@ -66,6 +69,6 @@ export function useConversationUsage() {
       cancelled = true;
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [workspace, generation, conversation, streaming, key]);
+  }, [workspace, generation, conversation, coldHistory, streaming, key]);
   return view?.key === key ? view : { value: null, error: null };
 }

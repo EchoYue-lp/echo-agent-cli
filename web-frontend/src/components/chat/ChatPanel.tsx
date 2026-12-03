@@ -30,12 +30,18 @@ import { configuredModelPresentation, modelLabel } from '../../lib/modelPresenta
 import { useWorkspaceStore } from '../../stores/workspaceStore';
 import {
   captureConversationView,
-  conversationCanSend,
+  conversationCanSubmit,
+  ensureConversationReady,
   useConversationStore,
 } from '../../stores/conversationStore';
 import type { SideConversationSource } from '../../stores/conversationStore';
 import { useToastStore } from '../../stores/toastStore';
-import { readInputForScope, useSubagentRunStore } from '../../stores/subagentRunStore';
+import {
+  ingestSubagentExecEvent,
+  readInputForScope,
+  subagentRunStoreKey,
+  useSubagentRunStore,
+} from '../../stores/subagentRunStore';
 import {
   conversationTaskProgress,
   runningSubagentsForRun,
@@ -67,7 +73,7 @@ import {
   PanelRightOpen,
   X,
 } from 'lucide-react';
-import { taskRuntimeApi, type ProductDataScope } from '../../api/endpoints';
+import { conversationApi, taskRuntimeApi, type ProductDataScope } from '../../api/endpoints';
 import type { Attachment, ChatMessage } from '../../types/api';
 import type { QueuedChatInput } from '../../hooks/useTauriChat';
 import { useContextPaneStore } from '../../stores/contextPaneStore';
@@ -81,6 +87,7 @@ import {
 import { AgentPane } from './AgentPane';
 import { workspaceLocationLabel } from '../../lib/workspacePresentation';
 import { CHAT_GUTTER } from '../../lib/layoutMetrics';
+import { isSubagentSession } from '../../lib/conversationIdentity';
 import type { ConfiguredModel, ModelProviderView, TaskRun } from '../../generated';
 
 // Tauri IPC is the only live transport. The WebSocket transport
@@ -139,8 +146,19 @@ export function ChatPanel() {
   const activeTaskRun = useTaskRuntimeStore((state) => state.activeRun);
   const taskScope = useTaskRuntimeStore((state) => state.taskScope);
   const activeConversationId = useConversationStore((state) => state.activeId);
+  const childHistoryOpen = activeConversationId !== null && isSubagentSession(activeConversationId);
+  const [childHistoryNavigation, setChildHistoryNavigation] = useState<{
+    scope: ProductDataScope;
+    parentId: string;
+    childId: string;
+  }>();
+  const subagentHistorySnapshot = useConversationStore((state) =>
+    state.history.dialogueOnly ? state.history.snapshotId : null
+  );
+  const historyViewGeneration = useConversationStore((state) => state.history.viewGeneration);
   const historyLoading = useConversationStore((state) => state.isLoading);
   const loadingConversationId = useConversationStore((state) => state.loadingId);
+  const failedHistoryId = useConversationStore((state) => state.failedHistoryId);
   const conversationEpoch = useConversationStore((state) => state.newConversationEpoch);
   const conversations = useConversationStore((state) => state.conversations);
   const sideConversations = useConversationStore((state) => state.sideConversations);
@@ -165,6 +183,34 @@ export function ChatPanel() {
   const subagentRuns = useSubagentRunStore((state) => state.runs);
   const subagentReadBinding = useSubagentRunStore((state) => state.readBinding);
   const openSubagent = useContextPaneStore((state) => state.openSubagent);
+  const openSubagentHistory = (runId: string, executionId: string) => {
+    const run = subagentRuns[subagentRunStoreKey(runId, executionId)];
+    const childId = run?.childConversationId;
+    const scope = productDataScope(useWorkspaceStore.getState().current);
+    if (
+      !run ||
+      run.childTargetConflict ||
+      !childId ||
+      !isSubagentSession(childId) ||
+      !activeConversationId ||
+      run.conversationId !== activeConversationId ||
+      run.workspaceId !== scope.workspaceId ||
+      (run.controlScope && !sameProductDataScope(run.controlScope, scope))
+    ) {
+      openSubagent(runId, executionId);
+      return;
+    }
+    const epoch = useUiStore.getState().beginNavigation();
+    setChildHistoryNavigation({ scope, parentId: activeConversationId, childId });
+    void useConversationStore
+      .getState()
+      .loadConversation(childId, () => useUiStore.getState().navigationEpoch === epoch, false);
+  };
+  const parentHistoryId =
+    childHistoryNavigation?.childId === activeConversationId &&
+    sameProductDataScope(childHistoryNavigation.scope, productDataScope(currentWorkspace))
+      ? childHistoryNavigation.parentId
+      : undefined;
   const taskTodos = useTaskRuntimeStore((state) => state.todos);
   const hasMoreWorkTodos = useTaskRuntimeStore((state) => state.nextTodoAfterId !== null);
   // 顶部摘要只认当前会话范围；右栏查看历史 run 不改变这里。
@@ -199,14 +245,90 @@ export function ChatPanel() {
         : [],
     [taskStripRun, taskTodos]
   );
+  const [subagentHistory, setSubagentHistory] = useState<{
+    key: string;
+    state: 'loading' | 'failed' | 'loaded';
+    cursor: string | null;
+    incomplete: boolean;
+  }>();
+  const subagentRequest = useRef<{ key: string } | null>(null);
+  const subagentHistoryKey = JSON.stringify([
+    runtimeScope,
+    subagentHistorySnapshot,
+    historyViewGeneration,
+  ]);
+  const historyMenu = subagentHistory?.key === subagentHistoryKey ? subagentHistory : undefined;
+  const loadSubagentHistory = async () => {
+    const id = runtimeScope.conversationId;
+    const snapshot = subagentHistorySnapshot;
+    if (!id || !snapshot || subagentRequest.current?.key === subagentHistoryKey) return;
+    if (historyMenu?.state === 'loaded' && !historyMenu.cursor) return;
+    const cursor = historyMenu?.cursor ?? null;
+    const incomplete = historyMenu?.incomplete ?? false;
+    const owns = captureConversationView();
+    const request = { key: subagentHistoryKey };
+    subagentRequest.current = request;
+    setSubagentHistory({ key: request.key, state: 'loading', cursor, incomplete });
+    try {
+      const page = await conversationApi.subagentHistory(runtimeScope, id, snapshot, cursor);
+      if (!owns() || useConversationStore.getState().history.snapshotId !== snapshot) return;
+      if (
+        page.workspace_id !== runtimeScope.workspaceId ||
+        page.workspace_generation !== runtimeScope.workspaceGeneration ||
+        page.conversation_id !== id ||
+        page.snapshot_id !== snapshot ||
+        (page.next_cursor !== null && (!page.next_cursor || page.next_cursor === cursor)) ||
+        page.records.some(
+          (record) =>
+            record.scope.workspace_id !== runtimeScope.workspaceId ||
+            record.scope.conversation_id !== id ||
+            record.payload.kind !== 'subagent' ||
+            record.payload.data.event.workspace_id !== runtimeScope.workspaceId ||
+            record.payload.data.event.conversation_id !== id
+        )
+      )
+        throw new Error('子智能体记录不属于当前历史');
+      for (const record of page.records) {
+        if (record.payload.kind === 'subagent') {
+          ingestSubagentExecEvent(record.payload.data.event, {
+            event_id: record.event_id,
+            stream_id: record.cursor.stream_id,
+            sequence: record.cursor.sequence,
+            timestamp: record.timestamp,
+            preview_only: record.preview_only,
+          });
+        }
+      }
+      setSubagentHistory({
+        key: request.key,
+        state: 'loaded',
+        cursor: page.next_cursor,
+        incomplete: incomplete || page.incomplete,
+      });
+    } catch {
+      if (owns()) setSubagentHistory({ key: request.key, state: 'failed', cursor, incomplete });
+    } finally {
+      if (subagentRequest.current === request) subagentRequest.current = null;
+    }
+  };
   const subagentSummary = useMemo(
     () =>
       summarizeSubagents(
         Object.values(subagentRuns),
         runtimeScope,
-        readInputForScope(subagentReadBinding, runtimeScope)
+        subagentHistorySnapshot
+          ? {
+              status:
+                historyMenu?.state !== 'loaded'
+                  ? 'loading'
+                  : historyMenu.incomplete || historyMenu.cursor
+                    ? 'incomplete'
+                    : 'complete',
+              reasons: historyMenu?.incomplete ? ['部分子智能体记录不可用'] : [],
+            }
+          : readInputForScope(subagentReadBinding, runtimeScope)
       ),
-    [subagentRuns, runtimeScope, subagentReadBinding]
+    [subagentRuns, runtimeScope, subagentReadBinding, subagentHistorySnapshot, historyMenu]
   );
 
   // ── 按需卡片状态 ──
@@ -484,7 +606,7 @@ export function ChatPanel() {
   ) => {
     const workspace = productDataScope(useWorkspaceStore.getState().current);
     const conversation = useConversationStore.getState();
-    if (useWorkspaceStore.getState().isLoading || !conversationCanSend(conversation, workspace))
+    if (useWorkspaceStore.getState().isLoading || !conversationCanSubmit(conversation, workspace))
       return false;
     const sourceConversationId = conversation.activeId;
     const sourceEpoch = conversation.newConversationEpoch;
@@ -500,6 +622,8 @@ export function ChatPanel() {
         submission.newConversationEpoch !== sourceEpoch)
     )
       return false;
+
+    if (!(await ensureConversationReady(workspace)) || !targetIsCurrent()) return false;
 
     const retired = retiredGuiSlashCommandMessage(text);
     if (retired) throw new Error(retired);
@@ -695,13 +819,35 @@ export function ChatPanel() {
                     : '新建任务，或选择一个工作空间'}
               </div>
             </div>
-            {!activeSide && (
+            {childHistoryOpen && parentHistoryId && (
+              <button
+                type="button"
+                className="text-xs text-[var(--accent)]"
+                onClick={() => {
+                  useUiStore.getState().beginNavigation();
+                  void useConversationStore.getState().loadConversation(parentHistoryId);
+                }}
+              >
+                返回主会话
+              </button>
+            )}
+            {!activeSide && !childHistoryOpen && (
               <ConversationRuntimeHeader
+                key={subagentHistoryKey}
                 workspace={currentWorkspace}
                 switching={workspaceSwitching}
                 summary={subagentSummary}
                 runs={scopedSubagentRuns}
-                onOpenSubagent={(runId, subagentRunId) => openSubagent(runId, subagentRunId)}
+                onOpenSubagent={openSubagentHistory}
+                history={
+                  subagentHistorySnapshot
+                    ? {
+                        state: historyMenu?.state ?? 'idle',
+                        hasMore: Boolean(historyMenu?.cursor),
+                        load: () => void loadSubagentHistory(),
+                      }
+                    : undefined
+                }
               />
             )}
             <div className="ml-auto flex items-center gap-2 text-xs text-[var(--text-tertiary)]">
@@ -841,13 +987,15 @@ export function ChatPanel() {
                   controlsRef={goalControls}
                 />
               )}
-            <ChatInput
-              onSend={handleSend}
-              isStreaming={isStreaming}
-              onCancel={cancel}
-              queuedCount={queuedInputs.length}
-              home={timelineMessages.length === 0}
-            />
+            {!childHistoryOpen && (
+              <ChatInput
+                onSend={handleSend}
+                isStreaming={isStreaming}
+                onCancel={cancel}
+                queuedCount={queuedInputs.length}
+                home={timelineMessages.length === 0}
+              />
+            )}
           </div>
         }
       >
@@ -860,6 +1008,21 @@ export function ChatPanel() {
             {loadingConversationId === activeConversationId
               ? '历史正文已载入，正在恢复会话上下文…'
               : '正在读取所选历史对话…'}
+          </div>
+        )}
+        {failedHistoryId && (
+          <div
+            role="status"
+            className={`w-full py-2 text-xs text-[var(--text-tertiary)] ${CHAT_GUTTER}`}
+          >
+            所选会话正文读取失败。
+            <button
+              type="button"
+              className="ml-2 text-[var(--accent)] underline"
+              onClick={() => void useConversationStore.getState().loadConversation(failedHistoryId)}
+            >
+              重试读取
+            </button>
           </div>
         )}
         {agentInputReadError && (
@@ -885,9 +1048,9 @@ export function ChatPanel() {
                   productDataScope(currentWorkspace),
                   activeConversationId,
                 ])}
-                onRegenerate={handleRegenerate}
-                onEditAndResend={handleEditAndResend}
-                onFork={activeConversationId ? handleFork : undefined}
+                onRegenerate={childHistoryOpen ? undefined : handleRegenerate}
+                onEditAndResend={childHistoryOpen ? undefined : handleEditAndResend}
+                onFork={activeConversationId && !childHistoryOpen ? handleFork : undefined}
                 forkReplies={forkReplies}
                 forkDisabled={isStreaming || !!forkSource}
               />

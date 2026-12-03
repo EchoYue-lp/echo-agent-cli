@@ -85,41 +85,8 @@ pub(crate) fn shared_business_database(
 ///
 /// Idempotent: every domain uses `CREATE TABLE IF NOT EXISTS`, so reopening an
 /// already-initialised file performs no write beyond reading the schema.
-/// Business retention holders (design `### 工具输出、Trace 与保留引用`).
-///
-/// The design makes retention a relation, not a generic journal pin/floor. No
-/// store consumes it yet, so only the exchange shape is created here; adding a
-/// row is the owning business transaction's job.
-const RETENTION_REF_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS echo_agent_retention_ref (
-    scope_id TEXT NOT NULL,
-    holder_id TEXT NOT NULL,
-    resource_kind TEXT NOT NULL,
-    resource_id TEXT NOT NULL,
-    expires_at TEXT,
-    PRIMARY KEY (scope_id, holder_id, resource_kind, resource_id)
-);
-CREATE INDEX IF NOT EXISTS idx_retention_resource ON echo_agent_retention_ref(resource_kind, resource_id, expires_at);
-"#;
-
-fn ensure_retention_ref_schema(database: &SqliteDatabase) -> anyhow::Result<()> {
-    database
-        .transaction_blocking(None, |connection| {
-            connection
-                .execute_batch(RETENTION_REF_DDL)
-                .map_err(|error| {
-                    echo_agent::error::ReactError::Other(format!(
-                        "create retention reference table: {error}"
-                    ))
-                })
-        })
-        .map_err(anyhow::Error::new)?;
-    Ok(())
-}
-
 pub(crate) fn ensure_business_schema(database: &SqliteDatabase) -> anyhow::Result<()> {
     crate::tasks::task_runtime::business_tables::ensure_task_runtime_schema(database)?;
-    ensure_retention_ref_schema(database)?;
     crate::conversation_deletion::ensure_conversation_deletion_schema(database)?;
     crate::agent_router::ensure_agent_router_schema(database)?;
     // Order matters only where one table references another created here:

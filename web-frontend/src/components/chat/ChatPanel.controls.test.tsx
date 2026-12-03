@@ -339,6 +339,195 @@ describe('chat scroll ownership', () => {
 });
 
 describe('主交互页入口', () => {
+  it('通过顶部入口读取当前历史的子智能体，并忽略上一会话的迟到响应', async () => {
+    const select = (conversationId: string) =>
+      useConversationStore.setState({
+        activeId: conversationId,
+        history: {
+          ...initialHistoryReadState,
+          workspaceId: workspace.id,
+          conversationId,
+          snapshotId: `snapshot-${conversationId}`,
+          dialogueOnly: true,
+          pages: 1,
+        },
+      });
+    const records = (conversationId: string, agent: string) => ({
+      workspace_id: workspace.id,
+      workspace_generation: workspace.product_data_generation,
+      conversation_id: conversationId,
+      snapshot_id: `snapshot-${conversationId}`,
+      records: [
+        {
+          cursor: { stream_id: conversationId, sequence: '1' },
+          event_id: `event-${conversationId}`,
+          content_hash: 'original-hash',
+          timestamp: '2026-12-01T00:00:00Z',
+          scope: {
+            workspace_id: workspace.id,
+            conversation_id: conversationId,
+            root_turn_id: 'root',
+            turn_id: 'turn',
+            message_id: 'root',
+          },
+          payload: {
+            kind: 'subagent' as const,
+            data: {
+              event: {
+                workspace_id: workspace.id,
+                conversation_id: conversationId,
+                run_id: 'original-run',
+                execution_id: agent,
+                scope: 'subagent' as const,
+                event: 'failed' as const,
+                agent,
+                payload: {},
+                framework_event: null,
+              },
+            },
+          },
+        },
+      ],
+      next_cursor: null,
+      incomplete: false,
+    });
+    let finishOld!: (value: ReturnType<typeof records>) => void;
+    const read = vi
+      .spyOn(conversationApi, 'subagentHistory')
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishOld = resolve;
+          })
+      )
+      .mockResolvedValueOnce(records('second', '当前 explorer'));
+    select('first');
+    render(<ChatPanel />);
+    expect(read).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '子智能体' }));
+    expect(read).toHaveBeenCalledTimes(1);
+    act(() => select('second'));
+    fireEvent.click(screen.getByRole('button', { name: '子智能体' }));
+    expect(await screen.findByText('当前 explorer')).toBeTruthy();
+    await act(async () => finishOld(records('first', '旧 explorer')));
+    expect(screen.queryByText('旧 explorer')).toBeNull();
+    expect(Object.values(useSubagentRunStore.getState().runs).map((entry) => entry.agent)).toEqual([
+      '当前 explorer',
+    ]);
+  });
+
+  it('从顶部打开子智能体的持久正文，返回原会话，期间无需恢复模型窗口', async () => {
+    const child = 'agent_session-00000000-0000-4000-8000-000000000123';
+    mocks.renderRealBubble = true;
+    const timestamp = '2026-12-01T00:00:00Z';
+    useConversationStore.setState({
+      history: {
+        ...initialHistoryReadState,
+        workspaceId: workspace.id,
+        conversationId: run.conversation_id,
+        snapshotId: 'parent-snapshot',
+        dialogueOnly: true,
+        pages: 1,
+      },
+    });
+    useSubagentRunStore.getState().clear();
+    vi.spyOn(conversationApi, 'subagentHistory').mockResolvedValue({
+      workspace_id: workspace.id,
+      workspace_generation: workspace.product_data_generation,
+      conversation_id: run.conversation_id,
+      snapshot_id: 'parent-snapshot',
+      next_cursor: null,
+      incomplete: false,
+      records: [
+        {
+          preview_only: true,
+          cursor: { stream_id: 'parent-stream', sequence: '1' },
+          event_id: 'parent-event',
+          content_hash: 'parent-hash',
+          timestamp,
+          scope: {
+            workspace_id: workspace.id,
+            conversation_id: run.conversation_id,
+            root_turn_id: 'root',
+            turn_id: 'root',
+            message_id: 'root',
+          },
+          payload: {
+            kind: 'subagent',
+            data: {
+              event: {
+                workspace_id: workspace.id,
+                conversation_id: run.conversation_id,
+                run_id: 'parent-run',
+                execution_id: 'child-execution',
+                scope: 'subagent',
+                event: 'failed',
+                agent: 'History explorer',
+                payload: {},
+                framework_event: {
+                  schema_version: 5,
+                  event_id: 'child-event',
+                  content_hash: 'child-hash',
+                  sequence: 1,
+                  stream_id: 'child-stream',
+                  turn_id: 'root',
+                  message_id: 'root',
+                  execution_id: 'child-execution',
+                  parent_event_id: null,
+                  timestamp,
+                  parent_agent: 'parent',
+                  agent_name: 'History explorer',
+                  agent_session_id: 'child-agent',
+                  child_conversation_id: child,
+                  child_turn_id: 'child-turn',
+                  child_message_id: 'child-message',
+                  parent_execution_id: null,
+                  agent_path: null,
+                },
+              },
+            },
+          },
+        },
+      ],
+    });
+    const read = vi.spyOn(conversationApi, 'get').mockImplementation(async (_workspace, id) => ({
+      id,
+      conversation_id: id,
+      workspace_id: workspace.id,
+      workspace_generation: workspace.product_data_generation,
+      dialogue_only: true,
+      tool_summaries: [],
+      title: '',
+      created_at: '',
+      updated_at: '',
+      messages: [
+        {
+          history_message_id: id === child ? '1' : '2',
+          role: 'user',
+          content: id === child ? '子会话保存的原始输入' : '主会话保存的原始输入',
+          created_at: '2026-12-01T00:00:00Z',
+        },
+      ],
+      history: { snapshot_id: `snapshot-${id}`, has_more: false, next_before_id: null },
+    }));
+    const restore = vi.spyOn(conversationApi, 'restore');
+    render(<ChatPanel />);
+    expect(read).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /^子智能体/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /History explorer/ }));
+    expect(await screen.findByText('子会话保存的原始输入')).toBeTruthy();
+    expect(screen.queryByLabelText('测试输入框')).toBeNull();
+    expect(read).toHaveBeenNthCalledWith(1, workspace.id, child, {
+      limit: 50,
+      workspaceGeneration: workspace.product_data_generation,
+      dialogue: true,
+    });
+    fireEvent.click(screen.getByRole('button', { name: '返回主会话' }));
+    expect(await screen.findByText('主会话保存的原始输入')).toBeTruthy();
+    expect(screen.getByLabelText('测试输入框')).toBeTruthy();
+    expect(restore).not.toHaveBeenCalled();
+  });
+
   it('已选中对话时也不提供顶部新建支线入口', () => {
     render(<ChatPanel />);
     expect(screen.queryByRole('button', { name: '新建支线对话' })).toBeNull();

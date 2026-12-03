@@ -963,6 +963,7 @@ export function isNativeTurnSource(value: unknown): value is NativeTurnSource {
 }
 
 export interface ChatMessage {
+  dialogueHistory?: boolean;
   id: string;
   role: 'user' | 'assistant' | 'tool';
   content: string;
@@ -1089,6 +1090,7 @@ export interface ConversationHistoryPageMeta {
 
 /** 向前读取更早历史页的响应（不含会话元数据，元数据由首屏持有）。 */
 export interface ConversationHistoryPage {
+  dialogue_only?: boolean;
   database_id?: string;
   workspace_id: string;
   workspace_generation: string;
@@ -1165,6 +1167,7 @@ export interface NativeHistoryReadState {
 }
 
 export interface NativeHistoryDisplayFragment {
+  tool_summaries?: ToolExecution[];
   message: SavedMessage;
   native_parts: unknown[];
   approved_tool_calls: NativeApprovedHistoryToolCall[];
@@ -1363,6 +1366,7 @@ export interface SavedMessage {
 }
 
 export interface ConversationRecord {
+  dialogue_only?: boolean;
   database_id?: string;
   workspace_id: string;
   workspace_generation: string;
@@ -1430,7 +1434,7 @@ export interface ConversationListItem {
   id: number;
   conversation_id: string;
   title: string | null;
-  message_count: number;
+  message_count?: number;
   created_at: string;
   updated_at: string;
   archived?: boolean;

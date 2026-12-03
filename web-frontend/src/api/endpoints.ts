@@ -39,6 +39,7 @@ import type {
   ConversationRecord,
   ConversationHistoryContentPage,
   ConversationHistoryPage,
+  NativePresentationRecord,
   NativeHistoryDisplayPage,
   NativeHistoryActivityBodyPage,
   HistoryViewPage,
@@ -732,6 +733,21 @@ export interface ConversationForkReceipt {
 }
 
 export const conversationApi = {
+  subagentHistory: (
+    scope: ProductDataScope,
+    id: string,
+    snapshotId: string,
+    cursor: string | null
+  ) =>
+    apiInvoke<{
+      workspace_id: string;
+      workspace_generation: string;
+      conversation_id: string;
+      snapshot_id: string;
+      records: (NativePresentationRecord & { preview_only?: boolean })[];
+      next_cursor: string | null;
+      incomplete: boolean;
+    }>('get_conversation_subagent_history', { ...scope, id, snapshotId, cursor }),
   agentInputs: (scope: ProductDataScope, id: string) =>
     apiInvoke<AgentCommunicationInput[]>('get_agent_communication_inputs', {
       ...scope,
@@ -803,7 +819,7 @@ export const conversationApi = {
      * 首屏只取最近一页。`limit` 由后端保证按索引定位（不整段读入再切片）；
      * 旧后端忽略该参数时仍返回全量，前端据 `history` 元数据决定能否向前翻页。
      */
-    options?: { limit?: number; workspaceGeneration?: string }
+    options?: { limit?: number; workspaceGeneration?: string; dialogue?: boolean }
   ) =>
     isTauri()
       ? apiInvoke<ConversationRecord>('get_conversation', {
@@ -811,6 +827,7 @@ export const conversationApi = {
           id,
           limit: options?.limit,
           workspaceGeneration: options?.workspaceGeneration,
+          ...(options?.dialogue && { dialogue: true }),
         })
       : get<ConversationRecord>(
           `/conversations/${id}${options?.limit ? `?limit=${options.limit}` : ''}`
@@ -822,7 +839,7 @@ export const conversationApi = {
   historyPage: (
     scope: ProductDataScope,
     conversationId: string,
-    query: { snapshotId: string; before: string; limit?: number }
+    query: { snapshotId: string; before: string; limit?: number; dialogue?: boolean }
   ) =>
     isTauri()
       ? apiInvoke<ConversationHistoryPage>('get_conversation_history_page', {
@@ -831,6 +848,7 @@ export const conversationApi = {
           snapshotId: query.snapshotId,
           before: query.before,
           limit: query.limit,
+          ...(query.dialogue && { dialogue: true }),
         })
       : Promise.reject(new Error('历史分页读取仅支持桌面模式')),
   /** 按后端内容引用读取超大正文全文；不在前端复原或拼接分片。 */
@@ -2527,7 +2545,53 @@ export const workspaceApi = {
 
 // ── Evolution API (自进化) ─────────────────────────────────────────
 
+export interface ManagedMemoryEntry {
+  memoryId: string;
+  version: string;
+  status: 'draft' | 'active' | 'superseded' | 'archived';
+  content: string;
+  linkedRule: boolean;
+}
+
+export interface ManagedMemoryPage {
+  entries: ManagedMemoryEntry[];
+  nextCursor: string | null;
+  ruleConflicts?: Array<{ ruleId: string; path: string; message: string }>;
+}
+
+export type ManagedMemoryAction = 'confirm' | 'revise' | 'forget';
+
+interface ManagedMemoryMutation {
+  status:
+    | 'applied'
+    | 'already_confirmed'
+    | 'deleted'
+    | 'conflict'
+    | 'partial_rule_conflict'
+    | 'stale_scope';
+  entry?: ManagedMemoryEntry | null;
+  message?: string | null;
+}
+
 export const evolutionApi = {
+  listManagedMemories: (scope: ProductDataScope, after?: string, limit = 20) =>
+    apiInvoke<ManagedMemoryPage>('list_managed_memories', { ...scope, after, limit }),
+  mutateManagedMemory: (
+    scope: ProductDataScope,
+    memoryId: string,
+    expectedVersion: string,
+    action: ManagedMemoryAction,
+    requestId: string,
+    content?: string
+  ) =>
+    apiInvoke<ManagedMemoryMutation>('mutate_managed_memory', {
+      ...scope,
+      memoryId,
+      expectedVersion,
+      action,
+      requestId,
+      content,
+    }),
   review: (runId?: string) =>
     isTauri()
       ? apiInvoke<{

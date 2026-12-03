@@ -32,6 +32,11 @@ use super::evidence::{
     EvidenceCandidate, EvidenceCandidateDraft, EvidenceKind, EvidenceRef, EvidenceSource,
     EvidenceStore, capture_memory_conflict, capture_review_outcome,
 };
+use super::managed_memory::{
+    ManagedMemoryAction, ManagedMemoryMutation, ManagedMemoryMutationStatus, ManagedMemoryPage,
+    ManagedMemoryRow, RuleEdit, list_managed_rule_conflicts, memory_approval,
+    validate_memory_content,
+};
 #[cfg(test)]
 use super::rule_promoter::RulePromotionPhase;
 use super::rule_promoter::{RulePromoter, RulePromotionError, RulePromotionReceipt, RuleProposal};
@@ -421,6 +426,12 @@ impl std::error::Error for ReviewGenerationError {}
 #[derive(Clone)]
 pub struct ReviewGenerationLease {
     receipt: Arc<ReviewGenerationReceipt>,
+}
+
+pub(crate) struct MemoryBackupGuard {
+    _memory: tokio::sync::OwnedMutexGuard<()>,
+    _rule: tokio::sync::OwnedMutexGuard<()>,
+    _lease: ReviewGenerationLease,
 }
 
 struct ReviewGenerationReceipt {
@@ -1305,7 +1316,7 @@ pub struct ReviewIntegration {
     /// latest hot-memory revision dirty and forwards framework hook events.
     forwarding_evolution_observer: Arc<RwLock<Option<Arc<dyn EvolutionObserver>>>>,
     /// Serializes promotion recovery, publication, and projection settlement.
-    promotion_gate: tokio::sync::Mutex<()>,
+    promotion_gate: Arc<tokio::sync::Mutex<()>>,
     /// Every live primary/pool sharing this binding belongs to one target set.
     /// Workspace host reuse adds targets rather than replacing bootstrap ones.
     rule_projection_targets: Arc<RwLock<RuleProjectionTargets>>,
@@ -1319,6 +1330,306 @@ pub struct ReviewIntegration {
 }
 
 impl ReviewIntegration {
+    pub(crate) fn try_memory_backup_guard(
+        &self,
+        runtime: &crate::state::ScopedChatRuntime,
+    ) -> anyhow::Result<MemoryBackupGuard> {
+        let rule = self
+            .promotion_gate
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| anyhow::anyhow!("learned rules are being updated; retry backup"))?;
+        let lease = self.lease_generation()?;
+        self.validate_memory_runtime(&lease, runtime)?;
+        let memory = lease.layer_manager()?.try_backup_guard()?;
+        let operations = lease.receipt.binding.operations()?;
+        anyhow::ensure!(
+            operations
+                .incomplete(super::rule_promoter::PROMOTION_KIND)?
+                .is_empty()
+                && operations
+                    .incomplete(super::rule_promoter::RULE_EDIT_KIND)?
+                    .is_empty(),
+            "learned-rule changes are awaiting settlement; retry backup"
+        );
+        Ok(MemoryBackupGuard {
+            _memory: memory,
+            _rule: rule,
+            _lease: lease,
+        })
+    }
+
+    fn validate_memory_runtime(
+        &self,
+        lease: &ReviewGenerationLease,
+        runtime: &crate::state::ScopedChatRuntime,
+    ) -> anyhow::Result<()> {
+        let database = runtime.business_database();
+        let binding = &lease.receipt.binding;
+        anyhow::ensure!(
+            lease
+                .matches_workspace_binding(
+                    &runtime.product_data_root(),
+                    &crate::state::business_schema::business_scope_id(&database),
+                    runtime.workspace_generation(),
+                )
+                .map_err(anyhow::Error::msg)?
+                && binding
+                    .evolution
+                    .as_ref()
+                    .is_some_and(|owner| owner.database().same_owner(&database)),
+            "memory owner differs from the captured workspace"
+        );
+        Ok(())
+    }
+
+    pub async fn list_managed_memories(
+        &self,
+        runtime: &crate::state::ScopedChatRuntime,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> anyhow::Result<ManagedMemoryPage> {
+        let _rule = self.promotion_gate.lock().await;
+        let lease = self.lease_generation()?;
+        self.validate_memory_runtime(&lease, runtime)?;
+        self.settle_managed_rule_edits(&lease).await?;
+        let manager = lease.layer_manager()?;
+        let limit = limit.unwrap_or(25).clamp(1, 50);
+        let mut entries = manager.management_entries(after, limit + 1).await?;
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        let next_cursor = if has_more {
+            entries.last().map(|memory| memory.entry.key.clone())
+        } else {
+            None
+        };
+        let rule_conflicts = list_managed_rule_conflicts(
+            &lease.echo_agent_dir().join("learned-rules.md"),
+            lease.receipt.binding.operations()?.as_ref(),
+        )?;
+        Ok(ManagedMemoryPage {
+            rule_conflicts,
+            entries: entries
+                .into_iter()
+                .map(ManagedMemoryRow::from_entry)
+                .collect::<anyhow::Result<_>>()?,
+            next_cursor,
+        })
+    }
+
+    pub async fn mutate_managed_memory(
+        &self,
+        runtime: &crate::state::ScopedChatRuntime,
+        memory_id: &str,
+        expected_version: u64,
+        action: ManagedMemoryAction,
+        request_id: uuid::Uuid,
+        content: Option<&str>,
+    ) -> anyhow::Result<ManagedMemoryMutation> {
+        use super::managed_memory::ManagedMemoryMutationStatus::*;
+        let replacement = match action {
+            ManagedMemoryAction::Revise => Some(validate_memory_content(content)?),
+            _ => None,
+        };
+        let _rule = self.promotion_gate.lock().await;
+        let lease = self.lease_generation()?;
+        if self.validate_memory_runtime(&lease, runtime).is_err() {
+            return Ok(ManagedMemoryMutation::stale_scope());
+        }
+        self.settle_managed_rule_edits(&lease).await?;
+        let manager = lease.layer_manager()?;
+        let current = manager.management_entry(memory_id).await?;
+        let binding = &lease.receipt.binding;
+        let approval = memory_approval(
+            &binding.authority_scope,
+            &binding.workspace_generation,
+            memory_id,
+            expected_version,
+            action,
+            request_id,
+        );
+        let operations = binding.operations()?;
+        let prior = if action == ManagedMemoryAction::Confirm {
+            None
+        } else {
+            operations.record(&approval.approval_id)?
+        };
+        let status = if let Some(record) = prior {
+            let edit = RuleEdit::from_record(&record)?;
+            anyhow::ensure!(
+                edit.matches_request(memory_id, expected_version, action, replacement)?,
+                "memory request ID was reused for a different edit"
+            );
+            self.settle_managed_rule_edit(&lease, &record).await?
+        } else if let Some(current) = current {
+            let retry_confirm = action == ManagedMemoryAction::Confirm
+                && current.entry.meta.status == echo_agent::memory::MemoryStatus::Active
+                && current
+                    .entry
+                    .meta
+                    .provenance
+                    .approval
+                    .as_ref()
+                    .is_some_and(|saved| {
+                        saved.approval_id == approval.approval_id
+                            && saved.reviewer == approval.reviewer
+                    });
+            if retry_confirm {
+                AlreadyConfirmed
+            } else if current.generation != expected_version {
+                Conflict
+            } else {
+                let (_, linked_rule) =
+                    super::rule_promoter::split_promotion_marker(&current.entry.content)?;
+                if let Some(linked_rule) =
+                    linked_rule.filter(|_| action != ManagedMemoryAction::Confirm)
+                {
+                    self.preflight_rule_projection(&lease)?;
+                    let promoter = RulePromoter::new(lease.memory_store());
+                    let edit = RuleEdit::prepare(
+                        &promoter,
+                        operations.as_ref(),
+                        &current,
+                        linked_rule,
+                        replacement,
+                        approval,
+                        &lease.echo_agent_dir().join("learned-rules.md"),
+                    )?;
+                    let record = edit.claim(operations.as_ref())?;
+                    self.settle_managed_rule_edit(&lease, &record).await?
+                } else {
+                    let result = match action {
+                        ManagedMemoryAction::Confirm => manager
+                            .confirm_managed_memory(memory_id, expected_version, approval)
+                            .await
+                            .map(|_| Applied),
+                        ManagedMemoryAction::Revise => manager
+                            .revise_managed_memory(
+                                memory_id,
+                                expected_version,
+                                replacement.expect("validated revision"),
+                                Some(approval),
+                            )
+                            .await
+                            .map(|_| Applied),
+                        ManagedMemoryAction::Forget => manager
+                            .delete_managed_memory(memory_id, expected_version)
+                            .await
+                            .map(|deleted| if deleted { Deleted } else { Conflict }),
+                    };
+                    match result {
+                        Ok(status) => status,
+                        Err(error)
+                            if echo_agent::evolution::is_stale_memory_proposal_error(&error) =>
+                        {
+                            Conflict
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        } else {
+            Conflict
+        };
+        if matches!(status, Applied | AlreadyConfirmed | Deleted) {
+            self.publish_managed_hot_memory(&lease).await?;
+        }
+        let entry = if status == Deleted {
+            None
+        } else {
+            manager
+                .management_entry(memory_id)
+                .await?
+                .map(ManagedMemoryRow::from_entry)
+                .transpose()?
+        };
+        let message = match status {
+            Conflict => {
+                Some("This memory changed. Reload it and review the latest version.".to_string())
+            }
+            PartialRuleConflict => {
+                let path = lease.echo_agent_dir().join("learned-rules.md");
+                let effect = if action == ManagedMemoryAction::Forget {
+                    "记忆已忘记"
+                } else {
+                    "记忆已修订"
+                };
+                Some(format!(
+                    "{effect}。已保留外部修改的关联规则。请在 {} 检查规则。",
+                    path.display()
+                ))
+            }
+            _ => None,
+        };
+        Ok(ManagedMemoryMutation {
+            status,
+            entry,
+            message,
+        })
+    }
+
+    async fn publish_managed_hot_memory(
+        &self,
+        lease: &ReviewGenerationLease,
+    ) -> anyhow::Result<()> {
+        let projection = lease.settle_hot_memory_projection().await;
+        anyhow::ensure!(
+            projection.status == MemoryProjectionSettlementStatus::Settled,
+            "memory was updated but context publication is pending: {}",
+            projection.error.as_deref().unwrap_or("unknown error")
+        );
+        Ok(())
+    }
+
+    async fn settle_managed_rule_edit(
+        &self,
+        lease: &ReviewGenerationLease,
+        record: &echo_agent::evolution::MutationOperationRecord,
+    ) -> anyhow::Result<ManagedMemoryMutationStatus> {
+        use echo_agent::evolution::MutationPhase;
+        let operations = lease.receipt.binding.operations()?;
+        let record = operations
+            .record(&record.operation_id)?
+            .ok_or_else(|| anyhow::anyhow!("learned-rule edit no longer exists"))?;
+        let edit = RuleEdit::from_record(&record)?;
+        let manager = lease.layer_manager()?;
+        let audit = self.rule_promotion_change_log(lease)?;
+        manager.reconcile_pending().await?;
+        let status = edit
+            .settle_effects(
+                &record,
+                operations.as_ref(),
+                &manager,
+                &lease.echo_agent_dir().join("learned-rules.md"),
+                audit.as_ref(),
+            )
+            .await?;
+        if status != ManagedMemoryMutationStatus::Conflict
+            && record.phase != MutationPhase::Committed
+        {
+            let snapshot = self.current_or_load_rule_projection(lease)?;
+            self.publish_rule_projection(snapshot).await?;
+            self.publish_managed_hot_memory(lease).await?;
+            anyhow::ensure!(
+                operations.advance_phase(
+                    &record.operation_id,
+                    MutationPhase::EffectsApplied,
+                    MutationPhase::Committed
+                )?,
+                "learned-rule edit phase changed"
+            );
+        }
+        Ok(status)
+    }
+
+    async fn settle_managed_rule_edits(&self, lease: &ReviewGenerationLease) -> anyhow::Result<()> {
+        let operations = lease.receipt.binding.operations()?;
+        for record in operations.incomplete(super::rule_promoter::RULE_EDIT_KIND)? {
+            self.settle_managed_rule_edit(lease, &record).await?;
+        }
+        Ok(())
+    }
+
     pub fn with_project_file_system(
         mut self,
         files: Arc<dyn echo_agent::tools::filesystem::FileSystem>,
@@ -1479,7 +1790,7 @@ impl ReviewIntegration {
                 }),
             }),
             forwarding_evolution_observer,
-            promotion_gate: tokio::sync::Mutex::new(()),
+            promotion_gate: Arc::new(tokio::sync::Mutex::new(())),
             rule_projection_targets,
             rule_projection_snapshot: RwLock::new(None),
             hot_memory_projection,
@@ -1585,6 +1896,9 @@ impl ReviewIntegration {
             .lease_generation()
             .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
         let pending = self.reconcile_rule_promotions_for_lease(&lease).await?;
+        self.settle_managed_rule_edits(&lease)
+            .await
+            .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
         if !pending.is_empty() || self.has_rule_projection_primary() {
             let snapshot = self.current_or_load_rule_projection(&lease)?;
             self.publish_rule_projection(snapshot).await?;
@@ -1600,6 +1914,9 @@ impl ReviewIntegration {
             .lease_generation()
             .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
         let pending = self.reconcile_rule_promotions_for_lease(&lease).await?;
+        self.settle_managed_rule_edits(&lease)
+            .await
+            .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
         let snapshot = self.current_or_load_rule_projection(&lease)?;
         self.publish_rule_projection(snapshot).await?;
         self.commit_rule_projection_receipts(&lease, &pending)
@@ -1619,6 +1936,9 @@ impl ReviewIntegration {
             .lease_generation()
             .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
         self.preflight_rule_projection(&lease)?;
+        self.settle_managed_rule_edits(&lease)
+            .await
+            .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
         let promoter = RulePromoter::new(lease.memory_store())
             .with_rules_path(lease.echo_agent_dir().join("learned-rules.md"))
             .with_promotion_operations(
@@ -2730,6 +3050,298 @@ mod tests {
             .rule_projection_fault
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fault);
+    }
+
+    #[tokio::test]
+    async fn linked_memory_revision_and_forget_recover_into_live_rule_context() -> anyhow::Result<()>
+    {
+        use echo_agent::memory::{MemoryMeta, MemorySource, MemoryType};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join(".echo");
+        let evolution = test_evolution_store(&root).map_err(anyhow::Error::msg)?;
+        let store: Arc<dyn Store> = Arc::new(echo_agent::memory::SqliteMemoryKv::new(
+            evolution.database().clone(),
+            evolution.scope_id(),
+        )?);
+        let integration =
+            ReviewIntegration::new(ReviewConfig::default(), root.clone(), store.clone())
+                .with_evolution_store(evolution);
+        let primary = projection_test_agent().map_err(anyhow::Error::msg)?;
+        integration.bind_rule_projection_primary(primary.clone());
+        let lease = integration.lease_generation()?;
+        let namespace = echo_agent::evolution::layer::WARM_NAMESPACE;
+        let key = "release-policy";
+        TypedMemoryStore::new(store.clone())
+            .put_typed(
+                namespace,
+                key,
+                "Require review for each release",
+                MemoryMeta::new(MemoryType::ProjectFact, MemorySource::ExplicitSave, key),
+            )
+            .await?;
+        let promoted = integration
+            .promote_rule(&RuleProposal {
+                memory_key: key.to_string(),
+                namespace: namespace.iter().map(|part| part.to_string()).collect(),
+                rule_text: "- **Project fact**: Require review for each release".to_string(),
+                confidence: 0.99,
+                memory_type: MemoryType::ProjectFact,
+                proposed_at: chrono::Utc::now(),
+                reason: "Explicit approval in the fixture".to_string(),
+            })
+            .await?;
+        assert!(
+            projected_instruction_text(&primary)
+                .await
+                .contains("each release")
+        );
+        let manager = lease.layer_manager()?;
+        let operations = lease.receipt.binding.operations()?;
+        let rules_path = root.join("learned-rules.md");
+        let promoter = RulePromoter::new(store);
+        let entry = manager
+            .management_entry(key)
+            .await?
+            .expect("promoted entry");
+        // A rejected submission leaves the original version current. A new
+        // user submission can reuse the version with a different body.
+        let rejected = RuleEdit::prepare(
+            &promoter,
+            operations.as_ref(),
+            &entry,
+            promoted.promotion_id.clone(),
+            Some("Require review for all production changes"),
+            memory_approval(
+                "global",
+                "global",
+                key,
+                entry.generation,
+                ManagedMemoryAction::Revise,
+                uuid::Uuid::new_v4(),
+            ),
+            &rules_path,
+        )?;
+        let rejected = rejected.claim(operations.as_ref())?;
+        assert!(operations.complete(&rejected.operation_id)?);
+        assert!(
+            integration
+                .settle_managed_rule_edit(&lease, &rejected)
+                .await?
+                == ManagedMemoryMutationStatus::Conflict
+        );
+        let edit = RuleEdit::prepare(
+            &promoter,
+            operations.as_ref(),
+            &entry,
+            promoted.promotion_id.clone(),
+            Some("Require review for production releases"),
+            memory_approval(
+                "global",
+                "global",
+                key,
+                entry.generation,
+                ManagedMemoryAction::Revise,
+                uuid::Uuid::new_v4(),
+            ),
+            &rules_path,
+        )?;
+        let record = edit.claim(operations.as_ref())?;
+        inject_projection_fault(&integration, RuleProjectionFault::Primary);
+        assert!(
+            integration
+                .settle_managed_rule_edit(&lease, &record)
+                .await
+                .is_err()
+        );
+        assert!(
+            projected_instruction_text(&primary)
+                .await
+                .contains("each release")
+        );
+        assert_eq!(
+            operations
+                .record(&record.operation_id)?
+                .expect("durable intent")
+                .phase,
+            echo_agent::evolution::MutationPhase::EffectsApplied,
+        );
+        integration.initialize_rule_promotions().await?;
+        let live = projected_instruction_text(&primary).await;
+        assert!(live.contains("production releases"));
+        assert!(!live.contains("each release"));
+        let entry = manager
+            .management_entry(key)
+            .await?
+            .expect("same revised entry");
+        assert_eq!(entry.entry.key, key);
+        let forget = RuleEdit::prepare(
+            &promoter,
+            operations.as_ref(),
+            &entry,
+            promoted.promotion_id,
+            None,
+            memory_approval(
+                "global",
+                "global",
+                key,
+                entry.generation,
+                ManagedMemoryAction::Forget,
+                uuid::Uuid::new_v4(),
+            ),
+            &rules_path,
+        )?;
+        let record = forget.claim(operations.as_ref())?;
+        assert!(
+            integration
+                .settle_managed_rule_edit(&lease, &record)
+                .await?
+                == ManagedMemoryMutationStatus::Deleted
+        );
+        assert!(manager.management_entry(key).await?.is_none());
+        let live = projected_instruction_text(&primary).await;
+        assert!(!live.contains("production releases"));
+        assert!(!std::fs::read_to_string(rules_path)?.contains("EKO_RULE_PROMOTION:"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn linked_memory_rule_collision_settles_without_overwriting_external_edit()
+    -> anyhow::Result<()> {
+        use echo_agent::memory::{MemoryMeta, MemorySource, MemoryType};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join(".echo");
+        let evolution = test_evolution_store(&root).map_err(anyhow::Error::msg)?;
+        let store: Arc<dyn Store> = Arc::new(echo_agent::memory::SqliteMemoryKv::new(
+            evolution.database().clone(),
+            evolution.scope_id(),
+        )?);
+        let integration =
+            ReviewIntegration::new(ReviewConfig::default(), root.clone(), store.clone())
+                .with_evolution_store(evolution);
+        let primary = projection_test_agent().map_err(anyhow::Error::msg)?;
+        integration.bind_rule_projection_primary(primary.clone());
+        let lease = integration.lease_generation()?;
+        let namespace = echo_agent::evolution::layer::WARM_NAMESPACE;
+        let key = "release-policy";
+        TypedMemoryStore::new(store.clone())
+            .put_typed(
+                namespace,
+                key,
+                "Review each deployment",
+                MemoryMeta::new(MemoryType::ProjectFact, MemorySource::ExplicitSave, key),
+            )
+            .await?;
+        let promoted = integration
+            .promote_rule(&RuleProposal {
+                memory_key: key.to_string(),
+                namespace: namespace.iter().map(|part| part.to_string()).collect(),
+                rule_text: "- **Project fact**: Review each deployment".to_string(),
+                confidence: 0.99,
+                memory_type: MemoryType::ProjectFact,
+                proposed_at: chrono::Utc::now(),
+                reason: "Explicit approval in the fixture".to_string(),
+            })
+            .await?;
+        let manager = lease.layer_manager()?;
+        let operations = lease.receipt.binding.operations()?;
+        let rules_path = root.join("learned-rules.md");
+        let entry = manager
+            .management_entry(key)
+            .await?
+            .expect("promoted entry");
+        let approval = memory_approval(
+            "global",
+            "global",
+            key,
+            entry.generation,
+            ManagedMemoryAction::Revise,
+            uuid::Uuid::new_v4(),
+        );
+        let edit = RuleEdit::prepare(
+            &RulePromoter::new(store),
+            operations.as_ref(),
+            &entry,
+            promoted.promotion_id.clone(),
+            Some("Review production deployment"),
+            approval.clone(),
+            &rules_path,
+        )?;
+        let record = edit.claim(operations.as_ref())?;
+        let replacement = format!(
+            "Review production deployment\n\n{}",
+            super::super::rule_promoter::promotion_marker(&promoted.promotion_id),
+        );
+        manager
+            .revise_managed_memory(key, entry.generation, &replacement, Some(approval))
+            .await?;
+        let externally_edited = std::fs::read_to_string(&rules_path)?.replace(
+            "Review each deployment",
+            "Review independently edited policy",
+        );
+        std::fs::write(&rules_path, &externally_edited)?;
+
+        assert!(
+            integration
+                .settle_managed_rule_edit(&lease, &record)
+                .await?
+                == ManagedMemoryMutationStatus::PartialRuleConflict
+        );
+        assert_eq!(std::fs::read_to_string(&rules_path)?, externally_edited);
+        assert!(
+            projected_instruction_text(&primary)
+                .await
+                .contains("independently edited policy")
+        );
+        let settled = operations
+            .record(&record.operation_id)?
+            .expect("durable intent");
+        assert_eq!(
+            settled.phase,
+            echo_agent::evolution::MutationPhase::Committed
+        );
+        assert!(
+            integration
+                .settle_managed_rule_edit(&lease, &settled)
+                .await?
+                == ManagedMemoryMutationStatus::PartialRuleConflict
+        );
+        integration.initialize_rule_promotions().await?;
+        let audit = integration.rule_promotion_change_log(&lease)?;
+        let conflict = audit
+            .latest_for(
+                echo_agent::evolution::EntityType::Rule,
+                &promoted.promotion_id,
+            )?
+            .expect("rule conflict recorded");
+        let outcome = conflict.after.expect("rule conflict outcome");
+        assert_eq!(outcome["status"], "conflict");
+        assert_eq!(outcome["memory_applied"], true);
+        let notices = list_managed_rule_conflicts(&rules_path, operations.as_ref())?;
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].path, rules_path);
+        assert_eq!(notices[0].rule_id, promoted.promotion_id);
+        let without_markers = externally_edited
+            .lines()
+            .filter(|line| !line.contains(&promoted.promotion_id))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&rules_path, without_markers)?;
+        assert_eq!(
+            list_managed_rule_conflicts(&rules_path, operations.as_ref())?.len(),
+            1,
+            "a still-active rule without markers must remain visible after reopening"
+        );
+        std::fs::write(
+            &rules_path,
+            externally_edited.replace(
+                "Review independently edited policy",
+                "Review production deployment",
+            ),
+        )?;
+        assert!(list_managed_rule_conflicts(&rules_path, operations.as_ref())?.is_empty());
+        Ok(())
     }
 
     struct CountingEvolutionObserver {
