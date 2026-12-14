@@ -734,11 +734,6 @@ impl EventFoldState {
                         .get("enabled")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(state.enabled);
-                    state.auto_resume_after_restart = ev
-                        .payload
-                        .get("auto_resume_after_restart")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(state.auto_resume_after_restart);
                     if ev.payload.get("token_budget").is_some() {
                         state.token_budget = ev
                             .payload

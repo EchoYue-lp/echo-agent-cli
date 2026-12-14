@@ -1531,6 +1531,24 @@ mod tests {
             "accepted-native-batch",
             Some("test"),
         )?;
+        check_owned_native_batch(database, false).await
+    }
+
+    #[tokio::test]
+    async fn format11_primary_fragments_do_not_duplicate_task_native_notes() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let transcript = crate::state::transcript::TranscriptStore::open(
+            &root.path().join("state.sqlite"),
+            "accepted-native-batch",
+            "test",
+        )?;
+        check_owned_native_batch(transcript.database().clone(), true).await
+    }
+
+    async fn check_owned_native_batch(
+        database: echo_agent::sqlite::SqliteDatabase,
+        format11: bool,
+    ) -> anyhow::Result<()> {
         let store = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
             database.clone(),
             "test",
@@ -1560,10 +1578,15 @@ mod tests {
             .with_conversation_id("conversation")?
             .with_run_id("run")?
             .with_message_id("turn")?;
+        let identity = if format11 {
+            identity.with_execution_id("turn")?
+        } else {
+            identity
+        };
         let source = store.bind_native_primary_source("run", &identity)?;
         let session = RunTurnPersistence::bind_session(
             TaskRuntimeOperation::new(store.clone()),
-            log,
+            log.clone(),
             "test".into(),
             "conversation".into(),
             "turn".into(),
@@ -1594,19 +1617,47 @@ mod tests {
             },
         )?;
         let id = envelope.event_id.to_string();
+        let final_event = echo_agent::agent::EventEnvelope::new(
+            &identity,
+            2,
+            None,
+            AgentEvent::FinalAnswer("original final answer".into()),
+        )?;
+        let final_id = final_event.event_id.to_string();
         session
             .on_event(crate::chat_driver::ChatDriverEvent::Agent(Box::new(
                 envelope,
             )))
             .await?;
+        if format11 {
+            session
+                .on_event(crate::chat_driver::ChatDriverEvent::Agent(Box::new(
+                    final_event,
+                )))
+                .await?;
+        }
         store
             .begin_operation_shutdown()
             .map_err(anyhow::Error::msg)?;
         session.close().await?;
-        assert!(
-            store.shadow.current_native_fact("run", &id)?.is_some(),
-            "accepted original fact must drain under its reserved owner after phase one"
-        );
+        if format11 {
+            assert!(store.shadow.current_native_fact("run", &id)?.is_none());
+            assert!(
+                store
+                    .shadow
+                    .current_native_fact("run", &final_id)?
+                    .is_some()
+            );
+            let replay = log.replay("test", Some("conversation"), "turn", 0)?;
+            assert!(replay.events.iter().any(|event| matches!(&event.payload,
+                crate::chat_driver::ChatDriverEvent::Agent(envelope)
+                    if envelope.event_id.as_str() == id.as_str())));
+        } else {
+            assert!(
+                store.shadow.current_native_fact("run", &id)?.is_some(),
+                "accepted original fact must drain under its reserved owner after phase one"
+            );
+        }
         drop(session);
         store
             .operation_supervisor()
@@ -1708,9 +1759,7 @@ mod tests {
                 let agent = runtime.primary_agent();
                 let runtime_state_before = agent.read(|agent| agent.conversation_id().map(str::to_owned)).await;
                 assert_eq!(runtime_state_before.as_deref(), Some(RUNTIME_STATE));
-                let critic_owner_before = agent.read(|agent| agent.critic_owner().map(str::to_owned)).await;
-                let critic_cache_before = agent.read(|agent| agent.config().get_cache_user_id().map(str::to_owned)).await;
-                assert_eq!(critic_owner_before.as_deref(), Some(crate::infra::EKO_MODEL_CRITIC_OWNER));
+                assert!(agent.read(|agent| agent.critic_owner().is_none()).await);
                 agent.write(|agent| agent.set_llm_client(model.clone())).await;
                 let original_runtime = Arc::new(runtime.clone());
                 let returned = tokio::time::timeout(std::time::Duration::from_secs(30), drive_agent_run_with_resources(
@@ -1729,21 +1778,8 @@ mod tests {
                 assert_eq!(model.call_count(), 3, "the actual producer must consume both tool results before answering");
                 assert_eq!(production_scenario::production_scenario_unscripted_main_calls(&state)
                     .map_err(anyhow::Error::msg)?, 0, "the production fixture must not supply a fallback main answer");
-                let critiques = production_scenario::production_scenario_critic_requests(&state)
-                    .map_err(anyhow::Error::msg)?;
-                assert!(!critiques.is_empty(), "the original owned LlmCritic must actually evaluate a candidate");
-                assert!(critiques.iter().any(|request| {
-                    let input = request.messages.iter().filter_map(|message| message.content.as_text())
-                        .collect::<Vec<_>>().join("\n");
-                    input.contains(ANSWER) && input.contains(GOAL)
-                }), "Critic transport did not observe the original task and actual candidate");
-                for request in &critiques {
-                    assert!(!request.model.is_empty());
-                    assert_eq!(request.user_id.as_deref(), critic_cache_before.as_deref());
-                    assert!(matches!(request.response_format.as_ref(),
-                        Some(echo_agent::llm::ResponseFormat::JsonSchema { json_schema }) if json_schema.name == "critique_output"));
-                }
-                assert_eq!(agent.read(|agent| agent.critic_owner().map(str::to_owned)).await, critic_owner_before);
+                assert_eq!(production_scenario::production_scenario_critic_calls(&state)
+                    .map_err(anyhow::Error::msg)?, 0, "ordinary Root work must not send an automatic critique");
                 for messages in model.all_calls() {
                     let input = messages.iter().filter_map(|message| message.content.as_text())
                         .collect::<Vec<_>>().join("\n");

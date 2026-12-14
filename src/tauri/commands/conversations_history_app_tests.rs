@@ -22,6 +22,126 @@ async fn fixture(root: &Path) -> anyhow::Result<AppFixture> {
     AppFixture::open_sqlite(root, registry, &root.join("events"), &project).await
 }
 
+#[tokio::test]
+async fn compact_history_wire_preserves_confirmed_answer_source() -> anyhow::Result<()> {
+    use echo_agent::agent::{
+        AgentEvent, AgentPhase, EventEnvelope, ExecutionStatus, ExecutionStatusKind,
+    };
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let project = code_fixture(root)?;
+    let registry = Arc::new(core::workspace::registry::WorkspaceRegistry::with_base_dir(
+        root.join("registry"),
+    )?);
+    let (conversations, runtime) =
+        echo_agent_app_core::test_utils::compact_global_stores(&root.join("global"))?;
+    let app = AppFixture::open_with_stores(
+        root,
+        registry,
+        &root.join("events"),
+        &project,
+        Some(conversations.clone()),
+        Some(runtime),
+    )
+    .await?;
+    let control = app.app.workspace_control_for_scope("global").await?;
+    let generation = control.generation();
+    let conversation = "compact-history";
+    let turn = "compact-original-turn";
+    let execution = "compact-original-execution";
+    let body = "已确认正文🙂";
+    let settled = ExecutionStatus {
+        adapter_generated: false,
+        execution_id: execution.into(),
+        request_id: Some("compact-original-request".into()),
+        sequence: u64::MAX,
+        phase: AgentPhase::Terminal,
+        status: ExecutionStatusKind::Settled,
+        reason: None,
+    };
+    let mut message = Message::assistant(body.into());
+    message.execution_status = Some(ExecutionStatus {
+        status: ExecutionStatusKind::Candidate,
+        ..settled.clone()
+    });
+    seed_rows(&conversations, conversation, vec![message]).await?;
+    let identity = EventIdentity::new("compact-source", turn)?
+        .with_conversation_id(conversation)?
+        .with_message_id(turn)?
+        .with_execution_id(execution)?;
+    let log = control.runtime().chat_events();
+    for (sequence, payload) in [
+        (1, AgentEvent::FinalAnswer(body.into())),
+        (2, AgentEvent::ExecutionStatus(settled)),
+    ] {
+        log.append(
+            "global",
+            Some(conversation),
+            turn,
+            ChatDriverEvent::Agent(Box::new(EventEnvelope::new(
+                &identity, sequence, None, payload,
+            )?)),
+        )?;
+    }
+    let before = history::load_selected_page(
+        &app.app,
+        "global",
+        &generation,
+        conversation,
+        None,
+        None,
+        Some(10),
+        history::HistorySelection::Dialogue,
+    )
+    .await?;
+    assert_eq!(before["messages"], serde_json::json!([]));
+    log.append(
+        "global",
+        Some(conversation),
+        turn,
+        ChatDriverEvent::TurnStatus {
+            status: "completed".into(),
+        },
+    )?;
+    for selection in [
+        history::HistorySelection::Dialogue,
+        history::HistorySelection::Full,
+    ] {
+        let page = history::load_selected_page(
+            &app.app,
+            "global",
+            &generation,
+            conversation,
+            None,
+            None,
+            Some(10),
+            selection,
+        )
+        .await?;
+        let messages = page["messages"]
+            .as_array()
+            .context("compact history messages missing")?;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["content"], body);
+        assert_eq!(messages[0]["final_answer_confirmed"], true);
+        assert!(messages[0]["native_display_ref"].as_str().is_some());
+        assert_eq!(messages[0]["turn_source"]["root_turn_id"], turn);
+        assert_eq!(
+            messages[0]["final_answer_source"]["execution_id"],
+            execution
+        );
+        assert_eq!(
+            messages[0]["final_answer_source"]["sequence"],
+            u64::MAX.to_string()
+        );
+    }
+    drop(log);
+    drop(control);
+    drop(conversations);
+    app.close().await?;
+    Ok(())
+}
+
 async fn seed_rows(
     store: &Arc<dyn ConversationStore>,
     conversation: &str,
@@ -759,6 +879,11 @@ async fn native_history_pages_fit_transport_budget_without_losing_frozen_rows() 
     let conversation = "dense-native-history";
     let messages = (0..105)
         .map(|index| {
+            // Compact native headers fit in fewer bytes. Give the visible
+            // messages enough inline text to exercise the byte boundary.
+            if index % 4 == 0 {
+                return Message::user(format!("请求{index} {}", "中文".repeat(4_000)));
+            }
             let request_id = format!("response-{index:04}");
             let blocks = (0..3)
                 .map(|output_index| AssistantMessageBlock {
@@ -1747,6 +1872,67 @@ async fn cold_dialogue_uses_original_final_and_defers_execution() -> anyhow::Res
 }
 
 #[tokio::test]
+async fn cold_dialogue_recovers_published_progress_without_a_final_answer() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let app = fixture(root.path()).await?;
+    let control = app.app.workspace_control_for_scope("global").await?;
+    let generation = control.generation();
+    let store = control
+        .runtime()
+        .conversation_store()
+        .context("store missing")?;
+    let conversation = "interrupted-dialogue";
+    let progress = "已保存的公开进度";
+    seed_approved_display(&app, &store, conversation, progress, false, None).await?;
+
+    let response = crate::tauri::commands::conversations::get_conversation_selected(
+        &app.app,
+        "global".into(),
+        conversation.into(),
+        None,
+        Some(generation.clone()),
+        true,
+        std::future::ready(Ok(())),
+    )
+    .await?;
+    let rows = response["messages"]
+        .as_array()
+        .context("missing messages")?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["content"], "sanitized synthetic request");
+    assert_eq!(rows[1]["turn_source"]["root_turn_id"], "synthetic-root");
+    assert_eq!(rows[1]["final_answer_confirmed"], false);
+    assert!(rows[1]["content"].is_null());
+
+    let expanded = history::display::load_display_page(
+        &app.app,
+        "global",
+        &generation,
+        history::display::NativeDisplayRequest {
+            conversation_id: conversation,
+            history_message_id: rows[1]["history_message_id"]
+                .as_str()
+                .context("missing id")?,
+            snapshot_id: response["history"]["snapshot_id"]
+                .as_str()
+                .context("missing snapshot")?,
+            display_ref: rows[1]["native_display_ref"]
+                .as_str()
+                .context("missing detail reference")?,
+            cursor: None,
+        },
+    )
+    .await?;
+    let body = serde_json::to_string(&expanded)?;
+    assert!(body.contains(progress));
+    assert!(!body.contains("UNAPPROVED-CANDIDATE"));
+    assert!(!body.contains("RAW-MUST-NEVER-BECOME-DISPLAY"));
+
+    drop((store, control));
+    app.close().await
+}
+
+#[tokio::test]
 async fn cold_dialogue_reads_visible_legacy_text_without_large_metadata() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
@@ -1811,20 +1997,9 @@ async fn cold_dialogue_reads_visible_legacy_text_without_large_metadata() -> any
     let encoded = serde_json::to_string(&page)?;
     assert!(encoded.len() <= history::RESPONSE_BYTE_BUDGET);
     assert!(!encoded.contains("MODEL-ONLY-TEXT") && !encoded.contains("INTERNAL-CONTENT"));
-    let original = page["messages"][0]["content_ref"]["ref"]
-        .as_str()
-        .context("missing body")?;
-    let body = history::read_content(
-        &app.app,
-        "global",
-        &generation,
-        conversation,
-        original,
-        None,
-    )
-    .await?;
-    assert_eq!(body["content"], display);
-    assert_eq!(body["complete"], true);
+    let message = &page["messages"][0];
+    assert_eq!(message["content"], display);
+    assert!(message["content_ref"].is_null());
     drop((store, control));
     app.close().await
 }
@@ -2131,6 +2306,32 @@ async fn structured_user_resources_keep_small_text_cards_and_deferred_original_b
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
+    assert_structured_user_resources(app).await
+}
+
+#[tokio::test]
+async fn compact_history_wire_preserves_structured_user_resources() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let project = code_fixture(root)?;
+    let registry = Arc::new(core::workspace::registry::WorkspaceRegistry::with_base_dir(
+        root.join("registry"),
+    )?);
+    let (conversations, runtime) =
+        echo_agent_app_core::test_utils::compact_global_stores(&root.join("global"))?;
+    let app = AppFixture::open_with_stores(
+        root,
+        registry,
+        &root.join("events"),
+        &project,
+        Some(conversations),
+        Some(runtime),
+    )
+    .await?;
+    assert_structured_user_resources(app).await
+}
+
+async fn assert_structured_user_resources(app: AppFixture) -> anyhow::Result<()> {
     let control = app.app.workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
@@ -2331,6 +2532,33 @@ async fn native_display_reads_large_approved_body_in_bounded_chunks_without_raw_
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
+    assert_large_approved_body_in_bounded_chunks(app).await
+}
+
+#[tokio::test]
+async fn compact_history_wire_reads_large_approved_body_without_raw_fallback() -> anyhow::Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let project = code_fixture(root)?;
+    let registry = Arc::new(core::workspace::registry::WorkspaceRegistry::with_base_dir(
+        root.join("registry"),
+    )?);
+    let (conversations, runtime) =
+        echo_agent_app_core::test_utils::compact_global_stores(&root.join("global"))?;
+    let app = AppFixture::open_with_stores(
+        root,
+        registry,
+        &root.join("events"),
+        &project,
+        Some(conversations),
+        Some(runtime),
+    )
+    .await?;
+    assert_large_approved_body_in_bounded_chunks(app).await
+}
+
+async fn assert_large_approved_body_in_bounded_chunks(app: AppFixture) -> anyhow::Result<()> {
     let control = app.app.workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control

@@ -38,6 +38,7 @@ interface PreviewState {
   arm: (owner: PreviewOwner) => number;
   close: (activation?: number) => void;
   accept: (envelope: unknown) => boolean;
+  restore: (snapshot: unknown) => void;
   canonical: (envelope: ChatEventEnvelope) => void;
 }
 
@@ -228,6 +229,78 @@ export const useChatPreviewStore = create<PreviewState>((set, get) => ({
         : [...state.blocks, block],
     });
     return true;
+  },
+  restore: (snapshot) => {
+    if (!snapshot || typeof snapshot !== 'object' || !('begin' in snapshot) || !('blocks' in snapshot))
+      return;
+    const { begin, blocks } = snapshot;
+    if (
+      !isChatPreviewEnvelope(begin) ||
+      begin.preview.kind !== 'begin' ||
+      !Array.isArray(blocks) ||
+      blocks.length > PREVIEW_LIMITS.blocks
+    )
+      return;
+    const index = nativeSequence(begin.preview.request.request_index)!;
+    const state = get();
+    const owner = state.owner;
+    if (
+      !owner ||
+      state.closed ||
+      begin.workspace_id !== owner.workspace_id ||
+      begin.workspace_generation !== owner.workspace_generation ||
+      begin.conversation_id !== owner.conversation_id ||
+      begin.identity.turn_id !== owner.turn_id ||
+      begin.identity.message_id !== owner.message_id ||
+      (state.boundIdentity !== null && !sameIdentity(state.boundIdentity, begin.identity)) ||
+      index < state.highestRequest ||
+      (state.observation &&
+        (state.observation.observation_id !== begin.observation_id ||
+          state.observation.database_id !== begin.database_id ||
+          !sameIdentity(state.observation.identity, begin.identity)))
+    )
+      return;
+    if (index > state.highestRequest) {
+      // Only the exact owner read may reattach a previously displayed observation.
+      if (state.retiredObservations.has(begin.observation_id)) {
+        const retiredObservations = new Set(state.retiredObservations);
+        retiredObservations.delete(begin.observation_id);
+        set({ retiredObservations });
+      }
+      if (!get().accept(begin)) return;
+    }
+    const current = get();
+    if (!sameRequest(current.request, begin.preview.request)) return;
+    const merged = new Map(current.blocks.map((block) => [block.key, block]));
+    for (const block of blocks) {
+      if (
+        !block ||
+        !previewKey(block.source_request_id) ||
+        !previewKey(block.block_id) ||
+        typeof block.text !== 'string' ||
+        block.text.length > PREVIEW_LIMITS.textBytes
+      )
+        return;
+      const piece = nativeSequence(block.last_piece);
+      if (piece === undefined) return;
+      const key = blockKey(block.source_request_id, block.block_id);
+      const prior = merged.get(key);
+      if (current.retiredBlocks.has(key) || (prior && prior.lastPiece >= piece)) continue;
+      merged.set(key, {
+        key,
+        sourceRequestId: block.source_request_id,
+        blockId: block.block_id,
+        text: block.text,
+        lastPiece: piece,
+      });
+    }
+    const encoder = new TextEncoder();
+    const bytes = [...merged.values()].reduce(
+      (total, block) => total + encoder.encode(block.text).byteLength,
+      0
+    );
+    if (merged.size > PREVIEW_LIMITS.blocks || bytes > PREVIEW_LIMITS.textBytes) return;
+    set({ blocks: [...merged.values()], bytes });
   },
   canonical: (envelope) => {
     const state = get();

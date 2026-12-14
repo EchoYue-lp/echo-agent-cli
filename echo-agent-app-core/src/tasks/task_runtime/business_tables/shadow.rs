@@ -61,8 +61,6 @@ use super::super::store::TaskRuntimeShadow;
 use super::super::types::{
     Artifact, RunInputRole, RunStateSnapshot, RuntimeEventKind, RuntimeTaskEvent,
 };
-#[cfg(test)]
-use super::super::types::{GoalRequirement, RequirementEvidence};
 use super::authority::{SqliteRunAuthority, TaskRuntimeCommand};
 use super::store as rows;
 
@@ -578,17 +576,6 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         rows::load_artifacts(&self.database, run_id)
     }
 
-    #[cfg(test)]
-    fn read_goal_requirements(&self, run_id: &str) -> Result<Vec<GoalRequirement>, ShadowError> {
-        self.require_state(run_id)?;
-        rows::load_goal_requirements(&self.database, &self.scope_id, run_id)
-    }
-
-    #[cfg(test)]
-    fn read_goal_evidence(&self, run_id: &str) -> Result<Vec<RequirementEvidence>, ShadowError> {
-        self.require_state(run_id)?;
-        rows::load_goal_evidence(&self.database, &self.scope_id, run_id)
-    }
 
     fn list_run_ids(&self) -> Result<Vec<String>, ShadowError> {
         rows::list_run_ids(&self.database, &self.scope_id)

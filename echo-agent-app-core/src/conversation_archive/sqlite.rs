@@ -130,15 +130,33 @@ fn insert_members(
     epoch: u64,
     delivery: &str,
     ids: BTreeSet<i64>,
+    compact: bool,
 ) -> DbResult<()> {
+    let message_epoch = i64::try_from(epoch).map_err(error)?;
     let epoch = encode_sequence(epoch);
     let mut statement = connection.prepare_cached(
         "INSERT INTO echo_agent_internal_turn_message(conversation_id,epoch,delivery_id,message_id) VALUES(?1,?2,?3,?4)"
     ).map_err(error)?;
+    let mut visibility_changed = false;
     for id in ids {
         statement
             .execute(params![conversation, &epoch[..], delivery, id])
             .map_err(error)?;
+        if compact {
+            let changed = connection.execute(
+                "UPDATE echo_agent_message SET internal_display = 1
+                 WHERE conversation_id = ?1 AND epoch = ?2 AND id = ?3 AND internal_display = 0",
+                params![conversation, message_epoch, id],
+            ).map_err(error)?;
+            visibility_changed |= changed != 0;
+        }
+    }
+    if visibility_changed {
+        connection.execute(
+            "UPDATE echo_agent_conversation SET history_generation = lower(hex(randomblob(16)))
+             WHERE conversation_id = ?1 AND epoch = ?2",
+            params![conversation, message_epoch],
+        ).map_err(error)?;
     }
     Ok(())
 }
@@ -150,9 +168,8 @@ impl ConversationArchiveStore {
 
     /// Standalone global catalog. Workspace adapters use `from_database`.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
-        let database = SqliteDatabase::open_workspace_core(path.into(), "global", "global")
+        let database = crate::state::sqlite::open_workspace_database(&path.into(), "global", "global")
             .map_err(|e| e.to_string())?;
-        crate::state::sqlite::ensure_workspace_schema(&database).map_err(|e| e.to_string())?;
         Self::from_database(database)
     }
 
@@ -247,6 +264,34 @@ impl ConversationArchiveStore {
         }).await
     }
 
+    pub async fn archived_ids_for_page(
+        &self,
+        workspace: &str,
+        conversation_ids: &[String],
+    ) -> Result<Vec<String>, String> {
+        self.scope(workspace)?;
+        if conversation_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = std::iter::repeat_n("?", conversation_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT conversation_id FROM echo_agent_conversation_visibility
+             WHERE archived = 1 AND conversation_id IN ({placeholders}) ORDER BY conversation_id"
+        );
+        let conversation_ids = conversation_ids.to_vec();
+        self.read(move |connection| {
+            let mut statement = connection.prepare(&sql).map_err(error)?;
+            statement
+                .query_map(params_from_iter(conversation_ids.iter()), |row| row.get(0))
+                .map_err(error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(error)
+        })
+        .await
+    }
+
     pub async fn set_archived(
         &self,
         workspace: &str,
@@ -331,6 +376,7 @@ impl ConversationArchiveStore {
         }
         let conversation = conversation.to_string();
         let delivery = delivery.to_string();
+        let compact = self.database.uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT);
         self.write(move |connection| {
             let epoch=head(connection,&conversation)?.and_then(|h|h.epoch).ok_or_else(||error("internal turn has no durable intent"))?;
             let encoded=encode_sequence(epoch);
@@ -340,7 +386,7 @@ impl ConversationArchiveStore {
                 Some(0)=>{},
                 _=>return Err(error("internal turn has no pending intent")),
             }
-            insert_members(connection,&conversation,epoch,&delivery,ids)?;
+            insert_members(connection,&conversation,epoch,&delivery,ids,compact)?;
             connection.execute("UPDATE echo_agent_internal_turn_receipt SET settled=1,start_index=NULL,instruction_digest=NULL WHERE conversation_id=?1 AND epoch=?2 AND delivery_id=?3",params![conversation,&encoded[..],delivery]).map_err(error)?;
             Ok(())
         }).await
@@ -499,6 +545,7 @@ impl ConversationArchiveStore {
         self.scope(workspace)?;
         let conversation = conversation.to_string();
         let messages = messages.to_vec();
+        let compact = self.database.uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT);
         self.write(move |connection| {
             let current=head(connection,&conversation)?.ok_or_else(||error("visibility transfer has no target intent"))?;
             let reference=current.transfer.ok_or_else(||error("visibility transfer was already settled"))?;
@@ -512,7 +559,7 @@ impl ConversationArchiveStore {
             }
             let encoded=encode_sequence(epoch);
             connection.execute("INSERT INTO echo_agent_internal_turn_receipt VALUES(?1,?2,'handoff',NULL,NULL,1)",params![conversation,&encoded[..]]).map_err(error)?;
-            insert_members(connection,&conversation,epoch,"handoff",ids)?;
+            insert_members(connection,&conversation,epoch,"handoff",ids,compact)?;
             connection.execute("UPDATE echo_agent_conversation_visibility SET transfer_content_id=NULL WHERE conversation_id=?1",[conversation]).map_err(error)?;Ok(())
         }).await
     }
@@ -743,8 +790,7 @@ mod core_schema_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("state.sqlite");
-        let database = SqliteDatabase::open_workspace_core(&path, "global", "global")?;
-        crate::state::sqlite::ensure_workspace_schema(&database)?;
+        let database = crate::state::sqlite::open_workspace_database(&path, "global", "global")?;
 
         let archive = ConversationArchiveStore::open(path).map_err(std::io::Error::other)?;
         assert_eq!(archive.database().database_id(), database.database_id());

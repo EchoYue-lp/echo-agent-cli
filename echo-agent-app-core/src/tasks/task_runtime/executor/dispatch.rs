@@ -58,6 +58,18 @@ impl RunTurnPersistence {
         ),
     ) -> crate::chat_event_log::ChatJournalSession {
         let (native_source, guards, cancel) = captured;
+        // The same Echo database already retains the primary's original chat
+        // publication. TaskRuntime still owns final results and child facts.
+        let chat_owns_primary_fragments =
+            matches!(&native_source, NativeAgentSource::Primary { .. })
+                && log.sqlite_database().ok().is_some_and(|chat_database| {
+                    chat_database
+                        .uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT)
+                        && blocking
+                            .store
+                            .sqlite_database()
+                            .is_some_and(|database| database.same_owner(&chat_database))
+                });
         let admission = blocking
             .reserve_settlement("owned native batch session")
             .map(Arc::new)
@@ -74,6 +86,12 @@ impl RunTurnPersistence {
                     let crate::chat_driver::ChatDriverEvent::Agent(envelope) = event else {
                         continue;
                     };
+                    if chat_owns_primary_fragments
+                        && envelope.execution_id.is_some()
+                        && matches!(&envelope.payload, AgentEvent::AssistantMessage { block } if !block.complete)
+                    {
+                        continue;
+                    }
                     if !matches!(
                         &envelope.payload,
                         AgentEvent::AssistantMessage { .. }

@@ -536,10 +536,9 @@ impl WorkspaceRegistry {
                 // or other state, and bind deletion to this exact incarnation.
                 let workspace = self.inspect(id)?;
                 let identity = super::WorkspaceIoIdentity::workspace(&workspace);
-                echo_agent::sqlite::SqliteDatabase::remove_closed_workspace(
-                    state_dir.join("state.sqlite"),
-                    identity.host_generation(),
-                    identity.workspace_id(),
+                crate::state::sqlite::remove_closed_workspace_database(
+                    &state_dir.join("state.sqlite"),
+                    &identity,
                 )?;
                 // 本地目录可能混有用户规则和扩展；只删除已知产品数据，
                 // 保留 project.md/local.md、Skills/Subagents 与未知内容。

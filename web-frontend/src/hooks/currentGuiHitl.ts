@@ -152,6 +152,7 @@ export class CurrentGuiHitlController {
   private ordinal = 0;
   private detailOrdinal = 0;
   private pendingRefresh: Promise<void> | null = null;
+  private liveRequests: HitlRequestIdentity[] = [];
   readonly binding: string;
   /** 每个controller一次，refresh不更换；不进入SQL/请求身份。 */
   readonly observationId = crypto.randomUUID();
@@ -192,6 +193,13 @@ export class CurrentGuiHitlController {
     };
   }
 
+  observeLiveRequest(identity: HitlRequestIdentity): void {
+    if (!this.owns() || !inScope(identity, this.scope) || !this.matchesRequest(identity)) return;
+    if (!this.liveRequests.some((pending) => sameHitlIdentity(pending, identity)))
+      this.liveRequests.push(identity);
+    void this.refresh();
+  }
+
   refresh = (): Promise<void> => {
     if (!this.owns()) return Promise.resolve();
     this.ordinal += 1;
@@ -218,6 +226,18 @@ export class CurrentGuiHitlController {
       do {
         observed = this.ordinal;
         await this.readPage(null, observed);
+        while (this.owns() && observed === this.ordinal && this.liveRequests.length) {
+          const identity = this.liveRequests[0]!;
+          const state = this.viewStore.getState();
+          if (
+            !state.currentGuiHitl?.loadingIdentity &&
+            !state.pendingHitlRequests.some((request) =>
+              sameHitlIdentity(request.identity, identity)
+            )
+          )
+            await this.load(identity);
+          if (observed === this.ordinal) this.liveRequests.shift();
+        }
       } while (this.owns() && observed !== this.ordinal);
     })().finally(() => {
       this.pendingRefresh = null;
@@ -227,32 +247,40 @@ export class CurrentGuiHitlController {
 
   private async readPage(cursor: string | null, ordinal: number) {
     try {
-      const page = await apiInvoke<CurrentGuiHitlPage>('get_current_gui_hitl_requests', {
-        ...this.args(),
-        afterCursor: cursor,
-        limit: 50,
-      });
-      if (!this.owns() || ordinal !== this.ordinal) return;
-      if (
-        !page ||
-        !sameScope(page, this.scope) ||
-        !Array.isArray(page.items) ||
-        page.items.length > 50 ||
-        typeof page.has_more !== 'boolean' ||
-        (page.has_more && (!page.next_cursor || page.next_cursor === cursor))
-      )
-        throw new Error('当前请求页身份或分页回执无效');
-      for (const item of page.items) {
+      let nextCursor = cursor;
+      let page: CurrentGuiHitlPage;
+      const visited = new Set(cursor ? [cursor] : []);
+      do {
+        page = await apiInvoke<CurrentGuiHitlPage>('get_current_gui_hitl_requests', {
+          ...this.args(),
+          afterCursor: nextCursor,
+          limit: 50,
+        });
+        if (!this.owns() || ordinal !== this.ordinal) return;
         if (
-          !isHitlRequestIdentity(item.identity) ||
-          !inScope(item.identity, this.scope) ||
-          !['pending', 'settled', 'unknown'].includes(item.status) ||
-          typeof item.revision !== 'string' ||
-          !item.revision ||
-          typeof item.gui_eligible !== 'boolean'
+          !page ||
+          !sameScope(page, this.scope) ||
+          !Array.isArray(page.items) ||
+          page.items.length > 50 ||
+          typeof page.has_more !== 'boolean' ||
+          (page.has_more && (!page.next_cursor || visited.has(page.next_cursor)))
         )
-          throw new Error('当前请求页缺少原身份或资格');
-      }
+          throw new Error('当前请求页身份或分页回执无效');
+        for (const item of page.items) {
+          if (
+            !isHitlRequestIdentity(item.identity) ||
+            !inScope(item.identity, this.scope) ||
+            !['pending', 'settled', 'unknown'].includes(item.status) ||
+            typeof item.revision !== 'string' ||
+            !item.revision ||
+            typeof item.gui_eligible !== 'boolean'
+          )
+            throw new Error('当前请求页缺少原身份或资格');
+        }
+        if (!page.has_more || page.items.some((item) => this.matchesRequest(item.identity))) break;
+        nextCursor = page.next_cursor;
+        if (nextCursor) visited.add(nextCursor);
+      } while (nextCursor);
       const state = this.viewStore.getState();
       const old = cursor ? (state.currentGuiHitl?.items ?? []) : [];
       const items = [...old];

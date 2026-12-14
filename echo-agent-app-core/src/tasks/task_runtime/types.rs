@@ -1290,7 +1290,6 @@ pub struct RunTurnSummary {
 #[ts(export, rename = "RunContinuationState")]
 pub struct RunContinuationState {
     pub enabled: bool,
-    pub auto_resume_after_restart: bool,
     #[ts(type = "number | null")]
     pub token_budget: Option<u64>,
     #[ts(type = "number | null")]
@@ -1316,7 +1315,6 @@ impl Default for RunContinuationState {
     fn default() -> Self {
         Self {
             enabled: false,
-            auto_resume_after_restart: false,
             token_budget: None,
             time_budget_seconds: None,
             tokens_used: 0,

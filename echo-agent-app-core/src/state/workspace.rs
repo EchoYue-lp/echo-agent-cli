@@ -592,16 +592,16 @@ impl ScopedChatRuntime {
             .conversation_store
             .as_ref()
             .ok_or_else(|| "conversation store is unavailable".to_string())?;
-        let sqlite = store
-            .transaction_participant()
-            .and_then(|value| value.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
-            .ok_or_else(|| {
-                "Echo visibility requires the current SQLite conversation store".to_string()
-            })?;
-        if sqlite.database().workspace_id() != Some(self.execution_scope.workspace_id()) {
+        let participant = echo_agent::memory::SqliteConversationTransaction::for_store(store.as_ref())
+            .ok_or_else(|| "Echo visibility requires a SQLite transcript owner".to_string())?;
+        let database = participant.database();
+        if database.workspace_id() != Some(self.execution_scope.workspace_id()) {
             return Err("conversation database workspace identity mismatch".into());
         }
-        Ok(sqlite.database().retaining(self.workspace_io_receipt()))
+        if !database.same_owner(&self.business_database) {
+            return Err("conversation and business databases do not share an owner".into());
+        }
+        Ok(database.retaining(self.workspace_io_receipt()))
     }
 
     pub(crate) fn conversation_visibility(

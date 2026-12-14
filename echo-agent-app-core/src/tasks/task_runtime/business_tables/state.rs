@@ -21,8 +21,6 @@ pub(crate) enum TaskRecordKind {
     /// One review outcome, keyed by its stable record id.
     Review,
     /// 原目标修订下逐条要求与证据。
-    GoalRequirement,
-    GoalEvidence,
     /// One original raw-input event (`RunInputAccepted` / `RunSteerRecorded`)
     /// keyed by its journal sequence, so the raw-input read model can rebuild a
     /// qualified prefix without replaying the journal.
@@ -57,8 +55,6 @@ impl TaskRecordKind {
             Self::Authority => "authority",
             Self::Artifact => "artifact",
             Self::Review => "review",
-            Self::GoalRequirement => "goal_requirement",
-            Self::GoalEvidence => "goal_evidence",
             Self::RawInput => "raw_input",
             Self::Event => "event",
             Self::Admission => "admission",

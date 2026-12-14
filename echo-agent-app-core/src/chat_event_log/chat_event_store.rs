@@ -789,6 +789,12 @@ impl ChatEventStore {
         if let Some(status) = commit.turn_status {
             apply_turn_status(transaction, scope, change.turn_id, status)?;
         }
+        if self
+            .database
+            .uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT)
+        {
+            crate::state::transcript::commit_final_body(transaction, &envelope)?;
+        }
         hitl_current::commit(transaction, scope, &envelope, &payload_content_id)?;
         for usage in &commit.usage {
             write_usage_fact(transaction, change.turn_id, usage, position)?;
@@ -841,6 +847,14 @@ impl ChatEventStore {
             // Reading a newer revision here would turn the CAS into an
             // unconditional overwrite of a stale queue/control payload.
             write_control(transaction, scope, &control)?;
+        }
+        #[cfg(feature = "channels")]
+        if batch.is_none()
+            && self
+                .database
+                .uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT)
+        {
+            commit_compact_im_output(transaction, scope, &generation, &envelope)?;
         }
         let position_bytes = echo_agent::sqlite::encode_sequence(position);
         transaction
@@ -967,6 +981,18 @@ impl ChatEventStore {
                     },
                     Some(&mut batch),
                 )?);
+            }
+            #[cfg(feature = "channels")]
+            if self
+                .database
+                .uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT)
+            {
+                compact_im::commit_compact_im_stream_batch(
+                    transaction,
+                    scope,
+                    generation,
+                    &result,
+                )?;
             }
             batch.save(transaction, scope)?;
             #[cfg(feature = "test-utils")]
@@ -1444,6 +1470,18 @@ impl ChatEventStore {
     ) -> Result<usize, ChatEventLogError> {
         write_business(&self.database, |transaction| {
             let mut deleted = 0_usize;
+            if self
+                .database
+                .uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT)
+            {
+                deleted += transaction
+                    .execute(
+                        "DELETE FROM echo_agent_im_output
+                         WHERE workspace_id = ?1 AND conversation_id = ?2",
+                        echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
+                    )
+                    .map_err(|error| storage_error("delete conversation IM output", error))?;
+            }
             deleted += transaction
                 .execute(
                     "DELETE FROM echo_agent_chat_usage WHERE turn_id IN (
@@ -1488,6 +1526,17 @@ impl ChatEventStore {
     pub(crate) fn delete_workspace(&self, workspace_id: &str) -> Result<usize, ChatEventLogError> {
         write_business(&self.database, |transaction| {
             let mut deleted = 0_usize;
+            if self
+                .database
+                .uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT)
+            {
+                deleted += transaction
+                    .execute(
+                        "DELETE FROM echo_agent_im_output WHERE workspace_id = ?1",
+                        [workspace_id],
+                    )
+                    .map_err(|error| storage_error("delete workspace IM output", error))?;
+            }
             deleted += transaction
                 .execute(
                     "DELETE FROM echo_agent_chat_usage WHERE turn_id IN (

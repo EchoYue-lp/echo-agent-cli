@@ -419,8 +419,16 @@ impl AppChannelMessageHandler {
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
         let capture = scope.clone();
-        let origin = crate::chat_event_log::channel_io(move || match after {
-            Some(after) => capture
+        let origin = crate::chat_event_log::channel_io(move || {
+            let origin = capture.log.channel_existing_origin(
+                &capture.workspace,
+                &capture.conversation,
+                &capture.root,
+            )?;
+            if let Some(after) = after
+                && !origin.uses_compact_im_output()?
+            {
+                return capture
                 .log
                 .channel_reader_after(
                     &capture.workspace,
@@ -428,12 +436,9 @@ impl AppChannelMessageHandler {
                     &capture.root,
                     after,
                 )?
-                .origin(),
-            None => capture.log.channel_existing_origin(
-                &capture.workspace,
-                &capture.conversation,
-                &capture.root,
-            ),
+                .origin();
+            }
+            Ok(origin)
         })
         .await?
         .map_err(|error| error.to_string())?;

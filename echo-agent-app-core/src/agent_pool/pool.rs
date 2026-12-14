@@ -915,15 +915,13 @@ impl AgentPool {
             self.shared.conversation_store.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("business pool lost its original conversation owner")
             })?;
-        let conversation_database = conversations
-            .transaction_participant()
-            .and_then(|value| value.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
+        let conversation_transaction =
+            echo_agent::memory::SqliteConversationTransaction::for_store(conversations.as_ref())
             .ok_or_else(|| {
                 anyhow::anyhow!("business pool requires its original SQLite conversations")
-            })?
-            .database();
+            })?;
         anyhow::ensure!(
-            database.same_owner(conversation_database),
+            database.same_owner(conversation_transaction.database()),
             "business pool owners differ"
         );
         anyhow::ensure!(
@@ -2473,18 +2471,7 @@ impl AgentPool {
         let model_consumers = created.model_consumers;
         #[cfg(test)]
         if let Some(client) = self.llm_client_override.read().await.clone() {
-            // 测试替换整个模型 transport 时保留真实 verifier，同时替换仍由
-            // 原产品 owner 拥有的 Critic；不能让夹具误用本机模型或覆盖自定义 Critic。
-            let replace_owned_critic = agent.critic_owner() == Some(infra::EKO_MODEL_CRITIC_OWNER);
-            agent.set_llm_client(client.clone());
-            if replace_owned_critic {
-                agent.set_owned_critic(
-                    infra::EKO_MODEL_CRITIC_OWNER,
-                    Arc::new(
-                        echo_agent::agent::critic::LlmCritic::new(client).with_pass_threshold(7.0),
-                    ),
-                );
-            }
+            agent.set_llm_client(client);
         }
         if self.shared.tool_manager.is_none()
             && let Some(snapshot) = self.mcp_config_snapshot.read().await.clone()

@@ -1608,11 +1608,9 @@ impl AgentRuntime {
             .unwrap_or_else(crate::data_root::user_data_dir);
         let review_workspace = bootstrap_review_workspace(&review_echo_agent_dir)?;
         if params.conversation_store.is_none() {
-            params.conversation_store = Some(Arc::new(
-                echo_agent::memory::SqliteConversationStore::from_database(
-                    review_database.clone(),
-                )?,
-            ));
+            params.conversation_store = Some(crate::state::sqlite::conversation_store(
+                review_database.clone(),
+            )?);
         }
         drop(global_database);
         let project_root = crate::project::context::resolve_project_root(
@@ -1626,11 +1624,7 @@ impl AgentRuntime {
         //       otherwise `save_runtime_checkpoint` silently no-ops). ──
         let state_store = match params.state_store.clone() {
             Some(store) => Some(store),
-            None => Some(
-                Arc::new(echo_agent::state::SqliteRuntimeStateStore::from_database(
-                    review_database.clone(),
-                )?) as Arc<dyn echo_agent::state::RuntimeStateStore>,
-            ),
+            None => Some(crate::state::sqlite::runtime_state_store(review_database.clone())?),
         };
         params.state_store = state_store.clone();
 
@@ -2323,8 +2317,7 @@ mod tests {
                 "command cells and scope lost their original database owner");
             anyhow::ensure!(runtime.agent_handle.read(|agent| {
                 agent.conversation_store().as_ref()
-                    .and_then(|store| store.transaction_participant())
-                    .and_then(|participant| participant.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
+                    .and_then(|store| echo_agent::memory::SqliteConversationTransaction::for_store(store.as_ref()))
                     .is_some_and(|store| store.database().same_owner(&database))
             }).await, "primary and scope lost their original conversation database owner");
             let io = scoped.workspace_io_invocation();
@@ -2440,14 +2433,8 @@ mod tests {
                     project,
                     workspace_data_root: root,
                     execution_scope: Some(execution_scope),
-                    state_store: Some(Arc::new(
-                        echo_agent::state::SqliteRuntimeStateStore::from_database(
-                            database.clone(),
-                        )?,
-                    )),
-                    conversation_store: Some(Arc::new(
-                        echo_agent::memory::SqliteConversationStore::from_database(database)?,
-                    )),
+                    state_store: Some(crate::state::sqlite::runtime_state_store(database.clone())?),
+                    conversation_store: Some(crate::state::sqlite::conversation_store(database)?),
                     ..Default::default()
                 },
                 fixture_dir.join("missing-mcp.json"),

@@ -1,6 +1,66 @@
 //! Application policy and projections sharing the workspace database owner.
 
-use echo_agent::sqlite::{DatabaseKind, SqliteDatabase};
+use std::{path::Path, sync::Arc};
+
+use echo_agent::{
+    error::MemoryError,
+    memory::ConversationStore,
+    sqlite::{DatabaseKind, SqliteDatabase},
+    state::RuntimeStateStore,
+};
+
+use super::transcript::{TRANSCRIPT_FORMAT, TranscriptStore};
+
+#[cfg(feature = "channels")]
+pub(crate) fn open_existing_workspace_database(
+    path: &Path,
+    identity: &crate::workspace::WorkspaceIoIdentity,
+) -> anyhow::Result<Option<SqliteDatabase>> {
+    Ok(SqliteDatabase::open_existing_application_workspace(
+        path,
+        identity.host_generation(),
+        identity.workspace_id(),
+        &TRANSCRIPT_FORMAT,
+    )?)
+}
+
+pub(crate) fn remove_closed_workspace_database(
+    path: &Path,
+    identity: &crate::workspace::WorkspaceIoIdentity,
+) -> anyhow::Result<bool> {
+    Ok(SqliteDatabase::remove_closed_application_workspace(
+        path,
+        identity.host_generation(),
+        identity.workspace_id(),
+        &TRANSCRIPT_FORMAT,
+    )?)
+}
+
+pub(crate) fn conversation_store(
+    database: SqliteDatabase,
+) -> echo_agent::error::Result<Arc<dyn ConversationStore>> {
+    require_workspace_schema(&database)?;
+    Ok(Arc::new(TranscriptStore::for_owner(database)))
+}
+
+pub(crate) fn runtime_state_store(
+    database: SqliteDatabase,
+) -> echo_agent::error::Result<Arc<dyn RuntimeStateStore>> {
+    require_workspace_schema(&database)?;
+    Ok(Arc::new(
+        TranscriptStore::for_owner(database).runtime_store()?,
+    ))
+}
+
+fn require_workspace_schema(database: &SqliteDatabase) -> echo_agent::error::Result<()> {
+    if !database.uses_application_schema(&TRANSCRIPT_FORMAT) {
+        return Err(MemoryError::Unsupported(
+            "workspace does not use the current Echo SQLite schema".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
 
 /// Open the database for this immutable host identity, independent of UI focus
 /// and project execution relinks. Accepted operations keep this exact owner.
@@ -9,16 +69,26 @@ pub(crate) fn open_workspace_database_in(
     identity: &crate::workspace::WorkspaceIoIdentity,
 ) -> anyhow::Result<SqliteDatabase> {
     echo_agent::utils::fs::create_dir_all_durable(state_root)?;
-    let path = state_root.join("state.sqlite");
-    crate::state::business_schema::inspect_existing_run_component(&path)?;
-    // Core scope: Echo never creates the optional generic journal tables.
-    let database = SqliteDatabase::open_workspace_core(
-        path,
+    open_workspace_database(
+        &state_root.join("state.sqlite"),
         identity.host_generation(),
         identity.workspace_id(),
-    )?;
-    ensure_workspace_schema(&database)?;
-    Ok(database)
+    )
+}
+
+pub(crate) fn open_workspace_database(
+    path: &Path,
+    generation: &str,
+    workspace: &str,
+) -> anyhow::Result<SqliteDatabase> {
+    crate::state::business_schema::inspect_existing_run_component(path)?;
+    Ok(SqliteDatabase::open_application(
+        path,
+        DatabaseKind::Workspace,
+        generation,
+        Some(workspace),
+        &TRANSCRIPT_FORMAT,
+    )?)
 }
 
 pub(crate) fn open_global_database_in(
@@ -54,7 +124,7 @@ pub(crate) fn ensure_workspace_schema(database: &SqliteDatabase) -> anyhow::Resu
     crate::state::business_schema::ensure_business_schema(database)
 }
 
-const WORKSPACE_PROJECTION_DDL: &str = r#"
+pub(super) const WORKSPACE_PROJECTION_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS echo_agent_conversation_visibility (
     conversation_id TEXT PRIMARY KEY REFERENCES echo_agent_conversation(conversation_id) ON DELETE CASCADE,
     archived INTEGER NOT NULL CHECK (archived IN (0, 1)),
@@ -113,6 +183,86 @@ mod tests {
 
     fn query_error(error: impl std::fmt::Display) -> echo_agent::error::ReactError {
         echo_agent::error::ReactError::Other(error.to_string())
+    }
+
+    #[test]
+    fn old_workspace_format_is_rejected_without_changing_the_file() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("state.sqlite");
+        let identity = crate::workspace::WorkspaceIoIdentity::global(root.path());
+        drop(SqliteDatabase::open_workspace_core(
+            &path,
+            identity.host_generation(),
+            identity.workspace_id(),
+        )?);
+        let original = std::fs::read(&path)?;
+        assert!(open_workspace_database_in(root.path(), &identity).is_err());
+        #[cfg(feature = "channels")]
+        assert!(open_existing_workspace_database(&path, &identity).is_err());
+        assert!(remove_closed_workspace_database(&path, &identity).is_err());
+        assert_eq!(std::fs::read(&path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_application_schema_is_rejected_before_write() -> anyhow::Result<()> {
+        for (kind, object) in [
+            ("TABLE", "echo_agent_tool_output_chunk"),
+            ("INDEX", "idx_compact_dialogue"),
+            ("INDEX", "idx_echo_checkpoint_message_target"),
+            ("TRIGGER", "echo_agent_im_output_retire"),
+        ] {
+            let root = tempfile::tempdir()?;
+            let path = root.path().join("state.sqlite");
+            let identity = crate::workspace::WorkspaceIoIdentity::global(root.path());
+            let database = open_workspace_database_in(root.path(), &identity)?;
+            database.transaction_blocking(None, move |connection| {
+                connection
+                    .execute_batch(&format!("DROP {kind} {object}"))
+                    .map_err(query_error)
+            })?;
+            drop(database);
+            let original = std::fs::read(&path)?;
+
+            let error = open_workspace_database_in(root.path(), &identity)
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("partial format accepted without {object}"))?;
+            assert!(error.to_string().contains(object), "{error}");
+            #[cfg(feature = "channels")]
+            assert!(open_existing_workspace_database(&path, &identity).is_err());
+            assert!(crate::application_backup::inspect_application_snapshot(&path).is_err());
+            assert!(remove_closed_workspace_database(&path, &identity).is_err());
+            assert_eq!(std::fs::read(&path)?, original);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "channels")]
+    #[test]
+    fn compact_workspace_uses_same_owner_for_discovery_and_validates_retirement()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("state.sqlite");
+        let identity = crate::workspace::WorkspaceIoIdentity::global(root.path());
+        assert!(open_existing_workspace_database(&path, &identity)?.is_none());
+        let database = open_workspace_database_in(root.path(), &identity)?;
+        assert!(database.uses_application_schema(&TRANSCRIPT_FORMAT));
+        let transcript = TranscriptStore::for_owner(database);
+        transcript.create_conversation("owned", 1)?;
+        let discovered = open_existing_workspace_database(&path, &identity)?
+            .ok_or_else(|| anyhow::anyhow!("compact workspace missing"))?;
+        assert!(discovered.same_owner(transcript.database()));
+        assert!(remove_closed_workspace_database(&path, &identity).is_err());
+        assert!(path.is_file());
+        let backup = root.path().join("snapshot.sqlite");
+        discovered.backup_to(&backup)?;
+        let inventory = crate::state::inspect_run_component_file(&backup)?;
+        assert_eq!(inventory.database_id, discovered.database_id());
+        drop(discovered);
+        drop(transcript);
+        assert!(remove_closed_workspace_database(&path, &identity)?);
+        assert!(open_existing_workspace_database(&path, &identity)?.is_none());
+        Ok(())
     }
 
     #[test]

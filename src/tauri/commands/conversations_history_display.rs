@@ -474,8 +474,8 @@ async fn load_display_fragment(
         byte_budget: super::RESPONSE_BYTE_BUDGET / 2,
     };
     let mut page = if source.dialogue {
-        super::sqlite_history(store.as_ref())?
-            .history_message(context, request, history_row_id(history_message_id)?)
+        store
+            .get_history_message(context, request, history_row_id(history_message_id)?)
             .await
     } else {
         store.get_history_page(context, request).await

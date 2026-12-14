@@ -670,7 +670,7 @@ impl AgentControlService {
                 self.conversation_workspace_id.as_deref(),
             ) {
                 let conversations = store
-                    .list_conversations(ConversationFilter {
+                    .list_conversation_summaries(ConversationFilter {
                         limit: Some(MAX_LIST_LIMIT),
                         ..ConversationFilter::default()
                     })

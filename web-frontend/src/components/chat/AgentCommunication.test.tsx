@@ -73,7 +73,7 @@ describe('typed inter-agent input view', () => {
       'true'
     );
     expect(screen.queryByRole('button', { name: '编辑' })).toBeNull();
-    expect(screen.queryByRole('button', { name: '分叉会话' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '分拆对话' })).toBeNull();
     expect(screen.queryByRole('button', { name: '重新生成' })).toBeNull();
     expect(edit).not.toHaveBeenCalled();
     expect(message!.internalAgent).toBe(true);

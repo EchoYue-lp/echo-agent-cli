@@ -74,7 +74,7 @@ describe('聊天正文与空消息投影', () => {
     };
     const { rerender } = render(<MessageBubble message={message} />);
     expect(screen.getByRole('alert').textContent).toContain(reason);
-    expect(screen.queryByRole('button', { name: '分叉会话' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '分拆对话' })).toBeNull();
     rerender(<MessageBubble message={{ ...message, content: `[Error] ${reason}` }} />);
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getByText(`[Error] ${reason}`)).toBeDefined();
@@ -118,9 +118,9 @@ describe('聊天正文与空消息投影', () => {
     expect(container.childElementCount).toBe(1);
     expect(container.querySelector('svg.lucide-bot')).toBeNull();
     expect(screen.getByText('真实结果 中文 🧭')).toBeDefined();
-    expect(screen.getByRole('button', { name: '复制' })).toBeDefined();
+    expect(screen.getByRole('button', { name: '复制最终结果' })).toBeDefined();
     fireEvent.click(screen.getByRole('button', { name: '重新生成' }));
-    fireEvent.click(screen.getByRole('button', { name: '分叉会话' }));
+    fireEvent.click(screen.getByRole('button', { name: '分拆对话' }));
     expect(regenerate).toHaveBeenCalledExactlyOnceWith('final');
     expect(fork).toHaveBeenCalledExactlyOnceWith('final');
   });
@@ -311,7 +311,7 @@ describe('聊天正文与空消息投影', () => {
     expect(screen.getByText('Agent 内部消息')).toBeDefined();
     expect(screen.getByText('let a = 1;')).toBeDefined();
     expect(screen.getAllByRole('button', { name: '复制' }).length).toBe(2);
-    expect(screen.queryByRole('button', { name: '分叉会话' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '分拆对话' })).toBeNull();
   });
 });
 

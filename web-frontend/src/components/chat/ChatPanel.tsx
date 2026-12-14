@@ -1284,30 +1284,37 @@ function GoalCreationDialog({
   );
 }
 
-// Only the final visible message of a user turn can offer Fork. The backend
+// Only a single confirmed reply in a user turn can offer Fork. The backend
 // independently verifies its canonical prefix and replacement admission.
 export function completedReplyForks(messages: readonly ChatMessage[]): Map<string, string> {
   const replies = new Map<string, string>();
   let userMessage: ChatMessage | undefined;
-  let lastVisible: ChatMessage | undefined;
+  let finalReply: ChatMessage | undefined;
+  let conflictingFinals = false;
   const finish = () => {
     if (
       userMessage &&
-      lastVisible?.role === 'assistant' &&
-      lastVisible.finalAnswerConfirmed === true &&
-      !lastVisible.isStreaming &&
-      lastVisible.content.trim()
+      finalReply &&
+      !conflictingFinals &&
+      !finalReply.isStreaming
     ) {
-      replies.set(lastVisible.id, userMessage.id);
+      replies.set(finalReply.id, userMessage.id);
     }
   };
   for (const message of messages) {
-    if (message.internalAgent) continue;
+    if (message.internalAgent || message.agentInput) continue;
     if (message.role === 'user') {
       finish();
       userMessage = message;
+      finalReply = undefined;
+      conflictingFinals = false;
+    } else if (
+      message.role === 'assistant' && message.finalAnswerConfirmed &&
+      (message.content.trim() || message.contentRef)
+    ) {
+      if (finalReply) conflictingFinals = true;
+      finalReply = message;
     }
-    lastVisible = message;
   }
   finish();
   return replies;

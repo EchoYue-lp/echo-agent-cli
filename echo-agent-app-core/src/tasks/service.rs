@@ -1053,7 +1053,6 @@ mod tests {
             .and_then(|snapshot| snapshot.continuation)
             .ok_or_else(|| "background continuation policy missing".to_string())?;
         assert!(continuation.enabled);
-        assert!(!continuation.auto_resume_after_restart);
         Ok(())
     }
 

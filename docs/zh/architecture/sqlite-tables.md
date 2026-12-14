@@ -1,6 +1,19 @@
 # Echo SQLite 表结构与用途
 
-Echo 当前 SQLite 格式为 9。全局库和工作区库各有 53 张普通表、1 张 FTS5 虚表和 5 张 FTS5 辅助表。SQLite 另管理系统表和主键或唯一约束的自动索引。清单按当前注册源码记录。
+Echo 从独立新数据根创建格式 11。全局库和工作区库使用同一应用 schema，各有 39 张普通表、1 张 FTS5 虚表和 5 张 FTS5 影子表。SQLite 另管理系统表和主键或唯一约束的自动索引。格式 10 由原版本读取，Framework 独立后端继续使用其公开存储合同。
+
+## 格式 11 的表结构
+
+| 范围 | 当前表与合同 |
+| --- | --- |
+| 会话与消息 | `echo_agent_conversation` 持有会话 epoch、历史代次和消息 head，由更新时间和会话 ID 索引列表。`echo_agent_message` 持有会话内顺序、可见性、已接纳最终回复与来源。普通正文内联，大正文或工具参数使用内容池。raw 与 approved 在紧凑消息中共享相同块的内容，分别维护成员与位置。 |
+| 模型窗口 | `echo_agent_runtime_scope`、`echo_agent_runtime_checkpoint`、`echo_agent_runtime_checkpoint_message` 保存作用域、带修订的 checkpoint 和有序消息成员。成员可以引用同一会话和 epoch 的消息。 |
+| 公开 IM 内容 | `echo_agent_im_output` 按工作区、会话 epoch、根轮次、日志代次与正文身份保存渠道阶段内容。两个触发器随会话删除或 epoch 变更清理旧记录。投递状态继续由原投递表保存。 |
+| 聊天与运行 | `chat_change`、`chat_control`、`chat_publication`、`chat_turn`、`chat_usage` 仍注册。发布见证继续服务完整历史及 Fork。任务、工具、记忆、调度、Trace 和领域审计表见应用 schema 注册。 |
+
+创建、打开和备份使用同一格式定义。合成生产夹具的两代包和两代独立恢复包含相同 DDL，外键检查和完整性检查均通过。常驻表数量和流式写入收敛仍在实施。 [应用 schema 注册](../../../echo-agent-app-core/src/state/business_schema.rs) · [会话、消息和 IM 的 DDL](../../../echo-agent-app-core/src/state/transcript/mod.rs) · [窗口 DDL](../../../echo-agent-app-core/src/state/runtime/mod.rs)
+
+以下逐表 DDL 保留格式 10 的历史切点。该版本的全局库和工作区库各有 52 张普通表、1 张 FTS5 虚表和 5 张 FTS5 辅助表。
 
 ## 一、所有表汇总
 
@@ -59,7 +72,6 @@ User Core 的四张基础表为 `database_metadata`、`memory_kv_head`、`conten
 | --- | --- |
 | [echo_agent_runtime_state_authorities](#echo_agent_runtime_state_authorities) | scopes 的运行归属及退休记录，供运行窗口定位与代次校验。 |
 | [echo_agent_runtime_state_versions](#echo_agent_runtime_state_versions) | 每个 runtime state 的当前版本、回合代次、CAS 和正文保存确认。 |
-| [echo_agent_runtime_state_scopes](#echo_agent_runtime_state_scopes) | 运行状态和 scope 的索引映射，供同一 scope 下精确定位窗口。 |
 | [echo_agent_agent_checkpoints](#echo_agent_agent_checkpoints) | 当前检查点头部，含修订号、技能、工作目录、正文游标与待处理保存引用。 |
 | [echo_agent_checkpoint_message_ref](#echo_agent_checkpoint_message_ref) | 按 `runtime_state_id + position` 保存模型窗口的消息版本引用。 |
 | [echo_agent_task_run](#echo_agent_task_run) | 应用的轻量 Run、工作区、会话、状态和目标内容引用。 |
@@ -478,7 +490,6 @@ END;
 ```sql
 CREATE TABLE echo_agent_model_output_source (
     source_id TEXT PRIMARY KEY,
-    source_key TEXT NOT NULL UNIQUE,
     request_id TEXT NOT NULL,
     block_id TEXT NOT NULL,
     provider TEXT,
@@ -492,8 +503,7 @@ CREATE INDEX idx_output_source_request ON echo_agent_model_output_source(request
 
 | 字段 | 声明类型 | NOT NULL | PK | 默认值 | 用途 |
 | --- | --- | --- | --- | --- | --- |
-| `source_id` | `TEXT` | — | 1 | — | 输出源内部 ID |
-| `source_key` | `TEXT` | 是 | — | — | 同库用于识别输出源的唯一键 |
+| `source_id` | `TEXT` | — | 1 | — | 原始来源摘要构成的 ID |
 | `request_id` | `TEXT` | 是 | — | — | 原请求 ID |
 | `block_id` | `TEXT` | 是 | — | — | 原输出块 ID |
 | `provider` | `TEXT` | — | — | — | 已知供应商 |
@@ -1106,11 +1116,10 @@ CREATE TABLE echo_agent_runtime_state_versions (
     scope_lifecycle_json TEXT NOT NULL,
     cas_expected_state_version_json TEXT,
     cas_expected_scope_revision TEXT,
-    transcript_ack_proof_json TEXT,
-    UNIQUE (runtime_state_id, scope_id)
+    transcript_ack_proof_json TEXT
 );
 
-CREATE INDEX idx_runtime_state_versions_scope ON echo_agent_runtime_state_versions(scope_id);
+CREATE INDEX idx_runtime_state_versions_scope ON echo_agent_runtime_state_versions(scope_id, runtime_state_id);
 ```
 
 | 字段 | 声明类型 | NOT NULL | PK | 默认值 | 用途 |
@@ -1125,29 +1134,6 @@ CREATE INDEX idx_runtime_state_versions_scope ON echo_agent_runtime_state_versio
 | `cas_expected_state_version_json` | `TEXT` | — | — | — | 条件写入期望的运行状态版本 |
 | `cas_expected_scope_revision` | `TEXT` | — | — | — | 条件写入期望的作用域修订 |
 | `transcript_ack_proof_json` | `TEXT` | — | — | — | 原会话正文保存确认信息 |
-
-[返回汇总](#一所有表汇总)
-
-#### `echo_agent_runtime_state_scopes`
-
-运行状态和 scope 的索引映射，供同一 scope 下精确定位窗口。
-
-建表源码位于 Framework 的 `echo-agent/echo-state/src/sqlite/schema.rs`。
-
-```sql
-CREATE TABLE echo_agent_runtime_state_scopes (
-    scope_id TEXT NOT NULL REFERENCES echo_agent_runtime_state_authorities(scope_id),
-    runtime_state_id TEXT NOT NULL UNIQUE,
-    PRIMARY KEY (scope_id, runtime_state_id),
-    FOREIGN KEY (runtime_state_id, scope_id)
-        REFERENCES echo_agent_runtime_state_versions(runtime_state_id, scope_id) ON DELETE CASCADE
-);
-```
-
-| 字段 | 声明类型 | NOT NULL | PK | 默认值 | 用途 |
-| --- | --- | --- | --- | --- | --- |
-| `scope_id` | `TEXT` | 是 | 1 | — | 原运行作用域 |
-| `runtime_state_id` | `TEXT` | 是 | 2 | — | 属于该作用域的运行状态实例 |
 
 [返回汇总](#一所有表汇总)
 
@@ -1306,9 +1292,6 @@ CREATE TABLE echo_agent_work_todo (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (conversation_id, todo_id)
 );
-
-CREATE INDEX idx_work_todo_page
-    ON echo_agent_work_todo(conversation_id, todo_id);
 ```
 
 | 字段 | 声明类型 | NOT NULL | PK | 默认值 | 用途 |

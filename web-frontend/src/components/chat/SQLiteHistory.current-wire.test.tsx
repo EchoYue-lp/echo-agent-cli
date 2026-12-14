@@ -119,7 +119,7 @@ vi.mock('../../lib/tauri-bridge', () => ({
 vi.mock('vega-embed', () => ({ default: vi.fn(async () => ({ finalize: vi.fn() })) }));
 vi.mock('vega-interpreter', () => ({ expressionInterpreter: {} }));
 import { toolExecutionApi } from '../../api/endpoints';
-import { useConversationStore } from '../../stores/conversationStore';
+import { ensureConversationReady, useConversationStore } from '../../stores/conversationStore';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
 import { useChatStore } from '../../stores/chatStore';
 import { useSubagentRunStore } from '../../stores/subagentRunStore';
@@ -228,6 +228,16 @@ async function loadCase(name: string) {
           await useConversationStore.getState().loadNativeHistoryMessage(message.id, true)
         ).toBe(true)
       );
+  expect(useConversationStore.getState().history.restore).toBe('idle');
+  expect(useChatStore.getState().isHistoryView).toBe(true);
+  await act(async () =>
+    expect(
+      await ensureConversationReady({
+        workspaceId: captured.first_page.workspace_id,
+        workspaceGeneration: captured.first_page.workspace_generation,
+      })
+    ).toBe(Boolean(captured.restore))
+  );
   if (captured.restore) {
     expect(useConversationStore.getState().history.restore).toBe('ready');
     expect(useChatStore.getState().isHistoryView).toBe(false);

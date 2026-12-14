@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo, useId } from 'react';
+import { useState, useRef, useEffect, useMemo, useId, type ReactNode } from 'react';
 import {
   Plus,
   Sun,
@@ -38,6 +38,139 @@ import { workspaceLocationLabel, workspaceIsRemote } from '../../lib/workspacePr
 import { useToastStore } from '../../stores/toastStore';
 import { useWorkspaceViewStore } from '../../stores/workspaceViewStore';
 import { isSubagentSession } from '../../lib/conversationIdentity';
+import { productDataScope } from '../../lib/productDataScope';
+
+function ConversationTitleButton({
+  title,
+  label,
+  tooltip,
+  className,
+  children,
+  onOpen,
+  onRename,
+}: {
+  title: string;
+  label: string;
+  tooltip?: string;
+  className: string;
+  children: ReactNode;
+  onOpen: () => void;
+  onRename?: (title: string) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [menu, setMenu] = useState<{ left: number; top: number } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const startEditing = () => {
+    setMenu(null);
+    setDraft(title);
+  };
+  const openMenu = (left: number, top: number) =>
+    setMenu({
+      left: Math.max(4, Math.min(left, window.innerWidth - 116)),
+      top: Math.max(4, Math.min(top, window.innerHeight - 36)),
+    });
+  if (draft !== null && onRename) {
+    return (
+      <form
+        className="px-2 py-1"
+        onSubmit={async (event) => {
+          event.preventDefault();
+          const name = draft.trim();
+          if (!name || saving) return;
+          if (name === title) {
+            setDraft(null);
+            return;
+          }
+          setSaving(true);
+          try {
+            await onRename(name);
+            setDraft(null);
+          } catch {
+            // The conversation store reports the failed write; keep the draft for retry.
+          } finally {
+            setSaving(false);
+          }
+        }}
+      >
+        <input
+          aria-label="修改标题"
+          autoFocus
+          onFocus={(event) => event.target.select()}
+          value={draft}
+          maxLength={160}
+          disabled={saving}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={() => {
+            if (!saving) setDraft(null);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') setDraft(null);
+          }}
+          className="w-full min-w-0 rounded border border-[var(--accent)] bg-[var(--bg-primary)] px-1.5 py-0.5 text-[13px] outline-none"
+        />
+      </form>
+    );
+  }
+  return (
+    <>
+      <button
+        ref={button}
+        type="button"
+        className={className}
+        aria-label={label}
+        title={tooltip}
+        onClick={(event) => {
+          if (event.detail <= 1) onOpen();
+        }}
+        onDoubleClick={onRename ? startEditing : undefined}
+        onContextMenu={
+          onRename
+            ? (event) => {
+                event.preventDefault();
+                openMenu(event.clientX, event.clientY);
+              }
+            : undefined
+        }
+        onKeyDown={
+          onRename
+            ? (event) => {
+                if (event.key === 'F2') {
+                  event.preventDefault();
+                  startEditing();
+                }
+                if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                  event.preventDefault();
+                  const bounds = event.currentTarget.getBoundingClientRect();
+                  openMenu(bounds.left, bounds.bottom);
+                }
+              }
+            : undefined
+        }
+      >
+        {children}
+      </button>
+      {menu && (
+        <button
+          type="button"
+          autoFocus
+          style={menu}
+          className="fixed z-50 flex items-center gap-1.5 rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1.5 text-xs text-[var(--text-primary)] shadow-md hover:bg-[var(--bg-hover)]"
+          onClick={startEditing}
+          onBlur={() => setMenu(null)}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              setMenu(null);
+              button.current?.focus();
+            }
+          }}
+        >
+          <Pencil size={12} /> 重命名
+        </button>
+      )}
+    </>
+  );
+}
 
 const WORKSPACE_BATCH = 6;
 const RECENT_PER_WORKSPACE = 8;
@@ -84,10 +217,13 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
   const deleteWorkspace = useWorkspaceStore((s) => s.delete);
 
   const conversations = useConversationStore((s) => s.conversations);
+  const conversationListNextOffset = useConversationStore((s) => s.conversationListNextOffset);
+  const loadingMoreConversations = useConversationStore((s) => s.loadingMoreConversations);
   const sideConversations = useConversationStore((s) => s.sideConversations);
   const activeConvId = useConversationStore((s) => s.activeId);
   const isConvLoading = useConversationStore((s) => s.isLoading);
   const loadConversation = useConversationStore((s) => s.loadConversation);
+  const loadMoreConversations = useConversationStore((s) => s.loadMoreConversations);
   const startNewConversation = useConversationStore((s) => s.startNew);
   const archiveConversation = useConversationStore((s) => s.archiveConversation);
   const deleteConversation = useConversationStore((s) => s.deleteConversation);
@@ -116,6 +252,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
   const [recentError, setRecentError] = useState('');
   const [recentRunPages, setRecentRunPages] = useState(1);
   const [recentHasMoreRuns, setRecentHasMoreRuns] = useState(false);
+  const [recentTitleRefresh, setRecentTitleRefresh] = useState(0);
   const recentScopes = useMemo(
     () => [
       {
@@ -321,7 +458,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [recentScopes, recentWorkspaceCount, recentRunPages, conversations]);
+  }, [recentScopes, recentWorkspaceCount, recentRunPages, conversations, recentTitleRefresh]);
 
   const reportWorkspaceSwitchFailure = (workspace: Workspace | undefined, error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
@@ -851,12 +988,32 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
             </div>
             <div id={recentListId} hidden={!recentExpanded}>
               {recentTasks.slice(0, recentVisibleCount).map((task) => (
-                <button
-                  type="button"
+                <ConversationTitleButton
                   key={`${task.workspaceId}:${task.workspaceGeneration}:${task.run?.run_id ?? task.conversation.conversation_id}`}
-                  onClick={() => void openRecentTask(task)}
-                  aria-label={`打开任务 ${task.conversation.title || '新任务'}，${task.workspaceName}`}
-                  title={`${task.conversation.title || '新任务'} · ${task.workspaceName}`}
+                  onOpen={() => void openRecentTask(task)}
+                  label={`打开任务 ${task.conversation.title || '新任务'}，${task.workspaceName}`}
+                  title={task.conversation.title || ''}
+                  tooltip={`${task.conversation.title || '新任务'} · ${task.workspaceName}`}
+                  onRename={
+                    task.run
+                      ? undefined
+                      : async (title) => {
+                          await renameConversation(task.conversation.conversation_id, title, {
+                            workspaceId: task.workspaceId,
+                            workspaceGeneration: task.workspaceGeneration,
+                          });
+                          setRecentTasks((rows) =>
+                            rows.map((row) =>
+                              row.workspaceId === task.workspaceId &&
+                              row.workspaceGeneration === task.workspaceGeneration &&
+                              row.conversation.conversation_id === task.conversation.conversation_id
+                                ? { ...row, conversation: { ...row.conversation, title } }
+                                : row
+                            )
+                          );
+                          setRecentTitleRefresh((revision) => revision + 1);
+                        }
+                  }
                   className={`group flex min-h-8 w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--bg-sidebar-hover)] focus-visible:bg-[var(--bg-sidebar-hover)] ${activeConvId === task.conversation.conversation_id && (current?.id ?? GLOBAL_WORKSPACE_ID) === task.workspaceId ? 'font-medium text-[var(--text-primary)]' : ''}`}
                 >
                   <MessageSquare size={13} className="shrink-0 text-[var(--text-tertiary)]" />
@@ -871,7 +1028,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                   <span className="max-w-[56px] shrink-0 truncate text-[10px] text-[var(--text-tertiary)]">
                     {task.workspaceName}
                   </span>
-                </button>
+                </ConversationTitleButton>
               ))}
               {!recentLoading && recentTasks.length === 0 && (
                 <p className="px-3 py-2 text-xs text-[var(--text-tertiary)]">从一个新任务开始</p>
@@ -1034,14 +1191,14 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                                 : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                             }`}
                         >
-                          <button
-                            type="button"
-                            aria-label={`打开会话 ${conv.title || '新对话'}`}
+                          <ConversationTitleButton
+                            title={conv.title}
+                            label={`打开会话 ${conv.title || '新对话'}`}
                             className="block w-full cursor-pointer px-2 py-1.5 pr-10 text-left"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleSelectConv(conv.id);
-                            }}
+                            onOpen={() => void handleSelectConv(conv.id)}
+                            onRename={(title) =>
+                              renameConversation(conv.id, title, productDataScope(ws))
+                            }
                           >
                             <div className="flex min-w-0 items-center gap-1.5">
                               <MessageSquare
@@ -1052,7 +1209,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                                 {conv.title || '新对话'}
                               </span>
                             </div>
-                          </button>
+                          </ConversationTitleButton>
                           <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100">
                             <button
                               type="button"
@@ -1187,6 +1344,16 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                       </div>
                     );
                   })}
+                  {conversationListNextOffset !== null && (
+                    <button
+                      type="button"
+                      disabled={loadingMoreConversations}
+                      onClick={() => void loadMoreConversations()}
+                      className="w-full px-2 py-2 text-left text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] disabled:opacity-60"
+                    >
+                      {loadingMoreConversations ? '加载中...' : '查看更多对话'}
+                    </button>
+                  )}
                 </div>
               )}
             </div>

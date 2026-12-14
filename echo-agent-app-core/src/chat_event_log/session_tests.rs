@@ -471,6 +471,124 @@ fn batch_fixture() -> anyhow::Result<(tempfile::TempDir, Arc<ChatEventLog>, Jour
     Ok((temp, log, generation))
 }
 
+#[cfg(feature = "channels")]
+#[test]
+fn compact_im_stream_batch_updates_each_body_once_and_seals_public_prefix() -> anyhow::Result<()> {
+    use crate::channel_delivery::ChannelDeliveryFact;
+    use crate::state::transcript::TranscriptStore;
+
+    let temp = tempfile::tempdir()?;
+    let transcript =
+        TranscriptStore::open(&temp.path().join("state.sqlite"), "product", "workspace")?;
+    let database = transcript.database();
+    crate::state::sqlite::ensure_workspace_schema(database)?;
+    transcript.create_conversation("conversation", 1)?;
+    let log = ChatEventLog::from_database(database.clone())?;
+    log.record_channel_delivery(
+        "workspace",
+        "conversation",
+        "root",
+        ChannelDeliveryFact::ProjectionStarted {
+            delivery_id: "echo-projection:root".into(),
+            source_after: 0,
+            input_identity: None,
+            source_epoch: None,
+        },
+    )?;
+    let generation = log.bind_stream_generation("workspace", Some("conversation"), "root")?;
+    write_business(database, |connection| {
+        connection
+            .execute_batch(
+                "CREATE TABLE im_pending_writes (writes INTEGER NOT NULL);
+             INSERT INTO im_pending_writes VALUES (0);
+             CREATE TRIGGER count_im_pending_insert AFTER INSERT ON echo_agent_im_output
+             WHEN NEW.body_key <> '' AND NEW.pending IS NOT NULL BEGIN
+                 UPDATE im_pending_writes SET writes = writes + 1;
+             END;
+             CREATE TRIGGER count_im_pending_update AFTER UPDATE ON echo_agent_im_output
+             WHEN NEW.body_key <> '' AND NEW.pending IS NOT NULL BEGIN
+                 UPDATE im_pending_writes SET writes = writes + 1;
+             END;",
+            )
+            .map_err(|error| storage_error("count IM pending writes", error))
+    })?;
+    let identity = EventIdentity::for_chat(Some("conversation".into()), "turn", "root", None)?
+        .with_execution_id("execution")?;
+    let piece = |sequence, phase, text: &str| {
+        EventEnvelope::new(
+            &identity,
+            sequence,
+            None,
+            AgentEvent::AssistantMessage {
+                block: AssistantMessageBlock {
+                    provider_source: None,
+                    block_id: "stage".into(),
+                    request_id: "request".into(),
+                    sequence,
+                    phase,
+                    delta: text.into(),
+                    complete: false,
+                    provider: Some("original-provider".into()),
+                    reasoning: None,
+                },
+            },
+        )
+        .map(|event| ChatDriverEvent::Agent(Box::new(event)))
+    };
+    log.append_stream_batch(
+        "workspace",
+        Some("conversation"),
+        "root",
+        &generation,
+        vec![
+            piece(1, AssistantPhase::Unknown, "前缀")?,
+            piece(2, AssistantPhase::Commentary, "公开")?,
+            piece(3, AssistantPhase::Commentary, "正文")?,
+        ],
+    )?;
+    log.append_stream_batch(
+        "workspace",
+        Some("conversation"),
+        "root",
+        &generation,
+        vec![
+            piece(4, AssistantPhase::Commentary, "🙂")?,
+            piece(5, AssistantPhase::Unknown, "私有")?,
+            piece(6, AssistantPhase::Unknown, "尾部")?,
+        ],
+    )?;
+    let writes = read_business(database, |connection| {
+        connection
+            .query_row("SELECT writes FROM im_pending_writes", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|error| storage_error("read IM pending writes", error))
+    })?;
+    assert_eq!(writes, 2);
+
+    log.append(
+        "workspace",
+        Some("conversation"),
+        "root",
+        ChatDriverEvent::Agent(Box::new(EventEnvelope::new(
+            &identity,
+            7,
+            None,
+            AgentEvent::Cancelled,
+        )?)),
+    )?;
+    let sealed =
+        read_business(database, |connection| {
+            connection.query_row(
+            "SELECT body FROM echo_agent_im_output WHERE body_key <> '' AND pending IS NULL",
+            [],
+            |row| row.get::<_, String>(0),
+        ).map_err(|error| storage_error("read sealed IM body", error))
+        })?;
+    assert_eq!(sealed, "前缀公开正文🙂");
+    Ok(())
+}
+
 fn fixed_stream_changes(
     events: &[ChatDriverEvent],
     timestamp_offset: u32,

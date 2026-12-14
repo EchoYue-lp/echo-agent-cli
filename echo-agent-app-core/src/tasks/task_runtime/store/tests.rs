@@ -2967,7 +2967,6 @@ mod tests {
         let updated = store.update_run_continuation_budgets("r1", Some(100), Some(60))?;
         assert_eq!(updated.token_budget, Some(100));
         assert_eq!(updated.time_budget_seconds, Some(60));
-        assert!(updated.auto_resume_after_restart);
         assert!(
             store
                 .update_run_continuation_budgets("r1", Some(0), None)

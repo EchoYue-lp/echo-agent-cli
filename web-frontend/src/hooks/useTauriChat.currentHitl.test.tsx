@@ -259,7 +259,7 @@ describe('useTauriChat current HITL recovery', () => {
   it('rechecks GUI eligibility for the paired raw duplicate while preserving one canonical history question', async () => {
     const current = currentPage(false);
     setup(current);
-    const hook = renderHook(() => useTauriChat());
+    renderHook(() => useTauriChat());
     await waitFor(() => expect(useChatStore.getState().currentGuiHitl?.reading).toBe(false));
     await waitFor(() => expect(transport.listeners.has('chat://event')).toBe(true));
     useChatStore.setState({
@@ -306,10 +306,14 @@ describe('useTauriChat current HITL recovery', () => {
         .messages.at(0)
         ?.presentationRecords?.filter((record) => record.payload.kind === 'question_request')
     ).toHaveLength(1);
-    await act(async () =>
-      expect(await hook.result.current.loadCurrentGuiHitlRequest(identity)).toBe(true)
+    await waitFor(() =>
+      expect(useChatStore.getState().pendingHitlRequests.at(0)?.identity).toEqual(identity)
     );
-    expect(useChatStore.getState().pendingHitlRequests.at(0)?.identity).toEqual(identity);
+    await act(async () => transport.listeners.get('chat://event')?.({ payload: original }));
+    await waitFor(() => expect(useChatStore.getState().currentGuiHitl?.reading).toBe(false));
+    expect(
+      transport.invoke.mock.calls.filter(([command]) => command === 'get_current_gui_hitl_request')
+    ).toHaveLength(1);
   });
 
   it.each(['foreign_scope', 'mismatched_identity'] as const)(

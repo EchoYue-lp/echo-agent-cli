@@ -20,6 +20,33 @@ pub(super) mod display;
 
 pub(super) const RESPONSE_BYTE_BUDGET: usize = 512 * 1024;
 
+fn confirmed_answer_message(
+    row: &StoredMessage,
+    answer: &echo_agent::memory::StoreHistoryConfirmedAnswer,
+    workspace: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "role": "assistant",
+        "message_id": answer.root_turn_id,
+        "created_at": row.created_at,
+        "content": row.content,
+        "final_answer_confirmed": true,
+        "turn_source": {
+            "workspace_id": workspace,
+            "conversation_id": row.conversation_id,
+            "root_turn_id": answer.root_turn_id,
+            "turn_id": answer.turn_id,
+            "execution_id": answer.execution_id,
+        },
+        "final_answer_source": {
+            "execution_id": answer.execution_id,
+            "request_id": answer.request_id.as_deref().unwrap_or_default(),
+            "sequence": answer.sequence,
+            "blocks": [],
+        },
+    })
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ScopedSnapshot {
@@ -369,15 +396,6 @@ pub(super) enum HistorySelection {
     Message(i64),
 }
 
-pub(super) fn sqlite_history(
-    store: &dyn echo_agent::memory::ConversationStore,
-) -> Result<&echo_agent::memory::SqliteConversationStore, IpcError> {
-    store
-        .transaction_participant()
-        .and_then(|adapter| adapter.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
-        .ok_or_else(|| IpcError::Internal("历史读取需要原 SQLite 会话库".into()))
-}
-
 pub(super) async fn read_page(
     state: &echo_agent_app_core::api::AppState,
     workspace_id: &str,
@@ -437,15 +455,11 @@ pub(super) async fn read_page(
     let page = match selection {
         HistorySelection::Full => store.get_history_page(context, request).await,
         HistorySelection::Dialogue => {
-            sqlite_history(store.as_ref())?
-                .dialogue_history_page(context, request, side.is_some())
+            store
+                .get_dialogue_history_page(context, request, side.is_some())
                 .await
         }
-        HistorySelection::Message(id) => {
-            sqlite_history(store.as_ref())?
-                .history_message(context, request, id)
-                .await
-        }
+        HistorySelection::Message(id) => store.get_history_message(context, request, id).await,
     }
     .map_err(|error| IpcError::Validation(error.to_string()))?;
     if page.snapshot.conversation_id != conversation_id
@@ -631,43 +645,64 @@ async fn render_dialogue_page(
         .await
         .map_err(IpcError::Internal)?;
     let mut assistant_page = page.clone();
-    assistant_page
-        .messages
-        .retain(|row| row.role == "assistant");
-    let selected = chat::read_native_history_manifest_selectors(
-        store.as_ref(),
-        context,
-        &scope,
-        &assistant_page,
-        RESPONSE_BYTE_BUDGET / 2,
-        cancel,
-    )
-    .await;
-    let selected = match selected {
-        Ok(selected) => selected.selectors,
-        Err(_) => {
-            let mut verified = Vec::new();
-            for row in std::mem::take(&mut assistant_page.messages) {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                assistant_page.messages.push(row);
-                if let Ok(selected) = chat::read_native_history_manifest_selectors(
-                    store.as_ref(),
-                    context,
-                    &scope,
-                    &assistant_page,
-                    RESPONSE_BYTE_BUDGET / 2,
-                    cancel,
-                )
-                .await
-                {
-                    verified.extend(selected.selectors);
-                }
-                assistant_page.messages.clear();
+    assistant_page.messages.retain(|row| {
+        row.role == "assistant"
+            && row.id.is_some_and(|id| {
+                page.message_info.get(&id.to_string()).is_some_and(|info| {
+                    info.native_manifest.is_some() && info.confirmed_answer.is_none()
+                })
+            })
+    });
+    let selected = if assistant_page.messages.is_empty() {
+        Vec::new()
+    } else {
+        let rows = std::mem::take(&mut assistant_page.messages);
+        let mut batches = vec![0..rows.len()];
+        let mut verified = Vec::new();
+        while let Some(batch) = batches.pop() {
+            if cancel.is_cancelled() {
+                return Err(IpcError::Validation("会话历史读取已取消".into()));
             }
-            verified
+            assistant_page.messages.clear();
+            assistant_page
+                .messages
+                .extend_from_slice(&rows[batch.clone()]);
+            match chat::read_native_history_manifest_selectors(
+                store.as_ref(),
+                context,
+                &scope,
+                &assistant_page,
+                RESPONSE_BYTE_BUDGET / 2,
+                cancel,
+            )
+            .await
+            {
+                Ok(selection) => verified.extend(selection.selectors),
+                Err(
+                    error @ (chat::ChatEventLogError::NativeHistoryReadChanged
+                    | chat::ChatEventLogError::NativeHistoryReadCancelled),
+                ) => {
+                    return Err(IpcError::Validation(error.to_string()));
+                }
+                Err(_) if batch.len() > 1 => {
+                    // Store errors can wrap stale snapshot failures. Check the
+                    // original snapshot before spending more reads on this batch.
+                    store
+                        .validate_history_snapshot(
+                            context,
+                            conversation,
+                            &page.snapshot.snapshot_id,
+                        )
+                        .await
+                        .map_err(|error| IpcError::Validation(error.to_string()))?;
+                    let midpoint = batch.start + batch.len() / 2;
+                    batches.push(midpoint..batch.end);
+                    batches.push(batch.start..midpoint);
+                }
+                Err(_) => {}
+            }
         }
+        verified
     };
     let mut selectors = selected
         .into_iter()
@@ -757,14 +792,19 @@ async fn render_dialogue_page(
                 .attachments_json
                 .as_deref()
                 .and_then(AttachmentsPayload::parse);
+            let display_content = attachments
+                .as_ref()
+                .and_then(|value| value.display_content.clone());
             let mut value = json!({
                 "role":row.role, "history_message_id":key, "created_at":row.created_at,
-                "content":row.content, "final_answer_confirmed":false,
+                "content":display_content.clone().or(row.content), "final_answer_confirmed":false,
                 "message_id":attachments.as_ref().and_then(|v| v.message_id.as_ref()),
                 "attachments":attachments.as_ref().map(|v| &v.attachments),
             });
-            if let Some(reference) = page.content_refs.get(&key) {
-                value["content_ref"] = content_reference(&snapshot_id, "content", reference)?;
+            if display_content.is_none() {
+                if let Some(reference) = page.content_refs.get(&key) {
+                    value["content_ref"] = content_reference(&snapshot_id, "content", reference)?;
+                }
             }
             if let Some(reference) = page
                 .deferred_fields
@@ -871,7 +911,28 @@ async fn render_dialogue_page(
         {
             continue;
         }
-        if matches!(info.execution_coordinates, StoreHistoryField::Absent) {
+        if let Some(answer) = &info.confirmed_answer {
+            let mut value = confirmed_answer_message(&row, answer, workspace);
+            value["history_message_id"] = key.as_str().into();
+            value["native_display_ref"] = encode_token(&display::NativeDisplayRef {
+                snapshot_id: snapshot_id.clone(),
+                history_message_id: key.clone(),
+                page_before: None,
+                page_limit: 1,
+                dialogue: true,
+            })?
+            .into();
+            if let Some(reference) = page.content_refs.get(&key) {
+                value["content_ref"] = content_reference(&snapshot_id, "content", reference)?;
+            }
+            messages.push(value);
+            continue;
+        }
+        let progress = matches!(info.execution_coordinates, StoreHistoryField::Absent)
+            && (info.raw_blocks.is_some()
+                || info.approved_blocks.is_some()
+                || info.tool_calls.is_some());
+        if matches!(info.execution_coordinates, StoreHistoryField::Absent) && !progress {
             // Plain display rows carry no native final-answer authority.
             let nodes = input_nodes.remove(&key);
             let visibility_read = nodes
@@ -934,12 +995,40 @@ async fn render_dialogue_page(
             messages.push(value);
             continue;
         }
-        let approval = if let Some(selector) = selectors.remove(&key) {
-            // Only the original verified publication can authorize a final answer.
-            let selection = chat::NativeApprovedPartSelection {
-                scope: scope.clone(),
-                selector,
-                approved: None,
+        let selector = selectors.remove(&key);
+        let progress_detail_available = progress && selector.is_some();
+        let approval = if let Some(selector) = selector {
+            // Derive a progress row's turn grouping from one original approved part.
+            // Final text still needs its own terminal publication.
+            let selection = if progress && selector.manifest.approved.is_some() {
+                let manifest = chat::NativeHistoryManifestSelection {
+                    scope: scope.clone(),
+                    selectors: vec![selector.clone()],
+                };
+                chat::read_native_history_approved_part_selectors(
+                    store.as_ref(),
+                    context,
+                    &manifest,
+                    chat::NativeApprovedPartRequest {
+                        message_id: key.clone(),
+                        after: None,
+                        limit: 1,
+                        byte_budget: 16 * 1024,
+                    },
+                    cancel,
+                )
+                .await
+                .unwrap_or(chat::NativeApprovedPartSelection {
+                    scope: scope.clone(),
+                    selector,
+                    approved: None,
+                })
+            } else {
+                chat::NativeApprovedPartSelection {
+                    scope: scope.clone(),
+                    selector,
+                    approved: None,
+                }
             };
             chat::approve_native_history_display_page(
                 &log,
@@ -968,10 +1057,10 @@ async fn render_dialogue_page(
             "content":null, "turn_source":turn_source, "execution_status":execution_status,
             "final_answer_confirmed":final_confirmed,
             "final_answer_source":approval.as_ref().and_then(|value| value.final_answer_source.as_ref()),
-            "presentation_unavailable":!final_confirmed && (turn_source.is_none() || execution_status.is_none()),
+            "presentation_unavailable":!final_confirmed && turn_source.is_none() && !progress_detail_available,
             "native_message_info": {"native":true,"canonical_ordinal":info.canonical_ordinal.to_string()},
         });
-        if turn_source.is_some() {
+        if turn_source.is_some() || progress_detail_available {
             value["native_display_ref"] = encode_token(&display::NativeDisplayRef {
                 snapshot_id: snapshot_id.clone(),
                 history_message_id: key.clone(),
@@ -1099,8 +1188,16 @@ async fn render_page(
             .message_info
             .get(&id)
             .ok_or_else(|| IpcError::Internal("历史页缺少消息完整性信息".into()))?;
+        if side.is_none()
+            && info.confirmed_answer.is_some()
+            && message.id.is_some_and(|id| internal_ids.contains(&id))
+        {
+            continue;
+        }
         ordered_ids.push(id.clone());
-        if !info.metadata_complete {
+        if let Some(answer) = &info.confirmed_answer {
+            partial.insert(id, confirmed_answer_message(&message, answer, workspace_id));
+        } else if !info.metadata_complete {
             // 不完整 native 元数据不能送入 restore_message，或降格成普通已批准正文。
             partial.insert(
                 id,
@@ -1210,7 +1307,7 @@ async fn render_page(
             "native_message_info".into(),
             native::message_info(&snapshot_id, &id, info)?,
         );
-        if info.native || !info.metadata_complete {
+        if info.confirmed_answer.is_some() || info.native || !info.metadata_complete {
             object.insert(
                 "native_display_ref".into(),
                 encode_token(&display::NativeDisplayRef {
@@ -1236,13 +1333,16 @@ async fn render_page(
                     &id.parse::<i64>()
                         .map_err(|_| IpcError::Internal("历史消息ID无效".into()))?,
                 );
-            if content_ref_allowed(
-                role,
-                info.metadata_complete,
-                info.raw_blocks,
-                info.approved_blocks,
-                hidden,
-            ) {
+            if !hidden
+                && (info.confirmed_answer.is_some()
+                    || content_ref_allowed(
+                        role,
+                        info.metadata_complete,
+                        info.raw_blocks,
+                        info.approved_blocks,
+                        hidden,
+                    ))
+            {
                 object.insert("content".into(), serde_json::Value::Null);
                 object.insert(
                     "content_ref".into(),

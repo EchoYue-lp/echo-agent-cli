@@ -15,7 +15,10 @@ export function useConversationUsage() {
   );
   const conversation = useConversationStore((state) => state.activeId);
   const coldHistory = useConversationStore(
-    (state) => state.history.dialogueOnly && state.history.restore !== 'ready'
+    (state) =>
+      state.history.conversationId === state.activeId &&
+      state.history.snapshotId !== null &&
+      state.history.restore !== 'ready'
   );
   const streaming = useChatStore((state) => state.isStreaming);
   const [view, setView] = useState<{

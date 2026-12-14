@@ -17,7 +17,7 @@ import {
 import { useToastStore } from '../stores/toastStore';
 import { useToolExecutionStore } from '../stores/toolExecutionStore';
 import { useChatPreviewStore } from '../stores/chatPreviewStore';
-import { isChatPreviewEnvelope } from '../types/chatPreview';
+import { isChatPreviewEnvelope, PREVIEW_LIMITS, type ChatPreviewEnvelope } from '../types/chatPreview';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import { isTauri, apiInvoke, errorMessage } from '../lib/tauri-bridge';
 import { workspaceIdForView, type ViewAddress } from '../lib/viewAddress';
@@ -453,7 +453,7 @@ export function useTauriChat() {
         if (!canDispatch()) return;
         const history = useConversationStore.getState().history;
         if (
-          history.dialogueOnly &&
+          history.snapshotId !== null &&
           history.conversationId === conversationId &&
           !(await ensureConversationReady(scope))
         )
@@ -639,24 +639,24 @@ export function useTauriChat() {
 
     const setupListener = async () => {
       const setupIdentityGeneration = identityGenerationRef.current;
+      let pendingPreview: ChatPreviewEnvelope[] | null = null;
+      let pendingPreviewBytes = 0;
       if (aborted) return;
       const unlisten = await listen<ChatEventEnvelope>('chat://event', (event) => {
         if (aborted) return;
         const envelope = event.payload;
+        const hitlIdentity = currentGuiHitlEventIdentity(envelope);
+        if (hitlIdentity && envelope.payload.source !== 'hitl_request_released')
+          currentGuiHitlRef.current?.observeLiveRequest(hitlIdentity);
+        const released = hitlIdentity && envelope.payload.source === 'hitl_request_released';
         if (!isCurrentStreamEvent(envelope)) {
-          if (envelope.conversation_id && currentGuiHitlEventIdentity(envelope))
+          if (envelope.conversation_id && released)
             refreshCurrentGuiHitl(envelope.workspace_id, envelope.conversation_id);
           return;
         }
         const sequencer = eventSequencerRef.current;
         const cursor = sequencer.cursor(envelope.stream_id);
-        // Paired IM/GUI publishers deliver the same canonical request. The GUI
-        // sender may become eligible only after its first publication was seen.
-        if (
-          envelope.sequence <= cursor &&
-          currentGuiHitlEventIdentity(envelope) &&
-          envelope.conversation_id
-        )
+        if (envelope.sequence <= cursor && released && envelope.conversation_id)
           refreshCurrentGuiHitl(envelope.workspace_id, envelope.conversation_id);
         sequencer.ingest(envelope, handleEvent);
         if (
@@ -821,7 +821,20 @@ export function useTauriChat() {
           preview.conversation_id !== useConversationStore.getState().activeId
         )
           return;
-        useChatPreviewStore.getState().accept(preview);
+        if (pendingPreview) {
+          const bytes = preview.preview.kind === 'text'
+            ? new TextEncoder().encode(preview.preview.delta).byteLength
+            : 0;
+          if (pendingPreview.length >= 256 || pendingPreviewBytes + bytes > PREVIEW_LIMITS.textBytes) {
+            pendingPreview = null;
+            useChatPreviewStore.getState().close();
+            return;
+          }
+          pendingPreviewBytes += bytes;
+          pendingPreview.push(preview);
+        } else {
+          useChatPreviewStore.getState().accept(preview);
+        }
       });
       if (aborted) {
         unlistenPreview();
@@ -897,7 +910,65 @@ export function useTauriChat() {
               }
             }
           }
-          if (activeConversation) {
+          if (
+            snapshot?.surface === 'gui' &&
+            !snapshot.cancellation_requested &&
+            !snapshotIsOriginalSubmission &&
+            snapshot.workspace_id === currentWorkspaceId &&
+            snapshot.conversation_id === activeConversation &&
+            !aborted &&
+            setupIdentityGeneration === identityGenerationRef.current &&
+            recoveryTerminalRevision === terminalProjectionRevisionRef.current
+          ) {
+            const previewStore = useChatPreviewStore.getState();
+            const owner = previewStore.owner;
+            const sameOwner =
+              owner?.workspace_id === currentWorkspaceId &&
+              owner.workspace_generation === currentWorkspaceGeneration &&
+              owner.conversation_id === snapshot.conversation_id &&
+              owner.turn_id === snapshot.active_turn_id &&
+              owner.message_id === snapshot.root_turn_id;
+            const activation = sameOwner && !previewStore.closed
+              ? previewStore.activation
+              : previewStore.arm({
+                  workspace_id: currentWorkspaceId,
+                  workspace_generation: currentWorkspaceGeneration,
+                  conversation_id: snapshot.conversation_id,
+                  turn_id: snapshot.active_turn_id,
+                  message_id: snapshot.root_turn_id,
+                });
+            pendingPreview = [];
+            try {
+              const preview = await apiInvoke<unknown>('get_active_chat_preview', {
+                workspaceId: currentWorkspaceId,
+                workspaceGeneration: currentWorkspaceGeneration,
+                conversationId: snapshot.conversation_id,
+                rootTurnId: snapshot.root_turn_id,
+                activeTurnId: snapshot.active_turn_id,
+              });
+              if (
+                !aborted &&
+                setupIdentityGeneration === identityGenerationRef.current &&
+                recoveryTerminalRevision === terminalProjectionRevisionRef.current &&
+                useChatPreviewStore.getState().activation === activation
+              ) {
+                useChatPreviewStore.getState().restore(preview);
+              }
+            } catch (error) {
+              if (!aborted) console.warn('[TauriChat] Failed to recover active preview:', error);
+            } finally {
+              const queued = pendingPreview;
+              pendingPreview = null;
+              if (
+                !aborted &&
+                setupIdentityGeneration === identityGenerationRef.current &&
+                useChatPreviewStore.getState().activation === activation
+              ) {
+                for (const preview of queued ?? []) useChatPreviewStore.getState().accept(preview);
+              }
+            }
+          }
+          if (activeConversation && !aborted && setupIdentityGeneration === identityGenerationRef.current) {
             refreshCurrentGuiHitl(currentWorkspaceId, activeConversation);
             await refreshFrontier(currentWorkspaceId, activeConversation);
             if (!aborted && setupIdentityGeneration === identityGenerationRef.current) {

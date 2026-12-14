@@ -554,6 +554,7 @@ mod llm_config_tests {
         .await?;
 
         assert_eq!(default.agent.model_name(), "default-runtime");
+        assert!(default.agent.critic_owner().is_none());
         assert_eq!(default.agent.config().get_token_limit(), 16_384);
         assert_eq!(
             default
@@ -565,6 +566,7 @@ mod llm_config_tests {
             16_384
         );
         assert_eq!(selected.agent.model_name(), "selected-runtime");
+        assert!(selected.agent.critic_owner().is_none());
         assert_eq!(selected.agent.config().get_token_limit(), 65_536);
         assert_eq!(
             selected

@@ -15,7 +15,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, ensure};
-use echo_agent::sqlite::{CODEC_MESSAGE_CONTENT, load_message, rusqlite::Connection};
+use echo_agent::sqlite::{
+    SqliteBackupReceipt,
+    rusqlite::{Connection, OpenFlags},
+};
 use echo_agent::tools::artifact::ToolOutputArtifactRef;
 use echo_agent::utils::fs::{
     ExistingRegularFileGuard, open_existing_directory_guard, open_existing_regular_guard,
@@ -23,6 +26,8 @@ use echo_agent::utils::fs::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::state::transcript::{FORMAT_VERSION, TRANSCRIPT_FORMAT, visit_snapshot_messages};
 
 const LEGACY_SCHEMA_VERSION: u32 = 1;
 const SCHEMA_VERSION: u32 = 2;
@@ -532,7 +537,15 @@ fn write_new_synced(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_database(data_root: &Path, scope: &ApplicationBackupScope) -> anyhow::Result<PathBuf> {
+/// Inspect a standalone snapshot using the current Echo schema.
+pub fn inspect_application_snapshot(path: &Path) -> anyhow::Result<SqliteBackupReceipt> {
+    Ok(SqliteBackupReceipt::inspect_application(
+        path,
+        &TRANSCRIPT_FORMAT,
+    )?)
+}
+
+fn validate_database(data_root: &Path, scope: &ApplicationBackupScope) -> anyhow::Result<()> {
     let path = checked_regular_path(data_root, &scope.database.relative_path)?;
     ensure!(
         scope.database.sha256.len() == 64
@@ -543,7 +556,7 @@ fn validate_database(data_root: &Path, scope: &ApplicationBackupScope) -> anyhow
                 .all(|value| value.is_ascii_hexdigit()),
         "application backup database SHA is malformed"
     );
-    let receipt = echo_agent::sqlite::SqliteBackupReceipt::inspect(&path)?;
+    let receipt = inspect_application_snapshot(&path)?;
     ensure!(
         receipt.database_id == scope.database.database_id
             && receipt.database_kind == scope.database.database_kind
@@ -558,12 +571,10 @@ fn validate_database(data_root: &Path, scope: &ApplicationBackupScope) -> anyhow
         bytes == scope.database.bytes && digest.eq_ignore_ascii_case(&scope.database.sha256),
         "application backup database SHA differs from its manifest"
     );
-    let connection = echo_agent::sqlite::rusqlite::Connection::open_with_flags(
+    let connection = Connection::open_with_flags(
         &path,
-        echo_agent::sqlite::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | echo_agent::sqlite::rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    crate::tasks::task_runtime::business_tables::validate_task_runtime_schema(&connection)?;
     let transaction = connection.unchecked_transaction()?;
     let inventory =
         crate::tasks::task_runtime::restore_validation::validate_current_records(&transaction)?;
@@ -575,7 +586,7 @@ fn validate_database(data_root: &Path, scope: &ApplicationBackupScope) -> anyhow
     crate::chat_event_log::validate_snapshot_activity_bodies(&transaction)?;
     validate_snapshot_files(&transaction, scope)?;
     transaction.commit()?;
-    Ok(path)
+    Ok(())
 }
 
 fn validate_snapshot_files(
@@ -642,41 +653,12 @@ fn visit_referenced_artifacts(
     crate::tool_execution::visit_snapshot_artifacts(connection, |reference| {
         visit(ManagedFileKind::ToolOutput, reference)
     })?;
-    let mut statement = connection.prepare(
-        "WITH referenced_versions AS (
-             SELECT native_version_id AS version_id FROM echo_agent_message
-             WHERE native_version_id IS NOT NULL
-             UNION
-             SELECT c.version_id FROM echo_agent_checkpoint_message_ref c
-             JOIN echo_agent_runtime_state_scopes s ON s.runtime_state_id = c.runtime_state_id
-         )
-         SELECT v.version_id FROM referenced_versions r
-         JOIN echo_agent_message_version v ON v.version_id = r.version_id
-         JOIN echo_agent_content_blob b ON b.content_id = v.content_id
-         WHERE b.codec = ?1",
-    )?;
-    let versions = statement.query_map([CODEC_MESSAGE_CONTENT], |row| row.get::<_, String>(0))?;
-    for version in versions {
-        let message = load_message(connection, &version?)?.context("snapshot message missing")?;
-        for (kind, reference) in crate::prepared_turn::persisted_managed_artifacts(&message)? {
+    visit_snapshot_messages(connection, |message| {
+        for (kind, reference) in crate::prepared_turn::persisted_managed_artifacts(message)? {
             visit(kind, &reference)?;
         }
-    }
-    echo_agent::state::SqliteRuntimeStateStore::visit_pending_transcript_messages(
-        connection,
-        |row| {
-            let message = echo_agent::memory::restore_message(row)?;
-            let result =
-                crate::prepared_turn::persisted_managed_artifacts(&message).and_then(|items| {
-                    for (kind, reference) in items {
-                        visit(kind, &reference)?;
-                    }
-                    Ok(())
-                });
-            result.map_err(|error| echo_agent::error::ReactError::Other(format!("{error:#}")))
-        },
-    )?;
-    Ok(())
+        Ok(())
+    })
 }
 
 fn visit_snapshot_command_cell_artifacts(
@@ -713,6 +695,10 @@ fn visit_snapshot_command_cell_artifacts(
 pub(crate) fn cleanup_expired_managed_artifacts(
     database: &echo_agent::sqlite::SqliteDatabase,
 ) -> anyhow::Result<()> {
+    ensure!(
+        database.uses_application_schema(&TRANSCRIPT_FORMAT),
+        "artifact cleanup requires the current Echo database format"
+    );
     let root = database
         .path()
         .parent()
@@ -982,7 +968,7 @@ fn copy_restored_managed_files(
     bundle_root: &Path,
     files: &mut Vec<ManagedFile>,
 ) -> anyhow::Result<()> {
-    for file in &mapping.manifest.scopes[0].managed_files {
+    for file in &mapping.scope().managed_files {
         let resolved = captured_resolver
             .resolve(file.kind, &file.original_path, file.bytes, &file.sha256)?
             .context("captured restored manifest no longer contains its original managed alias")?;
@@ -1015,23 +1001,22 @@ impl VerifiedApplicationBackup {
             return Ok(None);
         };
         let mut expected_files = BTreeSet::from([PathBuf::from(MANIFEST_PATH)]);
-        for scope in &mapping.manifest.scopes {
-            validate_database(&mapping.data_root, scope)?;
-            expected_files.insert(scope.database.relative_path.clone());
-            for file in &scope.managed_files {
-                verified_path(
-                    &mapping.data_root,
-                    &file.relative_path,
-                    file.bytes,
-                    &file.sha256,
-                )?;
-                expected_files.insert(file.relative_path.clone());
-            }
-            if let Some(memory_files) = &scope.memory_files {
-                for (name, declaration) in memory_files.entries() {
-                    if read_packaged_memory(&mapping.data_root, name, declaration)?.is_some() {
-                        expected_files.insert(PathBuf::from(name));
-                    }
+        let scope = mapping.scope();
+        validate_database(&mapping.data_root, scope)?;
+        expected_files.insert(scope.database.relative_path.clone());
+        for file in &scope.managed_files {
+            verified_path(
+                &mapping.data_root,
+                &file.relative_path,
+                file.bytes,
+                &file.sha256,
+            )?;
+            expected_files.insert(file.relative_path.clone());
+        }
+        if let Some(memory_files) = &scope.memory_files {
+            for (name, declaration) in memory_files.entries() {
+                if read_packaged_memory(&mapping.data_root, name, declaration)?.is_some() {
+                    expected_files.insert(PathBuf::from(name));
                 }
             }
         }
@@ -1058,7 +1043,7 @@ impl VerifiedApplicationBackup {
             mapping.matches_database(database)?,
             "installed application file manifest belongs to another SQLite database"
         );
-        let scope = &mapping.manifest.scopes[0];
+        let scope = mapping.scope();
         ensure!(
             fs::canonicalize(database.path())?
                 == mapping.data_root.join(&scope.database.relative_path),
@@ -1094,106 +1079,102 @@ impl VerifiedApplicationBackup {
             ) && manifest.scopes.len() == 1,
             "unsupported application backup manifest or scope count"
         );
-        let mut scopes = BTreeSet::new();
         let mut managed = BTreeSet::new();
         let mut package_paths = BTreeSet::new();
-        for scope in &manifest.scopes {
-            ensure!(
-                scope.memory_files.is_some() == (manifest.schema_version == SCHEMA_VERSION),
-                "application backup memory declaration does not match the manifest version"
-            );
-            if let Some(memory_files) = &scope.memory_files {
-                for (name, declaration) in memory_files.entries() {
-                    if let BackupMemoryFile::Present { sha256, .. } = declaration {
-                        ensure!(
-                            sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit()),
-                            "invalid application backup memory SHA: {name}"
-                        );
-                        ensure!(
-                            package_paths.insert(PathBuf::from(name)),
-                            "duplicate application backup memory path: {name}"
-                        );
-                    }
-                }
-            }
-            ensure!(
-                !scope.scope_id.trim().is_empty() && scopes.insert(scope.scope_id.clone()),
-                "duplicate/empty backup scope"
-            );
-            ensure!(
-                scope.database.relative_path == Path::new("state.sqlite")
-                    && !scope.database.database_id.trim().is_empty()
-                    && !scope.database.product_data_generation.trim().is_empty()
-                    && scope.database.format_version == echo_agent::sqlite::FORMAT_VERSION
-                    && scope.database.bytes > 0
-                    && scope.database.sha256.len() == 64
-                    && scope
-                        .database
-                        .sha256
-                        .chars()
-                        .all(|ch| ch.is_ascii_hexdigit()),
-                "application backup database declaration is malformed"
-            );
-            ensure!(
-                match scope.database.database_kind {
-                    echo_agent::sqlite::DatabaseKind::Workspace =>
-                        scope.database.workspace_id.as_deref() == Some(scope.scope_id.as_str()),
-                    echo_agent::sqlite::DatabaseKind::User => scope.database.workspace_id.is_none(),
-                },
-                "application backup database kind/workspace differs from its scope"
-            );
-            ensure!(
-                package_paths.insert(scope.database.relative_path.clone()),
-                "duplicate application backup database path"
-            );
-            let mut original_paths = BTreeMap::new();
-            for file in &scope.managed_files {
-                let category = match file.kind {
-                    ManagedFileKind::Attachment => "attachments",
-                    ManagedFileKind::UserInput => "user-input",
-                    ManagedFileKind::ToolOutput => "tool-output",
-                };
-                let expected_root = PathBuf::from("application-backup")
-                    .join("files")
-                    .join(safe_component(&scope.scope_id))
-                    .join(category);
-                ensure!(
-                    file.original_path.is_absolute()
-                        && file.sha256.len() == 64
-                        && file.sha256.chars().all(|c| c.is_ascii_hexdigit())
-                        && managed.insert((
-                            scope.scope_id.clone(),
-                            file.kind,
-                            file.original_path.clone()
-                        )),
-                    "invalid or duplicate managed-file reference"
-                );
-                if let Some(other_kind) = original_paths.insert(&file.original_path, file.kind) {
-                    // User-input files participate in both kind-independent
-                    // lookups, so they cannot share an alias with either kind.
+        let scope = &manifest.scopes[0];
+        ensure!(
+            scope.memory_files.is_some() == (manifest.schema_version == SCHEMA_VERSION),
+            "application backup memory declaration does not match the manifest version"
+        );
+        if let Some(memory_files) = &scope.memory_files {
+            for (name, declaration) in memory_files.entries() {
+                if let BackupMemoryFile::Present { sha256, .. } = declaration {
                     ensure!(
-                        other_kind != ManagedFileKind::UserInput
-                            && file.kind != ManagedFileKind::UserInput,
-                        "ambiguous managed-file reference: {}",
-                        file.original_path.display()
+                        sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit()),
+                        "invalid application backup memory SHA: {name}"
+                    );
+                    ensure!(
+                        package_paths.insert(PathBuf::from(name)),
+                        "duplicate application backup memory path: {name}"
                     );
                 }
-                ensure!(
-                    file.relative_path.starts_with("application-backup/files")
-                        && file.relative_path.starts_with(&expected_root)
-                        && package_paths.insert(file.relative_path.clone()),
-                    "managed file path is outside the package files tree or duplicated"
-                );
-                check_relative(&file.relative_path)?;
             }
-            for dependency in &scope.external_dependencies {
+        }
+        ensure!(!scope.scope_id.trim().is_empty(), "empty backup scope");
+        ensure!(
+            scope.database.relative_path == Path::new("state.sqlite")
+                && !scope.database.database_id.trim().is_empty()
+                && !scope.database.product_data_generation.trim().is_empty()
+                && scope.database.bytes > 0
+                && scope.database.sha256.len() == 64
+                && scope
+                    .database
+                    .sha256
+                    .chars()
+                    .all(|ch| ch.is_ascii_hexdigit()),
+            "application backup database declaration is malformed"
+        );
+        ensure!(
+            scope.database.format_version == FORMAT_VERSION,
+            "unsupported application backup database format {}",
+            scope.database.format_version,
+        );
+        ensure!(
+            scope.database.database_kind == echo_agent::sqlite::DatabaseKind::Workspace
+                && scope.database.workspace_id.as_deref() == Some(scope.scope_id.as_str()),
+            "application backup database kind/workspace differs from its scope"
+        );
+        ensure!(
+            package_paths.insert(scope.database.relative_path.clone()),
+            "duplicate application backup database path"
+        );
+        let mut original_paths = BTreeMap::new();
+        for file in &scope.managed_files {
+            let category = match file.kind {
+                ManagedFileKind::Attachment => "attachments",
+                ManagedFileKind::UserInput => "user-input",
+                ManagedFileKind::ToolOutput => "tool-output",
+            };
+            let expected_root = PathBuf::from("application-backup")
+                .join("files")
+                .join(safe_component(&scope.scope_id))
+                .join(category);
+            ensure!(
+                file.original_path.is_absolute()
+                    && file.sha256.len() == 64
+                    && file.sha256.chars().all(|c| c.is_ascii_hexdigit())
+                    && managed.insert((
+                        scope.scope_id.clone(),
+                        file.kind,
+                        file.original_path.clone()
+                    )),
+                "invalid or duplicate managed-file reference"
+            );
+            if let Some(other_kind) = original_paths.insert(&file.original_path, file.kind) {
+                // User-input files participate in both kind-independent
+                // lookups, so they cannot share an alias with either kind.
                 ensure!(
-                    !dependency.kind.trim().is_empty()
-                        && !dependency.location.trim().is_empty()
-                        && !dependency.reason.trim().is_empty(),
-                    "external dependency is incomplete"
+                    other_kind != ManagedFileKind::UserInput
+                        && file.kind != ManagedFileKind::UserInput,
+                    "ambiguous managed-file reference: {}",
+                    file.original_path.display()
                 );
             }
+            ensure!(
+                file.relative_path.starts_with("application-backup/files")
+                    && file.relative_path.starts_with(&expected_root)
+                    && package_paths.insert(file.relative_path.clone()),
+                "managed file path is outside the package files tree or duplicated"
+            );
+            check_relative(&file.relative_path)?;
+        }
+        for dependency in &scope.external_dependencies {
+            ensure!(
+                !dependency.kind.trim().is_empty()
+                    && !dependency.location.trim().is_empty()
+                    && !dependency.reason.trim().is_empty(),
+                "external dependency is incomplete"
+            );
         }
         Ok(Some(Self {
             data_root: root,
@@ -1226,20 +1207,12 @@ impl VerifiedApplicationBackup {
 
     fn resolve_in_scope(
         &self,
-        scope_id: &str,
         kind: ManagedFileKind,
         original_path: &Path,
         byte_length: u64,
         sha256: &str,
     ) -> anyhow::Result<Option<VerifiedManagedFile>> {
-        let scope = self
-            .manifest
-            .scopes
-            .iter()
-            .find(|value| value.scope_id == scope_id)
-            .ok_or_else(|| {
-                anyhow::anyhow!("workspace scope is absent from the verified application backup")
-            })?;
+        let scope = self.scope();
         let entries = scope
             .managed_files
             .iter()
@@ -1262,7 +1235,7 @@ impl VerifiedApplicationBackup {
             file.bytes,
             &file.sha256,
         )?;
-        let root = self.package_managed_root(scope_id, kind)?;
+        let root = self.package_managed_root(&scope.scope_id, kind)?;
         ensure!(
             path.starts_with(&root),
             "verified application file is outside its package managed root"
@@ -1277,7 +1250,6 @@ impl VerifiedApplicationBackup {
 
     fn resolve_declared_in_scope(
         &self,
-        scope_id: &str,
         kind: ManagedFileKind,
         original_path: &Path,
     ) -> anyhow::Result<Option<VerifiedManagedFile>> {
@@ -1285,14 +1257,7 @@ impl VerifiedApplicationBackup {
             kind == ManagedFileKind::Attachment,
             "declared-reference resolution is only valid for attachments"
         );
-        let scope = self
-            .manifest
-            .scopes
-            .iter()
-            .find(|value| value.scope_id == scope_id)
-            .ok_or_else(|| {
-                anyhow::anyhow!("workspace scope is absent from the verified application backup")
-            })?;
+        let scope = self.scope();
         let entries = scope
             .managed_files
             .iter()
@@ -1321,7 +1286,7 @@ impl VerifiedApplicationBackup {
             file.bytes,
             &file.sha256,
         )?;
-        let root = self.package_managed_root(scope_id, file.kind)?;
+        let root = self.package_managed_root(&scope.scope_id, file.kind)?;
         ensure!(
             path.starts_with(&root),
             "verified attachment is outside its package managed root"
@@ -1336,18 +1301,10 @@ impl VerifiedApplicationBackup {
 
     fn resolve_artifact_reference_in_scope(
         &self,
-        scope_id: &str,
         original_path: &Path,
         expected_sha256: Option<&str>,
     ) -> anyhow::Result<Option<VerifiedManagedFile>> {
-        let scope = self
-            .manifest
-            .scopes
-            .iter()
-            .find(|value| value.scope_id == scope_id)
-            .ok_or_else(|| {
-                anyhow::anyhow!("workspace scope is absent from the verified application backup")
-            })?;
+        let scope = self.scope();
         let entries = scope
             .managed_files
             .iter()
@@ -1390,7 +1347,7 @@ impl VerifiedApplicationBackup {
             file.bytes,
             &file.sha256,
         )?;
-        let root = self.package_managed_root(scope_id, file.kind)?;
+        let root = self.package_managed_root(&scope.scope_id, file.kind)?;
         ensure!(
             path.starts_with(&root),
             "verified artifact is outside its package managed root"
@@ -1472,24 +1429,23 @@ impl VerifiedApplicationBackup {
         }))
     }
 
+    fn scope(&self) -> &ApplicationBackupScope {
+        // read_mapping validates the wire format and constructs this owner.
+        &self.manifest.scopes[0]
+    }
+
     pub fn scope_id(&self) -> anyhow::Result<&str> {
-        ensure!(
-            self.manifest.scopes.len() == 1,
-            "application backup has multiple scopes"
-        );
-        Ok(&self.manifest.scopes[0].scope_id)
+        Ok(&self.scope().scope_id)
     }
 
     pub fn matches_database(
         &self,
         database: &echo_agent::sqlite::SqliteDatabase,
     ) -> anyhow::Result<bool> {
-        ensure!(
-            self.manifest.scopes.len() == 1,
-            "application backup has multiple scopes"
-        );
-        let scope = &self.manifest.scopes[0];
-        Ok(scope.database.database_id == database.database_id()
+        let scope = self.scope();
+        Ok(database.uses_application_schema(&TRANSCRIPT_FORMAT)
+            && scope.database.format_version == FORMAT_VERSION
+            && scope.database.database_id == database.database_id()
             && scope.database.database_kind == database.kind()
             && scope.database.workspace_id.as_deref() == database.workspace_id()
             && scope.database.product_data_generation == database.product_data_generation())
@@ -1504,17 +1460,7 @@ impl VerifiedApplicationFileResolver for VerifiedApplicationBackup {
         byte_length: u64,
         sha256: &str,
     ) -> anyhow::Result<Option<VerifiedManagedFile>> {
-        ensure!(
-            self.manifest.scopes.len() == 1,
-            "resolver needs an explicit workspace scope for multi-scope backups"
-        );
-        self.resolve_in_scope(
-            &self.manifest.scopes[0].scope_id,
-            kind,
-            original_path,
-            byte_length,
-            sha256,
-        )
+        self.resolve_in_scope(kind, original_path, byte_length, sha256)
     }
 
     fn resolve_declared(
@@ -1522,11 +1468,7 @@ impl VerifiedApplicationFileResolver for VerifiedApplicationBackup {
         kind: ManagedFileKind,
         original_path: &Path,
     ) -> anyhow::Result<Option<VerifiedManagedFile>> {
-        ensure!(
-            self.manifest.scopes.len() == 1,
-            "resolver needs an explicit workspace scope for multi-scope backups"
-        );
-        self.resolve_declared_in_scope(&self.manifest.scopes[0].scope_id, kind, original_path)
+        self.resolve_declared_in_scope(kind, original_path)
     }
 
     fn resolve_artifact_reference(
@@ -1534,15 +1476,7 @@ impl VerifiedApplicationFileResolver for VerifiedApplicationBackup {
         original_path: &Path,
         expected_sha256: Option<&str>,
     ) -> anyhow::Result<Option<VerifiedManagedFile>> {
-        ensure!(
-            self.manifest.scopes.len() == 1,
-            "resolver needs an explicit workspace scope for multi-scope backups"
-        );
-        self.resolve_artifact_reference_in_scope(
-            &self.manifest.scopes[0].scope_id,
-            original_path,
-            expected_sha256,
-        )
+        self.resolve_artifact_reference_in_scope(original_path, expected_sha256)
     }
 }
 
@@ -1559,14 +1493,18 @@ pub fn create_application_backup(
         !destination.starts_with(&source_root) && !source_root.starts_with(&destination),
         "application backup destination and source data root may not contain each other"
     );
-    let staging = StagingDirectory::create(&parent, "application-backup")?;
-    let root = staging.path.as_path();
     let database = runtime.sqlite_database().map_err(anyhow::Error::msg)?;
+    ensure!(
+        database.uses_application_schema(&TRANSCRIPT_FORMAT),
+        "application backup requires the current Echo database format"
+    );
     let db_path = database.path();
     ensure!(
         db_path.starts_with(&source_root),
         "captured SQLite database is outside its application data root"
     );
+    let staging = StagingDirectory::create(&parent, "application-backup")?;
+    let root = staging.path.as_path();
     let db_relative = PathBuf::from("state.sqlite");
     let (backup, memory_files) = {
         let review = runtime
@@ -1613,7 +1551,7 @@ pub fn create_application_backup(
             "restored backup belongs to another captured scope"
         );
         copy_restored_managed_files(mapping, resolver, root, &mut scope.managed_files)?;
-        scope.external_dependencies = mapping.manifest.scopes[0].external_dependencies.clone();
+        scope.external_dependencies = mapping.scope().external_dependencies.clone();
     }
     let uploads_root = runtime.uploads_dir();
     let artifact_root = runtime.artifact_config().root_dir;
@@ -1752,22 +1690,21 @@ pub fn restore_application_backup(
     );
     let staging = StagingDirectory::create(&parent, "application-restore")?;
     let staged_root = staging.path.as_path();
-    for scope in &verified.manifest.scopes {
-        let source = verified.data_root.join(&scope.database.relative_path);
-        let target = staged_root.join(&scope.database.relative_path);
-        let (bytes, sha) = copy_new_verified(&source, &target)?;
-        ensure!(
-            bytes == scope.database.bytes && sha.eq_ignore_ascii_case(&scope.database.sha256),
-            "restored SQLite snapshot differs from its package manifest"
-        );
-        for file in &scope.managed_files {
-            copy_manifest_file(&verified.data_root, staged_root, file)?;
-        }
-        if let Some(memory_files) = &scope.memory_files {
-            for (name, declaration) in memory_files.entries() {
-                if let Some(bytes) = read_packaged_memory(&verified.data_root, name, declaration)? {
-                    write_new_synced(&staged_root.join(name), &bytes)?;
-                }
+    let scope = verified.scope();
+    let source = verified.data_root.join(&scope.database.relative_path);
+    let target = staged_root.join(&scope.database.relative_path);
+    let (bytes, sha) = copy_new_verified(&source, &target)?;
+    ensure!(
+        bytes == scope.database.bytes && sha.eq_ignore_ascii_case(&scope.database.sha256),
+        "restored SQLite snapshot differs from its package manifest"
+    );
+    for file in &scope.managed_files {
+        copy_manifest_file(&verified.data_root, staged_root, file)?;
+    }
+    if let Some(memory_files) = &scope.memory_files {
+        for (name, declaration) in memory_files.entries() {
+            if let Some(bytes) = read_packaged_memory(&verified.data_root, name, declaration)? {
+                write_new_synced(&staged_root.join(name), &bytes)?;
             }
         }
     }
@@ -1789,7 +1726,7 @@ pub fn restore_application_backup(
         "restored application bundle did not verify"
     );
     let data_root = staging.publish(&destination)?;
-    let external_dependencies = &verified.manifest.scopes[0].external_dependencies;
+    let external_dependencies = &verified.scope().external_dependencies;
     let has_remote_project = external_dependencies.iter().any(|dependency| {
         matches!(
             dependency.project_location(),
@@ -1806,7 +1743,7 @@ pub fn restore_application_backup(
     Ok(ApplicationBackupRestore {
         data_root,
         external_dependencies,
-        memory_files: verified.manifest.scopes[0].memory_files.clone(),
+        memory_files: verified.scope().memory_files.clone(),
     })
 }
 
@@ -2119,6 +2056,19 @@ fn rename_directory_noreplace(_: &Path, _: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::sqlite::{conversation_store, runtime_state_store};
+    use crate::state::transcript::TranscriptStore;
+    use echo_agent::sqlite::SqliteDatabase;
+
+    fn open_backup_test_database(
+        path: impl AsRef<Path>,
+        generation: &str,
+        workspace: &str,
+    ) -> anyhow::Result<SqliteDatabase> {
+        Ok(TranscriptStore::open(path.as_ref(), generation, workspace)?
+            .database()
+            .clone())
+    }
 
     struct ObservedSessionApproval(std::sync::atomic::AtomicUsize);
 
@@ -2206,12 +2156,8 @@ mod tests {
             .model("test-model")
             .conversation_id(conversation)
             .working_dir(project.to_path_buf())
-            .conversation_store(Arc::new(
-                echo_agent::memory::SqliteConversationStore::from_database(database.clone())?,
-            ))
-            .state_store(Arc::new(
-                echo_agent::state::SqliteRuntimeStateStore::from_database(database.clone())?,
-            ))
+            .conversation_store(conversation_store(database.clone())?)
+            .state_store(runtime_state_store(database.clone())?)
             .permission_service(permissions.clone())
             .tool(Box::new(
                 echo_agent::tools::shell::ShellTool::new()
@@ -2284,11 +2230,7 @@ mod tests {
     async fn shell_approval_and_denial_history_distinguish_copied_and_restored_owners()
     -> anyhow::Result<()> {
         use echo_agent::human_loop::service::PermissionService;
-        use echo_agent::memory::{
-            ConversationStore, EnsureConversationProjectionRequest, NewConversation,
-            SqliteConversationStore,
-        };
-        use echo_agent::sqlite::SqliteDatabase;
+        use echo_agent::memory::{EnsureConversationProjectionRequest, NewConversation};
         use echo_agent::tools::permission::PermissionMode;
         use std::sync::atomic::Ordering;
 
@@ -2297,13 +2239,10 @@ mod tests {
         fs::create_dir(&project)?;
         let generation = "backup-test-generation";
         let workspace = "workspace-test";
-        let original = SqliteDatabase::open_workspace_core(
-            temp.path().join("original.sqlite"),
-            generation,
-            workspace,
-        )?;
+        let original =
+            open_backup_test_database(temp.path().join("original.sqlite"), generation, workspace)?;
         crate::state::sqlite::ensure_workspace_schema(&original)?;
-        let authority = SqliteConversationStore::from_database(original.clone())?
+        let authority = conversation_store(original.clone())?
             .ensure_projection_epoch(EnsureConversationProjectionRequest {
                 conversation: NewConversation {
                     conversation_id: "copy-conversation".into(),
@@ -2346,17 +2285,14 @@ mod tests {
         fs::copy(&snapshot.path, &direct_copy_path)?;
         let restored_root = temp.path().join("restored");
         restore_application_backup(&package_root, &restored_root)?;
-        let copy = SqliteDatabase::open_workspace_core(direct_copy_path, generation, workspace)?;
-        let restored = SqliteDatabase::open_workspace_core(
-            restored_root.join("state.sqlite"),
-            generation,
-            workspace,
-        )?;
+        let copy = open_backup_test_database(direct_copy_path, generation, workspace)?;
+        let restored =
+            open_backup_test_database(restored_root.join("state.sqlite"), generation, workspace)?;
         for database in [&copy, &restored] {
             ensure!(!database.same_owner(&original));
             ensure!(database.database_id() == original.database_id());
             ensure!(database.product_data_generation() == original.product_data_generation());
-            let loaded = SqliteConversationStore::from_database(database.clone())?
+            let loaded = conversation_store(database.clone())?
                 .get_projection_authority("copy-conversation")
                 .await?;
             ensure!(loaded.as_ref() == Some(&authority));
@@ -2418,7 +2354,7 @@ mod tests {
     fn package(root: &Path) -> anyhow::Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
         let database_path = root.join("state.sqlite");
         let source = tempfile::tempdir_in(root.parent().context("package fixture parent")?)?;
-        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+        let database = open_backup_test_database(
             source.path().join("state.sqlite"),
             "backup-test-generation",
             "workspace-test",
@@ -2446,7 +2382,7 @@ mod tests {
         let tool_output_stored = root.join(&tool_output_relative);
         fs::create_dir_all(tool_output_stored.parent().context("tool output parent")?)?;
         fs::write(&tool_output_stored, b"packaged tool output")?;
-        let receipt = echo_agent::sqlite::SqliteBackupReceipt::inspect(&database_path)?;
+        let receipt = inspect_application_snapshot(&database_path)?;
         let (db_bytes, db_sha256) = digest_file(&database_path)?;
         let (bytes, sha256) = digest_file(&stored)?;
         let (user_input_bytes, user_input_sha256) = digest_file(&user_input_stored)?;
@@ -2658,6 +2594,248 @@ mod tests {
     }
 
     #[test]
+    fn old_database_format_is_rejected_without_changing_the_source_package() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bundle = temp.path().join("package");
+        fs::create_dir(&bundle)?;
+        let (original, managed_file, _, _) = package(&bundle)?;
+        let manifest_path = bundle.join(MANIFEST_PATH);
+        let mut manifest: ApplicationBackupManifest =
+            serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        let old = SqliteDatabase::open_workspace_core(
+            temp.path().join("old.sqlite"),
+            "backup-test-generation",
+            "workspace-test",
+        )?;
+        let snapshot = bundle.join("state.sqlite");
+        fs::remove_file(&snapshot)?;
+        let receipt = old.backup_to(&snapshot)?;
+        let snapshot_before = digest_file(&snapshot)?;
+        let file_before = digest_file(&managed_file)?;
+        let database = &mut manifest.scopes[0].database;
+        database.database_id = receipt.database_id;
+        database.format_version = receipt.format_version;
+        database.bytes = snapshot_before.0;
+        database.sha256.clone_from(&snapshot_before.1);
+        assert_ne!(database.format_version, FORMAT_VERSION);
+        assert!(!original.exists());
+        let error = inspect_application_snapshot(&snapshot)
+            .expect_err("standalone inspection accepted an earlier database format");
+        assert!(format!("{error:#}").contains("format version"));
+
+        for version in [receipt.format_version, FORMAT_VERSION] {
+            manifest.scopes[0].database.format_version = version;
+            let manifest_before = serde_json::to_vec(&manifest)?;
+            fs::write(&manifest_path, &manifest_before)?;
+            let destination = temp.path().join("restored");
+            let error = restore_application_backup(&bundle, &destination)
+                .expect_err("restore accepted an earlier database format");
+            assert!(format!("{error:#}").contains("format"));
+            assert!(!destination.exists());
+            assert_eq!(fs::read(&manifest_path)?, manifest_before);
+            assert_eq!(digest_file(&snapshot)?, snapshot_before);
+            assert_eq!(digest_file(&managed_file)?, file_before);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compact_transcript_requires_its_managed_output_in_the_restore_package()
+    -> anyhow::Result<()> {
+        compact_package_requires_its_managed_output(false).await
+    }
+
+    #[tokio::test]
+    async fn compact_checkpoint_requires_its_managed_output_in_the_restore_package()
+    -> anyhow::Result<()> {
+        compact_package_requires_its_managed_output(true).await
+    }
+
+    fn linked_tool_output(
+        reference: &ToolOutputArtifactRef,
+        preview: String,
+    ) -> anyhow::Result<echo_agent::llm::types::Message> {
+        use echo_agent::llm::types::{ContentPart, LinkedResource, Message, MessageContent};
+
+        let bytes = reference.artifact_bytes;
+        let sha256 = &reference.sha256;
+        let mut message = Message::tool_result("call".into(), "shell".into(), preview.clone());
+        message.content = MessageContent::Parts(vec![
+            ContentPart::Text { text: preview },
+            ContentPart::ResourceLink {
+                resource: Box::new(LinkedResource {
+                    annotations: None,
+                    description: None,
+                    mime_type: None,
+                    name: "shell output".into(),
+                    size: Some(i64::try_from(bytes)?),
+                    title: None,
+                    uri: format!("echo-tool-output:sha256:{sha256}"),
+                    meta: Some(serde_json::json!({"echo_tool_output_artifact": {
+                        "version": 1, "call_id": "call", "tool_name": "shell",
+                        "reference": reference, "text_reference": null
+                    }})),
+                }),
+            },
+        ]);
+        Ok(message)
+    }
+
+    async fn save_checkpoint_output(
+        store: &TranscriptStore,
+        message: echo_agent::llm::types::Message,
+    ) -> anyhow::Result<()> {
+        use crate::state::{CheckpointOutcome, CheckpointWrite};
+        use echo_agent::{
+            llm::types::{FunctionCall, Message, ToolCall},
+            state::AgentCheckpoint,
+        };
+        let mut checkpoint = AgentCheckpoint::new("runtime");
+        checkpoint.payload.messages = vec![
+            Message::assistant_with_tools(vec![ToolCall {
+                provider_source: None,
+                id: "call".into(),
+                call_type: "function".into(),
+                function: FunctionCall {
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+            message,
+        ];
+        let outcome = store
+            .runtime_store()?
+            .compare_and_save(
+                None,
+                CheckpointWrite {
+                    conversation_id: "chat".into(),
+                    epoch: 1,
+                    expected_revision: 0,
+                    operation_id: "save".into(),
+                    checkpoint,
+                    transcript_keys: vec![None, None],
+                },
+            )
+            .await?;
+        assert_eq!(outcome, CheckpointOutcome::Updated(1));
+        Ok(())
+    }
+
+    async fn compact_package_requires_its_managed_output(
+        checkpoint_only: bool,
+    ) -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let bundle = temp.path().join("bundle");
+        fs::create_dir(&source)?;
+        fs::create_dir(&bundle)?;
+        let store = TranscriptStore::open(&source.join("state.sqlite"), "generation", "scope")?;
+        let database = store.database();
+        crate::tasks::task_runtime::business_tables::ensure_task_runtime_schema(database)?;
+        crate::chat_event_log::ensure_chat_event_schema(database)?;
+        crate::tool_execution::ensure_tool_execution_schema(database)?;
+        store.create_conversation("chat", 1)?;
+
+        let body = b"original command output";
+        let original_path = source.join("artifacts/output.txt");
+        fs::create_dir(original_path.parent().context("fixture artifact parent")?)?;
+        fs::write(&original_path, body)?;
+        let bytes = u64::try_from(body.len())?;
+        let sha256 = hex::encode(Sha256::digest(body));
+        let reference = ToolOutputArtifactRef {
+            path: original_path.clone(),
+            artifact_bytes: bytes,
+            payload_bytes: bytes,
+            sha256: sha256.clone(),
+            retention: "conversation_or_30d".into(),
+        };
+        let message = linked_tool_output(&reference, "captured preview".repeat(5_000))?;
+        if checkpoint_only {
+            save_checkpoint_output(&store, message).await?;
+        } else {
+            store.append("chat", 1, "message", message)?;
+        }
+        let database_path = bundle.join("state.sqlite");
+        let receipt = database.backup_to(&database_path)?;
+        let (database_bytes, database_sha) = digest_file(&database_path)?;
+        drop(store);
+        fs::rename(&source, temp.path().join("offline-source"))?;
+        assert!(!original_path.exists());
+
+        let mut manifest = ApplicationBackupManifest {
+            schema_version: LEGACY_SCHEMA_VERSION,
+            scopes: vec![ApplicationBackupScope {
+                scope_id: "scope".into(),
+                database: BackupDatabase {
+                    relative_path: PathBuf::from("state.sqlite"),
+                    database_id: receipt.database_id,
+                    database_kind: receipt.database_kind,
+                    workspace_id: receipt.workspace_id,
+                    product_data_generation: receipt.product_data_generation,
+                    format_version: receipt.format_version,
+                    bytes: database_bytes,
+                    sha256: database_sha.clone(),
+                },
+                managed_files: Vec::new(),
+                external_dependencies: Vec::new(),
+                memory_files: None,
+            }],
+        };
+        let manifest_path = bundle.join(MANIFEST_PATH);
+        fs::create_dir_all(manifest_path.parent().context("fixture manifest parent")?)?;
+        fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        let destination = temp.path().join("restored");
+        let error = restore_application_backup(&bundle, &destination)
+            .expect_err("compact snapshot still refers to omitted tool output");
+        assert!(format!("{error:#}").contains("managed file is missing from the backup"));
+        assert!(!destination.exists());
+
+        let relative_path = PathBuf::from("application-backup/files")
+            .join(safe_component("scope"))
+            .join("tool-output/output.txt");
+        let packaged = bundle.join(&relative_path);
+        fs::create_dir_all(packaged.parent().context("fixture package file parent")?)?;
+        fs::write(&packaged, body)?;
+        manifest.scopes[0].managed_files.push(ManagedFile {
+            kind: ManagedFileKind::ToolOutput,
+            original_path: original_path.clone(),
+            relative_path,
+            bytes,
+            sha256: sha256.clone(),
+        });
+        fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        restore_application_backup(&bundle, &destination)?;
+        let restored_store =
+            TranscriptStore::open(&destination.join("state.sqlite"), "generation", "scope")?;
+        let mapping = VerifiedApplicationBackup::capture_managed_files(
+            &destination,
+            restored_store.database(),
+        )?
+        .context("restored package lost its managed file mapping")?;
+        let file = mapping
+            .resolve(ManagedFileKind::ToolOutput, &original_path, bytes, &sha256)?
+            .context("managed output did not resolve")?;
+        assert_eq!(fs::read(file.path)?, body);
+        if checkpoint_only {
+            assert!(restored_store.load("chat", 1, "message")?.is_none());
+            let checkpoint = restored_store
+                .runtime_store()?
+                .load(None, "chat", 1, "runtime")
+                .await?
+                .context("restored package lost its inline checkpoint messages")?;
+            assert_eq!(checkpoint.checkpoint.restore_messages()?.len(), 2);
+        } else {
+            assert!(restored_store.load("chat", 1, "message")?.is_some());
+        }
+
+        manifest.scopes[0].database.format_version = echo_agent::sqlite::FORMAT_VERSION;
+        fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        assert!(VerifiedApplicationBackup::open_restored_root(&bundle).is_err());
+        assert_eq!(digest_file(&database_path)?, (database_bytes, database_sha));
+        Ok(())
+    }
+
+    #[test]
     fn backup_rejects_ambiguous_managed_file_aliases() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let bundle = temp.path().join("package");
@@ -2848,7 +3026,7 @@ mod tests {
         use crate::state::business_authority::BusinessRuntimeAuthority;
         use crate::tool_execution::{ToolExecutionOwner, ToolExecutionRepository};
         use echo_agent::agent::ToolInvocation;
-        use echo_agent::memory::{ConversationStore, NewConversation, SqliteConversationStore};
+        use echo_agent::memory::NewConversation;
         use echo_agent::tools::ToolResult;
         use echo_agent::tools::artifact::{
             ToolOutputArtifactConfig, ToolOutputArtifactIdentity, persist_tool_output,
@@ -2856,15 +3034,12 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
-        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
-            root.join("state.sqlite"),
-            "age-cleanup",
-            "workspace-test",
-        )?;
+        let database =
+            open_backup_test_database(root.join("state.sqlite"), "age-cleanup", "workspace-test")?;
         crate::state::sqlite::ensure_workspace_schema(&database)?;
         let artifacts = root.join("artifacts");
         let spills = artifacts.join("user-input");
-        let conversations = SqliteConversationStore::from_database(database.clone())?;
+        let conversations = conversation_store(database.clone())?;
         conversations
             .create_conversation(NewConversation {
                 conversation_id: "conversation".into(),
@@ -2950,6 +3125,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_age_cleanup_keeps_checkpoint_only_output_and_refuses_bad_digest()
+    -> anyhow::Result<()> {
+        use crate::state::business_authority::BusinessRuntimeAuthority;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let store = TranscriptStore::open(&root.join("state.sqlite"), "age-cleanup", "scope")?;
+        let database = store.database();
+        crate::state::sqlite::ensure_workspace_schema(database)?;
+        store.create_conversation("chat", 1)?;
+
+        let artifacts = root.join("artifacts");
+        fs::create_dir(&artifacts)?;
+        let output = artifacts.join("checkpoint-output.txt");
+        let orphan = artifacts.join("orphan.txt");
+        let body = b"checkpoint output";
+        fs::write(&output, body)?;
+        fs::write(&orphan, b"expired orphan")?;
+        let bytes = u64::try_from(body.len())?;
+        let reference = ToolOutputArtifactRef {
+            path: output.clone(),
+            artifact_bytes: bytes,
+            payload_bytes: bytes,
+            sha256: hex::encode(Sha256::digest(body)),
+            retention: "conversation_or_30d".into(),
+        };
+        save_checkpoint_output(&store, linked_tool_output(&reference, "preview".into())?).await?;
+        database.read_blocking(None, |connection| {
+            let transcript_count: i64 = connection
+                .query_row("SELECT COUNT(*) FROM echo_agent_message", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            assert_eq!(transcript_count, 0);
+            Ok(())
+        })?;
+
+        for path in [&output, &orphan] {
+            File::open(path)?
+                .set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))?;
+        }
+        let owner = BusinessRuntimeAuthority::acquire_for_startup(database, "scope")?;
+        assert_eq!(fs::read(&output)?, body);
+        assert!(
+            !orphan.exists(),
+            "cleanup must remove a genuinely expired orphan"
+        );
+        drop(owner);
+
+        fs::write(&orphan, b"expired orphan")?;
+        File::open(&orphan)?
+            .set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))?;
+        database.transaction_blocking(None, |connection| {
+            let changed = connection
+                .execute(
+                    "UPDATE echo_agent_runtime_checkpoint_message SET digest = zeroblob(32)
+                     WHERE runtime_state_id = 'runtime' AND position = 1 AND inline_message IS NOT NULL",
+                    [],
+                )
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })?;
+        let error = cleanup_expired_managed_artifacts(database)
+            .expect_err("cleanup accepted a checkpoint message with an incorrect digest");
+        assert!(
+            format!("{error:#}").contains("checkpoint message digest disagrees with its content"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&output)?, body);
+        assert_eq!(fs::read(&orphan)?, b"expired orphan");
+
+        // Startup keeps the runtime available after skipping failed cleanup.
+        let _owner = BusinessRuntimeAuthority::acquire_for_startup(database, "scope")?;
+        assert_eq!(fs::read(&output)?, body);
+        assert_eq!(fs::read(&orphan)?, b"expired orphan");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn background_command_outputs_survive_cold_cleanup_and_are_required_in_backups()
     -> anyhow::Result<()> {
         use crate::chat_driver::ChatDriverEvent;
@@ -2973,11 +3228,7 @@ mod tests {
         let database_path = source.join("state.sqlite");
         let scope_id = "workspace-test";
         let generation = "backup-test-generation";
-        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
-            &database_path,
-            generation,
-            scope_id,
-        )?;
+        let database = open_backup_test_database(&database_path, generation, scope_id)?;
         crate::state::sqlite::ensure_workspace_schema(&database)?;
         let initial_owner = BusinessRuntimeAuthority::acquire_for_startup(&database, scope_id)?;
         let chat_events = Arc::new(ChatEventLog::from_database(database.clone())?);
@@ -3092,11 +3343,7 @@ mod tests {
             File::open(path)?
                 .set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))?;
         }
-        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
-            &database_path,
-            generation,
-            scope_id,
-        )?;
+        let database = open_backup_test_database(&database_path, generation, scope_id)?;
         let _owner = BusinessRuntimeAuthority::acquire_for_startup(&database, scope_id)?;
         assert_eq!(
             (outputs[0].is_file(), outputs[1].is_file(), orphan.exists()),
@@ -3246,11 +3493,8 @@ mod tests {
         let file = scope.managed_files[output_index].clone();
         let source_path = temp.path().join("source.sqlite");
         fs::copy(package_root.join("state.sqlite"), &source_path)?;
-        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
-            source_path,
-            "backup-test-generation",
-            "workspace-test",
-        )?;
+        let database =
+            open_backup_test_database(source_path, "backup-test-generation", "workspace-test")?;
         let repository = ToolExecutionRepository::from_database(database.clone())?;
         let owner = ToolExecutionOwner::Chat {
             message_id: "message-1".into(),
@@ -3305,8 +3549,8 @@ mod tests {
             AttendedMode, DomainProfile, TaskRunStatus, TaskRuntimeStore,
         };
         use echo_agent::llm::types::Message;
-        use echo_agent::memory::{ConversationStore, NewConversation, SqliteConversationStore};
-        use echo_agent::state::{AgentCheckpoint, RuntimeStateStore, SqliteRuntimeStateStore};
+        use echo_agent::memory::NewConversation;
+        use echo_agent::state::AgentCheckpoint;
 
         let temp = tempfile::tempdir()?;
         let package_root = temp.path().join("package");
@@ -3315,7 +3559,7 @@ mod tests {
         let installed_root = temp.path().join("installed");
         restore_application_backup(&package_root, &installed_root)?;
         let manifest_before = fs::read(installed_root.join(MANIFEST_PATH))?;
-        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+        let database = open_backup_test_database(
             installed_root.join("state.sqlite"),
             "backup-test-generation",
             "workspace-test",
@@ -3325,7 +3569,7 @@ mod tests {
             .context("installed manifest mapping missing")?;
         assert!(mapping.matches_database(&database)?);
 
-        let conversations = SqliteConversationStore::from_database(database.clone())?;
+        let conversations = conversation_store(database.clone())?;
         conversations
             .create_conversation(NewConversation {
                 conversation_id: "continued-conversation".into(),
@@ -3341,7 +3585,7 @@ mod tests {
                 &echo_agent::memory::project_messages("continued-conversation", &messages)?,
             )
             .await?;
-        let runtime_state = SqliteRuntimeStateStore::from_database(database.clone())?;
+        let runtime_state = runtime_state_store(database.clone())?;
         let mut checkpoint = AgentCheckpoint::new("continued-conversation");
         checkpoint.payload = AgentCheckpoint::prepare_payload(messages.clone(), None)?;
         runtime_state.save_checkpoint(&checkpoint).await?;
@@ -3377,7 +3621,7 @@ mod tests {
         drop(database);
         drop(mapping);
 
-        let reopened = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+        let reopened = open_backup_test_database(
             installed_root.join("state.sqlite"),
             "backup-test-generation",
             "workspace-test",
@@ -3393,7 +3637,7 @@ mod tests {
             fs::read(attachment.path)?,
             b"application managed attachment"
         );
-        let conversations = SqliteConversationStore::from_database(reopened.clone())?;
+        let conversations = conversation_store(reopened.clone())?;
         assert_eq!(
             conversations
                 .get_messages("continued-conversation")
@@ -3401,7 +3645,7 @@ mod tests {
                 .len(),
             1
         );
-        let runtime_state = SqliteRuntimeStateStore::from_database(reopened.clone())?;
+        let runtime_state = runtime_state_store(reopened.clone())?;
         assert_eq!(
             serde_json::to_value(
                 runtime_state
@@ -3433,7 +3677,7 @@ mod tests {
         let (original, _, user_input_original, _) = package(&package_root)?;
         let installed_root = temp.path().join("installed");
         restore_application_backup(&package_root, &installed_root)?;
-        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+        let database = open_backup_test_database(
             installed_root.join("state.sqlite"),
             "backup-test-generation",
             "workspace-test",
@@ -3497,7 +3741,7 @@ mod tests {
         package(&package_root)?;
         let installed_root = temp.path().join("installed");
         restore_application_backup(&package_root, &installed_root)?;
-        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+        let database = open_backup_test_database(
             installed_root.join("state.sqlite"),
             "backup-test-generation",
             "workspace-test",
@@ -3551,7 +3795,7 @@ mod tests {
         package(&b1)?;
         let r1 = temp.path().join("r1");
         restore_application_backup(&b1, &r1)?;
-        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+        let database = open_backup_test_database(
             r1.join("state.sqlite"),
             "backup-test-generation",
             "workspace-test",
@@ -3717,7 +3961,7 @@ mod tests {
         package(&b1)?;
         let r1 = temp.path().join("r1");
         restore_application_backup(&b1, &r1)?;
-        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+        let database = open_backup_test_database(
             r1.join("state.sqlite"),
             "backup-test-generation",
             "workspace-test",

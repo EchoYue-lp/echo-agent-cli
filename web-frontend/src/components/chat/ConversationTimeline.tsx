@@ -1,6 +1,14 @@
 import { NativeHistoryDetails } from './NativeHistoryDetails';
 import { ResourceHistoryDetails } from './ResourceHistoryDetails';
-import { type ComponentProps, type RefObject, useEffect, useLayoutEffect, useRef } from 'react';
+import {
+  type ComponentProps,
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import {
   conversationTimeline,
   type ConversationTimelineItem,
@@ -65,30 +73,41 @@ function formatHistoryBytes(value: string): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-/**
- * 超预算正文只有后端引用：未读取前绝不显示成"空回复"或已完整。
- * 读取全文必须再走一次真实 IPC，失败保留引用并可重试。
- */
-function NativeHistoryNotice({
-  message,
-  expanded = false,
-}: {
-  message: ChatMessage;
-  expanded?: boolean;
-}) {
-  const native = message.nativeHistory;
-  const deferred = message.deferredHistoryFields;
-  const hasDetails = Boolean(
+function hasDeferredHistoryDetails(message: ChatMessage) {
+  return Boolean(
     message.transcriptTools?.some(
       (tool) => tool.requestedArgumentsRef && tool.requestedArguments === undefined
     ) ||
-    Object.keys(deferred ?? {}).length ||
-    native?.parts.some(
+    Object.keys(message.deferredHistoryFields ?? {}).length ||
+    message.nativeHistory?.parts.some(
       (part) => part && typeof part === 'object' && 'reasoning' in part && part.reasoning
     )
   );
-  if (!native && !hasDetails) return null;
-  const pending = native && native.state !== 'loaded';
+}
+
+function hasHistoryDetails(message: ChatMessage) {
+  const native = message.nativeHistory;
+  return Boolean(
+    native?.info.metadata_extensions ||
+    native?.metadataView ||
+    native?.resources?.length ||
+    native?.activities?.length ||
+    (message.metadataLoadState !== 'loaded' && hasDeferredHistoryDetails(message))
+  );
+}
+
+/** Deferred history retains its original references until the user opens the details. */
+function NativeHistoryNotice({
+  message,
+  showPaging = true,
+}: {
+  message: ChatMessage;
+  showPaging?: boolean;
+}) {
+  const native = message.nativeHistory;
+  const hasDetails = hasDeferredHistoryDetails(message);
+  const pending = showPaging && native && native.state !== 'loaded';
+  if (!pending && !hasHistoryDetails(message)) return null;
   return (
     <div role="status" className="space-y-1 py-1 text-xs text-[var(--text-tertiary)]">
       {pending && (
@@ -126,9 +145,7 @@ function NativeHistoryNotice({
               : message.dialogueHistory && native.state === 'unloaded'
                 ? message.role === 'user'
                   ? '读取原输入与附件'
-                  : expanded
-                    ? '继续读取执行过程'
-                    : '执行过程'
+                  : '执行过程'
                 : '读取其余批准正文与活动'}
           </button>
         ))}
@@ -198,6 +215,61 @@ function NativeHistoryNotice({
         </button>
       )}
     </div>
+  );
+}
+
+function HistoryDetailsDisclosure({
+  label,
+  className,
+  children,
+}: {
+  label: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className={className} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer">{label}</summary>
+      {open && children}
+    </details>
+  );
+}
+
+function TurnHistoryControls({ messages }: { messages: readonly ChatMessage[] }) {
+  const loading = messages.some((message) => message.nativeHistory?.state === 'loading');
+  const unread = messages.filter((message) => message.nativeHistory?.state !== 'loaded');
+  const hasFailure = unread.some((message) => message.nativeHistory?.state === 'failed');
+  const details = messages.filter(hasHistoryDetails);
+  return (
+    <>
+      {loading ? (
+        <p role="status" className="py-1 text-xs text-[var(--text-tertiary)]">
+          正在加载执行过程…
+        </p>
+      ) : unread.length > 0 ? (
+        <button
+          type="button"
+          className="py-1 text-xs text-[var(--text-secondary)] hover:underline"
+          onClick={() => {
+            const store = useConversationStore.getState();
+            for (const message of unread) void store.loadNativeHistoryMessage(message.id, false);
+          }}
+        >
+          {hasFailure ? '重试加载执行过程' : '加载更多执行过程'}
+        </button>
+      ) : null}
+      {details.length > 0 && (
+        <HistoryDetailsDisclosure
+          label="执行详情"
+          className="py-1 text-xs text-[var(--text-tertiary)]"
+        >
+          {details.map((message) => (
+            <NativeHistoryNotice key={message.id} message={message} showPaging={false} />
+          ))}
+        </HistoryDetailsDisclosure>
+      )}
+    </>
   );
 }
 
@@ -353,7 +425,7 @@ interface ConversationTimelineProps extends MessageActions {
 
 function turnFinalPresentation(item: Extract<ConversationTimelineItem, { kind: 'turn' }>) {
   const finals = item.messages.filter(
-    (message) => message.finalAnswerConfirmed && message.content.trim()
+    (message) => message.finalAnswerConfirmed && (message.content.trim() || message.contentRef)
   );
   const final = finals.length === 1 ? finals.at(0) : undefined;
   const qualifiedFinal =
@@ -451,14 +523,12 @@ function TurnTimeline({
           ).length
         }
       >
-        {dialogue.map((message) => (
-          <NativeHistoryNotice key={message.id} message={message} expanded />
-        ))}
         <NativeMessageTimeline
           messages={item.messages}
           projection={projection}
           targetScope={targetScope}
         />
+        {dialogue.length > 0 && <TurnHistoryControls messages={dialogue} />}
       </ExecutionProcessGroup>
       {item.messages.some((message) => message.presentationUnavailable) && (
         <p role="status" className="py-1 text-xs text-[var(--text-tertiary)]">
@@ -618,13 +688,27 @@ export function ConversationTimeline({
                       : '轮次关联未恢复'}
                   </div>
                 )}
-                <HistoryContentNotice message={item.message} />
+                <HistoryContentNotice
+                  message={item.message}
+                  showProcess={!item.message.dialogueHistory || item.message.role !== 'user'}
+                />
                 <MessageBubble
                   message={item.message}
                   hideParallel
                   {...actions}
                   onFork={forkReplies?.has(item.message.id) ? actions.onFork : undefined}
                 />
+                {item.message.dialogueHistory &&
+                  item.message.role === 'user' &&
+                  ((item.message.nativeHistory && item.message.nativeHistory.state !== 'loaded') ||
+                    hasHistoryDetails(item.message)) && (
+                    <HistoryDetailsDisclosure
+                      label="消息详情"
+                      className="ml-auto w-fit max-w-full py-1 text-xs text-[var(--text-tertiary)]"
+                    >
+                      <NativeHistoryNotice message={item.message} />
+                    </HistoryDetailsDisclosure>
+                  )}
               </>
             )}
           </div>

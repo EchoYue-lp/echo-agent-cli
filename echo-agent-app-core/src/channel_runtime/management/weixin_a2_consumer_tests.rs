@@ -695,7 +695,7 @@ async fn application(
             .build()?,
     );
     // 与new_for_test已经声明的模型配置相同；真实渠道保存不能把
-    // 夹具pool的模型覆盖为空，配置模型的原Critic仍由factory安装并由Mock transport替换。
+    // 夹具 pool 的模型覆盖为空，正常渠道使用受控模型 transport。
     let mut app_config = crate::config::EkoConfig::default();
     app_config.model.default_model_id = Some("test:test-model".to_string());
     app_config.model_providers.insert(
@@ -798,12 +798,10 @@ impl Boot {
         hold_before_claim: bool,
         local_channel: LocalChannel,
     ) -> anyhow::Result<Self> {
-        // 原 factory 依次执行真实 IntentRouter、回答与默认 Critic；三类请求
-        // 分别供给合法响应，业务回答与验证请求独立计数，保留仅发送一次的断言。
+        // 保留 IntentRouter 与业务回答的独立计数，以及仅发送一次的断言。
         let llm = Arc::new(echo_agent::testing::MockLlmClient::new().with_responses([
             r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
             BUSINESS_REPLY,
-            r#"{"score":9.0,"passed":true,"feedback":"Original durable reply verified","suggestions":[]}"#,
         ]));
         let (lifecycle, state) = application(root, llm.clone()).await?;
         let runtime = state.current_control_runtime().await?;
@@ -1287,9 +1285,9 @@ async fn common_child_scenario(
     }
     let exact_pipeline = routing_calls == expected
         && answer_calls == expected
-        && critique_calls == expected
+        && critique_calls == 0
         && unknown_calls == 0
-        && calls == expected.saturating_mul(3);
+        && calls == expected.saturating_mul(2);
     let (inputs, complete) = boot
         .state
         .storage
@@ -1325,7 +1323,7 @@ async fn common_child_scenario(
     }
     anyhow::ensure!(
         exact_pipeline,
-        "冷恢复总模型调用 {calls}，分类 {routing_calls}，回答 {answer_calls}，验证 {critique_calls}，未知 {unknown_calls}；三类各应为 {expected}且无未知请求"
+        "冷恢复总模型调用 {calls}，分类 {routing_calls}，回答 {answer_calls}，验证 {critique_calls}，未知 {unknown_calls}；分类和回答各应为 {expected}，自动验证与未知请求应为 0"
     );
     let current = inputs
         .iter()
@@ -2157,7 +2155,7 @@ fn observe_managed_reconnect_workspace<'a>(
         refused??;
         anyhow::ensure!(
             global_duplicate.is_none()
-                && llm.call_count() == 6
+                && llm.call_count() == 4
                 && provider.observed.borrow().business_reply_count() == 2,
             "missing B manifest made duplicate provider DATA execute in global scope"
         );
@@ -2552,7 +2550,7 @@ where
             "original recovery blocker disappeared"
         );
         anyhow::ensure!(
-            llm.call_count() == 9 && provider.observed.borrow().business_reply_count() == 3,
+            llm.call_count() == 6 && provider.observed.borrow().business_reply_count() == 3,
             "UNKNOWN blocker caused a model call or automatic reply"
         );
         *observation_step = "abandon-original";
@@ -2724,7 +2722,7 @@ where
             );
         }
         anyhow::ensure!(
-            llm.call_count() == 12,
+            llm.call_count() == 8,
             "reconnect or duplicate replay called the model again"
         );
         Ok(())
@@ -2763,7 +2761,6 @@ async fn managed_reconnect_case() -> anyhow::Result<()> {
     let responses = (0..4).flat_map(|_| [
         r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
         BUSINESS_REPLY,
-        r#"{"score":9.0,"passed":true,"feedback":"Original durable reply verified","suggestions":[]}"#,
     ]);
     let llm = Arc::new(echo_agent::testing::MockLlmClient::new().with_responses(responses));
     let (mut lifecycle, state) = application(temporary.path(), llm.clone()).await?;
@@ -3308,7 +3305,7 @@ async fn original_manager_reconnect_and_exact_abandon_drive_network_inputs_once(
     )
     .await?;
     anyhow::ensure!(
-        receipt.get("model_calls").and_then(Value::as_u64) == Some(12)
+        receipt.get("model_calls").and_then(Value::as_u64) == Some(8)
             && receipt
                 .get("real_http_business_replies")
                 .and_then(Value::as_u64)
@@ -3365,15 +3362,11 @@ async fn managed_long_stop_case() -> anyhow::Result<()> {
         "fixture answer did not cross original UTF-8 chunk boundaries"
     );
     let routing = r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#;
-    let critique =
-        r#"{"score":9.0,"passed":true,"feedback":"Original long reply verified","suggestions":[]}"#;
     let llm = Arc::new(echo_agent::testing::MockLlmClient::new().with_responses([
         routing.to_string(),
         long_reply,
-        critique.to_string(),
         routing.to_string(),
         BUSINESS_REPLY.to_string(),
-        critique.to_string(),
     ]));
     let (mut lifecycle, state) = application(temporary.path(), llm.clone()).await?;
     let mut runtime = ChannelRuntime::from_state(Arc::downgrade(&state));
@@ -3531,7 +3524,7 @@ async fn managed_long_stop_case() -> anyhow::Result<()> {
         anyhow::ensure!(provider.observed.borrow().send_requests == sends_before_stale,
             "late original fence reached HTTP");
         accepted_observations.verify(&[(old_client_id,1),(new_client_id,1)])?;
-        anyhow::ensure!(llm.call_count() == 6, "Stop/reconnect ran another model attempt");
+        anyhow::ensure!(llm.call_count() == 4, "Stop/reconnect ran another model attempt");
         observation_step = "final-stop";
         control_original(&channels, &state, ChannelControlAction::Stop).await?;
         Ok::<_, anyhow::Error>(())
@@ -3600,7 +3593,7 @@ async fn original_manager_stop_during_long_reply_reconnects_without_old_incarnat
     )
     .await?;
     anyhow::ensure!(
-        receipt.get("model_calls").and_then(Value::as_u64) == Some(6)
+        receipt.get("model_calls").and_then(Value::as_u64) == Some(4)
             && receipt
                 .get("long_chunks_planned")
                 .and_then(Value::as_u64)
@@ -3802,7 +3795,6 @@ async fn public_delivery_pressure_case() -> anyhow::Result<()> {
         usage: None,
     });
     let routing = r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#;
-    let critique = r#"{"score":9.0,"passed":true,"feedback":"verified","suggestions":[]}"#;
     let mock = Arc::new(
         MockLlmClient::new()
             .with_response(routing)
@@ -3814,8 +3806,7 @@ async fn public_delivery_pressure_case() -> anyhow::Result<()> {
             )
             .with_stream_script(chunks)
             .with_response("first confirmed answer")
-            .with_response(critique)
-            .with_responses([routing, BUSINESS_REPLY, critique]),
+            .with_responses([routing, BUSINESS_REPLY]),
     );
     let model_gate_cancel = CancellationToken::new();
     let reasoning_yielded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3903,7 +3894,7 @@ async fn public_delivery_pressure_case() -> anyhow::Result<()> {
         persistence.phase("next-settled",json!({"model_calls":mock.call_count(),
             "producer_reasoning":reasoning_yielded.load(Ordering::SeqCst),
             "input_polls":input_polls.load(Ordering::SeqCst)}));
-        anyhow::ensure!(mock.call_count() == 9, "network backlog blocked the next original model execution");
+        anyhow::ensure!(mock.call_count() == 7, "network backlog blocked the next original model execution");
         persistence.phase("reader-enter",json!({}));
         let first = input_projection(&state, "pressure-first").await?;
         let root = first.receipt.turn_id.as_deref().ok_or_else(|| anyhow::anyhow!("missing original root"))?;
@@ -4182,7 +4173,6 @@ fn correctness_model(
         usage: None,
     });
     let routing = r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#;
-    let critique = r#"{"score":9.0,"passed":true,"feedback":"verified","suggestions":[]}"#;
     Ok(Arc::new(
         MockLlmClient::new()
             .with_response(routing)
@@ -4194,8 +4184,7 @@ fn correctness_model(
             )
             .with_stream_script(chunks)
             .with_response("first confirmed answer")
-            .with_response(critique)
-            .with_responses([routing, BUSINESS_REPLY, critique]),
+            .with_responses([routing, BUSINESS_REPLY]),
     ))
 }
 
@@ -4699,7 +4688,7 @@ async fn five_thousand_correctness_case(root: PathBuf, produce: bool) -> anyhow:
             tokio::task::yield_now().await;
         }
         anyhow::ensure!(
-            model.call_count() == if produce { 9 } else { 0 },
+            model.call_count() == if produce { 7 } else { 0 },
             "functional producer or cold recovery model count changed"
         );
         let through = std::env::var("EKO_A2_CORRECTNESS_THROUGH")
@@ -4847,7 +4836,7 @@ async fn five_thousand_native_events_survive_completed_cold_restarts_once() -> a
     eprintln!("A2_CORRECTNESS_ROOT:{}", root.display());
     let produced = correctness_child(&root, true, 0, None).await?;
     anyhow::ensure!(
-        produced["model_calls"] == json!(9),
+        produced["model_calls"] == json!(7),
         "functional first boot model count changed"
     );
     let witness = produced
@@ -4871,7 +4860,7 @@ async fn five_thousand_native_events_survive_completed_cold_restarts_once() -> a
     eprintln!(
         "A2_CORRECTNESS_QUALIFICATION:{}",
         json!({"class":"functional_correctness_only",
-        "reasoning_events":5000,"cold_processes":2,"original_model_calls":9,"performance_qualified":false,
+        "reasoning_events":5000,"cold_processes":2,"original_model_calls":7,"performance_qualified":false,
         "original_mixed_budgets_qualified":false,"source_sha256":hex::encode(sha2::Sha256::digest(
             include_bytes!("weixin_a2_consumer_tests.rs")))})
     );
@@ -4963,14 +4952,11 @@ async fn queued_peer_no_effect_case(explicit_stop: bool) -> anyhow::Result<()> {
     )
     .await?;
     let routing = r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#;
-    let critique = r#"{"score":9.0,"passed":true,"feedback":"verified","suggestions":[]}"#;
     let llm = Arc::new(echo_agent::testing::MockLlmClient::new().with_responses([
         routing,
         BUSINESS_REPLY,
-        critique,
         routing,
         BUSINESS_REPLY,
-        critique,
     ]));
     let (initial, state) = application(temporary.path(), llm.clone()).await?;
     let mut lifecycle = Some(initial);
@@ -5000,7 +4986,7 @@ async fn queued_peer_no_effect_case(explicit_stop: bool) -> anyhow::Result<()> {
                 if replay.events.iter().any(|event|event.root_turn_id==root && matches!(&event.payload,crate::chat_driver::ChatDriverEvent::ChannelDelivery(fact) if matches!(fact.as_ref(),Fact::Started {..}))) {break Ok::<_,anyhow::Error>(input);}
             }tokio::task::yield_now().await;
         }}).await??;
-        let ids=prepared_client_ids(&state,&second).await?;anyhow::ensure!(ids.len()==1 && llm.call_count()==3 && provider.observed.borrow().send_requests==1 && provider.observed.borrow().sends.is_empty(),"queued input did not finish independently before its actual network admission");
+        let ids=prepared_client_ids(&state,&second).await?;anyhow::ensure!(ids.len()==1 && llm.call_count()==2 && provider.observed.borrow().send_requests==1 && provider.observed.borrow().sends.is_empty(),"queued input did not finish independently before its actual network admission");
         let coordinator=channels.coordinators.lock().map_err(|_|anyhow::anyhow!("coordinator unavailable"))?.get("weixin").and_then(|owners|owners.last()).cloned().ok_or_else(||anyhow::anyhow!("original coordinator missing"))?;
         let (_,wake)=coordinator.find_session_wake("weixin",&second.receipt.identity.address.conversation_id).ok_or_else(||anyhow::anyhow!("original wake missing"))?;let cancel=wake.wiring.service_cancel.clone();
         if explicit_stop {let stopping=channels.clone();let stop_state=state.clone();stop_task=Some(tokio::spawn(async move {control_original(&stopping,&stop_state,ChannelControlAction::Stop).await?;Ok::<_,anyhow::Error>(())}));}
@@ -5014,14 +5000,14 @@ async fn queued_peer_no_effect_case(explicit_stop: bool) -> anyhow::Result<()> {
         if explicit_stop {
             anyhow::ensure!(facts.iter().any(|fact|matches!(fact,Fact::Suppressed {..})),"explicit Stop did not withdraw queued body");
             pages.admitted_pages.store(2,Ordering::SeqCst);control_original(&channels,&state,ChannelControlAction::Reconnect).await?;
-            let next=completed_network_input(&state,&provider,"queued-next",1).await?;anyhow::ensure!(ids.is_disjoint(&prepared_client_ids(&state,&next).await?) && llm.call_count()==6,"Stop replayed old business/output identity");
+            let next=completed_network_input(&state,&provider,"queued-next",1).await?;anyhow::ensure!(ids.is_disjoint(&prepared_client_ids(&state,&next).await?) && llm.call_count()==4,"Stop replayed old business/output identity");
             anyhow::ensure!(provider.observed.borrow().sends.iter().all(|request|request.pointer("/msg/client_id").and_then(Value::as_str).is_none_or(|id|!ids.contains(id))),"withdrawn body returned after reconnect");
         } else {
             anyhow::ensure!(!facts.iter().any(|fact|matches!(fact,Fact::Suppressed {..}|Fact::SuppressedBeforeSend {..})),"App shutdown withdrew queued body");
             let (mut owner,reopened)=application(temporary.path(),llm.clone()).await?;let mut runtime=ChannelRuntime::from_state(Arc::downgrade(&reopened));runtime.weixin_fixture_address=Some(provider.address);let restarted=Arc::new(runtime);owner.bind_channel_runtime(restarted.clone());restarted_owner=Some(owner);
             let revision=reopened.config.configuration_snapshot().await.1;reopened.update_channels_config_owned(revision,move|config|{config.weixin.enabled=true;config.weixin.account=Some(account);Ok(())}).await?;control_original(&restarted,&reopened,ChannelControlAction::Start).await?;
             tokio::time::timeout(Duration::from_secs(10),async {loop {if provider.observed.borrow().sends.iter().filter(|request|request.pointer("/msg/client_id").and_then(Value::as_str).is_some_and(|id|ids.contains(id))).count()==1 {break;}tokio::task::yield_now().await;}}).await?;
-            anyhow::ensure!(llm.call_count()==3,"output recovery reran original business");let restored=input_projection(&reopened,"queued-second").await?;anyhow::ensure!(restored.receipt.outcome==Some(ConversationInputOutcome::Completed) && restored.receipt.attempt==Some(1),"recovery changed original business receipt");
+            anyhow::ensure!(llm.call_count()==2,"output recovery reran original business");let restored=input_projection(&reopened,"queued-second").await?;anyhow::ensure!(restored.receipt.outcome==Some(ConversationInputOutcome::Completed) && restored.receipt.attempt==Some(1),"recovery changed original business receipt");
         }
         Ok::<_,anyhow::Error>(())
     }.await;
@@ -5096,7 +5082,7 @@ async fn real_queued_peer_no_effect_survives_app_shutdown_without_business_repla
     )
     .await?;
     anyhow::ensure!(
-        receipt.get("model_calls").and_then(Value::as_u64) == Some(3) && parent.send_requests == 0,
+        receipt.get("model_calls").and_then(Value::as_u64) == Some(2) && parent.send_requests == 0,
         "invalid isolated shutdown proof"
     );
     Ok(())
@@ -5113,7 +5099,7 @@ async fn real_queued_peer_no_effect_is_withdrawn_only_by_explicit_stop() -> anyh
     )
     .await?;
     anyhow::ensure!(
-        receipt.get("model_calls").and_then(Value::as_u64) == Some(6) && parent.send_requests == 0,
+        receipt.get("model_calls").and_then(Value::as_u64) == Some(4) && parent.send_requests == 0,
         "invalid isolated Stop proof"
     );
     Ok(())
@@ -5179,7 +5165,6 @@ fn real_hitl_priority_case(
         )
         .await?;
         let routing = r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#;
-        let critique = r#"{"score":9.0,"passed":true,"feedback":"verified","suggestions":[]}"#;
         let llm = Arc::new(
             echo_agent::testing::MockLlmClient::new()
                 .with_responses([
@@ -5188,7 +5173,6 @@ fn real_hitl_priority_case(
                         "{LONG_REPLY_PREFIX}{}",
                         "original queued progress🙂".repeat(350)
                     ),
-                    critique.to_string(),
                     routing.to_string(),
                 ])
                 .then_tool_call(
@@ -5201,7 +5185,7 @@ fn real_hitl_priority_case(
                     "human_in_loop",
                     r#"{"reasoning":"ORIGINAL_HITL_REQUEST","approval_type":"LLM"}"#,
                 )
-                .with_responses([BUSINESS_REPLY, critique]),
+                .with_response(BUSINESS_REPLY),
         );
         let (mut lifecycle, state) = application(temp.path(), llm.clone()).await?;
         let mut runtime = ChannelRuntime::from_state(Arc::downgrade(&state));
@@ -5423,7 +5407,7 @@ fn real_hitl_priority_case(
                 let completed =
                     completed_network_input(&state, &provider, "hitl-second", 1).await?;
                 anyhow::ensure!(
-                    completed.receipt.attempt == Some(1) && llm.call_count() == 8,
+                    completed.receipt.attempt == Some(1) && llm.call_count() == 6,
                     "HITL response replayed business or changed original attempt"
                 );
                 let actual_count = provider

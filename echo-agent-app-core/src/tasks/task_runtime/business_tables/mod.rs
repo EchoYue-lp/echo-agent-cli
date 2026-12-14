@@ -11,7 +11,7 @@ mod store;
 pub(crate) use store::RunOwnerHeader;
 #[cfg(any(feature = "channels", test))]
 pub(crate) use store::load_run_owner_header;
-pub(crate) use store::load_run_state_in_connection;
+pub(crate) use store::{load_run_state_in_connection, terminal_runs_with_unsettled_owners};
 #[cfg(test)]
 pub(crate) use store::validate_restore_record;
 pub(crate) use store::validate_restore_run;
@@ -69,9 +69,6 @@ CREATE TABLE IF NOT EXISTS echo_agent_work_todo (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (conversation_id, todo_id)
 );
-CREATE INDEX IF NOT EXISTS idx_work_todo_page
-    ON echo_agent_work_todo(conversation_id, todo_id);
-
 CREATE TABLE IF NOT EXISTS echo_agent_task_operation_receipt (
     run_id TEXT NOT NULL REFERENCES echo_agent_task_run(run_id) ON DELETE CASCADE,
     operation_id TEXT NOT NULL,

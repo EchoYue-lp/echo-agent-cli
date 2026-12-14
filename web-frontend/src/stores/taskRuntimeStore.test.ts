@@ -712,7 +712,6 @@ describe('taskRuntimeStore conversation loading', () => {
   it('hydrates token and time budgets from the canonical continuation snapshot', async () => {
     const continuation = {
       enabled: true,
-      auto_resume_after_restart: false,
       token_budget: 100_000,
       time_budget_seconds: 7_200,
       tokens_used: 12_000,

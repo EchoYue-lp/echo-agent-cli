@@ -67,12 +67,13 @@ export function HitlDialog(props: HitlDialogProps) {
   const readOnly = current?.items.find(
     (item) => item.status === 'unknown' || (item.status === 'pending' && !item.gui_eligible)
   );
+  const hasRequest = Boolean(request || unloaded || readOnly);
   return (
     <>
       {request && (
         <HitlRequestDialog key={JSON.stringify(request.identity)} {...props} request={request} />
       )}
-      {current?.reading && <p role="status">正在确认待处理请求…</p>}
+      {hasRequest && current?.reading && <p role="status">正在确认待处理请求…</p>}
       {current?.error && (
         <p role="alert">
           当前请求暂未确认，回复已暂停。{current.error}
@@ -112,13 +113,13 @@ export function HitlDialog(props: HitlDialogProps) {
             : '请求仍在等待，当前界面没有可用的回复入口。'}
         </p>
       )}
-      {current?.hasMore && (
+      {hasRequest && current?.hasMore && (
         <button
           type="button"
           disabled={current.reading}
           onClick={() => void props.onMoreRequests?.()}
         >
-          继续查看待处理请求
+          更多请求
         </button>
       )}
     </>

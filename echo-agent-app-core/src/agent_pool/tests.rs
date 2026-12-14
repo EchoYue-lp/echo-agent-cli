@@ -51,19 +51,8 @@ mod tests {
                 lease
                     .agent()
                     .write(|agent| {
-                        let original_owned_critic =
-                            agent.critic_owner() == Some(crate::infra::EKO_MODEL_CRITIC_OWNER);
+                        assert!(agent.critic_owner().is_none());
                         agent.set_llm_client(case.client.clone());
-                        // 缓存实例保有上一轮 Critic：沿既有 owned API 同步它的 Mock transport，真实 verifier/阈值不变。
-                        if original_owned_critic {
-                            agent.set_owned_critic(
-                                crate::infra::EKO_MODEL_CRITIC_OWNER,
-                                Arc::new(
-                                    echo_agent::agent::critic::LlmCritic::new(case.client.clone())
-                                        .with_pass_threshold(7.0),
-                                ),
-                            );
-                        }
                     })
                     .await;
                 let target: Arc<dyn echo_agent::agent::Agent> =

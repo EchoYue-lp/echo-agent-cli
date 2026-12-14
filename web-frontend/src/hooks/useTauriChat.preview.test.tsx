@@ -100,6 +100,65 @@ async function pendingDispatch() {
 }
 
 describe('real preview listener ownership', () => {
+  it('replays durable events before resuming the live draft and applies packets received during recovery', async () => {
+    const recovery = deferred<unknown>();
+    transport.invoke.mockImplementation(async (command) => {
+      if (command === 'get_active_chat_turn')
+        return {
+          workspace_id: 'global',
+          conversation_id: 'preview-conversation',
+          surface: 'gui',
+          root_turn_id: 'preview-message',
+          active_turn_id: 'preview-turn',
+          cancellation_requested: false,
+        };
+      if (command === 'replay_chat_events')
+        return {
+          events: [],
+          retained_earliest_cursor: null,
+          returned_earliest_cursor: null,
+          latest_cursor: 0,
+          truncated: false,
+        };
+      if (command === 'get_active_chat_preview') return recovery.promise;
+      if (command === 'list_queued_chat_inputs') return { queue_revision: 0, items: [] };
+      return null;
+    });
+    renderHook(() => useTauriChat());
+    await waitFor(() =>
+      expect(transport.invoke).toHaveBeenCalledWith('get_active_chat_preview', {
+        workspaceId: 'global',
+        workspaceGeneration: 'global',
+        conversationId: 'preview-conversation',
+        rootTurnId: 'preview-message',
+        activeTurnId: 'preview-turn',
+      })
+    );
+    const calls = transport.invoke.mock.calls.map(([command]) => command);
+    expect(calls.indexOf('replay_chat_events')).toBeLessThan(calls.indexOf('get_active_chat_preview'));
+    act(() =>
+      transport.listeners.get('chat://preview')?.({
+        payload: previewEvent({
+          kind: 'text',
+          request: previewRequest,
+          source_request_id: 'provider',
+          block_id: 'body',
+          piece_index: '2',
+          delta: '续片',
+        }),
+      })
+    );
+    const chat = useChatStore.getState();
+    await act(async () => {
+      recovery.resolve({
+        begin: previewEvent({ kind: 'begin', request: previewRequest }),
+        blocks: [{ source_request_id: 'provider', block_id: 'body', last_piece: '1', text: '前缀🙂' }],
+      });
+    });
+    expect(useChatPreviewStore.getState().blocks[0]?.text).toBe('前缀🙂续片');
+    expect(useChatStore.getState().messages).toBe(chat.messages);
+  });
+
   it('accepts owned preview while the canonical dispatch receipt is paused without granting Ready or persisting text', async () => {
     const pending = await pendingDispatch();
     pending.emit(pending.envelope({ kind: 'begin', request: previewRequest }));

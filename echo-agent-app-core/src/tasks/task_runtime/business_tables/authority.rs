@@ -199,8 +199,10 @@ impl SqliteRunAuthority {
                 self.run_id, deletion.operation_id
             )));
         }
-        // 原操作回执先于重新求值domain输入，避免回应丢失后重做创建/效果。
-        if let Some(receipt) = rows::find_original_receipt(
+        let durable_receipt = !(matches!(command.operation_kind.as_str(), "append_event" | "append_events")
+            && matches!(command.events.as_slice(), [event] if event.is_plain_run_update()));
+        // 有重试合同的事务先读原回执，避免响应丢失后重做创建或效果发布。
+        if durable_receipt && let Some(receipt) = rows::find_original_receipt(
             &self.database,
             &self.scope_id,
             &self.run_id,
@@ -318,43 +320,6 @@ impl SqliteRunAuthority {
                     );
                 }
             }
-            match projected.event_type {
-                RuntimeEventKind::GoalRequirementRecorded => {
-                    let value = projected.payload.get("requirement").ok_or_else(|| {
-                        ShadowError::Decode(
-                            "Goal requirement event has no typed requirement".into(),
-                        )
-                    })?;
-                    let requirement: super::super::types::GoalRequirement =
-                        serde_json::from_value(value.clone())
-                            .map_err(|error| ShadowError::Decode(error.to_string()))?;
-                    records.push(TaskRuntimePendingRecord {
-                        kind: super::state::TaskRecordKind::GoalRequirement,
-                        record_id: requirement.requirement_id.clone(),
-                        status: None,
-                        position: sequence,
-                        payload: serde_json::to_value(requirement)
-                            .map_err(|error| ShadowError::Encode(error.to_string()))?,
-                    });
-                }
-                RuntimeEventKind::GoalEvidenceRecorded => {
-                    let value = projected.payload.get("evidence").ok_or_else(|| {
-                        ShadowError::Decode("Goal evidence event has no typed evidence".into())
-                    })?;
-                    let evidence: super::super::types::RequirementEvidence =
-                        serde_json::from_value(value.clone())
-                            .map_err(|error| ShadowError::Decode(error.to_string()))?;
-                    records.push(TaskRuntimePendingRecord {
-                        kind: super::state::TaskRecordKind::GoalEvidence,
-                        record_id: evidence.evidence_id.clone(),
-                        status: None,
-                        position: sequence,
-                        payload: serde_json::to_value(evidence)
-                            .map_err(|error| ShadowError::Encode(error.to_string()))?,
-                    });
-                }
-                _ => {}
-            }
             applied_events.push(projected);
         }
         next.revision = next_revision;
@@ -378,6 +343,7 @@ impl SqliteRunAuthority {
             operation_id: &command.operation_id,
             operation_kind: &command.operation_kind,
             request_digest: command.request_digest.as_bytes(),
+            durable_receipt,
             expected_revision: current.revision,
             next: &next,
             records: &records,
@@ -432,6 +398,7 @@ impl SqliteRunAuthority {
             operation_id: &operation_id,
             operation_kind: &operation_kind,
             request_digest: digest.as_bytes(),
+            durable_receipt: true,
             expected_revision: current.revision,
             next: &next,
             records: &[],

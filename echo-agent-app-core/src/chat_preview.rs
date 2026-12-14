@@ -67,6 +67,20 @@ pub struct ChatPreviewEnvelope {
     pub preview: AssistantPreviewEvent,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ChatPreviewSnapshot {
+    pub begin: ChatPreviewEnvelope,
+    pub blocks: Vec<ChatPreviewBlockSnapshot>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChatPreviewBlockSnapshot {
+    pub source_request_id: String,
+    pub block_id: String,
+    pub last_piece: String,
+    pub text: String,
+}
+
 /// A bounded, nonblocking surface send. `false` retires only this preview;
 /// adapters must not wait for a renderer or perform persistence in this call.
 pub type ChatPreviewEmitter = Arc<dyn Fn(&ChatPreviewEnvelope) -> bool + Send + Sync + 'static>;
@@ -108,6 +122,8 @@ struct ObservationState {
 struct BlockState {
     last_piece: Option<u64>,
     retired: bool,
+    text: String,
+    order: usize,
 }
 
 impl ChatPreviewHub {
@@ -156,6 +172,58 @@ impl ChatPreviewHub {
         }
     }
 
+    pub(crate) fn snapshot(
+        &self,
+        workspace_generation: &str,
+        root_turn_id: &str,
+        active_turn_id: &str,
+    ) -> Option<ChatPreviewSnapshot> {
+        if self.scope.workspace_generation != workspace_generation {
+            return None;
+        }
+        let hub = self.state.lock().ok()?;
+        let observation = hub.active.as_ref()?;
+        if observation.closed.load(Ordering::Acquire)
+            || observation.identity.turn_id.as_str() != active_turn_id
+            || observation
+                .identity
+                .message_id
+                .as_ref()
+                .map(|id| id.as_str())
+                != Some(root_turn_id)
+        {
+            return None;
+        }
+        let state = observation.state.lock().ok()?;
+        let request = state.current.clone()?;
+        let mut blocks: Vec<_> = state
+            .blocks
+            .iter()
+            .filter_map(|((source_request_id, block_id), block)| {
+                if block.retired {
+                    return None;
+                }
+                Some((
+                    block.order,
+                    ChatPreviewBlockSnapshot {
+                        source_request_id: source_request_id.clone(),
+                        block_id: block_id.clone(),
+                        last_piece: block.last_piece?.to_string(),
+                        text: block.text.clone(),
+                    },
+                ))
+            })
+            .collect();
+        if observation.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        blocks.sort_unstable_by_key(|(order, _)| *order);
+        Some(ChatPreviewSnapshot {
+            begin: observation.envelope(AssistantPreviewEvent::Begin { request }),
+            blocks: blocks.into_iter().map(|(_, block)| block).collect(),
+        })
+    }
+
     pub fn close(&self, reason: AssistantPreviewResetReason) {
         let active = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -175,8 +243,8 @@ impl Drop for ChatPreviewHub {
 }
 
 impl Observation {
-    fn emit(&self, preview: AssistantPreviewEvent) -> bool {
-        let envelope = ChatPreviewEnvelope {
+    fn envelope(&self, preview: AssistantPreviewEvent) -> ChatPreviewEnvelope {
+        ChatPreviewEnvelope {
             schema_version: 1,
             observation_id: self.observation_id.clone(),
             workspace_id: self.scope.workspace_id.clone(),
@@ -185,7 +253,11 @@ impl Observation {
             conversation_id: self.scope.conversation_id.clone(),
             identity: self.identity.clone(),
             preview,
-        };
+        }
+    }
+
+    fn emit(&self, preview: AssistantPreviewEvent) -> bool {
+        let envelope = self.envelope(preview);
         // A rendering adapter must not unwind the original execution owner.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.emitter)(&envelope)))
             .unwrap_or(false)
@@ -204,9 +276,9 @@ impl Observation {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        // A contended/closed display drops only preview; no producer waits on
-        // another rendering callback and no canonical SinkControl is emitted.
-        let Ok(mut state) = self.state.try_lock() else {
+        // The snapshot reader holds this lock only to copy bounded memory.
+        // No rendering callback or I/O runs with the lock held.
+        let Ok(mut state) = self.state.lock() else {
             self.close(AssistantPreviewResetReason::ConsumerClosed);
             return;
         };
@@ -257,7 +329,7 @@ impl Observation {
                             self.close(AssistantPreviewResetReason::Failed);
                             return;
                         }
-                        let Ok(mut state) = self.state.try_lock() else {
+                        let Ok(mut state) = self.state.lock() else {
                             self.close(AssistantPreviewResetReason::ConsumerClosed);
                             return;
                         };
@@ -315,7 +387,7 @@ impl ObservationState {
                     });
                 }
                 for block in self.blocks.values_mut() {
-                    block.retired = true;
+                    block.retire();
                 }
                 self.highwater = Some(request.clone());
                 self.request_bytes = 0;
@@ -353,7 +425,13 @@ impl ObservationState {
                 if delta.len() > MAX_PACKET_BYTES {
                     return Err(AssistantPreviewResetReason::OverBudget);
                 }
-                self.blocks.entry(key).or_default().last_piece = Some(*piece_index);
+                let order = self.blocks.len();
+                let block = self.blocks.entry(key).or_insert_with(|| BlockState {
+                    order,
+                    ..Default::default()
+                });
+                block.last_piece = Some(*piece_index);
+                block.text.push_str(delta);
                 self.request_bytes = bytes;
                 Ok(vec![event])
             }
@@ -375,7 +453,7 @@ impl ObservationState {
                     self.highwater = Some(request.clone());
                     self.current = None;
                     for block in self.blocks.values_mut() {
-                        block.retired = true;
+                        block.retire();
                     }
                 }
                 Ok(vec![event])
@@ -390,8 +468,15 @@ impl ObservationState {
         if !self.blocks.contains_key(&key) && self.blocks.len() >= MAX_BLOCKS {
             return Err(AssistantPreviewResetReason::OverBudget);
         }
-        self.blocks.entry(key).or_default().retired = true;
+        self.blocks.entry(key).or_default().retire();
         Ok(())
+    }
+}
+
+impl BlockState {
+    fn retire(&mut self) {
+        self.retired = true;
+        self.text = String::new();
     }
 }
 
@@ -617,6 +702,57 @@ mod tests {
         });
         sink(text(3, "third", 0, "after observation reset"));
         assert_eq!(captured.lock().unwrap().len(), count);
+        Ok(())
+    }
+
+    #[test]
+    fn active_foreground_owner_recovers_only_unreplaced_preview() -> anyhow::Result<()> {
+        use crate::foreground_turn::{ForegroundTurnControl, ForegroundTurnSurface};
+
+        let (hub, _) = fixture();
+        let hub = Arc::new(hub);
+        let identity =
+            EventIdentity::for_chat(Some(scope().conversation_id), "root", "root", None)?;
+        let control = ForegroundTurnControl::default();
+        let lease = control.begin_scoped(
+            scope().workspace_id,
+            ForegroundTurnSurface::Gui,
+            scope().conversation_id,
+            "root",
+        )?;
+        lease.bind_preview(hub.clone());
+        let sink = hub
+            .preview_sink(&identity)
+            .ok_or_else(|| anyhow::anyhow!("missing preview"))?;
+        sink(AssistantPreviewEvent::Begin {
+            request: request(1),
+        });
+        sink(text(1, "body", 0, "前缀"));
+        sink(text(1, "body", 1, "🙂"));
+        sink(text(1, "retired", 0, "已替换"));
+        hub.observe_canonical(&canonical(&identity, "native-request", "retired")?);
+        let read = |generation: &str, root: &str| {
+            control.preview_snapshot(
+                &scope().workspace_id,
+                generation,
+                &scope().conversation_id,
+                root,
+                "root",
+            )
+        };
+        assert!(read("other-generation", "root").is_none());
+        assert!(read(&scope().workspace_generation, "other-root").is_none());
+        let snapshot = read(&scope().workspace_generation, "root")
+            .ok_or_else(|| anyhow::anyhow!("missing snapshot"))?;
+        assert_eq!(snapshot.blocks.len(), 1);
+        let block = snapshot
+            .blocks
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("missing block"))?;
+        assert_eq!(block.text, "前缀🙂");
+        assert_eq!(block.last_piece, "1");
+        lease.cancellation_token().cancel();
+        assert!(read(&scope().workspace_generation, "root").is_none());
         Ok(())
     }
 

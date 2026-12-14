@@ -3116,26 +3116,14 @@ pub(crate) mod workspace_transition_tests {
                 .with_responses([
                     r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
                     "active turn draft", "active turn after steer",
-                    r#"{"score":9.0,"passed":true,"feedback":"Original live reply verified","suggestions":[]}"#,
                 ]),
             entered: tokio::sync::Notify::new(),
             release: CancellationToken::new(),
         });
         active_agent
             .write(|agent| {
-                assert_eq!(
-                    agent.critic_owner(),
-                    Some(crate::infra::EKO_MODEL_CRITIC_OWNER)
-                );
+                assert!(agent.critic_owner().is_none());
                 agent.set_llm_client(active_model.clone());
-                // This fixture replaces the original transport while retaining the actual owned verifier.
-                agent.set_owned_critic(
-                    crate::infra::EKO_MODEL_CRITIC_OWNER,
-                    Arc::new(
-                        echo_agent::agent::critic::LlmCritic::new(active_model.clone())
-                            .with_pass_threshold(7.0),
-                    ),
-                );
                 crate::runtime::configure_intent_router(agent);
             })
             .await;
@@ -3255,7 +3243,7 @@ pub(crate) mod workspace_transition_tests {
             "AGENT_DELIVERY_ORIGINAL_LIVE_REQUESTS:{}",
             serde_json::json!({"calls":active_calls.len(),"formats":active_model.inner.all_response_formats(),"tool_counts":active_model.inner.all_tool_counts(),"remaining":active_model.inner.remaining()})
         );
-        assert_eq!(active_calls.len(), 4);
+        assert_eq!(active_calls.len(), 3);
         assert_eq!(active_model.inner.remaining(), 0);
         assert!(
             active_calls
@@ -3277,8 +3265,7 @@ pub(crate) mod workspace_transition_tests {
                 })),
             "the next original model request must consume the live mailbox payload"
         );
-        assert!(matches!(active_model.inner.all_response_formats().last(),
-            Some(Some(echo_agent::llm::ResponseFormat::JsonSchema { json_schema })) if json_schema.name == "critique_output"));
+        assert!(active_model.inner.all_response_formats().iter().all(Option::is_none));
 
         let busy_execution = runtime
             .agent_for(&target.conversation_id)
@@ -3287,23 +3274,12 @@ pub(crate) mod workspace_transition_tests {
         let busy_model = Arc::new(MockLlmClient::new().with_responses([
             r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
             "processed after busy turn",
-            r#"{"score":9.0,"passed":true,"feedback":"Original FIFO reply verified","suggestions":[]}"#,
         ]));
         busy_execution
             .agent()
             .write(|agent| {
-                assert_eq!(
-                    agent.critic_owner(),
-                    Some(crate::infra::EKO_MODEL_CRITIC_OWNER)
-                );
+                assert!(agent.critic_owner().is_none());
                 agent.set_llm_client(busy_model.clone());
-                agent.set_owned_critic(
-                    crate::infra::EKO_MODEL_CRITIC_OWNER,
-                    Arc::new(
-                        echo_agent::agent::critic::LlmCritic::new(busy_model.clone())
-                            .with_pass_threshold(7.0),
-                    ),
-                );
                 crate::runtime::configure_intent_router(agent);
             })
             .await;
@@ -3387,10 +3363,9 @@ pub(crate) mod workspace_transition_tests {
             "AGENT_DELIVERY_ORIGINAL_FIFO_REQUESTS:{}",
             serde_json::json!({"calls":busy_model.call_count(),"formats":busy_model.all_response_formats(),"tool_counts":busy_model.all_tool_counts(),"remaining":busy_model.remaining()})
         );
-        assert_eq!(busy_model.call_count(), 3);
+        assert_eq!(busy_model.call_count(), 2);
         assert_eq!(busy_model.remaining(), 0);
-        assert!(matches!(busy_model.all_response_formats().last(),
-            Some(Some(echo_agent::llm::ResponseFormat::JsonSchema { json_schema })) if json_schema.name == "critique_output"));
+        assert!(busy_model.all_response_formats().iter().all(Option::is_none));
 
         state
             .shutdown_agent_deliveries()
@@ -3457,17 +3432,9 @@ pub(crate) mod workspace_transition_tests {
     const EXTENSION_SCENARIO_PROGRAM: &str = "ECHO_STATE_PRODUCTION_SCENARIO_PROGRAM_SHA256";
     const EXTENSION_SCENARIO_RECORD: &str = "ECHO_STATE_PRODUCTION_SCENARIO_RECORD";
 
-    #[derive(Debug, Clone)]
-    pub(crate) struct ScenarioCritiqueObservation {
-        pub(crate) model: String,
-        pub(crate) messages: Vec<echo_agent::llm::types::Message>,
-        pub(crate) response_format: Option<echo_agent::llm::ResponseFormat>,
-        pub(crate) user_id: Option<String>,
-    }
-
     #[derive(Default)]
     struct ScenarioModelProbe {
-        critiques: std::sync::Mutex<Vec<ScenarioCritiqueObservation>>,
+        critique_calls: std::sync::atomic::AtomicUsize,
         unexpected_main_streams: std::sync::atomic::AtomicUsize,
         classifier_calls: std::sync::atomic::AtomicUsize,
     }
@@ -3484,24 +3451,14 @@ pub(crate) mod workspace_transition_tests {
         {
             let critique = matches!(request.response_format.as_ref(),
                 Some(echo_agent::llm::ResponseFormat::JsonSchema {json_schema}) if json_schema.name=="critique_output");
-            let response = if critique {
-                self.probe
-                    .critiques
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .push(ScenarioCritiqueObservation {
-                        model: self.model.clone(),
-                        messages: request.messages.clone(),
-                        response_format: request.response_format.clone(),
-                        user_id: request.user_id.clone(),
-                    });
-                r#"{"score":10.0,"passed":true,"feedback":"controlled critique transport evaluated the original candidate","suggestions":[]}"#
-            } else {
-                self.probe
-                    .classifier_calls
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#
-            };
+            if critique {
+                self.probe.critique_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Box::pin(async {
+                    Err(echo_agent::error::ReactError::Other("ordinary Echo turn attempted an automatic critique".into()))
+                });
+            }
+            self.probe.classifier_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let response = r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#;
             let model = self.model.clone();
             Box::pin(async move {
                 MockLlmClient::new()
@@ -3542,7 +3499,7 @@ pub(crate) mod workspace_transition_tests {
     async fn bind_scenario_primary_model(
         handle: &AgentHandle,
     ) -> Result<Arc<ScenarioModelProbe>, String> {
-        let (config, temperature, max_tokens, thinking, token_limit, critic_owner, cache_user_id) =
+        let (config, temperature, max_tokens, thinking, token_limit) =
             handle
                 .read(|agent| {
                     (
@@ -3551,8 +3508,6 @@ pub(crate) mod workspace_transition_tests {
                         agent.config().get_max_tokens(),
                         agent.thinking().cloned(),
                         agent.config().get_token_limit(),
-                        agent.critic_owner().map(str::to_owned),
-                        agent.config().get_cache_user_id().map(str::to_owned),
                     )
                 })
                 .await;
@@ -3564,19 +3519,6 @@ pub(crate) mod workspace_transition_tests {
             model: config.model.clone(),
             probe: probe.clone(),
         });
-        let critic = if critic_owner.as_deref() == Some(crate::infra::EKO_MODEL_CRITIC_OWNER) {
-            let mut critic =
-                echo_agent::agent::critic::LlmCritic::new(client.clone()).with_pass_threshold(7.0);
-            if let Some(cache_user_id) = cache_user_id {
-                critic = critic.with_cache_user_id(cache_user_id);
-            }
-            echo_agent::agent::PreparedCriticUpdate::ReplaceOwned {
-                owner: crate::infra::EKO_MODEL_CRITIC_OWNER.into(),
-                critic: Arc::new(critic),
-            }
-        } else {
-            echo_agent::agent::PreparedCriticUpdate::Preserve
-        };
         handle
             .prepare_model_generation(
                 config,
@@ -3585,7 +3527,7 @@ pub(crate) mod workspace_transition_tests {
                 max_tokens,
                 thinking,
                 token_limit,
-                critic,
+                echo_agent::agent::PreparedCriticUpdate::Preserve,
             )
             .await
             .map_err(|error| format!("prepare production scenario primary model: {error}"))?
@@ -3966,9 +3908,9 @@ pub(crate) mod workspace_transition_tests {
         Ok(state)
     }
 
-    pub(crate) fn production_scenario_critic_requests(
+    pub(crate) fn production_scenario_critic_calls(
         state: &Arc<AppState>,
-    ) -> Result<Vec<ScenarioCritiqueObservation>, String> {
+    ) -> Result<usize, String> {
         let probe = EXTENSION_SCENARIO_OWNERS
             .try_with(|owners| {
                 owners
@@ -3981,12 +3923,7 @@ pub(crate) mod workspace_transition_tests {
                     })
             })
             .map_err(|error| error.to_string())??;
-        let requests = probe
-            .critiques
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        Ok(requests)
+        Ok(probe.critique_calls.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     pub(crate) fn production_scenario_unscripted_main_calls(

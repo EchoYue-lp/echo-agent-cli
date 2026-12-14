@@ -99,6 +99,30 @@ pub(crate) mod text_commands;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod test_utils {
+    /// Get the current persisted workspace owner through normal application opening.
+    pub fn open_workspace_database(
+        workspace: &crate::workspace::Workspace,
+    ) -> anyhow::Result<echo_agent::sqlite::SqliteDatabase> {
+        let identity = crate::workspace::WorkspaceIoIdentity::workspace(workspace);
+        crate::state::sqlite::open_workspace_database_in(
+            &crate::workspace::layout::WorkspaceLayout::state_dir(&workspace.root),
+            &identity,
+        )
+    }
+
+    /// Compose the compact transcript with the same application business schema as a host.
+    pub fn compact_global_stores(
+        root: &std::path::Path,
+    ) -> anyhow::Result<(
+        std::sync::Arc<dyn echo_agent::memory::ConversationStore>,
+        std::sync::Arc<dyn echo_agent::state::RuntimeStateStore>,
+    )> {
+        Ok((
+            crate::infra::create_conversation_store_in(root)?,
+            crate::infra::create_runtime_state_store_in(root)?,
+        ))
+    }
+
     /// root 由测试 wrapper 创建并保有至原用例完成。
     pub fn native_presentation_retention(root: &std::path::Path) -> Result<(), String> {
         crate::chat_event_log::run_native_presentation_retention_case(root)

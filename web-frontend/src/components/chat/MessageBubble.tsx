@@ -15,6 +15,8 @@ import { ChartCard } from './ChartCard';
 import { useSubagentRunStore } from '../../stores/subagentRunStore';
 import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { useChatStore } from '../../stores/chatStore';
+import { useConversationStore } from '../../stores/conversationStore';
+import { useToastStore } from '../../stores/toastStore';
 import { useToolExecutionStore } from '../../stores/toolExecutionStore';
 import { AssistantPreview } from './AssistantPreview';
 
@@ -53,8 +55,7 @@ async function copyToClipboard(text: string): Promise<boolean> {
   document.body.appendChild(textarea);
   textarea.select();
   try {
-    document.execCommand('copy');
-    return true;
+    return document.execCommand('copy');
   } catch {
     return false;
   } finally {
@@ -236,6 +237,11 @@ export const MessageBubble = memo(function MessageBubble({
       )
   );
   const hasBody = !hideBody && Boolean(message.content.trim());
+  const finalResult =
+    !hideBody &&
+    !message.internalAgent &&
+    message.finalAnswerConfirmed === true &&
+    (hasBody || Boolean(message.contentRef));
   // 历史恢复沿原运行态保留失败原因；失败不是助手最终答案，也不能被空行过滤隐藏。
   const failureReason =
     message.failureNotice ??
@@ -284,6 +290,7 @@ export const MessageBubble = memo(function MessageBubble({
   if (
     !isUser &&
     !hasBody &&
+    !finalResult &&
     !hasVisibleNativeContent &&
     !showFailureReason &&
     images.length === 0 &&
@@ -438,7 +445,7 @@ export const MessageBubble = memo(function MessageBubble({
             {!hideProcess &&
               (hasNativeTimeline && (hasVisibleNativeContent || visibleRuns.length > 0) ? (
                 <ExecutionProcessGroup
-                  completed={Boolean(message.finalAnswerConfirmed && hasBody)}
+                  completed={finalResult}
                   activityCount={messageActivityCount(message)}
                   unrestored={hasUnrestoredTranscript}
                   toolFailureCount={toolFailureCount}
@@ -482,8 +489,17 @@ export const MessageBubble = memo(function MessageBubble({
             {!hidePreview && !message.internalAgent && (
               <AssistantPreview messageIds={[message.id]} />
             )}
-            {hasBody && (
-              <div className="group/msg relative">
+            {(hasBody || finalResult) && (
+              <div
+                className="group/msg relative"
+                role={finalResult ? 'region' : undefined}
+                aria-label={finalResult ? '最终结果' : undefined}
+              >
+                {finalResult && (
+                  <h3 className="mb-1 text-xs font-medium text-[var(--text-secondary)]">
+                    最终结果
+                  </h3>
+                )}
                 {editing ? (
                   <div className="rounded-lg border-2 border-[var(--accent)] bg-[var(--bg-primary)] px-4 py-3 shadow-[var(--shadow-md)]">
                     <textarea
@@ -518,19 +534,37 @@ export const MessageBubble = memo(function MessageBubble({
                     </div>
                   </div>
                 ) : (
-                  <div className="text-sm leading-normal text-[var(--text-assistant-msg)]">
-                    <MarkdownContent className="break-words" content={message.content} />
-                    {message.isStreaming && (
-                      <span className="ml-0.5 inline-block h-[14px] w-[3px] animate-pulse rounded-full bg-[var(--accent)] align-text-bottom" />
-                    )}
-                  </div>
+                  hasBody && (
+                    <div className="text-sm leading-normal text-[var(--text-assistant-msg)]">
+                      <MarkdownContent className="break-words" content={message.content} />
+                      {message.isStreaming && (
+                        <span className="ml-0.5 inline-block h-[14px] w-[3px] animate-pulse rounded-full bg-[var(--accent)] align-text-bottom" />
+                      )}
+                    </div>
+                  )
                 )}
                 {!message.isStreaming && !editing && (
                   <div className="mt-1 flex items-center gap-0.5 text-[var(--text-tertiary)]">
                     <ActionButton
                       icon={<Copy size={13} />}
-                      label="复制"
-                      onClick={() => copyToClipboard(message.content)}
+                      label={finalResult ? '复制最终结果' : '复制'}
+                      showLabel={finalResult}
+                      disabled={!hasBody && message.contentLoadState === 'loading'}
+                      onClick={async () => {
+                        if (hasBody) return copyToClipboard(message.content);
+                        const loaded = await useConversationStore
+                          .getState()
+                          .loadHistoryMessageContent(message.id);
+                        const current = useChatStore
+                          .getState()
+                          .messages.find(
+                            (entry) =>
+                              entry.id === message.id && entry.contentRef === message.contentRef
+                          );
+                        return Boolean(
+                          loaded && current?.content && (await copyToClipboard(current.content))
+                        );
+                      }}
                       copyMode
                     />
                     {onRegenerate && (
@@ -543,7 +577,8 @@ export const MessageBubble = memo(function MessageBubble({
                     {onFork && !message.internalAgent && message.finalAnswerConfirmed === true && (
                       <ActionButton
                         icon={<GitFork size={13} />}
-                        label="分叉会话"
+                        label="分拆对话"
+                        showLabel
                         onClick={() => onFork(message.id)}
                         disabled={forkDisabled || !executionCompleted}
                       />
@@ -568,20 +603,27 @@ function ActionButton({
   onClick,
   copyMode,
   disabled = false,
+  showLabel = false,
 }: {
   icon: React.ReactNode;
   label: string;
-  onClick: () => void;
+  onClick: () => void | Promise<boolean>;
   copyMode?: boolean;
   disabled?: boolean;
+  showLabel?: boolean;
 }) {
   const [done, setDone] = useState(false);
-  const handleClick = (e: React.MouseEvent) => {
+  const handleClick = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    onClick();
-    if (copyMode) {
+    if (!copyMode) {
+      onClick();
+      return;
+    }
+    if (await onClick()) {
       setDone(true);
       setTimeout(() => setDone(false), 2000);
+    } else {
+      useToastStore.getState().addToast('error', '复制失败，请重试');
     }
   };
   return (
@@ -593,6 +635,7 @@ function ActionButton({
       title={label}
     >
       {done ? <Check size={13} /> : icon}
+      {showLabel && <span>{label}</span>}
     </button>
   );
 }

@@ -150,6 +150,280 @@ async fn native_unknown_text_is_released_only_when_same_block_is_classified_comm
 }
 
 #[tokio::test]
+async fn recovered_journal_qualifies_the_same_block_before_rendering_its_prefix()
+-> anyhow::Result<()> {
+    use crate::chat_event_log::ChatEventLog;
+
+    for (phase, expected) in [
+        (AssistantPhase::Commentary, "未归类前缀🙂可公开正文"),
+        (AssistantPhase::PartialAnswer, "可公开正文"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let log = std::sync::Arc::new(ChatEventLog::open(temp.path(), Default::default())?);
+        for (sequence, mut payload) in [
+            (1, block(AssistantPhase::Unknown, "未归类前缀🙂", 0, false)),
+            (2, block(phase, "可公开正文", 1, false)),
+            (3, block(phase, "", 1, true)),
+        ] {
+            if let AgentEvent::AssistantMessage { block } = &mut payload {
+                block.block_id = "stable-body".into();
+            }
+            log.append(
+                "native-workspace",
+                Some("native-conversation"),
+                "native-im-turn",
+                agent_event(sequence, payload)?,
+            )?;
+        }
+        let source = super::journal_stream::recovered_source(
+            log,
+            "native-workspace".into(),
+            "native-conversation".into(),
+            "native-im-turn".into(),
+            0,
+            Some(TurnOutcome::Completed),
+            false,
+        );
+        let rendered = aggregate_by_sentence(
+            source,
+            "qqbot".into(),
+            "local-test".into(),
+            ChatType::Direct,
+        )
+        .await
+        .map_ok(|message| message.text)
+        .try_collect::<Vec<_>>()
+        .await?;
+        assert_eq!(rendered, vec![expected]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_im_recovers_public_output_and_retires_it_after_projection() -> anyhow::Result<()> {
+    use crate::channel_delivery::{ChannelDeliveryFact as Fact, ChannelDeliveryPhase};
+    use crate::chat_event_log::ChatEventLog;
+    use crate::state::transcript::TranscriptStore;
+    use std::sync::Arc;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("state.sqlite");
+    let workspace = "native-workspace";
+    let conversation = "native-conversation";
+    let turn = "native-im-turn";
+    let projection = format!("echo-projection:{turn}");
+    let store = TranscriptStore::open(&path, "product", workspace)?;
+    crate::state::sqlite::ensure_workspace_schema(store.database())?;
+    let log = ChatEventLog::from_database(store.database().clone())?;
+    log.record_channel_delivery(
+        workspace,
+        conversation,
+        turn,
+        Fact::ProjectionStarted {
+            delivery_id: projection.clone(),
+            source_after: 0,
+            input_identity: None,
+            source_epoch: None,
+        },
+    )?;
+    store.create_conversation(conversation, 1)?;
+    for (sequence, phase, body) in [
+        (1, AssistantPhase::Unknown, "前缀"),
+        (2, AssistantPhase::Commentary, "已公开"),
+        (3, AssistantPhase::Unknown, "私有尾部"),
+    ] {
+        let mut payload = block(phase, body, sequence, false);
+        if let AgentEvent::AssistantMessage { block } = &mut payload {
+            block.block_id = "stage".into();
+        }
+        log.append(
+            workspace,
+            Some(conversation),
+            turn,
+            agent_event(sequence, payload)?,
+        )?;
+    }
+    log.append(
+        workspace,
+        Some(conversation),
+        turn,
+        agent_event(4, AgentEvent::Cancelled)?,
+    )?;
+    log.record_channel_delivery(
+        workspace,
+        conversation,
+        turn,
+        Fact::Prepared {
+            delivery_id: "in-flight".into(),
+            text: "发送结果待确认".into(),
+            destination: "peer".into(),
+            is_hitl: false,
+        },
+    )?;
+    log.record_channel_delivery(
+        workspace,
+        conversation,
+        turn,
+        Fact::Started {
+            delivery_id: "in-flight".into(),
+        },
+    )?;
+    drop(log);
+    drop(store);
+
+    let store = TranscriptStore::open(&path, "product", workspace)?;
+    let log = Arc::new(ChatEventLog::from_existing_database(
+        store.database().clone(),
+    )?);
+    log.recover_channel_delivery_attempts(workspace, conversation, turn)?;
+    assert_eq!(
+        log.channel_delivery_phase(workspace, conversation, turn, "in-flight")?,
+        Some(ChannelDeliveryPhase::Unknown)
+    );
+    assert!(
+        log.next_channel_delivery(workspace, conversation, turn)?
+            .is_none()
+    );
+    let after = log
+        .channel_projection_after(workspace, conversation, turn)?
+        .ok_or_else(|| anyhow::anyhow!("missing original projection position"))?;
+    let source = super::journal_stream::recovered_source(
+        log.clone(),
+        workspace.into(),
+        conversation.into(),
+        turn.into(),
+        after,
+        Some(TurnOutcome::Cancelled),
+        true,
+    );
+    let output = aggregate_by_sentence(
+        source,
+        "qqbot".into(),
+        "local-test".into(),
+        ChatType::Direct,
+    )
+    .await
+    .map_ok(|message| message.text)
+    .try_collect::<Vec<_>>()
+    .await?;
+    assert_eq!(output, ["前缀已公开", "本次处理已取消。"]);
+
+    log.record_channel_delivery(
+        workspace,
+        conversation,
+        turn,
+        Fact::ProjectionSettled {
+            delivery_id: projection,
+        },
+    )?;
+    assert_eq!(
+        log.channel_projection_after(workspace, conversation, turn)?,
+        None
+    );
+    log.append(
+        workspace,
+        Some(conversation),
+        turn,
+        agent_event(5, AgentEvent::FinalAnswer("迟到的正文".into()))?,
+    )?;
+    let remaining = store.database().read_blocking(None, |connection| {
+        connection
+            .query_row("SELECT count(*) FROM echo_agent_im_output", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+    })?;
+    assert_eq!(remaining, 0);
+    Ok(())
+}
+
+#[test]
+fn compact_im_settlement_before_transcript_creation_retires_only_its_marker() -> anyhow::Result<()>
+{
+    use crate::channel_delivery::ChannelDeliveryFact as Fact;
+    use crate::chat_event_log::ChatEventLog;
+    use crate::state::transcript::TranscriptStore;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("state.sqlite");
+    let workspace = "native-workspace";
+    let conversation = "native-conversation";
+    let store = TranscriptStore::open(&path, "product", workspace)?;
+    crate::state::sqlite::ensure_workspace_schema(store.database())?;
+    let log = ChatEventLog::from_database(store.database().clone())?;
+    for turn in ["failed-before-transcript", "another-pending-turn"] {
+        log.record_channel_delivery(
+            workspace,
+            conversation,
+            turn,
+            Fact::ProjectionStarted {
+                delivery_id: format!("echo-projection:{turn}"),
+                source_after: 0,
+                input_identity: None,
+                source_epoch: None,
+            },
+        )?;
+    }
+    log.record_channel_delivery(
+        workspace,
+        conversation,
+        "failed-before-transcript",
+        Fact::ProjectionSettled {
+            delivery_id: "echo-projection:failed-before-transcript".into(),
+        },
+    )?;
+    drop(log);
+    drop(store);
+
+    let store = TranscriptStore::open(&path, "product", workspace)?;
+    let log = ChatEventLog::from_existing_database(store.database().clone())?;
+    assert_eq!(
+        log.channel_projection_after(workspace, conversation, "failed-before-transcript")?,
+        None
+    );
+    assert_eq!(
+        log.channel_projection_after(workspace, conversation, "another-pending-turn")?,
+        Some(0)
+    );
+    let remaining = || {
+        store.database().read_blocking(None, |connection| {
+            let (count, root): (i64, String) = connection
+                .query_row(
+                    "SELECT count(*), min(root_turn_id) FROM echo_agent_im_output",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            Ok((count, root))
+        })
+    };
+    assert_eq!(remaining()?, (1, "another-pending-turn".to_string()));
+    log.record_channel_delivery(
+        workspace,
+        "other-conversation",
+        "other-root",
+        Fact::ProjectionStarted {
+            delivery_id: "echo-projection:other-root".into(),
+            source_after: 0,
+            input_identity: None,
+            source_epoch: None,
+        },
+    )?;
+    log.remove_conversation(workspace, conversation)?;
+    assert_eq!(remaining()?, (1, "other-root".to_string()));
+    log.remove_workspace(workspace)?;
+    let count = store.database().read_blocking(None, |connection| {
+        connection
+            .query_row("SELECT count(*) FROM echo_agent_im_output", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+    })?;
+    assert_eq!(count, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_candidate_and_confirmed_answer_never_close_the_original_foreground()
 -> anyhow::Result<()> {
     let (tx, rx) = tokio::sync::mpsc::channel(8);

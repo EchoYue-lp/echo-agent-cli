@@ -2242,26 +2242,9 @@ async fn app_two_wave_control_scenario(control: AppWaveControl) -> anyhow::Resul
         .state
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("original production state absent"))?;
-    let critiques_before = production_scenario::production_scenario_critic_requests(state)
-        .map_err(anyhow::Error::msg)?;
-    assert!(
-        critiques_before.is_empty(),
-        "fresh scenario must not run a hidden critique"
-    );
-    let (critic_owner, critic_model, cache_user_id) = fixture
-        .agent
-        .read(|agent| {
-            (
-                agent.critic_owner().map(str::to_owned),
-                agent.llm_config().map(|config| config.model.clone()),
-                agent.config().get_cache_user_id().map(str::to_owned),
-            )
-        })
-        .await;
-    assert_eq!(
-        critic_owner.as_deref(),
-        Some(crate::infra::EKO_MODEL_CRITIC_OWNER)
-    );
+    assert_eq!(production_scenario::production_scenario_critic_calls(state)
+        .map_err(anyhow::Error::msg)?, 0);
+    assert!(fixture.agent.read(|agent| agent.critic_owner().is_none()).await);
     let effects = Arc::new(AppWaveEffects::default());
     let release = ReleaseAppWave(effects.clone());
     let path = fixture
@@ -2365,24 +2348,10 @@ async fn app_two_wave_control_scenario(control: AppWaveControl) -> anyhow::Resul
                 assert_eq!(model.calls.load(Ordering::SeqCst),2);
             }
         }
-        let critiques = production_scenario::production_scenario_critic_requests(state)
-            .map_err(anyhow::Error::msg)?;
+        assert_eq!(production_scenario::production_scenario_critic_calls(state)
+            .map_err(anyhow::Error::msg)?, 0, "ordinary turns must not send an automatic critique");
         assert_eq!(production_scenario::production_scenario_unscripted_main_calls(state)
             .map_err(anyhow::Error::msg)?,0,"an unplanned default model request cannot hide a replay");
-        assert_eq!(fixture.agent.read(|agent|agent.critic_owner().map(str::to_owned)).await,critic_owner);
-        match control {
-            AppWaveControl::Steer => {
-                assert_eq!(critiques.len(),1,"the original named LlmCritic must actually evaluate the final candidate");
-                let critique=&critiques[0];
-                assert_eq!(Some(critique.model.clone()),critic_model);
-                assert_eq!(critique.user_id,cache_user_id);
-                assert!(matches!(critique.response_format.as_ref(),Some(echo_agent::llm::ResponseFormat::JsonSchema {json_schema}) if json_schema.name=="critique_output"));
-                let candidate=receipt.final_answer.as_deref().ok_or_else(||anyhow::anyhow!("accepted actual final candidate absent"))?;
-                let sent=critique.messages.iter().filter_map(|message|message.text_content()).collect::<Vec<_>>().join("\n");
-                assert!(sent.contains(candidate) && sent.contains(APP_WAVE_STEER),"real critique request must include the actual candidate and consumed steering task");
-            }
-            AppWaveControl::Cancel => assert!(critiques.is_empty(),"a cancelled root with no final candidate cannot invent a critique"),
-        }
         assert_eq!(effects.first_calls.load(Ordering::SeqCst),1);
         assert_eq!(effects.later_calls.load(Ordering::SeqCst),0);
         let physical = effects.physical_contexts.lock().unwrap_or_else(|error|error.into_inner()).clone();

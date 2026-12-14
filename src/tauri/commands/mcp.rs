@@ -60,16 +60,19 @@ fn validate_ipc_mcp_stdio(command: &str) -> Result<String, IpcError> {
         .and_then(|value| std::path::Path::new(value).file_name())
         .and_then(|value| value.to_str())
         .unwrap_or_default();
-    let is_shell = matches!(
-        executable.to_ascii_lowercase().as_str(),
-        "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "pwsh" | "powershell"
-    );
-    if is_shell && tokens.iter().skip(1).any(|value| value == "-c") {
+    if is_shell(executable) && tokens.iter().skip(1).any(|value| value == "-c") {
         return Err(IpcError::Validation(
             "MCP stdio executable must not wrap a composed shell command".to_string(),
         ));
     }
     Ok(command.to_string())
+}
+
+fn is_shell(executable: &str) -> bool {
+    matches!(
+        executable.to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "pwsh" | "powershell"
+    )
 }
 
 /// Validate an IPC-supplied MCP HTTP/SSE URL.
@@ -99,9 +102,9 @@ fn validate_ipc_mcp_url(url: &str) -> Result<String, IpcError> {
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
     if scheme != "https" && !(scheme == "http" && is_loopback) {
-        return Err(IpcError::Validation(format!(
-            "MCP URL must use https, except loopback servers may use http (got: '{url}')"
-        )));
+        return Err(IpcError::Validation(
+            "MCP URL must use https, except loopback servers may use http".to_string(),
+        ));
     }
     Ok(url.to_string())
 }
@@ -122,46 +125,59 @@ pub async fn connect_mcp_server(
         McpTransportConfig::Stdio { command, args, env } => {
             let validated_cmd = validate_ipc_mcp_stdio(&command)?;
             McpServerConfig {
-                server_type: None,
                 command: Some(validated_cmd),
                 args,
                 env,
-                cwd: None,
-                url: None,
-                headers: Default::default(),
-                transport: None,
-                disabled: false,
+                ..Default::default()
             }
         }
         McpTransportConfig::Http { url, headers } => {
             let validated_url = validate_ipc_mcp_url(&url)?;
             McpServerConfig {
-                server_type: None,
-                command: None,
-                args: Vec::new(),
-                env: Default::default(),
-                cwd: None,
                 url: Some(validated_url),
                 headers,
-                transport: None,
-                disabled: false,
+                ..Default::default()
             }
         }
         McpTransportConfig::Sse { url, headers } => {
             let validated_url = validate_ipc_mcp_url(&url)?;
             McpServerConfig {
-                server_type: None,
-                command: None,
-                args: Vec::new(),
-                env: Default::default(),
-                cwd: None,
                 url: Some(validated_url),
                 headers,
                 transport: Some("sse".to_string()),
-                disabled: false,
+                ..Default::default()
             }
         }
     };
+    Ok(dispatch_mcp(&state, request_scope, McpCommand::Upsert { name, server }).await)
+}
+
+#[tauri::command]
+pub async fn upsert_mcp_server(
+    state: tauri::State<'_, TauriState>,
+    request_scope: ExtensionRequestScope,
+    name: String,
+    server: McpServerConfig,
+) -> Result<ExtensionCommandReceipt, IpcError> {
+    if let Some(command) = &server.command {
+        validate_ipc_mcp_stdio(command)?;
+        let executable = std::path::Path::new(command)
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or_default();
+        if is_shell(executable)
+            && server
+                .args
+                .iter()
+                .any(|argument| argument == "-c" || argument == "-Command")
+        {
+            return Err(IpcError::Validation(
+                "MCP stdio executable must not wrap a composed shell command".to_string(),
+            ));
+        }
+    } else if let Some(url) = &server.url {
+        validate_ipc_mcp_url(url)?;
+    }
     Ok(dispatch_mcp(&state, request_scope, McpCommand::Upsert { name, server }).await)
 }
 

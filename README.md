@@ -256,8 +256,8 @@ Echo App Core 启用 Framework 的 `sqlite` feature。Echo 的会话、运行状
 原生命周期物理结算，不留下 daemon。GUI 内置终端与 Agent shell 继续可用。
 
 reasoning 与普通 assistant 正文分别保存，phase 只是消息阶段，不能因普通文字或工具完成
-判定任务成功。最终候选经过原 Guard/Critic/Stop、持久化与运行时结算；运行时完成不等于
-整个 TaskRun／Goal 已完成。交付仍消费原末尾状态与流 EOF。
+判定任务成功。最终候选经过配置的输出校验、Stop、持久化与运行时结算。交付仍消费原末尾状态与流 EOF。
+普通回答结束时省去自动 Critic 请求。需要审查时，用户可以直接要求评估方案、审查改动或委派只读 reviewer。
 
 ### 桌面最小启动参数
 
@@ -369,7 +369,7 @@ echo-agent (AI Agent 框架)
 
 保留的GUI／IM／cron沿原AgentHandle与driver消费同一canonical流。reasoning、普通assistant
 正文及tool call/result分别保留原身份和顺序；普通文字不被自动标作thinking。
-phase或block complete是消息事实，不单独签发执行成功。最终候选经过原Guard/Critic/Stop、
+phase或block complete是消息事实，不单独签发执行成功。最终候选经过已配置的输出校验、Stop、
 持久化和物理owner结算，Stop要求继续仍返回同一主循环。兼容FinalAnswer之后仍消费最后
 ExecutionStatus与原EOF；整个TaskRun／Goal是否完成继续由应用原权威判断。
 

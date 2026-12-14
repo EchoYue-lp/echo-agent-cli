@@ -311,14 +311,14 @@ describe('原生消息时间线', () => {
     if (!message) throw new Error('missing assistant');
     const { rerender } = render(<MessageBubble message={message} onFork={vi.fn()} />);
     expect(screen.queryByText('尚未校验的候选')).toBeNull();
-    expect(screen.queryByRole('button', { name: '分叉会话' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '分拆对话' })).toBeNull();
     store.applyFinalAnswer('native', '运行时确认后的最终回答');
     const confirmed = useChatStore.getState().messages.at(-1);
     if (!confirmed) throw new Error('missing confirmed assistant');
     rerender(<MessageBubble message={confirmed} onFork={vi.fn()} />);
     expect(screen.queryByText('尚未校验的候选')).toBeNull();
     expect(screen.getByText('运行时确认后的最终回答')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '分叉会话' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '分拆对话' })).toBeTruthy();
   });
 
   it('增量身份不混请求，完成后拒绝迟到增量，序列与原始字段无损进入 UI DTO', () => {
@@ -357,7 +357,7 @@ describe('原生消息时间线', () => {
     const failed = useChatStore.getState().messages.at(-1);
     if (!failed) throw new Error('missing failed assistant');
     const { rerender, container } = render(<MessageBubble message={failed} onFork={vi.fn()} />);
-    expect(screen.queryByRole('button', { name: '分叉会话' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '分拆对话' })).toBeNull();
     rerender(
       <MessageBubble
         message={{

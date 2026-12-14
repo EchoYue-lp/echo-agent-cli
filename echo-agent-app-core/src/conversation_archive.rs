@@ -123,15 +123,12 @@ mod tests {
     #[tokio::test]
     async fn sqlite_visibility_archive_and_empty_settlement_reopen_in_original_owner()
     -> Result<(), String> {
-        use echo_agent::memory::{
-            ConversationStore, EnsureConversationProjectionRequest, NewConversation,
-            SqliteConversationStore,
-        };
+        use echo_agent::memory::{EnsureConversationProjectionRequest, NewConversation};
 
         let root = tempfile::tempdir().map_err(|error| error.to_string())?;
         let database = crate::state::sqlite::open_global_database_in(root.path())
             .map_err(|error| error.to_string())?;
-        let conversations = SqliteConversationStore::from_database(database.clone())
+        let conversations = crate::state::sqlite::conversation_store(database.clone())
             .map_err(|error| error.to_string())?;
         let authority = conversations
             .ensure_projection_epoch(EnsureConversationProjectionRequest {

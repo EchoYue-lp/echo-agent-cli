@@ -38,7 +38,7 @@ Echo 无应用 DAG，主模型直接组织普通工作。Framework 独立可选 
 
 旧严格协议测试按被取消的具体要求逐项记录退出或替代场景，不能通过增加 skip/ignore 或修改旧失败回执宣称通过。仍成立的权限、原生数据保真、必要去重、HITL、物理退出与性能断言继续验收。
 
-测试场景对主执行、真实受控 Critic 与继承 child 完整装配。保原 named-owner guard、Critic 阈值/cache/校验并观测实际候选，原子保持 inherited client/model/已有 config.model 一致；固定模型角色、自定义 Critic 和生产严格匹配不放宽。测试传输接线遗漏不应通过关闭 Critic 或取消模型匹配校验处理。
+Echo 普通对话和运行的统一模型装配不自动挂接回答 Critic。用户要求审查时由主 Agent 执行审查，必要时调用只读 reviewer。Framework 的自定义 Critic 仍由调用方显式配置。模型切换继续保持继承客户端、模型身份和配置一致。
 
 先完成功能，再固定源码、feature/profile 和程序进行统一功能验收，最后在安静窗口运行原规模性能。保留 1k/10k/100k、5,292,436 字节与 5000 条真实 HTTP 混合载体及原预算。文档和局部静态检查不代表功能、性能、人工 GUI/Provider/手机/SDK Host/main CI 或 Git 交付通过。
 

@@ -297,7 +297,7 @@ fn event_witnesses_with_digests(
     }
     Ok(result)
 }
-fn add_witness(set: &mut WitnessSet, key: &str, witness: PublicationWitness) {
+fn add_witness(set: &mut WitnessSet, key: &str, witness: PublicationWitness) -> bool {
     if key.starts_with("product-") {
         if set
             .records
@@ -305,8 +305,9 @@ fn add_witness(set: &mut WitnessSet, key: &str, witness: PublicationWitness) {
             .is_none_or(|previous| previous.sequence < witness.sequence)
         {
             set.records = vec![witness];
+            return true;
         }
-        return;
+        return false;
     }
     if set.records.iter().any(|previous| {
         if key.starts_with("scope-") {
@@ -315,13 +316,13 @@ fn add_witness(set: &mut WitnessSet, key: &str, witness: PublicationWitness) {
             previous.event_digest == witness.event_digest
         }
     }) {
-        return;
+        return false;
     }
     if set.records.len() < 2 {
         set.records.push(witness);
-    } else {
-        set.ambiguous = true;
+        return true;
     }
+    !std::mem::replace(&mut set.ambiguous, true)
 }
 /// Called by the same transaction that stores the original event and current controls.
 pub(super) fn commit_display_witnesses(
@@ -341,7 +342,9 @@ pub(super) fn commit_display_witnesses(
                 ChatEventLogError::Storage(format!("native display witness is corrupt: {error}"))
             })?
             .unwrap_or_default();
-        add_witness(&mut set, &key, witness);
+        if !add_witness(&mut set, &key, witness) {
+            continue;
+        }
         let value = serde_json::to_value(set)
             .map_err(|error| ChatEventLogError::Serialization(error.to_string()))?;
         let metadata_bytes = echo_agent::utils::canonical_json::canonical_json_bytes(&value)
@@ -601,6 +604,72 @@ fn local_set_in_connection(
     })
 }
 
+/// Resolve an already committed local answer for a transcript row arriving
+/// after settlement. Each witness still belongs to the original turn.
+pub(crate) fn persisted_final_answer(
+    connection: &echo_agent::sqlite::rusqlite::Connection,
+    workspace: &str,
+    conversation: &str,
+    status: &StoreHistoryExecutionCoordinates,
+    text: &str,
+) -> Result<Option<(NativeTurnSource, String, u64)>, ChatEventLogError> {
+    let lookup = |kind| {
+        let key = native_publication_key(kind, &status.execution_id.as_str())?;
+        local_set_in_connection(connection, workspace, conversation, &key)
+    };
+    let scope = lookup("scope")?;
+    let terminal = lookup("terminal")?;
+    let answer = lookup("final")?;
+    if [&scope, &terminal, &answer]
+        .iter()
+        .any(|set| set.ambiguous || set.records.len() != 1)
+    {
+        return Ok(None);
+    }
+    let (scope, terminal, answer) = (&scope.records[0], &terminal.records[0], &answer.records[0]);
+    if !terminal.same_scope(scope)
+        || !terminal.same_scope(answer)
+        || answer.sequence >= terminal.sequence
+        || !matches!(&terminal.payload, WitnessPayload::Status { coordinates, adapter_generated: false }
+            if coordinates == status && coordinates.status == echo_agent::agent::ExecutionStatusKind::Settled)
+        || !matches!(&answer.payload, WitnessPayload::Final { text: expected, nonempty: true }
+            if expected == &text_digest(text))
+    {
+        return Ok(None);
+    }
+    let Some(source) = terminal.source() else {
+        return Ok(None);
+    };
+    if scope.source().as_ref() != Some(&source) || answer.source().as_ref() != Some(&source) {
+        return Ok(None);
+    }
+    let key = native_publication_key(
+        "product",
+        &(
+            &terminal.workspace_id,
+            &terminal.conversation_id,
+            &terminal.root_turn_id,
+            &terminal.turn_id,
+            &terminal.message_id,
+        ),
+    )?;
+    let product = local_set_in_connection(connection, workspace, conversation, &key)?;
+    if product.ambiguous || product.records.len() != 1 {
+        return Ok(None);
+    }
+    let product = &product.records[0];
+    if product.sequence <= terminal.sequence
+        || !product.same_scope(terminal)
+        || !matches!(&product.payload, WitnessPayload::Product { status } if status == "completed")
+    {
+        return Ok(None);
+    }
+    Ok(answer
+        .agent_stream_id
+        .as_ref()
+        .map(|id| (source, id.clone(), answer.sequence)))
+}
+
 /// The activity pager receives an already selected original source, and still
 /// verifies it against the actual current publication owner before reading rows.
 pub(super) fn verify_display_source_in_connection(
@@ -781,33 +850,42 @@ pub async fn approve_native_history_display_page(
             if position == 0 {
                 None
             } else {
-                let sqlite = store
-                    .transaction_participant()
-                    .and_then(|store| {
-                        store.downcast_ref::<echo_agent::memory::SqliteConversationStore>()
-                    })
-                    .ok_or_else(|| {
-                        ChatEventLogError::Storage(
-                            "bounded native predecessor requires the injected SQLite adapter"
-                                .into(),
+                let request = echo_agent::memory::StoreHistoryPartPageRequest {
+                    conversation_id: snapshot.conversation_id.clone(),
+                    snapshot: snapshot.snapshot_id.clone(),
+                    view_reference: page.page.view_reference.clone(),
+                    after: None,
+                    limit: 1,
+                    byte_budget: 64 * 1024,
+                };
+                let predecessor = if let Some(compact) =
+                    crate::state::transcript::TranscriptStore::for_store(store)
+                {
+                    compact
+                        .history_part_predecessor(context, request, position, progress_filter)
+                        .await
+                } else {
+                    let sqlite = store
+                        .transaction_participant()
+                        .and_then(|store| {
+                            store.downcast_ref::<echo_agent::memory::SqliteConversationStore>()
+                        })
+                        .ok_or_else(|| {
+                            ChatEventLogError::Storage(
+                                "bounded native predecessor requires the injected SQLite adapter"
+                                    .into(),
+                            )
+                        })?;
+                    sqlite
+                        .bounded_history_part_predecessor(
+                            context,
+                            request,
+                            position,
+                            progress_filter,
                         )
-                    })?;
-                sqlite
-                    .bounded_history_part_predecessor(
-                        context,
-                        echo_agent::memory::StoreHistoryPartPageRequest {
-                            conversation_id: snapshot.conversation_id.clone(),
-                            snapshot: snapshot.snapshot_id.clone(),
-                            view_reference: page.page.view_reference.clone(),
-                            after: None,
-                            limit: 1,
-                            byte_budget: 64 * 1024,
-                        },
-                        position,
-                        progress_filter,
-                    )
-                    .await
-                    .map_err(|error| ChatEventLogError::Storage(error.to_string()))?
+                        .await
+                };
+                predecessor.map_err(|error| ChatEventLogError::Storage(error.to_string()))?
             }
         } else {
             None
@@ -896,18 +974,20 @@ pub async fn approve_native_history_display_page(
                 }
             }
         }
-    } else {
-        for key in &keys {
-            sets.insert(
-                key.clone(),
-                local_set(
-                    log,
-                    &selection.scope.workspace_id,
-                    &snapshot.conversation_id,
-                    key,
-                )?,
-            );
-        }
+    } else if !keys.is_empty() {
+        sets = read_business(log.store.get()?.database(), |connection| {
+            keys.iter()
+                .map(|key| {
+                    let witness = local_set_in_connection(
+                        connection,
+                        &selection.scope.workspace_id,
+                        &snapshot.conversation_id,
+                        key,
+                    )?;
+                    Ok((key.clone(), witness))
+                })
+                .collect()
+        })?;
     }
     let mut result = NativeDisplayPageApproval {
         scope: selection.scope.clone(),

@@ -507,6 +507,7 @@ export function SkillsPanel() {
 
       <div className="relative">
         <Search
+          aria-hidden="true"
           size={13}
           className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2"
           style={{ color: s.textTer }}
@@ -514,9 +515,15 @@ export function SkillsPanel() {
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          className="w-full rounded-lg border py-1.5 pl-7 pr-2 text-xs"
-          style={{ background: s.bgInput, borderColor: s.border, color: s.text }}
+          className="w-full rounded-lg border py-1.5 pr-2 text-xs"
+          style={{
+            background: s.bgInput,
+            borderColor: s.border,
+            color: s.text,
+            paddingLeft: '2rem',
+          }}
           placeholder="搜索技能"
+          aria-label="搜索技能"
         />
       </div>
 

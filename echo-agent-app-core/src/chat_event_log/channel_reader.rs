@@ -615,7 +615,7 @@ impl ChannelEventReader {
 }
 
 /// Share the original process-wide blocking IO admission; no unbounded blocking queue.
-#[cfg(feature = "channels")]
+#[cfg(any(feature = "channels", test))]
 pub(crate) async fn channel_io<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
@@ -653,8 +653,110 @@ pub(crate) struct ChannelBodySelection {
     pub event_id: String,
     pub content_hash: String,
 }
+
+#[cfg(feature = "channels")]
+mod compact_im;
+#[cfg(feature = "channels")]
+pub(crate) use compact_im::{CompactImOutput, commit_compact_im_output, im_final_body_key};
+
+/// Accumulate only the text a channel can publish after a block is qualified.
+/// Unknown text is included only when the block is classified as commentary.
+#[cfg(feature = "channels")]
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ChannelBody {
+    all: String,
+    public: String,
+    all_omitted: bool,
+    public_omitted: bool,
+    previous: Option<u64>,
+    regressed: bool,
+}
+
+#[cfg(feature = "channels")]
+pub(crate) const CHANNEL_PUBLIC_MESSAGE_BYTES: usize = 512 * 1024;
+
+#[cfg(feature = "channels")]
+pub(crate) const CHANNEL_OVERSIZE_MESSAGE: &str =
+    "这条消息较长，未通过 IM 展开；请在应用中查看对应任务或会话。";
+
+#[cfg(feature = "channels")]
+impl ChannelBody {
+    pub(crate) fn observe(
+        &mut self,
+        block: &echo_agent::agent::AssistantMessageBlock,
+        limit: usize,
+    ) {
+        use echo_agent::agent::AssistantPhase;
+        if self
+            .previous
+            .is_some_and(|previous| block.sequence < previous)
+        {
+            self.regressed = true;
+            return;
+        }
+        if self.previous == Some(block.sequence) {
+            return;
+        }
+        self.previous = Some(block.sequence);
+        fn push(text: &mut String, omitted: &mut bool, delta: &str, limit: usize) {
+            if *omitted {
+                return;
+            }
+            if delta.len() > limit.saturating_sub(text.len()) {
+                *text = String::new();
+                *omitted = true;
+            } else {
+                text.push_str(delta);
+            }
+        }
+        push(&mut self.all, &mut self.all_omitted, &block.delta, limit);
+        if block.phase != AssistantPhase::Unknown {
+            push(
+                &mut self.public,
+                &mut self.public_omitted,
+                &block.delta,
+                limit,
+            );
+        }
+    }
+
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.all.capacity() + self.public.capacity()
+    }
+
+    pub(crate) fn finish(self, phase: echo_agent::agent::AssistantPhase) -> Result<String, String> {
+        use echo_agent::agent::AssistantPhase;
+        if self.regressed {
+            return Err("original IM block sequence regressed".into());
+        }
+        let (text, omitted) = match phase {
+            AssistantPhase::Commentary => (self.all, self.all_omitted),
+            AssistantPhase::PartialAnswer => (self.public, self.public_omitted),
+            _ => return Err("original IM body qualification is missing".into()),
+        };
+        Ok(if omitted {
+            "这条消息较长，完整内容保存在原会话记录中。".into()
+        } else {
+            text
+        })
+    }
+}
+
 #[cfg(feature = "channels")]
 impl ChannelEventOrigin {
+    pub(crate) async fn ensure_current_for_delivery(&self) -> Result<(), String> {
+        let origin = self.clone();
+        channel_io(move || {
+            let guard = lock_cached_stream(&origin.0.cached);
+            let authority = guard
+                .as_ref()
+                .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+            origin.validate(authority)
+        })
+        .await?
+        .map_err(|error| error.to_string())
+    }
+
     pub(crate) async fn public_body(
         &self,
         selected: ChannelBodySelection,
@@ -667,11 +769,7 @@ impl ChannelEventOrigin {
         let mut reader = channel_io(move || origin.reader_through(through))
             .await?
             .map_err(|error| error.to_string())?;
-        let mut all = String::new();
-        let mut public = String::new();
-        let mut all_omitted = false;
-        let mut public_omitted = false;
-        let mut previous = None;
+        let mut body = ChannelBody::default();
         let mut qualification = None;
         loop {
             if cancel.as_ref().is_some_and(|cancel| cancel.is_cancelled()) {
@@ -716,47 +814,14 @@ impl ChannelEventOrigin {
                 ) {
                     continue;
                 }
-                if previous.is_some_and(|previous| block.sequence < previous) {
-                    return Err("original IM block sequence regressed".into());
-                }
-                if previous == Some(block.sequence) {
-                    continue;
-                }
-                previous = Some(block.sequence);
-                for (text, omitted, include) in [
-                    (&mut all, &mut all_omitted, true),
-                    (
-                        &mut public,
-                        &mut public_omitted,
-                        block.phase != AssistantPhase::Unknown,
-                    ),
-                ] {
-                    if !include || *omitted {
-                        continue;
-                    }
-                    if block.delta.len() > limit.saturating_sub(text.len()) {
-                        text.clear();
-                        *omitted = true;
-                    } else {
-                        text.push_str(&block.delta);
-                    }
-                }
+                body.observe(block, limit);
             }
             if reader.position() == before {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        let (text, omitted) = match qualification {
-            Some(AssistantPhase::Commentary) => (all, all_omitted),
-            Some(AssistantPhase::PartialAnswer) => (public, public_omitted),
-            _ => return Err("original IM body qualification is missing".into()),
-        };
-        Ok(if omitted {
-            "这条消息较长，完整内容保存在原会话记录中。".into()
-        } else {
-            text
-        })
+        body.finish(qualification.ok_or("original IM body qualification is missing")?)
     }
 }
 

@@ -2484,15 +2484,15 @@ async fn drive_chat_inner(
                             Some(receipt) => database.retaining(receipt.clone()),
                             None => database,
                         };
-                        let conversations = echo_agent::memory::SqliteConversationStore::from_database(database.clone())
+                        let conversations = crate::state::sqlite::conversation_store(database.clone())
                             .map_err(|error| ChatTurnError::from(error.to_string()))?;
-                        let state = echo_agent::state::SqliteRuntimeStateStore::from_database(database)
+                        let state = crate::state::sqlite::runtime_state_store(database)
                             .map_err(|error| ChatTurnError::from(error.to_string()))?;
                         // Keep import recovery's future out of the hot driver
                         // frame, which is nested inside several task locals.
                         Some(Box::pin(
                             crate::managed_conversation::prepare_ordinary_runtime_for_execution(
-                                &conversations, &state, agent, base,
+                                conversations.as_ref(), state.as_ref(), agent, base,
                             ),
                         ).await.map_err(|error| ChatTurnError::from(error.to_string()))?)
                     }

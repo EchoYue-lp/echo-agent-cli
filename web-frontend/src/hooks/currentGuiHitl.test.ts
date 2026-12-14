@@ -219,6 +219,27 @@ describe('current GUI HITL projection', () => {
     expect(controller.canSubmit(identity)).toBe(false);
   });
 
+  it.each([[[]], [[item()]]])(
+    'follows an empty live page to the current requests: %j',
+    async (items) => {
+      invoke
+        .mockResolvedValueOnce(page([], { has_more: true, next_cursor: 'opaque-next-phase' }))
+        .mockResolvedValueOnce(page(items));
+      const controller = new CurrentGuiHitlController(scope, () => true);
+      await controller.refresh();
+      expect(invoke).toHaveBeenCalledTimes(2);
+      expect(invoke).toHaveBeenLastCalledWith(
+        'get_current_gui_hitl_requests',
+        expect.objectContaining({ afterCursor: 'opaque-next-phase', limit: 50 })
+      );
+      expect(useChatStore.getState().currentGuiHitl).toMatchObject({
+        items,
+        reading: false,
+        hasMore: false,
+      });
+    }
+  );
+
   it('reads one bounded live-first page, only continues on demand, and deduplicates the original identity', async () => {
     invoke
       .mockResolvedValueOnce(

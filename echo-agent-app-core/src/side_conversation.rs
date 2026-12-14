@@ -350,11 +350,33 @@ impl SideConversationService {
         workspace_id: &str,
         parent_conversation_id: &str,
     ) -> Result<Vec<SideConversationEntry>, SideConversationError> {
+        let parent_conversation_id = parent_conversation_id.to_owned();
+        self.list_for_parents(
+            store,
+            workspace_id,
+            std::slice::from_ref(&parent_conversation_id),
+        )
+        .await
+    }
+
+    pub async fn list_for_parents(
+        &self,
+        store: Arc<dyn ConversationStore>,
+        workspace_id: &str,
+        parent_conversation_ids: &[String],
+    ) -> Result<Vec<SideConversationEntry>, SideConversationError> {
+        let parent_conversation_ids = parent_conversation_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::HashSet<_>>();
+        if parent_conversation_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut entries = Vec::new();
         for group in self.router.list_group_records().await? {
             if group.side_conversation.is_none()
                 || group.leader.workspace_id.as_str() != workspace_id
-                || group.leader.conversation_id != parent_conversation_id
+                || !parent_conversation_ids.contains(group.leader.conversation_id.as_str())
             {
                 continue;
             }

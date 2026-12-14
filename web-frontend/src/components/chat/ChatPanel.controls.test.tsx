@@ -588,7 +588,7 @@ describe('真实流式消息与等待状态', () => {
     act(() => useChatStore.getState().applyFinalAnswer(id, '完整回复 中文'));
     act(() => useChatStore.getState().settleAssistantMessage(id));
     expect(screen.getByText('完整回复 中文')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '分叉会话' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '分拆对话' })).toBeTruthy();
     expect(container.querySelectorAll('.spinner')).toHaveLength(0);
   });
 
@@ -614,9 +614,11 @@ describe('真实流式消息与等待状态', () => {
       ],
     });
     render(<ChatPanel />);
-    expect(screen.queryByRole('button', { name: '分叉会话' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '分拆对话' })).toBeNull();
     act(() => useChatStore.getState().applyFinalAnswer('reply-final', '已通过原运行时收尾的回答'));
-    expect(screen.getAllByRole('button', { name: '分叉会话' })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: '分拆对话' })).toHaveLength(1);
+    act(() => useChatStore.getState().appendLocalAssistantNote('保存状态提示'));
+    expect(screen.getAllByRole('button', { name: '分拆对话' })).toHaveLength(1);
   });
 
   it('仅有空白正文时继续等待，首个正文字符到达后由真实气泡承接', () => {

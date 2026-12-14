@@ -1,7 +1,8 @@
 //! IM 的实时通知只保存日志位置，网络发送不再拥有原始事件队列。
 use super::ChannelRenderEvent;
 use crate::chat_driver::{ChatDriverEvent, ChatSink};
-use crate::chat_event_log::{ChatEventEnvelope, ChatEventLog};
+use crate::chat_event_log::{ChannelEventOrigin, ChatEventEnvelope, ChatEventLog, channel_io};
+use echo_agent::error::{ReactError, Result as AgentResult};
 use futures::StreamExt;
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ pub(super) struct ChannelJournalSink {
     #[cfg(test)]
     root: String,
     head: tokio::sync::watch::Sender<u64>,
+    compact: bool,
     // 与原控制流共同持有 EOF；不因 receiver 关闭取消业务。
     _lifetime: tokio::sync::mpsc::Sender<ChannelRenderEvent>,
 }
@@ -28,10 +30,11 @@ impl ChannelJournalSink {
         let root = root.to_string();
         #[cfg(test)]
         let trace_root = root.clone();
-        let mut reader = crate::chat_event_log::channel_io(move || {
+        let (mut reader, origin, compact) = channel_io(move || {
             let reader = log.channel_reader(&workspace, conversation.as_deref(), &root)?;
+            let origin = reader.origin()?;
+            let compact = origin.uses_compact_im_output()?;
             if let Some(conversation) = conversation.as_deref() {
-                let origin = reader.origin()?;
                 log.record_channel_delivery_at(
                     &workspace,
                     conversation,
@@ -44,20 +47,29 @@ impl ChannelJournalSink {
                     },
                     Some(&origin),
                 )?;
+            } else if compact {
+                return Err(crate::chat_event_log::ChatEventLogError::InvalidIdentity(
+                    "compact IM output requires a conversation".into(),
+                ));
             }
-            Ok::<_, crate::chat_event_log::ChatEventLogError>(reader)
+            Ok::<_, crate::chat_event_log::ChatEventLogError>((reader, origin, compact))
         })
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
-        let origin = reader.origin().map_err(|error| error.to_string())?;
         let source_origin = origin.clone();
         let (head, mut changed) = tokio::sync::watch::channel(reader.position());
         let source = async_stream::try_stream! {
-            yield ChannelRenderEvent::Origin(source_origin);
+            yield ChannelRenderEvent::Origin(source_origin.clone());
+            let mut compact_after = (reader.position(), u64::MAX);
             loop {
                 let target = *changed.borrow_and_update();
-                while reader.position() < target {
+                if compact {
+                    let mut selected = compact_source(&source_origin, &mut compact_after, target);
+                    while let Some(event) = selected.next().await {
+                        yield event?;
+                    }
+                } else { while reader.position() < target {
                     let before = reader.position();
                     let (next, batch) = crate::chat_event_log::channel_io(move || {
                         let batch = reader.read_batch_through(target);
@@ -71,13 +83,16 @@ impl ChannelJournalSink {
                         Err(echo_agent::error::ReactError::Other("IM journal read made no progress before its published head".into()))?;
                     }
                     for envelope in batch {
-                        if public_event(&envelope.payload) {
-                            #[cfg(test)] super::trace_channel_boundary("journal.source.read-public");
-                            yield ChannelRenderEvent::Journaled(Box::new(envelope));
+                        if render_event(&envelope.payload) {
+                            #[cfg(test)]
+                            if public_event(&envelope.payload) {
+                                super::trace_channel_boundary("journal.source.read-public");
+                            }
+                            yield ChannelRenderEvent::JournalRead(Box::new(envelope));
                         }
                     }
                     tokio::task::yield_now().await;
-                }
+                } }
                 if changed.changed().await.is_err() { break; }
             }
         }
@@ -89,11 +104,53 @@ impl ChannelJournalSink {
                 #[cfg(test)]
                 root: trace_root,
                 head,
+                compact,
                 _lifetime: tx,
             }),
             origin,
         ))
     }
+}
+
+fn compact_source<'a>(
+    origin: &'a ChannelEventOrigin,
+    after: &'a mut (u64, u64),
+    through: u64,
+) -> futures::stream::BoxStream<'a, AgentResult<ChannelRenderEvent>> {
+    async_stream::try_stream! {
+        while after.0 < through || (after.0 == through && after.1 != u64::MAX) {
+            let capture = origin.clone();
+            let cursor = *after;
+            let output = channel_io(move || capture.read_compact_im_output(cursor, through))
+                .await
+                .map_err(ReactError::Other)?
+                .map_err(|error| ReactError::Other(error.to_string()))?;
+            let Some((next, output)) = output else {
+                *after = (through, u64::MAX);
+                break;
+            };
+            *after = next;
+            yield ChannelRenderEvent::CompactOutput(next, output);
+        }
+    }.boxed()
+}
+
+pub(super) fn compact_terminal_source(
+    origin: &ChannelEventOrigin,
+    cursor: Option<(u64, u64)>,
+) -> futures::stream::BoxStream<'_, AgentResult<ChannelRenderEvent>> {
+    async_stream::try_stream! {
+        let capture = origin.clone();
+        let through = channel_io(move || capture.seal_compact_im_terminal())
+            .await
+            .map_err(ReactError::Other)?
+            .map_err(|error| ReactError::Other(error.to_string()))?;
+        let mut after = cursor.unwrap_or((origin.compact_im_after(), u64::MAX));
+        let mut selected = compact_source(origin, &mut after, through);
+        while let Some(event) = selected.next().await {
+            yield event?;
+        }
+    }.boxed()
 }
 
 pub(super) fn recovered_source(
@@ -106,6 +163,25 @@ pub(super) fn recovered_source(
     render_terminal_notice: bool,
 ) -> futures::stream::BoxStream<'static, echo_agent::error::Result<ChannelRenderEvent>> {
     async_stream::try_stream! {
+        let capture = Arc::clone(&log);
+        let scope = (workspace.clone(), conversation.clone(), root.clone());
+        let compact = channel_io(move || {
+            let origin = capture.channel_existing_origin(&scope.0, &scope.1, &scope.2)?;
+            Ok::<_, crate::chat_event_log::ChatEventLogError>(
+                origin.uses_compact_im_output()?.then_some(origin),
+            )
+        }).await.map_err(ReactError::Other)?.map_err(|error| ReactError::Other(error.to_string()))?;
+        if let Some(origin) = compact {
+            yield ChannelRenderEvent::Origin(origin.clone());
+            let capture = origin.clone();
+            let has_terminal_receipt = outcome.is_some();
+            let through = channel_io(move || {
+                if has_terminal_receipt { capture.seal_compact_im_terminal() } else { capture.compact_im_head() }
+            }).await.map_err(ReactError::Other)?.map_err(|error| ReactError::Other(error.to_string()))?;
+            let mut cursor = (after, u64::MAX);
+            let mut selected = compact_source(&origin, &mut cursor, through);
+            while let Some(event) = selected.next().await { yield event?; }
+        } else {
         let mut reader = crate::chat_event_log::channel_io(move || log.channel_reader_after(&workspace, Some(&conversation), &root, after))
             .await.map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?
             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
@@ -116,9 +192,10 @@ pub(super) fn recovered_source(
                 .await.map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             reader = next;
             for event in batch.map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))? {
-                if public_event(&event.payload) { yield ChannelRenderEvent::Journaled(Box::new(event)); }
+                if render_event(&event.payload) { yield ChannelRenderEvent::JournalRead(Box::new(event)); }
             }
             if reader.position() == before { break; }
+        }
         }
         match outcome {
             Some(outcome) if render_terminal_notice => yield ChannelRenderEvent::Terminal(outcome),
@@ -134,6 +211,19 @@ pub(super) fn snapshot_source(
 ) -> futures::stream::BoxStream<'static, echo_agent::error::Result<ChannelRenderEvent>> {
     async_stream::try_stream! {
         let capture=origin.clone();
+        let compact = channel_io(move || capture.uses_compact_im_output())
+            .await.map_err(ReactError::Other)?.map_err(|error| ReactError::Other(error.to_string()))?;
+        if compact {
+            yield ChannelRenderEvent::Origin(origin.clone());
+            let capture = origin.clone();
+            let through = channel_io(move || capture.compact_im_head())
+                .await.map_err(ReactError::Other)?.map_err(|error| ReactError::Other(error.to_string()))?;
+            let mut after = (origin.compact_im_after(), u64::MAX);
+            let mut selected = compact_source(&origin, &mut after, through);
+            while let Some(event) = selected.next().await { yield event?; }
+            return;
+        }
+        let capture=origin.clone();
         let mut reader=crate::chat_event_log::channel_io(move ||capture.snapshot_reader()).await.map_err(echo_agent::error::ReactError::Other)?.map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
         yield ChannelRenderEvent::Origin(origin);
         loop {
@@ -141,7 +231,7 @@ pub(super) fn snapshot_source(
             let (next,batch)=crate::chat_event_log::channel_io(move || {let batch=reader.read_batch();(reader,batch)}).await.map_err(echo_agent::error::ReactError::Other)?;
             reader=next;
             for event in batch.map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))? {
-                if public_event(&event.payload) {yield ChannelRenderEvent::Journaled(Box::new(event));}
+                if render_event(&event.payload) {yield ChannelRenderEvent::JournalRead(Box::new(event));}
             }
             if reader.position()==before {break;}
             tokio::task::yield_now().await;
@@ -166,7 +256,10 @@ impl ChatSink for ChannelJournalSink {
 
         // Private reasoning/tool/usage facts are already durable. Only a
         // public qualification advances this projection's wakeup boundary.
-        if public_event(&envelope.payload) {
+        if public_event(&envelope.payload)
+            || (self.compact && matches!(&envelope.payload, ChatDriverEvent::TurnStatus { status }
+                if crate::chat_event_log::turn_status_is_terminal(status)))
+        {
             self.head
                 .send_modify(|head| *head = (*head).max(envelope.sequence));
         }
@@ -189,6 +282,17 @@ fn public_event(event: &ChatDriverEvent) -> bool {
         // observation 不能再投递一份缺少 /reply target 的提示。
         _ => false,
     }
+}
+
+fn render_event(event: &ChatDriverEvent) -> bool {
+    use echo_agent::agent::{AgentEvent, AssistantPhase};
+    public_event(event)
+        || matches!(
+            event,
+            ChatDriverEvent::Agent(envelope)
+                if matches!(&envelope.payload, AgentEvent::AssistantMessage { block }
+                    if block.phase == AssistantPhase::Unknown)
+        )
 }
 
 #[cfg(test)]
@@ -285,7 +389,7 @@ mod tests {
         let event = tokio::time::timeout(std::time::Duration::from_secs(10), source.next())
             .await?
             .ok_or_else(|| anyhow::anyhow!("missing confirmed body"))??;
-        let ChannelRenderEvent::Journaled(event) = event else {
+        let ChannelRenderEvent::JournalRead(event) = event else {
             return Err(anyhow::anyhow!("missing original envelope"));
         };
         assert_eq!(event.sequence, 5002);

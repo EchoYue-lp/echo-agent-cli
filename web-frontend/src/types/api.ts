@@ -1510,15 +1510,21 @@ export interface FullConfigUpdateRequest {
 // ── MCP 配置类型 ──
 
 export interface McpConfig {
+  $schema?: string | null;
   mcpServers: Record<string, McpServerEntry>;
 }
 
 export interface McpServerEntry {
+  type?: string;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
+  env_passthrough?: string[];
+  cwd?: string;
   url?: string;
   headers?: Record<string, string>;
+  bearer_token_env_var?: string;
+  env_http_headers?: Record<string, string>;
   transport?: string;
   disabled?: boolean;
 }

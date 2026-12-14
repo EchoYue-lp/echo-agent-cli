@@ -20,6 +20,7 @@ fn body(bytes: Option<u64>) -> StoreHistoryContentRef {
 }
 fn info() -> StoreHistoryMessageInfo {
     StoreHistoryMessageInfo {
+        confirmed_answer: None,
         metadata_extensions: None,
         canonical_ordinal: u64::MAX,
         native: true,

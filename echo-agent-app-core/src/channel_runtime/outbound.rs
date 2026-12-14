@@ -3,9 +3,9 @@
 pub(super) const CHANNEL_CONTROL_QUEUE_CAPACITY: usize = 16;
 #[cfg(test)]
 pub(super) const TEST_EVENT_CAPTURE_CAPACITY: usize = 64;
-pub(super) const CHANNEL_PUBLIC_MESSAGE_BYTES: usize = 512 * 1024;
-pub(super) const CHANNEL_LONG_MESSAGE_NOTICE: &str =
-    "这条消息较长，未通过 IM 展开；请在应用中查看对应任务或会话。";
+pub(super) use crate::chat_event_log::{
+    CHANNEL_OVERSIZE_MESSAGE as CHANNEL_LONG_MESSAGE_NOTICE, CHANNEL_PUBLIC_MESSAGE_BYTES,
+};
 
 // 仅隔离 envelope 形状测试的捕获器；生产使用 ChannelJournalSink。
 #[cfg(test)]

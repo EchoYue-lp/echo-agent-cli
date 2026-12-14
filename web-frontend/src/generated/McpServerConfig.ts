@@ -7,9 +7,12 @@ export type McpServerConfig = {
   command: string | null;
   args: Array<string>;
   env: { [key: string]: string };
+  env_passthrough?: Array<string>;
   cwd: string | null;
   url: string | null;
   headers: { [key: string]: string };
+  bearer_token_env_var?: string | null;
+  env_http_headers?: { [key: string]: string };
   transport: string | null;
   disabled: boolean;
 };

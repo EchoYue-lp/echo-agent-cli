@@ -64,6 +64,44 @@ function callbacks() {
 }
 
 describe('HitlDialog', () => {
+  it('keeps the composer clear when a continuation cursor has no confirmed request', () => {
+    const current = {
+      binding: 'scope',
+      reading: false,
+      error: null,
+      items: [],
+      nextCursor: 'next-phase',
+      hasMore: true,
+      loadingIdentity: null,
+      detailError: null,
+    };
+    const more = vi.fn().mockResolvedValue(undefined);
+    const props = { ...callbacks(), onMoreRequests: more };
+    const view = render(<HitlDialog requests={[]} current={current} {...props} />);
+    expect(view.container.textContent).toBe('');
+    view.rerender(
+      <HitlDialog
+        requests={[]}
+        current={{
+          ...current,
+          items: [
+            {
+              identity: input.identity,
+              status: 'pending',
+              outcome: null,
+              revision: 'current-request',
+              gui_eligible: true,
+            },
+          ],
+        }}
+        {...props}
+      />
+    );
+    expect(screen.getByRole('button', { name: '载入原请求' })).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: '更多请求' }));
+    expect(more).toHaveBeenCalledOnce();
+  });
+
   it('requires an explicit original-source load and offers no reply button for a current locator', async () => {
     const props = callbacks();
     const load = vi.fn().mockResolvedValue(true);

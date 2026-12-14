@@ -170,6 +170,7 @@ struct ActiveForegroundTurn {
     observation_tx: watch::Sender<Option<ChatTurnError>>,
     retained_resources: Mutex<Vec<ForegroundRetainedResource>>,
     projection_owner: Mutex<Option<crate::tool_execution_projection::ToolProjectionOwner>>,
+    preview: Mutex<Option<Arc<crate::chat_preview::ChatPreviewHub>>>,
     driver_started: AtomicBool,
     physical_result_observed: AtomicBool,
     settlement_owner_started: AtomicBool,
@@ -804,6 +805,7 @@ impl ForegroundTurnControl {
             observation_tx,
             retained_resources: Mutex::new(Vec::new()),
             projection_owner: Mutex::new(None),
+            preview: Mutex::new(None),
             driver_started: AtomicBool::new(false),
             physical_result_observed: AtomicBool::new(false),
             settlement_owner_started: AtomicBool::new(false),
@@ -841,6 +843,43 @@ impl ForegroundTurnControl {
                 conversation_id: conversation_id.to_string(),
             })
             .map(|entry| entry.snapshot())
+    }
+
+    /// The original GUI turn can supply a read-only snapshot of its current draft.
+    pub fn preview_snapshot(
+        &self,
+        workspace_id: &str,
+        workspace_generation: &str,
+        conversation_id: &str,
+        expected_root_turn_id: &str,
+        expected_active_turn_id: &str,
+    ) -> Option<crate::chat_preview::ChatPreviewSnapshot> {
+        let entry = self
+            .inner
+            .state
+            .lock()
+            .ok()?
+            .active
+            .get(&ForegroundTurnKey {
+                workspace_id: workspace_id.to_owned(),
+                surface: ForegroundTurnSurface::Gui,
+                conversation_id: conversation_id.to_owned(),
+            })?
+            .clone();
+        if entry.root_turn_id != expected_root_turn_id || entry.cancel.is_cancelled() {
+            return None;
+        }
+        if entry.active_agent_turn_id() != expected_active_turn_id {
+            return None;
+        }
+        let preview = entry.preview.lock().ok()?.clone()?;
+        let snapshot = preview.snapshot(
+            workspace_generation,
+            expected_root_turn_id,
+            expected_active_turn_id,
+        )?;
+        (!entry.cancel.is_cancelled() && entry.active_agent_turn_id() == expected_active_turn_id)
+            .then_some(snapshot)
     }
 
     /// Capture original coordinates and their producer/I/O receipt under the
@@ -1619,6 +1658,14 @@ impl ForegroundTurnControl {
         if entry.observation_tx.borrow().is_some() {
             return;
         }
+        let preview = entry
+            .preview
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(preview) = preview {
+            preview.close(echo_agent::agent::AssistantPreviewResetReason::Finished);
+        }
         let mut receipts = entry
             .retained_resources
             .lock()
@@ -1741,6 +1788,16 @@ pub struct ForegroundTurnLease {
 }
 
 impl ForegroundTurnLease {
+    pub fn bind_preview(&self, preview: Arc<crate::chat_preview::ChatPreviewHub>) {
+        if self.entry.key.surface == ForegroundTurnSurface::Gui {
+            self.entry
+                .preview
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get_or_insert(preview);
+        }
+    }
+
     pub(crate) fn bind_projection_owner(
         &self,
         owner: crate::tool_execution_projection::ToolProjectionOwner,

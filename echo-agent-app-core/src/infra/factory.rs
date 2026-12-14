@@ -26,7 +26,6 @@ type Result<T, E = echo_agent::error::ReactError> = std::result::Result<T, E>;
 
 /// Default context window size in tokens (396K).
 const DEFAULT_CONTEXT_WINDOW: usize = 396_000;
-pub(crate) const EKO_MODEL_CRITIC_OWNER: &str = "eko:model-generation";
 
 /// Default max output tokens when not configured (sensible for 128K context models).
 const DEFAULT_MAX_TOKENS: u32 = 8192;
@@ -450,8 +449,6 @@ impl AgentModelConsumers {
                 max_tokens,
                 thinking,
                 token_limit,
-                critic_owner,
-                cache_user_id,
             ) = inherited
                 .handle
                 .read(|agent| {
@@ -461,8 +458,6 @@ impl AgentModelConsumers {
                         agent.config().get_max_tokens(),
                         agent.thinking().cloned(),
                         agent.config().get_token_limit(),
-                        agent.critic_owner().map(str::to_owned),
-                        agent.config().get_cache_user_id().map(str::to_owned),
                     )
                 })
                 .await;
@@ -473,19 +468,6 @@ impl AgentModelConsumers {
                 )
             })?;
             config.model = model.clone();
-            let critic = if critic_owner.as_deref() == Some(EKO_MODEL_CRITIC_OWNER) {
-                let mut critic = echo_agent::agent::critic::LlmCritic::new(client.clone())
-                    .with_pass_threshold(7.0);
-                if let Some(cache_user_id) = cache_user_id {
-                    critic = critic.with_cache_user_id(cache_user_id);
-                }
-                echo_agent::agent::PreparedCriticUpdate::ReplaceOwned {
-                    owner: EKO_MODEL_CRITIC_OWNER.into(),
-                    critic: Arc::new(critic),
-                }
-            } else {
-                echo_agent::agent::PreparedCriticUpdate::Preserve
-            };
             publications.push(
                 inherited
                     .handle
@@ -496,7 +478,7 @@ impl AgentModelConsumers {
                         max_tokens,
                         thinking,
                         token_limit,
-                        critic,
+                        echo_agent::agent::PreparedCriticUpdate::Preserve,
                     )
                     .await
                     .map_err(|error| {
@@ -695,10 +677,9 @@ pub(crate) fn agent_business_database(
 ) -> std::result::Result<echo_agent::sqlite::SqliteDatabase, String> {
     let conversation = params
         .conversation_store
-        .as_ref()
-        .and_then(|store| store.transaction_participant())
-        .and_then(|value| value.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
-        .map(|store| store.database().clone());
+        .as_deref()
+        .and_then(echo_agent::memory::SqliteConversationTransaction::for_store)
+        .map(|participant| participant.database().clone());
     let task = params
         .task_runtime_store
         .as_ref()
@@ -1009,10 +990,10 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
 
     let artifact_config = params
         .conversation_store
+        .as_deref()
+        .and_then(echo_agent::memory::SqliteConversationTransaction::for_store)
         .as_ref()
-        .and_then(|store| store.transaction_participant())
-        .and_then(|value| value.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
-        .and_then(|store| store.database().path().parent())
+        .and_then(|participant| participant.database().path().parent())
         .filter(|root| root.is_absolute())
         .map(|root| tool_output_artifact_config_at(root.join("artifacts")))
         .unwrap_or_else(|| tool_output_artifact_config(params.workspace_data_root.as_deref()));
@@ -1182,12 +1163,10 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
     #[cfg(not(test))]
     let state_store = match params.state_store.clone() {
         Some(store) => Some(store),
-        None => Some(Arc::new(
-            echo_agent::state::SqliteRuntimeStateStore::from_database(agent_business_database(
-                params,
-            )?)
-            .map_err(|error| format!("initialize runtime SQLite store: {error}"))?,
-        ) as Arc<dyn RuntimeStateStore>),
+        None => Some(
+            crate::state::sqlite::runtime_state_store(agent_business_database(params)?)
+                .map_err(|error| format!("initialize runtime SQLite store: {error}"))?,
+        ),
     };
     #[cfg(test)]
     let state_store = params.state_store.clone();
@@ -1245,28 +1224,6 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
     )));
     let cache_user_id = load_or_create_cache_user_id();
     agent.config_mut().set_cache_user_id(&cache_user_id);
-
-    // Inject LlmCritic for self-verification. The critic scores the agent's
-    // 原生最终回答候选；低于阈值（7.0）时注入反馈并继续原循环。
-    // agent retries (up to verifier_max_retries=2).
-    // The critic consumes the exact prepared transport used by the parent;
-    // it never re-resolves global config or assumes Chat Completions.
-    // Fail-open on errors (verify.rs:91-93) ensures the main flow is never
-    // blocked if the critic LLM call fails.
-    if let Some(prepared) = prepared_llm.as_ref() {
-        agent.set_owned_critic(
-            EKO_MODEL_CRITIC_OWNER,
-            std::sync::Arc::new(
-                echo_agent::agent::critic::LlmCritic::new(prepared.client.clone())
-                    .with_pass_threshold(7.0)
-                    .with_cache_user_id(cache_user_id.clone()),
-            ),
-        );
-        agent.config_mut().set_verifier_enabled(true);
-        tracing::info!(
-            "main agent: Critic self-verification enabled (threshold=7.0, max_retries=2)"
-        );
-    }
 
     tracing::info!(
         has_llm_config = injected_llm_config.is_some(),

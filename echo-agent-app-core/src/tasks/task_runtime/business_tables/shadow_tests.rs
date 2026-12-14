@@ -270,7 +270,7 @@ fn indexed_header_queries_do_not_hydrate_unselected_run_state() -> Result<()> {
 }
 
 #[test]
-fn goal_current_requirements_and_evidence_survive_history_trim_without_forged_completion()
+fn legacy_goal_events_do_not_create_current_proof_or_complete_the_run()
 -> Result<()> {
     let directory = tempfile::tempdir()?;
     let database = open_database(directory.path())?;
@@ -296,23 +296,14 @@ fn goal_current_requirements_and_evidence_survive_history_trim_without_forged_co
         ),
     ];
     shadow.append_event_batch("run", events)?;
-    database.transaction_blocking(None, |connection| {
-        connection
-            .execute(
-                "DELETE FROM echo_agent_task_record WHERE record_kind='event'",
-                [],
-            )
-            .map(|_| ())
-            .map_err(error)
+    let proof_rows = database.read_blocking(None, |connection| {
+        connection.query_row(
+            "SELECT COUNT(*) FROM echo_agent_task_record WHERE record_kind IN ('goal_requirement','goal_evidence')",
+            [],
+            |row| row.get::<_, i64>(0),
+        ).map_err(error)
     })?;
-    let requirements = shadow.read_goal_requirements("run")?;
-    let evidence = shadow.read_goal_evidence("run")?;
-    assert_eq!(requirements.len(), 1);
-    assert_eq!(evidence.len(), 1);
-    assert_eq!(
-        evidence.first().map(|item| item.status),
-        Some(super::super::types::RequirementEvidenceStatus::Failed)
-    );
+    assert_eq!(proof_rows, 0);
     assert_eq!(
         shadow.read_run_state("run")?.map(|state| state.run.status),
         Some(super::super::types::TaskRunStatus::Pending)
@@ -478,40 +469,5 @@ fn original_native_and_direct_result_sources_survive_pruning_with_single_body_an
         reopened.current_native_fact("run", &event_id).is_err(),
         "content SHA-valid but foreign body pin must be rejected"
     );
-    Ok(())
-}
-
-#[test]
-fn goal_required_fact_status_and_canonical_cross_entity_payload_cannot_hide_requirements()
--> Result<()> {
-    for corruption in ["status", "canonical-foreign"] {
-        let directory = tempfile::tempdir()?;
-        let database = open_database(directory.path())?;
-        super::ensure_task_runtime_schema(&database)?;
-        let shadow = SqliteTaskShadow::open(database.clone(), SCOPE)?;
-        shadow.publish_initial_event_batch("run", vec![run_created("run")])?;
-        for id in ["first", "second"] {
-            let requirement = serde_json::json!({"requirement_id":id,"goal_revision":1,"title":id,"description":"original requirement","requirement_sha256":"0".repeat(64),"required_artifacts":[],"execution_checks":[],"acceptance_criteria":[]});
-            shadow.append_event_batch(
-                "run",
-                vec![super::super::run_authority::RuntimeJournalEvent::new(
-                    "run",
-                    None,
-                    RuntimeEventKind::GoalRequirementRecorded,
-                    serde_json::json!({"requirement":requirement}),
-                    super::tests::event_time(),
-                )],
-            )?;
-        }
-        database.transaction_blocking(None,|connection|{
-            let sql=if corruption=="status" {"UPDATE echo_agent_task_record SET status='goal_revision:2' WHERE run_id='run' AND record_kind='goal_requirement' AND record_id='first'"}
-                else {"UPDATE echo_agent_task_record SET payload_content_id=(SELECT payload_content_id FROM echo_agent_task_record WHERE run_id='run' AND record_kind='goal_requirement' AND record_id='second') WHERE run_id='run' AND record_kind='goal_requirement' AND record_id='first'"};
-            connection.execute(sql,[]).map_err(error)?;Ok(())
-        })?;
-        assert!(
-            shadow.read_goal_requirements("run").is_err(),
-            "{corruption} cannot turn required work into an empty successful Goal"
-        );
-    }
     Ok(())
 }

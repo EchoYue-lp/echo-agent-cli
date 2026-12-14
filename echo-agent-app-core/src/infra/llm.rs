@@ -166,27 +166,6 @@ pub(crate) async fn prepare_agent_model_publication(
     prepared: &PreparedRuntimeLlm,
     token_limit: usize,
 ) -> Result<PreparedAgentModelPublication, String> {
-    let (critic_owner, cache_user_id) = handle
-        .read(|agent| {
-            (
-                agent.critic_owner().map(str::to_string),
-                agent.config().get_cache_user_id().map(str::to_string),
-            )
-        })
-        .await;
-    let critic = if critic_owner.as_deref() == Some(EKO_MODEL_CRITIC_OWNER) {
-        let mut critic = echo_agent::agent::critic::LlmCritic::new(prepared.client.clone())
-            .with_pass_threshold(7.0);
-        if let Some(cache_user_id) = cache_user_id {
-            critic = critic.with_cache_user_id(cache_user_id);
-        }
-        echo_agent::agent::PreparedCriticUpdate::ReplaceOwned {
-            owner: EKO_MODEL_CRITIC_OWNER.to_string(),
-            critic: Arc::new(critic),
-        }
-    } else {
-        echo_agent::agent::PreparedCriticUpdate::Preserve
-    };
     let generation = handle
         .prepare_model_generation(
             prepared.config.clone(),
@@ -195,7 +174,7 @@ pub(crate) async fn prepare_agent_model_publication(
             runtime.max_tokens.or(Some(DEFAULT_MAX_TOKENS)),
             prepared.thinking.clone(),
             token_limit,
-            critic,
+            echo_agent::agent::PreparedCriticUpdate::Preserve,
         )
         .await
         .map_err(|error| format!("Failed to prepare agent model generation: {error}"))?;
@@ -239,9 +218,7 @@ pub(crate) async fn prepare_agent_model_deactivation(
     handle: &AgentHandle,
     consumers: AgentModelConsumers,
 ) -> PreparedAgentModelDeactivation {
-    let generation = handle
-        .prepare_model_deactivation(Some(EKO_MODEL_CRITIC_OWNER.to_string()))
-        .await;
+    let generation = handle.prepare_model_deactivation(None).await;
     let mut inherited = Vec::with_capacity(consumers.inherited_factories.len());
     for factory in consumers.inherited_factories.iter() {
         inherited.push(factory.handle.prepare_model_deactivation(None).await);

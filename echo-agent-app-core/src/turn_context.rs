@@ -664,9 +664,9 @@ mod tests {
             crate::tasks::task_runtime::compact_context::task_runtime_projection_registry(),
             turn_prompt_context_registry(),
         ))));
-        // 与生产factory相同的真实传输/阈值接线；不替换成通过型假Critic。
+        // 本夹具显式启用 Framework Critic，检验配置校验时的生命周期。
         react.set_owned_critic(
-            crate::infra::EKO_MODEL_CRITIC_OWNER,
+            "explicit-fixture-critic",
             Arc::new(echo_agent::agent::critic::LlmCritic::new(client).with_pass_threshold(7.0)),
         );
         react.config_mut().set_verifier_enabled(true);
@@ -717,7 +717,7 @@ mod tests {
             "outcome_debug": format!("{driven:?}"), "agent_close_debug": format!("{close:?}"),
             "fixture_observations": requests, "clock_aged": false,
             "real_OpenAiClient_and_ShellTool": true,
-            "factory_scope": "actual EKO drive_chat/projector/command policy/default budget/Critic; not full AppState/factory/bootstrap/native GUI",
+            "factory_scope": "actual EKO drive_chat/projector/command policy/default budget/opt-in Critic; not full AppState/factory/bootstrap/native GUI",
             "source_EOF_scope": "original drive_chat return after owned driver finishes; no fixture server-close inference",
             "fixture_owner_must_close_and_join_after_test": true
         });

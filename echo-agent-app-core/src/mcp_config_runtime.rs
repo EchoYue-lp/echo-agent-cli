@@ -2029,9 +2029,7 @@ fn validate_mcp_config(config: &McpConfigFile) -> Result<(), McpConfigRuntimeErr
                 "server name must not be empty".to_string(),
             ));
         }
-        let mut enabled_entry = entry.clone();
-        enabled_entry.disabled = false;
-        enabled_entry.to_server_config(name).map_err(|error| {
+        entry.validate_config(name).map_err(|error| {
             McpConfigRuntimeError::Validation(format!("server '{name}': {error}"))
         })?;
     }

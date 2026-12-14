@@ -151,6 +151,7 @@ pub fn build_tauri_app(
             // MCP
             commands::mcp::list_mcp_servers,
             commands::mcp::connect_mcp_server,
+            commands::mcp::upsert_mcp_server,
             commands::mcp::disconnect_mcp_server,
             commands::mcp::toggle_mcp_server,
             commands::mcp::get_mcp_config,
@@ -220,6 +221,7 @@ pub fn build_tauri_app(
             commands::chat::send_chat_message,
             commands::chat::steer_chat_message,
             commands::chat::get_active_chat_turn,
+            commands::chat::get_active_chat_preview,
             commands::chat::replay_chat_events,
             commands::chat::get_current_gui_hitl_requests,
             commands::chat::get_current_gui_hitl_request,

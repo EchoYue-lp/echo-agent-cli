@@ -2289,23 +2289,29 @@ async fn resolve_import_context(
     digest: &str,
     cancel: &CancellationToken,
 ) -> Result<ImportContext, ChatEventLogError> {
-    let sqlite = store
-        .transaction_participant()
-        .and_then(|value| value.downcast_ref::<SqliteConversationStore>())
-        .ok_or_else(|| {
-            invalid("native activity import indexed lookup is unsupported by this Store")
-        })?;
-    let holder = sqlite
-        .bounded_history_metadata_holder(
-            ctx,
-            conversation,
-            snapshot,
-            &format!("{BUNDLE_ROOT}/digest"),
-            digest,
-        )
-        .await
-        .map_err(storage)?
-        .ok_or_else(|| invalid("native activity import bundle holder is missing"))?;
+    let holder = if let Some(compact) = crate::state::TranscriptStore::for_store(store) {
+        compact
+            .history_activity_bundle_holder(ctx, conversation, snapshot, digest)
+            .await
+    } else {
+        let sqlite = store
+            .transaction_participant()
+            .and_then(|value| value.downcast_ref::<SqliteConversationStore>())
+            .ok_or_else(|| {
+                invalid("native activity import indexed lookup is unsupported by this Store")
+            })?;
+        sqlite
+            .bounded_history_metadata_holder(
+                ctx,
+                conversation,
+                snapshot,
+                &format!("{BUNDLE_ROOT}/digest"),
+                digest,
+            )
+            .await
+    }
+    .map_err(storage)?
+    .ok_or_else(|| invalid("native activity import bundle holder is missing"))?;
     let mut paths = source_paths(BUNDLE_ROOT);
     paths.extend(
         [

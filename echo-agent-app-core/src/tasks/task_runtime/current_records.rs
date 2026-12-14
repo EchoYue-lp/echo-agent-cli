@@ -70,6 +70,14 @@ impl RuntimeJournalEvent {
     pub(crate) fn event_type(&self) -> RuntimeEventKind {
         self.event_type
     }
+
+    pub(crate) fn is_plain_run_update(&self) -> bool {
+        matches!(
+            self.event_type,
+            RuntimeEventKind::RunGoalUpdated | RuntimeEventKind::RunAttachmentsUpdated
+        ) || (self.event_type == RuntimeEventKind::RunContinuationConfigured
+            && self.payload.get("pause_reason").is_none())
+    }
 }
 
 #[derive(Debug)]

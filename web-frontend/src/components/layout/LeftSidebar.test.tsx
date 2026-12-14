@@ -42,12 +42,15 @@ const mocks = vi.hoisted(() => ({
   conversation: {
     workspaceId: 'global',
     conversations: [],
+    conversationListNextOffset: null as number | null,
+    loadingMoreConversations: false,
     sideConversations: [],
     activeId: null as string | null,
     loadingId: null as string | null,
     isLoading: false,
     newConversationEpoch: 0,
     loadConversation: vi.fn(),
+    loadMoreConversations: vi.fn(),
     retainCurrentSelection: vi.fn(),
     startNew: vi.fn(),
     archiveConversation: vi.fn(),
@@ -130,6 +133,9 @@ beforeEach(() => {
   mocks.workspace.isLoading = false;
   mocks.conversation.workspaceId = 'a';
   mocks.conversation.conversations = [];
+  mocks.conversation.conversationListNextOffset = null;
+  mocks.conversation.loadingMoreConversations = false;
+  mocks.conversation.loadMoreConversations.mockReset();
   mocks.conversation.sideConversations = [];
   mocks.conversation.activeId = null;
   mocks.conversation.newConversationEpoch = 0;
@@ -168,6 +174,33 @@ beforeEach(() => {
 });
 
 describe('task and workspace navigation', () => {
+  it('renames a recent conversation by context menu or double-click in its own workspace', async () => {
+    let title = 'remote-task';
+    mocks.list.mockImplementation(async (id: string) =>
+      id === 'b' ? [task('remote-task', { title })] : []
+    );
+    mocks.conversation.renameConversation.mockImplementation(async (_id: string, name: string) => {
+      title = name;
+    });
+    const view = render(<LeftSidebar onNewTask={vi.fn()} />);
+    const row = await view.findByRole('button', { name: '打开任务 remote-task，b' });
+    fireEvent.contextMenu(row, { clientX: 30, clientY: 40 });
+    fireEvent.click(view.getByRole('button', { name: '重命名' }));
+    const input = view.getByRole('textbox', { name: '修改标题' });
+    fireEvent.change(input, { target: { value: '新的标题' } });
+    fireEvent.submit(input.closest('form')!);
+    const renamed = await view.findByRole('button', { name: '打开任务 新的标题，b' });
+    expect(mocks.conversation.renameConversation).toHaveBeenCalledExactlyOnceWith(
+      'remote-task',
+      '新的标题',
+      { workspaceId: 'b', workspaceGeneration: 'b-v1' }
+    );
+    fireEvent.doubleClick(renamed);
+    expect(view.getByRole('textbox', { name: '修改标题' })).toHaveProperty('value', '新的标题');
+    fireEvent.keyDown(view.getByRole('textbox', { name: '修改标题' }), { key: 'Escape' });
+    expect(view.queryByRole('textbox', { name: '修改标题' })).toBeNull();
+    expect(mocks.switchTo).not.toHaveBeenCalled();
+  });
   it('offers reconnect for a remote recent-task transition without loading the old chat', async () => {
     const remote = {
       ...workspace('b'),
@@ -869,6 +902,16 @@ it('shows all active workspace conversations without a recent/archive subheading
   expect(view.queryByText('最近会话')).toBeNull();
   expect(view.queryByText('管理归档')).toBeNull();
   expect(view.getByRole('button', { name: '打开会话 活跃会话6' })).toBeTruthy();
+});
+
+it('loads the next conversation metadata page from the expanded workspace list', () => {
+  mocks.workspace.current = workspace('a');
+  mocks.workspace.workspaces = [workspace('a')];
+  mocks.conversation.conversationListNextOffset = 50;
+  const view = render(<LeftSidebar onNewTask={() => undefined} />);
+  fireEvent.click(view.getByRole('button', { name: '打开工作空间 a' }));
+  fireEvent.click(view.getByRole('button', { name: '查看更多对话' }));
+  expect(mocks.conversation.loadMoreConversations).toHaveBeenCalledTimes(1);
 });
 
 it('keeps internal Subagent sessions out of recent tasks and workspace history', async () => {

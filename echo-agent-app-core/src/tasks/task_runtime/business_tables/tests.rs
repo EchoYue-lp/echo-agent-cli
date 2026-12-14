@@ -205,6 +205,40 @@ fn save_reopen_recovers_the_same_current_state_without_replay() -> Result<()> {
 }
 
 #[test]
+fn plain_continuation_config_restores_without_an_operation_receipt() -> Result<()> {
+    let database = database()?;
+    ensure_task_runtime_schema(&database)?;
+    let run = authority(&database, "run")?;
+    run.apply(command("create", vec![run_created("run")])?)?;
+    let event = RuntimeJournalEvent::new(
+        "run",
+        None,
+        RuntimeEventKind::RunContinuationConfigured,
+        serde_json::json!({"enabled": true, "token_budget": 1200}),
+        event_time(),
+    );
+    let receipt = run.apply(TaskRuntimeCommand::new("config", "append_events", vec![event])?)?;
+    assert_eq!(receipt.resulting_revision, 2);
+    database.read_blocking(None, |connection| {
+        super::store::validate_restore_run(
+            connection, database.database_id(), database.product_data_generation(), "run",
+        ).map_err(error)?;
+        let ids = connection
+            .query_row(
+                "SELECT group_concat(operation_id) FROM echo_agent_task_operation_receipt WHERE run_id = 'run'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(error)?;
+        assert_eq!(ids, "create");
+        Ok(())
+    })?;
+    let restored = authority(&database, "run")?.run_state()?.unwrap();
+    assert_eq!(restored.continuation.unwrap().token_budget, Some(1200));
+    Ok(())
+}
+
+#[test]
 fn same_operation_returns_its_receipt_and_a_different_digest_conflicts() -> Result<()> {
     let database = database()?;
     ensure_task_runtime_schema(&database)?;

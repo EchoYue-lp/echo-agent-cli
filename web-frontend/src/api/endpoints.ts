@@ -22,6 +22,7 @@ import type {
   TauriSkillInfo,
   TauriMcpServerInfo,
   McpConfig,
+  McpServerEntry,
   MemoryEntry,
   ReflectionReceipt,
   NamespacesResponse,
@@ -36,6 +37,7 @@ import type {
   CompressResponse,
   CompressionStats,
   ConversationListItem,
+  SideConversationEntry,
   ConversationRecord,
   ConversationHistoryContentPage,
   ConversationHistoryPage,
@@ -339,6 +341,21 @@ export const mcpApi = {
         }),
   getConfig: () =>
     isTauri() ? apiInvoke<McpConfig>('get_mcp_config') : get<McpConfig>('/mcp/config'),
+  upsert: async (requestScope: ExtensionRequestScope, name: string, server: McpServerEntry) => {
+    if (isTauri()) {
+      const receipt = await apiInvoke<ExtensionCommandReceipt>('upsert_mcp_server', {
+        requestScope,
+        name,
+        server,
+      });
+      return assertExtensionReceiptScope(receipt, requestScope);
+    }
+    const config = await mcpApi.getConfig();
+    return put<{ success: boolean; message?: string }>('/mcp/config', {
+      ...config,
+      mcpServers: { ...config.mcpServers, [name]: server },
+    });
+  },
   updateConfig: (requestScope: ExtensionRequestScope, config: McpConfig) =>
     isTauri()
       ? apiInvoke<ExtensionCommandReceipt>('update_mcp_config', {
@@ -753,10 +770,39 @@ export const conversationApi = {
       ...scope,
       id,
     }),
-  list: (workspaceId: string) =>
-    isTauri()
-      ? apiInvoke<ConversationListItem[]>('list_conversations', { workspaceId })
-      : get<ConversationListItem[]>('/conversations'),
+  listPage: async (workspaceId: string, offset = 0, limit = 50) => {
+    const page = isTauri()
+      ? await apiInvoke<{
+          items: ConversationListItem[];
+          side_conversations: SideConversationEntry[];
+          next_offset: number | null;
+        }>('list_conversations', { workspaceId, offset, limit })
+      : await get<ConversationListItem[]>('/conversations').then((items) => ({
+          items: items.slice(offset, offset + limit),
+          side_conversations: [] as SideConversationEntry[],
+          next_offset: items.length > offset + limit ? offset + limit : null,
+        }));
+    return {
+      items: page.items,
+      sideConversations: page.side_conversations,
+      nextOffset: page.next_offset,
+    };
+  },
+  list: async (workspaceId: string) => {
+    const page = await conversationApi.listPage(workspaceId, 0, 100);
+    return [
+      ...page.items,
+      ...page.sideConversations.map((entry) => ({
+        id: -1,
+        conversation_id: entry.conversation_id,
+        title: entry.title,
+        created_at: entry.created_at,
+        updated_at: entry.updated_at,
+        archived: false,
+        side_conversation: entry,
+      })),
+    ];
+  },
   createSide: (request: SideConversationCreateRequest) => {
     const { workspace_id, ...sideRequest } = request;
     if (!isTauri()) {
@@ -804,14 +850,19 @@ export const conversationApi = {
       title: string;
       messages: SavedMessage[];
       model?: string;
+      firstInput?: string;
+      workspaceGeneration?: string;
     }
   ) =>
     isTauri()
       ? apiInvoke<{ kind: string; id: string }>('create_conversation', {
           workspaceId,
-          request: { kind: 'primary', id: data.id, title: data.title },
+          workspaceGeneration: data.workspaceGeneration,
+          request: { kind: 'primary', id: data.id, title: data.title, first_input: data.firstInput },
         })
-      : post<{ success: boolean; id: string }>('/conversations', data),
+      : post<{ success: boolean; id: string }>('/conversations', {
+          id: data.id, title: data.title, messages: data.messages, model: data.model,
+        }),
   get: (
     workspaceId: string,
     id: string,
@@ -945,10 +996,11 @@ export const conversationApi = {
     isTauri()
       ? apiInvoke<ConversationUsageSnapshot>('get_conversation_usage', { workspaceId, id })
       : get<ConversationUsageSnapshot>(`/conversations/${id}/usage`),
-  update: (workspaceId: string, id: string, data: { title: string }) =>
+  update: (workspaceId: string, id: string, data: { title: string }, workspaceGeneration?: string) =>
     isTauri()
       ? apiInvoke<{ success: boolean }>('update_conversation', {
           workspaceId,
+          workspaceGeneration,
           id,
           request: { kind: 'rename', title: data.title },
         })

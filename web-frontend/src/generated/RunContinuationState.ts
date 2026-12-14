@@ -9,7 +9,6 @@ import type { RunTurnSummary } from './RunTurnSummary';
  */
 export type RunContinuationState = {
   enabled: boolean;
-  auto_resume_after_restart: boolean;
   token_budget: number | null;
   time_budget_seconds: number | null;
   tokens_used: number;

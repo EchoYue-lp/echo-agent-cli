@@ -42,6 +42,7 @@ pub(crate) struct TaskRuntimeCommitRequest<'a> {
     pub(crate) operation_id: &'a str,
     pub(crate) operation_kind: &'a str,
     pub(crate) request_digest: [u8; 32],
+    pub(crate) durable_receipt: bool,
     pub(crate) expected_revision: u64,
     pub(crate) next: &'a TaskRuntimeCurrentState,
     pub(crate) records: &'a [TaskRuntimePendingRecord],
@@ -559,6 +560,26 @@ pub(crate) fn load_current(
     })
 }
 
+pub(crate) fn terminal_runs_with_unsettled_owners(
+    database: &SqliteDatabase,
+    scope_id: &str,
+) -> Result<Vec<String>, ShadowError> {
+    read_with(database, |connection| {
+        let mut statement = connection.prepare(
+            "SELECT r.run_id FROM echo_agent_task_run r
+             LEFT JOIN echo_agent_task_record f
+               ON f.run_id = r.run_id AND f.record_kind = 'fold_residual' AND f.record_id = 'current'
+             WHERE r.workspace_id = ?1 AND r.status IN ('completed','failed','cancelled','interrupted')
+               AND NOT EXISTS (SELECT 1 FROM echo_agent_task_record d
+                               WHERE d.run_id = r.run_id AND d.record_kind = 'deletion')
+               AND f.status IS NOT 'settled'",
+        ).map_err(|error| sql_error("prepare terminal Run recovery query", error))?;
+        statement.query_map([scope_id], |row| row.get(0))
+            .and_then(Iterator::collect)
+            .map_err(|error| sql_error("read terminal Run recovery candidates", error))
+    })
+}
+
 fn load_current_in_connection(
     connection: &Connection,
     run_id: &str,
@@ -572,7 +593,7 @@ fn load_current_in_connection(
     let authority = load_authority_record(connection, &header)?;
     let mut residual = None;
     let mut deletion = None;
-    let mut statement=connection.prepare("SELECT record_kind,record_id,position,payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind IN ('fold_residual','deletion') ORDER BY record_kind,record_id LIMIT 3")
+    let mut statement=connection.prepare("SELECT record_kind,record_id,position,payload_content_id,status FROM echo_agent_task_record WHERE run_id=?1 AND record_kind IN ('fold_residual','deletion') ORDER BY record_kind,record_id LIMIT 3")
             .map_err(|error|sql_error("prepare current runtime detail",error))?;
     let rows = statement
         .query_map([run_id], |row| {
@@ -581,11 +602,12 @@ fn load_current_in_connection(
                 row.get::<_, String>(1)?,
                 row.get::<_, Vec<u8>>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })
         .map_err(|error| sql_error("read current runtime detail", error))?;
     for row in rows {
-        let (kind, id, position, content) =
+        let (kind, id, position, content, status) =
             row.map_err(|error| sql_error("read current runtime detail row", error))?;
         match kind.as_str() {
             "fold_residual" => {
@@ -604,6 +626,11 @@ fn load_current_in_connection(
                 {
                     return Err(ShadowError::Decode(
                         "runtime residual belongs to another original run/scope/head".into(),
+                    ));
+                }
+                if status.as_deref() != Some(record.owner_status()) {
+                    return Err(ShadowError::Decode(
+                        "runtime residual status disagrees with its owner obligations".into(),
                     ));
                 }
                 residual = Some(record.value);
@@ -716,6 +743,7 @@ pub(crate) fn validate_restore_run(
         &identity,
         current.revision,
         current.head_sequence,
+        current.deletion.is_some(),
     )?;
     Ok(identity)
 }
@@ -725,6 +753,7 @@ fn validate_restore_receipts(
     owner: &super::super::work_arrangement::WorkRecordIdentity,
     revision: u64,
     head: u64,
+    deleted: bool,
 ) -> anyhow::Result<()> {
     let mut statement = connection.prepare("SELECT operation_id,request_digest,resulting_revision,result_content_id FROM echo_agent_task_operation_receipt WHERE run_id=?1 ORDER BY operation_id")?;
     let mut rows = statement.query([&owner.owner_run_id])?;
@@ -771,8 +800,8 @@ fn validate_restore_receipts(
         }
     }
     anyhow::ensure!(
-        has_current,
-        "restored Run lost its current operation receipt"
+        !deleted || has_current,
+        "restored deleted Run lost its current operation receipt"
     );
     Ok(())
 }
@@ -821,7 +850,7 @@ pub(crate) fn validate_restore_record(
                 load_current_in_connection(connection, &owner.owner_run_id, &owner.scope_id)?
                     .ok_or_else(|| anyhow::anyhow!("restored current row disappeared"))?;
             anyhow::ensure!(
-                status.is_none(),
+                kind == "fold_residual" || status.is_none(),
                 "restored current authority row changed its status"
             );
             if kind == "deletion" {
@@ -1243,7 +1272,7 @@ pub(crate) fn commit(
     request: &TaskRuntimeCommitRequest<'_>,
 ) -> Result<TaskRuntimeStoredReceipt, ShadowError> {
     write_transaction(database, |connection| {
-        if let Some(replayed) = receipt_replay(connection, run_id, request)? {
+        if request.durable_receipt && let Some(replayed) = receipt_replay(connection, run_id, request)? {
             return Ok(replayed);
         }
         assert_not_deleted(connection, run_id)?;
@@ -1318,7 +1347,7 @@ fn persist_state(
         run_id,
         TaskRecordKind::FoldResidual,
         "current",
-        None,
+        Some(residual_record.owner_status()),
         next.head_sequence,
         &residual_content,
     )?;
@@ -1340,13 +1369,6 @@ fn persist_state(
         &authority_content,
     )?;
     for record in request.records {
-        if matches!(
-            record.kind,
-            TaskRecordKind::GoalRequirement | TaskRecordKind::GoalEvidence
-        ) {
-            persist_goal_fact(connection, run, record)?;
-            continue;
-        }
         let event = if record.kind == TaskRecordKind::Event {
             Some(
                 serde_json::from_value::<RuntimeTaskEvent>(record.payload.clone())
@@ -1518,14 +1540,19 @@ fn persist_state(
         head_sequence: next.head_sequence,
         applied_sequences: request.applied_sequences.to_vec(),
     };
-    let result_content_id = content(connection, &result)?;
-    connection.execute("INSERT INTO echo_agent_task_operation_receipt(run_id,operation_id,request_digest,resulting_revision,result_content_id) VALUES(?1,?2,?3,?4,?5)",
-        params![run_id,request.operation_id,request.request_digest.as_slice(),sequence_blob(next.revision),result_content_id]).map_err(|error|sql_error("insert current Run operation receipt",error))?;
+    let _result_content_id = if request.durable_receipt {
+        let id = content(connection, &result)?;
+        connection.execute("INSERT INTO echo_agent_task_operation_receipt(run_id,operation_id,request_digest,resulting_revision,result_content_id) VALUES(?1,?2,?3,?4,?5)",
+            params![run_id,request.operation_id,request.request_digest.as_slice(),sequence_blob(next.revision),id]).map_err(|error|sql_error("insert current Run operation receipt",error))?;
+        id
+    } else {
+        String::new()
+    };
     Ok(TaskRuntimeStoredReceipt {
         operation_id: request.operation_id.to_string(),
         resulting_revision: next.revision,
         #[cfg(test)]
-        result_content_id,
+        result_content_id: _result_content_id,
         replayed: false,
         result,
     })
@@ -2205,215 +2232,21 @@ pub(crate) fn query_run_headers(
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GoalFactRecord<T> {
-    run_id: String,
-    scope_id: String,
-    goal_revision: u64,
-    value: T,
-}
-
-fn goal_revision_status(revision: u64) -> String {
-    format!("goal_revision:{revision}")
-}
-
-#[cfg(test)]
-struct GoalFactSelection<'a> {
-    run: &'a TaskRun,
-    id: &'a str,
-    status: Option<&'a str>,
-    position: u64,
-    head: u64,
-}
-
-#[cfg(test)]
-fn validate_goal_fact<T>(
-    body: &GoalFactRecord<T>,
-    selected: GoalFactSelection<'_>,
-    identify: impl Fn(&T) -> (String, u64),
-) -> Result<(), ShadowError> {
-    let (value_id, revision) = identify(&body.value);
-    if body.run_id != selected.run.run_id
-        || body.scope_id != selected.run.workspace_id
-        || revision > selected.run.goal_revision
-        || body.goal_revision != revision
-        || value_id != selected.id
-        || selected.status != Some(goal_revision_status(revision).as_str())
-        || selected.position == 0
-        || selected.position > selected.head
-    {
-        return Err(ShadowError::Decode(
-            "Goal current fact disagrees with its row identity/revision/source scope".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn persist_goal_fact(
-    connection: &Connection,
-    run: &TaskRun,
-    record: &TaskRuntimePendingRecord,
-) -> Result<(), ShadowError> {
-    let (revision, id) = match record.kind {
-        TaskRecordKind::GoalRequirement => {
-            let value: super::super::types::GoalRequirement =
-                serde_json::from_value(record.payload.clone())
-                    .map_err(|error| ShadowError::Decode(error.to_string()))?;
-            (value.goal_revision, value.requirement_id)
-        }
-        TaskRecordKind::GoalEvidence => {
-            let value: super::super::types::RequirementEvidence =
-                serde_json::from_value(record.payload.clone())
-                    .map_err(|error| ShadowError::Decode(error.to_string()))?;
-            (value.goal_revision, value.evidence_id)
-        }
-        _ => return Err(ShadowError::Decode("invalid Goal current fact kind".into())),
-    };
-    if revision != run.goal_revision || id != record.record_id || id.trim().is_empty() {
-        return Err(ShadowError::Decode(
-            "Goal fact changed its selected identity/current revision".into(),
-        ));
-    }
-    if let Some(previous) = load_current_record::<GoalFactRecord<serde_json::Value>>(
-        connection,
-        &run.run_id,
-        record.kind,
-        &id,
-    )? {
-        if previous.run_id != run.run_id
-            || previous.scope_id != run.workspace_id
-            || previous.goal_revision != revision
-            || previous.value != record.payload
-        {
-            return Err(ShadowError::Decode(
-                "Goal requirement/evidence identity cannot be rebound across revision/content"
-                    .into(),
-            ));
-        }
-        return Ok(());
-    }
-    let body = GoalFactRecord {
-        run_id: run.run_id.clone(),
-        scope_id: run.workspace_id.clone(),
-        goal_revision: revision,
-        value: &record.payload,
-    };
-    let reference = content(connection, &body)?;
-    insert_record(
-        connection,
-        &run.run_id,
-        record.kind,
-        &id,
-        Some(&goal_revision_status(revision)),
-        record.position,
-        &reference,
-    )
-}
-
-#[cfg(test)]
-fn load_goal_facts<T: serde::de::DeserializeOwned>(
-    database: &SqliteDatabase,
-    scope_id: &str,
-    run_id: &str,
-    kind: TaskRecordKind,
-    validate: impl Fn(&T) -> (String, u64),
-) -> Result<Vec<T>, ShadowError> {
-    // 原API继续按原实体ID返回；该顺序本身不表示事件先后。
-    load_goal_facts_with_position(database, scope_id, run_id, kind, validate)
-        .map(|facts| facts.into_iter().map(|(_, value)| value).collect())
-}
-
-#[cfg(test)]
-fn load_goal_facts_with_position<T: serde::de::DeserializeOwned>(
-    database: &SqliteDatabase,
-    scope_id: &str,
-    run_id: &str,
-    kind: TaskRecordKind,
-    validate: impl Fn(&T) -> (String, u64),
-) -> Result<Vec<(u64, T)>, ShadowError> {
-    read_with(database, |connection| {
-        let Some(header) = read_run_header(connection, run_id, scope_id)? else {
-            return Ok(Vec::new());
-        };
-        assert_not_deleted(connection, run_id)?;
-        let run = header.decode_run(connection)?;
-        let head = load_authority_record(connection, &header)?.head_sequence;
-        let mut statement=connection.prepare("SELECT record_id,status,position,payload_content_id FROM echo_agent_task_record WHERE record_kind=?1 AND run_id=?2 ORDER BY record_id")
-            .map_err(|error|sql_error("prepare current Goal fact read",error))?;
-        let rows = statement
-            .query_map(params![kind.as_str(), run_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(|error| sql_error("read current Goal facts", error))?;
-        let mut facts = Vec::new();
-        for row in rows {
-            let (id, status, position, reference) =
-                row.map_err(|error| sql_error("read current Goal fact row", error))?;
-            let position = read_sequence(position)?;
-            let body: GoalFactRecord<T> = decode_content(connection, &reference)?;
-            validate_goal_fact(
-                &body,
-                GoalFactSelection {
-                    run: &run,
-                    id: &id,
-                    status: status.as_deref(),
-                    position,
-                    head,
-                },
-                &validate,
-            )?;
-            let revision = body.goal_revision;
-            if revision == run.goal_revision {
-                facts.push((position, body.value));
-            }
-        }
-        Ok(facts)
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn load_goal_requirements(
-    database: &SqliteDatabase,
-    scope_id: &str,
-    run_id: &str,
-) -> Result<Vec<super::super::types::GoalRequirement>, ShadowError> {
-    load_goal_facts(
-        database,
-        scope_id,
-        run_id,
-        TaskRecordKind::GoalRequirement,
-        |value: &super::super::types::GoalRequirement| {
-            (value.requirement_id.clone(), value.goal_revision)
-        },
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn load_goal_evidence(
-    database: &SqliteDatabase,
-    scope_id: &str,
-    run_id: &str,
-) -> Result<Vec<super::super::types::RequirementEvidence>, ShadowError> {
-    load_goal_facts(
-        database,
-        scope_id,
-        run_id,
-        TaskRecordKind::GoalEvidence,
-        |value: &super::super::types::RequirementEvidence| {
-            (value.evidence_id.clone(), value.goal_revision)
-        },
-    )
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RunResidualRecord {
     run_id: String,
     scope_id: String,
     head_sequence: u64,
     value: super::super::event_rebuild::EventFoldResidual,
+}
+
+impl RunResidualRecord {
+    fn owner_status(&self) -> &'static str {
+        if self.value.physical_owner_intents.is_empty()
+            && self.value.physical_owner_intent_error.is_none()
+        {
+            "settled"
+        } else {
+            "pending"
+        }
+    }
 }

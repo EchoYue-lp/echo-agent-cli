@@ -66,10 +66,8 @@ fn new_conversation(id: &str) -> NewConversation {
     }
 }
 fn owner(store: &dyn ConversationStore) -> Result<SqliteDatabase> {
-    store
-        .transaction_participant()
-        .and_then(|value| value.downcast_ref::<memory::SqliteConversationStore>())
-        .map(|store| store.database().clone())
+    memory::SqliteConversationTransaction::for_store(store)
+        .map(|participant| participant.database().clone())
         .context("production factory SQLite owner")
 }
 fn output_root() -> Result<PathBuf> {
@@ -757,12 +755,30 @@ async fn representative_business_history_matrix() -> Result<()> {
         let mut checkpoint = AgentCheckpoint::new(CONVERSATION);
         checkpoint.payload = AgentCheckpoint::prepare_payload(shaped.clone(), None)?;
         runtime.save_checkpoint(&checkpoint).await?;
-        let native_reference_counts=database.read_blocking(None,|connection| {
-            let raw:i64=connection.query_row("SELECT count(*) FROM echo_agent_message_block_ref WHERE view_kind='raw'",[],|row|row.get(0)).map_err(error)?;
-            let approved:i64=connection.query_row("SELECT count(*) FROM echo_agent_message_block_ref WHERE view_kind='approved'",[],|row|row.get(0)).map_err(error)?;
-            let shared:i64=connection.query_row("SELECT count(*) FROM echo_agent_message_block_ref raw JOIN echo_agent_message_block_ref approved ON approved.version_id=raw.version_id AND approved.position=raw.position AND approved.delta_id=raw.delta_id WHERE raw.view_kind='raw' AND approved.view_kind='approved'",[],|row|row.get(0)).map_err(error)?;
-            ensure_template(raw==4_789 && approved==4_789 && shared==4_789,"5.29MB raw/approved arrays did not reuse the same canonical delta rows")?;
-            Ok(json!({"raw":raw,"approved":approved,"shared_delta_references":shared}))
+        let native_reference_counts = database.read_blocking(None, |connection| {
+            let (raw, approved, matching, bodies): (i64, i64, i64, i64) = connection
+                .query_row(
+                    "WITH messages AS (
+                         SELECT CAST(inline_message AS TEXT) AS payload
+                         FROM echo_agent_runtime_checkpoint_message
+                         WHERE runtime_state_id = ?1
+                     )
+                     SELECT COALESCE(SUM(json_array_length(payload, '$.raw')), 0),
+                            COALESCE(SUM(json_array_length(payload, '$.approved')), 0),
+                            COALESCE(SUM(CASE
+                                WHEN json_extract(payload, '$.raw') = json_extract(payload, '$.approved')
+                                THEN json_array_length(payload, '$.raw') ELSE 0 END), 0),
+                            COALESCE(SUM(json_array_length(payload, '$.parts')), 0)
+                     FROM messages",
+                    [CONVERSATION],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .map_err(error)?;
+            ensure_template(
+                raw == 4_789 && approved == raw && matching == raw && bodies == raw,
+                "5.29 MB raw/approved occurrences must share one ordered set of block bodies",
+            )?;
+            Ok(json!({"raw":raw,"approved":approved,"shared_positions":matching,"block_bodies":bodies}))
         })?;
         // Validate a representative cloned current row through the public
         // owner before timing; SQL fixture scale cannot hide malformed payloads.

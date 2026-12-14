@@ -1072,17 +1072,20 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         );
     }
 
-    let sink = tauri_scoped_chat_sink(
+    let renderer = tauri_chat_renderer(
         app.clone(),
-        &scoped_runtime,
-        message_key.clone(),
-        Some(conversation_id.clone()),
         // Preview bounds cannot introduce a new canonical admission failure.
         echo_agent_app_core::api::chat_preview::ChatPreviewScope::capture(
             &scoped_runtime,
             conversation_id.clone(),
         )
         .ok(),
+    );
+    let sink = bind_scoped_gui_renderer(
+        renderer.clone(),
+        &scoped_runtime,
+        message_key.clone(),
+        Some(conversation_id.clone()),
     )
     .map_err(|error| IpcError::Validation(error.to_string()))?;
 
@@ -1168,6 +1171,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         }
         Err(error) => return Err(IpcError::Validation(error.to_string())),
     };
+    renderer.bind_preview(&foreground_lease);
     let cancel_token = foreground_lease.cancellation_token();
 
     // Foreground admission must precede pool admission. Retain the pool
@@ -1922,6 +1926,24 @@ pub async fn get_active_chat_turn(
     )
 }
 
+#[tauri::command]
+pub fn get_active_chat_preview(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    conversation_id: String,
+    root_turn_id: String,
+    active_turn_id: String,
+) -> Option<echo_agent_app_core::api::chat_preview::ChatPreviewSnapshot> {
+    state.app_state.session.foreground_turns.preview_snapshot(
+        &workspace_id,
+        &workspace_generation,
+        &conversation_id,
+        &root_turn_id,
+        &active_turn_id,
+    )
+}
+
 /// Replay the canonical ordered journal after the WebView's last applied cursor.
 #[tauri::command]
 pub async fn replay_chat_events(
@@ -2274,7 +2296,26 @@ pub async fn cancel_chat(
     }))
 }
 
-/// Respond to an approval request.
+async fn original_hitl_workspace_control(
+    state: &echo_agent_app_core::api::AppState,
+    workspace_id: &str,
+    scope: &HitlRequestScope,
+) -> Result<echo_agent_app_core::api::state::ScopedWorkspaceControl, IpcError> {
+    let generation = scope.host_generation.as_deref().ok_or_else(|| {
+        IpcError::Validation("original HITL workspace generation is required".into())
+    })?;
+    let control = state
+        .workspace_control_for_scope(workspace_id)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    if control.runtime().workspace_io_receipt().host_generation() != generation {
+        return Err(IpcError::Validation(
+            "original HITL workspace host changed; reload before replying".into(),
+        ));
+    }
+    Ok(control)
+}
+
 async fn validate_hitl_response_scope(
     state: &TauriState,
     workspace_id: &str,
@@ -2289,14 +2330,8 @@ async fn validate_hitl_response_scope(
     let active_turn_id = expected_active_turn_id
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| IpcError::Validation("expected_active_turn_id is required".into()))?;
-    let generation = identity.scope.host_generation.as_deref().ok_or_else(|| {
-        IpcError::Validation("original HITL workspace generation is required".into())
-    })?;
-    let original = state
-        .app_state
-        .workspace_control_for_generation(workspace_id, generation)
-        .await
-        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    let original =
+        original_hitl_workspace_control(&state.app_state, workspace_id, &identity.scope).await?;
     let execution = {
         let pending = lock_std(&PENDING_RESPONSES, "pending GUI HITL responses");
         let request = pending
@@ -2711,13 +2746,29 @@ pub(crate) fn tauri_scoped_chat_sink(
     message_key: String,
     conversation_id: Option<String>,
     preview_scope: Option<echo_agent_app_core::api::chat_preview::ChatPreviewScope>,
+    lease: &echo_agent_app_core::api::foreground_turn::ForegroundTurnLease,
+) -> Result<
+    Arc<dyn ChatSink>,
+    echo_agent_app_core::api::tool_execution_projection::ToolExecutionProjectionError,
+> {
+    let renderer = tauri_chat_renderer(app, preview_scope);
+    let sink = bind_scoped_gui_renderer(renderer.clone(), runtime, message_key, conversation_id)?;
+    renderer.bind_preview(lease);
+    Ok(sink)
+}
+
+fn bind_scoped_gui_renderer(
+    renderer: Arc<TauriChatSink>,
+    runtime: &echo_agent_app_core::api::state::ScopedChatRuntime,
+    message_key: String,
+    conversation_id: Option<String>,
 ) -> Result<
     Arc<dyn ChatSink>,
     echo_agent_app_core::api::tool_execution_projection::ToolExecutionProjectionError,
 > {
     echo_agent_app_core::api::chat_event_log::bind_scoped_surface_chat_sink(
         ChatSurface::Gui,
-        tauri_chat_renderer(app, preview_scope),
+        renderer,
         runtime,
         conversation_id,
         message_key,
@@ -2758,6 +2809,12 @@ fn tauri_chat_renderer(
 }
 
 impl TauriChatSink {
+    fn bind_preview(&self, lease: &echo_agent_app_core::api::foreground_turn::ForegroundTurnLease) {
+        if let Some(preview) = &self.preview {
+            lease.bind_preview(preview.clone());
+        }
+    }
+
     #[cfg(test)]
     fn without_app(emit_envelope: Arc<dyn Fn(&ChatEventEnvelope) -> bool + Send + Sync>) -> Self {
         Self::without_app_with_projection(emit_envelope, Arc::new(|_| true))

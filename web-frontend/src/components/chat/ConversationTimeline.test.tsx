@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ChatMessage, NativeTurnSource } from '../../types/api';
+import type { ChatMessage, NativeHistoryReadState, NativeTurnSource } from '../../types/api';
 import { useChatStore } from '../../stores/chatStore';
 import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { useSubagentRunStore } from '../../stores/subagentRunStore';
@@ -99,7 +99,9 @@ describe('可信轮次的统一过程呈现', () => {
       <ConversationTimeline messages={messages} containerKey="target" />
     );
     expect(container.querySelectorAll('[aria-label="助手轮次"]')).toHaveLength(1);
-    expect(screen.getByText('最终报告')).toBeDefined();
+    const result = screen.getByRole('region', { name: '最终结果' });
+    expect(result.textContent).toContain('最终报告');
+    expect(result.querySelector('button[aria-label="复制最终结果"]')).not.toBeNull();
     // 折叠摘要只统计真实已恢复的活动行：1 个思考 + 20 个工具引用。
     expect(screen.getByText('已恢复 21 项 · 部分记录未恢复')).toBeDefined();
     expect(screen.queryByText('先核对配置')).toBeNull();
@@ -118,6 +120,100 @@ describe('可信轮次的统一过程呈现', () => {
     expect(screen.queryByText('先核对配置')).toBeNull();
     expect(screen.getByText('最终报告')).toBeDefined();
     expect(JSON.stringify(messages)).toBe(original);
+  });
+
+  it('keeps confirmed result actions outside the process before the final body loads', () => {
+    const fork = vi.fn();
+    const deferred = {
+      ...final(),
+      content: '',
+      contentRef: { ref: 'final-body', bytes: '100' },
+    };
+    render(
+      <ConversationTimeline
+        messages={[native('progress', 'commentary', '逐步核对'), deferred]}
+        containerKey="target"
+        onFork={fork}
+        forkReplies={new Map([[deferred.id, 'user']])}
+      />
+    );
+    expect(screen.queryByText('逐步核对')).toBeNull();
+    expect(screen.getByRole('button', { name: '复制最终结果' })).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: '分拆对话' }));
+    expect(fork).toHaveBeenCalledExactlyOnceWith(deferred.id);
+    fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
+    expect(screen.getByText('逐步核对')).toBeDefined();
+    expect(screen.getByRole('region', { name: '最终结果' })).toBeDefined();
+  });
+
+  it('folds user metadata and offers one continuation for several history messages in the same turn', () => {
+    const history: NativeHistoryReadState = {
+      displayRef: 'original-history',
+      state: 'partial',
+      cursor: 'continuation',
+      hasMore: true,
+      parts: [],
+      error: null,
+      pendingDetailCount: 1,
+      info: {
+        native: true,
+        canonical_ordinal: '1',
+        metadata_complete: false,
+        raw_blocks: null,
+        approved_blocks: '1',
+        metadata_extensions: { reference: { view_ref: 'metadata' }, child_count: '2' },
+        execution_status: { state: 'absent' },
+        publication_pending: false,
+        provenance_pending: false,
+      },
+    };
+    const messages: ChatMessage[] = [
+      {
+        id: 'history-input',
+        role: 'user',
+        content: '我保存的提问',
+        timestamp: 1,
+        dialogueHistory: true,
+        nativeHistory: { ...history, state: 'unloaded', cursor: null },
+      },
+      ...['first-history', 'second-history'].map((id) => ({
+        ...native(id, 'commentary', '已保存的进度'),
+        dialogueHistory: true,
+        nativeHistory: history,
+      })),
+    ];
+    const load = vi.fn().mockResolvedValue(true);
+    const originalLoad = useConversationStore.getState().loadNativeHistoryMessage;
+    useConversationStore.setState({ loadNativeHistoryMessage: load });
+    try {
+      const { container } = render(
+        <ConversationTimeline messages={messages} containerKey="target" />
+      );
+      const inputDetails = screen.getByText('消息详情').closest('details');
+      expect(inputDetails?.open).toBe(false);
+      expect(container.textContent!.indexOf('我保存的提问')).toBeLessThan(
+        container.textContent!.indexOf('消息详情')
+      );
+      expect(screen.queryByRole('button', { name: '读取原输入与附件' })).toBeNull();
+      expect(screen.queryByText('来源详情')).toBeNull();
+      if (!inputDetails) throw new Error('missing input disclosure');
+      inputDetails.open = true;
+      fireEvent(inputDetails, new Event('toggle'));
+      expect(screen.getByRole('button', { name: '读取原输入与附件' })).toBeDefined();
+      inputDetails.open = false;
+      fireEvent(inputDetails, new Event('toggle'));
+      fireEvent.click(screen.getByRole('button', { name: '展开执行过程' }));
+      const continuation = screen.getByRole('button', { name: '加载更多执行过程' });
+      expect(screen.queryByText('仍有已批准正文或活动尚未读取')).toBeNull();
+      expect(screen.getByText('执行详情').closest('details')?.open).toBe(false);
+      fireEvent.click(continuation);
+      expect(load.mock.calls).toEqual([
+        ['first-history', false],
+        ['second-history', false],
+      ]);
+    } finally {
+      useConversationStore.setState({ loadNativeHistoryMessage: originalLoad });
+    }
   });
 
   it('运行中的公开正文按原序保留，思考逐项成行，仅块完成或裸候选不折叠整轮', () => {

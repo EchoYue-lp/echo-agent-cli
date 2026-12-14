@@ -125,7 +125,10 @@ enum ChannelRenderEvent {
     Source(futures::stream::BoxStream<'static, echo_agent::error::Result<ChannelRenderEvent>>),
     Driver(crate::chat_driver::ChatDriverEvent),
     // Keep the full owned journal envelope without inflating every bounded queue slot.
+    #[cfg(test)]
     Journaled(Box<crate::chat_event_log::ChatEventEnvelope>),
+    JournalRead(Box<crate::chat_event_log::ChatEventEnvelope>),
+    CompactOutput((u64, u64), crate::chat_event_log::CompactImOutput),
     #[cfg(test)]
     ToolProjection(crate::tool_execution_projection::ToolExecutionProjectionUpdate),
     Prompt(String),
@@ -1569,6 +1572,7 @@ fn channel_render_event_stream_with_scope(
         let mut terminal_open = true;
         let mut terminal_outcome = None;
         let mut source_origin=None;
+        let mut compact_cursor = None;
         let mut source: Option<futures::stream::BoxStream<'static, echo_agent::error::Result<ChannelRenderEvent>>> = None;
         loop {
             tokio::select! {
@@ -1586,6 +1590,10 @@ fn channel_render_event_stream_with_scope(
                     None => futures::future::pending().await,
                 } }, if source.is_some() => match event {
                     Some(Ok(ChannelRenderEvent::Origin(origin))) => {source_origin=Some(origin.clone());yield Ok(ChannelRenderEvent::Origin(origin));}
+                    Some(Ok(ChannelRenderEvent::CompactOutput(cursor, output))) => {
+                        compact_cursor = Some(cursor);
+                        yield Ok(ChannelRenderEvent::CompactOutput(cursor, output));
+                    }
                     Some(event) => yield event,
                     None => source = None,
                 },
@@ -1654,6 +1662,27 @@ fn channel_render_event_stream_with_scope(
             if !driver_open && source.is_none()
                 && let Some(outcome) = terminal_outcome.take()
             {
+                if let Some(origin) = source_origin.as_ref() {
+                    let capture = origin.clone();
+                    match crate::chat_event_log::channel_io(move || capture.uses_compact_im_output()).await {
+                        Ok(Ok(true)) => {
+                            let mut outputs =
+                                journal_stream::compact_terminal_source(origin, compact_cursor);
+                            while let Some(output) = outputs.next().await {
+                                yield output;
+                            }
+                        }
+                        Ok(Ok(false)) => {}
+                        Ok(Err(error)) => {
+                            yield Err(echo_agent::error::ReactError::Other(error.to_string()));
+                            break;
+                        }
+                        Err(error) => {
+                            yield Err(echo_agent::error::ReactError::Other(error));
+                            break;
+                        }
+                    }
+                }
                 #[cfg(test)]
                 trace_channel_boundary("renderer.return-terminal");
                 yield Ok(ChannelRenderEvent::Terminal(outcome));
@@ -8817,6 +8846,7 @@ async fn aggregate_by_sentence_with_repository<'a>(
     struct PendingBody {
         text: String,
         selected: Option<crate::chat_event_log::ChannelBodySelection>,
+        body: Option<crate::chat_event_log::ChannelBody>,
         sequence: Option<u64>,
         phase: AssistantPhase,
         order: u64,
@@ -8828,6 +8858,16 @@ async fn aggregate_by_sentence_with_repository<'a>(
             origin: Option<&crate::chat_event_log::ChannelEventOrigin>,
             cancel: Option<echo_agent::agent::CancellationToken>,
         ) -> echo_agent::error::Result<String> {
+            if let (Some(body), Some(origin)) = (self.body, origin) {
+                if cancel.as_ref().is_some_and(|cancel| cancel.is_cancelled()) {
+                    return Err(echo_agent::error::ReactError::Other(
+                        "IM projection cancelled before body selection".into(),
+                    ));
+                }
+                origin.ensure_current_for_delivery().await
+                    .map_err(echo_agent::error::ReactError::Other)?;
+                return body.finish(self.phase).map_err(echo_agent::error::ReactError::Other);
+            }
             match (self.selected, origin) {
                 (Some(selected), Some(origin)) => origin
                     .public_body(selected, outbound::CHANNEL_PUBLIC_MESSAGE_BYTES, cancel)
@@ -8840,7 +8880,26 @@ async fn aggregate_by_sentence_with_repository<'a>(
             }
         }
     }
-    fn take_public(pending: &mut HashMap<String, PendingBody>) -> Vec<(String, PendingBody)> {
+    fn take_pending(
+        pending: &mut HashMap<String, PendingBody>,
+        buffered_bytes: &mut usize,
+        key: &str,
+    ) -> Option<PendingBody> {
+        let body = pending.remove(key)?;
+        if let Some(bytes) = body.body.as_ref().map(crate::chat_event_log::ChannelBody::buffered_bytes) {
+            *buffered_bytes -= bytes;
+        }
+        Some(body)
+    }
+    fn take_public(
+        pending: &mut HashMap<String, PendingBody>,
+        buffered_bytes: &mut usize,
+        buffer_prefix: &mut bool,
+    ) -> Vec<(String, PendingBody)> {
+        if pending.values().any(|body| body.phase == AssistantPhase::Unknown) {
+            *buffer_prefix = false;
+        }
+        *buffered_bytes = 0;
         let mut remaining: Vec<_> = pending
             .drain()
             .filter(|(_, body)| {
@@ -8861,22 +8920,34 @@ async fn aggregate_by_sentence_with_repository<'a>(
         let mut confirmed = HashSet::new();
         let mut order = 0_u64;
         let mut origin: Option<crate::chat_event_log::ChannelEventOrigin> = None;
+        let mut buffered_bytes = 0;
+        let mut buffer_prefix = true;
         let mut recent_complete = std::collections::VecDeque::new();
         let mut recent_confirmed = std::collections::VecDeque::new();
         macro_rules! remember {
-            ($set:ident, $recent:ident, $key:expr) => {{
+            ($set:ident, $recent:ident, $key:expr, $on_evict:expr) => {{
                 let key=$key;
                 if $set.insert(key.clone()) {
                     $recent.push_back(key);
-                    if $recent.len()>256 && let Some(old)=$recent.pop_front() { $set.remove(&old); }
+                    if $recent.len()>256 && let Some(old)=$recent.pop_front() {
+                        $set.remove(&old);
+                        $on_evict;
+                    }
                     true
                 } else { false }
             }};
         }
         while let Some(event) = events.next().await {
             let mut selected=None;
-            let event = match event? {
-                ChannelRenderEvent::Journaled(envelope) => {
+            let event = event?;
+            let verified = matches!(&event, ChannelRenderEvent::JournalRead(_));
+            #[cfg(test)]
+            let event = match event {
+                ChannelRenderEvent::Journaled(envelope) => ChannelRenderEvent::JournalRead(envelope),
+                event => event,
+            };
+            let event = match event {
+                ChannelRenderEvent::JournalRead(envelope) => {
                     if let ChatDriverEvent::Agent(agent)=&envelope.payload
                         && let AgentEvent::AssistantMessage { block }=&agent.payload
                         && matches!(block.phase,AssistantPhase::Commentary|AssistantPhase::PartialAnswer)
@@ -8888,7 +8959,25 @@ async fn aggregate_by_sentence_with_repository<'a>(
                 event=>event,
             };
             match event {
-                ChannelRenderEvent::Origin(value) => { #[cfg(test)] trace_channel_boundary("render.origin"); origin=Some(value); }
+                ChannelRenderEvent::Origin(value) => {
+                    #[cfg(test)] trace_channel_boundary("render.origin");
+                    // A snapshot source restarts at the captured origin. Its
+                    // unfinished blocks must be assembled from that prefix.
+                    pending.clear();
+                    buffered_bytes = 0;
+                    buffer_prefix = true;
+                    origin=Some(value);
+                }
+                ChannelRenderEvent::CompactOutput(_, output) => {
+                    let (key, text, confirmed_answer) = output.into_parts();
+                    if confirmed_answer {
+                        if remember!(confirmed, recent_confirmed, key.clone(), ()) {
+                            yield ChannelOutboundDraft::confirmed_answer(text).with_key(key);
+                        }
+                    } else if remember!(complete, recent_complete, key.clone(), buffer_prefix = false) {
+                        yield ChannelOutboundDraft::ordinary(text).with_key(key);
+                    }
+                }
                 ChannelRenderEvent::Source(_) => Err(echo_agent::error::ReactError::Other("nested IM journal source".into()))?,
                 ChannelRenderEvent::HitlPrompt { prompt, guard } => {
                     let key = format!("hitl:{}", hex::encode(Sha256::digest(prompt.as_bytes())));
@@ -8899,21 +8988,66 @@ async fn aggregate_by_sentence_with_repository<'a>(
                     yield ChannelOutboundDraft::ordinary(text).with_key(key);
                 }
                 ChannelRenderEvent::Driver(ChatDriverEvent::Agent(event)) => match event.payload {
-                    AgentEvent::AssistantMessage { block } => {
+                    AgentEvent::AssistantMessage { ref block } => {
+                        let private = block.phase == AssistantPhase::Unknown;
                         if matches!(block.phase, AssistantPhase::Reasoning | AssistantPhase::FinalAnswer)
-                            || (origin.is_some() && block.phase == AssistantPhase::Unknown) { continue; }
-                        let key = serde_json::to_string(&(event.stream_id.as_str(), event.turn_id.as_str(), event.execution_id.as_ref().map(|id| id.as_str()), &block.request_id, &block.block_id))
+                            || (origin.is_some() && private && (!verified || !buffer_prefix)) { continue; }
+                        let key = crate::chat_event_log::channel_body_key(&event, block)
                             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
                         if complete.contains(&key) { continue; }
+                        // A private prefix can precede a public block. Limit
+                        // the number of speculative entries as well as bytes.
+                        if origin.is_some() && private && !pending.contains_key(&key) && pending.len() >= 256 {
+                            buffer_prefix = false;
+                            continue;
+                        }
                         order = order.saturating_add(1);
-                        let entry = pending.entry(key.clone()).or_insert_with(|| PendingBody { text: String::new(), selected: None, sequence: None, phase: block.phase, order, omitted: false });
+                        let entry = pending.entry(key.clone()).or_insert_with(|| PendingBody {
+                            text: String::new(), selected: None,
+                            body: (verified && origin.is_some() && buffer_prefix).then(crate::chat_event_log::ChannelBody::default),
+                            sequence: None, phase: block.phase,
+                            order: if private && origin.is_some() { 0 } else { order },
+                            omitted: false
+                        });
+                        if origin.is_some() && !private {
+                            entry.selected = selected;
+                            if entry.order == 0 {
+                                entry.order = order;
+                            }
+                        }
+                        if let Some(body) = entry.body.as_mut() {
+                            buffered_bytes -= body.buffered_bytes();
+                            // A private observation after public qualification
+                            // may be past the flush boundary. Use its original
+                            // selection in that rare case.
+                            if verified && buffer_prefix && !(private && entry.selected.is_some()) {
+                                body.observe(block, outbound::CHANNEL_PUBLIC_MESSAGE_BYTES);
+                                // Retain at most two message budgets across all
+                                // in-flight blocks. Larger prefixes use the
+                                // existing bounded original-journal lookup.
+                                if body.buffered_bytes() <= (2 * outbound::CHANNEL_PUBLIC_MESSAGE_BYTES).saturating_sub(buffered_bytes) {
+                                    buffered_bytes += body.buffered_bytes();
+                                } else {
+                                    entry.body = None;
+                                }
+                            } else {
+                                entry.body = None;
+                            }
+                        }
+                        if origin.is_some() {
+                            // Keep the last public qualification even if a
+                            // later observation is private.
+                            if private {
+                                continue;
+                            }
+                            entry.phase = block.phase;
+                        }
                         // Unknown 只允许后继明确 Commentary 释放，不把空 complete 的
                         // PartialAnswer 标记倒推成原候选已取得公开资格。
                         if entry.phase == AssistantPhase::Unknown && block.phase == AssistantPhase::PartialAnswer {
                             if block.delta.is_empty() { entry.sequence = Some(entry.sequence.unwrap_or(block.sequence).max(block.sequence)); continue; }
                             entry.text.clear();
                         }
-                        if origin.is_some() { entry.selected=selected; }
                         if entry.sequence.is_none_or(|previous| block.sequence > previous) {
                             if origin.is_none() && !entry.omitted {
                                 if block.delta.len() > outbound::CHANNEL_PUBLIC_MESSAGE_BYTES.saturating_sub(entry.text.len()) {
@@ -8925,28 +9059,30 @@ async fn aggregate_by_sentence_with_repository<'a>(
                         }
                         entry.phase = block.phase;
                         if block.complete && block.phase != AssistantPhase::Unknown
-                            && let Some(body) = pending.remove(&key) {
-                                remember!(complete,recent_complete,key.clone());
+                            && let Some(body) = take_pending(&mut pending, &mut buffered_bytes, &key) {
+                                remember!(complete,recent_complete,key.clone(), buffer_prefix = false);
                                 let text=body.into_text(origin.as_ref(),body_cancel.clone()).await?;
                                 if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
                         }
                     }
-                    AgentEvent::FinalAnswer(text) => {
+                    AgentEvent::FinalAnswer(ref text) => {
                         if text.trim().is_empty() { continue; }
-                        for (key,body) in take_public(&mut pending) {
-            let text=body.into_text(origin.as_ref(),body_cancel.clone()).await?;
-            remember!(complete,recent_complete,key.clone());
-            if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
-        }
-                        let key = serde_json::to_string(&("final", event.stream_id.as_str(), event.turn_id.as_str(), event.execution_id.as_ref().map(|id|id.as_str())))
+                        for (key, body) in take_public(&mut pending, &mut buffered_bytes, &mut buffer_prefix) {
+                            let text = body.into_text(origin.as_ref(), body_cancel.clone()).await?;
+                            remember!(complete, recent_complete, key.clone(), buffer_prefix = false);
+                            if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
+                        }
+                        let key = crate::chat_event_log::im_final_body_key(&event)
                             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
-                        if remember!(confirmed,recent_confirmed,key.clone()) { yield ChannelOutboundDraft::confirmed_answer(text).with_key(key); }
+                        if remember!(confirmed,recent_confirmed,key.clone(), ()) { yield ChannelOutboundDraft::confirmed_answer(text.clone()).with_key(key); }
                     }
-                    AgentEvent::Cancelled | AgentEvent::Error { .. } => { for (key,body) in take_public(&mut pending) {
-            let text=body.into_text(origin.as_ref(),body_cancel.clone()).await?;
-            remember!(complete,recent_complete,key.clone());
-            if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
-        } }
+                    AgentEvent::Cancelled | AgentEvent::Error { .. } => {
+                        for (key, body) in take_public(&mut pending, &mut buffered_bytes, &mut buffer_prefix) {
+                            let text = body.into_text(origin.as_ref(), body_cancel.clone()).await?;
+                            remember!(complete, recent_complete, key.clone(), buffer_prefix = false);
+                            if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
+                        }
+                    }
                     _ => {}
                 },
                 ChannelRenderEvent::ObservationFailed(error) => {
@@ -8957,19 +9093,19 @@ async fn aggregate_by_sentence_with_repository<'a>(
                     Err::<(), _>(error)?;
                 }
                 ChannelRenderEvent::TerminalWithoutNotice(_original_outcome) => {
-                    for (key,body) in take_public(&mut pending) {
+                    for (key,body) in take_public(&mut pending, &mut buffered_bytes, &mut buffer_prefix) {
                         let text=body.into_text(origin.as_ref(),body_cancel.clone()).await?;
-                        remember!(complete,recent_complete,key.clone());
+                        remember!(complete,recent_complete,key.clone(), buffer_prefix = false);
                         if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
                     }
                     break;
                 }
                 ChannelRenderEvent::Terminal(outcome) => {
-                    for (key,body) in take_public(&mut pending) {
-            let text=body.into_text(origin.as_ref(),body_cancel.clone()).await?;
-            remember!(complete,recent_complete,key.clone());
-            if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
-        }
+                    for (key, body) in take_public(&mut pending, &mut buffered_bytes, &mut buffer_prefix) {
+                        let text = body.into_text(origin.as_ref(), body_cancel.clone()).await?;
+                        remember!(complete, recent_complete, key.clone(), buffer_prefix = false);
+                        if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
+                    }
                     match outcome {
                         crate::chat_driver::TurnOutcome::Completed => {},
                         crate::chat_driver::TurnOutcome::Cancelled => yield ChannelOutboundDraft::terminal("本次处理已取消。").with_key("terminal:cancelled".into()),
@@ -8982,9 +9118,8 @@ async fn aggregate_by_sentence_with_repository<'a>(
                 _ => {}
             }
         }
-        for (key,body) in take_public(&mut pending) {
+        for (key,body) in take_public(&mut pending, &mut buffered_bytes, &mut buffer_prefix) {
             let text=body.into_text(origin.as_ref(),body_cancel.clone()).await?;
-            remember!(complete,recent_complete,key.clone());
             if !text.is_empty() { yield ChannelOutboundDraft::ordinary(text).with_key(key); }
         }
     }.boxed();

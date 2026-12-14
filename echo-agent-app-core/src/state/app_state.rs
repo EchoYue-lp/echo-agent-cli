@@ -222,13 +222,12 @@ impl AppState {
         let conversation_binding = Arc::new(RwLock::new(global_conversation.clone()));
         let conversation_archive = match global_conversation
             .store
-            .as_ref()
-            .and_then(|store| store.transaction_participant())
-            .and_then(|value| value.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
-            .filter(|store| store.database().workspace_id() == Some("global"))
+            .as_deref()
+            .and_then(echo_agent::memory::SqliteConversationTransaction::for_store)
+            .filter(|participant| participant.database().workspace_id() == Some("global"))
         {
-            Some(store) => crate::conversation_archive::ConversationArchiveStore::from_database(
-                store.database().clone(),
+            Some(participant) => crate::conversation_archive::ConversationArchiveStore::from_database(
+                participant.database().clone(),
             ),
             None => crate::conversation_archive::ConversationArchiveStore::at_default_path(),
         }
@@ -886,6 +885,68 @@ impl AppState {
             .await
     }
 
+    pub async fn archived_conversation_ids_for_page(
+        &self,
+        workspace_id: &str,
+        conversation_ids: &[String],
+    ) -> Result<Vec<String>, String> {
+        let runtime = self
+            .chat_runtime_for_scope(workspace_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        runtime
+            .conversation_visibility()?
+            .archived_ids_for_page(workspace_id, conversation_ids)
+            .await
+    }
+
+    async fn update_side_conversation_status(
+        &self,
+        runtime: &ScopedChatRuntime,
+        workspace_id: &str,
+        entries: &mut [crate::side_conversation::SideConversationEntry],
+    ) -> Result<(), String> {
+        for entry in entries {
+            if !entry.degraded
+                && !self
+                    .session
+                    .foreground_turns
+                    .snapshots_for_conversation_scoped(workspace_id, &entry.conversation_id)
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+            {
+                entry.status = crate::side_conversation::SideConversationStatus::Running;
+                continue;
+            }
+            let replay = runtime
+                .chat_events()
+                .replay(workspace_id, Some(&entry.conversation_id), "side-status", 0)
+                .map_err(|error| error.to_string())?;
+            if let Some((_, status)) = replay
+                .events
+                .iter()
+                .filter_map(|event| match &event.payload {
+                    crate::chat_driver::ChatDriverEvent::TurnStatus { status } => {
+                        Some((event.sequence, status.as_str()))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|(sequence, _)| *sequence)
+            {
+                entry.status = match status {
+                    "idle" => crate::side_conversation::SideConversationStatus::Idle,
+                    "running" | "thinking" | "using_tool" | "waiting_approval"
+                    | "waiting_input" => crate::side_conversation::SideConversationStatus::Running,
+                    "completed" => crate::side_conversation::SideConversationStatus::Completed,
+                    "failed" => crate::side_conversation::SideConversationStatus::Failed,
+                    "cancelled" => crate::side_conversation::SideConversationStatus::Cancelled,
+                    _ => entry.status,
+                };
+            }
+        }
+        Ok(())
+    }
+
     /// Page-local visibility lookup. It never runs transcript settlement or
     /// scans the conversation; unresolved provenance stays an explicit error.
     pub async fn internal_message_ids_for_history_page(
@@ -1068,44 +1129,29 @@ impl AppState {
                 .list_for_workspace(store, workspace_id)
                 .await
                 .map_err(|error| error.to_string())?;
-        for entry in &mut entries {
-            if !entry.degraded
-                && !self
-                    .session
-                    .foreground_turns
-                    .snapshots_for_conversation_scoped(workspace_id, &entry.conversation_id)
-                    .map_err(|error| error.to_string())?
-                    .is_empty()
-            {
-                entry.status = crate::side_conversation::SideConversationStatus::Running;
-                continue;
-            }
-            let replay = runtime
-                .chat_events()
-                .replay(workspace_id, Some(&entry.conversation_id), "side-status", 0)
-                .map_err(|error| error.to_string())?;
-            if let Some((_, status)) = replay
-                .events
-                .iter()
-                .filter_map(|event| match &event.payload {
-                    crate::chat_driver::ChatDriverEvent::TurnStatus { status } => {
-                        Some((event.sequence, status.as_str()))
-                    }
-                    _ => None,
-                })
-                .max_by_key(|(sequence, _)| *sequence)
-            {
-                entry.status = match status {
-                    "idle" => crate::side_conversation::SideConversationStatus::Idle,
-                    "running" | "thinking" | "using_tool" | "waiting_approval"
-                    | "waiting_input" => crate::side_conversation::SideConversationStatus::Running,
-                    "completed" => crate::side_conversation::SideConversationStatus::Completed,
-                    "failed" => crate::side_conversation::SideConversationStatus::Failed,
-                    "cancelled" => crate::side_conversation::SideConversationStatus::Cancelled,
-                    _ => entry.status,
-                };
-            }
-        }
+        self.update_side_conversation_status(&runtime, workspace_id, &mut entries)
+            .await?;
+        Ok(entries)
+    }
+
+    pub async fn list_side_conversations_for_scoped_parents(
+        &self,
+        workspace_id: &str,
+        parent_conversation_ids: &[String],
+    ) -> Result<Vec<crate::side_conversation::SideConversationEntry>, String> {
+        let runtime = self
+            .chat_runtime_for_scope(workspace_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let store = runtime
+            .conversation_store()
+            .ok_or_else(|| "conversation store is unavailable".to_string())?;
+        let mut entries = crate::side_conversation::SideConversationService::new(Arc::clone(&self.agent_router))
+            .list_for_parents(store, workspace_id, parent_conversation_ids)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.update_side_conversation_status(&runtime, workspace_id, &mut entries)
+            .await?;
         Ok(entries)
     }
 
@@ -3442,7 +3488,11 @@ impl AppState {
                 return Vec::new();
             }
         };
-        let conversations = match control.store.list_conversations(Default::default()).await {
+        let conversations = match control
+            .store
+            .list_conversation_summaries(Default::default())
+            .await
+        {
             Ok(conversations) => conversations,
             Err(error) => {
                 tracing::warn!(workspace = %workspace.id, %error, "Agent endpoint discovery skipped an unreadable conversation store");
@@ -3877,11 +3927,7 @@ impl AppState {
                 let path = crate::workspace::layout::WorkspaceLayout::state_dir(&root)
                     .join("state.sqlite");
                 let Some(database) =
-                    echo_agent::sqlite::SqliteDatabase::open_existing_workspace_core(
-                        path,
-                        identity.host_generation(),
-                        identity.workspace_id(),
-                    )?
+                    crate::state::sqlite::open_existing_workspace_database(&path, &identity)?
                 else {
                     return Ok(None);
                 };

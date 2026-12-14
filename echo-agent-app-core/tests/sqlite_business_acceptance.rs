@@ -23,7 +23,7 @@ use echo_agent::{
     scheduler::{
         CronTask, ScheduleConfig, ScheduleOccurrenceDraft, ScheduleSettlement, ScheduleStore,
     },
-    sqlite::{SqliteBackupReceipt, SqliteDatabase},
+    sqlite::SqliteDatabase,
     state::{AgentCheckpoint, RuntimeStateStore},
     tools::artifact::{ToolOutputArtifactIdentity, ToolOutputArtifactRef, persist_tool_output},
     trace::{Run, RunEvent, RunStatus, RunStore, SqliteRunStore},
@@ -51,6 +51,7 @@ use echo_agent_app_core::api::{
     },
     workspace::WorkspaceId,
 };
+use echo_agent_app_core::api::application_backup::inspect_application_snapshot;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -131,10 +132,8 @@ fn config() -> EkoConfig {
 }
 
 fn database(store: &dyn ConversationStore) -> Result<SqliteDatabase> {
-    store
-        .transaction_participant()
-        .and_then(|participant| participant.downcast_ref::<memory::SqliteConversationStore>())
-        .map(|store| store.database().clone())
+    memory::SqliteConversationTransaction::for_store(store)
+        .map(|participant| participant.database().clone())
         .context("factory did not return a SQLite participant")
 }
 
@@ -902,14 +901,30 @@ async fn verify_native(
     })?;
     ensure!(
         stored_argument_copies == 1,
-        "original tool argument bytes were stored more than once"
+        "expected one copy of the original tool argument bytes, found {stored_argument_copies}"
     );
-    let reused=database.read_blocking(None,|connection|{
-        connection.query_row("SELECT count(*) FROM echo_agent_message m JOIN echo_agent_message_block_ref raw ON raw.version_id=m.native_version_id AND raw.view_kind='raw' JOIN echo_agent_message_block_ref approved ON approved.version_id=raw.version_id AND approved.view_kind='approved' AND approved.position=raw.position AND approved.delta_id=raw.delta_id WHERE m.conversation_id='acceptance-native'",[],|row|row.get::<_,i64>(0)).map_err(error)
+    let (raw, approved, bodies): (String, String, i64) = database.read_blocking(None, |connection| {
+        connection.query_row(
+            "WITH carrier AS (
+                 SELECT COALESCE(m.inline_payload, b.payload) AS payload
+                 FROM echo_agent_message m
+                 LEFT JOIN echo_agent_content_blob b ON b.content_id=m.content_id
+                 WHERE m.conversation_id='acceptance-native' AND m.role='assistant'
+             ), packed AS (
+                 SELECT COALESCE(json_extract(CAST(payload AS TEXT), '$.native'), CAST(payload AS TEXT)) AS value
+                 FROM carrier
+             )
+             SELECT json_extract(value, '$.raw'), json_extract(value, '$.approved'),
+                    json_array_length(value, '$.parts') FROM packed",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).map_err(error)
     })?;
     ensure!(
-        reused == 2,
-        "raw/approved bodies were not shared references to exact same delta rows"
+        serde_json::from_str::<Vec<usize>>(&raw)? == [0, 1]
+            && serde_json::from_str::<Vec<usize>>(&approved)? == [0, 1]
+            && bodies == 2,
+        "two original blocks must share identical ordered storage positions in both views"
     );
     Ok(())
 }
@@ -1178,7 +1193,7 @@ async fn exercise_public_driver(state: &AppState, root: &Path) -> Result<Value> 
         .then_tool_call("public-driver-activate-hitl", "tool_search", r#"{"query":"human_in_loop","limit":1}"#)
         .then_tool_call("public-driver-hitl", "human_in_loop", json!({"reasoning":"Confirm the prepared local fixture before reading it","approval_type":"LLM","tool":"read_file"}).to_string())
         .then_tool_call("public-driver-read", "read_file", json!({"path":input_path}).to_string())
-        .with_stream_script(chunks).with_response(r#"{"score":9.0,"passed":true,"feedback":"Observed local fixture","suggestions":[]}"#));
+        .with_stream_script(chunks));
     let agent = captured.primary_agent();
     let configured_model = model.clone();
     let configured_cwd = cwd.clone();
@@ -1186,19 +1201,8 @@ async fn exercise_public_driver(state: &AppState, root: &Path) -> Result<Value> 
     let configured_trace = captured.trace_store();
     agent
         .write(move |agent| -> Result<()> {
-            // A model replacement does not retarget the independently owned
-            // critic. Inject its original real LlmCritic transport as well,
-            // preserving its owner/cache, strict parser and verifier policy.
-            let critic_owner = agent
-                .critic_owner()
-                .context("original factory critic owner")?
-                .to_string();
-            let mut critic = echo_agent::agent::critic::LlmCritic::new(configured_model.clone())
-                .with_pass_threshold(7.0);
-            if let Some(cache_user_id) = agent.config().get_cache_user_id() {
-                critic = critic.with_cache_user_id(cache_user_id);
-            }
-            agent.set_owned_critic(critic_owner, Arc::new(critic));
+
+            ensure!(agent.critic_owner().is_none(), "ordinary Echo agent attached a Critic");
             agent.set_llm_client(configured_model);
             agent.set_working_dir(Some(configured_cwd));
             agent.set_tool_output_artifacts(Some(configured_artifact));
@@ -1729,8 +1733,7 @@ async fn exercise_public_artifact_driver(state: &AppState, root: &Path) -> Resul
     let model = Arc::new(MockLlmClient::new()
         .then_tool_call("public-artifact-activate-shell", "tool_search", r#"{"query":"shell","limit":1}"#)
         .then_tool_call(call_id, "shell", json!({"command":command}).to_string())
-        .with_response("The local fixture was read with the shell tool.")
-        .with_response(r#"{"score":9.0,"passed":true,"feedback":"Observed complete local stdout","suggestions":[]}"#));
+        .with_response("The local fixture was read with the shell tool."));
     let agent = captured.primary_agent();
     let configured_model = model.clone();
     let configured_cwd = cwd.clone();
@@ -1738,16 +1741,7 @@ async fn exercise_public_artifact_driver(state: &AppState, root: &Path) -> Resul
     let configured_trace = captured.trace_store();
     agent
         .write(move |agent| -> Result<()> {
-            let critic_owner = agent
-                .critic_owner()
-                .context("original large-output critic owner")?
-                .to_string();
-            let mut critic = echo_agent::agent::critic::LlmCritic::new(configured_model.clone())
-                .with_pass_threshold(7.0);
-            if let Some(cache_user_id) = agent.config().get_cache_user_id() {
-                critic = critic.with_cache_user_id(cache_user_id);
-            }
-            agent.set_owned_critic(critic_owner, Arc::new(critic));
+            ensure!(agent.critic_owner().is_none(), "ordinary Echo agent attached a Critic");
             agent.set_llm_client(configured_model);
             agent.set_working_dir(Some(configured_cwd));
             agent.set_tool_output_artifacts(Some(configured_artifact));
@@ -2153,7 +2147,7 @@ fn exercise_public_artifact_backup(
         &restored_root,
     )?
     .context("restored application data root lost its manifest")?;
-    let restored_receipt = SqliteBackupReceipt::inspect(restored_root.join("state.sqlite"))?;
+    let restored_receipt = inspect_application_snapshot(&restored_root.join("state.sqlite"))?;
     ensure!(
         restored_receipt.database_id == database.database_id()
             && restored_receipt.product_data_generation == database.product_data_generation()
@@ -2945,7 +2939,7 @@ async fn restore_business_backup_probe() -> Result<()> {
         serde_json::to_value(&typed_inventory)? == *manifest_field(&manifest, "row_inventory")?,
         "RESTORE_ROW_INVENTORY_REJECTED: row inventory differs from original snapshot"
     );
-    let inspected = SqliteBackupReceipt::inspect(&restored_database_path)?;
+    let inspected = inspect_application_snapshot(&restored_database_path)?;
     ensure!(
         inspected.database_id == manifest_text(&manifest, "database_id")?,
         "restore identity mismatch"
@@ -3935,7 +3929,7 @@ async fn fresh_root_production_assembly() -> Result<()> {
     for path in [&bundle, &backup_database_path] {
         assert_no_backup_acl(path)?;
     }
-    let inspected = SqliteBackupReceipt::inspect(&backup_database_path)?;
+    let inspected = inspect_application_snapshot(&backup_database_path)?;
     ensure!(
         inspected.database_id == database_id,
         "reopened backup identity changed"
@@ -4004,7 +3998,7 @@ async fn fresh_root_production_assembly() -> Result<()> {
     fs::write(&bad, b"this is not a SQLite backup")?;
     let before_bad = fs::read(&bad)?;
     ensure!(
-        SqliteBackupReceipt::inspect(&bad).is_err(),
+        inspect_application_snapshot(&bad).is_err(),
         "bad backup accepted"
     );
     ensure!(

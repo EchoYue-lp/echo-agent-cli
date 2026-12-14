@@ -34,6 +34,7 @@ pub use native_display_activity::{
     read_subagent_history_page, verify_native_display_activity_import_receipt,
 };
 mod native_display;
+pub(crate) use native_display::persisted_final_answer;
 pub use native_display::{
     NativeDisplayApprovedPart, NativeDisplayApprovedToolCall, NativeDisplayImportReceipt,
     NativeDisplayPageApproval, NativeDisplayToolCallApproval, NativeDisplayToolSourceKind,

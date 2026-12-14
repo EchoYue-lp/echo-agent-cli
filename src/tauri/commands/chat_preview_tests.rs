@@ -424,6 +424,30 @@ async fn real_preview_wire(workspace_case: bool) -> Result<()> {
                 && scope.workspace_generation == workspace.opaque_product_data_generation(),
             "preview did not retain the original host Workspace product generation"
         );
+        let original_host = captured.workspace_io_receipt();
+        let reply_scope = HitlRequestScope {
+            workspace_id: Some(workspace_id.into()),
+            host_generation: Some(original_host.host_generation().into()),
+            ..Default::default()
+        };
+        let control = original_hitl_workspace_control(&state, workspace_id, &reply_scope)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        ensure!(
+            control.runtime().workspace_io_receipt().host_generation()
+                == original_host.host_generation(),
+            "HITL reply did not retain the original workspace host"
+        );
+        let wrong_generation = HitlRequestScope {
+            host_generation: Some(workspace.opaque_product_data_generation()),
+            ..reply_scope
+        };
+        ensure!(
+            original_hitl_workspace_control(&state, workspace_id, &wrong_generation)
+                .await
+                .is_err(),
+            "HITL reply accepted a product-data token in place of the original host"
+        );
     } else {
         ensure!(
             scope.workspace_id == "global" && scope.workspace_generation == "global",
@@ -536,22 +560,19 @@ async fn real_preview_wire(workspace_case: bool) -> Result<()> {
         .map_or_else(|| captured.primary_agent(), |execution| execution.agent());
     agent
         .write(move |agent| -> Result<()> {
-            let owner = agent
-                .critic_owner()
-                .context("original named critic owner")?
-                .to_string();
+            let owner = "preview-fixture-critic";
             let mut critic = echo_agent::agent::critic::LlmCritic::new(configured_model.clone())
                 .with_pass_threshold(7.0);
             if let Some(user) = agent.config().get_cache_user_id() {
                 critic = critic.with_cache_user_id(user);
             }
             agent.set_owned_critic(owner, Arc::new(critic));
+            agent.config_mut().set_verifier_enabled(true);
             agent.set_llm_client(configured_model);
             // This representative allowed-plaintext configuration is intentional.
             // Nonempty guard / JSON / opaque suppression belongs to Framework tests.
             agent.set_guard_manager(GuardManager::new());
-            // Keep the factory's verifier enablement/threshold/retry policy. The
-            // original real critic barrier below also proves that it actually ran.
+            // 本夹具显式启用 Framework Critic，保留等待校验期间的预览断言。
             Ok(())
         })
         .await?;
@@ -1532,10 +1553,7 @@ mod cancelled_preview_recovery {
         let agent = captured.primary_agent();
         agent
             .write(move |agent| -> Result<()> {
-                let owner = agent
-                    .critic_owner()
-                    .context("original default critic owner")?
-                    .to_string();
+                let owner = "preview-fixture-critic";
                 let mut critic =
                     echo_agent::agent::critic::LlmCritic::new(configured_model.clone())
                         .with_pass_threshold(7.0);
@@ -1543,6 +1561,7 @@ mod cancelled_preview_recovery {
                     critic = critic.with_cache_user_id(cache);
                 }
                 agent.set_owned_critic(owner, Arc::new(critic));
+                agent.config_mut().set_verifier_enabled(true);
                 agent.set_llm_client(configured_model);
                 agent.set_guard_manager(GuardManager::new());
                 Ok(())

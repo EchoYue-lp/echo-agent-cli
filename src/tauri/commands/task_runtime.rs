@@ -914,6 +914,7 @@ async fn resume_continuation_run(
             conversation_id.clone(),
         )
         .ok(),
+        &lease,
     ) {
         Ok(sink) => sink,
         Err(error) => {

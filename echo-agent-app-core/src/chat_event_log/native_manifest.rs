@@ -668,7 +668,6 @@ pub async fn read_native_history_manifest_selectors(
             import,
             presentation_import,
         });
-        within_budget(&selection, byte_budget)?;
     }
     check_cancel(cancel)?;
     let verified = store

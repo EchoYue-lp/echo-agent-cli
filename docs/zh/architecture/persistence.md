@@ -56,7 +56,7 @@ store-backed Webhook ChatCompleted仅在共同Task结果/terminal已提交、读
 
 工作区内部状态位于 `WorkspaceLayout::state_dir(root)` 下的当前格式 `state.sqlite`；用户级根由 `EKO_DATA_DIR` 或默认 `~/.echo` 解析。全局业务与工作区业务分别由各自的数据库 owner 管理，不能以执行 cwd 改变已接纳操作的归属。
 
-`state/business_schema.rs` 是应用业务表的唯一注册点。`infra/factory.rs`、`state/app_state.rs` 和 `workspace/runtime.rs` 将该作用域的同一 owner 注入会话、runtime、任务、聊天、投递、调度、演进、工具和 Trace 后端。Echo 使用 `SchemaScope::Core`，不为这些业务创建通用 `echo_agent_journal_*` 表。 当前内部格式 9，旧格式 8 及更早版本打开时先拒、不读旧payload、不做迁移或head回填。Framework Full30/Core24/User Full10/User Core4是基础组件口径，实际应用业务/FTS/辅助表数量按装配另记。 退役前完整业务装配曾核对为普通57表、FTS虚表1/生成aux5，SQLite系统表另计；该原切点不是无图新schema或产品验收，新组件shape与实建计数另取证。产品全局库沿identified global workspace owner，不能仅因在用户根路径就当作Framework User kind。
+`state/business_schema.rs` 注册 Echo 格式 11 的应用表。`infra/factory.rs`、`state/app_state.rs` 和 `workspace/runtime.rs` 将该作用域的同一 SQLite owner 注入会话、模型窗口、任务、聊天、投递、调度、演进、工具和 Trace。新数据根使用格式 11，原格式 10 数据库和备份由对应版本读取。应用建库采用独立 schema，Framework 继续提供独立的 Core、Full 与可选 Journal。全局产品库使用固定的 `global` 工作区身份。 [实建表结构](sqlite-tables.md)
 
 业务恢复前由`BusinessRuntimeAuthority`持有原本地producer lease，复用RootTransactionAuthority的同进程和OS sidecar机制，Review、工具Running、聊天恢复不得早于该准入。guard跟随AppState/Runtime/Workspace原drain，不能用逻辑namespace另取producer key。普通基础DB仍shared，reader/在线backup可共存；这是防止同机双进程误恢复的数据保护，不是full-auto/用户权限门控。
 
@@ -70,8 +70,8 @@ store-backed Webhook ChatCompleted仅在共同Task结果/terminal已提交、读
 
 | 实体/职责 | 旧writer/物理机制 | 当前权威表或机制 | 真实producer与consumer |
 | --- | --- | --- | --- |
-| 可见会话/消息 | 应用FileConversationStore与文件历史 | conversation/message、message_version、内容/ordinal引用 | workspace/state factory同DB构造SqliteConversationStore；历史IPC、Fork/Side与投影协调器 |
-| ReAct当前窗口 | FileRuntimeStateStore/checkpoint文件 | runtime authority/version/scope、agent_checkpoints、checkpoint_message_ref | 原driver/checkpoint协调器保存，typed hydrate/续接显式恢复；不装Task DAG |
+| 可见会话/消息 | 应用 FileConversationStore 与格式 11 紧凑消息表 | `conversation` 与 `message` 保存顺序、可见性、接纳关系及内容引用 | 全局与工作区装配传入原 owner，历史 IPC、Fork／Side 和投影协调器沿 `ConversationStore` 读取 |
+| ReAct 当前窗口 | FileRuntimeStateStore 与格式 11 checkpoint 关系表 | `runtime_scope`、`runtime_checkpoint`、`runtime_checkpoint_message` | 原 driver 通过 `RuntimeStateStore` 及事务参与者同时提交相关消息与窗口，续聊时按原 epoch 恢复 typed 消息 |
 | 轻量Run/Goal/Todo/调用 | FileTaskShadow、events.jsonl、图plan/节点/claim及history segment | 目标为task_run/task_record/operation_receipt，退出plan_task/dependency/正式subagent_run及图列；schema仍在实现 | 原TaskRuntimeStore与共享driver、目标完成入口、普通session/call及控制/恢复 |
 | native原生观察 | 每观察从0扫描Note历史查eventid | task_record的native_fact点身份+原Note历史 | 共享Session Task batch observer；原事件去重、查询与来源追溯 |
 | 轻量直接回答 | cron AllowDirect合成SummaryPlan/summary任务 | task_record direct_result及原Task结果/terminal业务事务，接线中 | 共用AgentTurnDriver/direct结算；GUI/IM展示、cron/渠道通知不要求假PlanTask |
@@ -161,7 +161,7 @@ Evidence接受/合并/撤销先由Framework原owner生成无持久效果的opaqu
 
 head每个touched key保一行，只有整个数据库generation退役才能清除；不因操作历史裁剪删除或回填。tip仅文本，不pin Root历史；Undo点查原目标不存在应HistoryUnavailable，但不能因此重造head或阻止新Save。正常open只校验required schema、不枚举keys/100k历史；cold/liveowner重开和backup缺head均先拒、不读旧payload、不自动创建遗失权威。Full可选journal仅在required Core校验成功后显式opt-in。
 
-当前格式 9 使用整体摘要校验短正文，长正文通过增量 BLOB 读取校验窗口。当前 Echo 应用库的表、字段和索引见 [SQLite 表结构与用途](sqlite-tables.md)。
+格式 11 使用整体摘要校验短正文，正文以 64 KiB 原始字节为内联阈值，长正文通过增量 BLOB 读取校验窗口。 [SQLite 表结构与用途](sqlite-tables.md)
 
 Root prepared、Save/Merge、Undo与mixed Hot步骤的收尾目标是受影响key的snapshot/witness、pending存在性和目标/receipt点查，不在启动或准备时扫全operation历史。跨await的current witness/同值ABA最终复核、稳定receipt与原batch/tip保留；Root具体新API和混合步骤结算待其writer稳定后补，不先写未稳方法名。Hot源文件仍由原外部effect owner和指纹/phase观察，不伪file+SQLatomic。
 

@@ -261,7 +261,18 @@ pub async fn read_non_assistant_history_display_page(
     };
     let parts_present =
         root("/content").is_some_and(|node| node.kind == StoreHistoryMetadataKind::Array);
-    let has_owned = if parts_present {
+    let has_owned = if !parts_present {
+        false
+    } else if let Some(compact) = crate::state::transcript::TranscriptStore::for_store(store) {
+        compact
+            .history_has_owned_resource(
+                context,
+                &scope.store_snapshot.conversation_id,
+                &scope.store_snapshot.snapshot_id,
+                &id,
+            )
+            .await?
+    } else {
         let sqlite = store
             .transaction_participant()
             .and_then(|store| store.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
@@ -280,8 +291,6 @@ pub async fn read_non_assistant_history_display_page(
                 ],
             )
             .await?
-    } else {
-        false
     };
     let display = root("/display_content");
     let primary = match display.and_then(|node| node.value.as_ref()) {

@@ -275,10 +275,7 @@ pub(crate) trait TaskRuntimeShadow: Send + Sync {
         Ok(None)
     }
 
-    #[cfg(test)]
-    fn read_goal_requirements(&self, run_id: &str) -> Result<Vec<GoalRequirement>, ShadowError>;
-    #[cfg(test)]
-    fn read_goal_evidence(&self, run_id: &str) -> Result<Vec<RequirementEvidence>, ShadowError>;
+
 }
 
 impl TaskRuntimeStore {
@@ -4581,33 +4578,27 @@ impl TaskRuntimeStore {
             TaskRunStatus::Pending,
             TaskRunStatus::Running,
             TaskRunStatus::Paused,
-            TaskRunStatus::Completed,
-            TaskRunStatus::Failed,
-            TaskRunStatus::Cancelled,
-            TaskRunStatus::Interrupted,
         ])?;
         let mut recovered = 0_usize;
         for run in &runs {
-            if matches!(
-                run.status,
-                TaskRunStatus::Pending | TaskRunStatus::Running | TaskRunStatus::Paused
-            ) {
-                if self.recover_interrupted_run(run)? {
-                    recovered = recovered.saturating_add(1);
-                }
-            } else {
-                // A crash can interrupt acknowledgement after terminal save.
-                // Retire the old fence without changing its already saved result.
-                self.with_run_lock(&run.run_id, || {
-                    if let Some(events) =
-                        self.interrupted_process_owner_events_locked(&run.run_id)?
-                        && !events.is_empty()
-                    {
-                        self.commit_runtime_events(&run.run_id, events)?;
-                    }
-                    Ok(())
-                })?;
+            if self.recover_interrupted_run(run)? {
+                recovered = recovered.saturating_add(1);
             }
+        }
+        let database = self.sqlite_database()
+            .ok_or_else(|| StoreError::InvalidPlan("Run recovery requires its SQLite owner".into()))?;
+        let terminal_runs = super::business_tables::terminal_runs_with_unsettled_owners(
+            &database, &self.active_workspace_id(),
+        )?;
+        for run_id in terminal_runs {
+            self.with_run_lock(&run_id, || {
+                if let Some(events) = self.interrupted_process_owner_events_locked(&run_id)?
+                    && !events.is_empty()
+                {
+                    self.commit_runtime_events(&run_id, events)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(recovered)
     }
@@ -4793,7 +4784,7 @@ impl TaskRuntimeStore {
         &self,
         run_id: &str,
         enabled: bool,
-        auto_resume_after_restart: bool,
+        _auto_resume_after_restart: bool,
         token_budget: Option<u64>,
         time_budget_seconds: Option<u64>,
     ) -> Result<RunContinuationState, StoreError> {
@@ -4805,7 +4796,6 @@ impl TaskRuntimeStore {
                 .and_then(|state| state.continuation);
             let unchanged = current.as_ref().is_some_and(|state| {
                 state.enabled == enabled
-                    && state.auto_resume_after_restart == auto_resume_after_restart
                     && state.token_budget == token_budget
                     && state.time_budget_seconds == time_budget_seconds
             });
@@ -4816,7 +4806,6 @@ impl TaskRuntimeStore {
                     RuntimeEventKind::RunContinuationConfigured,
                     serde_json::json!({
                         "enabled": enabled,
-                        "auto_resume_after_restart": auto_resume_after_restart,
                         "token_budget": token_budget,
                         "time_budget_seconds": time_budget_seconds,
                     }),
@@ -5032,7 +5021,6 @@ impl TaskRuntimeStore {
                 RuntimeEventKind::RunContinuationConfigured,
                 serde_json::json!({
                     "enabled": true,
-                    "auto_resume_after_restart": current.auto_resume_after_restart,
                     "token_budget": token_budget,
                     "time_budget_seconds": time_budget_seconds,
                     "pause_reason": pause_reason.map(RunPauseReason::as_str),

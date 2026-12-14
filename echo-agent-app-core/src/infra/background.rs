@@ -139,9 +139,7 @@ pub fn create_conversation_store_in(
     base_dir: impl AsRef<std::path::Path>,
 ) -> anyhow::Result<Arc<dyn ConversationStore>> {
     let database = crate::state::sqlite::open_global_database_in(base_dir)?;
-    Ok(Arc::new(
-        echo_agent::memory::SqliteConversationStore::from_database(database)?,
-    ))
+    Ok(crate::state::sqlite::conversation_store(database)?)
 }
 
 /// Bind an explicitly provided store to an Agent.
@@ -160,9 +158,7 @@ pub fn create_runtime_state_store_in(
     base_dir: impl AsRef<std::path::Path>,
 ) -> anyhow::Result<Arc<dyn RuntimeStateStore>> {
     let database = crate::state::sqlite::open_global_database_in(base_dir)?;
-    Ok(Arc::new(
-        echo_agent::state::SqliteRuntimeStateStore::from_database(database)?,
-    ))
+    Ok(crate::state::sqlite::runtime_state_store(database)?)
 }
 
 /// 动态记忆 SQLite owner 的全局状态根（路径定位不读取旧 store.json）。

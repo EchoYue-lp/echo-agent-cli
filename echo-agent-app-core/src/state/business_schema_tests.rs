@@ -86,7 +86,7 @@ fn every_designed_business_table_exists_with_prefix_and_closed_references() -> a
                 |row| row.get(0),
             )
             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
-        assert_eq!(ordinary, 53);
+        assert_eq!(ordinary, 52);
         let unprefixed: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' \

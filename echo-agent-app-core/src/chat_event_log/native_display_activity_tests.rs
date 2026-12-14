@@ -124,7 +124,7 @@ async fn selection(store: &SqliteConversationStore) -> anyhow::Result<NativeAppr
     .await?)
 }
 async fn page(
-    store: &SqliteConversationStore,
+    store: &dyn ConversationStore,
     log: &ChatEventLog,
     selected: &NativeApprovedPartSelection,
     after: Option<String>,
@@ -616,6 +616,16 @@ fn import_full_loader_checks_every_original_hash_and_scope_without_changing_reco
 #[tokio::test]
 async fn copied_locator_reads_indexed_holder_after_source_closes_and_binds_body_cursor()
 -> anyhow::Result<()> {
+    copied_locator_contract(false).await
+}
+
+#[tokio::test]
+async fn compact_copied_locator_reads_indexed_holder_after_source_closes_and_binds_body_cursor()
+-> anyhow::Result<()> {
+    copied_locator_contract(true).await
+}
+
+async fn copied_locator_contract(compact: bool) -> anyhow::Result<()> {
     let (store, log, message) = fixture().await?;
     append(
         &log,
@@ -683,6 +693,19 @@ async fn copied_locator_reads_indexed_holder_after_source_closes_and_binds_body_
         );
         row.attachments_json = Some(serde_json::to_string(&metadata)?);
     }
+    let directory = tempfile::tempdir()?;
+    let target: Box<dyn ConversationStore> = if compact {
+        let target = crate::state::TranscriptStore::open(
+            &directory.path().join("state.sqlite"),
+            "activity-generation",
+            WS,
+        )?;
+        target.create_conversation(CONV, 1)?;
+        Box::new(target)
+    } else {
+        Box::new(store)
+    };
+    let store = target.as_ref();
     store.save_messages(CONV, &[holder, next]).await?;
     // Clear/close the old source authority. Imported approval must use the
     // original receipt plus this target's frozen typed metadata, not log replay.
@@ -705,7 +728,7 @@ async fn copied_locator_reads_indexed_holder_after_source_closes_and_binds_body_
         )
         .await?;
     let manifests = read_native_history_manifest_selectors(
-        &store,
+        store,
         context()?,
         &NativeHistoryManifestScope {
             workspace_id: WS.into(),
@@ -718,7 +741,7 @@ async fn copied_locator_reads_indexed_holder_after_source_closes_and_binds_body_
     )
     .await?;
     let selected = read_native_history_approved_part_selectors(
-        &store,
+        store,
         context()?,
         &manifests,
         NativeApprovedPartRequest {
@@ -730,7 +753,7 @@ async fn copied_locator_reads_indexed_holder_after_source_closes_and_binds_body_
         &CancellationToken::new(),
     )
     .await?;
-    let activities = page(&store, &empty_log, &selected, None, 1).await?;
+    let activities = page(store, &empty_log, &selected, None, 1).await?;
     let NativeDisplayActivityItem::Deferred { body_ref, .. } = activities
         .items
         .first()
@@ -740,7 +763,7 @@ async fn copied_locator_reads_indexed_holder_after_source_closes_and_binds_body_
     };
     let first_chunk = read_native_history_activity_body(
         &empty_log,
-        &store,
+        store,
         context()?,
         &selected,
         &body_ref.reference,
@@ -757,7 +780,7 @@ async fn copied_locator_reads_indexed_holder_after_source_closes_and_binds_body_
     assert!(cursor.starts_with("ndaci1."));
     let second_chunk = read_native_history_activity_body(
         &empty_log,
-        &store,
+        store,
         context()?,
         &selected,
         &body_ref.reference,
@@ -773,7 +796,7 @@ async fn copied_locator_reads_indexed_holder_after_source_closes_and_binds_body_
     assert!(
         read_native_history_activity_body(
             &empty_log,
-            &store,
+            store,
             context()?,
             &selected,
             &token("ndabi1", &wrong)?,
@@ -785,7 +808,7 @@ async fn copied_locator_reads_indexed_holder_after_source_closes_and_binds_body_
         .is_err()
     );
     let restored = read_native_activity_import_bundle_full(
-        &store,
+        store,
         context()?,
         CONV,
         &selected.scope.store_snapshot.snapshot_id,

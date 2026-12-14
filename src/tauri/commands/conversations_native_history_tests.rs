@@ -498,25 +498,18 @@ mod resource_chain_acceptance {
     fn workspace_database(
         workspace: &core::workspace::Workspace,
     ) -> anyhow::Result<echo_agent::sqlite::SqliteDatabase> {
-        let state = core::workspace::layout::WorkspaceLayout::state_dir(&workspace.root);
-        std::fs::create_dir_all(&state)?;
-        Ok(echo_agent::sqlite::SqliteDatabase::open_workspace_core(
-            state.join("state.sqlite"),
-            workspace
-                .created_at
-                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-            workspace.id.as_str(),
-        )?)
+        echo_agent_app_core::test_utils::open_workspace_database(workspace)
     }
 
     fn workspace_store(
         workspace: &core::workspace::Workspace,
-    ) -> anyhow::Result<Arc<echo_agent::memory::SqliteConversationStore>> {
-        Ok(Arc::new(
-            echo_agent::memory::SqliteConversationStore::from_database(workspace_database(
-                workspace,
-            )?)?,
-        ))
+    ) -> anyhow::Result<Arc<dyn echo_agent::memory::ConversationStore>> {
+        let database = workspace_database(workspace)?;
+        Ok(Arc::new(core::state::TranscriptStore::open(
+            database.path(),
+            database.product_data_generation(),
+            workspace.id.as_str(),
+        )?))
     }
 
     fn workspace_chat_log(

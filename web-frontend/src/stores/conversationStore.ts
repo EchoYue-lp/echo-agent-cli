@@ -57,6 +57,7 @@ let listGeneration = 0;
 let loadGeneration = 0;
 let loadingConversationId: string | null = null;
 const allowProjection = () => true;
+const CONVERSATION_LIST_PAGE_SIZE = 50;
 const nativeReadSessions = new Map<string, NativeDisplaySession>();
 const nativeReadControllers = new Map<string, AbortController>();
 
@@ -134,11 +135,13 @@ function primeDialogueBodies(messages: readonly ChatMessage[]): void {
 }
 
 function primeNativeHistory(messages: readonly ChatMessage[]): void {
+  const generation = loadGeneration;
   const pending = messages
     .filter((message) => message.nativeHistory?.state === 'unloaded')
     .reverse();
   const consume = async () => {
     for (let message = pending.shift(); message; message = pending.shift()) {
+      if (loadGeneration !== generation) return;
       await useConversationStore.getState().loadNativeHistoryMessage(message.id);
     }
   };
@@ -275,6 +278,9 @@ interface ConversationState {
   workspaceId: string;
   /** All conversations sorted by updatedAt desc */
   conversations: ConversationMeta[];
+  /** Offset for the next metadata page; null means the list is complete. */
+  conversationListNextOffset: number | null;
+  loadingMoreConversations: boolean;
   /** Durable parent/member projection from AgentRouter groups. */
   sideConversations: SideConversationEntry[];
   /** Conversation ids archived locally for the active workspace. */
@@ -293,6 +299,8 @@ interface ConversationState {
 
   /** Initialize: load from backend */
   init: (workspaceId: string) => Promise<void>;
+  /** Load the next bounded metadata page. */
+  loadMoreConversations: () => Promise<void>;
   /** Immediately detach the visible conversation projection during a workspace transition. */
   detachForWorkspace: (workspaceId: string) => void;
   /** Save current chat messages as a conversation (upsert) */
@@ -375,7 +383,7 @@ interface ConversationState {
   /** Delete a conversation */
   deleteConversation: (id: string) => Promise<void>;
   /** Rename a conversation */
-  renameConversation: (id: string, title: string) => Promise<void>;
+  renameConversation: (id: string, title: string, scope?: ProductDataScope) => Promise<void>;
   /** Start a brand new chat */
   startNew: () => Promise<void>;
   /** Clear current chat immediately without saving it */
@@ -797,7 +805,7 @@ function projectSavedHistoryPage({
         turnSource: m.turn_source,
         canonicalDetailAvailable: m.canonical_detail_available,
         finalAnswerExecutionId: m.final_answer_confirmed
-          ? m.execution_status?.execution_id
+          ? (m.final_answer_source?.execution_id ?? m.execution_status?.execution_id)
           : undefined,
         isStreaming: false,
         // 会话时间只读原canonical行，来源payload的创建时间不覆盖接收顺序。
@@ -961,6 +969,8 @@ function firstPageHistoryState(
 export const useConversationStore = create<ConversationState>((set, get) => ({
   workspaceId: GLOBAL_WORKSPACE_ID,
   conversations: [],
+  conversationListNextOffset: null,
+  loadingMoreConversations: false,
   sideConversations: [],
   archivedConversationIds: [],
   activeId: null,
@@ -973,39 +983,61 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   init: async (workspaceId: string) => {
     const generation = listGeneration + 1;
     listGeneration = generation;
-    if (get().workspaceId !== workspaceId) {
+    const sameWorkspace = get().workspaceId === workspaceId;
+    if (!sameWorkspace) {
       loadGeneration += 1;
       cancelNativeReads();
       loadingConversationId = null;
-      set({ workspaceId, isLoading: false });
+      set({
+        workspaceId,
+        conversations: [],
+        conversationListNextOffset: null,
+        loadingMoreConversations: false,
+        sideConversations: [],
+        archivedConversationIds: [],
+        isLoading: false,
+      });
     } else {
       set({ workspaceId });
     }
     try {
-      const items = await conversationApi.list(workspaceId);
+      const page = await conversationApi.listPage(workspaceId, 0, CONVERSATION_LIST_PAGE_SIZE);
       if (generation !== listGeneration || get().workspaceId !== workspaceId) return;
+      const previous = get();
+      const preserveLoadedPages =
+        sameWorkspace && previous.conversations.length > CONVERSATION_LIST_PAGE_SIZE;
       if (import.meta.env.DEV)
-        console.debug('[conversationStore] init: loaded', items.length, 'conversations');
-      const metas: ConversationMeta[] = items
-        .map((item) => conversationMeta(item, workspaceId))
-        .sort((a, b) => b.updatedAt - a.updatedAt);
+        console.debug('[conversationStore] init: loaded', page.items.length, 'conversations');
+      const firstPage = page.items.map((item) => conversationMeta(item, workspaceId));
+      const metasById = new Map(firstPage.map((item) => [item.id, item]));
+      if (preserveLoadedPages) {
+        for (const item of previous.conversations) metasById.set(item.id, metasById.get(item.id) ?? item);
+      }
+      const metas = [...metasById.values()].sort((a, b) => b.updatedAt - a.updatedAt);
       const activeId = get().activeId;
-      const sideConversations = items
-        .flatMap((item) => (item.side_conversation ? [item.side_conversation] : []))
+      const sideEntries = new Map(
+        page.sideConversations.map((entry) => [entry.conversation_id, entry])
+      );
+      if (preserveLoadedPages) {
+        for (const entry of previous.sideConversations)
+          sideEntries.set(entry.conversation_id, sideEntries.get(entry.conversation_id) ?? entry);
+      }
+      const sideConversations = [...sideEntries.values()]
         .map((entry) =>
           entry.conversation_id === activeId ? { ...entry, unread_count: 0 } : entry
         );
       set({
         conversations: metas,
+        conversationListNextOffset:
+          page.nextOffset ??
+          (preserveLoadedPages ? previous.conversationListNextOffset : null),
         sideConversations,
         archivedConversationIds: metas.filter((item) => item.archived).map((item) => item.id),
       });
       if (
         activeId &&
-        items.some(
-          (item) =>
-            item.side_conversation?.conversation_id === activeId &&
-            item.side_conversation.unread_count > 0
+        page.sideConversations.some(
+          (entry) => entry.conversation_id === activeId && entry.unread_count > 0
         )
       ) {
         void conversationApi.markSideViewed(workspaceId, activeId).catch((error) => {
@@ -1015,8 +1047,61 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     } catch (e) {
       console.error('[conversationStore] init FAILED:', e);
       if (generation === listGeneration && get().workspaceId === workspaceId) {
-        set({ conversations: [], sideConversations: [] });
+        set({
+          conversations: [],
+          conversationListNextOffset: null,
+          loadingMoreConversations: false,
+          sideConversations: [],
+        });
       }
+    }
+  },
+
+  loadMoreConversations: async () => {
+    const state = get();
+    const offset = state.conversationListNextOffset;
+    if (offset === null || state.loadingMoreConversations) return;
+    const workspaceId = state.workspaceId;
+    const generation = listGeneration;
+    set({ loadingMoreConversations: true });
+    try {
+      const page = await conversationApi.listPage(
+        workspaceId,
+        offset,
+        CONVERSATION_LIST_PAGE_SIZE
+      );
+      if (
+        generation !== listGeneration ||
+        get().workspaceId !== workspaceId ||
+        get().conversationListNextOffset !== offset
+      )
+        return;
+      set((current) => {
+        const metas = new Map(current.conversations.map((item) => [item.id, item]));
+        for (const item of page.items) {
+          const meta = conversationMeta(item, workspaceId);
+          metas.set(meta.id, meta);
+        }
+        const sideEntries = new Map(
+          current.sideConversations.map((entry) => [entry.conversation_id, entry])
+        );
+        for (const entry of page.sideConversations)
+          sideEntries.set(entry.conversation_id, entry);
+        const ordered = [...metas.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+        return {
+          conversations: ordered,
+          conversationListNextOffset: page.nextOffset,
+          sideConversations: [...sideEntries.values()],
+          archivedConversationIds: ordered
+            .filter((item) => item.archived)
+            .map((item) => item.id),
+        };
+      });
+    } catch (error) {
+      console.error('[conversationStore] loading more conversations FAILED:', error);
+    } finally {
+      if (generation === listGeneration && get().workspaceId === workspaceId)
+        set({ loadingMoreConversations: false });
     }
   },
 
@@ -1031,6 +1116,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     set((state) => ({
       workspaceId,
       conversations: [],
+      conversationListNextOffset: null,
+      loadingMoreConversations: false,
       sideConversations: [],
       archivedConversationIds: [],
       activeId: null,
@@ -1056,26 +1143,18 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     );
     // A received observation cannot create or rename a conversation as if the user submitted it.
     if (!firstUserMsg) return activeId ? viewAddress(workspaceId, activeId) : null;
-    const title =
-      firstUserMsg?.content?.slice(0, 50) ||
-      get().conversations.find((conversation) => conversation.id === activeId)?.title ||
-      'New Chat';
     if (import.meta.env.DEV)
       console.debug('[saveCurrent] activeId:', activeId, 'msgCount:', messages.length);
 
     try {
-      if (activeId) {
-        // Update existing
-        const res = await conversationApi.update(workspaceId, activeId, {
-          title,
-        });
-        if (import.meta.env.DEV) console.debug('[saveCurrent] update result:', res);
-      } else {
+      if (!activeId) {
         // Create new
         const newId = generateId();
         const res = await conversationApi.save(workspaceId, {
           id: newId,
-          title,
+          title: '新对话',
+          firstInput: firstUserMsg.content,
+          workspaceGeneration: originalScope.workspaceGeneration,
           // The Agent backend is the sole transcript writer. Creating the
           // conversation before dispatch only establishes its stable identity.
           messages: [],
@@ -1121,16 +1200,32 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     if (get().workspaceId !== workspaceId) return savedAddress;
 
     // Refresh list (best-effort, must not throw)
+    const refreshGeneration = listGeneration;
     try {
-      const items = await conversationApi.list(workspaceId);
-      if (get().workspaceId !== workspaceId) return savedAddress;
+      const page = await conversationApi.listPage(workspaceId, 0, CONVERSATION_LIST_PAGE_SIZE);
+      if (
+        get().workspaceId !== workspaceId ||
+        listGeneration !== refreshGeneration ||
+        !sameProductDataScope(originalScope, productDataScope(useWorkspaceStore.getState().current))
+      ) return savedAddress;
       if (import.meta.env.DEV)
-        console.debug('[saveCurrent] refreshed list:', items.length, 'conversations');
-      const metas: ConversationMeta[] = items
-        .map((item) => conversationMeta(item, workspaceId))
-        .sort((a, b) => b.updatedAt - a.updatedAt);
+        console.debug('[saveCurrent] refreshed list:', page.items.length, 'conversations');
+      const current = get();
+      const metasById = new Map(
+        page.items.map((item) => {
+          const meta = conversationMeta(item, workspaceId);
+          return [meta.id, meta] as const;
+        })
+      );
+      if (current.conversations.length > CONVERSATION_LIST_PAGE_SIZE) {
+        for (const meta of current.conversations)
+          metasById.set(meta.id, metasById.get(meta.id) ?? meta);
+      }
+      const metas = [...metasById.values()].sort((a, b) => b.updatedAt - a.updatedAt);
       set({
         conversations: metas,
+        conversationListNextOffset:
+          page.nextOffset ?? current.conversationListNextOffset,
         archivedConversationIds: metas.filter((item) => item.archived).map((item) => item.id),
       });
     } catch (e) {
@@ -1143,17 +1238,25 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     const state = get();
     if (state.activeId !== id) return false;
     if (state.loadingId === id) return true;
-    // 原恢复已被其它选择打断，或此前恢复失败：沿正常 load 重试，不能把只读正文当成可发送现场。
+    // 可读历史可以保留。快照失效或恢复失败时，重新选择会话会重新取首屏。
     if (
       useChatStore.getState().isHistoryView &&
-      (!state.history.dialogueOnly || state.history.snapshotStale)
+      (state.history.snapshotStale || state.history.restore === 'failed')
     )
       return false;
     if (state.loadingId !== null || state.failedHistoryId !== null) {
       loadGeneration += 1;
       cancelNativeReads();
       loadingConversationId = null;
-      set({ isLoading: false, loadingId: null, failedHistoryId: null });
+      set({
+        isLoading: false,
+        loadingId: null,
+        failedHistoryId: null,
+        history: {
+          ...state.history,
+          ...(state.history.restore === 'restoring' && { restore: 'idle' }),
+        },
+      });
     }
     return true;
   },
@@ -1269,7 +1372,6 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       });
       const { merged } = mergeOlderHistoryMessages(older);
       if (!page.dialogue_only) primeNativeHistory(older);
-      else primeDialogueBodies(older);
       const cursorMissing = page.has_more && page.next_before_id == null;
       const currentHistory = get().history;
       set({
@@ -2262,7 +2364,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   loadConversation: async (
     id: string,
     canProject = allowProjection,
-    deferProjectionUntilRestored = canProject !== allowProjection,
+    deferProjectionUntilRestored = false,
     onProjected?: () => void,
     dialogue = true
   ) => {
@@ -2347,7 +2449,13 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         const restored = await restoreContext();
         restoreReady = restored.ready;
         restoreError = restored.error;
-        if (!restoreReady) return false;
+        if (!restoreReady) {
+          if (ownsLoad()) {
+            loadingConversationId = null;
+            set({ isLoading: false, loadingId: null });
+          }
+          return false;
+        }
       }
       if (!ownsLoad()) return false;
       // Keep the source projection until hydration and navigation admission
@@ -2407,20 +2515,14 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
 
       set((state) => ({
         activeId: id,
-        isLoading: !deferProjectionUntilRestored && !record.dialogue_only,
-        loadingId: deferProjectionUntilRestored || record.dialogue_only ? null : id,
+        isLoading: false,
+        loadingId: null,
         // 首页边界只由后端元数据决定；恢复阶段与正文呈现分开记录。
         history: firstPageHistoryState(
           record,
           workspaceId,
           id,
-          record.dialogue_only
-            ? 'idle'
-            : deferProjectionUntilRestored
-              ? restoreReady
-                ? 'ready'
-                : 'failed'
-              : 'restoring',
+          restoreReady ? 'ready' : 'idle',
           restoreError,
           useChatStore.getState().messages.at(0)?.id ?? null
         ),
@@ -2436,28 +2538,15 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       } catch (error) {
         console.warn('历史投影导航观察失败', error);
       }
-      if (!deferProjectionUntilRestored && !record.dialogue_only) {
-        const restored = await restoreContext();
-        restoreReady = restored.ready;
-        restoreError = restored.error;
-        if (!ownsLoad()) return false;
-        chatStore.setHistoryView(!restoreReady);
-        const subject = get().history;
-        set({
-          isLoading: false,
-          loadingId: null,
-          history:
-            subject.conversationId === id && subject.workspaceId === workspaceId
-              ? {
-                  ...subject,
-                  restore: restoreReady ? 'ready' : 'failed',
-                  restoreError,
-                }
-              : subject,
-        });
-      }
-      loadingConversationId = null;
-      return true;
+      // Fork/Side admission may be tied to the source selection. Once projected,
+      // the selected target and its original load generation own the result.
+      const stillSelected =
+        generation === loadGeneration &&
+        get().activeId === id &&
+        get().workspaceId === workspaceId &&
+        sameProductDataScope(expectedScope, productDataScope(useWorkspaceStore.getState().current));
+      if (stillSelected) loadingConversationId = null;
+      return stillSelected;
     } catch (e) {
       console.error('Failed to load conversation:', e);
       if (ownsLoad()) {
@@ -2890,16 +2979,21 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     }
   },
 
-  renameConversation: async (id: string, title: string) => {
-    // P1-12: 同 deleteConversation, API 失败则不更新本地 + 报错。
+  renameConversation: async (id: string, title: string, scope) => {
+    const target = scope ?? productDataScope(useWorkspaceStore.getState().current);
     try {
-      await conversationApi.update(get().workspaceId, id, { title });
+      await conversationApi.update(target.workspaceId, id, { title }, target.workspaceGeneration);
     } catch (e) {
       console.error('Failed to rename conversation:', e);
       useToastStore.getState().addToast('error', '重命名会话失败，请重试');
       throw e;
     }
 
+    if (
+      get().workspaceId !== target.workspaceId ||
+      !sameProductDataScope(target, productDataScope(useWorkspaceStore.getState().current))
+    ) return;
+    listGeneration += 1;
     set((s) => ({
       conversations: s.conversations.map((c) => (c.id === id ? { ...c, title } : c)),
       sideConversations: s.sideConversations.map((entry) =>
@@ -3013,6 +3107,7 @@ export function conversationCanSend(
     return true;
   return (
     history.restore === 'ready' &&
+    !history.snapshotStale &&
     (history.workspaceGeneration === undefined ||
       history.workspaceGeneration === scope.workspaceGeneration)
   );
@@ -3032,12 +3127,12 @@ export function conversationCanSubmit(
       state.history.workspaceId === scope.workspaceId &&
       state.history.workspaceGeneration === scope.workspaceGeneration &&
       state.history.conversationId === state.activeId &&
-      state.history.dialogueOnly === true &&
+      state.history.snapshotId !== null &&
       !state.history.snapshotStale)
   );
 }
 
-let dialogueRestore: { generation: number; promise: Promise<boolean> } | undefined;
+let contextRestore: { generation: number; promise: Promise<boolean> } | undefined;
 
 export async function ensureConversationReady(scope: ProductDataScope): Promise<boolean> {
   const state = useConversationStore.getState();
@@ -3047,11 +3142,12 @@ export async function ensureConversationReady(scope: ProductDataScope): Promise<
   const snapshot = state.history.snapshotId;
   if (!id || !snapshot) return false;
   const generation = loadGeneration;
-  if (dialogueRestore?.generation === generation) return dialogueRestore.promise;
+  if (contextRestore?.generation === generation) return contextRestore.promise;
   const owns = () =>
     generation === loadGeneration &&
     useConversationStore.getState().activeId === id &&
     useConversationStore.getState().history.snapshotId === snapshot &&
+    !useConversationStore.getState().history.snapshotStale &&
     sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current));
   const status = (restore: ConversationRestorePhase, restoreError: string | null) => {
     useConversationStore.setState((current) => ({
@@ -3079,10 +3175,10 @@ export async function ensureConversationReady(scope: ProductDataScope): Promise<
       if (owns()) status('failed', errorMessage(error));
       return false;
     } finally {
-      if (dialogueRestore?.generation === generation) dialogueRestore = undefined;
+      if (contextRestore?.generation === generation) contextRestore = undefined;
     }
   })();
-  dialogueRestore = { generation, promise };
+  contextRestore = { generation, promise };
   return promise;
 }
 

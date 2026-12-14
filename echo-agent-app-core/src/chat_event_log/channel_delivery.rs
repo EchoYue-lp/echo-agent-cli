@@ -2,6 +2,7 @@ impl ChatEventLog {
     /// Read one original input's current receipt without enumerating a provider
     /// inventory or materialising a stream/cache. Missing means this exact
     /// indexed row is absent; a malformed current row is never treated as new.
+    #[cfg(any(feature = "channels", test))]
     pub(crate) async fn channel_input_by_id(
         self: &Arc<Self>,
         address: &ConversationInputAddress,

@@ -172,6 +172,27 @@ export function mergeApprovedNativeFragment(
   if (fragment.approved_tool_calls.length > 0) {
     const tools = [...(next.transcriptTools ?? [])];
     for (const call of fragment.approved_tool_calls) {
+      const transcriptRecords = tools
+        .map((tool, index) => ({ tool, index }))
+        .filter(
+          ({ tool }) =>
+            tool.workspaceId === call.source.workspace_id &&
+            tool.conversationId === call.source.conversation_id &&
+            tool.messageId === call.source.root_turn_id &&
+            tool.callId === call.call_id
+        );
+      if (transcriptRecords.length === 1) {
+        const match = transcriptRecords[0]!;
+        tools[match.index] = {
+          ...match.tool,
+          sourceKind: call.source_kind,
+          canonicalDetailAvailable:
+            match.tool.canonicalDetailAvailable === false ||
+            call.canonical_detail_available === false
+              ? false
+              : call.canonical_detail_available,
+        };
+      }
       const id = JSON.stringify([
         'approved-native-tool',
         call.source,

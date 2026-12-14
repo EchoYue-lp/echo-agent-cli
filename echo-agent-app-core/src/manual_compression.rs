@@ -215,9 +215,9 @@ impl AppState {
             .await;
         let stores = match attached {
             (Some(conversations), Some(runtime_state)) => {
-                if let Some(sqlite) = conversations.transaction_participant().and_then(|value| {
-                    value.downcast_ref::<echo_agent::memory::SqliteConversationStore>()
-                }) && sqlite.database().workspace_id() != Some(workspace_id)
+                if let Some(participant) =
+                    echo_agent::memory::SqliteConversationTransaction::for_store(conversations.as_ref())
+                    && participant.database().workspace_id() != Some(workspace_id)
                 {
                     return Err(ManualCompressionError::Compression(
                         "manual compression attached database belongs to another workspace".into(),
@@ -435,7 +435,7 @@ mod tests {
     use crate::agent_handle::AgentHandle;
     use crate::mcp_config_runtime::McpConfigRuntime;
     use echo_agent::agent::ReactAgentBuilder;
-    use echo_agent::memory::{ConversationStore, NewConversation, SqliteConversationStore};
+    use echo_agent::memory::NewConversation;
     use echo_agent::testing::MockLlmClient;
     use std::error::Error;
     use std::sync::Arc;
@@ -472,11 +472,8 @@ mod tests {
     ) -> Result<(AppState, tempfile::TempDir), Box<dyn Error>> {
         let temp = tempfile::tempdir()?;
         let database = crate::state::sqlite::open_global_database_in(temp.path().join("state"))?;
-        let store: Arc<dyn ConversationStore> =
-            Arc::new(SqliteConversationStore::from_database(database.clone())?);
-        let runtime_state: Arc<dyn echo_agent::state::RuntimeStateStore> = Arc::new(
-            echo_agent::state::SqliteRuntimeStateStore::from_database(database)?,
-        );
+        let store = crate::state::sqlite::conversation_store(database.clone())?;
+        let runtime_state = crate::state::sqlite::runtime_state_store(database)?;
         let agent = ReactAgentBuilder::new()
             .model("manual-compression-test")
             .llm_client(Arc::new(MockLlmClient::new()))
