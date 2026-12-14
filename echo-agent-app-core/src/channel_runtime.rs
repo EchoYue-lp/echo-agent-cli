@@ -358,6 +358,22 @@ fn channel_input_phase_label(
 }
 
 #[cfg(feature = "channels")]
+fn publish_channel_turn_status(
+    sink: &dyn crate::chat_driver::ChatSink,
+    outcome: &crate::chat_driver::TurnOutcome,
+) {
+    // 只有原前台执行和输入结算成功后才能确认聊天正文。手机投递独立收尾。
+    if !sink.on_event(crate::chat_driver::ChatDriverEvent::TurnStatus {
+        status: outcome.status().to_owned(),
+    }) {
+        tracing::error!(
+            status = outcome.status(),
+            "failed to publish settled IM turn to chat history"
+        );
+    }
+}
+
+#[cfg(feature = "channels")]
 async fn settle_channel_turn_after_input_observers(
     lease: crate::foreground_turn::ForegroundTurnLease,
     outcome: crate::chat_driver::TurnOutcome,
@@ -3393,7 +3409,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 workspace_io_receipt: Some(item.runtime.workspace_io_receipt()),
                 pool: Some(pool),
                 store: item.runtime.task_runtime(),
-                sink,
+                sink: sink.clone(),
                 webhook_emitter: None,
                 conv_id: Some(item.attempt.identity.address.conversation_id.clone()),
                 root_message_id: item.attempt.turn_id.clone(),
@@ -3618,6 +3634,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 .map_err(input_pump::ChannelInputExecutionError::from_driver_error)?;
                 #[cfg(test)]
                 trace_channel_boundary("driver.physical-terminal");
+                publish_channel_turn_status(sink.as_ref(), &outcome);
                 let _ = terminal_tx.send(Ok(outcome));
                 Ok(())
             };
@@ -8364,7 +8381,7 @@ None, Some(source_epoch),
                                 workspace_io_receipt: Some(workspace_io_receipt),
                                 pool: Some(pool.clone()),
                                 store,
-                                sink,
+                                sink: sink.clone(),
                                 webhook_emitter: Some(webhook_emitter),
                                 conv_id: Some(conv_owned.clone()),
                                 root_message_id: driver_turn_id,
@@ -8419,6 +8436,7 @@ None, Some(source_epoch),
                                 }
                             }
                         ;
+                        publish_channel_turn_status(sink.as_ref(), &outcome);
                         Self::clear_active_turn(
                             &active_turns,
                             &active_surface_id_for_owner,

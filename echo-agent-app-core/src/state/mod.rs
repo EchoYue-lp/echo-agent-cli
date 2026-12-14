@@ -17,3 +17,6 @@ include!("tests.rs");
 include!("business_schema_tests.rs");
 #[cfg(test)]
 mod workspace_concurrency_tests;
+
+#[cfg(test)]
+pub(crate) mod background_history_tests;

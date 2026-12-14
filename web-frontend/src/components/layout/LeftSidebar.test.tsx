@@ -50,6 +50,7 @@ const mocks = vi.hoisted(() => ({
     isLoading: false,
     newConversationEpoch: 0,
     loadConversation: vi.fn(),
+    refreshBackgroundDialogue: vi.fn().mockResolvedValue(true),
     loadMoreConversations: vi.fn(),
     retainCurrentSelection: vi.fn(),
     startNew: vi.fn(),
@@ -667,6 +668,40 @@ describe('task and workspace navigation', () => {
       8
     );
   });
+  it.each(['channel:sender', 'cron:task:slot'])(
+    '补读新落盘的 %s 会话，并在完成时刷新已打开的主聊天',
+    async (id) => {
+      vi.useFakeTimers();
+      try {
+        const running = { ...run('observed', id), status: 'running' as const };
+        const completed = { ...running, status: 'completed' as const };
+        let current = running as TaskRun;
+        mocks.conversation.activeId = id;
+        mocks.list.mockResolvedValue([]);
+        mocks.listRuns.mockImplementation(async (scope: { workspaceId: string }) => ({
+          items: scope.workspaceId === 'a' ? [current] : [],
+          next_continuation: null,
+        }));
+        render(<LeftSidebar onNewTask={vi.fn()} />);
+        await act(async () => vi.advanceTimersByTime(1000));
+        expect(mocks.conversation.refreshBackgroundDialogue).not.toHaveBeenCalled();
+        current = completed;
+        mocks.list.mockImplementation(async (workspaceId: string) =>
+          workspaceId === 'a' ? [task(id)] : []
+        );
+        await act(async () => vi.advanceTimersByTime(5000));
+        await act(async () => vi.advanceTimersByTime(500));
+        expect(mocks.conversation.refreshBackgroundDialogue).toHaveBeenCalledExactlyOnceWith(
+          { workspaceId: 'a', workspaceGeneration: 'a-v1' }, completed
+        );
+        await act(async () => vi.advanceTimersByTime(6000));
+        expect(mocks.conversation.refreshBackgroundDialogue).toHaveBeenCalledTimes(1);
+        expect(mocks.loadByRun).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
   it('stops hidden polling and refreshes immediately when the page becomes visible', async () => {
     mocks.list.mockResolvedValue([]);
     const view = render(<LeftSidebar onNewTask={vi.fn()} />);

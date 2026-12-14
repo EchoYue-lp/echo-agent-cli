@@ -1892,3 +1892,52 @@ async fn native_im_diagnostics_remain_in_journal_while_failure_is_readable() -> 
     );
     Ok(())
 }
+
+#[test]
+fn im_main_chat_history_has_input_and_confirmed_reply() -> anyhow::Result<()> {
+    crate::state::background_history_tests::run_test(|| async {
+        use crate::state::background_history_tests::{ANSWER, PROMPT, assert_dialogue, fixture};
+        use echo_agent::channels::{InboundMessage, MessageHandler, SessionConfig, SessionHandler};
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir()?;
+        let (state, owner) = fixture(root.path()).await?;
+        let coordinator = Arc::new(super::ChannelSessionCoordinator::new());
+        coordinator.bind_lifecycle_retention(Arc::downgrade(&owner));
+        let app = state.clone();
+        let observer = coordinator.clone();
+        let sessions = SessionHandler::new(
+            SessionConfig::default(),
+            move |instance: &echo_agent::channels::ChannelSessionInstance| {
+                Box::new(super::AppChannelMessageHandler::new(
+                    app.clone(),
+                    Arc::new(crate::webhook::WebhookEmitter::new()),
+                    app.session.foreground_turns.clone(),
+                    instance.clone(),
+                    coordinator.clone(),
+                )) as Box<dyn MessageHandler>
+            },
+        );
+        let message = InboundMessage::new("qq", "sender", "chat", ChatType::Direct, PROMPT, "input");
+        let conversation = super::AppChannelMessageHandler::conversation_id(
+            &message.channel_id, message.conversation_id(), &message.sender_id,
+        );
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(15), sessions.handle(message))
+            .await??;
+        assert_eq!(reply.text.trim(), ANSWER);
+        // IM 可以在前台仍结算时收到正文。等待原输入泵和服务任务自然收尾，
+        // 再用独立分页读验证最终结果，不把第一条出站消息当成回合结束。
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while sessions.has_pending_work()
+                || observer.has_pending_service_work().map_err(anyhow::Error::msg)?
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert_dialogue(&state, &conversation).await?;
+        sessions.close().await?;
+        Ok(())
+    })
+}

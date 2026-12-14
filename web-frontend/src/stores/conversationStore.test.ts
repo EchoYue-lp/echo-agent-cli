@@ -3778,3 +3778,121 @@ describe('历史分页读取', () => {
     ]);
   });
 });
+
+describe('后台会话的主聊天记录', () => {
+  const scope = { workspaceId: 'global', workspaceGeneration: 'global' };
+  const user = { role: 'user', content: '原始问题', history_message_id: '1' };
+  const assistant = (id: string) => ({
+    role: 'assistant',
+    history_message_id: '2',
+    content: '原始回答',
+    final_answer_confirmed: true,
+    turn_source: {
+      workspace_id: 'global', conversation_id: id, execution_id: 'execution',
+      root_turn_id: 'original', turn_id: 'original',
+    },
+  });
+  const run = (id: string) => ({
+    conversation_id: id, workspace_id: 'global', status: 'completed' as const,
+    root_message_id: id.startsWith('cron:') ? '' : 'original',
+  });
+  async function open(id: string) {
+    mocks.getConversation.mockResolvedValueOnce({ dialogue_only: true, messages: [user] });
+    expect(await useConversationStore.getState().loadConversation(id)).toBe(true);
+  }
+  it.each(['channel:sha256:test', 'cron:daily:slot'])('刷新 %s 已确认的回复且不重复展示', async (id) => {
+    await open(id);
+    mocks.getConversation.mockResolvedValueOnce({
+      dialogue_only: true, history: { snapshot_id: 'after' }, messages: [user, assistant(id)],
+    });
+    const refresh = () => useConversationStore.getState().refreshBackgroundDialogue(scope, run(id));
+    expect(await refresh()).toBe(true);
+    expect(await refresh()).toBe(true);
+    expect(mocks.getConversation).toHaveBeenCalledTimes(2);
+    expect(useChatStore.getState().messages.map((m) => m.content)).toEqual(['原始问题', '原始回答']);
+    expect(mocks.restoreConversation).not.toHaveBeenCalled();
+  });
+  it('重开同一 IM 的三轮历史，折叠过程时仍逐轮显示原问题和唯一的最终回复', async () => {
+    const { ConversationTimeline } = await import('../components/chat/ConversationTimeline');
+    const id = 'channel:sha256:multi-turn';
+    const messages = [1, 2, 3].flatMap((turn) => {
+      const source = {
+        workspace_id: 'global',
+        conversation_id: id,
+        root_turn_id: `root-${turn}`,
+        turn_id: `root-${turn}`,
+        execution_id: `execution-${turn}`,
+      };
+      return [
+        { ...user, history_message_id: String(turn * 3), content: `问题 ${turn}` },
+        ...(turn === 1
+          ? []
+          : [
+              {
+                role: 'assistant',
+                history_message_id: String(turn * 3 + 1),
+                turn_source: source,
+                content: null,
+                native_message_info: { native: true, canonical_ordinal: String(turn * 3) },
+                native_display_ref: `process-${turn}`,
+                final_answer_confirmed: false,
+              },
+            ]),
+        {
+          ...assistant(id),
+          history_message_id: String(turn * 3 + 2),
+          turn_source: source,
+          final_answer_source: {
+            execution_id: source.execution_id,
+            request_id: `request-${turn}`,
+            sequence: '7',
+            blocks: [],
+          },
+          content: `确认回答 ${turn}`,
+        },
+      ];
+    });
+    mocks.getConversation.mockResolvedValueOnce({ dialogue_only: true, messages });
+    expect(await useConversationStore.getState().loadConversation(id)).toBe(true);
+    const view = render(
+      createElement(ConversationTimeline, {
+        messages: useChatStore.getState().messages,
+        containerKey: id,
+      })
+    );
+    const replies = view.getAllByRole('region', { name: '最终结果' });
+    expect(replies).toHaveLength(3);
+    for (const [index, reply] of replies.entries()) {
+      const question = view.getByText(`问题 ${index + 1}`);
+      expect(within(reply).getByText(`确认回答 ${index + 1}`)).toBeTruthy();
+      expect(question.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      if (index > 0)
+        expect(
+          replies[index - 1].compareDocumentPosition(question) & Node.DOCUMENT_POSITION_FOLLOWING
+        ).toBeTruthy();
+    }
+    expect(mocks.nativeDisplayPage).not.toHaveBeenCalled();
+  });
+
+  it('不根据完成状态添加候选正文，也不跨会话接受迟到的回复', async () => {
+    const id = 'channel:sha256:test';
+    await open(id);
+    const refresh = () => useConversationStore.getState().refreshBackgroundDialogue(scope, run(id));
+    mocks.getConversation.mockResolvedValueOnce({
+      dialogue_only: true, history: { snapshot_id: 'before' },
+      messages: [user, { ...assistant(id), final_answer_confirmed: false }],
+    });
+    expect(await refresh()).toBe(false);
+    expect(useChatStore.getState().messages.map((m) => m.content)).toEqual(['原始问题']);
+    const pending = deferred<unknown>();
+    mocks.getConversation.mockReturnValueOnce(pending.promise);
+    const old = refresh();
+    await open('other');
+    pending.resolve({
+      dialogue_only: true, history: { snapshot_id: 'late' }, messages: [user, assistant(id)],
+    });
+    expect(await old).toBe(false);
+    expect(useConversationStore.getState().activeId).toBe('other');
+    expect(useChatStore.getState().messages.map((m) => m.content)).toEqual(['原始问题']);
+  });
+});

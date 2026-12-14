@@ -1,3 +1,4 @@
+import type { TaskRun } from '../generated';
 import { bindToolExecutionScope } from '../lib/toolExecutionScope';
 import { isSubagentSession } from '../lib/conversationIdentity';
 import { mergeResourceHistoryPage } from '../lib/resourceHistoryRead';
@@ -315,6 +316,10 @@ interface ConversationState {
     deferProjectionUntilRestored?: boolean,
     onProjected?: () => void,
     dialogue?: boolean
+  ) => Promise<boolean>;
+  refreshBackgroundDialogue: (
+    scope: ProductDataScope,
+    run: Pick<TaskRun, 'workspace_id' | 'conversation_id' | 'status' | 'root_message_id'>
   ) => Promise<boolean>;
   /** 保留已经显示的会话，撤销另一条尚未投影的选择；自身恢复仍保持加载。 */
   retainCurrentSelection: (id: string) => boolean;
@@ -2357,6 +2362,96 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       return true;
     } catch {
       if (owns()) update({ metadataLoadState: 'failed' });
+      return false;
+    }
+  },
+
+  refreshBackgroundDialogue: async (scope, run) => {
+    const id = run.conversation_id;
+    const { history } = get();
+    const ownsView = captureConversationView();
+    const ownsPage = () =>
+      ownsView() &&
+      get().activeId === id &&
+      get().workspaceId === scope.workspaceId &&
+      get().history === history &&
+      !get().isLoading &&
+      !get().failedHistoryId &&
+      !useWorkspaceStore.getState().isLoading &&
+      sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current));
+    if (
+      !ownsPage() ||
+      run.workspace_id !== scope.workspaceId ||
+      run.status !== 'completed' ||
+      (!id.startsWith('channel:') && !id.startsWith('cron:')) ||
+      !history.dialogueOnly ||
+      history.workspaceGeneration !== scope.workspaceGeneration ||
+      history.conversationId !== id ||
+      history.workspaceId !== scope.workspaceId ||
+      history.pages !== 1 ||
+      history.loadingOlder ||
+      history.snapshotStale ||
+      history.restore === 'restoring'
+    ) return false;
+    const messages = useChatStore.getState().messages;
+    const hasReply = (message: ChatMessage) =>
+      message.role === 'assistant' &&
+      message.finalAnswerConfirmed &&
+      message.turnSource?.workspace_id === scope.workspaceId &&
+      message.turnSource.conversation_id === id &&
+      (run.root_message_id
+        ? message.turnSource.root_turn_id === run.root_message_id
+        : id.startsWith('cron:'));
+    if (messages.some(hasReply)) return true;
+    // 不替换正在进行的页面输入、其他轮次或已经向前翻页的窗口。
+    if (messages.some((m) => !m.historyMessageId && m.id !== run.root_message_id)) return false;
+    try {
+      const record = await conversationApi.get(scope.workspaceId, id, {
+        limit: HISTORY_PAGE_LIMIT,
+        workspaceGeneration: scope.workspaceGeneration,
+        dialogue: true,
+      });
+      if (
+        !ownsPage() ||
+        useChatStore.getState().messages !== messages ||
+        record.workspace_id !== scope.workspaceId ||
+        record.workspace_generation !== scope.workspaceGeneration ||
+        record.conversation_id !== id ||
+        !record.dialogue_only ||
+        !record.history?.snapshot_id ||
+        record.history.snapshot_id === history.snapshotId
+      ) return false;
+      const updated = projectSavedHistoryPage({
+        saved: record.messages,
+        workspaceId: scope.workspaceId,
+        conversationId: id,
+        tools: useToolExecutionStore.getState().tools,
+        presentations: savedPresentationBySource(record.messages),
+        nativeBindings: new Map(),
+        pageKey: null,
+        snapshotId: record.history.snapshot_id,
+        workspaceGeneration: scope.workspaceGeneration,
+        dialogueOnly: true,
+      });
+      if (!updated.some(hasReply)) return false;
+      // 保留右侧已选运行和原 HITL。新快照在下次提交前按原合同恢复上下文。
+      cancelNativeReads();
+      loadGeneration += 1;
+      useChatStore.getState().replaceMessages(updated, true);
+      set({
+        history: firstPageHistoryState(
+          record,
+          scope.workspaceId,
+          id,
+          'idle',
+          null,
+          updated.at(0)?.id ?? null
+        ),
+      });
+      primeDialogueBodies(updated);
+      return true;
+    } catch (error) {
+      if (ownsPage()) console.warn('后台会话刷新失败，保留当前记录', error);
       return false;
     }
   },

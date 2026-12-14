@@ -674,6 +674,33 @@ mod tests {
         )
     }
 
+    #[test]
+    fn cron_main_chat_history_has_one_reply_after_duplicate_fire() -> anyhow::Result<()> {
+        crate::state::background_history_tests::run_test(|| async {
+            use crate::state::background_history_tests::{PROMPT, assert_dialogue, fixture};
+
+            let root = tempfile::tempdir()?;
+            let (state, _owner) = fixture(root.path()).await?;
+            let runtime = Arc::new(state.current_control_runtime().await?);
+            let fire = build_occurrence_fire_fn_with_runtime(
+                runtime.primary_agent(),
+                runtime.task_runtime(),
+                runtime.pool(),
+                None,
+                None,
+                CancellationToken::new(),
+                None,
+                Some(runtime),
+            );
+            let task = CronTask::new("history", "*/5 * * * *", PROMPT);
+            let conversation = crate::scheduler::cron_conversation_id(&task.id, "cron-scheduled:history");
+            let occurrence = invocation("cron-scheduled:history", task);
+            fire(occurrence.clone()).await?;
+            fire(occurrence).await?;
+            assert_dialogue(&state, &conversation).await
+        })
+    }
+
     /// Runner-level integration: the admission, the physical attempt and the
     /// terminal receipt of one cron occurrence all live in the injected SQLite
     /// business store, and a settled slot is never delivered twice.

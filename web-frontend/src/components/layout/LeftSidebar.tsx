@@ -283,6 +283,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
     let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const conversationMetadata = new Map<string, ConversationListItem[]>();
+    const backgroundRuns = new Map<string, string>();
     const scopeIsCurrent = (scope: (typeof recentScopes)[number]) =>
       scope.id === GLOBAL_WORKSPACE_ID ||
       useWorkspaceStore.getState().workspaces.find((item) => item.id === scope.id)
@@ -306,17 +307,17 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
           const key = JSON.stringify([scope.id, scope.generation]);
           let items = conversationMetadata.get(key) ?? [];
           const runs = new Map<string, TaskRun>();
-          // 周期刷新只走有界 Run 索引；不周期扫描全部会话 manifest。
-          if (readConversations) {
+          const readMetadata = async () => {
             try {
               items = (await conversationApi.list(scope.id)).filter(
                 (item) => !isSubagentSession(item.conversation_id)
               );
-              conversationMetadata.set(key, items);
+              if (!cancelled && scopeIsCurrent(scope)) conversationMetadata.set(key, items);
             } catch {
               failed.add(scope.id);
             }
-          }
+          };
+          if (readConversations) await readMetadata();
           try {
             let continuation: string | null = null;
             for (let page = 0; page < recentRunPages; page += 1) {
@@ -342,6 +343,19 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
           }
           if (cancelled) return;
           if (!scopeIsCurrent(scope)) continue;
+          // 新的 IM/定时运行可能在上次会话列表读取后才落盘。
+          // 状态有变化且缺少会话时才补读一页，空闲轮询不扫描会话。
+          const missing = [...runs.values()].filter(
+            (run) =>
+              (run.conversation_id.startsWith('channel:') || run.conversation_id.startsWith('cron:')) &&
+              !items.some((item) => item.conversation_id === run.conversation_id)
+          );
+          const revision = JSON.stringify(missing.map((run) => [run.run_id, run.status]));
+          if (!readConversations && missing.length && backgroundRuns.get(key) !== revision) {
+            await readMetadata();
+            if (cancelled || !scopeIsCurrent(scope)) continue;
+          }
+          if (!failed.has(scope.id)) backgroundRuns.set(key, revision);
           const metadata = new Map(items.map((item) => [item.conversation_id, item]));
           const runConversations = new Set<string>();
           for (const run of runs.values()) {
@@ -459,6 +473,44 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [recentScopes, recentWorkspaceCount, recentRunPages, conversations, recentTitleRefresh]);
+
+  const latestBackgroundRun = recentTasks.find(
+    (task) =>
+      task.workspaceId === (current?.id ?? GLOBAL_WORKSPACE_ID) &&
+      task.workspaceGeneration === (current?.product_data_generation ?? GLOBAL_WORKSPACE_ID) &&
+      task.conversation.conversation_id === activeConvId &&
+      task.run
+  );
+  const observedRun = useRef<{ revision: string; remaining: number; reading: boolean } | null>(null);
+  useEffect(() => {
+    const run = latestBackgroundRun?.run;
+    if (!run || !latestBackgroundRun.hasConversation || run.status !== 'completed') {
+      observedRun.current = null;
+      return;
+    }
+    const scope = {
+      workspaceId: latestBackgroundRun.workspaceId,
+      workspaceGeneration: latestBackgroundRun.workspaceGeneration,
+    };
+    const revision = JSON.stringify([scope, run.conversation_id, run.run_id, run.updated_at]);
+    // Run 可能早于正文确认。复用最近任务轮询，最多读三次，不重放输入。
+    if (observedRun.current?.revision !== revision) {
+      observedRun.current = { revision, remaining: 3, reading: false };
+    }
+    const observation = observedRun.current;
+    if (observation.reading || !observation.remaining) return;
+    observation.reading = true;
+    observation.remaining -= 1;
+    void useConversationStore
+      .getState()
+      .refreshBackgroundDialogue(scope, run)
+      .then((ready) => {
+        if (ready) observation.remaining = 0;
+      })
+      .finally(() => {
+        observation.reading = false;
+      });
+  }, [latestBackgroundRun]);
 
   const reportWorkspaceSwitchFailure = (workspace: Workspace | undefined, error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
