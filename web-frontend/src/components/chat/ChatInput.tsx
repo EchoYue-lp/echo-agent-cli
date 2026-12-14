@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useCallback, useMemo, useId } from 'react'
 import {
   ArrowUp,
   Square,
+  LoaderCircle,
   Paperclip,
   X,
   File,
@@ -81,7 +82,7 @@ interface ChatInputProps {
     submission?: ChatSendSubmission
   ) => Promise<boolean>;
   isStreaming?: boolean;
-  onCancel?: () => void;
+  onCancel?: () => void | Promise<void>;
   queuedCount?: number;
   home?: boolean;
 }
@@ -415,6 +416,32 @@ function ContextRingIndicator({
         </span>
       )}
     </span>
+  );
+}
+
+function StopGenerationButton({ onCancel }: Pick<ChatInputProps, 'onCancel'>) {
+  const [stopping, setStopping] = useState(false);
+  const label = stopping ? '正在停止' : '停止生成';
+  return (
+    <button
+      type="button"
+      onClick={async () => {
+        if (stopping || !onCancel) return;
+        setStopping(true);
+        try {
+          await onCancel();
+        } finally {
+          setStopping(false);
+        }
+      }}
+      disabled={stopping}
+      aria-busy={stopping}
+      className="absolute bottom-3 right-4 z-1 flex h-8 w-8 items-center justify-center rounded-full bg-[var(--text-secondary)] text-white transition-all hover:bg-[var(--text-primary)] disabled:cursor-wait"
+      title={label}
+      aria-label={label}
+    >
+      {stopping ? <LoaderCircle size={16} className="animate-spin" /> : <Square size={14} fill="white" />}
+    </button>
   );
 }
 
@@ -1134,7 +1161,7 @@ export function ChatInput({
             {/* Attachment button */}
             <button
               onClick={() => fileInputRef.current?.click()}
-              className="absolute bottom-3 left-4 flex h-8 w-8 items-center justify-center rounded-md text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="absolute bottom-3 left-4 z-1 flex h-8 w-8 items-center justify-center rounded-md text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               title="添加附件"
               aria-label="添加附件"
             >
@@ -1168,14 +1195,7 @@ export function ChatInput({
               className="max-h-[240px] min-h-[64px] w-full min-w-0 flex-1 resize-none bg-transparent text-sm leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-tertiary)]"
             />
             {isStreaming ? (
-              <button
-                onClick={onCancel}
-                className="absolute bottom-3 right-4 flex h-8 w-8 items-center justify-center rounded-full bg-[var(--text-secondary)] text-white transition-all hover:bg-[var(--text-primary)]"
-                title="停止生成"
-                aria-label="停止生成"
-              >
-                <Square size={14} fill="white" color="white" />
-              </button>
+              <StopGenerationButton key={currentDraftTargetKey} onCancel={onCancel} />
             ) : (
               <button
                 onClick={handleSend}
@@ -1198,14 +1218,14 @@ export function ChatInput({
                     ? '发送'
                     : '请先配置模型'
                 }
-                className="absolute bottom-3 right-4 flex h-8 w-8 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--text-on-accent)] transition-all hover:shadow-[var(--shadow-glow)] disabled:opacity-20 disabled:hover:shadow-none"
+                className="absolute bottom-3 right-4 z-1 flex h-8 w-8 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--text-on-accent)] transition-all hover:shadow-[var(--shadow-glow)] disabled:opacity-20 disabled:hover:shadow-none"
               >
                 <ArrowUp size={16} strokeWidth={2.5} />
               </button>
             )}
             <div
               ref={controlsRef}
-              className="relative flex min-w-0 items-center justify-between gap-x-1 pl-8 pr-9 text-xs text-[var(--text-tertiary)]"
+              className="relative ml-8 mr-9 flex min-w-0 items-center justify-between gap-x-1 text-xs text-[var(--text-tertiary)]"
             >
               <div className="flex min-w-0 shrink-0 items-center gap-0.5 sm:gap-1">
                 <WorkspaceMenuControl

@@ -190,6 +190,21 @@ async function acknowledge(submission: ChatSendSubmission, canProject = () => tr
 }
 
 describe('ChatInput original draft admission', () => {
+  it('keeps stop actionable outside the toolbar and waits for the original cancellation', async () => {
+    const pending = deferred<void>();
+    const onCancel = vi.fn(() => pending.promise);
+    const view = render(<ChatInput isStreaming onSend={vi.fn()} onCancel={onCancel} />);
+    const button = view.getByRole('button', { name: '停止生成' }) as HTMLButtonElement;
+    fireEvent.click(button);
+    expect(view.getByRole('button', { name: '正在停止' })).toBe(button);
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    await act(async () => pending.resolve());
+    expect(view.getByRole('button', { name: '停止生成' })).toBe(button);
+    expect(button.disabled).toBe(false);
+  });
+
   it.each(['restoring', 'failed'] as const)(
     'keeps both Enter and the Send button inactive for the current %s history, preserving the draft',
     async (restore) => {
