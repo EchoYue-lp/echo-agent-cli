@@ -674,12 +674,8 @@ async fn application(
         .ok_or_else(|| anyhow::anyhow!("original application database has no state root"))?
         .join("artifacts");
     std::fs::create_dir_all(&artifacts)?;
-    let conversation_store = Arc::new(echo_agent::memory::SqliteConversationStore::from_database(
-        database.clone(),
-    )?) as Arc<dyn echo_agent::memory::ConversationStore>;
-    let runtime_state = Arc::new(echo_agent::state::SqliteRuntimeStateStore::from_database(
-        database.clone(),
-    )?) as Arc<dyn echo_agent::state::RuntimeStateStore>;
+    let conversation_store = crate::state::sqlite::conversation_store(database.clone())?;
+    let runtime_state = crate::state::sqlite::runtime_state_store(database.clone())?;
     let primary = echo_agent::agent::AgentHandle::new(
         echo_agent::agent::ReactAgentBuilder::new()
             .model("local-a2-consumer")
@@ -2758,10 +2754,12 @@ async fn managed_reconnect_case() -> anyhow::Result<()> {
     });
     let provider =
         LocalProvider::start_with_pages(account.clone(), None, Some(pages.clone())).await?;
-    let responses = (0..4).flat_map(|_| [
-        r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
-        BUSINESS_REPLY,
-    ]);
+    let responses = (0..4).flat_map(|_| {
+        [
+            r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
+            BUSINESS_REPLY,
+        ]
+    });
     let llm = Arc::new(echo_agent::testing::MockLlmClient::new().with_responses(responses));
     let (mut lifecycle, state) = application(temporary.path(), llm.clone()).await?;
     let mut runtime = ChannelRuntime::from_state(Arc::downgrade(&state));
@@ -2977,12 +2975,13 @@ async fn cold_missing_workspace_manifest_never_reaccepts_saved_provider_input_in
             .is_none(),
         "this negative control must have no loaded B host after restart"
     );
-    let original_database = echo_agent::sqlite::SqliteDatabase::open_existing_workspace_core(
+    let original_database = echo_agent::sqlite::SqliteDatabase::open_existing_application_workspace(
         &database_path,
         workspace
             .created_at
             .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
         workspace.id.as_str(),
+        &crate::state::transcript::TRANSCRIPT_FORMAT,
     )?
     .ok_or_else(|| anyhow::anyhow!("original current SQLite database vanished"))?;
     let original_log = Arc::new(crate::chat_event_log::ChatEventLog::from_database(
@@ -3906,7 +3905,11 @@ async fn public_delivery_pressure_case() -> anyhow::Result<()> {
             let before = reader.position();
             for event in reader.read_batch()? {
                 if let crate::chat_driver::ChatDriverEvent::Agent(agent)=&event.payload {
-                    if matches!(&agent.payload,echo_agent::agent::AgentEvent::AssistantMessage {block} if block.phase==AssistantPhase::Reasoning) {reasoning=reasoning.saturating_add(1);}
+                    if let echo_agent::agent::AgentEvent::AssistantMessage {block} = &agent.payload
+                        && block.phase == AssistantPhase::Reasoning {
+                        anyhow::ensure!(block == &complete_reasoning_block(), "private block changed");
+                        reasoning=reasoning.saturating_add(1);
+                    }
                     if matches!(&agent.payload,echo_agent::agent::AgentEvent::ToolResult {call_id,name,result} if call_id=="pressure-original-read" && name=="read_file" && result.success && result.output.contains("PRESSURE_REAL_FILE")) {tool_results=tool_results.saturating_add(1);}
                 }
             }
@@ -3915,7 +3918,8 @@ async fn public_delivery_pressure_case() -> anyhow::Result<()> {
         }
         persistence.phase("reader-return",json!({"read_batches":read_batches,
             "through":reader.position().to_string(),"reasoning":reasoning,"tool_results":tool_results}));
-        anyhow::ensure!(reasoning >= 5000, "fixture did not produce the required original runtime events: {reasoning}");
+        anyhow::ensure!(reasoning == 1, "expected one complete private block: {reasoning}");
+        anyhow::ensure!(reasoning_yielded.load(Ordering::SeqCst) == 5000, "original producer stream incomplete");
         anyhow::ensure!(tool_results==1,"held HTTP prevented the real original tool result or duplicated it: {tool_results}");
         gate.release.notify_one();
         persistence.phase("gate-release",json!({}));
@@ -4093,7 +4097,8 @@ async fn public_delivery_pressure_case() -> anyhow::Result<()> {
         "original lifecycle did not settle: {:?}",
         settled
     );
-    let space = space.ok_or_else(|| anyhow::anyhow!("missing successful pressure space sample"))??;
+    let space =
+        space.ok_or_else(|| anyhow::anyhow!("missing successful pressure space sample"))??;
     eprintln!(
         "PRESSURE_SPACE:{}",
         json!({"observation_point":"after_channel_stop_before_application_shutdown","space":space})
@@ -4103,7 +4108,7 @@ async fn public_delivery_pressure_case() -> anyhow::Result<()> {
         json!({"preparation_us":preparation_us,"child_case_total_us":case_started.elapsed().as_micros().to_string()})
     );
     emit(
-        serde_json::json!({"phase":"public-delivery-pressure", "model_calls":mock.call_count(), "original_reasoning_events":reasoning, "actual_tool_results":tool_results, "real_http_send_requests":actual.send_requests}),
+        serde_json::json!({"phase":"public-delivery-pressure", "model_calls":mock.call_count(), "original_reasoning_events":reasoning_yielded.load(Ordering::SeqCst), "saved_reasoning_blocks":reasoning, "actual_tool_results":tool_results, "real_http_send_requests":actual.send_requests}),
     )?;
     Ok(())
 }
@@ -4125,6 +4130,76 @@ fn correctness_reasoning_block(sequence: u64) -> echo_agent::agent::AssistantMes
         complete: sequence == 5001,
         provider: None,
         reasoning: None,
+    }
+}
+
+fn complete_reasoning_block() -> echo_agent::agent::AssistantMessageBlock {
+    echo_agent::agent::AssistantMessageBlock {
+        complete: true,
+        delta: "private".repeat(5000),
+        ..correctness_reasoning_block(2)
+    }
+}
+
+// Hash the original chunks at the model boundary before the Agent merges them.
+// The cold reader independently checks the full saved block and source digest.
+struct ObservedReasoning {
+    model: Arc<echo_agent::testing::MockLlmClient>,
+    observed: Arc<std::sync::Mutex<(u64, sha2::Sha256)>>,
+}
+impl echo_agent::llm::LlmClient for ObservedReasoning {
+    fn chat(
+        &self,
+        request: echo_agent::llm::ChatRequest,
+    ) -> futures::future::BoxFuture<'_, echo_agent::error::Result<echo_agent::llm::ChatResponse>>
+    {
+        self.model.chat(request)
+    }
+    fn chat_stream(
+        &self,
+        request: echo_agent::llm::ChatRequest,
+    ) -> futures::future::BoxFuture<
+        '_,
+        echo_agent::error::Result<
+            futures::stream::BoxStream<
+                'static,
+                echo_agent::error::Result<echo_agent::llm::ChatChunk>,
+            >,
+        >,
+    > {
+        use futures::StreamExt as _;
+        use sha2::Digest as _;
+        Box::pin(async move {
+            let observed = self.observed.clone();
+            Ok(self
+                .model
+                .chat_stream(request)
+                .await?
+                .map(move |chunk| {
+                    let chunk = chunk?;
+                    for block in chunk
+                        .delta
+                        .assistant_blocks
+                        .iter()
+                        .flatten()
+                        .filter(|block| block.phase == echo_agent::agent::AssistantPhase::Reasoning)
+                    {
+                        let mut state = observed.lock().unwrap_or_else(|err| err.into_inner());
+                        state.0 += 1;
+                        assert_eq!(block, &correctness_reasoning_block(state.0 + 1));
+                        state
+                            .1
+                            .update(echo_agent::utils::canonical_json::canonical_json_bytes(
+                                block,
+                            )?);
+                    }
+                    Ok(chunk)
+                })
+                .boxed())
+        })
+    }
+    fn model_name(&self) -> &str {
+        self.model.model_name()
     }
 }
 
@@ -4326,13 +4401,9 @@ async fn correctness_durable_witness(
         .task_runtime()
         .ok_or_else(|| anyhow::anyhow!("Task owner absent"))?;
     let mut roots = Vec::new();
-    let mut expected_reasoning = sha2::Sha256::new();
-    for sequence in 2..=5001 {
-        expected_reasoning.update(echo_agent::utils::canonical_json::canonical_json_bytes(
-            &correctness_reasoning_block(sequence),
-        )?);
-    }
-    let expected_reasoning = hex::encode(expected_reasoning.finalize());
+    let expected_reasoning = hex::encode(sha2::Sha256::digest(
+        echo_agent::utils::canonical_json::canonical_json_bytes(&complete_reasoning_block())?,
+    ));
     for input in &inputs {
         let binding = input
             .payload
@@ -4408,9 +4479,7 @@ async fn correctness_durable_witness(
                             anyhow::ensure!(
                                 binding.provider_message_id == CORRECTNESS_FIRST
                                     && serde_json::to_value(block)?
-                                        == serde_json::to_value(correctness_reasoning_block(
-                                            reasoning + 1
-                                        ))?,
+                                        == serde_json::to_value(complete_reasoning_block())?,
                                 "original reasoning sequence/value/None/complete fields changed"
                             );
                             reasoning_hash.update(
@@ -4491,8 +4560,8 @@ async fn correctness_durable_witness(
         );
         let tool = if binding.provider_message_id == CORRECTNESS_FIRST {
             anyhow::ensure!(
-                reasoning == 5000 && tool_calls == 1 && tool_results == 1,
-                "required original5000/tool events incomplete or duplicated: {reasoning}/{tool_calls}/{tool_results}"
+                reasoning == 1 && tool_calls == 1 && tool_results == 1,
+                "complete reasoning block or original tool events incomplete or duplicated: {reasoning}/{tool_calls}/{tool_results}"
             );
             anyhow::ensure!(
                 hex::encode(reasoning_hash.finalize()) == expected_reasoning,
@@ -4615,7 +4684,16 @@ async fn five_thousand_correctness_case(root: PathBuf, produce: bool) -> anyhow:
     } else {
         Arc::new(echo_agent::testing::MockLlmClient::new())
     };
-    let (mut lifecycle, state) = application(&root, model.clone()).await?;
+    use sha2::Digest as _;
+    let observed_blocks = Arc::new(std::sync::Mutex::new((0, sha2::Sha256::new())));
+    let (mut lifecycle, state) = application(
+        &root,
+        Arc::new(ObservedReasoning {
+            model: model.clone(),
+            observed: observed_blocks.clone(),
+        }),
+    )
+    .await?;
     if produce {
         std::fs::write(&source_file, "PRESSURE_REAL_FILE")?;
     }
@@ -4672,6 +4750,22 @@ async fn five_thousand_correctness_case(root: PathBuf, produce: bool) -> anyhow:
                 BUSINESS_REPLY,
             )
             .await?;
+        }
+        if produce {
+            let mut expected_reasoning = sha2::Sha256::new();
+            for sequence in 2..=5001 {
+                expected_reasoning.update(echo_agent::utils::canonical_json::canonical_json_bytes(
+                    &correctness_reasoning_block(sequence),
+                )?);
+            }
+            let expected_reasoning = hex::encode(expected_reasoning.finalize());
+            let raw = observed_blocks
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            anyhow::ensure!(
+                raw.0 == 5000 && hex::encode(raw.1.clone().finalize()) == expected_reasoning,
+                "original reasoning stream length or SHA changed"
+            );
         }
         let coordinator = channels
             .coordinators

@@ -180,6 +180,14 @@ impl NativeHistoryHeader {
                 .map(|value| value.into_field(&owner, Field::ProviderResponse))
                 .transpose()?
                 .unwrap_or(StoreHistoryField::Absent);
+        }
+        // 工具轮次只需要有界的请求坐标。完整响应和分片留到展开时读取。
+        if !dialogue
+            || info
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.count != "0")
+        {
             info.provider_response_coordinates = self
                 .provider_response_coordinates
                 .map(|value| value.into_field(&owner, Field::ProviderResponseCoordinates))
@@ -271,23 +279,24 @@ fn load(
     frozen: &HistorySnapshot,
     reference: &ViewRef,
 ) -> StorageResult<PackedMessage> {
-    let (message, _) = read_native_payload(
+    let (mut message, _) = read_native_payload::<PackedMessage>(
         connection,
         frozen,
         reference.message_id,
         &reference.payload_digest,
         Some(&reference.message_digest),
     )?;
+    message.restore_blocks(connection)?;
     Ok(message)
 }
 
-pub(super) fn read_native_payload(
+pub(super) fn read_native_payload<T: serde::de::DeserializeOwned>(
     connection: &Connection,
     frozen: &HistorySnapshot,
     message_id: i64,
     payload_digest: &str,
     message_digest: Option<&str>,
-) -> StorageResult<(PackedMessage, MetadataOverrides)> {
+) -> StorageResult<(T, MetadataOverrides)> {
     let (inline, blob, stored_envelope) = connection
         .query_row(
             "SELECT inline_payload, content_id, stored_envelope
@@ -314,7 +323,7 @@ pub(super) fn read_native_payload(
         return Err(invalid("compact native message digest does not match its bytes").into());
     }
     if stored_envelope {
-        let envelope: StoredEnvelope =
+        let envelope: StoredEnvelope<T> =
             serde_json::from_slice(&payload).map_err(serialization_error)?;
         let message = envelope
             .native

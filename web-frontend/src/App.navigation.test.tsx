@@ -36,7 +36,8 @@ vi.mock('./api/endpoints', async (original) => {
     },
     conversationApi: {
       ...actual.conversationApi,
-      list: mocks.list,
+      list: vi.fn(async (id: string) => [row(id)]),
+      listPage: mocks.list,
       update: mocks.update,
       get: mocks.get,
       restore: vi.fn().mockResolvedValue({ success: true }),
@@ -194,7 +195,11 @@ beforeEach(() => {
     callback(0);
     return 1;
   });
-  mocks.list.mockImplementation(async (id: string) => [row(id)]);
+  mocks.list.mockImplementation(async (id: string) => ({
+    items: [row(id)],
+    sideConversations: [],
+    nextOffset: null,
+  }));
   mocks.update.mockResolvedValue({ success: true });
   mocks.get.mockResolvedValue({ messages: [{ role: 'user', content: '已保存的任务内容' }] });
   mocks.exit.mockResolvedValue({ success: true, transition: { status: 'committed' } });
@@ -228,18 +233,24 @@ describe('real task and workbench navigation callbacks', () => {
     useChatStore.setState({
       messages: [{ id: 'user', role: 'user', content: '需要保存的原任务', timestamp: 1 }],
     });
-    const refreshed = deferred<ReturnType<typeof row>[]>();
+    const refreshed = deferred<{
+      items: ReturnType<typeof row>[];
+      sideConversations: never[];
+      nextOffset: null;
+    }>();
     const view = render(<App />);
     await ready(view);
     await view.findByRole('button', { name: '打开任务 任务 A，Workspace A' });
     mocks.list.mockClear();
     mocks.list.mockReturnValueOnce(refreshed.promise);
     fireEvent.click(view.getByRole('button', { name: '新建任务' }));
-    await waitFor(() => expect(mocks.list).toHaveBeenCalledWith('a'));
+    await waitFor(() => expect(mocks.list).toHaveBeenCalledWith('a', 0, 50));
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     fireEvent.click(view.getByRole('button', { name: '命令：分析' }));
     expect(useWorkspaceViewStore.getState().activeView).toBe('analysis');
-    await act(async () => refreshed.resolve([row('a')]));
+    await act(async () =>
+      refreshed.resolve({ items: [row('a')], sideConversations: [], nextOffset: null })
+    );
     expect(useWorkspaceViewStore.getState().activeView).toBe('analysis');
     expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.update).not.toHaveBeenCalled();

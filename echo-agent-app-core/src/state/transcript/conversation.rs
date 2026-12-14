@@ -797,6 +797,10 @@ fn ensure_epoch(
 }
 
 impl ConversationStore for TranscriptStore {
+    fn merge_assistant_deltas(&self) -> bool {
+        true
+    }
+
     fn projection_capability(&self) -> ConversationProjectionCapability {
         ConversationProjectionCapability::AtomicV1
     }

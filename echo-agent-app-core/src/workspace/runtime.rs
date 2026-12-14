@@ -1880,7 +1880,7 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("workspace backup manifest is absent"))?,
         )?)?;
         if mode == "live-owner" || mode == "released-owner" {
-            let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+            let database = crate::state::sqlite::open_workspace_database(
                 &manifest.source_database,
                 &manifest.product_generation,
                 "a",
@@ -1911,10 +1911,10 @@ mod tests {
         );
         // The first open validates the complete snapshot using a read-only
         // SQLite connection, before any domain reader is constructed.
-        let inspection = echo_agent::sqlite::SqliteBackupReceipt::inspect(&manifest.backup)?;
+        let inspection = crate::application_backup::inspect_application_snapshot(&manifest.backup)?;
         assert_eq!(inspection.database_id, manifest.database_id);
         assert_eq!(inspection.workspace_id.as_deref(), Some("a"));
-        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+        let database = crate::state::sqlite::open_workspace_database(
             &manifest.backup,
             &manifest.product_generation,
             "a",
@@ -2338,8 +2338,8 @@ mod tests {
         let path = temp.path().join("only-a-backup.sqlite");
         let database = host_a.resources().business_database();
         tokio::task::spawn_blocking(move || database.backup_to(path)).await??;
-        let backup = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
-            temp.path().join("only-a-backup.sqlite"),
+        let backup = crate::state::sqlite::open_workspace_database(
+            &temp.path().join("only-a-backup.sqlite"),
             host_a.workspace_io_identity().host_generation(),
             "a",
         )?;

@@ -72,6 +72,17 @@ impl echo_agent::state::RuntimeStateStore for CheckpointReadBarrier {
         self.inner.persistence_call_capability()
     }
 
+    // Only intercept the read. The original owner still commits both the
+    // transcript and its window through the production transaction.
+    fn commit_transcript_checkpoint_with_context<'a>(
+        &'a self,
+        context: echo_agent::memory::PersistenceCallContext,
+        store: &'a dyn echo_agent::memory::ConversationStore,
+        request: &'a echo_agent::state::RuntimeCheckpointCasRequest,
+    ) -> BoxFuture<'a, echo_agent::error::Result<Option<echo_agent::state::RuntimeTranscriptCommitOutcome>>> {
+        self.inner.commit_transcript_checkpoint_with_context(context, store, request)
+    }
+
     fn load_runtime_state<'a>(
         &'a self,
         scope_id: &'a str,
@@ -1821,7 +1832,6 @@ async fn f1_cold_acceptance_waits_for_real_context_drain() -> anyhow::Result<()>
     let model = Arc::new(MockLlmClient::new().with_responses([
         r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
         "barrier answer",
-        r#"{"score":9.0,"passed":true,"feedback":"Original reply verified","suggestions":[]}"#,
     ]));
     pool.set_llm_client_override_for_test(model.clone()).await;
 
@@ -1855,10 +1865,11 @@ async fn f1_cold_acceptance_waits_for_real_context_drain() -> anyhow::Result<()>
     assert!(tokio::time::timeout(COLD_DELIVERY_TEST_TIMEOUT, delivery).await???);
     assert_eq!(
         model.call_count(),
-        3,
-        "original classifier, answer and Critic must all execute"
+        2,
+        "classification and one cold answer without an implicit Critic"
     );
-    assert_eq!(model.all_calls().len(), 3);
+    assert_eq!(model.all_calls().len(), 2);
+    assert_eq!(model.remaining(), 0);
     let terminal = state
         .agent_router
         .records(&target)

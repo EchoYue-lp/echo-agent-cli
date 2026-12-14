@@ -28,6 +28,7 @@ use echo_agent::{
     tools::artifact::{ToolOutputArtifactIdentity, ToolOutputArtifactRef, persist_tool_output},
     trace::{Run, RunEvent, RunStatus, RunStore, SqliteRunStore},
 };
+use echo_agent_app_core::api::application_backup::inspect_application_snapshot;
 use echo_agent_app_core::api::{
     AppState,
     agent_router::{AgentAddress, AgentMessage},
@@ -51,7 +52,6 @@ use echo_agent_app_core::api::{
     },
     workspace::WorkspaceId,
 };
-use echo_agent_app_core::api::application_backup::inspect_application_snapshot;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -935,6 +935,8 @@ struct PublicDriverObservations {
     first_visible_ns: Option<u64>,
     first_durably_delivered_visible_ns: Option<u64>,
     visible_events: u64,
+    native_blocks: u64,
+    complete_output: bool,
     durably_delivered_events: u64,
 }
 #[cfg(feature = "test-utils")]
@@ -957,6 +959,19 @@ impl PublicDriverSink {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if durable
+            && let ChatDriverEvent::Agent(envelope) = event
+            && let echo_agent::agent::AgentEvent::AssistantMessage { block } = &envelope.payload
+            && block.request_id == "public-driver-native-request"
+        {
+            observations.native_blocks = observations.native_blocks.saturating_add(1);
+            observations.complete_output = block.complete
+                && block.block_id == "public-driver-native-block"
+                && block.delta
+                    == (0..128)
+                        .map(|i| format!("流式正文{i:03}🙂 "))
+                        .collect::<String>();
+        }
         if visible {
             observations.visible_events = observations.visible_events.saturating_add(1);
             observations.first_visible_ns.get_or_insert(ns);
@@ -1168,9 +1183,8 @@ async fn exercise_public_driver(state: &AppState, root: &Path) -> Result<Value> 
         chunks.push(StreamChunk::Delta(Box::new(DeltaMessage {
             role: (i == 0).then(|| "assistant".to_string()),
             content: Some(format!("流式正文{i:03}🙂 ")),
-            // Preserve a supported original native stream observation per
-            // delta. Legacy content-only responses correctly collapse to one
-            // complete block and cannot exercise unfinished-block batching.
+            // Keep all 128 native transport deltas. Only their complete
+            // model block may reach the durable sink.
             assistant_blocks: Some(vec![AssistantMessageBlock {
                 provider_source: None,
                 block_id: "public-driver-native-block".to_string(),
@@ -1201,8 +1215,10 @@ async fn exercise_public_driver(state: &AppState, root: &Path) -> Result<Value> 
     let configured_trace = captured.trace_store();
     agent
         .write(move |agent| -> Result<()> {
-
-            ensure!(agent.critic_owner().is_none(), "ordinary Echo agent attached a Critic");
+            ensure!(
+                agent.critic_owner().is_none(),
+                "ordinary Echo agent attached a Critic"
+            );
             agent.set_llm_client(configured_model);
             agent.set_working_dir(Some(configured_cwd));
             agent.set_tool_output_artifacts(Some(configured_artifact));
@@ -1518,8 +1534,8 @@ async fn exercise_public_driver(state: &AppState, root: &Path) -> Result<Value> 
         "real append metrics missing or failed: {metrics:?}"
     );
     ensure!(
-        metrics.batch_commits > 0,
-        "representative stream did not use configured batching: {metrics:?}"
+        metrics.batch_commits == 0,
+        "ordinary model deltas reached persistent batching: {metrics:?}"
     );
     let first = serde_json::to_value(
         &*observations
@@ -1527,6 +1543,10 @@ async fn exercise_public_driver(state: &AppState, root: &Path) -> Result<Value> 
             .lock()
             .unwrap_or_else(|error| error.into_inner()),
     )?;
+    ensure!(
+        first["native_blocks"] == json!(1) && first["complete_output"] == json!(true),
+        "expected one exact original block after 128 deltas: {first}"
+    );
     ensure!(
         first
             .get("first_visible_ns")
@@ -1730,10 +1750,16 @@ async fn exercise_public_artifact_driver(state: &AppState, root: &Path) -> Resul
     })?;
     // Original ToolPack discovery/permission paths; no test tool registration,
     // role mutation, artificial spill or threshold override.
-    let model = Arc::new(MockLlmClient::new()
-        .then_tool_call("public-artifact-activate-shell", "tool_search", r#"{"query":"shell","limit":1}"#)
-        .then_tool_call(call_id, "shell", json!({"command":command}).to_string())
-        .with_response("The local fixture was read with the shell tool."));
+    let model = Arc::new(
+        MockLlmClient::new()
+            .then_tool_call(
+                "public-artifact-activate-shell",
+                "tool_search",
+                r#"{"query":"shell","limit":1}"#,
+            )
+            .then_tool_call(call_id, "shell", json!({"command":command}).to_string())
+            .with_response("The local fixture was read with the shell tool."),
+    );
     let agent = captured.primary_agent();
     let configured_model = model.clone();
     let configured_cwd = cwd.clone();
@@ -1741,7 +1767,10 @@ async fn exercise_public_artifact_driver(state: &AppState, root: &Path) -> Resul
     let configured_trace = captured.trace_store();
     agent
         .write(move |agent| -> Result<()> {
-            ensure!(agent.critic_owner().is_none(), "ordinary Echo agent attached a Critic");
+            ensure!(
+                agent.critic_owner().is_none(),
+                "ordinary Echo agent attached a Critic"
+            );
             agent.set_llm_client(configured_model);
             agent.set_working_dir(Some(configured_cwd));
             agent.set_tool_output_artifacts(Some(configured_artifact));

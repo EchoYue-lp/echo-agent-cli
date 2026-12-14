@@ -898,7 +898,7 @@ impl PreparedMessage {
             .as_deref()
             .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
             .is_some_and(|value| value.get("_echo_message_version").is_some());
-        let mut envelope = StoredEnvelope {
+        let mut envelope: StoredEnvelope = StoredEnvelope {
             native: None,
             native_text: None,
             text_from_row: false,
@@ -1153,7 +1153,7 @@ impl PreparedMessage {
             let spills = envelope
                 .native
                 .as_mut()
-                .map(|native| native.spill_tool_arguments(transaction))
+                .map(|native| native.spill_content(transaction))
                 .transpose()?
                 .unwrap_or(false);
             // Typed source receipts also bind serde Message bytes. Keep the
@@ -1170,7 +1170,7 @@ impl PreparedMessage {
         } else {
             let mut message: PackedMessage =
                 serde_json::from_slice(&self.payload).map_err(serialization_error)?;
-            let spills = message.spill_tool_arguments(transaction)?;
+            let spills = message.spill_content(transaction)?;
             (
                 serde_json::to_vec(&message).map_err(serialization_error)?,
                 spills,
@@ -1209,10 +1209,16 @@ impl PreparedMessage {
             )
         };
         let (inline_text, text_reference) = match self.text.as_deref() {
-            Some(text) if text.len() > INLINE_LIMIT => (
-                None,
-                Some(put_content(transaction, CODEC_TEXT, text.as_bytes())?),
-            ),
+            Some(text)
+                if text.len() > INLINE_LIMIT
+                    || (self.native_raw_count.is_some_and(|count| count > 0)
+                        && text.len() > BLOCK_INLINE_LIMIT) =>
+            {
+                (
+                    None,
+                    Some(put_content(transaction, CODEC_TEXT, text.as_bytes())?),
+                )
+            }
             text => (text, None),
         };
         let native_payload_sha256 = self
@@ -1315,8 +1321,8 @@ impl PreparedMessage {
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredEnvelope {
-    native: Option<PackedMessage>,
+struct StoredEnvelope<T = PackedMessage> {
+    native: Option<T>,
     native_text: Option<String>,
     text_from_row: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1470,7 +1476,7 @@ fn decode_message(
     mut packed: PackedMessage,
     text: Option<String>,
 ) -> StorageResult<Message> {
-    packed.restore_tool_arguments(connection)?;
+    packed.restore_content(connection)?;
     let mut message = packed
         .unpack()
         .map_err(|error| MemoryError::SerializationError(error.to_string()))?;
@@ -1547,15 +1553,93 @@ pub(super) struct PackedMessage {
     approved: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tool_argument_refs: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    block_text_refs: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_text_ref: Option<String>,
 }
 
+// The publication, transcript and model window share the original text codec.
+// Small payloads stay inline when a separate reference would cost more.
+const BLOCK_INLINE_LIMIT: usize = 1024;
+
 impl PackedMessage {
-    pub(super) fn spill_tool_arguments(&mut self, connection: &Connection) -> StorageResult<bool> {
+    fn spill_text(connection: &Connection, text: &mut String) -> StorageResult<Option<String>> {
+        if text.len() <= BLOCK_INLINE_LIMIT {
+            return Ok(None);
+        }
+        let id = echo_agent::sqlite::put_text(connection, text)?;
+        text.clear();
+        Ok(Some(id))
+    }
+
+    fn restore_text(connection: &Connection, id: String) -> StorageResult<String> {
+        let bytes = read_payload(connection, None, Some(id), CODEC_TEXT)?;
+        if bytes.len() <= BLOCK_INLINE_LIMIT {
+            return Err(
+                MemoryError::SerializationError("invalid native text reference".into()).into(),
+            );
+        }
+        String::from_utf8(bytes)
+            .map_err(|err| MemoryError::SerializationError(err.to_string()).into())
+    }
+
+    fn restore_blocks(&mut self, connection: &Connection) -> StorageResult<()> {
+        if !self.block_text_refs.is_empty() {
+            if self.parts.len() != self.block_text_refs.len() {
+                return Err(MemoryError::SerializationError(
+                    "native text reference count mismatch".into(),
+                )
+                .into());
+            }
+            for (block, id) in self
+                .parts
+                .iter_mut()
+                .zip(std::mem::take(&mut self.block_text_refs))
+            {
+                if let Some(id) = id {
+                    if !block.delta.is_empty() {
+                        return Err(MemoryError::SerializationError(
+                            "two native block bodies".into(),
+                        )
+                        .into());
+                    }
+                    block.delta = Self::restore_text(connection, id)?;
+                }
+            }
+        }
+        if let Some(id) = self.reasoning_text_ref.take() {
+            if self.message.reasoning_content.as_deref() != Some("") {
+                return Err(
+                    MemoryError::SerializationError("conflicting reasoning bodies".into()).into(),
+                );
+            }
+            self.message.reasoning_content = Some(Self::restore_text(connection, id)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn spill_content(&mut self, connection: &Connection) -> StorageResult<bool> {
+        if self
+            .parts
+            .iter()
+            .any(|part| part.delta.len() > BLOCK_INLINE_LIMIT)
+        {
+            self.block_text_refs = self
+                .parts
+                .iter_mut()
+                .map(|block| Self::spill_text(connection, &mut block.delta))
+                .collect::<StorageResult<_>>()?;
+        }
+        if let Some(reasoning) = &mut self.message.reasoning_content {
+            self.reasoning_text_ref = Self::spill_text(connection, reasoning)?;
+        }
         self.tool_argument_refs = tool_arguments::spill(connection, &mut self.message)?;
         Ok(!self.tool_argument_refs.is_empty())
     }
 
-    pub(super) fn restore_tool_arguments(&mut self, connection: &Connection) -> StorageResult<()> {
+    pub(super) fn restore_content(&mut self, connection: &Connection) -> StorageResult<()> {
+        self.restore_blocks(connection)?;
         tool_arguments::restore(
             connection,
             &mut self.message,
@@ -1593,6 +1677,8 @@ impl PackedMessage {
             raw,
             approved,
             tool_argument_refs: Vec::new(),
+            block_text_refs: Vec::new(),
+            reasoning_text_ref: None,
         })
     }
 

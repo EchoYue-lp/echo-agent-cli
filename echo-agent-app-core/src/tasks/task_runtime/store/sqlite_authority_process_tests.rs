@@ -340,7 +340,7 @@ fn sql_runtime_handles_share_the_original_process_owner_epoch() -> anyhow::Resul
         first.shadow.owner_process_epoch()?,
         second.shadow.owner_process_epoch()?
     );
-    let reader = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+    let reader = crate::state::sqlite::open_workspace_database(
         database.path(),
         database.product_data_generation(),
         "global",

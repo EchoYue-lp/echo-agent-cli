@@ -4136,7 +4136,6 @@ mod tests {
         let client = Arc::new(echo_agent::testing::MockLlmClient::new().with_responses([
             r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
             "## Summary\nExact evidence inspected; no changes required.",
-            r#"{"score":9.0,"passed":true,"feedback":"Exact evidence inspected","suggestions":[]}"#,
         ]));
         pool.set_llm_client_override_for_test(client.clone()).await;
         publish_domain_for_test(&pool, domain_components_for_test(directory.path(), "gui")?)
@@ -4149,8 +4148,10 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let agent = execution.agent();
         let held_execution = Arc::new(std::sync::Mutex::new(Some(execution)));
+        let database = crate::state::sqlite::open_global_database_in(directory.path())
+            .map_err(|error| error.to_string())?;
         let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
+            crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace_sqlite(database, "global")
                 .map_err(|error| error.to_string())?,
         );
         let _original_resource_scope = store.test_resource_scope();
@@ -4250,7 +4251,8 @@ mod tests {
         })?
         .map_err(|error| error.to_string())?;
         assert_eq!(outcome, crate::chat_driver::TurnOutcome::Completed);
-        assert_eq!(client.call_count(), 3);
+        assert_eq!(client.call_count(), 2);
+        assert_eq!(client.remaining(), 0);
         let run_id = crate::tasks::task_runtime::task_tools::formal_run_id_for_turn(&turn_id);
         let snapshot = store
             .get_run_state(&run_id)

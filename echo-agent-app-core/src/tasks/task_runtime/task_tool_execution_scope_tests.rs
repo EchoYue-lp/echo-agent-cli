@@ -166,8 +166,8 @@ impl Fixture {
             return Self::new_managed(client).await;
         }
         let root = FixtureRoot::Minimal(tempfile::tempdir()?);
-        let database = SqliteDatabase::open_workspace_core(
-            root.path().join("state.sqlite"),
+        let database = crate::state::sqlite::open_workspace_database(
+            &root.path().join("state.sqlite"),
             "task-tool-scope",
             "global",
         )?;
@@ -180,24 +180,32 @@ impl Fixture {
         let product_data_io = crate::product_data_io::ProductDataIoService::new();
         product_data_io.bind_lifecycle_retention(&resources);
         let execution_scope = crate::workspace::WorkspaceExecutionScope::global(root.path());
-        let conversation = Arc::new(SqliteConversationStore::from_database(database.clone())?);
-        let runtime_state = Arc::new(echo_agent::state::SqliteRuntimeStateStore::from_database(
-            database.clone(),
+        let conversation = Arc::new(crate::state::TranscriptStore::open(
+            database.path(),
+            "task-tool-scope",
+            "global",
         )?);
-        assert!(conversation.database().same_owner(runtime_state.database()));
+        let runtime_state = Arc::new(conversation.runtime_store()?);
+        assert!(
+            conversation
+                .database()
+                .same_owner(runtime_state.database_for_test())
+        );
         assert!(
             store
                 .sqlite_database()
-                .is_some_and(|owner| owner.same_owner(runtime_state.database()))
+                .is_some_and(|owner| owner.same_owner(runtime_state.database_for_test()))
         );
-        conversation
-            .create_conversation(echo_agent::memory::NewConversation {
+        ConversationStore::create_conversation(
+            conversation.as_ref(),
+            echo_agent::memory::NewConversation {
                 conversation_id: "scope-conversation".into(),
                 user_id: "default".into(),
                 agent_type: None,
                 title: None,
-            })
-            .await?;
+            },
+        )
+        .await?;
         let created = crate::infra::create_agent_with_diagnostics(
             &crate::infra::AgentCreateParams {
                 context_prepared_by_invocation: true,
@@ -1613,7 +1621,7 @@ async fn public_coordinator_sequences_two_real_calls_and_cold_recovers_once() ->
         owner.upgrade().is_none(),
         "cold recovery must release the original runtime owner"
     );
-    let database = SqliteDatabase::open_workspace_core(path, generation, "global")?;
+    let database = crate::state::sqlite::open_workspace_database(&path, &generation, "global")?;
     let cold = TaskRuntimeStore::open_for_workspace_sqlite(database.clone(), "global")?;
     assert_eq!(
         serde_json::to_value(cold.get_run_state(&run_id)?)?,
@@ -2242,9 +2250,16 @@ async fn app_two_wave_control_scenario(control: AppWaveControl) -> anyhow::Resul
         .state
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("original production state absent"))?;
-    assert_eq!(production_scenario::production_scenario_critic_calls(state)
-        .map_err(anyhow::Error::msg)?, 0);
-    assert!(fixture.agent.read(|agent| agent.critic_owner().is_none()).await);
+    assert_eq!(
+        production_scenario::production_scenario_critic_calls(state).map_err(anyhow::Error::msg)?,
+        0
+    );
+    assert!(
+        fixture
+            .agent
+            .read(|agent| agent.critic_owner().is_none())
+            .await
+    );
     let effects = Arc::new(AppWaveEffects::default());
     let release = ReleaseAppWave(effects.clone());
     let path = fixture

@@ -19,8 +19,8 @@ pub(crate) fn evidence_root(name: &str) -> anyhow::Result<PathBuf> {
 #[test]
 fn readonly_component_inspection_counts_current_rows_without_replay() -> anyhow::Result<()> {
     let root = evidence_root("lightweight-current")?;
-    let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
-        root.join("source.sqlite"),
+    let database = crate::state::sqlite::open_workspace_database(
+        &root.join("source.sqlite"),
         "restore-test-generation",
         "workspace-test",
     )?;
@@ -105,7 +105,7 @@ fn readonly_component_inspection_counts_current_rows_without_replay() -> anyhow:
             ],
         )?;
     }
-    echo_agent::sqlite::SqliteBackupReceipt::inspect(&orphan_path)?;
+    crate::application_backup::inspect_application_snapshot(&orphan_path)?;
     assert!(
         crate::state::inspect_run_component_file(&orphan_path).is_err(),
         "session-scoped Todo without its original conversation must be rejected"

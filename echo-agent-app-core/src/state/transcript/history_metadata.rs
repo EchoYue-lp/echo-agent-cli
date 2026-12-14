@@ -82,6 +82,20 @@ fn validate_pointer(pointer: &str) -> StorageResult<()> {
     Ok(())
 }
 
+// 只解出元数据所需的原始内容，跳过 parts、raw、approved 和工具参数。
+// 原载体的归属和完整字节摘要仍由 read_native_payload 校验。
+#[derive(Deserialize)]
+struct MetadataMessage {
+    message: ContentOnly,
+}
+
+#[derive(Deserialize)]
+struct ContentOnly {
+    // Message 序列化时会省略 Empty，包含正文已拆到消息行的场景。
+    #[serde(default)]
+    content: MessageContent,
+}
+
 fn load(
     connection: &Connection,
     frozen: &HistorySnapshot,
@@ -100,7 +114,7 @@ fn load(
         .map_err(sql_error)?
         .ok_or_else(|| invalid("compact metadata is outside its frozen source"))?;
     let (message, metadata) =
-        native::read_native_payload(connection, frozen, id, &message_digest, None)?;
+        native::read_native_payload::<MetadataMessage>(connection, frozen, id, &message_digest, None)?;
     let mut values = metadata.values;
     if let MessageContent::Parts(parts) = message.message.content
         && !metadata.content_removed

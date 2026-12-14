@@ -67,14 +67,14 @@ type LoadMessage = fn(&Connection, &str, i64, &str) -> Result<Option<Message>>;
 
 fn pack_window_message(connection: &Connection, message: Message) -> Result<Vec<u8>> {
     let mut packed = PackedMessage::pack(message).map_err(|error| invalid(error.to_string()))?;
-    packed.spill_tool_arguments(connection)?;
+    packed.spill_content(connection)?;
     to_json(&packed)
 }
 
 fn unpack_window_message(connection: &Connection, bytes: &[u8]) -> Result<Message> {
     let mut packed: PackedMessage =
         serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
-    packed.restore_tool_arguments(connection)?;
+    packed.restore_content(connection)?;
     packed.unpack().map_err(|error| invalid(error.to_string()))
 }
 
@@ -128,6 +128,11 @@ pub struct RuntimeStore {
 }
 
 impl RuntimeStore {
+    #[cfg(test)]
+    pub(crate) fn database_for_test(&self) -> &SqliteDatabase {
+        &self.database
+    }
+
     pub(super) fn new(database: SqliteDatabase, load_message: LoadMessage) -> Result<Self> {
         if database.kind() != DatabaseKind::Workspace {
             return Err(invalid("a model window requires a workspace database"));

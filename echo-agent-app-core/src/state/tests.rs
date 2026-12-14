@@ -2152,11 +2152,7 @@ pub(crate) mod workspace_transition_tests {
                 })
                 .await
                 .map_err(|error| error.to_string())?;
-            let sqlite = store
-                .transaction_participant()
-                .and_then(|value| {
-                    value.downcast_ref::<echo_agent::memory::SqliteConversationStore>()
-                })
+            let sqlite = echo_agent::memory::SqliteConversationTransaction::for_store(store.as_ref())
                 .ok_or_else(|| "workspace did not bind a SQLite store".to_string())?;
             sqlite.database().database_id().to_string()
         };
@@ -2205,9 +2201,7 @@ pub(crate) mod workspace_transition_tests {
                 .map_err(|error| error.to_string())?
                 .is_none()
         );
-        let sqlite = store
-            .transaction_participant()
-            .and_then(|value| value.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
+        let sqlite = echo_agent::memory::SqliteConversationTransaction::for_store(store.as_ref())
             .ok_or_else(|| "recreated workspace did not bind a SQLite store".to_string())?;
         assert_ne!(sqlite.database().database_id(), old_identity);
         Ok(())
@@ -3727,12 +3721,12 @@ pub(crate) mod workspace_transition_tests {
         )
         .map_err(|error| error.to_string())?;
         let epoch = connection.query_row(
-            "SELECT epoch FROM echo_agent_conversation_projection WHERE conversation_id='imported-cut'",
+            "SELECT epoch FROM echo_agent_conversation WHERE conversation_id='imported-cut'",
             [], |row| row.get::<_, i64>(0)).map_err(|error| error.to_string())?;
-        // Match SqliteConversationStore::get_conversation: a retained deleted
+        // Match TranscriptStore::get_conversation: a retained deleted
         // row is not visible, while its original tombstone remains available.
         let visible = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM echo_agent_conversation c LEFT JOIN echo_agent_conversation_projection p ON p.conversation_id=c.conversation_id WHERE c.conversation_id='imported-cut' AND (p.lifecycle IS NULL OR p.lifecycle='live'))",
+            "SELECT EXISTS(SELECT 1 FROM echo_agent_conversation WHERE conversation_id='imported-cut' AND deleted=0)",
             [], |row| row.get::<_, bool>(0)).map_err(|error| error.to_string())?;
         Ok((epoch, visible))
     }
@@ -3754,7 +3748,7 @@ pub(crate) mod workspace_transition_tests {
         )
         .map_err(|error| error.to_string())?;
         let (conversation, epoch, lifecycle): (String, i64, String) = connection.query_row(
-            "SELECT c.conversation_id,p.epoch,p.lifecycle FROM echo_agent_conversation c JOIN echo_agent_conversation_projection p ON p.conversation_id=c.conversation_id WHERE c.conversation_id='imported-cut'",
+            "SELECT conversation_id,epoch,CASE deleted WHEN 1 THEN 'deleted' WHEN 0 THEN 'live' END FROM echo_agent_conversation WHERE conversation_id='imported-cut'",
             [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         ).map_err(|error| error.to_string())?;
         let lifecycle = serde_json::from_value(serde_json::Value::String(lifecycle))

@@ -1063,7 +1063,7 @@ mod cancelled_preview_recovery {
     use super::*;
     use echo_agent::{
         memory::{ConversationStore, restore_messages},
-        sqlite::{SqliteBackupReceipt, SqliteDatabase},
+        sqlite::SqliteDatabase,
         state::RuntimeStateStore,
         trace::{RunStatus, RunStore, SqliteRunStore},
     };
@@ -2028,7 +2028,7 @@ mod cancelled_preview_recovery {
             );
             verify_foreign_keys(&connection)?;
         }
-        let inspected = SqliteBackupReceipt::inspect(&manifest.restored_database)?;
+        let inspected = echo_agent_app_core::api::application_backup::inspect_application_snapshot(&manifest.restored_database)?;
         ensure!(
             inspected.database_id == manifest.scope.database_id
                 && inspected.product_data_generation == manifest.scope.workspace_generation
@@ -2041,9 +2041,7 @@ mod cancelled_preview_recovery {
             .context("restore DB root")?;
         let conversations = infra::create_conversation_store_in(restore_root)?;
         let runtime = infra::create_runtime_state_store_in(restore_root)?;
-        let database = conversations
-            .transaction_participant()
-            .and_then(|value| value.downcast_ref::<echo_agent::memory::SqliteConversationStore>())
+        let database = echo_agent::memory::SqliteConversationTransaction::for_store(conversations.as_ref())
             .context("restored real factory store lost SQL owner")?
             .database()
             .clone();

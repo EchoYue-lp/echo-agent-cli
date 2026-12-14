@@ -1174,7 +1174,7 @@ mod tests {
             map.insert("physical_owner_intents".into(), serde_json::json!({"original-owner":intent}));
             let content_id = echo_agent::sqlite::put_json(transaction, echo_agent::sqlite::CODEC_JSON, &residual)?;
             transaction.execute(
-                "UPDATE echo_agent_task_record SET payload_content_id=?1 WHERE run_id=?2 AND record_kind='fold_residual' AND record_id='current'",
+                "UPDATE echo_agent_task_record SET payload_content_id=?1, status='pending' WHERE run_id=?2 AND record_kind='fold_residual' AND record_id='current'",
                 params![content_id, "gui-owner"],
             ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             Ok(())

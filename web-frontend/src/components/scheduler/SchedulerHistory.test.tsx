@@ -10,7 +10,7 @@ vi.hoisted(() => {
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { SchedulerHistory, SchedulerRunLink } from './SchedulerHistory';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
-import { useConversationStore } from '../../stores/conversationStore';
+import { ensureConversationReady, useConversationStore } from '../../stores/conversationStore';
 import { useTaskRuntimeStore, taskRuntimePresentation } from '../../stores/taskRuntimeStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useContextPaneStore } from '../../stores/contextPaneStore';
@@ -277,8 +277,13 @@ describe('original run navigation with real stores and mocked API IO', () => {
     await waitFor(() => expect(useContextPaneStore.getState().target).toEqual({ kind: 'tasks' }));
     expect(io.conversation).toHaveBeenCalledExactlyOnceWith('global', original.conversation_id, {
       limit: 50,
+      dialogue: true,
       workspaceGeneration: 'global',
     });
+    expect(io.restore).not.toHaveBeenCalled();
+    expect(
+      await ensureConversationReady({ workspaceId: 'global', workspaceGeneration: 'global' })
+    ).toBe(true);
     expect(io.restore).toHaveBeenCalledExactlyOnceWith(
       { workspaceId: 'global', workspaceGeneration: 'global' },
       original.conversation_id,

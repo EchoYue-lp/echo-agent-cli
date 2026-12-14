@@ -709,22 +709,22 @@ async fn render_dialogue_page(
         .map(|selector| (selector.message_id.clone(), selector))
         .collect::<std::collections::HashMap<_, _>>();
 
+    // 只有用户输入和纯文本助手行会读取展示覆盖项。进度行已核对来源，
+    // 不再为它们重复读取原生载体。
+    let plain_assistant = |info: &echo_agent::memory::StoreHistoryMessageInfo| {
+        matches!(info.execution_coordinates, StoreHistoryField::Absent)
+            && info.raw_blocks.is_none()
+            && info.approved_blocks.is_none()
+            && info.tool_calls.is_none()
+    };
     let inputs = page
         .messages
         .iter()
-        .filter(|row| {
-            row.role == "user"
-                || (row.role == "assistant"
-                    && row.id.is_some_and(|id| {
-                        page.message_info.get(&id.to_string()).is_some_and(|info| {
-                            matches!(info.execution_coordinates, StoreHistoryField::Absent)
-                        })
-                    }))
-        })
         .filter_map(|row| {
             let id = row.id?.to_string();
             page.message_info.get(&id).filter(|info| {
-                !info.metadata_complete
+                (row.role == "user" || (row.role == "assistant" && plain_assistant(info)))
+                    && !info.metadata_complete
                     && info
                         .metadata_extensions
                         .as_ref()
@@ -928,11 +928,7 @@ async fn render_dialogue_page(
             messages.push(value);
             continue;
         }
-        let progress = matches!(info.execution_coordinates, StoreHistoryField::Absent)
-            && (info.raw_blocks.is_some()
-                || info.approved_blocks.is_some()
-                || info.tool_calls.is_some());
-        if matches!(info.execution_coordinates, StoreHistoryField::Absent) && !progress {
+        if plain_assistant(info) {
             // Plain display rows carry no native final-answer authority.
             let nodes = input_nodes.remove(&key);
             let visibility_read = nodes
@@ -996,49 +992,12 @@ async fn render_dialogue_page(
             continue;
         }
         let selector = selectors.remove(&key);
-        let progress_detail_available = progress && selector.is_some();
+        let progress_detail_available = matches!(info.execution_coordinates, StoreHistoryField::Absent)
+            && selector.is_some();
         let approval = if let Some(selector) = selector {
-            // Derive a progress row's turn grouping from one original approved part.
-            // Final text still needs its own terminal publication.
-            let selection = if progress && selector.manifest.approved.is_some() {
-                let manifest = chat::NativeHistoryManifestSelection {
-                    scope: scope.clone(),
-                    selectors: vec![selector.clone()],
-                };
-                chat::read_native_history_approved_part_selectors(
-                    store.as_ref(),
-                    context,
-                    &manifest,
-                    chat::NativeApprovedPartRequest {
-                        message_id: key.clone(),
-                        after: None,
-                        limit: 1,
-                        byte_budget: 16 * 1024,
-                    },
-                    cancel,
-                )
+            chat::approve_dialogue_message(&log, store.as_ref(), context, &scope, selector, cancel)
                 .await
-                .unwrap_or(chat::NativeApprovedPartSelection {
-                    scope: scope.clone(),
-                    selector,
-                    approved: None,
-                })
-            } else {
-                chat::NativeApprovedPartSelection {
-                    scope: scope.clone(),
-                    selector,
-                    approved: None,
-                }
-            };
-            chat::approve_native_history_display_page(
-                &log,
-                store.as_ref(),
-                context,
-                &selection,
-                cancel,
-            )
-            .await
-            .ok()
+                .ok()
         } else {
             None
         };

@@ -3214,18 +3214,38 @@ mod tests {
         log: std::sync::Arc<crate::chat_event_log::ChatEventLog>,
         lifecycle: std::sync::Arc<crate::runtime::ApplicationLifecycleRetention>,
     }
+    #[cfg(feature = "test-utils")]
+    mod stream_storage {
+        include!("stream_storage_tests.rs");
+    }
     impl OrdinaryDriverFixture {
         async fn new(
             client: std::sync::Arc<echo_agent::testing::MockLlmClient>,
         ) -> Result<Self, String> {
+            Self::with_transcript(client, false).await
+        }
+
+        async fn with_transcript(
+            client: std::sync::Arc<echo_agent::testing::MockLlmClient>,
+            application: bool,
+        ) -> Result<Self, String> {
             use std::sync::Arc;
             let root = tempfile::tempdir().map_err(|error| error.to_string())?;
-            let database = echo_agent::sqlite::SqliteDatabase::open_workspace(
-                root.path().join("state.sqlite"),
-                "ordinary-driver",
-                "global",
-            )
-            .map_err(|error| error.to_string())?;
+            let database = if application {
+                crate::state::sqlite::open_workspace_database(
+                    &root.path().join("state.sqlite"),
+                    "ordinary-driver",
+                    "global",
+                )
+                .map_err(|error| error.to_string())?
+            } else {
+                echo_agent::sqlite::SqliteDatabase::open_workspace(
+                    root.path().join("state.sqlite"),
+                    "ordinary-driver",
+                    "global",
+                )
+                .map_err(|error| error.to_string())?
+            };
             crate::state::sqlite::ensure_workspace_schema(&database)
                 .map_err(|error| error.to_string())?;
             let store = Arc::new(
@@ -3238,14 +3258,27 @@ mod tests {
             let lifecycle = store.test_resource_scope();
             let product_data_io = crate::product_data_io::ProductDataIoService::new();
             product_data_io.bind_lifecycle_retention(&lifecycle);
-            let conversations = Arc::new(
-                echo_agent::memory::SqliteConversationStore::from_database(database.clone())
-                    .map_err(|error| error.to_string())?,
-            );
-            let runtime = Arc::new(
-                echo_agent::state::SqliteRuntimeStateStore::from_database(database.clone())
-                    .map_err(|error| error.to_string())?,
-            );
+            let (conversations, runtime) = if application {
+                (
+                    crate::state::sqlite::conversation_store(database.clone())
+                        .map_err(|error| error.to_string())?,
+                    crate::state::sqlite::runtime_state_store(database.clone())
+                        .map_err(|error| error.to_string())?,
+                )
+            } else {
+                let conversations = Arc::new(
+                    echo_agent::memory::SqliteConversationStore::from_database(database.clone())
+                        .map_err(|error| error.to_string())?,
+                );
+                let runtime = Arc::new(
+                    echo_agent::state::SqliteRuntimeStateStore::from_database(database.clone())
+                        .map_err(|error| error.to_string())?,
+                );
+                (
+                    conversations as Arc<dyn echo_agent::memory::ConversationStore>,
+                    runtime as Arc<dyn echo_agent::state::RuntimeStateStore>,
+                )
+            };
             let mut agent = echo_agent::agent::ReactAgentBuilder::new()
                 .model("ordinary-driver")
                 .name("primary")
@@ -6343,11 +6376,14 @@ mod tests {
                 // 原pool先由同一transport分类；不让分类消费主ReAct的todo_update脚本。
                 .with_response(r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#)
                 .then_tool_calls(ordinary_arrangement_and_discovery("Inspect pooled runtime"))
-                .then_tool_call("delegate-work", "agent_tool", r#"{"agent_name":"explorer","task":"Inspect pooled runtime evidence"}"#)
-                .with_response("pooled ordinary work finished")
-                .with_response(r#"{"score":9.0,"passed":true,"feedback":"Exact pooled evidence inspected","suggestions":[]}"#),
+                .then_tool_call(
+                    "delegate-work",
+                    "agent_tool",
+                    r#"{"agent_name":"explorer","task":"Inspect pooled runtime evidence"}"#,
+                )
+                .with_response("pooled ordinary work finished"),
         );
-        let fixture = OrdinaryDriverFixture::new(llm.clone()).await?;
+        let fixture = OrdinaryDriverFixture::with_transcript(llm.clone(), true).await?;
         let store = fixture.store.clone();
         let pool = fixture.pool.clone();
         pool.set_llm_client_override_for_test(llm.clone()).await;
@@ -6474,8 +6510,8 @@ mod tests {
         assert_eq!(outcome, TurnOutcome::Completed);
         assert_eq!(
             llm.call_count(),
-            5,
-            "original classifier, three ReAct requests and Critic must all run"
+            4,
+            "original classifier and three ReAct requests must run without implicit Critic"
         );
         assert_eq!(llm.remaining(), 0);
         assert_eq!(store.active_run_driver_receipt_count()?, 0);
