@@ -1016,7 +1016,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       const firstPage = page.items.map((item) => conversationMeta(item, workspaceId));
       const metasById = new Map(firstPage.map((item) => [item.id, item]));
       if (preserveLoadedPages) {
-        for (const item of previous.conversations) metasById.set(item.id, metasById.get(item.id) ?? item);
+        for (const item of previous.conversations)
+          metasById.set(item.id, metasById.get(item.id) ?? item);
       }
       const metas = [...metasById.values()].sort((a, b) => b.updatedAt - a.updatedAt);
       const activeId = get().activeId;
@@ -1027,15 +1028,13 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         for (const entry of previous.sideConversations)
           sideEntries.set(entry.conversation_id, sideEntries.get(entry.conversation_id) ?? entry);
       }
-      const sideConversations = [...sideEntries.values()]
-        .map((entry) =>
-          entry.conversation_id === activeId ? { ...entry, unread_count: 0 } : entry
-        );
+      const sideConversations = [...sideEntries.values()].map((entry) =>
+        entry.conversation_id === activeId ? { ...entry, unread_count: 0 } : entry
+      );
       set({
         conversations: metas,
         conversationListNextOffset:
-          page.nextOffset ??
-          (preserveLoadedPages ? previous.conversationListNextOffset : null),
+          page.nextOffset ?? (preserveLoadedPages ? previous.conversationListNextOffset : null),
         sideConversations,
         archivedConversationIds: metas.filter((item) => item.archived).map((item) => item.id),
       });
@@ -1070,11 +1069,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     const generation = listGeneration;
     set({ loadingMoreConversations: true });
     try {
-      const page = await conversationApi.listPage(
-        workspaceId,
-        offset,
-        CONVERSATION_LIST_PAGE_SIZE
-      );
+      const page = await conversationApi.listPage(workspaceId, offset, CONVERSATION_LIST_PAGE_SIZE);
       if (
         generation !== listGeneration ||
         get().workspaceId !== workspaceId ||
@@ -1090,16 +1085,13 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         const sideEntries = new Map(
           current.sideConversations.map((entry) => [entry.conversation_id, entry])
         );
-        for (const entry of page.sideConversations)
-          sideEntries.set(entry.conversation_id, entry);
+        for (const entry of page.sideConversations) sideEntries.set(entry.conversation_id, entry);
         const ordered = [...metas.values()].sort((a, b) => b.updatedAt - a.updatedAt);
         return {
           conversations: ordered,
           conversationListNextOffset: page.nextOffset,
           sideConversations: [...sideEntries.values()],
-          archivedConversationIds: ordered
-            .filter((item) => item.archived)
-            .map((item) => item.id),
+          archivedConversationIds: ordered.filter((item) => item.archived).map((item) => item.id),
         };
       });
     } catch (error) {
@@ -1212,7 +1204,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         get().workspaceId !== workspaceId ||
         listGeneration !== refreshGeneration ||
         !sameProductDataScope(originalScope, productDataScope(useWorkspaceStore.getState().current))
-      ) return savedAddress;
+      )
+        return savedAddress;
       if (import.meta.env.DEV)
         console.debug('[saveCurrent] refreshed list:', page.items.length, 'conversations');
       const current = get();
@@ -1229,8 +1222,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       const metas = [...metasById.values()].sort((a, b) => b.updatedAt - a.updatedAt);
       set({
         conversations: metas,
-        conversationListNextOffset:
-          page.nextOffset ?? current.conversationListNextOffset,
+        conversationListNextOffset: page.nextOffset ?? current.conversationListNextOffset,
         archivedConversationIds: metas.filter((item) => item.archived).map((item) => item.id),
       });
     } catch (e) {
@@ -2392,7 +2384,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       history.loadingOlder ||
       history.snapshotStale ||
       history.restore === 'restoring'
-    ) return false;
+    )
+      return false;
     const messages = useChatStore.getState().messages;
     const hasReply = (message: ChatMessage) =>
       message.role === 'assistant' &&
@@ -2420,7 +2413,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         !record.dialogue_only ||
         !record.history?.snapshot_id ||
         record.history.snapshot_id === history.snapshotId
-      ) return false;
+      )
+        return false;
       const updated = projectSavedHistoryPage({
         saved: record.messages,
         workspaceId: scope.workspaceId,
@@ -3087,7 +3081,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     if (
       get().workspaceId !== target.workspaceId ||
       !sameProductDataScope(target, productDataScope(useWorkspaceStore.getState().current))
-    ) return;
+    )
+      return;
     listGeneration += 1;
     set((s) => ({
       conversations: s.conversations.map((c) => (c.id === id ? { ...c, title } : c)),

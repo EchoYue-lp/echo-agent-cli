@@ -1379,15 +1379,17 @@ describe('conversation message identity', () => {
     await useConversationStore.getState().renameConversation('side-1', 'New title');
 
     expect(mocks.updateConversation).toHaveBeenCalledWith(
-      'workspace-1', 'side-1', { title: 'New title' },
+      'workspace-1',
+      'side-1',
+      { title: 'New title' },
       useWorkspaceStore.getState().current?.product_data_generation
     );
     expect(useConversationStore.getState().conversations[0]?.title).toBe('New title');
     expect(useConversationStore.getState().sideConversations[0]?.title).toBe('New title');
     mocks.listConversations.mockResolvedValueOnce([]);
-    await useConversationStore.getState().saveCurrent([
-      { id: 'input', role: 'user', content: '原始输入', timestamp: 1 },
-    ]);
+    await useConversationStore
+      .getState()
+      .saveCurrent([{ id: 'input', role: 'user', content: '原始输入', timestamp: 1 }]);
     expect(mocks.updateConversation).toHaveBeenCalledTimes(1);
   });
 
@@ -2068,7 +2070,9 @@ describe('canonical tool transcript recovery', () => {
           canProject = false;
         });
       expect(
-        await useConversationStore.getState().loadConversation('refused-view', () => canProject, true)
+        await useConversationStore
+          .getState()
+          .loadConversation('refused-view', () => canProject, true)
       ).toBe(false);
       expect(useConversationStore.getState()).toMatchObject({
         activeId: 'retained-view',
@@ -2520,7 +2524,10 @@ it('retains the displayed conversation while its own restore remains pending', a
   });
   mocks.restoreConversation.mockReturnValueOnce(restore.promise);
   expect(await useConversationStore.getState().loadConversation('current')).toBe(true);
-  const selecting = ensureConversationReady({ workspaceId: 'global', workspaceGeneration: 'global' });
+  const selecting = ensureConversationReady({
+    workspaceId: 'global',
+    workspaceGeneration: 'global',
+  });
   try {
     await waitFor(() => expect(mocks.restoreConversation).toHaveBeenCalled());
     expect(useConversationStore.getState().retainCurrentSelection('current')).toBe(true);
@@ -2732,7 +2739,10 @@ describe('冻结身份与原生批准正文的真实消费边界', () => {
     mocks.restoreConversation.mockReturnValueOnce(restore.promise);
     mocks.getConversation.mockResolvedValueOnce(firstPage([historyMessage('9', '原工作区正文')]));
     expect(await useConversationStore.getState().loadConversation('conversation-1')).toBe(true);
-    const opening = ensureConversationReady({ workspaceId: 'global', workspaceGeneration: 'global' });
+    const opening = ensureConversationReady({
+      workspaceId: 'global',
+      workspaceGeneration: 'global',
+    });
     await waitFor(() => expect(mocks.restoreConversation).toHaveBeenCalled());
     useWorkspaceStore.setState({
       current: {
@@ -3570,7 +3580,10 @@ describe('历史分页读取', () => {
     );
     expect(await useConversationStore.getState().loadConversation('conversation-1')).toBe(true);
     expect(useConversationStore.getState().history.restore).toBe('idle');
-    const opening = ensureConversationReady({ workspaceId: 'global', workspaceGeneration: 'global' });
+    const opening = ensureConversationReady({
+      workspaceId: 'global',
+      workspaceGeneration: 'global',
+    });
     await waitFor(() => expect(contents()).toEqual(['可读正文']));
     expect(useConversationStore.getState().history).toMatchObject({
       restore: 'restoring',
@@ -3788,30 +3801,44 @@ describe('后台会话的主聊天记录', () => {
     content: '原始回答',
     final_answer_confirmed: true,
     turn_source: {
-      workspace_id: 'global', conversation_id: id, execution_id: 'execution',
-      root_turn_id: 'original', turn_id: 'original',
+      workspace_id: 'global',
+      conversation_id: id,
+      execution_id: 'execution',
+      root_turn_id: 'original',
+      turn_id: 'original',
     },
   });
   const run = (id: string) => ({
-    conversation_id: id, workspace_id: 'global', status: 'completed' as const,
+    conversation_id: id,
+    workspace_id: 'global',
+    status: 'completed' as const,
     root_message_id: id.startsWith('cron:') ? '' : 'original',
   });
   async function open(id: string) {
     mocks.getConversation.mockResolvedValueOnce({ dialogue_only: true, messages: [user] });
     expect(await useConversationStore.getState().loadConversation(id)).toBe(true);
   }
-  it.each(['channel:sha256:test', 'cron:daily:slot'])('刷新 %s 已确认的回复且不重复展示', async (id) => {
-    await open(id);
-    mocks.getConversation.mockResolvedValueOnce({
-      dialogue_only: true, history: { snapshot_id: 'after' }, messages: [user, assistant(id)],
-    });
-    const refresh = () => useConversationStore.getState().refreshBackgroundDialogue(scope, run(id));
-    expect(await refresh()).toBe(true);
-    expect(await refresh()).toBe(true);
-    expect(mocks.getConversation).toHaveBeenCalledTimes(2);
-    expect(useChatStore.getState().messages.map((m) => m.content)).toEqual(['原始问题', '原始回答']);
-    expect(mocks.restoreConversation).not.toHaveBeenCalled();
-  });
+  it.each(['channel:sha256:test', 'cron:daily:slot'])(
+    '刷新 %s 已确认的回复且不重复展示',
+    async (id) => {
+      await open(id);
+      mocks.getConversation.mockResolvedValueOnce({
+        dialogue_only: true,
+        history: { snapshot_id: 'after' },
+        messages: [user, assistant(id)],
+      });
+      const refresh = () =>
+        useConversationStore.getState().refreshBackgroundDialogue(scope, run(id));
+      expect(await refresh()).toBe(true);
+      expect(await refresh()).toBe(true);
+      expect(mocks.getConversation).toHaveBeenCalledTimes(2);
+      expect(useChatStore.getState().messages.map((m) => m.content)).toEqual([
+        '原始问题',
+        '原始回答',
+      ]);
+      expect(mocks.restoreConversation).not.toHaveBeenCalled();
+    }
+  );
   it('重开同一 IM 的三轮历史，折叠过程时仍逐轮显示原问题和唯一的最终回复', async () => {
     const { ConversationTimeline } = await import('../components/chat/ConversationTimeline');
     const id = 'channel:sha256:multi-turn';
@@ -3865,7 +3892,9 @@ describe('后台会话的主聊天记录', () => {
     for (const [index, reply] of replies.entries()) {
       const question = view.getByText(`问题 ${index + 1}`);
       expect(within(reply).getByText(`确认回答 ${index + 1}`)).toBeTruthy();
-      expect(question.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(
+        question.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING
+      ).toBeTruthy();
       if (index > 0)
         expect(
           replies[index - 1].compareDocumentPosition(question) & Node.DOCUMENT_POSITION_FOLLOWING
@@ -3879,7 +3908,8 @@ describe('后台会话的主聊天记录', () => {
     await open(id);
     const refresh = () => useConversationStore.getState().refreshBackgroundDialogue(scope, run(id));
     mocks.getConversation.mockResolvedValueOnce({
-      dialogue_only: true, history: { snapshot_id: 'before' },
+      dialogue_only: true,
+      history: { snapshot_id: 'before' },
       messages: [user, { ...assistant(id), final_answer_confirmed: false }],
     });
     expect(await refresh()).toBe(false);
@@ -3889,7 +3919,9 @@ describe('后台会话的主聊天记录', () => {
     const old = refresh();
     await open('other');
     pending.resolve({
-      dialogue_only: true, history: { snapshot_id: 'late' }, messages: [user, assistant(id)],
+      dialogue_only: true,
+      history: { snapshot_id: 'late' },
+      messages: [user, assistant(id)],
     });
     expect(await old).toBe(false);
     expect(useConversationStore.getState().activeId).toBe('other');

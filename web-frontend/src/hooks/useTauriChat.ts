@@ -17,7 +17,11 @@ import {
 import { useToastStore } from '../stores/toastStore';
 import { useToolExecutionStore } from '../stores/toolExecutionStore';
 import { useChatPreviewStore } from '../stores/chatPreviewStore';
-import { isChatPreviewEnvelope, PREVIEW_LIMITS, type ChatPreviewEnvelope } from '../types/chatPreview';
+import {
+  isChatPreviewEnvelope,
+  PREVIEW_LIMITS,
+  type ChatPreviewEnvelope,
+} from '../types/chatPreview';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import { isTauri, apiInvoke, errorMessage } from '../lib/tauri-bridge';
 import { workspaceIdForView, type ViewAddress } from '../lib/viewAddress';
@@ -822,10 +826,14 @@ export function useTauriChat() {
         )
           return;
         if (pendingPreview) {
-          const bytes = preview.preview.kind === 'text'
-            ? new TextEncoder().encode(preview.preview.delta).byteLength
-            : 0;
-          if (pendingPreview.length >= 256 || pendingPreviewBytes + bytes > PREVIEW_LIMITS.textBytes) {
+          const bytes =
+            preview.preview.kind === 'text'
+              ? new TextEncoder().encode(preview.preview.delta).byteLength
+              : 0;
+          if (
+            pendingPreview.length >= 256 ||
+            pendingPreviewBytes + bytes > PREVIEW_LIMITS.textBytes
+          ) {
             pendingPreview = null;
             useChatPreviewStore.getState().close();
             return;
@@ -928,15 +936,16 @@ export function useTauriChat() {
               owner.conversation_id === snapshot.conversation_id &&
               owner.turn_id === snapshot.active_turn_id &&
               owner.message_id === snapshot.root_turn_id;
-            const activation = sameOwner && !previewStore.closed
-              ? previewStore.activation
-              : previewStore.arm({
-                  workspace_id: currentWorkspaceId,
-                  workspace_generation: currentWorkspaceGeneration,
-                  conversation_id: snapshot.conversation_id,
-                  turn_id: snapshot.active_turn_id,
-                  message_id: snapshot.root_turn_id,
-                });
+            const activation =
+              sameOwner && !previewStore.closed
+                ? previewStore.activation
+                : previewStore.arm({
+                    workspace_id: currentWorkspaceId,
+                    workspace_generation: currentWorkspaceGeneration,
+                    conversation_id: snapshot.conversation_id,
+                    turn_id: snapshot.active_turn_id,
+                    message_id: snapshot.root_turn_id,
+                  });
             pendingPreview = [];
             try {
               const preview = await apiInvoke<unknown>('get_active_chat_preview', {
@@ -968,7 +977,11 @@ export function useTauriChat() {
               }
             }
           }
-          if (activeConversation && !aborted && setupIdentityGeneration === identityGenerationRef.current) {
+          if (
+            activeConversation &&
+            !aborted &&
+            setupIdentityGeneration === identityGenerationRef.current
+          ) {
             refreshCurrentGuiHitl(currentWorkspaceId, activeConversation);
             await refreshFrontier(currentWorkspaceId, activeConversation);
             if (!aborted && setupIdentityGeneration === identityGenerationRef.current) {

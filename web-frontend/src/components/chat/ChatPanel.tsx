@@ -1292,12 +1292,7 @@ export function completedReplyForks(messages: readonly ChatMessage[]): Map<strin
   let finalReply: ChatMessage | undefined;
   let conflictingFinals = false;
   const finish = () => {
-    if (
-      userMessage &&
-      finalReply &&
-      !conflictingFinals &&
-      !finalReply.isStreaming
-    ) {
+    if (userMessage && finalReply && !conflictingFinals && !finalReply.isStreaming) {
       replies.set(finalReply.id, userMessage.id);
     }
   };
@@ -1309,7 +1304,8 @@ export function completedReplyForks(messages: readonly ChatMessage[]): Map<strin
       finalReply = undefined;
       conflictingFinals = false;
     } else if (
-      message.role === 'assistant' && message.finalAnswerConfirmed &&
+      message.role === 'assistant' &&
+      message.finalAnswerConfirmed &&
       (message.content.trim() || message.contentRef)
     ) {
       if (finalReply) conflictingFinals = true;

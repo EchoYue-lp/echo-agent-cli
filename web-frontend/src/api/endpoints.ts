@@ -858,10 +858,18 @@ export const conversationApi = {
       ? apiInvoke<{ kind: string; id: string }>('create_conversation', {
           workspaceId,
           workspaceGeneration: data.workspaceGeneration,
-          request: { kind: 'primary', id: data.id, title: data.title, first_input: data.firstInput },
+          request: {
+            kind: 'primary',
+            id: data.id,
+            title: data.title,
+            first_input: data.firstInput,
+          },
         })
       : post<{ success: boolean; id: string }>('/conversations', {
-          id: data.id, title: data.title, messages: data.messages, model: data.model,
+          id: data.id,
+          title: data.title,
+          messages: data.messages,
+          model: data.model,
         }),
   get: (
     workspaceId: string,
@@ -996,7 +1004,12 @@ export const conversationApi = {
     isTauri()
       ? apiInvoke<ConversationUsageSnapshot>('get_conversation_usage', { workspaceId, id })
       : get<ConversationUsageSnapshot>(`/conversations/${id}/usage`),
-  update: (workspaceId: string, id: string, data: { title: string }, workspaceGeneration?: string) =>
+  update: (
+    workspaceId: string,
+    id: string,
+    data: { title: string },
+    workspaceGeneration?: string
+  ) =>
     isTauri()
       ? apiInvoke<{ success: boolean }>('update_conversation', {
           workspaceId,

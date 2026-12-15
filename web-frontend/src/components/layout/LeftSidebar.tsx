@@ -347,7 +347,8 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
           // 状态有变化且缺少会话时才补读一页，空闲轮询不扫描会话。
           const missing = [...runs.values()].filter(
             (run) =>
-              (run.conversation_id.startsWith('channel:') || run.conversation_id.startsWith('cron:')) &&
+              (run.conversation_id.startsWith('channel:') ||
+                run.conversation_id.startsWith('cron:')) &&
               !items.some((item) => item.conversation_id === run.conversation_id)
           );
           const revision = JSON.stringify(missing.map((run) => [run.run_id, run.status]));
@@ -481,7 +482,9 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
       task.conversation.conversation_id === activeConvId &&
       task.run
   );
-  const observedRun = useRef<{ revision: string; remaining: number; reading: boolean } | null>(null);
+  const observedRun = useRef<{ revision: string; remaining: number; reading: boolean } | null>(
+    null
+  );
   useEffect(() => {
     const run = latestBackgroundRun?.run;
     if (!run || !latestBackgroundRun.hasConversation || run.status !== 'completed') {

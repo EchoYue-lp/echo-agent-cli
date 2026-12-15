@@ -135,7 +135,9 @@ describe('real preview listener ownership', () => {
       })
     );
     const calls = transport.invoke.mock.calls.map(([command]) => command);
-    expect(calls.indexOf('replay_chat_events')).toBeLessThan(calls.indexOf('get_active_chat_preview'));
+    expect(calls.indexOf('replay_chat_events')).toBeLessThan(
+      calls.indexOf('get_active_chat_preview')
+    );
     act(() =>
       transport.listeners.get('chat://preview')?.({
         payload: previewEvent({
@@ -152,7 +154,9 @@ describe('real preview listener ownership', () => {
     await act(async () => {
       recovery.resolve({
         begin: previewEvent({ kind: 'begin', request: previewRequest }),
-        blocks: [{ source_request_id: 'provider', block_id: 'body', last_piece: '1', text: '前缀🙂' }],
+        blocks: [
+          { source_request_id: 'provider', block_id: 'body', last_piece: '1', text: '前缀🙂' },
+        ],
       });
     });
     expect(useChatPreviewStore.getState().blocks[0]?.text).toBe('前缀🙂续片');

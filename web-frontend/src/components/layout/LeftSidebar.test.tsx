@@ -692,7 +692,8 @@ describe('task and workspace navigation', () => {
         await act(async () => vi.advanceTimersByTime(5000));
         await act(async () => vi.advanceTimersByTime(500));
         expect(mocks.conversation.refreshBackgroundDialogue).toHaveBeenCalledExactlyOnceWith(
-          { workspaceId: 'a', workspaceGeneration: 'a-v1' }, completed
+          { workspaceId: 'a', workspaceGeneration: 'a-v1' },
+          completed
         );
         await act(async () => vi.advanceTimersByTime(6000));
         expect(mocks.conversation.refreshBackgroundDialogue).toHaveBeenCalledTimes(1);

@@ -231,7 +231,12 @@ export const useChatPreviewStore = create<PreviewState>((set, get) => ({
     return true;
   },
   restore: (snapshot) => {
-    if (!snapshot || typeof snapshot !== 'object' || !('begin' in snapshot) || !('blocks' in snapshot))
+    if (
+      !snapshot ||
+      typeof snapshot !== 'object' ||
+      !('begin' in snapshot) ||
+      !('blocks' in snapshot)
+    )
       return;
     const { begin, blocks } = snapshot;
     if (
