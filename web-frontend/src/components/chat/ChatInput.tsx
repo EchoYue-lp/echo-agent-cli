@@ -268,6 +268,19 @@ function CommandPalette({ commands, selectedIndex, onSelect }: CommandPalettePro
 
 const MODELS_CHANGED_EVENT = 'eko:models-changed';
 
+function switchFailureMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/foreground turn|is busy|is executing|transition is already in progress/i.test(message))
+    return '还有对话或任务正在运行，请在结束后重试切换模型。';
+  if (message.includes('persistence failed'))
+    return '模型配置保存失败，请检查配置文件写入权限和磁盘空间，重启 Echo 后重试。';
+  if (message.includes('settlement task failed') || message.includes('shutting down'))
+    return '模型切换未确认，请重新启动 Echo 后检查默认模型。';
+  if (message.includes('publication failed'))
+    return '当前会话暂时无法更新模型，请稍后重试。';
+  return '模型切换未确认，请在“管理模型”中检查模型和供应商配置。';
+}
+
 function notifyModelsChanged() {
   window.dispatchEvent(new Event(MODELS_CHANGED_EVENT));
 }
@@ -496,6 +509,9 @@ export function ChatInput({
   const [modelProviders, setModelProviders] = useState<ModelProviderView[]>([]);
   const [modelsLoaded, setModelsLoaded] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const modelReadVersion = useRef(0);
+  const switchingModel = useRef(false);
+  const [modelSwitchError, setModelSwitchError] = useState<string | null>(null);
   const [switchingModelId, setSwitchingModelId] = useState<string | null>(null);
   const [permissionMode, setPermissionMode] = useState('default');
   const [permissionMenuOpen, setPermissionMenuOpen] = useState(false);
@@ -506,6 +522,7 @@ export function ChatInput({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const thinkingPublicationRef = useRef<string | null>(null);
+  const thinkingModelRef = useRef<string | undefined>(undefined);
   const controlsRef = useRef<HTMLDivElement>(null);
   const controlLabelId = useId();
   useEffect(() => {
@@ -549,14 +566,16 @@ export function ChatInput({
     PERMISSION_MODES.find((mode) => mode.id === permissionMode) ?? PERMISSION_MODES[0];
 
   const loadConfiguredModels = useCallback(async () => {
+    const version = ++modelReadVersion.current;
     try {
       const res = await configuredModelPresentation();
+      if (!mountedRef.current || version !== modelReadVersion.current) return;
       setConfiguredModels(res.models);
       setModelProviders(res.providers);
     } catch (e) {
       console.error('[ChatInput] Failed to load configured models:', e);
     } finally {
-      setModelsLoaded(true);
+      if (mountedRef.current && version === modelReadVersion.current) setModelsLoaded(true);
     }
   }, []);
 
@@ -606,23 +625,36 @@ export function ChatInput({
     setActiveSettingsTab('providers');
   }, [setActiveSettingsTab]);
 
-  const switchModel = useCallback(
-    async (model: ConfiguredModel) => {
-      if (model.is_default || switchingModelId) return;
-      setSwitchingModelId(model.id);
-      try {
-        await providerApi.setDefault(model.id);
-        await loadConfiguredModels();
-        notifyModelsChanged();
-        setModelMenuOpen(false);
-      } catch (e) {
-        console.error('[ChatInput] Failed to switch model:', e);
-      } finally {
-        setSwitchingModelId(null);
+  const switchModel = async (model: ConfiguredModel) => {
+    if (switchingModel.current) return;
+    setModelSwitchError(null);
+    if (model.is_default) {
+      setModelMenuOpen(false);
+      return;
+    }
+    switchingModel.current = true;
+    setSwitchingModelId(model.id);
+    try {
+      const receipt = await providerApi.setDefault(model.id);
+      if (!receipt.success || receipt.model_id !== model.id) {
+        setModelSwitchError('未确认目标模型，请重新打开菜单核对默认模型。');
+        void loadConfiguredModels();
+        return;
       }
-    },
-    [loadConfiguredModels, switchingModelId]
-  );
+      // 后端在配置和运行时均发布完成后才返回。先按回执更新，旧的焦点刷新不能覆盖它。
+      modelReadVersion.current += 1;
+      setConfiguredModels((models) =>
+        models.map((item) => ({ ...item, is_default: item.id === receipt.model_id }))
+      );
+      setModelMenuOpen(false);
+      notifyModelsChanged();
+    } catch (error) {
+      setModelSwitchError(switchFailureMessage(error));
+    } finally {
+      switchingModel.current = false;
+      setSwitchingModelId(null);
+    }
+  };
 
   const switchPermissionMode = useCallback(
     async (mode: string) => {
@@ -647,8 +679,12 @@ export function ChatInput({
   useEffect(() => {
     if (!modelsLoaded) return;
 
+    // 初次载入和切换工作区沿用已选深度。只有实际换了模型，才重置上一模型的手动等级。
+    const modelChanged =
+      thinkingModelRef.current !== undefined && thinkingModelRef.current !== displayModel?.id;
+    thinkingModelRef.current = displayModel?.id;
     let effectiveLevel = thinkingLevel;
-    if (!thinkingLevels.some((level) => level.id === thinkingLevel)) {
+    if (modelChanged || !thinkingLevels.some((level) => level.id === thinkingLevel)) {
       effectiveLevel = 'auto';
       setThinkingLevel(effectiveLevel);
       setThinkingMenuOpen(false);
@@ -659,7 +695,7 @@ export function ChatInput({
       }
     }
 
-    const publicationKey = JSON.stringify([currentWorkspaceId, effectiveLevel]);
+    const publicationKey = JSON.stringify([currentWorkspaceId, displayModel?.id, effectiveLevel]);
     if (thinkingPublicationRef.current === publicationKey) return;
     thinkingPublicationRef.current = publicationKey;
     void providerApi.setThinking(effectiveLevel, currentWorkspaceId).catch((error) => {
@@ -668,7 +704,7 @@ export function ChatInput({
       }
       console.error('[ChatInput] Failed to apply thinking level:', error);
     });
-  }, [thinkingLevel, thinkingLevels, currentWorkspaceId, modelsLoaded]);
+  }, [thinkingLevel, thinkingLevels, currentWorkspaceId, displayModel?.id, modelsLoaded]);
 
   // The backend returns only the levels verified for the active model.
   const switchThinkingLevel = useCallback(
@@ -677,7 +713,7 @@ export function ChatInput({
       setSwitchingThinking(true);
       try {
         await providerApi.setThinking(level, currentWorkspaceId);
-        thinkingPublicationRef.current = JSON.stringify([currentWorkspaceId, level]);
+        thinkingPublicationRef.current = JSON.stringify([currentWorkspaceId, displayModel?.id, level]);
         setThinkingLevel(level);
         try {
           localStorage.setItem(THINKING_STORAGE_KEY, level);
@@ -691,7 +727,7 @@ export function ChatInput({
         setSwitchingThinking(false);
       }
     },
-    [thinkingLevel, switchingThinking, currentWorkspaceId]
+    [thinkingLevel, switchingThinking, currentWorkspaceId, displayModel?.id]
   );
 
   // Auto-resize textarea
@@ -807,6 +843,7 @@ export function ChatInput({
     })
   );
   const handleSend = async () => {
+    if (switchingModel.current) return;
     const scope = productDataScope(useWorkspaceStore.getState().current);
     if (
       useWorkspaceStore.getState().isLoading ||
@@ -1200,6 +1237,7 @@ export function ChatInput({
               <button
                 onClick={handleSend}
                 disabled={
+                  switchingModelId !== null ||
                   workspaceTransitioning ||
                   !sendReady ||
                   !hasContent ||
@@ -1295,7 +1333,7 @@ export function ChatInput({
                       setModelMenuOpen(false);
                       setThinkingMenuOpen((open) => !open);
                     }}
-                    disabled={!displayModel || switchingThinking}
+                    disabled={!displayModel || switchingThinking || switchingModelId !== null}
                     className="flex max-w-[140px] items-center gap-1 rounded-full px-1 py-1 sm:gap-1.5 sm:px-2 text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-[var(--text-tertiary)]"
                     title={displayModel ? '切换思考深度' : '配置模型后可用'}
                     aria-label="思考深度"
@@ -1368,11 +1406,17 @@ export function ChatInput({
                       displayModel ? `${displayModel.provider} / ${displayModel.model}` : '选择模型'
                     }
                     aria-label="选择模型"
+                    disabled={switchingThinking}
+                    aria-busy={switchingModelId !== null}
                     aria-expanded={modelMenuOpen}
                   >
                     <Cpu size={13} />
                     <span className="truncate">
-                      {displayModel ? modelLabel(displayModel, modelProviders) : '选择模型'}
+                      {switchingModelId !== null
+                        ? '切换中…'
+                        : displayModel
+                          ? modelLabel(displayModel, modelProviders)
+                          : '选择模型'}
                     </span>
                     {visibleModels.length > 0 && <ChevronDown size={12} />}
                   </button>
@@ -1383,7 +1427,8 @@ export function ChatInput({
                           <button
                             key={model.id}
                             type="button"
-                            onClick={() => switchModel(model)}
+                            onClick={() => void switchModel(model)}
+                            aria-pressed={model.is_default}
                             disabled={switchingModelId !== null}
                             className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
                           >
@@ -1396,6 +1441,11 @@ export function ChatInput({
                           </button>
                         ))}
                       </div>
+                      {modelSwitchError && (
+                        <p role="alert" className="px-3 pb-2 text-xs text-[var(--color-error-text)]">
+                          {modelSwitchError}
+                        </p>
+                      )}
                       <button
                         type="button"
                         onClick={openModelSettings}

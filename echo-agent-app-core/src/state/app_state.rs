@@ -510,18 +510,7 @@ impl AppState {
         if let ModelMutationOwnerLifecycle::Closed(_) = &owner.lifecycle {
             return Err(ModelMutationError::ShuttingDown);
         }
-        let previous = match &owner.lifecycle {
-            ModelMutationOwnerLifecycle::Running(previous) => Some(previous.clone()),
-            _ => None,
-        };
-        if let Some(previous) = previous {
-            let previous = previous.await.map(Some);
-            owner.lifecycle = ModelMutationOwnerLifecycle::Settled(Box::new(previous.clone()));
-            previous?;
-        }
-        if let ModelMutationOwnerLifecycle::Settled(result) = &owner.lifecycle {
-            result.as_ref().clone()?;
-        }
+        owner.await_previous().await?;
 
         let state = Arc::clone(self);
         #[cfg(test)]
@@ -747,24 +736,7 @@ impl AppState {
     /// caller was dropped before application shutdown.
     pub async fn shutdown_model_mutations(&self) -> Result<(), ModelMutationError> {
         let mut owner = self.config.model_mutations.lock().await;
-        if let ModelMutationOwnerLifecycle::Closed(result) = &owner.lifecycle {
-            return result.clone();
-        }
-        let settlement = match &owner.lifecycle {
-            ModelMutationOwnerLifecycle::Running(settlement) => Some(settlement.clone()),
-            _ => None,
-        };
-        if let Some(settlement) = settlement {
-            let result = settlement.await.map(Some);
-            owner.lifecycle = ModelMutationOwnerLifecycle::Settled(Box::new(result));
-        }
-        let result = match &owner.lifecycle {
-            ModelMutationOwnerLifecycle::Settled(result) => result.as_ref().clone().map(|_| ()),
-            ModelMutationOwnerLifecycle::Closed(result) => result.clone(),
-            ModelMutationOwnerLifecycle::Running(_) => Err(ModelMutationError::Settlement(
-                "model mutation owner did not reach a terminal state".to_string(),
-            )),
-        };
+        let result = owner.await_previous().await;
         owner.lifecycle = ModelMutationOwnerLifecycle::Closed(result.clone());
         result
     }

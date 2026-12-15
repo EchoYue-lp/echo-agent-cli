@@ -249,6 +249,30 @@ enum ModelMutationOwnerLifecycle {
     Closed(Result<(), ModelMutationError>),
 }
 
+impl ModelMutationOwnerState {
+    /// 仅持久化或执行结果不确定的失败需要阻止后续请求。校验和发布准备均在
+    /// save_app_config 前完成，拒绝仍返回给原调用者，后续请求按当前状态重新检查。
+    async fn await_previous(&mut self) -> Result<(), ModelMutationError> {
+        if let ModelMutationOwnerLifecycle::Running(settlement) = &self.lifecycle {
+            let result = settlement.clone().await.map(Some);
+            self.lifecycle = ModelMutationOwnerLifecycle::Settled(Box::new(result));
+        }
+        match &self.lifecycle {
+            ModelMutationOwnerLifecycle::Settled(result) => match result.as_ref() {
+                Ok(_)
+                | Err(ModelMutationError::Validation(_) | ModelMutationError::Publication(_)) => {
+                    Ok(())
+                }
+                Err(error) => Err(error.clone()),
+            },
+            ModelMutationOwnerLifecycle::Closed(result) => result.clone(),
+            ModelMutationOwnerLifecycle::Running(_) => Err(ModelMutationError::Settlement(
+                "model mutation owner did not reach a terminal state".to_string(),
+            )),
+        }
+    }
+}
+
 impl Default for ModelMutationOwnerState {
     fn default() -> Self {
         Self {

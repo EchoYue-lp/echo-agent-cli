@@ -482,6 +482,66 @@ mod model_mutation_tests {
     }
 
     #[tokio::test]
+    async fn model_switch_retries_after_foreground_turn_settles() -> Result<(), String> {
+        let fixture = fixture(valid_config()?, false).await?;
+        let turn = fixture
+            .state
+            .session
+            .foreground_turns
+            .begin(
+                crate::foreground_turn::ForegroundTurnSurface::Gui,
+                "chat",
+                "turn",
+            )
+            .map_err(|error| error.to_string())?;
+        let rejected = fixture.state.set_default_model_owned(MODEL_B).await;
+        assert!(matches!(rejected, Err(ModelMutationError::Publication(_))));
+        turn.settle(crate::chat_driver::TurnOutcome::Completed);
+        assert_full_generation(&fixture, MODEL_A, "runtime-a", ENDPOINT_A, WINDOW_A).await?;
+        fixture
+            .state
+            .set_default_model_owned(MODEL_B)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_full_generation(&fixture, MODEL_B, "runtime-b", ENDPOINT_B, WINDOW_B).await
+    }
+
+    #[cfg(feature = "channels")]
+    #[tokio::test]
+    async fn rejected_channel_update_does_not_block_next_model_switch() -> Result<(), String> {
+        let fixture = fixture(valid_config()?, false).await?;
+        let rejected = fixture
+            .state
+            .update_channels_config_owned("stale".into(), |_| Ok(()))
+            .await;
+        assert!(matches!(rejected, Err(ModelMutationError::Validation(_))));
+        assert_full_generation(&fixture, MODEL_A, "runtime-a", ENDPOINT_A, WINDOW_A).await?;
+        fixture
+            .state
+            .set_default_model_owned(MODEL_B)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_full_generation(&fixture, MODEL_B, "runtime-b", ENDPOINT_B, WINDOW_B).await
+    }
+
+    #[tokio::test]
+    async fn invalid_selector_does_not_break_a_clean_shutdown() -> Result<(), String> {
+        let fixture = fixture(valid_config()?, false).await?;
+        let result = fixture.state.set_default_model_owned("absent").await;
+        assert!(matches!(result, Err(ModelMutationError::Validation(_))));
+        fixture
+            .state
+            .shutdown_model_mutations()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(matches!(
+            fixture.state.set_default_model_owned(MODEL_B).await,
+            Err(ModelMutationError::ShuttingDown)
+        ));
+        assert_full_generation(&fixture, MODEL_A, "runtime-a", ENDPOINT_A, WINDOW_A).await
+    }
+
+    #[tokio::test]
     async fn production_pool_does_not_reenter_primary_model_lock() -> Result<(), String> {
         let fixture = fixture(valid_config()?, false).await?;
         let receipt = tokio::time::timeout(
