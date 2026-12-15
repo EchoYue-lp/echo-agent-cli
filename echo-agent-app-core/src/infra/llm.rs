@@ -115,10 +115,37 @@ pub fn prepare_runtime_llm(
         .user_agent(concat!("Echo/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| format!("Failed to create Echo HTTP client: {error}"))?;
-    let client: Arc<dyn LlmClient> = config
+    // 自定义网关使用本机 ID。仅向当前模型传递菜单已解析的思考协议，
+    // 不借用厂商的工具、结构化输出、凭据或历史消息身份。
+    let mut source = echo_agent::llm::SourcedLlmConfig::new(config.clone());
+    let protocol = runtime.thinking_profile.protocol;
+    if config.thinking_protocol != protocol && runtime.thinking_profile.supports_manual_control() {
+        use echo_agent::llm::{
+            ModelFactConfidence, ModelFactMetadata, ModelFactSet, ModelFactSource,
+            ModelProfileOverride,
+        };
+        source = source.with_exact_model_facts(ModelFactSet::new(
+            ModelFactMetadata::new(
+                ModelFactSource::ExactModel,
+                "Echo configured model thinking profile",
+                echo_agent::llm::BUILT_IN_MODEL_FACTS_VERSION,
+                std::time::SystemTime::now(),
+                None,
+                ModelFactConfidence::VERIFIED,
+            ),
+            None,
+            ModelProfileOverride {
+                thinking_protocol: Some(protocol),
+                ..Default::default()
+            },
+        ));
+    }
+    let client: Arc<dyn LlmClient> = source
         .build_client_with_http_client(Arc::new(http_client))
         .map(Arc::from)
         .map_err(|error| format!("Failed to create client: {error}"))?;
+    let mut config = config;
+    config.thinking_protocol = client.model_profile_resolution().profile.thinking_protocol;
     Ok(PreparedRuntimeLlm {
         config,
         client,

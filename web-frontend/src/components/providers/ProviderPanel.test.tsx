@@ -102,6 +102,84 @@ describe('ProviderPanel', () => {
     );
   });
 
+  it.each([
+    ['Kimi', 'moonshot', 'https://api.moonshot.cn/v1', 'MOONSHOT_API_KEY', 'kimi-k3.1-pro'],
+    ['GLM', 'zhipu', 'https://open.bigmodel.cn/api/paas/v4', 'ZHIPU_API_KEY', 'glm-5.4'],
+    ['DeepSeek', 'deepseek', 'https://api.deepseek.com', 'DEEPSEEK_API_KEY', 'deepseek-flash'],
+  ])(
+    'creates the %s preset and offers configured model IDs',
+    async (name, id, base_url, api_key_env, modelId) => {
+      const view = render(<ProviderPanel />);
+      fireEvent.click(await view.findByRole('button', { name: '添加 Provider' }));
+      fireEvent.click(view.getByRole('button', { name }));
+      expect((view.getByLabelText('Provider 名称') as HTMLInputElement).value).toBe(name);
+      expect((view.getByLabelText('API 根地址') as HTMLInputElement).value).toBe(base_url);
+      fireEvent.change(view.getByLabelText('API Key'), { target: { value: 'fixture-only' } });
+      mocks.listProviders.mockResolvedValue({
+        providers: [
+          {
+            ...provider,
+            name,
+            id,
+            base_url,
+            api_key_env,
+            default_api_protocol: 'chat_completions',
+          },
+        ],
+      });
+      fireEvent.click(view.getByRole('button', { name: '保存 Provider' }));
+      expect(await view.findByRole('button', { name: modelId })).toBeTruthy();
+      expect(mocks.upsertProvider).toHaveBeenCalledWith({
+        id,
+        name,
+        base_url,
+        api_key_env,
+        api_key: 'fixture-only',
+        requires_api_key: true,
+        default_api_protocol: 'chat_completions',
+      });
+      expect((view.getByLabelText('API 模型名称') as HTMLInputElement).value).toBe(modelId);
+      fireEvent.click(view.getByRole('button', { name: '保存模型' }));
+      await waitFor(() =>
+        expect(mocks.upsertConfigured).toHaveBeenCalledWith(
+          expect.objectContaining({
+            provider: id,
+            model: modelId,
+            api_protocol: 'chat_completions',
+          })
+        )
+      );
+    }
+  );
+
+  it('clears unsaved secrets between presets and keeps GLM Coding Plan separate', async () => {
+    const view = render(<ProviderPanel />);
+    fireEvent.click(await view.findByRole('button', { name: '添加 Provider' }));
+    fireEvent.click(view.getByRole('button', { name: 'Kimi' }));
+    fireEvent.change(view.getByLabelText('API Key'), { target: { value: 'private-test' } });
+    fireEvent.click(view.getByRole('button', { name: 'GLM' }));
+    expect((view.getByLabelText('API Key') as HTMLInputElement).value).toBe('');
+    const coding = 'https://open.bigmodel.cn/api/coding/paas/v4';
+    fireEvent.change(view.getByLabelText('API 根地址'), { target: { value: coding } });
+    fireEvent.click(view.getByRole('button', { name: '保存 Provider' }));
+    await waitFor(() =>
+      expect(mocks.upsertProvider).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'zhipu', api_key: undefined, base_url: coding })
+      )
+    );
+  });
+
+  it('does not overwrite an existing provider via a preset', async () => {
+    mocks.listProviders.mockResolvedValue({ providers: [{ ...provider, id: 'deepseek' }] });
+    const view = render(<ProviderPanel />);
+    fireEvent.click(await view.findByRole('button', { name: '添加 Provider' }));
+    expect((view.getByRole('button', { name: 'DeepSeek' }) as HTMLButtonElement).disabled).toBe(
+      true
+    );
+    fireEvent.click(view.getByRole('button', { name: '自定义' }));
+    expect((view.getByLabelText('API 根地址') as HTMLInputElement).value).toBe('');
+  });
+
   it('edits provider information without exposing internal identifiers', async () => {
     const { getByLabelText, getByRole, queryByLabelText } = render(<ProviderPanel />);
     await waitFor(() => getByRole('button', { name: '编辑 Team Gateway' }));

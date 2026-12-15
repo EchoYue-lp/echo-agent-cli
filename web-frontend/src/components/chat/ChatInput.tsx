@@ -276,8 +276,7 @@ function switchFailureMessage(error: unknown): string {
     return '模型配置保存失败，请检查配置文件写入权限和磁盘空间，重启 Echo 后重试。';
   if (message.includes('settlement task failed') || message.includes('shutting down'))
     return '模型切换未确认，请重新启动 Echo 后检查默认模型。';
-  if (message.includes('publication failed'))
-    return '当前会话暂时无法更新模型，请稍后重试。';
+  if (message.includes('publication failed')) return '当前会话暂时无法更新模型，请稍后重试。';
   return '模型切换未确认，请在“管理模型”中检查模型和供应商配置。';
 }
 
@@ -453,7 +452,11 @@ function StopGenerationButton({ onCancel }: Pick<ChatInputProps, 'onCancel'>) {
       title={label}
       aria-label={label}
     >
-      {stopping ? <LoaderCircle size={16} className="animate-spin" /> : <Square size={14} fill="white" />}
+      {stopping ? (
+        <LoaderCircle size={16} className="animate-spin" />
+      ) : (
+        <Square size={14} fill="white" />
+      )}
     </button>
   );
 }
@@ -555,7 +558,10 @@ export function ChatInput({
   const activeModel = configuredModels.find((model) => model.is_default);
   const visibleModels = configuredModels.filter((model) => model.enabled);
   const displayModel = activeModel ?? visibleModels[0] ?? null;
-  const thinkingLevels = thinkingLevelOptions(displayModel?.thinking_levels ?? []);
+  const thinkingLevels = thinkingLevelOptions(
+    displayModel?.thinking_levels ?? [],
+    displayModel?.model
+  );
   // 上下文窗口占用（来自 llm_usage 事件 → chatStore）。
   const contextWindow = useChatStore((s) => s.contextWindow);
   const statistics = useConversationUsage();
@@ -713,7 +719,11 @@ export function ChatInput({
       setSwitchingThinking(true);
       try {
         await providerApi.setThinking(level, currentWorkspaceId);
-        thinkingPublicationRef.current = JSON.stringify([currentWorkspaceId, displayModel?.id, level]);
+        thinkingPublicationRef.current = JSON.stringify([
+          currentWorkspaceId,
+          displayModel?.id,
+          level,
+        ]);
         setThinkingLevel(level);
         try {
           localStorage.setItem(THINKING_STORAGE_KEY, level);
@@ -1333,9 +1343,20 @@ export function ChatInput({
                       setModelMenuOpen(false);
                       setThinkingMenuOpen((open) => !open);
                     }}
-                    disabled={!displayModel || switchingThinking || switchingModelId !== null}
+                    disabled={
+                      !displayModel ||
+                      thinkingLevels.length < 2 ||
+                      switchingThinking ||
+                      switchingModelId !== null
+                    }
                     className="flex max-w-[140px] items-center gap-1 rounded-full px-1 py-1 sm:gap-1.5 sm:px-2 text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-[var(--text-tertiary)]"
-                    title={displayModel ? '切换思考深度' : '配置模型后可用'}
+                    title={
+                      !displayModel
+                        ? '配置模型后可用'
+                        : thinkingLevels.length < 2
+                          ? '此模型没有可手动切换的思考档位'
+                          : '切换思考深度'
+                    }
                     aria-label="思考深度"
                     aria-describedby={`${controlLabelId}-thinking`}
                     aria-expanded={thinkingMenuOpen}
@@ -1348,9 +1369,9 @@ export function ChatInput({
                     <span className="hidden truncate sm:inline">
                       {thinkingLevels.find((level) => level.id === thinkingLevel)?.label ?? '自动'}
                     </span>
-                    {displayModel && <ChevronDown size={12} />}
+                    {displayModel && thinkingLevels.length > 1 && <ChevronDown size={12} />}
                   </button>
-                  {thinkingMenuOpen && displayModel && (
+                  {thinkingMenuOpen && displayModel && thinkingLevels.length > 1 && (
                     <MenuOverlay title="思考深度" width="w-56">
                       <div className="p-1">
                         {thinkingLevels.map((lvl) => (
@@ -1442,7 +1463,10 @@ export function ChatInput({
                         ))}
                       </div>
                       {modelSwitchError && (
-                        <p role="alert" className="px-3 pb-2 text-xs text-[var(--color-error-text)]">
+                        <p
+                          role="alert"
+                          className="px-3 pb-2 text-xs text-[var(--color-error-text)]"
+                        >
                           {modelSwitchError}
                         </p>
                       )}
