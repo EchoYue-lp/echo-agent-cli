@@ -2,7 +2,7 @@
 //! The single bounded slot retains the actual producer's join observation.
 
 #[cfg(all(test, feature = "channels"))]
-mod a2_consumer_tests {
+pub(super) mod a2_consumer_tests {
     include!("weixin_a2_consumer_tests.rs");
 }
 
@@ -352,6 +352,11 @@ impl ChannelRuntime {
         channel: ManagedChannel,
         config: &crate::config::ChannelsConfig,
     ) -> Result<ConstructedPlugin, String> {
+        if matches!(channel, ManagedChannel::Wecom) {
+            return self
+                .construct_wecom(&config.wecom)
+                .map(|plugin| (plugin, None));
+        }
         if !matches!(channel, ManagedChannel::Weixin) {
             return super::plugin_from_config(channel, config).map(|plugin| (plugin, None));
         }
@@ -796,7 +801,7 @@ impl ChannelRuntime {
     }
 }
 
-fn qr_svg(payload: &str) -> Result<String, String> {
+pub(super) fn qr_svg(payload: &str) -> Result<String, String> {
     let code = qrcodegen::QrCode::encode_text(payload, qrcodegen::QrCodeEcc::Medium)
         .map_err(|_| "Weixin QR content cannot be encoded".to_string())?;
     let size = code.size();

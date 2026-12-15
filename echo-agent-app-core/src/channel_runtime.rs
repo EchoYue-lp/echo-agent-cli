@@ -15,7 +15,8 @@ mod management;
 #[cfg(feature = "channels")]
 mod weixin_control;
 pub use management::{
-    ChannelConfigurationPatch, ChannelControlAction, ChannelRuntime, ManagedChannel, WeixinQrStatus,
+    ChannelConfigurationPatch, ChannelControlAction, ChannelRuntime, ManagedChannel, WecomQrStatus,
+    WeixinQrStatus,
 };
 
 #[cfg(test)]
@@ -3883,7 +3884,7 @@ impl AppChannelMessageHandler {
         &self,
     ) -> Result<crate::state::ScopedChatRuntime, crate::state::ScopedControlError> {
         match &self.bound_control_runtime {
-            Some(runtime) if self.session_instance.channel_id() == "weixin" => {
+            Some(runtime) if matches!(self.session_instance.channel_id(),"weixin"|"wecom") => {
                 let generation = self.bound_workspace_generation.as_deref().ok_or_else(|| {
                     crate::state::ScopedControlError::Runtime(
                         "original channel workspace generation unavailable".to_string(),

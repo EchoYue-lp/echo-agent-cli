@@ -178,6 +178,8 @@ pub struct BackgroundTaskService {
     run_semaphore: Arc<tokio::sync::Semaphore>,
     review_integration: Option<Arc<crate::evolution::ReviewIntegration>>,
     boot_reconciler: Arc<TaskRunBootReconciler>,
+    #[cfg(feature = "channels")]
+    notifications: Option<Arc<crate::weixin_cron::WeixinCronBinding>>,
     captured_runtime: Option<Arc<crate::state::ScopedChatRuntime>>,
 }
 
@@ -230,8 +232,19 @@ impl BackgroundTaskService {
             agent_provider,
             review_integration: None,
             boot_reconciler,
+            #[cfg(feature = "channels")]
+            notifications: None,
             captured_runtime: None,
         })
+    }
+
+    #[cfg(feature = "channels")]
+    pub(crate) fn with_notifications(
+        mut self,
+        notifier: Arc<crate::weixin_cron::WeixinCronBinding>,
+    ) -> Self {
+        self.notifications = Some(notifier);
+        self
     }
 
     pub fn with_runtime_context(
@@ -326,6 +339,16 @@ impl BackgroundTaskService {
         } else {
             request.description
         };
+        let workspace = self.task_runtime_store.active_workspace_id();
+        #[cfg(feature = "channels")]
+        let notification = match &self.notifications {
+            Some(binding) => binding.freeze_background(&run_id, &workspace).await,
+            None => None,
+        };
+        #[cfg(not(feature = "channels"))]
+        let notification: Option<
+            super::task_runtime::weixin_delivery::WeixinDeliveryTarget,
+        > = None;
         let preparation_run_id = run_id.clone();
         let preparation_conversation_id = conversation_id.clone();
         let preparation_goal = goal.to_string();
@@ -339,16 +362,21 @@ impl BackgroundTaskService {
             .run_owned("prepare background TaskRun", move || {
                 let mut registration = registration;
                 registration.mark_preparation_started();
-                if let Err(error) = preparation_store.create_run_for_active_workspace_with_profile(
-                    &preparation_run_id,
-                    &preparation_conversation_id,
-                    "",
-                    preparation_domain_profile,
-                    &preparation_goal,
-                    &preparation_kind,
-                    AttendedMode::Unattended,
-                    super::task_runtime::TaskRunExecutionProfile::long_running(),
-                ) {
+                if let Err(error) = preparation_store
+                    .create_run_with_profile_and_notification_result(
+                        &preparation_run_id,
+                        &workspace,
+                        &preparation_conversation_id,
+                        "",
+                        preparation_domain_profile,
+                        &preparation_goal,
+                        &preparation_kind,
+                        AttendedMode::Unattended,
+                        super::task_runtime::TaskRunExecutionProfile::long_running(),
+                        notification.as_ref(),
+                        None,
+                    )
+                {
                     registration.fail_preparation(error.to_string());
                     return Err(error);
                 }
@@ -397,6 +425,8 @@ impl BackgroundTaskService {
         let store = self.task_runtime_store.clone();
         let agent_provider = self.agent_provider.clone();
         let review_integration = self.review_integration.clone();
+        #[cfg(feature = "channels")]
+        let notifications = self.notifications.clone();
         let captured_runtime = self.captured_runtime.clone();
         let run_semaphore = self.run_semaphore.clone();
         let result_waiter = registration.start(move |receipt_owner| {
@@ -409,6 +439,8 @@ impl BackgroundTaskService {
                 prompt,
                 cancel,
                 receipt_owner,
+                #[cfg(feature = "channels")]
+                notifications,
                 captured_runtime,
             )
         });
@@ -451,6 +483,8 @@ impl BackgroundTaskService {
         let store = self.task_runtime_store.clone();
         let agent_provider = self.agent_provider.clone();
         let review_integration = self.review_integration.clone();
+        #[cfg(feature = "channels")]
+        let notifications = self.notifications.clone();
         let captured_runtime = self.captured_runtime.clone();
         let run_semaphore = self.run_semaphore.clone();
         TaskRuntimeOperation::new(store.clone())
@@ -493,6 +527,8 @@ impl BackgroundTaskService {
                         prompt,
                         cancel,
                         receipt_owner,
+                        #[cfg(feature = "channels")]
+                        notifications,
                         captured_runtime,
                     )
                 });
@@ -666,6 +702,7 @@ async fn drive_background_run(
     prompt: String,
     cancel: CancellationToken,
     mut receipt_owner: super::task_runtime::store::RunDriverReceiptOwner,
+    #[cfg(feature = "channels")] notifications: Option<Arc<crate::weixin_cron::WeixinCronBinding>>,
     captured_runtime: Option<Arc<crate::state::ScopedChatRuntime>>,
 ) -> Result<(), super::task_runtime::store::RunDriverFailure> {
     if let Some(runtime) = captured_runtime.as_ref() {
@@ -842,6 +879,32 @@ async fn drive_background_run(
             .await
             .map_err(|settlement| settlement.to_string())?;
         return Err(message.into());
+    }
+    #[cfg(feature = "channels")]
+    if let Some(sender) = notifications {
+        let id = run_id.clone();
+        let eligible = blocking
+            .run_store("read background notification", move |store| {
+                Ok(store
+                    .get_run(&id)?
+                    .is_some_and(|r| r.status == TaskRunStatus::Completed)
+                    && store
+                        .frozen_weixin_notification(&id)?
+                        .is_some_and(|target| target.wecom.is_some()))
+            })
+            .await;
+        match eligible {
+            Ok(true) => {
+                if let Err(error) = store
+                    .deliver_frozen_completion(run_id, None, sender.as_ref())
+                    .await
+                {
+                    tracing::warn!(%error,"后台任务已完成，企业微信通知待核对");
+                }
+            }
+            Err(error) => tracing::warn!(%error,"无法读取后台任务通知目标"),
+            Ok(false) => {}
+        }
     }
     Ok(())
 }

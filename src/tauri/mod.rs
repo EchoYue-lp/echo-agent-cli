@@ -59,6 +59,9 @@ pub fn build_tauri_app(
             commands::channels::list_channel_status,
             commands::channels::control_channel,
             commands::channels::abandon_channel_recovery_input,
+            commands::channels::begin_wecom_login,
+            commands::channels::get_wecom_login_status,
+            commands::channels::cancel_wecom_login,
             commands::channels::begin_weixin_login,
             commands::channels::get_weixin_login_status,
             commands::channels::verify_weixin_login,
@@ -66,6 +69,8 @@ pub fn build_tauri_app(
             commands::channels::forget_weixin_login,
             commands::channels::get_weixin_notification_configuration,
             commands::channels::configure_weixin_notification,
+            commands::channels::configure_wecom_notification,
+            commands::channels::get_wecom_background_notification,
             commands::channels::get_weixin_notification_result,
             // Config
             commands::config::get_config,

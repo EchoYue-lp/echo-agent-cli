@@ -8,6 +8,8 @@ const api = vi.hoisted(() => ({
   status: vi.fn(),
   control: vi.fn(),
 }));
+const notifications = vi.hoisted(() => ({ background: vi.fn(), configure: vi.fn() }));
+const wecomQr = vi.hoisted(() => ({ begin: vi.fn(), status: vi.fn(), cancel: vi.fn() }));
 const qrApi = vi.hoisted(() => ({
   begin: vi.fn(),
   status: vi.fn(),
@@ -15,7 +17,12 @@ const qrApi = vi.hoisted(() => ({
   cancel: vi.fn(),
   forget: vi.fn(),
 }));
-vi.mock('../../api/endpoints', () => ({ channelApi: api, weixinQrApi: qrApi }));
+vi.mock('../../api/endpoints', () => ({
+  channelApi: api,
+  weixinQrApi: qrApi,
+  wecomQrApi: wecomQr,
+  wecomNotificationApi: notifications,
+}));
 const configuration = {
   revision: 'desired-new',
   weixin: { enabled: false, has_credential: false },
@@ -46,6 +53,12 @@ const instance = {
 };
 beforeEach(() => {
   vi.clearAllMocks();
+  wecomQr.status
+    .mockReset()
+    .mockResolvedValue({ phase: 'idle', configuration_revision: 'desired-new' });
+  wecomQr.begin.mockReset();
+  wecomQr.cancel.mockReset();
+  notifications.background.mockResolvedValue({ revision: 'desired-new', wecom: null });
   api.configuration.mockResolvedValue(configuration);
   api.status.mockResolvedValue({ configuration_revision: 'desired-new', channels: [instance] });
   qrApi.status.mockResolvedValue({
@@ -378,4 +391,324 @@ it('Ready仍显示消息准入错误，并只通过原状态轮询清除', async
     unmount?.();
     vi.useRealTimers();
   }
+});
+
+it('saves WeCom access separately from connection control and only sends entered credentials', async () => {
+  const wecom = {
+    enabled: true,
+    app_id: 'bot',
+    has_secret: true,
+    access: 'allowlist',
+    direct: false,
+    users: [],
+    groups: [],
+  };
+  api.configuration.mockResolvedValue({ ...configuration, wecom });
+  api.save.mockResolvedValue({ ...configuration, wecom, revision: 'saved' });
+  api.status.mockResolvedValue({
+    channels: [
+      {
+        ...instance,
+        id: 'wecom',
+        handler_attached: false,
+        discovered: [['member', 'group']],
+        transport: { phase: 'ready', evidence: 'wecom_subscribed' },
+      },
+    ],
+  });
+  render(<ChannelsPanel />);
+  expect(await screen.findByLabelText('企业微信 Bot ID')).toBeTruthy();
+  expect(await screen.findByText('未连接')).toBeTruthy();
+  expect(screen.getByText(/成员 member/)).toBeTruthy();
+  fireEvent.click(screen.getByLabelText('允许授权成员单聊'));
+  fireEvent.change(screen.getByLabelText('允许的成员 ID'), { target: { value: 'member,member' } });
+  fireEvent.change(screen.getByLabelText('允许的群 ID'), { target: { value: 'group' } });
+  fireEvent.click(screen.getByRole('button', { name: '保存企业微信配置' }));
+  await waitFor(() =>
+    expect(api.save).toHaveBeenCalledWith({
+      channel: 'wecom',
+      expected_revision: 'desired-new',
+      enabled: true,
+      app_id: 'bot',
+      secret: { action: 'preserve' },
+      access: 'allowlist',
+      users: ['member'],
+      groups: ['group'],
+      direct: true,
+    })
+  );
+  expect(api.control).not.toHaveBeenCalled();
+});
+
+it('saves a background target independently of a cron definition and reloads the actual binding', async () => {
+  api.configuration.mockResolvedValue({
+    ...configuration,
+    wecom: {
+      enabled: true,
+      app_id: 'bot',
+      has_secret: true,
+      direct: true,
+      users: ['u'],
+      groups: [],
+    },
+  });
+  notifications.background
+    .mockResolvedValueOnce({ revision: 'one', wecom: null })
+    .mockResolvedValueOnce({ revision: 'two', wecom: { bot_id: 'bot', group: false, peer: 'u' } });
+  render(<ChannelsPanel />);
+  fireEvent.click(await screen.findByText('后台任务通知'));
+  fireEvent.change(await screen.findByLabelText('后台任务企微目标 ID'), { target: { value: 'u' } });
+  fireEvent.click(screen.getByRole('button', { name: '启用后台任务企微通知' }));
+  expect(await screen.findByText('bot · 成员 u')).toBeTruthy();
+  expect(notifications.configure).toHaveBeenCalledWith('one', undefined, 'u', false);
+  fireEvent.click(screen.getByRole('button', { name: '停用后台任务企微通知' }));
+  await waitFor(() =>
+    expect(notifications.configure).toHaveBeenLastCalledWith('two', undefined, null, false)
+  );
+});
+
+const pairingConfig = {
+  ...configuration,
+  wecom: {
+    enabled: false,
+    app_id: '',
+    has_secret: false,
+    access: 'all',
+    direct: false,
+    users: [],
+    groups: [],
+  },
+};
+const waiting = {
+  phase: 'waiting_scan',
+  challenge_id: 'one',
+  configuration_revision: 'desired-new',
+  qr_svg: '<svg/>',
+};
+it('pairs a bot, reloads its saved identity and waits for transport evidence without sending the secret', async () => {
+  api.configuration.mockResolvedValueOnce(pairingConfig).mockResolvedValue({
+    ...pairingConfig,
+    revision: 'committed',
+    wecom: { ...pairingConfig.wecom, enabled: true, app_id: 'saved-bot', has_secret: true },
+  });
+  api.status.mockResolvedValue({
+    channels: [{ ...instance, id: 'wecom', handler_attached: false, registered: false }],
+  });
+  wecomQr.begin.mockResolvedValue({ ...waiting, phase: 'generating', qr_svg: undefined });
+  wecomQr.status.mockImplementation(async (id) =>
+    id
+      ? { phase: 'authorized', challenge_id: 'one', configuration_revision: 'committed' }
+      : { phase: 'idle', configuration_revision: 'desired-new' }
+  );
+  render(<ChannelsPanel />);
+  fireEvent.click(await screen.findByRole('button', { name: '扫码连接企业微信' }));
+  await waitFor(() => expect(wecomQr.begin).toHaveBeenCalledWith('desired-new'));
+  await waitFor(() =>
+    expect((screen.getByLabelText('企业微信 Bot ID') as HTMLInputElement).value).toBe('saved-bot')
+  );
+  expect((screen.getByLabelText('企业微信密钥') as HTMLInputElement).value).toBe('');
+  expect(screen.queryByText('企业微信长连接已认证')).toBeNull();
+  expect(screen.queryByAltText('企业微信连接二维码')).toBeNull();
+  expect(api.save).not.toHaveBeenCalled();
+  expect(api.control).not.toHaveBeenCalled();
+  expect(qrApi.begin).not.toHaveBeenCalled();
+});
+it('restores an active scan, invalidates the old poll on refresh and cancels only the current QR', async () => {
+  api.configuration.mockResolvedValue(pairingConfig);
+  let late: (value: unknown) => void = () => undefined;
+  const held = new Promise((resolve) => {
+    late = resolve;
+  });
+  const newer = { ...waiting, challenge_id: 'two', qr_svg: '<svg id="new"/>' };
+  wecomQr.status.mockImplementation(async (id) =>
+    id === 'one' ? held : id === 'two' ? newer : waiting
+  );
+  wecomQr.begin.mockResolvedValue(newer);
+  wecomQr.cancel.mockResolvedValue({ ...newer, phase: 'cancelled', qr_svg: undefined });
+  render(<ChannelsPanel />);
+  await screen.findByAltText('企业微信连接二维码');
+  await waitFor(() => expect(wecomQr.status).toHaveBeenCalledWith('one'));
+  expect(screen.getByLabelText('企业微信 Bot ID').matches(':disabled')).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: '重新获取二维码' }));
+  await waitFor(() => expect(wecomQr.status).toHaveBeenCalledWith('two'));
+  await act(async () => late({ ...waiting, phase: 'authorized', configuration_revision: 'stale' }));
+  expect(screen.getByAltText('企业微信连接二维码').getAttribute('src')).toContain('new');
+  fireEvent.click(screen.getByRole('button', { name: '取消企业微信扫码' }));
+  await screen.findByText('已取消扫码。');
+  expect(wecomQr.cancel).toHaveBeenCalledExactlyOnceWith('two');
+  expect(api.configuration).toHaveBeenCalledTimes(1);
+  expect(screen.queryByAltText('企业微信连接二维码')).toBeNull();
+});
+it('removes expired QR and keeps manual entry available on a scan failure', async () => {
+  api.configuration.mockResolvedValue(pairingConfig);
+  wecomQr.status.mockResolvedValue({ ...waiting, phase: 'expired' });
+  wecomQr.begin.mockRejectedValue(new Error('must-not-render-sensitive-material'));
+  render(<ChannelsPanel />);
+  fireEvent.click(await screen.findByRole('button', { name: '重新获取二维码' }));
+  await screen.findByText(/无法开始扫码/);
+  expect(screen.queryByText(/must-not-render/)).toBeNull();
+  expect(screen.queryByAltText('企业微信连接二维码')).toBeNull();
+  expect(screen.getByLabelText('企业微信 Bot ID').matches(':disabled')).toBe(false);
+});
+
+it('recovers the live QR after an uncertain cancellation and clears it at expiry', async () => {
+  api.configuration.mockResolvedValue(pairingConfig);
+  wecomQr.status.mockResolvedValue(waiting);
+  wecomQr.cancel.mockRejectedValue(new Error('private IPC details'));
+  render(<ChannelsPanel />);
+  await screen.findByAltText('企业微信连接二维码');
+  await waitFor(() => expect(wecomQr.status).toHaveBeenCalledWith('one'));
+  wecomQr.status.mockResolvedValue({ ...waiting, phase: 'waiting_confirmation' });
+  fireEvent.click(screen.getByRole('button', { name: '取消企业微信扫码' }));
+  await screen.findByText('已扫码，请在企业微信中确认。');
+  expect(screen.getByLabelText('企业微信 Bot ID').matches(':disabled')).toBe(true);
+  expect(screen.queryByText(/private IPC details/)).toBeNull();
+  wecomQr.status.mockResolvedValue({ ...waiting, phase: 'expired' });
+  await screen.findByText('二维码已过期，请重新获取。', {}, { timeout: 3500 });
+  expect(screen.queryByAltText('企业微信连接二维码')).toBeNull();
+  expect(screen.getByLabelText('企业微信 Bot ID').matches(':disabled')).toBe(false);
+  expect(wecomQr.begin).not.toHaveBeenCalled();
+  expect(api.save).not.toHaveBeenCalled();
+});
+
+it('protects a manual draft and blocks re-pairing while the robot is attached', async () => {
+  api.configuration.mockResolvedValue(pairingConfig);
+  const panel = render(<ChannelsPanel />);
+  const entry = await screen.findByLabelText('企业微信 Bot ID');
+  fireEvent.change(entry, { target: { value: 'unsaved-bot' } });
+  const scan = screen.getByRole('button', { name: '扫码连接企业微信' });
+  expect(scan.matches(':disabled')).toBe(true);
+  fireEvent.click(scan);
+  expect((entry as HTMLInputElement).value).toBe('unsaved-bot');
+  panel.unmount();
+  api.status.mockResolvedValue({
+    channels: [
+      { ...instance, id: 'wecom', transport: { phase: 'ready', evidence: 'wecom_subscribed' } },
+    ],
+  });
+  render(<ChannelsPanel />);
+  await screen.findByText('企业微信长连接已认证');
+  expect(screen.queryByRole('button', { name: '扫码连接企业微信' })).toBeNull();
+  expect(wecomQr.begin).not.toHaveBeenCalled();
+});
+
+const onlineBot = {
+  ...pairingConfig,
+  wecom: { ...pairingConfig.wecom, enabled: true, app_id: 'bot', has_secret: true },
+};
+const liveWecom = {
+  ...instance,
+  id: 'wecom',
+  applied_configuration_revision: 'desired-new',
+  active_invocations: 0,
+  transport: { phase: 'ready', evidence: 'wecom_subscribed' },
+  discovered: [
+    ['me', null],
+    ['colleague', 'team'],
+  ],
+};
+const stoppedWecom = {
+  ...liveWecom,
+  mutation_epoch: '10',
+  handler_attached: false,
+  shutdown_settled: true,
+  transport: { phase: 'stopped', evidence: null },
+};
+
+it('shows the default scope next to a verified connection without exposing credential or notification fields', async () => {
+  api.configuration.mockResolvedValue(onlineBot);
+  api.status.mockResolvedValue({ channels: [liveWecom] });
+  render(<ChannelsPanel />);
+  const card = within(await screen.findByRole('region', { name: '企业微信' }));
+  expect(card.getByRole('radio', { name: '所有成员', checked: true })).toBeTruthy();
+  expect(card.getByText('企业微信长连接已认证')).toBeTruthy();
+  expect(card.getByText(/单聊机器人或在群里 @/)).toBeTruthy();
+  expect(card.queryByLabelText('允许的成员 ID')).toBeNull();
+  expect(card.queryByRole('textbox', { name: '企业微信 Bot ID' })).toBeNull();
+  expect(card.queryByRole('textbox', { name: '后台任务企微目标 ID' })).toBeNull();
+  expect(card.queryByRole('button', { name: /保存/ })).toBeNull();
+  const advanced = card.getByRole('button', { name: '手动配置与连接详情', expanded: false });
+  fireEvent.click(advanced);
+  expect(card.getByRole('textbox', { name: '企业微信 Bot ID' })).toBeTruthy();
+  fireEvent.click(advanced);
+  expect(card.queryByRole('textbox', { name: '企业微信 Bot ID' })).toBeNull();
+  expect(api.control).not.toHaveBeenCalled();
+  expect(api.save).not.toHaveBeenCalled();
+});
+
+it('selects contacts without granting anyone until save, then starts from the actual stop receipt', async () => {
+  api.configuration.mockResolvedValue(onlineBot);
+  api.status.mockResolvedValue({ channels: [liveWecom] });
+  const next = {
+    ...onlineBot,
+    revision: 'saved',
+    wecom: {
+      ...onlineBot.wecom,
+      access: 'allowlist',
+      direct: true,
+      users: ['me', 'colleague'],
+      groups: ['team'],
+    },
+  };
+  api.save.mockResolvedValue(next);
+  api.control
+    .mockResolvedValueOnce({ channels: [stoppedWecom] })
+    .mockResolvedValueOnce({ channels: [] });
+  render(<ChannelsPanel />);
+  fireEvent.click(await screen.findByRole('radio', { name: '指定成员和群' }));
+  expect(screen.getByText(/当前名单不允许任何人/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '添加并允许单聊' }));
+  fireEvent.click(screen.getByRole('button', { name: '添加成员和群' }));
+  expect(api.save).not.toHaveBeenCalled();
+  expect(api.control).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: '保存并重连企业微信' }));
+  await screen.findByText('企业微信配置已保存');
+  expect(api.control.mock.calls).toEqual([
+    ['wecom', 'desired-new', liveWecom, 'stop'],
+    ['wecom', 'saved', stoppedWecom, 'start'],
+  ]);
+  expect(api.save).toHaveBeenCalledExactlyOnceWith({
+    channel: 'wecom',
+    expected_revision: 'desired-new',
+    enabled: true,
+    app_id: 'bot',
+    secret: { action: 'preserve' },
+    access: 'allowlist',
+    direct: true,
+    users: ['me', 'colleague'],
+    groups: ['team'],
+  });
+});
+
+it('never writes over a changed robot or restarts when the old connection has not settled', async () => {
+  api.configuration.mockResolvedValue(onlineBot);
+  api.status.mockResolvedValue({ channels: [liveWecom] });
+  api.control.mockResolvedValueOnce({ channels: [{ ...stoppedWecom, shutdown_settled: false }] });
+  render(<ChannelsPanel />);
+  fireEvent.click(await screen.findByRole('radio', { name: '仅单聊' }));
+  fireEvent.click(screen.getByRole('button', { name: '保存并重连企业微信' }));
+  await screen.findByText(/尚未保存/);
+  expect(api.control).toHaveBeenCalledExactlyOnceWith('wecom', 'desired-new', liveWecom, 'stop');
+  expect(api.save).not.toHaveBeenCalled();
+});
+
+it('keeps a saved direct-only setting after a failed reconnect and does not claim success', async () => {
+  api.configuration.mockResolvedValue(onlineBot);
+  api.status.mockResolvedValue({ channels: [liveWecom] });
+  api.control
+    .mockResolvedValueOnce({ channels: [stoppedWecom] })
+    .mockRejectedValueOnce(new Error('sensitive detail'));
+  api.save.mockResolvedValue({
+    ...onlineBot,
+    revision: 'saved',
+    wecom: { ...onlineBot.wecom, access: 'direct_only' },
+  });
+  render(<ChannelsPanel />);
+  fireEvent.click(await screen.findByRole('radio', { name: '仅单聊' }));
+  fireEvent.click(screen.getByRole('button', { name: '保存并重连企业微信' }));
+  await screen.findByText(/重新连接未确认/);
+  expect(api.save).toHaveBeenCalledWith(expect.objectContaining({ access: 'direct_only' }));
+  expect(screen.getByRole('radio', { name: '仅单聊', checked: true })).toBeTruthy();
+  expect(screen.queryByText(/sensitive detail/)).toBeNull();
+  expect(screen.queryByText('企业微信配置已保存')).toBeNull();
 });

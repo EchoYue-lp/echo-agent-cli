@@ -238,7 +238,65 @@ pub struct ChannelsConfig {
     pub qq: QqChannelConfig,
     pub feishu: FeishuChannelConfig,
     pub weixin: WeixinChannelConfig,
+    pub wecom: WecomChannelConfig,
     pub session: SessionYamlConfig,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WecomAccessMode {
+    All,
+    DirectOnly,
+    Allowlist,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WecomChannelConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<WecomAccessMode>,
+    pub enabled: bool,
+    pub bot_id: String,
+    pub secret: String,
+    pub generation: String,
+    pub direct: bool,
+    pub users: Vec<String>,
+    pub groups: Vec<String>,
+    pub notifications: std::collections::HashMap<String, WecomDestination>,
+    pub background: Option<WecomDestination>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WecomDestination {
+    pub bot_id: String,
+    pub generation: String,
+    pub peer: String,
+    pub group: bool,
+    pub workspace_id: String,
+}
+
+impl WecomChannelConfig {
+    pub fn access_mode(&self) -> WecomAccessMode {
+        // 旧扫码配置只保存了关闭的单聊开关和两份空名单。显式名单即使被清空也保持关闭。
+        self.access.unwrap_or_else(|| {
+            if self.users.is_empty() && self.groups.is_empty() && !self.direct {
+                WecomAccessMode::All
+            } else {
+                WecomAccessMode::Allowlist
+            }
+        })
+    }
+}
+
+impl std::fmt::Debug for WecomChannelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WecomChannelConfig")
+            .field("enabled", &self.enabled)
+            .field("bot_id", &self.bot_id)
+            .field("secret", &"[redacted]")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Echo's local account policy. Protocol types stay optional with `channels`,

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { channelApi, weixinQrApi } from '../../api/endpoints';
+import { WecomCard } from './WecomCard';
 import { WeixinQrCard } from './WeixinQrCard';
 import type {
   ManagedChannelId,
@@ -11,10 +12,7 @@ import type {
 function secretUpdate(value: string, clear: boolean): ChannelSecretUpdate {
   return clear ? { action: 'clear' } : value ? { action: 'set', value } : { action: 'preserve' };
 }
-function initialDraft(
-  config: ManagedChannelsConfiguration,
-  channel: Exclude<ManagedChannelId, 'weixin'>
-) {
+function initialDraft(config: ManagedChannelsConfiguration, channel: 'qqbot' | 'feishu') {
   const current = channel === 'qqbot' ? config.qq : config.feishu;
   return {
     revision: config.revision,
@@ -35,6 +33,7 @@ function connectionLabel(status: ManagedChannelStatus | undefined): string {
     if (evidence === 'feishu_websocket_handshake') return '飞书 WebSocket 握手已确认';
     if (evidence === 'qq_session_ready' || evidence === 'qq_session_resumed')
       return 'QQ 会话就绪已确认';
+    if (evidence === 'wecom_subscribed') return '企业微信长连接已认证';
     if (evidence === 'weixin_authenticated_poll') return '微信鉴权轮询已确认';
     return '未知（尚无就绪证据）';
   }
@@ -53,7 +52,7 @@ function ChannelCard({
   onControl,
   onRefresh,
 }: {
-  channel: Exclude<ManagedChannelId, 'weixin'>;
+  channel: 'qqbot' | 'feishu';
   configuration: ManagedChannelsConfiguration;
   status: ManagedChannelStatus | undefined;
   onControl: (
@@ -403,11 +402,14 @@ export function ChannelsPanel() {
     if (mounted.current && generation === request.current) publish(value.channels);
     await refresh();
   };
+  const wecomStatus = statuses.find((status) => status.id === 'wecom');
   const weixinStatus = statuses.find((status) => status.id === 'weixin');
   return (
     <div className="space-y-4 p-4" style={{ color: 'var(--text-primary)' }}>
       <h2 className="text-base font-semibold">IM 渠道</h2>
-      <p className="text-xs">管理 QQ Bot、飞书与个人微信。授权、连接事实和消息投递分别呈现。</p>
+      <p className="text-xs">
+        管理 QQ Bot、飞书、个人微信和企业微信。连接状态与消息投递结果分别显示。
+      </p>
       {error && <p role="alert">{error}</p>}
       {!configuration ? (
         <p>正在读取配置</p>
@@ -468,6 +470,15 @@ export function ChannelsPanel() {
             onControl={control}
             onRefresh={refresh}
           />
+          {configuration.wecom && (
+            <WecomCard
+              configuration={configuration}
+              status={wecomStatus}
+              connectionLabel={connectionLabel(wecomStatus)}
+              onConfiguration={setConfiguration}
+              onRefresh={refresh}
+            />
+          )}
           <ChannelCard
             channel="feishu"
             configuration={configuration}

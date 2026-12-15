@@ -3530,13 +3530,68 @@ export const weixinQrApi: WeixinQrApi = {
   forget: (expected_revision) => apiInvoke<void>('forget_weixin_login', { expected_revision }),
 };
 
+export interface WecomQrStatus {
+  challenge_id?: string;
+  configuration_revision: string;
+  phase:
+    | 'idle'
+    | 'generating'
+    | 'waiting_scan'
+    | 'waiting_confirmation'
+    | 'saving'
+    | 'authorized'
+    | 'expired'
+    | 'cancelled'
+    | 'failed'
+    | 'stale';
+  qr_svg?: string;
+  error?: string;
+}
+
+export const wecomQrApi = {
+  begin: (expected_revision: string) =>
+    apiInvoke<WecomQrStatus>('begin_wecom_login', { expected_revision }),
+  status: (challenge_id?: string) =>
+    apiInvoke<WecomQrStatus>('get_wecom_login_status', { challenge_id }),
+  cancel: (challenge_id: string) =>
+    apiInvoke<WecomQrStatus>('cancel_wecom_login', { challenge_id }),
+};
+
+export interface WecomDestination {
+  peer: string;
+  group: boolean;
+  bot_id: string;
+}
+export const wecomNotificationApi = {
+  background: () =>
+    apiInvoke<{ revision: string; wecom: WecomDestination | null }>(
+      'get_wecom_background_notification'
+    ),
+  configure: (
+    expected_revision: string,
+    task: { id: string; definition_id: string } | undefined,
+    peer: string | null,
+    group: boolean
+  ) =>
+    apiInvoke<void>('configure_wecom_notification', {
+      expected_revision,
+      task_id: task?.id,
+      definition_id: task?.definition_id,
+      background: !task,
+      peer,
+      group,
+    }),
+};
 export interface WeixinNotificationConfiguration {
+  wecom?: WecomDestination | null;
+  wecom_available?: boolean;
   enabled: boolean;
   revision: string;
   account_id?: string | null;
 }
 
 export interface WeixinNotificationResult {
+  channel?: 'wecom' | 'weixin';
   configured: boolean;
   run_id: string;
   phase?: string | null;
@@ -3568,12 +3623,22 @@ export const weixinNotificationApi = {
 };
 
 // Existing channel management projects the original application owners.
-export type ManagedChannelId = 'qqbot' | 'feishu' | 'weixin';
+export type ManagedChannelId = 'qqbot' | 'feishu' | 'weixin' | 'wecom';
 export type ChannelSecretUpdate =
   | { action: 'preserve' }
   | { action: 'clear' }
   | { action: 'set'; value: string };
+export type WecomAccessMode = 'all' | 'direct_only' | 'allowlist';
 export interface ManagedChannelsConfiguration {
+  wecom?: {
+    access: WecomAccessMode;
+    enabled: boolean;
+    app_id: string;
+    has_secret: boolean;
+    users: string[];
+    groups: string[];
+    direct: boolean;
+  };
   revision: string;
   weixin?: {
     enabled: boolean;
@@ -3593,6 +3658,7 @@ export interface ManagedChannelsConfiguration {
   session: { timeout_minutes: number };
 }
 export interface ManagedChannelStatus {
+  discovered?: [string, string | null][];
   id: ManagedChannelId;
   registered: boolean;
   configuration_revision: string;
@@ -3615,6 +3681,10 @@ export interface ManagedChannelStatusResponse {
   channels: ManagedChannelStatus[];
 }
 export interface ManagedChannelPatch {
+  access?: WecomAccessMode;
+  users?: string[];
+  groups?: string[];
+  direct?: boolean;
   channel: ManagedChannelId;
   expected_revision: string;
   enabled: boolean;

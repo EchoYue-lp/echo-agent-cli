@@ -390,6 +390,7 @@ fn notification_inventory_isolated_for_two_logical_namespaces_on_one_database() 
             execution_profile: TaskRunExecutionProfile::long_running(),
         };
         let target = WeixinDeliveryTarget {
+            wecom: None,
             account_id: format!("account-{scope}"),
             credential_generation: format!("credentials-{scope}"),
             peer_id: format!("peer-{scope}"),

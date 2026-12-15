@@ -660,7 +660,7 @@ fn application_database(root: &Path) -> anyhow::Result<echo_agent::sqlite::Sqlit
 }
 
 // 与旧冷重开用例共用应用原 owner；只替换模型依赖和临时产品数据根。
-async fn application(
+pub(in crate::channel_runtime::management) async fn application(
     root: &Path,
     llm: Arc<dyn echo_agent::llm::LlmClient>,
 ) -> anyhow::Result<(crate::runtime::ApplicationLifecycleOwner, Arc<AppState>)> {

@@ -1,6 +1,7 @@
 //! 轻量运行与Goal呈现，不拥有图、节点或调度器。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Gauge, X, Play, Edit3, Trash2, AlertTriangle } from 'lucide-react';
+import { WeixinNotificationResult } from '../scheduler/WeixinNotification';
 import { Card } from '../common/Card';
 import { useTaskRuntimeStore, taskRuntimePresentation } from '../../stores/taskRuntimeStore';
 import {
@@ -522,6 +523,11 @@ export function TaskRuntimePanel() {
           {progressWithoutSteps(run.status, store.loadingRun)}
         </p>
       </header>
+      {run.workspace_id === 'global' &&
+        run.conversation_id.startsWith('background:') &&
+        run.status === 'completed' && (
+          <WeixinNotificationResult runId={run.run_id} hideUnconfigured />
+        )}
       {view.error && <p role="alert">{view.error}</p>}
       {view.toolReadError && <p role="alert">原子工具摘要读取失败：{view.toolReadError}</p>}
       {notice && <p role="status">{notice}</p>}

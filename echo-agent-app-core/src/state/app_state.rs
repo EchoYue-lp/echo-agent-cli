@@ -2638,6 +2638,9 @@ impl AppState {
             .and_then(|service| service.with_runtime_context(Arc::new(self.global_chat_runtime())));
         match service_result {
             Ok(service) => {
+                #[cfg(feature = "channels")]
+                let service =
+                    service.with_notifications(self.scheduler.weixin_notifications.clone());
                 let service =
                     Arc::new(service.with_review_integration(self.review_integration.clone()));
                 service.clone().spawn();

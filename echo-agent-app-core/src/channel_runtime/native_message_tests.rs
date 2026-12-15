@@ -1382,7 +1382,7 @@ async fn native_hitl_response_target_and_settled_status_keep_original_foreground
 -> anyhow::Result<()> {
     use crate::hitl::{ChannelHumanLoopProvider, ChannelHumanLoopResolution};
     use echo_agent::human_loop::{HumanLoopProvider, HumanLoopRequest, HumanLoopResponse};
-    for channel in ["weixin", "qqbot", "feishu"] {
+    for channel in ["weixin", "qqbot", "feishu", "wecom"] {
         let hitl = ChannelHumanLoopProvider::new();
         let prompts = hitl.subscribe_prompts();
         let (driver_tx, driver_rx) = tokio::sync::mpsc::channel(4);
@@ -1501,7 +1501,7 @@ async fn native_hitl_response_target_and_settled_status_keep_original_foreground
 #[tokio::test]
 async fn native_runtime_final_notice_without_blocks_is_deduplicated_for_all_im_channels()
 -> anyhow::Result<()> {
-    for channel in ["weixin", "qqbot", "feishu"] {
+    for channel in ["weixin", "qqbot", "feishu", "wecom"] {
         let final_event = agent_event(
             1,
             AgentEvent::FinalAnswer("original-runtime-notice🙂".to_string()),
@@ -1532,7 +1532,7 @@ async fn native_hitl_timeout_and_reused_request_id_keep_original_foreground_owne
     use crate::foreground_turn::{ForegroundTurnControl, ForegroundTurnSurface};
     use crate::hitl::{ChannelHumanLoopProvider, ChannelHumanLoopResolution};
     use echo_agent::human_loop::{HumanLoopProvider, HumanLoopRequest, HumanLoopResponse};
-    for channel in ["weixin", "qqbot", "feishu"] {
+    for channel in ["weixin", "qqbot", "feishu", "wecom"] {
         let foreground = ForegroundTurnControl::default();
         let conversation = format!("native-timeout-{channel}");
         let lease = foreground.begin(

@@ -45,11 +45,21 @@ use super::store::{StoreError, TaskRuntimeStore};
 use super::types::RuntimeEventKind;
 use super::types::TaskRunStatus;
 
+/// 企微无需个人微信的 context token。后台 Run 绑定自身 ID，不伪造定时触发身份。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WecomRoute {
+    pub group: bool,
+    pub background_run: Option<String>,
+}
+
 /// A reference to the exact account/context selected at occurrence admission.
 /// `context_ref` is an opaque serialized provider reference, never a token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WeixinDeliveryTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wecom: Option<WecomRoute>,
     pub account_id: String,
     pub credential_generation: String,
     pub peer_id: String,
@@ -63,7 +73,12 @@ impl WeixinDeliveryTarget {
     pub fn validate_for_occurrence(&self, identity: &OccurrenceIdentity) -> Result<(), StoreError> {
         self.validate()
             .map_err(|error| StoreError::InvalidPlan(error.to_string()))?;
-        if self.workspace_id != identity.workspace_id {
+        if self.workspace_id != identity.workspace_id
+            || self
+                .wecom
+                .as_ref()
+                .is_some_and(|r| r.background_run.is_some())
+        {
             return Err(StoreError::InvalidPlan(
                 "Weixin destination belongs to another occurrence workspace".to_string(),
             ));
@@ -78,13 +93,14 @@ impl DeliveryRoute for WeixinDeliveryTarget {
             &self.account_id,
             &self.credential_generation,
             &self.peer_id,
-            &self.context_ref,
             &self.workspace_id,
             &self.channel_conversation,
             &self.definition_id,
         ]
         .iter()
         .any(|field| field.trim().is_empty())
+            || (self.wecom.is_none() && self.context_ref.trim().is_empty())
+            || (self.wecom.is_some() && !self.context_ref.is_empty())
         {
             return Err(echo_agent::error::ReactError::Other(
                 "Weixin notification destination is incomplete".to_string(),
@@ -164,6 +180,20 @@ impl FrozenWeixinAdmission {
 
     pub(crate) fn validate(&self, run_id: &str) -> Result<(), StoreError> {
         if let Some(target) = self.notification.as_ref() {
+            if let Some(original) = target
+                .wecom
+                .as_ref()
+                .and_then(|r| r.background_run.as_deref())
+            {
+                target.validate().map_err(store_error)?;
+                if original != run_id || self.occurrence.is_some() || target.definition_id != run_id
+                {
+                    return Err(store_error(
+                        "background notification belongs to a different run",
+                    ));
+                }
+                return Ok(());
+            }
             let occurrence = self.occurrence.as_ref().ok_or_else(|| {
                 store_error("frozen notification has no original occurrence identity")
             })?;
@@ -225,6 +255,18 @@ impl SqliteWeixinDeliveryInboxes {
     /// inbox, and the conversation is folded in so a re-bound definition ends up
     /// in its own inbox instead of inheriting another destination's attempts.
     fn target_key(target: &WeixinDeliveryTarget) -> String {
+        if target.wecom.is_some() {
+            let mut hash = Sha256::new();
+            for part in [
+                &target.channel_conversation,
+                &target.credential_generation,
+                &target.definition_id,
+            ] {
+                hash.update(part.len().to_le_bytes());
+                hash.update(part.as_bytes());
+            }
+            return format!("wecom:{:x}", hash.finalize());
+        }
         let bounded = |value: &str| -> String {
             value
                 .chars()
@@ -270,7 +312,12 @@ pub(crate) fn notification_id(
     target: &WeixinDeliveryTarget,
 ) -> Result<String, StoreError> {
     let canonical = serde_json::to_vec(&(1_u8, run_id, target, "completed"))?;
-    Ok(format!("weixin-cron-{:x}", Sha256::digest(canonical)))
+    let prefix = if target.wecom.is_some() {
+        "wecom"
+    } else {
+        "weixin-cron"
+    };
+    Ok(format!("{prefix}-{:x}", Sha256::digest(canonical)))
 }
 
 /// Read-only recovery accounting. Pending entries remain backed by current
@@ -388,22 +435,31 @@ impl TaskRuntimeStore {
                 .run_store(
                     "read frozen Weixin notification recovery state",
                     move |store| {
+                        let Some(target) = store.frozen_weixin_notification(&current_run_id)?
+                        else {
+                            return Ok(None);
+                        };
                         let identity = store.frozen_weixin_occurrence(&current_run_id)?;
                         let status = store.weixin_notification_status(&current_run_id)?;
-                        Ok((identity, status, store.active_workspace_id()))
+                        Ok(Some((
+                            identity,
+                            status,
+                            store.active_workspace_id(),
+                            target.workspace_id,
+                        )))
                     },
                 )
                 .await;
-            let (identity, status, workspace_id) = match current {
-                Ok((Some(identity), status, workspace_id)) => (identity, status, workspace_id),
-                Ok((None, _, _)) => continue,
+            let (identity, status, workspace_id, target_workspace) = match current {
+                Ok(Some(binding)) => binding,
+                Ok(None) => continue,
                 Err(error) => {
                     report.pending.push(format!("{}: {error}", run.run_id));
                     continue;
                 }
             };
             report.scanned = report.scanned.saturating_add(1);
-            if identity.workspace_id != workspace_id || identity.workspace_id != run.workspace_id {
+            if target_workspace != workspace_id || target_workspace != run.workspace_id {
                 report.pending.push(format!(
                     "{}: original notification workspace does not match this physical store",
                     run.run_id
@@ -415,7 +471,8 @@ impl TaskRuntimeStore {
                 continue;
             }
             let admission_run_id = run.run_id.clone();
-            let admission_workspace = identity.workspace_id.clone();
+            let admission_workspace = target_workspace;
+            let original_id = run.run_id.clone();
             let admission_cancel = cancel.child_token();
             let registration = match super::TaskRuntimeOperation::new(self.clone())
                 .run_store("admit original Weixin recovery owner", move |store| {
@@ -451,7 +508,7 @@ impl TaskRuntimeStore {
                 // settlement observes Completed and cannot fail the prompt.
                 Ok::<_, super::store::RunDriverFailure>(
                     original
-                        .deliver_weixin_completion(&identity, original_sender.as_ref())
+                        .deliver_frozen_completion(original_id, identity, original_sender.as_ref())
                         .await
                         .map_err(|error| error.to_string()),
                 )
@@ -585,6 +642,16 @@ impl TaskRuntimeStore {
         identity: &OccurrenceIdentity,
     ) -> Result<Option<DeliveryClaim<WeixinDeliveryTarget, WeixinCompletionPayload>>, StoreError>
     {
+        self.claim_frozen_completion(run_id, Some(identity))
+    }
+
+    #[cfg(any(test, feature = "channels"))]
+    fn claim_frozen_completion(
+        &self,
+        run_id: &str,
+        identity: Option<&OccurrenceIdentity>,
+    ) -> Result<Option<DeliveryClaim<WeixinDeliveryTarget, WeixinCompletionPayload>>, StoreError>
+    {
         let run = self
             .get_run(run_id)?
             .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
@@ -594,7 +661,24 @@ impl TaskRuntimeStore {
         let Some(target) = self.frozen_weixin_notification(run_id)? else {
             return Ok(None);
         };
-        target.validate_for_occurrence(identity)?;
+        match identity {
+            Some(identity) if identity.run_id() == run_id => {
+                target.validate_for_occurrence(identity)?
+            }
+            Some(_) => {
+                return Err(store_error(
+                    "notification belongs to a different occurrence",
+                ));
+            }
+            None if target
+                .wecom
+                .as_ref()
+                .and_then(|r| r.background_run.as_deref())
+                == Some(run_id)
+                && run.conversation_id.starts_with("background:")
+                && target.workspace_id == run.workspace_id => {}
+            None => return Err(store_error("missing original notification identity")),
+        }
         let message_id = notification_id(run_id, &target)?;
         self.with_weixin_inbox(run_id, &target, |inbox| {
             let now = chrono::Utc::now();
@@ -629,7 +713,9 @@ impl TaskRuntimeStore {
             } else {
                 let payload = WeixinCompletionPayload {
                     run_id: run_id.to_string(),
-                    occurrence_id: identity.occurrence_id.clone(),
+                    occurrence_id: identity
+                        .map(|id| id.occurrence_id.clone())
+                        .unwrap_or_else(|| run_id.to_string()),
                     text: self.weixin_completed_output(run_id)?,
                 };
                 // Idempotent per notification identity: a retained record is
@@ -688,7 +774,14 @@ impl TaskRuntimeStore {
             }
             Ok(WeixinSendOutcome::Rejected { code }) => (
                 DeliveryOutcome::Failed,
-                Some(format!("Weixin rejected send: {code}")),
+                Some(format!(
+                    "{} rejected send: {code}",
+                    if claim.route.wecom.is_some() {
+                        "WeCom"
+                    } else {
+                        "Weixin"
+                    }
+                )),
                 None,
             ),
             Ok(WeixinSendOutcome::Unknown { reason, .. }) => {
@@ -729,13 +822,25 @@ impl TaskRuntimeStore {
         identity: &OccurrenceIdentity,
         sender: &dyn WeixinCronDelivery,
     ) -> Result<(), StoreError> {
-        let run_id = identity.run_id();
+        self.deliver_frozen_completion(identity.run_id(), Some(identity.clone()), sender)
+            .await
+    }
+
+    #[cfg(feature = "channels")]
+    pub(crate) async fn deliver_frozen_completion(
+        self: &Arc<Self>,
+        run_id: String,
+        original_identity: Option<OccurrenceIdentity>,
+        sender: &dyn WeixinCronDelivery,
+    ) -> Result<(), StoreError> {
         let claim_run_id = run_id.clone();
-        let original_identity = identity.clone();
         let claim = super::TaskRuntimeOperation::new(self.clone())
             .run_store(
                 "claim original Weixin notification current result",
-                move |store| store.claim_weixin_completion(&claim_run_id, &original_identity),
+                move |store| match original_identity {
+                    Some(id) => store.claim_weixin_completion(&claim_run_id, &id),
+                    None => store.claim_frozen_completion(&claim_run_id, None),
+                },
             )
             .await?;
         let Some(claim) = claim else {
@@ -850,6 +955,7 @@ mod tests {
 
     fn target() -> WeixinDeliveryTarget {
         WeixinDeliveryTarget {
+            wecom: None,
             account_id: "original-account".to_string(),
             credential_generation: "generation-uuid".to_string(),
             peer_id: "original-peer".to_string(),
@@ -858,6 +964,93 @@ mod tests {
             channel_conversation: "original-conversation".to_string(),
             definition_id: "original-definition".to_string(),
         }
+    }
+
+    #[cfg(feature = "channels")]
+    #[test]
+    fn wecom_scheduled_and_background_receipts_survive_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for background in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("client.db");
+            let open = || -> Result<Arc<TaskRuntimeStore>, Box<dyn std::error::Error>> {
+                let db = SqliteDatabase::open_workspace_core(&path, "wecom-test", "test")?;
+                Ok(Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+                    db, "test",
+                )?))
+            };
+            let req = request();
+            let run = if background {
+                "background-run".to_string()
+            } else {
+                req.run_id()
+            };
+            let mut dest = target();
+            dest.wecom = Some(WecomRoute {
+                group: false,
+                background_run: background.then(|| run.clone()),
+            });
+            dest.context_ref.clear();
+            if background {
+                dest.definition_id = run.clone();
+            }
+            let occurrence = (!background).then_some(&req.identity);
+            {
+                let store = open()?;
+                store.create_run_with_profile_and_notification_result(
+                    &run,
+                    "test",
+                    if background {
+                        "background:ipc:test"
+                    } else {
+                        &req.conversation_id
+                    },
+                    "",
+                    DomainProfile::General,
+                    &req.goal,
+                    &req.route,
+                    AttendedMode::Unattended,
+                    TaskRunExecutionProfile::long_running(),
+                    Some(&dest),
+                    occurrence,
+                )?;
+                store.transition_run(&run, TaskRunStatus::Running)?;
+                complete_with_original_output(&store, &run, "企微原始答复")?;
+                let claim = store
+                    .claim_frozen_completion(&run, occurrence)?
+                    .ok_or("missing claim")?;
+                assert!(claim.payload.text.contains("企微原始答复"));
+                if !background {
+                    store.settle_weixin_completion(
+                        &run,
+                        &claim,
+                        Ok(echo_agent::channels::weixin::WeixinSendOutcome::Accepted {
+                            client_id: claim.message_id.clone(),
+                            message_id: None,
+                        }),
+                    )?;
+                }
+            }
+            let store = open()?;
+            assert_eq!(store.frozen_weixin_notification(&run)?, Some(dest));
+            assert!(store.claim_frozen_completion(&run, occurrence)?.is_none());
+            let status = store
+                .weixin_notification_status(&run)?
+                .ok_or("missing status")?;
+            assert_eq!(
+                status.outcome,
+                Some(if background {
+                    DeliveryOutcome::OutcomeUnknown
+                } else {
+                    DeliveryOutcome::Completed
+                })
+            );
+            assert_eq!(
+                store.get_run(&run)?.ok_or("missing run")?.status,
+                TaskRunStatus::Completed
+            );
+        }
+        Ok(())
     }
 
     #[test]

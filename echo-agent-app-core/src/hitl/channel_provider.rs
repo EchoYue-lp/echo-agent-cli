@@ -140,6 +140,9 @@ impl echo_agent::channels::OutboundSendObserver for ChannelPromptGuard {
             _ => Ok(false),
         }
     }
+    async fn before_network(&self) -> echo_agent::error::Result<bool> {
+        self.started().await
+    }
     async fn finished(
         &self,
         _outcome: echo_agent::channels::OutboundSendOutcome,

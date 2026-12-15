@@ -1488,6 +1488,7 @@ mod tests {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(Some(
                     crate::tasks::task_runtime::weixin_delivery::WeixinDeliveryTarget {
+                        wecom: None,
                         account_id: "frozen-account".to_string(),
                         credential_generation: "original-generation".to_string(),
                         peer_id: "frozen-peer".to_string(),
@@ -1705,6 +1706,7 @@ mod tests {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(Some(
                     crate::tasks::task_runtime::weixin_delivery::WeixinDeliveryTarget {
+                        wecom: None,
                         account_id: "original-account".to_string(),
                         credential_generation: "original-generation".to_string(),
                         peer_id: "original-peer".to_string(),
@@ -2295,6 +2297,7 @@ mod tests {
                     self.freeze_calls.fetch_add(1, Ordering::SeqCst);
                     Ok(Some(
                         crate::tasks::task_runtime::weixin_delivery::WeixinDeliveryTarget {
+                            wecom: None,
                             account_id: "original-account".into(),
                             credential_generation: "original-generation".into(),
                             peer_id: "original-peer".into(),
@@ -2569,6 +2572,7 @@ mod tests {
             peer: &str,
         ) -> WeixinDeliveryTarget {
             WeixinDeliveryTarget {
+                wecom: None,
                 definition_id: definition.into(),
                 account_id: account.into(),
                 credential_generation: generation.into(),

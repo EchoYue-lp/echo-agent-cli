@@ -369,6 +369,9 @@ impl std::fmt::Debug for SendReceipt {
 
 #[async_trait::async_trait]
 impl OutboundSendObserver for SendReceipt {
+    fn is_control(&self) -> bool {
+        self.inner.as_ref().is_some_and(|inner| inner.is_control())
+    }
     fn delivery_key(&self) -> Option<&str> {
         Some(&self.id)
     }

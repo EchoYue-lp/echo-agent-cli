@@ -2521,7 +2521,21 @@ impl TaskRuntimeStore {
                 return Ok((existing, false));
             }
 
-            if notification.is_some() {
+            if let Some(original_run) = notification
+                .and_then(|target| target.wecom.as_ref())
+                .and_then(|route| route.background_run.as_deref())
+            {
+                if original_run != run_id || occurrence.is_some()
+                    || !conversation_id.starts_with("background:")
+                    || !notification.is_some_and(|target| {
+                        target.workspace_id == workspace_id && target.definition_id == run_id
+                    })
+                {
+                    return Err(StoreError::InvalidPlan(
+                        "企业微信后台通知与原任务、工作区或会话不匹配".into(),
+                    ));
+                }
+            } else if notification.is_some() {
                 let identity = occurrence.ok_or_else(|| {
                     StoreError::InvalidPlan(
                         "Weixin notification admission requires its original occurrence identity"
