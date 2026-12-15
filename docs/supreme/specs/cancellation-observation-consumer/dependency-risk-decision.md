@@ -1,5 +1,11 @@
 # Current CLI dependency risk decision
 
+## 2026-12-15 依赖与应用绑定
+
+本次锁为 `ba64e0c1f2df417a39c3f427232d5d48d2080be571dbeb08463b3596f9e88f4b`（800 包），应用 Rust 构建输入摘要为 `9d6414bc6bed79c6a124fc03abf73dc97eb5fcb5c967bd6ca176cfc2df67d382`。用户仅接受该组合中 glib 0.18.5 的 unsound 及 proc-macro-error 1.0.4、zbus_names 4.3.4、zvariant 5.13.1、zvariant_derive 5.14.0 和 chrono 0.4.41 的停止维护告警。完整来源、校验和及公告 ID 见 `.cargo/accepted-dependency-risks.json`。
+
+原五项风险仍在，新增 chrono 的上游维护风险。实际锁及原始来源投影的正式扫描均返回 1，未发现漏洞，恰为以上六项告警。逐项核对均通过。此前网络失败未作为扫描成功。门禁继续拒绝新告警、漏洞、撤回版本、未确认的扫描结果和输入变化。任何后继锁和应用源码须重新评估。
+
 ## 2026-11-10 提示词与夹具后继 bb038 的 CLI 精确绑定
 
 用户对本次列明最终源码、原锁和五项风险的问题直接回答：“同意，仅此次 bb038fb1 最终绑定（推荐）”。原问题与回答保存在主根 `.echo-semantic/local/eclip-system-prompt-merge-20261110-r01/fixture-repair-r03/authorization.json`，SHA256 `d44624f59b007839790ea11275018bf273b1163042993f0ec5c114ce11d6f2b3`。此前8c批准保留原切点，未冒作本后继授权或正式采用。

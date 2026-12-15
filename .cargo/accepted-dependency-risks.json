@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "decision": "docs/supreme/specs/cancellation-observation-consumer/dependency-risk-decision.md",
-  "lock_sha256": "863741e7fdcc7253982d8aa0a99a3f0c683ba57367811acc9157449f8fea1c85",
-  "consumer_inputs_sha256": "ac2a2c6da75e315ab6a46eb4a917fdfbf88d754667099d8dcba8a8b28b187ad1",
+  "lock_sha256": "ba64e0c1f2df417a39c3f427232d5d48d2080be571dbeb08463b3596f9e88f4b",
+  "consumer_inputs_sha256": "9d6414bc6bed79c6a124fc03abf73dc97eb5fcb5c967bd6ca176cfc2df67d382",
   "accepted": [
     {
       "name": "glib",
@@ -42,6 +42,14 @@
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "checksum": "d496a145685283b67e232bd9e47377f6b60ad9d51e3601b23867f77c42477f96",
       "advisory": "RUSTSEC-2026-0372",
+      "kind": "unmaintained"
+    },
+    {
+      "name": "chrono",
+      "version": "0.4.41",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "c469d952047f47f91b68d1cba3f10d63c11d73e4636f24f08daf0278abf01c4d",
+      "advisory": "RUSTSEC-2026-0543",
       "kind": "unmaintained"
     }
   ]
