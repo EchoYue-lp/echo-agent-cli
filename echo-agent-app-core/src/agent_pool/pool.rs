@@ -917,9 +917,9 @@ impl AgentPool {
             })?;
         let conversation_transaction =
             echo_agent::memory::SqliteConversationTransaction::for_store(conversations.as_ref())
-            .ok_or_else(|| {
-                anyhow::anyhow!("business pool requires its original SQLite conversations")
-            })?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!("business pool requires its original SQLite conversations")
+                })?;
         anyhow::ensure!(
             database.same_owner(conversation_transaction.database()),
             "business pool owners differ"
@@ -2459,12 +2459,14 @@ impl AgentPool {
             product_data_io: self.shared.product_data_io.clone(),
             execution_scope: self.shared.execution_scope.clone(),
         };
-        let created = infra::create_agent_with_diagnostics_and_event_bus(
+        // Cold handoff opens a workspace while the parent bootstrap is still
+        // polling. Keep the nested agent factory off that caller's stack.
+        let created = Box::pin(infra::create_agent_with_diagnostics_and_event_bus(
             &params,
             &app_config,
             self.shared.subagent_event_bus.clone(),
             self.shared.store.clone(),
-        )
+        ))
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut agent = created.agent;

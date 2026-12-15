@@ -274,8 +274,6 @@ pub(crate) trait TaskRuntimeShadow: Send + Sync {
     ) -> Result<Option<Vec<TaskRun>>, ShadowError> {
         Ok(None)
     }
-
-
 }
 
 impl TaskRuntimeStore {
@@ -3292,31 +3290,29 @@ impl TaskRuntimeStore {
             .continuation
             .as_ref()
             .and_then(|continuation| continuation.last_turn.as_ref());
-        if result.run_id != run_id
-            || result.status != RunTurnStatus::Ended
-            || current_turn.is_none_or(|turn| {
-                turn.turn_id != result.turn_id || turn.status != RunTurnStatus::Ended
-            })
-            || (!state.execution_profile.is_conversation_turn()
-                && result
-                    .final_answer
-                    .as_deref()
-                    .is_none_or(|answer| answer.trim().is_empty()))
-            || state
+        let matches_turn = result.run_id == run_id
+            && result.status == RunTurnStatus::Ended
+            && current_turn.is_some_and(|turn| {
+                turn.turn_id == result.turn_id && turn.status == RunTurnStatus::Ended
+            });
+        let has_answer = state.execution_profile.is_conversation_turn()
+            || result
+                .final_answer
+                .as_deref()
+                .is_some_and(|answer| !answer.trim().is_empty());
+        Ok(matches_turn
+            && has_answer
+            && state
                 .continuation
                 .as_ref()
-                .is_some_and(|continuation| continuation.active_turn.is_some())
-            || !self.active_invocations_settled(run_id)?
-            || !self.active_tool_boundaries(run_id)?.is_empty()
-            || self
+                .is_none_or(|continuation| continuation.active_turn.is_none())
+            && self.active_invocations_settled(run_id)?
+            && self.active_tool_boundaries(run_id)?.is_empty()
+            && !self
                 .list_background_cells(run_id)?
                 .iter()
                 .any(BackgroundCellState::is_active)
-            || !self.list_recovery_blockers(run_id)?.is_empty()
-        {
-            return Ok(false);
-        }
-        Ok(true)
+            && self.list_recovery_blockers(run_id)?.is_empty())
     }
 
     /// Persist and verify a terminal TaskRun status before execution receipts
@@ -4599,10 +4595,12 @@ impl TaskRuntimeStore {
                 recovered = recovered.saturating_add(1);
             }
         }
-        let database = self.sqlite_database()
-            .ok_or_else(|| StoreError::InvalidPlan("Run recovery requires its SQLite owner".into()))?;
+        let database = self.sqlite_database().ok_or_else(|| {
+            StoreError::InvalidPlan("Run recovery requires its SQLite owner".into())
+        })?;
         let terminal_runs = super::business_tables::terminal_runs_with_unsettled_owners(
-            &database, &self.active_workspace_id(),
+            &database,
+            &self.active_workspace_id(),
         )?;
         for run_id in terminal_runs {
             self.with_run_lock(&run_id, || {
