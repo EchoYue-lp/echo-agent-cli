@@ -1918,18 +1918,24 @@ fn im_main_chat_history_has_input_and_confirmed_reply() -> anyhow::Result<()> {
                 )) as Box<dyn MessageHandler>
             },
         );
-        let message = InboundMessage::new("qq", "sender", "chat", ChatType::Direct, PROMPT, "input");
+        let message =
+            InboundMessage::new("qq", "sender", "chat", ChatType::Direct, PROMPT, "input");
         let conversation = super::AppChannelMessageHandler::conversation_id(
-            &message.channel_id, message.conversation_id(), &message.sender_id,
+            &message.channel_id,
+            message.conversation_id(),
+            &message.sender_id,
         );
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(15), sessions.handle(message))
-            .await??;
+        let reply =
+            tokio::time::timeout(std::time::Duration::from_secs(15), sessions.handle(message))
+                .await??;
         assert_eq!(reply.text.trim(), ANSWER);
         // IM 可以在前台仍结算时收到正文。等待原输入泵和服务任务自然收尾，
         // 再用独立分页读验证最终结果，不把第一条出站消息当成回合结束。
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while sessions.has_pending_work()
-                || observer.has_pending_service_work().map_err(anyhow::Error::msg)?
+                || observer
+                    .has_pending_service_work()
+                    .map_err(anyhow::Error::msg)?
             {
                 tokio::task::yield_now().await;
             }

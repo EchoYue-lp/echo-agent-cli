@@ -574,7 +574,8 @@ pub(crate) fn terminal_runs_with_unsettled_owners(
                                WHERE d.run_id = r.run_id AND d.record_kind = 'deletion')
                AND f.status IS NOT 'settled'",
         ).map_err(|error| sql_error("prepare terminal Run recovery query", error))?;
-        statement.query_map([scope_id], |row| row.get(0))
+        statement
+            .query_map([scope_id], |row| row.get(0))
             .and_then(Iterator::collect)
             .map_err(|error| sql_error("read terminal Run recovery candidates", error))
     })
@@ -1272,7 +1273,9 @@ pub(crate) fn commit(
     request: &TaskRuntimeCommitRequest<'_>,
 ) -> Result<TaskRuntimeStoredReceipt, ShadowError> {
     write_transaction(database, |connection| {
-        if request.durable_receipt && let Some(replayed) = receipt_replay(connection, run_id, request)? {
+        if request.durable_receipt
+            && let Some(replayed) = receipt_replay(connection, run_id, request)?
+        {
             return Ok(replayed);
         }
         assert_not_deleted(connection, run_id)?;

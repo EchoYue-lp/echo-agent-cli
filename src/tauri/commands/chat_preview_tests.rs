@@ -2028,7 +2028,9 @@ mod cancelled_preview_recovery {
             );
             verify_foreign_keys(&connection)?;
         }
-        let inspected = echo_agent_app_core::api::application_backup::inspect_application_snapshot(&manifest.restored_database)?;
+        let inspected = echo_agent_app_core::api::application_backup::inspect_application_snapshot(
+            &manifest.restored_database,
+        )?;
         ensure!(
             inspected.database_id == manifest.scope.database_id
                 && inspected.product_data_generation == manifest.scope.workspace_generation
@@ -2041,10 +2043,11 @@ mod cancelled_preview_recovery {
             .context("restore DB root")?;
         let conversations = infra::create_conversation_store_in(restore_root)?;
         let runtime = infra::create_runtime_state_store_in(restore_root)?;
-        let database = echo_agent::memory::SqliteConversationTransaction::for_store(conversations.as_ref())
-            .context("restored real factory store lost SQL owner")?
-            .database()
-            .clone();
+        let database =
+            echo_agent::memory::SqliteConversationTransaction::for_store(conversations.as_ref())
+                .context("restored real factory store lost SQL owner")?
+                .database()
+                .clone();
         let tasks = TaskRuntimeStore::open_for_workspace_sqlite(
             database.clone(),
             &manifest.scope.workspace_id,

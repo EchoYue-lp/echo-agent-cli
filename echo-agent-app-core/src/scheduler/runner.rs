@@ -693,7 +693,8 @@ mod tests {
                 Some(runtime),
             );
             let task = CronTask::new("history", "*/5 * * * *", PROMPT);
-            let conversation = crate::scheduler::cron_conversation_id(&task.id, "cron-scheduled:history");
+            let conversation =
+                crate::scheduler::cron_conversation_id(&task.id, "cron-scheduled:history");
             let occurrence = invocation("cron-scheduled:history", task);
             fire(occurrence.clone()).await?;
             fire(occurrence).await?;

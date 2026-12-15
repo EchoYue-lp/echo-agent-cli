@@ -113,8 +113,13 @@ fn load(
         .optional()
         .map_err(sql_error)?
         .ok_or_else(|| invalid("compact metadata is outside its frozen source"))?;
-    let (message, metadata) =
-        native::read_native_payload::<MetadataMessage>(connection, frozen, id, &message_digest, None)?;
+    let (message, metadata) = native::read_native_payload::<MetadataMessage>(
+        connection,
+        frozen,
+        id,
+        &message_digest,
+        None,
+    )?;
     let mut values = metadata.values;
     if let MessageContent::Parts(parts) = message.message.content
         && !metadata.content_removed

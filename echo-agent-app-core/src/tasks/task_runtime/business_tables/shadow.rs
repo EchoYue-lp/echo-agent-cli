@@ -576,7 +576,6 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         rows::load_artifacts(&self.database, run_id)
     }
 
-
     fn list_run_ids(&self) -> Result<Vec<String>, ShadowError> {
         rows::list_run_ids(&self.database, &self.scope_id)
     }

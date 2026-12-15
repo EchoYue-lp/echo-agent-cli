@@ -3884,7 +3884,7 @@ impl AppChannelMessageHandler {
         &self,
     ) -> Result<crate::state::ScopedChatRuntime, crate::state::ScopedControlError> {
         match &self.bound_control_runtime {
-            Some(runtime) if matches!(self.session_instance.channel_id(),"weixin"|"wecom") => {
+            Some(runtime) if matches!(self.session_instance.channel_id(), "weixin" | "wecom") => {
                 let generation = self.bound_workspace_generation.as_deref().ok_or_else(|| {
                     crate::state::ScopedControlError::Runtime(
                         "original channel workspace generation unavailable".to_string(),
@@ -8883,9 +8883,13 @@ async fn aggregate_by_sentence_with_repository<'a>(
                         "IM projection cancelled before body selection".into(),
                     ));
                 }
-                origin.ensure_current_for_delivery().await
+                origin
+                    .ensure_current_for_delivery()
+                    .await
                     .map_err(echo_agent::error::ReactError::Other)?;
-                return body.finish(self.phase).map_err(echo_agent::error::ReactError::Other);
+                return body
+                    .finish(self.phase)
+                    .map_err(echo_agent::error::ReactError::Other);
             }
             match (self.selected, origin) {
                 (Some(selected), Some(origin)) => origin
@@ -8905,7 +8909,11 @@ async fn aggregate_by_sentence_with_repository<'a>(
         key: &str,
     ) -> Option<PendingBody> {
         let body = pending.remove(key)?;
-        if let Some(bytes) = body.body.as_ref().map(crate::chat_event_log::ChannelBody::buffered_bytes) {
+        if let Some(bytes) = body
+            .body
+            .as_ref()
+            .map(crate::chat_event_log::ChannelBody::buffered_bytes)
+        {
             *buffered_bytes -= bytes;
         }
         Some(body)
@@ -8915,7 +8923,10 @@ async fn aggregate_by_sentence_with_repository<'a>(
         buffered_bytes: &mut usize,
         buffer_prefix: &mut bool,
     ) -> Vec<(String, PendingBody)> {
-        if pending.values().any(|body| body.phase == AssistantPhase::Unknown) {
+        if pending
+            .values()
+            .any(|body| body.phase == AssistantPhase::Unknown)
+        {
             *buffer_prefix = false;
         }
         *buffered_bytes = 0;

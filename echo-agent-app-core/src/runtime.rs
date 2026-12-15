@@ -1624,7 +1624,9 @@ impl AgentRuntime {
         //       otherwise `save_runtime_checkpoint` silently no-ops). ──
         let state_store = match params.state_store.clone() {
             Some(store) => Some(store),
-            None => Some(crate::state::sqlite::runtime_state_store(review_database.clone())?),
+            None => Some(crate::state::sqlite::runtime_state_store(
+                review_database.clone(),
+            )?),
         };
         params.state_store = state_store.clone();
 

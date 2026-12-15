@@ -16,9 +16,7 @@ use echo_agent::{
         TranscriptProjectionMessage, delete_persisted_conversation_managed,
     },
 };
-use echo_agent_app_core::api::state::{
-    CheckpointOutcome, CheckpointWrite, TranscriptStore,
-};
+use echo_agent_app_core::api::state::{CheckpointOutcome, CheckpointWrite, TranscriptStore};
 
 fn checkpoint_write(
     epoch: i64,
@@ -42,8 +40,7 @@ async fn transcript_checkpoint_recovers_ordered_window_and_fences_deleted_epoch(
     use CheckpointOutcome::*;
 
     let root = tempfile::tempdir()?;
-    let store =
-        TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
+    let store = TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
     store.create_conversation("chat", 1)?;
     let prompt = Message::user("用户消息".into());
     store.append("chat", 1, "first", prompt.clone())?;
@@ -108,8 +105,7 @@ async fn transcript_checkpoint_rolls_back_staged_work_and_rejects_foreign_owner(
     use CheckpointOutcome::*;
 
     let root = tempfile::tempdir()?;
-    let store =
-        TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
+    let store = TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
     let foreign =
         TranscriptStore::open(&root.path().join("foreign.sqlite"), "product", "workspace")?;
     store.create_conversation("chat", 1)?;
@@ -224,8 +220,7 @@ fn joint_request() -> Result<RuntimeCheckpointCasRequest> {
 #[tokio::test]
 async fn managed_runtime_joint_commit_rolls_back_and_retires_generation() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let store =
-        TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
+    let store = TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
     let runtime = store.runtime_store()?;
     store
         .ensure_projection_epoch(EnsureConversationProjectionRequest {

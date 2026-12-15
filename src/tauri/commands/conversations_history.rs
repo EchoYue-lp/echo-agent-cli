@@ -992,8 +992,8 @@ async fn render_dialogue_page(
             continue;
         }
         let selector = selectors.remove(&key);
-        let progress_detail_available = matches!(info.execution_coordinates, StoreHistoryField::Absent)
-            && selector.is_some();
+        let progress_detail_available =
+            matches!(info.execution_coordinates, StoreHistoryField::Absent) && selector.is_some();
         let approval = if let Some(selector) = selector {
             chat::approve_dialogue_message(&log, store.as_ref(), context, &scope, selector, cancel)
                 .await

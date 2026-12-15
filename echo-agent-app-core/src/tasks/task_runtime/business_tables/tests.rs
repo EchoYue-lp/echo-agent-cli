@@ -217,7 +217,11 @@ fn plain_continuation_config_restores_without_an_operation_receipt() -> Result<(
         serde_json::json!({"enabled": true, "token_budget": 1200}),
         event_time(),
     );
-    let receipt = run.apply(TaskRuntimeCommand::new("config", "append_events", vec![event])?)?;
+    let receipt = run.apply(TaskRuntimeCommand::new(
+        "config",
+        "append_events",
+        vec![event],
+    )?)?;
     assert_eq!(receipt.resulting_revision, 2);
     database.read_blocking(None, |connection| {
         super::store::validate_restore_run(

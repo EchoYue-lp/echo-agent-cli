@@ -23,8 +23,7 @@ use echo_agent_app_core::api::{
 #[tokio::test]
 async fn chat_terminal_commit_confirms_only_the_original_candidate() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let store =
-        TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
+    let store = TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
     store.create_conversation("chat", 1)?;
     let log = ChatEventLog::from_database(store.database().clone())?;
     let status = ExecutionStatus {

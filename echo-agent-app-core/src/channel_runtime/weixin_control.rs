@@ -429,14 +429,14 @@ impl AppChannelMessageHandler {
                 && !origin.uses_compact_im_output()?
             {
                 return capture
-                .log
-                .channel_reader_after(
-                    &capture.workspace,
-                    Some(&capture.conversation),
-                    &capture.root,
-                    after,
-                )?
-                .origin();
+                    .log
+                    .channel_reader_after(
+                        &capture.workspace,
+                        Some(&capture.conversation),
+                        &capture.root,
+                        after,
+                    )?
+                    .origin();
             }
             Ok(origin)
         })

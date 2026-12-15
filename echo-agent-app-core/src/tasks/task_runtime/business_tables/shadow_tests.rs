@@ -270,8 +270,7 @@ fn indexed_header_queries_do_not_hydrate_unselected_run_state() -> Result<()> {
 }
 
 #[test]
-fn legacy_goal_events_do_not_create_current_proof_or_complete_the_run()
--> Result<()> {
+fn legacy_goal_events_do_not_create_current_proof_or_complete_the_run() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let database = open_database(directory.path())?;
     super::ensure_task_runtime_schema(&database)?;

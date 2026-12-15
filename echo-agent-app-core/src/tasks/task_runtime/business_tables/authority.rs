@@ -199,17 +199,21 @@ impl SqliteRunAuthority {
                 self.run_id, deletion.operation_id
             )));
         }
-        let durable_receipt = !(matches!(command.operation_kind.as_str(), "append_event" | "append_events")
-            && matches!(command.events.as_slice(), [event] if event.is_plain_run_update()));
+        let durable_receipt = !(matches!(
+            command.operation_kind.as_str(),
+            "append_event" | "append_events"
+        ) && matches!(command.events.as_slice(), [event] if event.is_plain_run_update()));
         // 有重试合同的事务先读原回执，避免响应丢失后重做创建或效果发布。
-        if durable_receipt && let Some(receipt) = rows::find_original_receipt(
-            &self.database,
-            &self.scope_id,
-            &self.run_id,
-            &command.operation_id,
-            &command.operation_kind,
-            &command.request_digest.as_bytes(),
-        )? {
+        if durable_receipt
+            && let Some(receipt) = rows::find_original_receipt(
+                &self.database,
+                &self.scope_id,
+                &self.run_id,
+                &command.operation_id,
+                &command.operation_kind,
+                &command.request_digest.as_bytes(),
+            )?
+        {
             if receipt.resulting_revision > guard.revision {
                 *guard = rows::load_current(&self.database, &self.run_id, &self.scope_id)?
                     .ok_or_else(|| {

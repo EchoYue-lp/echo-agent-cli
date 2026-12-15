@@ -132,7 +132,8 @@ fn compact_source<'a>(
             *after = next;
             yield ChannelRenderEvent::CompactOutput(next, output);
         }
-    }.boxed()
+    }
+    .boxed()
 }
 
 pub(super) fn compact_terminal_source(
@@ -150,7 +151,8 @@ pub(super) fn compact_terminal_source(
         while let Some(event) = selected.next().await {
             yield event?;
         }
-    }.boxed()
+    }
+    .boxed()
 }
 
 pub(super) fn recovered_source(
@@ -257,7 +259,8 @@ impl ChatSink for ChannelJournalSink {
         // Private reasoning/tool/usage facts are already durable. Only a
         // public qualification advances this projection's wakeup boundary.
         if public_event(&envelope.payload)
-            || (self.compact && matches!(&envelope.payload, ChatDriverEvent::TurnStatus { status }
+            || (self.compact
+                && matches!(&envelope.payload, ChatDriverEvent::TurnStatus { status }
                 if crate::chat_event_log::turn_status_is_terminal(status)))
         {
             self.head

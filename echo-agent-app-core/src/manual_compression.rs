@@ -216,7 +216,9 @@ impl AppState {
         let stores = match attached {
             (Some(conversations), Some(runtime_state)) => {
                 if let Some(participant) =
-                    echo_agent::memory::SqliteConversationTransaction::for_store(conversations.as_ref())
+                    echo_agent::memory::SqliteConversationTransaction::for_store(
+                        conversations.as_ref(),
+                    )
                     && participant.database().workspace_id() != Some(workspace_id)
                 {
                     return Err(ManualCompressionError::Compression(

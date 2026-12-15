@@ -2083,8 +2083,7 @@ pub async fn list_conversations(
             "会话列表页大小必须在 1 到 100 之间".into(),
         ));
     }
-    i64::try_from(offset)
-        .map_err(|_| IpcError::Validation("会话列表页位置越界".into()))?;
+    i64::try_from(offset).map_err(|_| IpcError::Validation("会话列表页位置越界".into()))?;
     let probe_limit = limit
         .checked_add(1)
         .ok_or_else(|| IpcError::Validation("会话列表页位置越界".into()))?;

@@ -38,8 +38,8 @@ pub(crate) use native_display::persisted_final_answer;
 pub use native_display::{
     NativeDisplayApprovedPart, NativeDisplayApprovedToolCall, NativeDisplayImportReceipt,
     NativeDisplayPageApproval, NativeDisplayToolCallApproval, NativeDisplayToolSourceKind,
-    approve_dialogue_message, approve_native_history_display_page, approve_native_history_tool_call_page,
-    build_native_display_import_receipt,
+    approve_dialogue_message, approve_native_history_display_page,
+    approve_native_history_tool_call_page, build_native_display_import_receipt,
 };
 mod native_manifest;
 pub use native_manifest::{

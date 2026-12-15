@@ -143,20 +143,24 @@ fn insert_members(
             .execute(params![conversation, &epoch[..], delivery, id])
             .map_err(error)?;
         if compact {
-            let changed = connection.execute(
-                "UPDATE echo_agent_message SET internal_display = 1
+            let changed = connection
+                .execute(
+                    "UPDATE echo_agent_message SET internal_display = 1
                  WHERE conversation_id = ?1 AND epoch = ?2 AND id = ?3 AND internal_display = 0",
-                params![conversation, message_epoch, id],
-            ).map_err(error)?;
+                    params![conversation, message_epoch, id],
+                )
+                .map_err(error)?;
             visibility_changed |= changed != 0;
         }
     }
     if visibility_changed {
-        connection.execute(
-            "UPDATE echo_agent_conversation SET history_generation = lower(hex(randomblob(16)))
+        connection
+            .execute(
+                "UPDATE echo_agent_conversation SET history_generation = lower(hex(randomblob(16)))
              WHERE conversation_id = ?1 AND epoch = ?2",
-            params![conversation, message_epoch],
-        ).map_err(error)?;
+                params![conversation, message_epoch],
+            )
+            .map_err(error)?;
     }
     Ok(())
 }
@@ -168,8 +172,9 @@ impl ConversationArchiveStore {
 
     /// Standalone global catalog. Workspace adapters use `from_database`.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
-        let database = crate::state::sqlite::open_workspace_database(&path.into(), "global", "global")
-            .map_err(|e| e.to_string())?;
+        let database =
+            crate::state::sqlite::open_workspace_database(&path.into(), "global", "global")
+                .map_err(|e| e.to_string())?;
         Self::from_database(database)
     }
 
@@ -376,7 +381,9 @@ impl ConversationArchiveStore {
         }
         let conversation = conversation.to_string();
         let delivery = delivery.to_string();
-        let compact = self.database.uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT);
+        let compact = self
+            .database
+            .uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT);
         self.write(move |connection| {
             let epoch=head(connection,&conversation)?.and_then(|h|h.epoch).ok_or_else(||error("internal turn has no durable intent"))?;
             let encoded=encode_sequence(epoch);
@@ -545,7 +552,9 @@ impl ConversationArchiveStore {
         self.scope(workspace)?;
         let conversation = conversation.to_string();
         let messages = messages.to_vec();
-        let compact = self.database.uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT);
+        let compact = self
+            .database
+            .uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT);
         self.write(move |connection| {
             let current=head(connection,&conversation)?.ok_or_else(||error("visibility transfer has no target intent"))?;
             let reference=current.transfer.ok_or_else(||error("visibility transfer was already settled"))?;

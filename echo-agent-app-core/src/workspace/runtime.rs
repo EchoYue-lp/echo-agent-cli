@@ -267,8 +267,10 @@ impl WorkspaceRuntimeResources {
                 let trace_store: Arc<dyn echo_agent::trace::RunStore> = Arc::new(
                     echo_agent::trace::SqliteRunStore::for_database(database.clone())?,
                 );
-                let conversation_store = crate::state::sqlite::conversation_store(database.clone())?;
-                let runtime_state_store = crate::state::sqlite::runtime_state_store(database.clone())?;
+                let conversation_store =
+                    crate::state::sqlite::conversation_store(database.clone())?;
+                let runtime_state_store =
+                    crate::state::sqlite::runtime_state_store(database.clone())?;
                 // Long-term memory KV is a business table on the same owner, not
                 // a JSON/file store: memory writes join the workspace database.
                 let memory_scope = crate::state::business_schema::business_scope_id(&database);

@@ -796,12 +796,16 @@ pub async fn approve_dialogue_message(
     }
     if matches!(selector.import, NativeProvenanceField::Missing)
         && matches!(selector.presentation_import, NativeProvenanceField::Missing)
-        && selector.tool_calls.as_ref().is_some_and(|calls| calls.count != "0")
+        && selector
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| calls.count != "0")
         && field(&selector.provider_response_coordinates)
             .and_then(|value| value.request_id.as_deref())
             .is_some_and(|id| !id.trim().is_empty())
     {
-        let approval = approve_native_history_display_page(log, store, context, &header, cancel).await?;
+        let approval =
+            approve_native_history_display_page(log, store, context, &header, cancel).await?;
         if let Some(source) = &approval.turn_source {
             if source.workspace_id != scope.workspace_id
                 || source.conversation_id != scope.store_snapshot.conversation_id
