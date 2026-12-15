@@ -755,7 +755,8 @@ it('个人微信在同一卡片展示已连接账号，折叠管理项，断开�
   fireEvent.click(manage);
   expect(manage.closest('details')?.open).toBe(true);
   expect(personal.getByRole('button', { name: '重新扫码' })).toBeTruthy();
-  expect(personal.getByRole('button', { name: '清除本机微信授权' })).toBeTruthy();
+  // 清除授权须等二维码状态接口确认本机凭据，账号和连接状态可能先返回。
+  expect(await personal.findByRole('button', { name: '清除本机微信授权' })).toBeTruthy();
   expect(api.control).not.toHaveBeenCalled();
   fireEvent.click(personal.getByRole('button', { name: '断开微信' }));
   await personal.findByText('未连接');

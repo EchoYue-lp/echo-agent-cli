@@ -14,7 +14,7 @@ concurrency:
 
 # The task branch must pass the exhaustive local Rust, GUI, and frontend gates
 # before merge. CI keeps a bounded Linux build/test signal and an independent
-# Node LTS frontend run that compiles the checked-in TypeScript contracts.
+# Node LTS frontend run that replays responses from the current Rust build.
 jobs:
   # Lint and tests compile different feature sets. Give each its own bounded
   # runner budget so cold lint/check work cannot consume the test deadline.
@@ -130,19 +130,42 @@ jobs:
 
   frontend:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v6
+        with:
+          path: echo-agent-cli
+      - uses: actions/checkout@v6
+        with:
+          repository: EchoYue-lp/echo-agent
+          ref: main
+          path: echo-agent
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            libayatana-appindicator3-dev librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       - uses: actions/setup-node@v6
         with:
           node-version: lts/*
           cache: npm
-          cache-dependency-path: web-frontend/package-lock.json
+          cache-dependency-path: echo-agent-cli/web-frontend/package-lock.json
       - name: Install frontend dependencies
-        working-directory: web-frontend
+        working-directory: echo-agent-cli/web-frontend
         run: npm ci
+      - name: Capture current Rust responses for the frontend
+        working-directory: echo-agent-cli
+        run: |
+          captures=$(python -B scripts/capture-current-wire.py)
+          cat "$captures" >> "$GITHUB_ENV"
       - name: Verify frontend
-        working-directory: web-frontend
+        working-directory: echo-agent-cli/web-frontend
         run: |
           npx prettier --check "src/**/*.{ts,tsx}"
           npm test
