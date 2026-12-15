@@ -907,6 +907,7 @@ mod tests {
             reason: Some("原始原因🧪".repeat(1000)),
         };
         let provider = ProviderResponseMetadata {
+            replay: Default::default(),
             protocol: echo_agent::llm::LlmApiProtocol::Responses,
             provider: "test".into(),
             request_id: Some("request".into()),

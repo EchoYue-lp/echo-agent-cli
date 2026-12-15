@@ -54,6 +54,7 @@ async fn dialogue_groups_tool_progress_without_opening_blocks_and_keeps_original
         },
     }]);
     row.provider_response = Some(ProviderResponseMetadata {
+        replay: Default::default(),
         provider: "local".into(),
         protocol: LlmApiProtocol::Responses,
         request_id: Some("req".into()),
