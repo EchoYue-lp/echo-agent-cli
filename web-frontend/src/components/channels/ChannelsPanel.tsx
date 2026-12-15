@@ -419,50 +419,14 @@ export function ChannelsPanel() {
             api={weixinQrApi}
             expectedRevision={configuration.revision}
             onChanged={refreshWeixinAuthorization}
+            account={configuration.weixin}
+            connection={weixinStatus}
+            connectionLabel={connectionLabel(weixinStatus)}
+            onControl={async (action) => {
+              if (weixinStatus)
+                await control('weixin', configuration.revision, weixinStatus, action);
+            }}
           />
-          <section
-            aria-label="微信连接状态"
-            className="space-y-2 rounded-lg border p-3"
-            style={{ borderColor: 'var(--border-color)' }}
-          >
-            <p className="text-xs">微信连接：{connectionLabel(weixinStatus)}</p>
-            {weixinStatus?.transport.error && (
-              <p role="alert" className="text-xs">
-                {weixinStatus.transport.error}
-              </p>
-            )}
-            {weixinStatus?.completed_cleanup_failures.map((failure, index) => (
-              <p key={`${index}:${failure}`} role="status" className="text-xs">
-                上次清理已结算，保留失败记录：{failure}
-              </p>
-            ))}
-            {weixinStatus?.transport.observed_at && (
-              <p className="text-xs">
-                观察于 {new Date(weixinStatus.transport.observed_at).toLocaleString()}
-              </p>
-            )}
-            {(['start', 'stop', 'reconnect'] as const).map((action) => {
-              const instance = weixinStatus;
-              return (
-                <button
-                  key={action}
-                  type="button"
-                  className="mr-2 rounded border px-2 py-1 text-xs"
-                  disabled={
-                    !instance || (!configuration.weixin?.has_credential && action !== 'stop')
-                  }
-                  onClick={() => {
-                    if (instance)
-                      void control('weixin', configuration.revision, instance, action).catch(() =>
-                        setError('微信连接操作失败，请刷新后重试。')
-                      );
-                  }}
-                >
-                  {action === 'start' ? '连接微信' : action === 'stop' ? '断开微信' : '重新连接'}
-                </button>
-              );
-            })}
-          </section>
           <ChannelCard
             channel="qqbot"
             configuration={configuration}

@@ -712,3 +712,97 @@ it('keeps a saved direct-only setting after a failed reconnect and does not clai
   expect(screen.queryByText(/sensitive detail/)).toBeNull();
   expect(screen.queryByText('企业微信配置已保存')).toBeNull();
 });
+
+it('个人微信在同一卡片展示已连接账号，折叠管理项，断开后保留凭据并允许重新连接', async () => {
+  const account = { enabled: true, has_credential: true, account_id: 'test-personal' };
+  const ready = {
+    ...instance,
+    id: 'weixin',
+    applied_configuration_revision: 'desired-new',
+    transport: { ...instance.transport, phase: 'ready', evidence: 'weixin_authenticated_poll' },
+  };
+  const stopped = {
+    ...ready,
+    mutation_epoch: '10',
+    handler_attached: false,
+    shutdown_settled: true,
+    transport: { ...instance.transport, phase: 'stopped' },
+  };
+  api.configuration.mockResolvedValue({ ...configuration, weixin: account });
+  qrApi.status.mockResolvedValue({
+    ...account,
+    phase: 'idle',
+    configuration_revision: 'desired-new',
+  });
+  api.status
+    .mockResolvedValueOnce({ channels: [ready] })
+    .mockResolvedValue({ channels: [stopped] });
+  api.control
+    .mockResolvedValueOnce({ channels: [stopped] })
+    .mockResolvedValueOnce({ channels: [ready] });
+  render(<ChannelsPanel />);
+  const card = await screen.findByRole('region', { name: '个人微信' });
+  const personal = within(card);
+  expect(screen.getByRole('region', { name: '微信连接状态' }).closest('section')).toBe(card);
+  expect(personal.getByText('已连接')).toBeTruthy();
+  expect(personal.getByText('账号：test-personal')).toBeTruthy();
+  expect(personal.queryByText('尚未开始扫码')).toBeNull();
+  expect(personal.queryByText(/用手机微信扫码即可连接/)).toBeNull();
+  expect(personal.queryByRole('button', { name: '获取微信二维码' })).toBeNull();
+  expect(personal.queryByRole('button', { name: '连接微信' })).toBeNull();
+  const manage = personal.getByText('账号与连接管理');
+  expect(manage.closest('details')?.open).toBe(false);
+  fireEvent.click(manage);
+  expect(manage.closest('details')?.open).toBe(true);
+  expect(personal.getByRole('button', { name: '重新扫码' })).toBeTruthy();
+  expect(personal.getByRole('button', { name: '清除本机微信授权' })).toBeTruthy();
+  expect(api.control).not.toHaveBeenCalled();
+  fireEvent.click(personal.getByRole('button', { name: '断开微信' }));
+  await personal.findByText('未连接');
+  expect(api.control).toHaveBeenCalledWith('weixin', 'desired-new', ready, 'stop');
+  expect(qrApi.forget).not.toHaveBeenCalled();
+  expect(personal.getByText('账号：test-personal')).toBeTruthy();
+  api.status.mockResolvedValue({ channels: [ready] });
+  fireEvent.click(personal.getByRole('button', { name: '连接微信' }));
+  await waitFor(() =>
+    expect(api.control).toHaveBeenLastCalledWith('weixin', 'desired-new', stopped, 'start')
+  );
+  expect(qrApi.begin).not.toHaveBeenCalled();
+});
+
+it('已连接时重新扫码保留原连接观察，刷新和取消只作用于当前二维码', async () => {
+  const account = { enabled: true, has_credential: true, account_id: 'original-account' };
+  api.configuration.mockResolvedValue({ ...configuration, weixin: account });
+  api.status.mockResolvedValue({
+    channels: [
+      {
+        ...instance,
+        id: 'weixin',
+        transport: { ...instance.transport, phase: 'ready', evidence: 'weixin_authenticated_poll' },
+      },
+    ],
+  });
+  const saved = { ...account, phase: 'idle', configuration_revision: 'desired-new' };
+  qrApi.status.mockResolvedValue(saved);
+  qrApi.begin.mockResolvedValue({
+    ...saved,
+    phase: 'waiting_scan',
+    challenge_id: 'replacement',
+    qr_svg: '<svg/>',
+  });
+  qrApi.cancel.mockResolvedValue({ ...saved, phase: 'cancelled', challenge_id: 'replacement' });
+  render(<ChannelsPanel />);
+  const personal = within(await screen.findByRole('region', { name: '个人微信' }));
+  fireEvent.click(personal.getByText('账号与连接管理'));
+  fireEvent.click(personal.getByRole('button', { name: '重新扫码' }));
+  await personal.findByAltText('微信登录二维码');
+  expect(personal.getByText('已连接')).toBeTruthy();
+  expect(personal.getByRole('button', { name: '刷新微信二维码' })).toBeTruthy();
+  fireEvent.click(personal.getByRole('button', { name: '取消微信扫码' }));
+  await personal.findByText('扫码已取消');
+  expect(qrApi.cancel).toHaveBeenCalledWith('replacement');
+  expect(personal.queryByAltText('微信登录二维码')).toBeNull();
+  expect(personal.getByText('账号：original-account')).toBeTruthy();
+  expect(api.control).not.toHaveBeenCalled();
+  expect(qrApi.forget).not.toHaveBeenCalled();
+});
