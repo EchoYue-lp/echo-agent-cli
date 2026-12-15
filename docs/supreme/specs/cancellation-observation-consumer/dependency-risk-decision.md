@@ -1,5 +1,9 @@
 # Current CLI dependency risk decision
 
+## 2026-12-15 模型预设与 Clippy 修复后的应用绑定
+
+用户确认仅将原有六项风险绑定到 Rust 构建输入 `341771ac75bf8ec4ecf2beafda70aed1543fb2d237de610e9edc7a16109ece97` 和原锁 `ba64e0c1f2df417a39c3f427232d5d48d2080be571dbeb08463b3596f9e88f4b`。变更涉及模型思考模式与预设、历史记录、消息去重和 MCP 配置。仍保留 glib 0.18.5 的 unsound，以及 proc-macro-error 1.0.4、zbus_names 4.3.4、zvariant 5.13.1、zvariant_derive 5.14.0 和 chrono 0.4.41 的停止维护告警。锁、六项公告与逐包校验规则保持不变，后续源码或锁变化仍须复核。
+
 ## 2026-12-15 依赖与应用绑定
 
 本次锁为 `ba64e0c1f2df417a39c3f427232d5d48d2080be571dbeb08463b3596f9e88f4b`（800 包），应用 Rust 构建输入摘要为 `9d6414bc6bed79c6a124fc03abf73dc97eb5fcb5c967bd6ca176cfc2df67d382`。用户仅接受该组合中 glib 0.18.5 的 unsound 及 proc-macro-error 1.0.4、zbus_names 4.3.4、zvariant 5.13.1、zvariant_derive 5.14.0 和 chrono 0.4.41 的停止维护告警。完整来源、校验和及公告 ID 见 `.cargo/accepted-dependency-risks.json`。

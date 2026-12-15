@@ -2,7 +2,7 @@
   "schema_version": 1,
   "decision": "docs/supreme/specs/cancellation-observation-consumer/dependency-risk-decision.md",
   "lock_sha256": "ba64e0c1f2df417a39c3f427232d5d48d2080be571dbeb08463b3596f9e88f4b",
-  "consumer_inputs_sha256": "9d6414bc6bed79c6a124fc03abf73dc97eb5fcb5c967bd6ca176cfc2df67d382",
+  "consumer_inputs_sha256": "341771ac75bf8ec4ecf2beafda70aed1543fb2d237de610e9edc7a16109ece97",
   "accepted": [
     {
       "name": "glib",
