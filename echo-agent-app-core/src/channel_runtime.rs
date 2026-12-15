@@ -8955,13 +8955,13 @@ async fn aggregate_by_sentence_with_repository<'a>(
         let mut recent_complete = std::collections::VecDeque::new();
         let mut recent_confirmed = std::collections::VecDeque::new();
         macro_rules! remember {
-            ($set:ident, $recent:ident, $key:expr, $on_evict:expr) => {{
+            ($set:ident, $recent:ident, $key:expr $(, $on_evict:expr)?) => {{
                 let key=$key;
                 if $set.insert(key.clone()) {
                     $recent.push_back(key);
                     if $recent.len()>256 && let Some(old)=$recent.pop_front() {
                         $set.remove(&old);
-                        $on_evict;
+                        $($on_evict;)?
                     }
                     true
                 } else { false }
@@ -9001,7 +9001,7 @@ async fn aggregate_by_sentence_with_repository<'a>(
                 ChannelRenderEvent::CompactOutput(_, output) => {
                     let (key, text, confirmed_answer) = output.into_parts();
                     if confirmed_answer {
-                        if remember!(confirmed, recent_confirmed, key.clone(), ()) {
+                        if remember!(confirmed, recent_confirmed, key.clone()) {
                             yield ChannelOutboundDraft::confirmed_answer(text).with_key(key);
                         }
                     } else if remember!(complete, recent_complete, key.clone(), buffer_prefix = false) {
@@ -9104,7 +9104,7 @@ async fn aggregate_by_sentence_with_repository<'a>(
                         }
                         let key = crate::chat_event_log::im_final_body_key(&event)
                             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
-                        if remember!(confirmed,recent_confirmed,key.clone(), ()) { yield ChannelOutboundDraft::confirmed_answer(text.clone()).with_key(key); }
+                        if remember!(confirmed,recent_confirmed,key.clone()) { yield ChannelOutboundDraft::confirmed_answer(text.clone()).with_key(key); }
                     }
                     AgentEvent::Cancelled | AgentEvent::Error { .. } => {
                         for (key, body) in take_public(&mut pending, &mut buffered_bytes, &mut buffer_prefix) {

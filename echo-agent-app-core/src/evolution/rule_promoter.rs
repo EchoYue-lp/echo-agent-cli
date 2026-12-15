@@ -894,8 +894,13 @@ pub(super) fn edit_rule_block(
         digest_text(block) == before_sha256,
         "linked learned rule changed; reload the memory"
     );
-    let start = file.find(&begin).expect("unique opening delimiter");
-    let finish = file.find(&end).expect("unique closing delimiter") + end.len();
+    let start = file
+        .find(&begin)
+        .ok_or_else(|| anyhow::anyhow!("linked rule opening delimiter missing"))?;
+    let finish = file
+        .find(&end)
+        .and_then(|offset| offset.checked_add(end.len()))
+        .ok_or_else(|| anyhow::anyhow!("linked rule closing delimiter missing"))?;
     let updated = replacement
         .map(|rule| format!("{begin}\n{rule}\n{end}"))
         .unwrap_or_default();

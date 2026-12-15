@@ -81,8 +81,7 @@ pub(in crate::tauri::commands::conversations) async fn read_activity_body(
     super::native::decimal(request.history_message_id)?;
     let mut read = super::read_page(
         state,
-        workspace,
-        generation,
+        (workspace, generation),
         request.conversation_id,
         Some(request.snapshot_id.into()),
         source.page_before,

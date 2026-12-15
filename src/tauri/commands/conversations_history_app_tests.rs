@@ -85,8 +85,7 @@ async fn compact_history_wire_preserves_confirmed_answer_source() -> anyhow::Res
     }
     let before = history::load_selected_page(
         &app.app,
-        "global",
-        &generation,
+        ("global", &generation),
         conversation,
         None,
         None,
@@ -109,8 +108,7 @@ async fn compact_history_wire_preserves_confirmed_answer_source() -> anyhow::Res
     ] {
         let page = history::load_selected_page(
             &app.app,
-            "global",
-            &generation,
+            ("global", &generation),
             conversation,
             None,
             None,
@@ -1816,8 +1814,7 @@ async fn cold_dialogue_uses_original_final_and_defers_execution() -> anyhow::Res
     );
     let first = history::load_selected_page(
         &app.app,
-        "global",
-        &generation,
+        ("global", &generation),
         conversation,
         None,
         None,
@@ -1849,8 +1846,7 @@ async fn cold_dialogue_uses_original_final_and_defers_execution() -> anyhow::Res
         .await?;
     let older = history::load_selected_page(
         &app.app,
-        "global",
-        &generation,
+        ("global", &generation),
         conversation,
         Some(frozen_snapshot.into()),
         Some(before.into()),
@@ -1984,8 +1980,7 @@ async fn cold_dialogue_reads_visible_legacy_text_without_large_metadata() -> any
     store.save_messages(conversation, &rows).await?;
     let page = history::load_selected_page(
         &app.app,
-        "global",
-        &generation,
+        ("global", &generation),
         conversation,
         None,
         None,
@@ -2341,8 +2336,7 @@ async fn assert_structured_user_resources(app: AppFixture) -> anyhow::Result<()>
     let image = seed_resource_display(&store, "bounded-resources").await?;
     let dialogue = history::load_selected_page(
         &app.app,
-        "global",
-        &generation,
+        ("global", &generation),
         "bounded-resources",
         None,
         None,
@@ -2364,8 +2358,7 @@ async fn assert_structured_user_resources(app: AppFixture) -> anyhow::Result<()>
     .await?;
     let dialogue = history::load_selected_page(
         &app.app,
-        "global",
-        &generation,
+        ("global", &generation),
         "bounded-long-input",
         None,
         None,

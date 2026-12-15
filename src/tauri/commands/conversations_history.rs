@@ -342,8 +342,7 @@ pub(super) async fn load_page(
 ) -> Result<serde_json::Value, IpcError> {
     load_selected_page(
         state,
-        workspace_id,
-        generation,
+        (workspace_id, generation),
         conversation_id,
         snapshot_id,
         before,
@@ -355,8 +354,7 @@ pub(super) async fn load_page(
 
 pub(super) async fn load_selected_page(
     state: &echo_agent_app_core::api::AppState,
-    workspace_id: &str,
-    generation: &str,
+    (workspace_id, generation): (&str, &str),
     conversation_id: &str,
     snapshot_id: Option<String>,
     before: Option<String>,
@@ -365,8 +363,7 @@ pub(super) async fn load_selected_page(
 ) -> Result<serde_json::Value, IpcError> {
     let read = read_page(
         state,
-        workspace_id,
-        generation,
+        (workspace_id, generation),
         conversation_id,
         snapshot_id,
         before,
@@ -398,8 +395,7 @@ pub(super) enum HistorySelection {
 
 pub(super) async fn read_page(
     state: &echo_agent_app_core::api::AppState,
-    workspace_id: &str,
-    generation: &str,
+    (workspace_id, generation): (&str, &str),
     conversation_id: &str,
     snapshot_id: Option<String>,
     before: Option<String>,
@@ -529,8 +525,7 @@ pub(super) async fn project_page(
         // Read a smaller suffix from the original boundary so the Store issues the next cursor.
         read = read_page(
             state,
-            workspace_id,
-            generation,
+            (workspace_id, generation),
             conversation_id,
             Some(retry_snapshot),
             retry_before,
@@ -657,7 +652,7 @@ async fn render_dialogue_page(
         Vec::new()
     } else {
         let rows = std::mem::take(&mut assistant_page.messages);
-        let mut batches = vec![0..rows.len()];
+        let mut batches: Vec<_> = std::iter::once(0..rows.len()).collect();
         let mut verified = Vec::new();
         while let Some(batch) = batches.pop() {
             if cancel.is_cancelled() {
@@ -801,10 +796,10 @@ async fn render_dialogue_page(
                 "message_id":attachments.as_ref().and_then(|v| v.message_id.as_ref()),
                 "attachments":attachments.as_ref().map(|v| &v.attachments),
             });
-            if display_content.is_none() {
-                if let Some(reference) = page.content_refs.get(&key) {
-                    value["content_ref"] = content_reference(&snapshot_id, "content", reference)?;
-                }
+            if display_content.is_none()
+                && let Some(reference) = page.content_refs.get(&key)
+            {
+                value["content_ref"] = content_reference(&snapshot_id, "content", reference)?;
             }
             if let Some(reference) = page
                 .deferred_fields

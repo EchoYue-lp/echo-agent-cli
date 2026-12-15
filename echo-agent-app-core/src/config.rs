@@ -303,7 +303,7 @@ pub struct WecomDestination {
 impl WecomChannelConfig {
     pub fn access_mode(&self) -> WecomAccessMode {
         // 旧扫码配置只保存了关闭的单聊开关和两份空名单。显式名单即使被清空也保持关闭。
-        self.access.unwrap_or_else(|| {
+        self.access.unwrap_or({
             if self.users.is_empty() && self.groups.is_empty() && !self.direct {
                 WecomAccessMode::All
             } else {

@@ -246,7 +246,7 @@ pub async fn read_subagent_history_page(
     cursor: Option<String>,
 ) -> Result<SubagentHistoryPage, ChatEventLogError> {
     let database = log.store.get()?.database().clone();
-    if database.database_id().to_string() != scope.store_snapshot.database_id {
+    if database.database_id() != scope.store_snapshot.database_id {
         return Err(ChatEventLogError::NativeHistoryReadChanged);
     }
     database
@@ -1421,7 +1421,13 @@ pub async fn approve_native_history_activity_page(
     cancel: &CancellationToken,
 ) -> Result<NativeDisplayActivityPage, ChatEventLogError> {
     approve_history_activity(
-        log, store, context, selection, source, request, cancel, false,
+        log,
+        store,
+        context,
+        (selection, source),
+        request,
+        cancel,
+        false,
     )
     .await
 }
@@ -1436,7 +1442,13 @@ pub async fn approve_native_history_execution_activity_page(
     cancel: &CancellationToken,
 ) -> Result<NativeDisplayActivityPage, ChatEventLogError> {
     approve_history_activity(
-        log, store, context, selection, source, request, cancel, true,
+        log,
+        store,
+        context,
+        (selection, source),
+        request,
+        cancel,
+        true,
     )
     .await
 }
@@ -1445,8 +1457,7 @@ async fn approve_history_activity(
     log: &ChatEventLog,
     store: &dyn ConversationStore,
     context: PersistenceCallContext,
-    selection: &NativeApprovedPartSelection,
-    source: &NativeTurnSource,
+    (selection, source): (&NativeApprovedPartSelection, &NativeTurnSource),
     request: NativeDisplayActivityRequest,
     cancel: &CancellationToken,
     execution_only: bool,

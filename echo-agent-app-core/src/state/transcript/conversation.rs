@@ -1066,7 +1066,7 @@ impl ConversationStore for TranscriptStore {
                  WHERE m.conversation_id = ?1 AND c.deleted = 0 ORDER BY m.canonical_ordinal",
             ).map_err(sql_error)?;
             let rows = statement.query_map([id], read_record_columns).map_err(sql_error)?;
-            rows.map(|row| row.map_err(sql_error)?.to_stored(&snapshot)).collect()
+            rows.map(|row| row.map_err(sql_error)?.into_stored(&snapshot)).collect()
         }))
     }
 

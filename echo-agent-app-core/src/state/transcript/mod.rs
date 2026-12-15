@@ -914,7 +914,7 @@ impl PreparedMessage {
             message.attachments_json.as_deref(),
         );
         let display_text = (!native && message.role == "assistant")
-            .then(|| message.attachments_json.as_deref())
+            .then_some(message.attachments_json.as_deref())
             .flatten()
             .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
             .and_then(|metadata| metadata["display_content"].as_str().map(str::to_owned));
@@ -1381,7 +1381,7 @@ impl MessageRecord {
 
     fn decode(self, connection: &Connection) -> StorageResult<Option<Message>> {
         if self.stored_envelope {
-            let stored = self.to_stored(connection)?;
+            let stored = self.into_stored(connection)?;
             if stored
                 .attachments_json
                 .as_deref()
@@ -1401,11 +1401,11 @@ impl MessageRecord {
         )?))
     }
 
-    fn to_stored(self, connection: &Connection) -> StorageResult<StoredMessage> {
-        self.to_stored_with_text(connection, true)
+    fn into_stored(self, connection: &Connection) -> StorageResult<StoredMessage> {
+        self.into_stored_with_text(connection, true)
     }
 
-    fn to_stored_with_text(
+    fn into_stored_with_text(
         self,
         connection: &Connection,
         restore_original: bool,

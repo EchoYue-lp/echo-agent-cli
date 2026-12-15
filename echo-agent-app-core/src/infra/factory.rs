@@ -443,13 +443,7 @@ impl AgentModelConsumers {
             .model = model.clone();
         let mut publications = Vec::with_capacity(self.inherited_factories.len());
         for inherited in self.inherited_factories.iter() {
-            let (
-                config,
-                temperature,
-                max_tokens,
-                thinking,
-                token_limit,
-            ) = inherited
+            let (config, temperature, max_tokens, thinking, token_limit) = inherited
                 .handle
                 .read(|agent| {
                     (

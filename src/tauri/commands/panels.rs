@@ -87,6 +87,10 @@ pub async fn list_managed_memories(
 }
 
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the existing Tauri IPC fields"
+)]
 pub async fn mutate_managed_memory(
     state: tauri::State<'_, TauriState>,
     workspace_id: String,

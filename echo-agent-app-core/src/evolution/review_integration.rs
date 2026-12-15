@@ -1507,7 +1507,9 @@ impl ReviewIntegration {
                             .revise_managed_memory(
                                 memory_id,
                                 expected_version,
-                                replacement.expect("validated revision"),
+                                replacement.ok_or_else(|| {
+                                    anyhow::anyhow!("missing content for memory revision")
+                                })?,
                                 Some(approval),
                             )
                             .await

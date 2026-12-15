@@ -2356,8 +2356,7 @@ where
     };
     let read = history::read_page(
         state,
-        &workspace_id,
-        &generation,
+        (&workspace_id, &generation),
         &id,
         None,
         None,
@@ -2524,6 +2523,10 @@ pub async fn read_conversation_native_activity_body(
 }
 
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the existing Tauri IPC fields"
+)]
 pub async fn get_conversation_history_page(
     state: tauri::State<'_, TauriState>,
     workspace_id: String,
@@ -2536,8 +2539,7 @@ pub async fn get_conversation_history_page(
 ) -> Result<serde_json::Value, IpcError> {
     history::load_selected_page(
         &state.app_state,
-        &workspace_id,
-        &workspace_generation,
+        (&workspace_id, &workspace_generation),
         &conversation_id,
         Some(snapshot_id),
         Some(before),

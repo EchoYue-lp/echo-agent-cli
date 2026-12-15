@@ -149,7 +149,15 @@ pub async fn connect_mcp_server(
             }
         }
     };
-    Ok(dispatch_mcp(&state, request_scope, McpCommand::Upsert { name, server }).await)
+    Ok(dispatch_mcp(
+        &state,
+        request_scope,
+        McpCommand::Upsert {
+            name,
+            server: Box::new(server),
+        },
+    )
+    .await)
 }
 
 #[tauri::command]
@@ -178,7 +186,15 @@ pub async fn upsert_mcp_server(
     } else if let Some(url) = &server.url {
         validate_ipc_mcp_url(url)?;
     }
-    Ok(dispatch_mcp(&state, request_scope, McpCommand::Upsert { name, server }).await)
+    Ok(dispatch_mcp(
+        &state,
+        request_scope,
+        McpCommand::Upsert {
+            name,
+            server: Box::new(server),
+        },
+    )
+    .await)
 }
 
 #[tauri::command]

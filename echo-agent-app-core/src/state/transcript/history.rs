@@ -553,7 +553,7 @@ fn read_item(
             role: message.role.clone(),
             created_at: message.created_at.clone(),
         };
-        message = record.to_stored_with_text(connection, false)?;
+        message = record.into_stored_with_text(connection, false)?;
         metadata_complete = true;
         native |= !stored_envelope
             || message
@@ -908,7 +908,7 @@ mod tests {
         .map_err(anyhow::Error::msg)?;
         store.create_conversation("chat", 1)?;
         let body = "internal instruction 🧪".repeat(5_000);
-        let id = store.append("chat", 1, "instruction", Message::user(body.clone().into()))?;
+        let id = store.append("chat", 1, "instruction", Message::user(body.clone()))?;
         let context = PersistenceCallContext::with_timeout(Duration::from_secs(10))?;
         let page = store.get_history_page(context, request(10)).await?;
         let reference = page

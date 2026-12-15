@@ -274,7 +274,7 @@ pub enum McpCommand {
     Upsert {
         name: String,
         #[ts(type = "McpServerConfig")]
-        server: McpServerConfig,
+        server: Box<McpServerConfig>,
     },
     Remove {
         name: String,
@@ -2065,7 +2065,7 @@ async fn dispatch_mcp(
             }),
         McpCommand::Upsert { name, server } => state
             .extension_control
-            .upsert_mcp_server(state, name.clone(), server)
+            .upsert_mcp_server(state, name.clone(), *server)
             .await
             .map_err(anyhow::Error::new)
             .map(|generation| McpCommandReceipt::Configured {

@@ -527,6 +527,8 @@ pub(crate) fn im_final_body_key(
     ))
 }
 
+type CompactOutputPage = ((u64, u64), CompactImOutput);
+
 pub(crate) struct CompactImOutput {
     key: String,
     text: String,
@@ -561,7 +563,7 @@ impl ChannelEventOrigin {
         &self,
         after: (u64, u64),
         through: u64,
-    ) -> Result<Option<((u64, u64), CompactImOutput)>, ChatEventLogError> {
+    ) -> Result<Option<CompactOutputPage>, ChatEventLogError> {
         let guard = lock_cached_stream(&self.0.cached);
         let authority = guard
             .as_ref()

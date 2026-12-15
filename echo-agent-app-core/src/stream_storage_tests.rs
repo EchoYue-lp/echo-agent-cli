@@ -25,7 +25,7 @@ fn model(pieces: usize) -> MockLlmClient {
                     block_id: id.into(),
                     request_id: "response".into(),
                     sequence: chunks.len() as u64,
-                    phase: phase.clone(),
+                    phase,
                     delta: unit.repeat(10_000 / pieces),
                     complete: i + 1 == pieces,
                     provider: None,
