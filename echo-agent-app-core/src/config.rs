@@ -262,8 +262,32 @@ pub struct WecomChannelConfig {
     pub direct: bool,
     pub users: Vec<String>,
     pub groups: Vec<String>,
+    pub auth: Option<WecomAuthConfig>,
     pub notifications: std::collections::HashMap<String, WecomDestination>,
     pub background: Option<WecomDestination>,
+}
+
+/// 企业微信自建应用的扫码授权凭据与绑定成员身份。
+/// `secret` 只保存在本机配置中，普通查询只返回是否存在。
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WecomAuthConfig {
+    pub corp_id: String,
+    pub agent_id: String,
+    pub secret: String,
+    pub user_id: String,
+    pub generation: String,
+}
+impl std::fmt::Debug for WecomAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WecomAuthConfig")
+            .field("corp_id", &self.corp_id)
+            .field("agent_id", &self.agent_id)
+            .field("secret", &"[redacted]")
+            .field("user_id", &self.user_id)
+            .field("generation", &self.generation)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
