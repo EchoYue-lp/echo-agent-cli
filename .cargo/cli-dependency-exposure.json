@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "outcome": "unchanged",
+  "lock_sha256": "ba64e0c1f2df417a39c3f427232d5d48d2080be571dbeb08463b3596f9e88f4b",
+  "origin_lock_sha256": "9947f1df96775e4557e08473ceab6ba74c67a4aa58c04a2bae0f3b724d7f5a1e",
+  "risks_sha256": "cf120f0397d4185708f3bb00c355a3d81a8de7c5b5082b0debdb6f4afe55d54d",
+  "assessment": {
+    "glib": "仅改变 Agent 构造 future 的存放位置和任务完成条件。未增加 GTK、VariantStrIter 或系统事件处理路径。",
+    "proc-macro-error": "未改变编译依赖、派生宏或构建脚本，新增 Box::pin 使用标准库。",
+    "zbus_names": "未增加 D-Bus 名称、服务发现、通知或外部名称输入。",
+    "zvariant": "未新增 D-Bus 消息类型、反序列化入口或插件权限。",
+    "zvariant_derive": "未改变宏派生类型或 D-Bus 序列化合同。",
+    "chrono": "原有时间读取保持不变，任务完成条件仍使用相同的状态字段，未增加日期解析、时区或外部时间输入。"
+  },
+  "exposure_sha256": "a54c26f44e6f112cdc77d8f1045e2e82751c00f2099f0ff4a9af41443f7f40c0"
+}

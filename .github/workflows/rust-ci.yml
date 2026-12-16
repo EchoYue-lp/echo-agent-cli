@@ -59,9 +59,14 @@ jobs:
       - name: Audit CLI lock and framework registry origins
         run: |
           python -B scripts/test_cli_dependency_risks.py
-          python -B scripts/check_cli_dependency_risks.py --report-prefix "$RUNNER_TEMP/cli-audit"
-          python -B scripts/check_cli_dependency_risks.py --registry-origins \
-            --report-prefix "$RUNNER_TEMP/cli-media-audit"
+          python -B scripts/check_cli_dependency_risks.py --merge --report-prefix "$RUNNER_TEMP/cli-audit"
+      - name: Retain CLI audit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-audit-${{ github.sha }}
+          path: ${{ runner.temp }}/cli-audit.*
+          if-no-files-found: error
       - name: Check Linux workspace
         run: |
           cargo fmt --all -- --check

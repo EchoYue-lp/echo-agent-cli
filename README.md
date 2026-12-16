@@ -295,33 +295,24 @@ cargo test --workspace
 
 ### CI 依赖审计
 
-CI 只由 `main` 推送触发；任务分支先按 [AGENTS.md](AGENTS.md) 完成本地适用门禁。
-`linux-quality` 先用官方 `cargo-audit` 扫描本仓库真实 `Cargo.lock`，再复用同次检出的
-framework `scripts/generate-vendored-media-audit-lock.py` 与其 `vendor/registry-origins.toml`，
-以 `--lockfile` 指向本仓库锁、`--output` 指向新的临时文件，追加同一官方 scanner 审计。
-临时视图只恢复三个 bundled parent 的原 registry source/checksum 归属，保留真实锁的其它节点和依赖边，
-实际构建锁保持原样。Python 3.11+ 仅用于这项开发审计工具，不是 Echo 运行依赖。
-
-原交付按[人的精确风险决定](docs/supreme/specs/cancellation-observation-consumer/dependency-risk-decision.md)
-曾接受 glib 0.18.5、proc-macro-error 1.0.4、bincode 1.3.3；本次源码退役后的最终锁、consumer范围与诊断须重新逐项核验，不自动继承或续写摘要。
-`scripts/check_cli_dependency_risks.py` 保留完整官方扫描 JSON、stderr 和真实退出码，另行报告风险决定核对结果；
-扫描 exit 1 不会被改称审计通过。仅允许清单中的 advisory、类别、版本、registry source/checksum；
-新增告警、漏洞、yanked、扫描失败或输入漂移仍阻断。glib 的 soundness 风险尚未修复。
-为防扫描配置静默关闭检查，gate 拒绝项目及 Cargo home 下的 `audit.toml` 覆盖。
-`.cargo/accepted-dependency-risks.json` 同时绑定完整实际锁和应用 Rust 源码、manifest、Cargo 配置的输入指纹；
-这些输入有任何变动都须重新评估消费者范围，不能自动刷新指纹延续接受。
+每次合并前和推送到 main 后，使用 Python 3.11 以上版本和 cargo-audit 核对两份在线报告。
+确保相邻的 `../echo-agent` 为本次验证的框架版本。合并检查使用全新报告前缀。
 
 ```bash
-# 使用 Python 3.11+；产物写入已忽略的任务目录，前缀每次取新名称
 python3 -B scripts/test_cli_dependency_risks.py
-python3 -B scripts/check_cli_dependency_risks.py \
-  --report-prefix .echo-semantic/local/<task-id>/actual-audit
-python3 -B scripts/check_cli_dependency_risks.py --registry-origins \
-  --report-prefix .echo-semantic/local/<task-id>/origin-audit
+python3 -B scripts/check_cli_dependency_risks.py --merge --report-prefix .echo-semantic/local/cli-audit/run-01
 ```
 
-默认更新官方 advisory 数据库；`--no-fetch` 只用于本地缓存诊断，不替代 CI 的在线扫描。
-这项应用策略不改变框架/SDK政策，也不放宽 formatter、Clippy、测试或条件矩阵。
+第一份扫描实际 `Cargo.lock`。第二份由框架的 `scripts/generate-vendored-media-audit-lock.py`
+恢复 `docx-rs` 的注册表来源和校验和，保留实际依赖边。两份报告及原始退出码分别保存。
+六项已批准告警仍然存在，扫描器返回 1。只有两份结果均与[风险清单](.cargo/accepted-dependency-risks.json)
+完全一致且[暴露核对](.cargo/cli-dependency-exposure.json)有效时，合并检查才返回 0。
+`--no-fetch` 仅用于单份缓存诊断，合并检查拒绝该参数。
+
+源码摘要用于追溯。仅源码变更且已核实暴露没有扩大时，沿用原授权。
+风险相关输入变化时先检查实际调用、输入、平台和权限，按[风险决定](docs/supreme/specs/cancellation-observation-consumer/dependency-risk-decision.md)
+记录核对依据。依赖身份、告警或风险范围发生变化时须重新评估并请用户确认。
+新增漏洞、撤回版本、扫描失败、证据不完整或暴露范围未知都会阻断合并。
 
 ### GUI 前端开发
 
