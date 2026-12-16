@@ -3,4 +3,4 @@
 /**
  * Scope of an execution-flow event on the unified frontend channel.
  */
-export type ExecEventScope = 'run' | 'task' | 'subagent';
+export type ExecEventScope = 'run' | 'subagent';

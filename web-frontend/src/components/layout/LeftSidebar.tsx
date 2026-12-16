@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo, useId } from 'react';
+import { useState, useRef, useEffect, useMemo, useId, type ReactNode } from 'react';
 import {
   Plus,
   Sun,
@@ -37,10 +37,144 @@ import { workspaceIdForView, GLOBAL_WORKSPACE_ID } from '../../lib/viewAddress';
 import { workspaceLocationLabel, workspaceIsRemote } from '../../lib/workspacePresentation';
 import { useToastStore } from '../../stores/toastStore';
 import { useWorkspaceViewStore } from '../../stores/workspaceViewStore';
+import { isSubagentSession } from '../../lib/conversationIdentity';
+import { productDataScope } from '../../lib/productDataScope';
 
-const MAX_RECENT_CONVERSATIONS = 5;
+function ConversationTitleButton({
+  title,
+  label,
+  tooltip,
+  className,
+  children,
+  onOpen,
+  onRename,
+}: {
+  title: string;
+  label: string;
+  tooltip?: string;
+  className: string;
+  children: ReactNode;
+  onOpen: () => void;
+  onRename?: (title: string) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [menu, setMenu] = useState<{ left: number; top: number } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const startEditing = () => {
+    setMenu(null);
+    setDraft(title);
+  };
+  const openMenu = (left: number, top: number) =>
+    setMenu({
+      left: Math.max(4, Math.min(left, window.innerWidth - 116)),
+      top: Math.max(4, Math.min(top, window.innerHeight - 36)),
+    });
+  if (draft !== null && onRename) {
+    return (
+      <form
+        className="px-2 py-1"
+        onSubmit={async (event) => {
+          event.preventDefault();
+          const name = draft.trim();
+          if (!name || saving) return;
+          if (name === title) {
+            setDraft(null);
+            return;
+          }
+          setSaving(true);
+          try {
+            await onRename(name);
+            setDraft(null);
+          } catch {
+            // The conversation store reports the failed write; keep the draft for retry.
+          } finally {
+            setSaving(false);
+          }
+        }}
+      >
+        <input
+          aria-label="修改标题"
+          autoFocus
+          onFocus={(event) => event.target.select()}
+          value={draft}
+          maxLength={160}
+          disabled={saving}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={() => {
+            if (!saving) setDraft(null);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') setDraft(null);
+          }}
+          className="w-full min-w-0 rounded border border-[var(--accent)] bg-[var(--bg-primary)] px-1.5 py-0.5 text-[13px] outline-none"
+        />
+      </form>
+    );
+  }
+  return (
+    <>
+      <button
+        ref={button}
+        type="button"
+        className={className}
+        aria-label={label}
+        title={tooltip}
+        onClick={(event) => {
+          if (event.detail <= 1) onOpen();
+        }}
+        onDoubleClick={onRename ? startEditing : undefined}
+        onContextMenu={
+          onRename
+            ? (event) => {
+                event.preventDefault();
+                openMenu(event.clientX, event.clientY);
+              }
+            : undefined
+        }
+        onKeyDown={
+          onRename
+            ? (event) => {
+                if (event.key === 'F2') {
+                  event.preventDefault();
+                  startEditing();
+                }
+                if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                  event.preventDefault();
+                  const bounds = event.currentTarget.getBoundingClientRect();
+                  openMenu(bounds.left, bounds.bottom);
+                }
+              }
+            : undefined
+        }
+      >
+        {children}
+      </button>
+      {menu && (
+        <button
+          type="button"
+          autoFocus
+          style={menu}
+          className="fixed z-50 flex items-center gap-1.5 rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1.5 text-xs text-[var(--text-primary)] shadow-md hover:bg-[var(--bg-hover)]"
+          onClick={startEditing}
+          onBlur={() => setMenu(null)}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              setMenu(null);
+              button.current?.focus();
+            }
+          }}
+        >
+          <Pencil size={12} /> 重命名
+        </button>
+      )}
+    </>
+  );
+}
+
 const WORKSPACE_BATCH = 6;
 const RECENT_PER_WORKSPACE = 8;
+
 interface RecentTask {
   workspaceId: string;
   workspaceGeneration: string;
@@ -53,6 +187,7 @@ const RUN_STATUS_LABEL: Record<TaskRun['status'], string> = {
   pending: '待执行',
   running: '运行中',
   paused: '已暂停',
+  interrupted: '已中断',
   completed: '已完成',
   failed: '失败',
   cancelled: '已取消',
@@ -82,10 +217,13 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
   const deleteWorkspace = useWorkspaceStore((s) => s.delete);
 
   const conversations = useConversationStore((s) => s.conversations);
+  const conversationListNextOffset = useConversationStore((s) => s.conversationListNextOffset);
+  const loadingMoreConversations = useConversationStore((s) => s.loadingMoreConversations);
   const sideConversations = useConversationStore((s) => s.sideConversations);
   const activeConvId = useConversationStore((s) => s.activeId);
   const isConvLoading = useConversationStore((s) => s.isLoading);
   const loadConversation = useConversationStore((s) => s.loadConversation);
+  const loadMoreConversations = useConversationStore((s) => s.loadMoreConversations);
   const startNewConversation = useConversationStore((s) => s.startNew);
   const archiveConversation = useConversationStore((s) => s.archiveConversation);
   const deleteConversation = useConversationStore((s) => s.deleteConversation);
@@ -103,7 +241,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
     current?.product_data_generation ?? GLOBAL_WORKSPACE_ID,
   ]);
   const [isSearching, setIsSearching] = useState(false);
-  const [showAllConvs, setShowAllConvs] = useState(false);
   const [renamingSideId, setRenamingSideId] = useState<string | null>(null);
   const [sideTitleDraft, setSideTitleDraft] = useState('');
   const [isRenamingSide, setIsRenamingSide] = useState(false);
@@ -115,6 +252,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
   const [recentError, setRecentError] = useState('');
   const [recentRunPages, setRecentRunPages] = useState(1);
   const [recentHasMoreRuns, setRecentHasMoreRuns] = useState(false);
+  const [recentTitleRefresh, setRecentTitleRefresh] = useState(0);
   const recentScopes = useMemo(
     () => [
       {
@@ -145,6 +283,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
     let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const conversationMetadata = new Map<string, ConversationListItem[]>();
+    const backgroundRuns = new Map<string, string>();
     const scopeIsCurrent = (scope: (typeof recentScopes)[number]) =>
       scope.id === GLOBAL_WORKSPACE_ID ||
       useWorkspaceStore.getState().workspaces.find((item) => item.id === scope.id)
@@ -168,15 +307,17 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
           const key = JSON.stringify([scope.id, scope.generation]);
           let items = conversationMetadata.get(key) ?? [];
           const runs = new Map<string, TaskRun>();
-          // 周期刷新只走有界 Run 索引；不周期扫描全部会话 manifest。
-          if (readConversations) {
+          const readMetadata = async () => {
             try {
-              items = await conversationApi.list(scope.id);
-              conversationMetadata.set(key, items);
+              items = (await conversationApi.list(scope.id)).filter(
+                (item) => !isSubagentSession(item.conversation_id)
+              );
+              if (!cancelled && scopeIsCurrent(scope)) conversationMetadata.set(key, items);
             } catch {
               failed.add(scope.id);
             }
-          }
+          };
+          if (readConversations) await readMetadata();
           try {
             let continuation: string | null = null;
             for (let page = 0; page < recentRunPages; page += 1) {
@@ -202,6 +343,20 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
           }
           if (cancelled) return;
           if (!scopeIsCurrent(scope)) continue;
+          // 新的 IM/定时运行可能在上次会话列表读取后才落盘。
+          // 状态有变化且缺少会话时才补读一页，空闲轮询不扫描会话。
+          const missing = [...runs.values()].filter(
+            (run) =>
+              (run.conversation_id.startsWith('channel:') ||
+                run.conversation_id.startsWith('cron:')) &&
+              !items.some((item) => item.conversation_id === run.conversation_id)
+          );
+          const revision = JSON.stringify(missing.map((run) => [run.run_id, run.status]));
+          if (!readConversations && missing.length && backgroundRuns.get(key) !== revision) {
+            await readMetadata();
+            if (cancelled || !scopeIsCurrent(scope)) continue;
+          }
+          if (!failed.has(scope.id)) backgroundRuns.set(key, revision);
           const metadata = new Map(items.map((item) => [item.conversation_id, item]));
           const runConversations = new Set<string>();
           for (const run of runs.values()) {
@@ -224,7 +379,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                 id: -1,
                 conversation_id: run.conversation_id,
                 title: run.goal || conversation?.title || '新任务',
-                message_count: conversation?.message_count ?? 0,
                 created_at: run.created_at,
                 updated_at: run.updated_at,
               },
@@ -319,7 +473,47 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [recentScopes, recentWorkspaceCount, recentRunPages, conversations]);
+  }, [recentScopes, recentWorkspaceCount, recentRunPages, conversations, recentTitleRefresh]);
+
+  const latestBackgroundRun = recentTasks.find(
+    (task) =>
+      task.workspaceId === (current?.id ?? GLOBAL_WORKSPACE_ID) &&
+      task.workspaceGeneration === (current?.product_data_generation ?? GLOBAL_WORKSPACE_ID) &&
+      task.conversation.conversation_id === activeConvId &&
+      task.run
+  );
+  const observedRun = useRef<{ revision: string; remaining: number; reading: boolean } | null>(
+    null
+  );
+  useEffect(() => {
+    const run = latestBackgroundRun?.run;
+    if (!run || !latestBackgroundRun.hasConversation || run.status !== 'completed') {
+      observedRun.current = null;
+      return;
+    }
+    const scope = {
+      workspaceId: latestBackgroundRun.workspaceId,
+      workspaceGeneration: latestBackgroundRun.workspaceGeneration,
+    };
+    const revision = JSON.stringify([scope, run.conversation_id, run.run_id, run.updated_at]);
+    // Run 可能早于正文确认。复用最近任务轮询，最多读三次，不重放输入。
+    if (observedRun.current?.revision !== revision) {
+      observedRun.current = { revision, remaining: 3, reading: false };
+    }
+    const observation = observedRun.current;
+    if (observation.reading || !observation.remaining) return;
+    observation.reading = true;
+    observation.remaining -= 1;
+    void useConversationStore
+      .getState()
+      .refreshBackgroundDialogue(scope, run)
+      .then((ready) => {
+        if (ready) observation.remaining = 0;
+      })
+      .finally(() => {
+        observation.reading = false;
+      });
+  }, [latestBackgroundRun]);
 
   const reportWorkspaceSwitchFailure = (workspace: Workspace | undefined, error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
@@ -379,8 +573,34 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
       )
         return;
       if (task.hasConversation !== false) {
-        const projected = await loadConversation(task.conversation.conversation_id);
+        let opened = false;
+        const openSelectedChat = () => {
+          if (
+            opened ||
+            useUiStore.getState().navigationEpoch !== epoch ||
+            useConversationStore.getState().newConversationEpoch !== draftEpoch
+          )
+            return;
+          opened = true;
+          useWorkspaceViewStore.getState().openChat();
+        };
+        const loading = loadConversation(
+          task.conversation.conversation_id,
+          undefined,
+          false,
+          openSelectedChat
+        );
+        if (
+          !task.run &&
+          useConversationStore.getState().loadingId === task.conversation.conversation_id
+        )
+          openSelectedChat();
+        const projected = await loading;
         if (!projected) return;
+        if (!task.run) {
+          openSelectedChat();
+          return;
+        }
       }
       if (
         useUiStore.getState().navigationEpoch !== epoch ||
@@ -471,7 +691,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
   }, [current?.id, current?.product_data_generation, searchQuery]);
 
   useEffect(() => {
-    setShowAllConvs(false);
     setRenamingSideId(null);
     setSideTitleDraft('');
   }, [current?.id]);
@@ -498,7 +717,10 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
   const isSearchingContent = searchQuery.trim().length > 0;
   const visibleSearchResults =
     searchResultScope === currentSearchScope
-      ? searchResults.filter((conversation) => !conversation.archived)
+      ? searchResults.filter(
+          (conversation) =>
+            !conversation.archived && !isSubagentSession(conversation.conversation_id)
+        )
       : [];
 
   const handleSwitch = async (ws: Workspace) => {
@@ -561,18 +783,26 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
       if (useUiStore.getState().navigationEpoch !== epoch) return;
       useWorkspaceViewStore.getState().openChat();
       setExpandedId(ws.id);
-      setShowAllConvs(false);
     } catch (err) {
       if (useUiStore.getState().navigationEpoch === epoch) reportWorkspaceSwitchFailure(ws, err);
     }
   };
 
   const handleSelectConv = async (convId: string) => {
-    if (convId === activeConvId) return;
     const epoch = useUiStore.getState().beginNavigation();
-    await loadConversation(convId);
-    if (useUiStore.getState().navigationEpoch === epoch)
+    if (useConversationStore.getState().retainCurrentSelection(convId)) {
       useWorkspaceViewStore.getState().openChat();
+      return;
+    }
+    let opened = false;
+    const openProjectedChat = () => {
+      if (opened || useUiStore.getState().navigationEpoch !== epoch) return;
+      opened = true;
+      useWorkspaceViewStore.getState().openChat();
+    };
+    const loading = loadConversation(convId, undefined, false, openProjectedChat);
+    if (useConversationStore.getState().loadingId === convId) openProjectedChat();
+    if (await loading) openProjectedChat();
   };
 
   const handleSearchResult = async (id: string, scope: string) => {
@@ -650,16 +880,12 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
     sideConversations.map((conversation) => conversation.conversation_id)
   );
   const filteredConversations = conversations.filter(
-    (conversation) => !conversation.archived && !sideConversationIds.has(conversation.id)
+    (conversation) =>
+      !conversation.archived &&
+      !sideConversationIds.has(conversation.id) &&
+      !isSubagentSession(conversation.id)
   );
-  const visibleConvs = current
-    ? filteredConversations.slice(
-        0,
-        showAllConvs ? filteredConversations.length : MAX_RECENT_CONVERSATIONS
-      )
-    : [];
-  const hasMoreConvs =
-    current && !showAllConvs && filteredConversations.length > MAX_RECENT_CONVERSATIONS;
+  const visibleConvs = current ? filteredConversations : [];
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-sidebar)] text-[var(--text-secondary)]">
@@ -669,9 +895,9 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
           <BrandIcon size="md" />
           <span
             className="text-sm font-semibold tracking-tight text-[var(--text-primary)]"
-            title="Eclip /ˈɛk.lɪp/"
+            title="Echo /ˈɛk.oʊ/"
           >
-            Eclip
+            Echo
           </span>
         </div>
         <button
@@ -783,7 +1009,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                   </span>
                 </div>
                 <div className="mt-0.5 flex items-center gap-2 text-xs text-[var(--text-tertiary)] pl-[17px]">
-                  <span>{conv.message_count} 条消息</span>
                   <span>{new Date(conv.updated_at).toLocaleDateString()}</span>
                 </div>
               </div>
@@ -818,13 +1043,33 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
             </div>
             <div id={recentListId} hidden={!recentExpanded}>
               {recentTasks.slice(0, recentVisibleCount).map((task) => (
-                <button
-                  type="button"
+                <ConversationTitleButton
                   key={`${task.workspaceId}:${task.workspaceGeneration}:${task.run?.run_id ?? task.conversation.conversation_id}`}
-                  onClick={() => void openRecentTask(task)}
-                  aria-label={`打开任务 ${task.conversation.title || '新任务'}，${task.workspaceName}`}
-                  title={`${task.conversation.title || '新任务'} · ${task.workspaceName}`}
-                  className={`group flex min-h-8 w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--bg-sidebar-hover)] ${activeConvId === task.conversation.conversation_id && (current?.id ?? GLOBAL_WORKSPACE_ID) === task.workspaceId ? 'bg-[var(--bg-sidebar-active)] text-[var(--text-primary)]' : ''}`}
+                  onOpen={() => void openRecentTask(task)}
+                  label={`打开任务 ${task.conversation.title || '新任务'}，${task.workspaceName}`}
+                  title={task.conversation.title || ''}
+                  tooltip={`${task.conversation.title || '新任务'} · ${task.workspaceName}`}
+                  onRename={
+                    task.run
+                      ? undefined
+                      : async (title) => {
+                          await renameConversation(task.conversation.conversation_id, title, {
+                            workspaceId: task.workspaceId,
+                            workspaceGeneration: task.workspaceGeneration,
+                          });
+                          setRecentTasks((rows) =>
+                            rows.map((row) =>
+                              row.workspaceId === task.workspaceId &&
+                              row.workspaceGeneration === task.workspaceGeneration &&
+                              row.conversation.conversation_id === task.conversation.conversation_id
+                                ? { ...row, conversation: { ...row.conversation, title } }
+                                : row
+                            )
+                          );
+                          setRecentTitleRefresh((revision) => revision + 1);
+                        }
+                  }
+                  className={`group flex min-h-8 w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--bg-sidebar-hover)] focus-visible:bg-[var(--bg-sidebar-hover)] ${activeConvId === task.conversation.conversation_id && (current?.id ?? GLOBAL_WORKSPACE_ID) === task.workspaceId ? 'font-medium text-[var(--text-primary)]' : ''}`}
                 >
                   <MessageSquare size={13} className="shrink-0 text-[var(--text-tertiary)]" />
                   <span className="min-w-0 flex-1">
@@ -838,7 +1083,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                   <span className="max-w-[56px] shrink-0 truncate text-[10px] text-[var(--text-tertiary)]">
                     {task.workspaceName}
                   </span>
-                </button>
+                </ConversationTitleButton>
               ))}
               {!recentLoading && recentTasks.length === 0 && (
                 <p className="px-3 py-2 text-xs text-[var(--text-tertiary)]">从一个新任务开始</p>
@@ -905,10 +1150,11 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                 role="button"
                 tabIndex={0}
                 aria-label={`打开工作空间 ${ws.name}`}
-                className={`group relative cursor-pointer rounded-md transition-colors
+                aria-current={isActive ? 'page' : undefined}
+                className={`group relative cursor-pointer rounded-md transition-colors hover:bg-[var(--bg-sidebar-hover)] focus-within:bg-[var(--bg-sidebar-hover)]
                   ${
                     isActive
-                      ? 'bg-[var(--bg-sidebar-active)] text-[var(--text-primary)]'
+                      ? 'font-medium text-[var(--text-primary)]'
                       : 'hover:bg-[var(--bg-sidebar-hover)]'
                   }`}
                 onClick={() => handleSwitch(ws)}
@@ -971,25 +1217,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
 
               {/* Expanded conversations */}
               {isExpanded && (
-                <div className="ml-7 border-l border-[var(--border-primary)] pb-1 pl-2">
-                  <div className="mb-1 flex items-center justify-between px-2 py-1">
-                    <span className="text-xs font-medium text-[var(--text-tertiary)]">
-                      最近会话
-                    </span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openSettings();
-                        setActiveSettingsTab('archives');
-                      }}
-                      className="flex items-center gap-1 rounded-md px-1.5 py-1 text-xs text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      title="管理已归档会话"
-                    >
-                      <Archive size={11} />
-                      管理归档
-                    </button>
-                  </div>
+                <div className="ml-7 pb-1">
                   {isConvLoading && visibleConvs.length === 0 && (
                     <div className="flex items-center gap-2 py-2 px-1">
                       <Loader2 size={12} className="animate-spin text-[var(--text-tertiary)]" />
@@ -1010,21 +1238,22 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                     return (
                       <div key={conv.id}>
                         <div
-                          className={`group relative rounded-md text-[13px] transition-colors
+                          aria-current={activeConvId === conv.id ? 'page' : undefined}
+                          className={`group relative rounded-md text-[13px] transition-colors hover:bg-[var(--bg-hover)] focus-within:bg-[var(--bg-hover)]
                             ${
                               activeConvId === conv.id
-                                ? 'bg-[var(--bg-sidebar-active)] font-medium text-[var(--text-primary)]'
+                                ? 'font-medium text-[var(--text-primary)]'
                                 : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                             }`}
                         >
-                          <button
-                            type="button"
-                            aria-label={`打开会话 ${conv.title || '新对话'}`}
+                          <ConversationTitleButton
+                            title={conv.title}
+                            label={`打开会话 ${conv.title || '新对话'}`}
                             className="block w-full cursor-pointer px-2 py-1.5 pr-10 text-left"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleSelectConv(conv.id);
-                            }}
+                            onOpen={() => void handleSelectConv(conv.id)}
+                            onRename={(title) =>
+                              renameConversation(conv.id, title, productDataScope(ws))
+                            }
                           >
                             <div className="flex min-w-0 items-center gap-1.5">
                               <MessageSquare
@@ -1035,12 +1264,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                                 {conv.title || '新对话'}
                               </span>
                             </div>
-                            {conv.messageCount > 0 && (
-                              <div className="mt-0.5 pl-[17px] text-xs text-[var(--text-tertiary)]">
-                                {conv.messageCount} 条消息
-                              </div>
-                            )}
-                          </button>
+                          </ConversationTitleButton>
                           <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100">
                             <button
                               type="button"
@@ -1054,15 +1278,12 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                           </div>
                         </div>
                         {children.map((child) => {
-                          const childMeta = conversations.find(
-                            (item) => item.id === child.conversation_id
-                          );
                           return (
                             <div
                               key={child.conversation_id}
-                              className={`group relative ml-3 rounded-md border-l border-[var(--border-secondary)] pl-1 text-xs transition-colors ${
+                              className={`group relative ml-3 rounded-md border-l border-[var(--border-secondary)] pl-1 text-xs transition-colors hover:bg-[var(--bg-hover)] focus-within:bg-[var(--bg-hover)] ${
                                 activeConvId === child.conversation_id
-                                  ? 'bg-[var(--bg-sidebar-active)] font-medium text-[var(--text-primary)]'
+                                  ? 'font-medium text-[var(--text-primary)]'
                                   : 'text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                               }`}
                             >
@@ -1119,11 +1340,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                                           {child.unread_count > 9 ? '9+' : child.unread_count}
                                         </span>
                                       )}
-                                    {!child.degraded && childMeta && childMeta.messageCount > 0 && (
-                                      <span className="shrink-0 text-[11px] text-[var(--text-tertiary)]">
-                                        {childMeta.messageCount}
-                                      </span>
-                                    )}
                                   </button>
                                   <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100">
                                     {child.launch_error && (
@@ -1183,20 +1399,15 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                       </div>
                     );
                   })}
-
-                  {hasMoreConvs && (
-                    <div className="mt-1 text-center">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setShowAllConvs(true);
-                        }}
-                        className="text-xs text-[var(--accent)] cursor-pointer hover:underline"
-                      >
-                        查看更多 ({filteredConversations.length - MAX_RECENT_CONVERSATIONS})...
-                      </button>
-                    </div>
+                  {conversationListNextOffset !== null && (
+                    <button
+                      type="button"
+                      disabled={loadingMoreConversations}
+                      onClick={() => void loadMoreConversations()}
+                      className="w-full px-2 py-2 text-left text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] disabled:opacity-60"
+                    >
+                      {loadingMoreConversations ? '加载中...' : '查看更多对话'}
+                    </button>
                   )}
                 </div>
               )}

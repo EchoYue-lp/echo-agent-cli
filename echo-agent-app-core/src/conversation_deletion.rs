@@ -12,11 +12,14 @@ use crate::tool_execution::{ToolExecutionRepository, ToolExecutionStatus, ToolEx
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use echo_agent::memory::{Conversation, ConversationStore, NewConversation};
+use echo_agent::sqlite::SqliteDatabase;
+use echo_agent::sqlite::rusqlite::{self, Connection, OptionalExtension, params};
 use echo_agent::state::RuntimeStateStore;
 use echo_agent::tools::artifact::ToolOutputArtifactConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +27,35 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 const TOMBSTONE_SCHEMA_VERSION: u32 = 2;
+
+/// Cleanup progress outlives deletion of the conversation row. It deliberately
+/// has no conversation foreign key: cascading it would lose unfinished cleanup.
+pub(crate) const CONVERSATION_DELETE_OPERATION_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS echo_agent_conversation_delete_operation (
+    scope_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    record_key TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    created_at BLOB NOT NULL CHECK (typeof(created_at) = 'blob' AND length(created_at) = 8),
+    completed_steps_json TEXT NOT NULL,
+    managed_delete_json TEXT,
+    PRIMARY KEY (scope_id, conversation_id),
+    UNIQUE (scope_id, record_key)
+);
+"#;
+
+pub(crate) fn ensure_conversation_deletion_schema(database: &SqliteDatabase) -> anyhow::Result<()> {
+    database.transaction_blocking(None, |transaction| {
+        transaction
+            .execute_batch(CONVERSATION_DELETE_OPERATION_DDL)
+            .map_err(|error| {
+                echo_agent::error::ReactError::Other(format!(
+                    "create conversation deletion schema: {error}"
+                ))
+            })
+    })?;
+    Ok(())
+}
 
 #[derive(Debug, Error)]
 pub enum ConversationDeletionError {
@@ -75,6 +107,8 @@ pub enum ConversationDeletionError {
     },
     #[error("conversation deletion product-data I/O failed: {0}")]
     ProductDataIo(String),
+    #[error("conversation deletion database failed: {0}")]
+    Database(String),
 }
 
 impl ConversationDeletionError {
@@ -117,6 +151,7 @@ pub(crate) struct ConversationDeletionRecoveryContext {
 #[serde(rename_all = "snake_case")]
 enum DeletionStep {
     AgentRouter,
+    WorkTodos,
     TaskRuntime,
     ToolExecutions,
     ChatEvents,
@@ -195,7 +230,12 @@ async fn delete_runtime_transcripts(
     runtime_state_ids: &[String],
 ) -> Result<(), ConversationDeletionError> {
     for runtime_id in runtime_state_ids {
-        if runtime_id == root_conversation_id {
+        if runtime_id == root_conversation_id
+            || crate::managed_runtime_identity::is_ordinary_runtime_generation(
+                runtime_id,
+                root_conversation_id,
+            )
+        {
             continue;
         }
         let authority = store
@@ -264,6 +304,8 @@ fn authority_commit_started(tombstone: &DeletionTombstone) -> bool {
 #[derive(Clone)]
 pub struct ConversationDeletionService {
     root: Arc<PathBuf>,
+    database: Result<SqliteDatabase, String>,
+    scope_id: String,
     locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
     product_data_io: crate::product_data_io::ProductDataIoService,
     #[cfg(test)]
@@ -341,6 +383,7 @@ impl ConversationDeletionService {
         Self::new(crate::data_root::user_data_path("conversation-deletions"))
     }
 
+    #[cfg(test)]
     pub fn at_default_root_with_product_data_io(
         product_data_io: crate::product_data_io::ProductDataIoService,
     ) -> Self {
@@ -355,12 +398,50 @@ impl ConversationDeletionService {
         Self::new_with_product_data_io(root, crate::product_data_io::ProductDataIoService::new())
     }
 
+    #[cfg(test)]
     pub fn new_with_product_data_io(
         root: impl Into<PathBuf>,
         product_data_io: crate::product_data_io::ProductDataIoService,
     ) -> Self {
+        let root = root.into();
+        let database = SqliteDatabase::open_user_core(root.join("state.sqlite"), "deletion-test")
+            .map_err(|error| error.to_string())
+            .and_then(|database| {
+                ensure_conversation_deletion_schema(&database)
+                    .map_err(|error| error.to_string())?;
+                Ok(database)
+            });
+        Self::with_database_result(root, database, "user".to_string(), product_data_io)
+    }
+
+    /// Inject the same business owner used by the conversation/runtime stores.
+    /// No file coordinator is opened and no old deletion marker is read.
+    pub fn from_database(
+        database: SqliteDatabase,
+        product_data_io: crate::product_data_io::ProductDataIoService,
+    ) -> Result<Self, ConversationDeletionError> {
+        ensure_conversation_deletion_schema(&database)
+            .map_err(|error| ConversationDeletionError::Database(error.to_string()))?;
+        let scope_id = crate::state::business_schema::business_scope_id(&database);
+        let diagnostic_root = database.path().join("conversation-delete-operation");
+        Ok(Self::with_database_result(
+            diagnostic_root,
+            Ok(database),
+            scope_id,
+            product_data_io,
+        ))
+    }
+
+    fn with_database_result(
+        root: PathBuf,
+        database: Result<SqliteDatabase, String>,
+        scope_id: String,
+        product_data_io: crate::product_data_io::ProductDataIoService,
+    ) -> Self {
         Self {
-            root: Arc::new(root.into()),
+            root: Arc::new(root),
+            database,
+            scope_id,
             locks: Arc::new(DashMap::new()),
             product_data_io,
             #[cfg(test)]
@@ -452,6 +533,42 @@ impl ConversationDeletionService {
         .map_err(|error| ConversationDeletionError::ProductDataIo(error.to_string()))?
     }
 
+    async fn cleanup_session_work_todos(
+        &self,
+        io: DeletionIo<'_>,
+        workspace_io_receipt: Option<crate::state::ScopedWorkspaceIoReceipt>,
+        tombstone_path: &Path,
+        tombstone: &mut DeletionTombstone,
+        conversation_id: &str,
+        task_runtime: Option<Arc<TaskRuntimeStore>>,
+    ) -> Result<(), ConversationDeletionError> {
+        if tombstone.completed.contains(&DeletionStep::WorkTodos) {
+            return Ok(());
+        }
+        let conversation = conversation_id.to_string();
+        self.run_io(
+            io,
+            workspace_io_receipt.clone(),
+            "remove conversation Todo current rows",
+            move |_service| match task_runtime {
+                Some(runtime) => runtime
+                    .remove_conversation_work_todos(&conversation)
+                    .map(|_| ())
+                    .map_err(|error| ConversationDeletionError::TaskRuntime(error.to_string())),
+                None => Ok(()),
+            },
+        )
+        .await?;
+        self.complete_step_io(
+            io,
+            workspace_io_receipt,
+            tombstone_path,
+            tombstone,
+            DeletionStep::WorkTodos,
+        )
+        .await
+    }
+
     pub async fn ensure_admission_allowed(
         &self,
         conversation_id: &str,
@@ -500,8 +617,10 @@ impl ConversationDeletionService {
         conversation: NewConversation,
         workspace: Option<crate::state::ScopedWorkspaceIoReceipt>,
     ) -> Result<Conversation, ConversationDeletionError> {
-        self.write_conversation(store, conversation, false, workspace, |_| Ok(()))
-            .await
+        self.write_conversation(store, conversation, false, workspace, |_| {
+            Box::pin(std::future::ready(Ok(())))
+        })
+        .await
     }
 
     pub(crate) async fn create_conversation_guarded(
@@ -509,7 +628,11 @@ impl ConversationDeletionService {
         store: &dyn ConversationStore,
         conversation: NewConversation,
         workspace: Option<crate::state::ScopedWorkspaceIoReceipt>,
-        guard: impl FnOnce(&str) -> Result<(), ConversationDeletionError>,
+        guard: impl FnOnce(
+            String,
+        )
+            -> futures::future::BoxFuture<'static, Result<(), ConversationDeletionError>>
+        + Send,
     ) -> Result<Conversation, ConversationDeletionError> {
         self.write_conversation(store, conversation, false, workspace, guard)
             .await
@@ -521,8 +644,10 @@ impl ConversationDeletionService {
         conversation: NewConversation,
         workspace: Option<crate::state::ScopedWorkspaceIoReceipt>,
     ) -> Result<Conversation, ConversationDeletionError> {
-        self.write_conversation(store, conversation, true, workspace, |_| Ok(()))
-            .await
+        self.write_conversation(store, conversation, true, workspace, |_| {
+            Box::pin(std::future::ready(Ok(())))
+        })
+        .await
     }
 
     pub(crate) async fn ensure_conversation_guarded(
@@ -530,7 +655,11 @@ impl ConversationDeletionService {
         store: &dyn ConversationStore,
         conversation: NewConversation,
         workspace: Option<crate::state::ScopedWorkspaceIoReceipt>,
-        guard: impl FnOnce(&str) -> Result<(), ConversationDeletionError>,
+        guard: impl FnOnce(
+            String,
+        )
+            -> futures::future::BoxFuture<'static, Result<(), ConversationDeletionError>>
+        + Send,
     ) -> Result<Conversation, ConversationDeletionError> {
         self.write_conversation(store, conversation, true, workspace, guard)
             .await
@@ -570,7 +699,7 @@ impl ConversationDeletionService {
             conversation_id,
             turn_id,
             workspace,
-            |_| Ok(()),
+            |_| Box::pin(std::future::ready(Ok(()))),
         )
         .await
     }
@@ -585,14 +714,18 @@ impl ConversationDeletionService {
         conversation_id: &str,
         turn_id: impl Into<String>,
         workspace: Option<crate::state::ScopedWorkspaceIoReceipt>,
-        guard: impl FnOnce(&str) -> Result<(), ConversationDeletionError>,
+        guard: impl FnOnce(
+            String,
+        )
+            -> futures::future::BoxFuture<'static, Result<(), ConversationDeletionError>>
+        + Send,
     ) -> Result<ForegroundTurnLease, ConversationDeletionError> {
         let conversation_id = validated_id(conversation_id)?.to_string();
         let registration = self.lock_registration(&conversation_id);
         let _identity_lock = registration.lock.lock().await;
         self.ensure_admission_allowed(&conversation_id, workspace)
             .await?;
-        guard(&conversation_id)?;
+        guard(conversation_id.clone()).await?;
         foreground_turns
             .begin_scoped(workspace_id, surface, conversation_id, turn_id)
             .map_err(ConversationDeletionError::Foreground)
@@ -654,7 +787,7 @@ impl ConversationDeletionService {
                 if first_error.is_none() {
                     first_error = Some(ConversationDeletionError::CorruptTombstone {
                         path,
-                        message: "tombstone filename does not match its conversation identity"
+                        message: "deletion record key does not match its conversation identity"
                             .to_string(),
                     });
                 }
@@ -778,6 +911,7 @@ impl ConversationDeletionService {
                     tombstone,
                     context.conversation_store.as_ref(),
                     context.runtime_state.as_deref(),
+                    context.task_runtime.clone(),
                     DeletionIo::Flow(flow),
                     Some(context.workspace_io_receipt.clone()),
                 )
@@ -803,14 +937,31 @@ impl ConversationDeletionService {
         conversation: NewConversation,
         ensure: bool,
         workspace: Option<crate::state::ScopedWorkspaceIoReceipt>,
-        guard: impl FnOnce(&str) -> Result<(), ConversationDeletionError>,
+        guard: impl FnOnce(
+            String,
+        )
+            -> futures::future::BoxFuture<'static, Result<(), ConversationDeletionError>>
+        + Send,
     ) -> Result<Conversation, ConversationDeletionError> {
         let conversation_id = validated_id(&conversation.conversation_id)?.to_string();
         let registration = self.lock_registration(&conversation_id);
         let _identity_lock = registration.lock.lock().await;
         self.ensure_admission_allowed(&conversation_id, workspace)
             .await?;
-        guard(&conversation_id)?;
+        guard(conversation_id.clone()).await?;
+        if crate::managed_runtime_identity::is_reserved_ordinary_runtime_id(
+            &conversation.conversation_id,
+        ) && (!ensure
+            || store
+                .get_conversation(&conversation.conversation_id)
+                .await
+                .map_err(|error| ConversationDeletionError::ConversationStore(error.to_string()))?
+                .is_none())
+        {
+            return Err(ConversationDeletionError::ConversationStore(
+                crate::managed_runtime_identity::RESERVED_CONVERSATION_ID.into(),
+            ));
+        }
         if store.projection_capability()
             == echo_agent::memory::ConversationProjectionCapability::AtomicV1
         {
@@ -827,23 +978,58 @@ impl ConversationDeletionService {
                     "conversation '{conversation_id}' already exists"
                 )));
             }
+            // Ordinary ensure/late input never revives a deleted identity.
+            // Only explicit create consumes the original Deleted epoch CAS.
+            let expected_tombstone_epoch = if ensure {
+                None
+            } else {
+                match store
+                    .get_projection_authority(&conversation_id)
+                    .await
+                    .map_err(|error| {
+                        ConversationDeletionError::ConversationStore(error.to_string())
+                    })? {
+                    Some(authority) if authority.conversation_id != conversation_id => {
+                        return Err(ConversationDeletionError::ConversationStore(
+                            "conversation projection authority belongs to another identity".into(),
+                        ));
+                    }
+                    Some(authority)
+                        if authority.lifecycle
+                            == echo_agent::memory::ConversationProjectionLifecycle::Deleted =>
+                    {
+                        Some(authority.epoch)
+                    }
+                    _ => None,
+                }
+            };
             let receipt = store
                 .ensure_projection_epoch(echo_agent::memory::EnsureConversationProjectionRequest {
                     conversation,
-                    expected_tombstone_epoch: None,
+                    expected_tombstone_epoch,
                 })
                 .await
                 .map_err(|error| ConversationDeletionError::ConversationStore(error.to_string()))?;
-            let admitted = if ensure {
-                matches!(
-                    receipt.status,
-                    echo_agent::memory::ConversationProjectionEpochStatus::Created
-                        | echo_agent::memory::ConversationProjectionEpochStatus::AdoptedLegacy
-                        | echo_agent::memory::ConversationProjectionEpochStatus::Existing
-                )
-            } else {
-                receipt.status == echo_agent::memory::ConversationProjectionEpochStatus::Created
-            };
+            let admitted =
+                if ensure {
+                    matches!(
+                        receipt.status,
+                        echo_agent::memory::ConversationProjectionEpochStatus::Created
+                            | echo_agent::memory::ConversationProjectionEpochStatus::AdoptedLegacy
+                            | echo_agent::memory::ConversationProjectionEpochStatus::Existing
+                    )
+                } else {
+                    receipt.authority.conversation_id == conversation_id
+                        && receipt.authority.lifecycle
+                            == echo_agent::memory::ConversationProjectionLifecycle::Live
+                        && match expected_tombstone_epoch {
+                            None => receipt.status
+                                == echo_agent::memory::ConversationProjectionEpochStatus::Created,
+                            Some(previous_epoch) => receipt.status
+                                == echo_agent::memory::ConversationProjectionEpochStatus::Recreated
+                                && previous_epoch.checked_add(1) == Some(receipt.authority.epoch),
+                        }
+                };
             if !admitted {
                 return Err(ConversationDeletionError::ConversationStore(format!(
                     "conversation projection epoch did not settle: {:?}",
@@ -1082,13 +1268,14 @@ impl ConversationDeletionService {
                     tombstone,
                     store.as_ref(),
                     runtime_state.as_deref(),
+                    task_runtime.clone(),
                     DeletionIo::Flow(flow),
                     Some(workspace_io_receipt.clone()),
                 )
                 .await;
         }
 
-        if let Some(store) = task_runtime {
+        if let Some(store) = task_runtime.clone() {
             quiesce_task_runs(&store, &conversation_id).await?;
             let remove_id = conversation_id.clone();
             crate::tasks::task_runtime::TaskRuntimeOperation::new(store)
@@ -1240,6 +1427,15 @@ impl ConversationDeletionService {
                     })?;
             }
         }
+        self.cleanup_session_work_todos(
+            DeletionIo::Flow(flow),
+            Some(workspace_io_receipt.clone()),
+            &tombstone_path,
+            &mut tombstone,
+            &conversation_id,
+            task_runtime.clone(),
+        )
+        .await?;
         self.complete_step_io(
             DeletionIo::Flow(flow),
             Some(workspace_io_receipt.clone()),
@@ -1294,6 +1490,7 @@ impl ConversationDeletionService {
         mut tombstone: DeletionTombstone,
         store: &dyn ConversationStore,
         runtime_state: Option<&dyn RuntimeStateStore>,
+        task_runtime: Option<Arc<TaskRuntimeStore>>,
         io: DeletionIo<'_>,
         workspace_io_receipt: Option<crate::state::ScopedWorkspaceIoReceipt>,
     ) -> Result<ConversationDeletionReceipt, ConversationDeletionError> {
@@ -1331,6 +1528,15 @@ impl ConversationDeletionService {
             }
             None => {}
         }
+        self.cleanup_session_work_todos(
+            io,
+            workspace_io_receipt.clone(),
+            path,
+            &mut tombstone,
+            conversation_id,
+            task_runtime,
+        )
+        .await?;
         if !tombstone.completed.contains(&DeletionStep::RuntimeState) {
             self.complete_step_io(
                 io,
@@ -1406,9 +1612,25 @@ impl ConversationDeletionService {
         }
     }
 
+    // This is a diagnostic identity, never a filesystem destination.
     fn tombstone_path(&self, conversation_id: &str) -> PathBuf {
-        let digest = Sha256::digest(conversation_id.as_bytes());
-        self.root.join(format!("{}.json", hex::encode(digest)))
+        self.root
+            .join(hex::encode(Sha256::digest(conversation_id.as_bytes())))
+    }
+
+    fn database(&self) -> Result<&SqliteDatabase, ConversationDeletionError> {
+        self.database
+            .as_ref()
+            .map_err(|error| ConversationDeletionError::Database(error.clone()))
+    }
+
+    fn record_key<'a>(&self, path: &'a Path) -> Result<&'a str, ConversationDeletionError> {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| ConversationDeletionError::CorruptTombstone {
+                path: path.to_path_buf(),
+                message: "invalid deletion operation identity".to_string(),
+            })
     }
 
     fn load_tombstone(
@@ -1416,76 +1638,42 @@ impl ConversationDeletionService {
         path: &Path,
         expected_conversation_id: &str,
     ) -> Result<Option<DeletionTombstone>, ConversationDeletionError> {
-        self.ensure_tombstone_root()?;
-        let tombstone = match self.read_tombstone(path) {
-            Ok(tombstone) => tombstone,
-            Err(ConversationDeletionError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        if tombstone.conversation_id != expected_conversation_id {
+        let key = self.record_key(path)?;
+        let stored = self
+            .database()?
+            .read_blocking(None, |connection| {
+                select_deletion_operation(connection, &self.scope_id, key).map_err(|error| {
+                    echo_agent::error::ReactError::Other(format!(
+                        "read conversation deletion operation: {error}"
+                    ))
+                })
+            })
+            .map_err(|error| ConversationDeletionError::Database(error.to_string()))?;
+        if let Some(tombstone) = &stored
+            && tombstone.conversation_id != expected_conversation_id
+        {
             return Err(ConversationDeletionError::CorruptTombstone {
                 path: path.to_path_buf(),
                 message: "conversation identity does not match".to_string(),
             });
         }
-        Ok(Some(tombstone))
-    }
-
-    fn read_tombstone(&self, path: &Path) -> Result<DeletionTombstone, ConversationDeletionError> {
-        self.ensure_tombstone_root()?;
-        let bytes = echo_agent::utils::fs::read_existing(path).map_err(|source| {
-            ConversationDeletionError::Io {
-                path: path.to_path_buf(),
-                source,
-            }
-        })?;
-        let tombstone: DeletionTombstone = serde_json::from_slice(&bytes).map_err(|error| {
-            ConversationDeletionError::CorruptTombstone {
-                path: path.to_path_buf(),
-                message: error.to_string(),
-            }
-        })?;
-        if tombstone.schema_version != TOMBSTONE_SCHEMA_VERSION {
-            return Err(ConversationDeletionError::CorruptTombstone {
-                path: path.to_path_buf(),
-                message: "schema version does not match".to_string(),
-            });
-        }
-        Ok(tombstone)
+        Ok(stored)
     }
 
     fn discover_tombstones_sync(
         &self,
     ) -> Result<Vec<(PathBuf, DeletionTombstone)>, ConversationDeletionError> {
-        self.ensure_tombstone_root()?;
-        let entries =
-            fs::read_dir(self.root.as_ref()).map_err(|source| ConversationDeletionError::Io {
-                path: self.root.as_ref().clone(),
-                source,
-            })?;
-        let mut paths = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|source| ConversationDeletionError::Io {
-                path: self.root.as_ref().clone(),
-                source,
-            })?;
-            let path = entry.path();
-            if path.extension().and_then(std::ffi::OsStr::to_str) == Some("json") {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-        paths
-            .into_iter()
-            .map(|path| {
-                self.read_tombstone(&path)
-                    .map(|tombstone| (path, tombstone))
-            })
-            .collect()
+        self.database()?.read_blocking(None, |connection| {
+            let mut statement = connection.prepare(
+                "SELECT record_key, conversation_id, schema_version, created_at, completed_steps_json, managed_delete_json
+                 FROM echo_agent_conversation_delete_operation WHERE scope_id = ?1 ORDER BY record_key"
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            let rows = statement.query_map([&self.scope_id], decode_deletion_operation)
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            rows.map(|row| row.map(|(key, operation)| (self.root.join(key), operation))
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string())))
+                .collect()
+        }).map_err(|error| ConversationDeletionError::Database(error.to_string()))
     }
 
     async fn complete_step_io(
@@ -1516,107 +1704,158 @@ impl ConversationDeletionService {
         path: &Path,
         tombstone: &DeletionTombstone,
     ) -> Result<(), ConversationDeletionError> {
+        if let Some(request) = &tombstone.managed_delete {
+            request
+                .validate()
+                .map_err(|error| ConversationDeletionError::CorruptTombstone {
+                    path: path.to_path_buf(),
+                    message: error.to_string(),
+                })?;
+            if request.conversation_id != tombstone.conversation_id {
+                return Err(ConversationDeletionError::CorruptTombstone {
+                    path: path.to_path_buf(),
+                    message: "managed delete request belongs to another conversation".to_string(),
+                });
+            }
+        }
         #[cfg(test)]
-        if tombstone.completed.is_empty() && self.take_io_fault(DeletionIoFault::InitialTombstone) {
-            return Err(ConversationDeletionError::Io {
+        if self.take_io_fault(DeletionIoFault::CreateRootBarrier)
+            || (tombstone.completed.is_empty()
+                && self.take_io_fault(DeletionIoFault::InitialTombstone))
+        {
+            return Err(ConversationDeletionError::Database(
+                "injected deletion transaction admission failure".to_string(),
+            ));
+        }
+        if self.tombstone_path(&tombstone.conversation_id) != path {
+            return Err(ConversationDeletionError::CorruptTombstone {
                 path: path.to_path_buf(),
-                source: std::io::Error::other("injected initial tombstone persistence failure"),
+                message: "deletion operation key does not match conversation identity".to_string(),
             });
         }
-        self.ensure_tombstone_root()?;
-        let bytes = serde_json::to_vec(tombstone).map_err(|error| {
-            ConversationDeletionError::CorruptTombstone {
-                path: path.to_path_buf(),
-                message: error.to_string(),
+        let key = self.record_key(path)?;
+        self.database()?.transaction_blocking(None, |transaction| {
+            let mut next = tombstone.clone();
+            if let Some(existing) = select_deletion_operation(transaction, &self.scope_id, key)
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?
+            {
+                if existing.conversation_id != next.conversation_id || existing.created_at_ms != next.created_at_ms {
+                    return Err(echo_agent::error::ReactError::Other("deletion operation generation changed".to_string()));
+                }
+                // Repeated cleanup may only advance progress. A late update must
+                // not erase an already committed step or replace its delete id.
+                next.completed.extend(existing.completed);
+                match (&existing.managed_delete, &next.managed_delete) {
+                    (Some(previous), Some(current)) if previous.operation_id != current.operation_id
+                        || previous.payload_digest != current.payload_digest => {
+                        return Err(echo_agent::error::ReactError::Other("managed deletion identity changed".to_string()));
+                    }
+                    (Some(previous), None) => next.managed_delete = Some(previous.clone()),
+                    _ => {}
+                }
             }
-        })?;
-        echo_agent::utils::fs::atomic_write(path, &bytes).map_err(|source| {
-            ConversationDeletionError::Io {
-                path: path.to_path_buf(),
-                source,
-            }
-        })
+            let steps = serde_json::to_string(&next.completed).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            let managed = next.managed_delete.as_ref().map(serde_json::to_string).transpose()
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            transaction.execute(
+                "INSERT INTO echo_agent_conversation_delete_operation
+                    (scope_id, conversation_id, record_key, schema_version, created_at, completed_steps_json, managed_delete_json)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(scope_id,conversation_id) DO UPDATE SET completed_steps_json=excluded.completed_steps_json,
+                    managed_delete_json=excluded.managed_delete_json",
+                params![self.scope_id, next.conversation_id, key, next.schema_version,
+                    next.created_at_ms.to_be_bytes().as_slice(), steps, managed]
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            Ok(())
+        }).map_err(|error| ConversationDeletionError::Database(error.to_string()))
     }
 
     fn remove_tombstone(&self, path: &Path) -> Result<(), ConversationDeletionError> {
-        self.ensure_tombstone_root()?;
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(source) => {
-                return Err(ConversationDeletionError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(ConversationDeletionError::CorruptTombstone {
-                path: path.to_path_buf(),
-                message: "completed tombstone path is not a real file".to_string(),
-            });
-        }
         #[cfg(test)]
         if self.take_io_fault(DeletionIoFault::RemoveFileBarrier) {
-            return Err(ConversationDeletionError::Io {
-                path: path.to_path_buf(),
-                source: std::io::Error::other(
-                    "injected tombstone unlink durability barrier failure",
-                ),
-            });
+            return Err(ConversationDeletionError::Database(
+                "injected deletion operation retirement failure".to_string(),
+            ));
         }
-        echo_agent::utils::fs::remove_file_durable(path)
-            .map(|_removed| ())
-            .map_err(|source| ConversationDeletionError::Io {
-                path: path.to_path_buf(),
-                source,
-            })
+        let key = self.record_key(path)?;
+        self.database()?.transaction_blocking(None, |transaction| {
+            transaction.execute(
+                "DELETE FROM echo_agent_conversation_delete_operation WHERE scope_id=?1 AND record_key=?2",
+                params![self.scope_id, key]
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            Ok(())
+        }).map_err(|error| ConversationDeletionError::Database(error.to_string()))
     }
+}
 
-    fn ensure_tombstone_root(&self) -> Result<(), ConversationDeletionError> {
-        match fs::symlink_metadata(self.root.as_ref()) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
-            Ok(_) => Err(ConversationDeletionError::UnsafeTombstoneRoot {
-                path: self.root.as_ref().clone(),
-                message: "coordinator root is not a real directory".to_string(),
-            }),
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                #[cfg(test)]
-                if self.take_io_fault(DeletionIoFault::CreateRootBarrier) {
-                    return Err(ConversationDeletionError::Io {
-                        path: self.root.as_ref().clone(),
-                        source: std::io::Error::other(
-                            "injected tombstone mkdir durability barrier failure",
-                        ),
-                    });
-                }
-                echo_agent::utils::fs::create_dir_all_durable(self.root.as_ref()).map_err(
-                    |source| ConversationDeletionError::Io {
-                        path: self.root.as_ref().clone(),
-                        source,
-                    },
-                )?;
-                let metadata = fs::symlink_metadata(self.root.as_ref()).map_err(|source| {
-                    ConversationDeletionError::Io {
-                        path: self.root.as_ref().clone(),
-                        source,
-                    }
-                })?;
-                if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                    Ok(())
-                } else {
-                    Err(ConversationDeletionError::UnsafeTombstoneRoot {
-                        path: self.root.as_ref().clone(),
-                        message: "new coordinator root is not a real directory".to_string(),
-                    })
-                }
-            }
-            Err(source) => Err(ConversationDeletionError::Io {
-                path: self.root.as_ref().clone(),
-                source,
-            }),
+fn decode_deletion_operation(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(String, DeletionTombstone)> {
+    fn invalid(
+        index: usize,
+        error: impl std::error::Error + Send + Sync + 'static,
+    ) -> rusqlite::Error {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    }
+    let key: String = row.get(0)?;
+    let conversation_id: String = row.get(1)?;
+    let schema_version: u32 = row.get(2)?;
+    if schema_version != TOMBSTONE_SCHEMA_VERSION {
+        return Err(invalid(
+            2,
+            std::io::Error::other("deletion operation schema version does not match"),
+        ));
+    }
+    let created_at: Vec<u8> = row.get(3)?;
+    let bytes: [u8; 8] = created_at.try_into().map_err(|_| {
+        invalid(
+            3,
+            std::io::Error::other("invalid deletion creation sequence"),
+        )
+    })?;
+    let steps: String = row.get(4)?;
+    let managed: Option<String> = row.get(5)?;
+    let managed_delete: Option<echo_agent::memory::ManagedConversationDelete> = managed
+        .map(|text| serde_json::from_str(&text))
+        .transpose()
+        .map_err(|error| invalid(5, error))?;
+    if let Some(request) = &managed_delete {
+        request
+            .validate()
+            .map_err(|error| invalid(5, std::io::Error::other(error.to_string())))?;
+        if request.conversation_id != conversation_id {
+            return Err(invalid(
+                5,
+                std::io::Error::other("managed delete request belongs to another conversation"),
+            ));
         }
     }
+    Ok((
+        key,
+        DeletionTombstone {
+            schema_version,
+            conversation_id,
+            created_at_ms: u64::from_be_bytes(bytes),
+            completed: serde_json::from_str(&steps).map_err(|error| invalid(4, error))?,
+            managed_delete,
+        },
+    ))
+}
+
+fn select_deletion_operation(
+    connection: &Connection,
+    scope_id: &str,
+    record_key: &str,
+) -> rusqlite::Result<Option<DeletionTombstone>> {
+    connection.query_row(
+        "SELECT record_key, conversation_id, schema_version, created_at, completed_steps_json, managed_delete_json
+         FROM echo_agent_conversation_delete_operation WHERE scope_id=?1 AND record_key=?2",
+        params![scope_id, record_key], decode_deletion_operation,
+    ).optional().map(|record| record.map(|(_, operation)| operation))
 }
 
 fn validated_id(conversation_id: &str) -> Result<&str, ConversationDeletionError> {
@@ -1669,7 +1908,14 @@ async fn begin_runtime_lineage_retirements(
             runtime_state
                 .runtime_state_ids(conversation_id)
                 .await
-                .map_err(|error| ConversationDeletionError::RuntimeState(error.to_string()))?,
+                .map_err(|error| ConversationDeletionError::RuntimeState(error.to_string()))?
+                .into_iter()
+                .filter(|runtime_id| {
+                    !crate::managed_runtime_identity::is_ordinary_runtime_generation(
+                        runtime_id,
+                        conversation_id,
+                    )
+                }),
         );
     }
     let mut receipts = Vec::with_capacity(keys.len());
@@ -1714,7 +1960,8 @@ fn terminate_active_tools(
     conversation_id: &str,
 ) -> Result<(), ConversationDeletionError> {
     let active = repository
-        .summaries_for_conversation(workspace_id, conversation_id)
+        .checked_summaries_for_conversation(workspace_id, conversation_id)
+        .map_err(|error| ConversationDeletionError::ToolExecution(error.to_string()))?
         .into_iter()
         .filter(|summary| summary.status == ToolExecutionStatus::Running)
         .collect::<Vec<ToolExecutionSummary>>();
@@ -1773,6 +2020,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn foreign_managed_delete_request_is_rejected_before_any_cleanup()
+    -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = file_store(&temp.path().join("conversations"))?;
+        let service = ConversationDeletionService::new(temp.path().join("deletions"));
+        for id in ["conversation-a", "conversation-b"] {
+            service
+                .ensure_conversation(store.as_ref(), conversation(id), None)
+                .await?;
+        }
+        let request_a = prepare_managed_delete(store.as_ref(), "conversation-a").await?;
+        let request_b = prepare_managed_delete(store.as_ref(), "conversation-b").await?;
+        let key = service.tombstone_path("conversation-a");
+        let mut operation = DeletionTombstone::new("conversation-a");
+        operation
+            .completed
+            .insert(DeletionStep::ConversationCommitStarted);
+        operation.managed_delete = Some(request_b.clone());
+        assert!(service.persist_tombstone(&key, &operation).is_err());
+        assert!(service.load_tombstone(&key, "conversation-a")?.is_none());
+        let mut bad_digest = request_a.clone();
+        bad_digest.payload_digest = "tampered".to_string();
+        operation.managed_delete = Some(bad_digest);
+        assert!(service.persist_tombstone(&key, &operation).is_err());
+        assert!(service.load_tombstone(&key, "conversation-a")?.is_none());
+
+        operation.managed_delete = Some(request_a.clone());
+        service.persist_tombstone(&key, &operation)?;
+        let foreign_payload = serde_json::to_string(&request_b)?;
+        service.database()?.transaction_blocking(None, |transaction| {
+            transaction.execute(
+                "UPDATE echo_agent_conversation_delete_operation SET managed_delete_json=?1 WHERE conversation_id='conversation-a'",
+                [&foreign_payload],
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            Ok(())
+        })?;
+        assert!(
+            service
+                .ensure_admission_allowed("conversation-a", None)
+                .await
+                .is_err()
+        );
+        let (router, deliveries) = router_context(temp.path());
+        assert!(
+            service
+                .recover_committed_deletions(recovery_context(
+                    temp.path(),
+                    store.clone(),
+                    None,
+                    router,
+                    deliveries,
+                )?)
+                .await
+                .is_err()
+        );
+        for request in [request_a, request_b] {
+            assert!(
+                store
+                    .get_conversation(&request.conversation_id)
+                    .await?
+                    .is_some()
+            );
+            let authority = store
+                .get_projection_authority(&request.conversation_id)
+                .await?
+                .ok_or("conversation authority disappeared")?;
+            assert_eq!(authority.epoch, request.expected_epoch);
+            assert_eq!(
+                authority.lifecycle,
+                echo_agent::memory::ConversationProjectionLifecycle::Live
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deletion_operation_is_sql_current_state_and_reopens_without_files()
+    -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let database =
+            SqliteDatabase::open_user_core(temp.path().join("state.sqlite"), "delete-probe")?;
+        let service = ConversationDeletionService::from_database(
+            database.clone(),
+            crate::product_data_io::ProductDataIoService::new(),
+        )?;
+        let id = "delete-probe";
+        let mut operation = DeletionTombstone::new(id);
+        operation.completed.insert(DeletionStep::AgentRouter);
+        let key = service.tombstone_path(id);
+        service.persist_tombstone(&key, &operation)?;
+        // The old API carries diagnostic PathBuf values, but never creates a
+        // physical marker or a directory named after the conversation.
+        assert!(!key.exists());
+        assert!(!temp.path().join("conversation-deletions").exists());
+        drop(service);
+        let reopened = ConversationDeletionService::from_database(
+            database,
+            crate::product_data_io::ProductDataIoService::new(),
+        )?;
+        let retained = reopened
+            .load_tombstone(&reopened.tombstone_path(id), id)?
+            .ok_or("deletion operation disappeared")?;
+        assert_eq!(retained.completed, operation.completed);
+        assert_eq!(reopened.discover_tombstones_sync()?.len(), 1);
+        reopened.remove_tombstone(&reopened.tombstone_path(id))?;
+        assert!(reopened.discover_tombstones_sync()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_sql_commit_does_not_publish_deletion_progress() -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let service = ConversationDeletionService::new(temp.path().join("deletions"));
+        let database = service.database()?;
+        database.transaction_blocking(None, |transaction| {
+            transaction.execute_batch(
+                "CREATE TABLE echo_agent_delete_commit_parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE echo_agent_delete_commit_child(id INTEGER REFERENCES echo_agent_delete_commit_parent(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER echo_agent_delete_commit_fault AFTER INSERT ON echo_agent_conversation_delete_operation
+                    BEGIN INSERT INTO echo_agent_delete_commit_child VALUES(1); END;"
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+        })?;
+        let id = "commit-failure";
+        let key = service.tombstone_path(id);
+        let operation = DeletionTombstone::new(id);
+        // INSERT itself succeeds; the deferred foreign key fails only at COMMIT.
+        assert!(service.persist_tombstone(&key, &operation).is_err());
+        assert!(service.load_tombstone(&key, id)?.is_none());
+        database.transaction_blocking(None, |transaction| {
+            transaction
+                .execute_batch("DROP TRIGGER echo_agent_delete_commit_fault")
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+        })?;
+        service.persist_tombstone(&key, &operation)?;
+        assert!(service.load_tombstone(&key, id)?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupt_sql_progress_fails_admission_without_reading_old_marker()
+    -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let service = ConversationDeletionService::new(temp.path().join("deletions"));
+        let id = "corrupt-progress";
+        let key = service.tombstone_path(id);
+        let operation = DeletionTombstone::new(id);
+        service.persist_tombstone(&key, &operation)?;
+        service.database()?.transaction_blocking(None, |transaction| {
+            transaction.execute("UPDATE echo_agent_conversation_delete_operation SET completed_steps_json='{' WHERE conversation_id=?1", [id])
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            Ok(())
+        })?;
+        assert!(matches!(
+            service.ensure_admission_allowed(id, None).await,
+            Err(ConversationDeletionError::Database(_))
+        ));
+        let retained: String = service.database()?.read_blocking(None, |connection| {
+            connection.query_row("SELECT completed_steps_json FROM echo_agent_conversation_delete_operation WHERE conversation_id=?1", [id], |row| row.get(0))
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+        })?;
+        assert_eq!(retained, "{");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn managed_conversation_ensure_is_repeatable_after_epoch_admission()
     -> Result<(), Box<dyn Error>> {
         let temp = tempfile::tempdir()?;
@@ -1803,6 +2215,229 @@ mod tests {
                 .create_conversation(store.as_ref(), conversation("repeated"), None)
                 .await
                 .is_err()
+        );
+        Ok(())
+    }
+
+    fn sqlite_create_fixture(
+        root: &Path,
+    ) -> Result<
+        (
+            ConversationDeletionService,
+            echo_agent::memory::SqliteConversationStore,
+        ),
+        Box<dyn Error>,
+    > {
+        let database = SqliteDatabase::open_workspace_core(
+            root.join("state.sqlite"),
+            "explicit-create-generation",
+            "explicit-create-workspace",
+        )?;
+        let store = echo_agent::memory::SqliteConversationStore::from_database(database.clone())?;
+        let service = ConversationDeletionService::from_database(
+            database,
+            crate::product_data_io::ProductDataIoService::new(),
+        )?;
+        Ok((service, store))
+    }
+
+    #[tokio::test]
+    async fn explicit_sqlite_create_reuses_deleted_epoch_without_reviving_ensure()
+    -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let (service, store) = sqlite_create_fixture(temp.path())?;
+        let id = "explicit-recreation";
+        service
+            .create_conversation(&store, conversation(id), None)
+            .await?;
+        let first = store
+            .get_projection_authority(id)
+            .await?
+            .ok_or("initial SQL conversation authority missing")?;
+        assert_eq!(
+            first.lifecycle,
+            echo_agent::memory::ConversationProjectionLifecycle::Live
+        );
+        assert!(
+            service
+                .create_conversation(&store, conversation(id), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store.get_projection_authority(id).await?,
+            Some(first.clone())
+        );
+
+        // This is a SQL create/CAS mechanism control; the separate registered
+        // workspace regression owns complete aggregate deletion/physical EOF.
+        let delete = echo_agent::memory::ManagedConversationDelete::prepare(id, first.epoch)?;
+        let deleted = store.delete_managed_conversation(delete.clone()).await?;
+        assert_eq!(
+            deleted.status,
+            echo_agent::memory::ManagedConversationDeleteStatus::Deleted
+        );
+        let tombstoned = store
+            .get_projection_authority(id)
+            .await?
+            .ok_or("deleted SQL authority missing")?;
+        assert_eq!(
+            tombstoned.lifecycle,
+            echo_agent::memory::ConversationProjectionLifecycle::Deleted
+        );
+        assert_eq!(tombstoned.epoch, first.epoch);
+        assert!(store.get_conversation(id).await?.is_none());
+        assert!(
+            service
+                .ensure_conversation(&store, conversation(id), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store.get_projection_authority(id).await?,
+            Some(tombstoned.clone())
+        );
+
+        // The original Store continues to reject an inexact tombstone CAS.
+        let wrong_expected = first
+            .epoch
+            .checked_add(1)
+            .ok_or("fixture epoch exhausted")?;
+        let conflict = store
+            .ensure_projection_epoch(echo_agent::memory::EnsureConversationProjectionRequest {
+                conversation: conversation(id),
+                expected_tombstone_epoch: Some(wrong_expected),
+            })
+            .await?;
+        assert_eq!(
+            conflict.status,
+            echo_agent::memory::ConversationProjectionEpochStatus::EpochConflict
+        );
+        assert_eq!(conflict.authority, tombstoned);
+
+        let mut replacement = conversation(id);
+        replacement.user_id = "new-explicit-owner".into();
+        let recreated = service
+            .create_conversation(&store, replacement, None)
+            .await?;
+        assert_eq!(recreated.conversation_id, id);
+        assert_eq!(recreated.user_id, "new-explicit-owner");
+        let current = store
+            .get_projection_authority(id)
+            .await?
+            .ok_or("recreated SQL authority missing")?;
+        assert_eq!(
+            current.lifecycle,
+            echo_agent::memory::ConversationProjectionLifecycle::Live
+        );
+        assert_eq!(current.epoch, wrong_expected);
+        assert!(store.get_messages(id).await?.is_empty());
+        assert!(
+            service
+                .create_conversation(&store, conversation(id), None)
+                .await
+                .is_err()
+        );
+        service
+            .ensure_conversation(&store, conversation(id), None)
+            .await?;
+        assert_eq!(
+            store.get_projection_authority(id).await?,
+            Some(current.clone())
+        );
+        let late_delete = store.delete_managed_conversation(delete).await?;
+        assert_eq!(
+            late_delete.status,
+            echo_agent::memory::ManagedConversationDeleteStatus::AlreadyDeleted
+        );
+        assert_eq!(store.get_projection_authority(id).await?, Some(current));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_sqlite_recreate_preserves_aggregate_and_guard_admission()
+    -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let (service, store) = sqlite_create_fixture(temp.path())?;
+        let id = "blocked-explicit-recreation";
+        service
+            .create_conversation(&store, conversation(id), None)
+            .await?;
+        let original = store
+            .get_projection_authority(id)
+            .await?
+            .ok_or("SQL authority missing")?;
+        store
+            .delete_managed_conversation(echo_agent::memory::ManagedConversationDelete::prepare(
+                id,
+                original.epoch,
+            )?)
+            .await?;
+        let deleted = store
+            .get_projection_authority(id)
+            .await?
+            .ok_or("Deleted authority missing")?;
+        let marker_path = service.tombstone_path(id);
+        service.persist_tombstone(&marker_path, &DeletionTombstone::new(id))?;
+        let guard_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = guard_called.clone();
+        let error = service
+            .create_conversation_guarded(&store, conversation(id), None, move |_| {
+                Box::pin(async move {
+                    observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .await
+            .err()
+            .ok_or("pending aggregate marker allowed explicit recreation")?;
+        assert!(
+            matches!(error, ConversationDeletionError::DeletionPending(ref value) if value == id)
+        );
+        assert!(!guard_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            store.get_projection_authority(id).await?,
+            Some(deleted.clone())
+        );
+        assert!(store.get_conversation(id).await?.is_none());
+
+        // Removing this test's marker opens admission, but the real handoff
+        // guard must still run before the original Store may perform its CAS.
+        service.remove_tombstone(&marker_path)?;
+        let observed = guard_called.clone();
+        let error = service
+            .create_conversation_guarded(&store, conversation(id), None, move |value| {
+                Box::pin(async move {
+                    observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Err(ConversationDeletionError::HandoffPending(value))
+                })
+            })
+            .await
+            .err()
+            .ok_or("handoff guard allowed explicit recreation")?;
+        assert!(
+            matches!(error, ConversationDeletionError::HandoffPending(ref value) if value == id)
+        );
+        assert!(guard_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            store.get_projection_authority(id).await?,
+            Some(deleted.clone())
+        );
+        assert!(store.get_conversation(id).await?.is_none());
+
+        service
+            .create_conversation_guarded(&store, conversation(id), None, |_| {
+                Box::pin(std::future::ready(Ok(())))
+            })
+            .await?;
+        let recreated = store
+            .get_projection_authority(id)
+            .await?
+            .ok_or("new authority missing")?;
+        assert_eq!(Some(recreated.epoch), deleted.epoch.checked_add(1));
+        assert_eq!(
+            recreated.lifecycle,
+            echo_agent::memory::ConversationProjectionLifecycle::Live
         );
         Ok(())
     }
@@ -1858,16 +2493,16 @@ mod tests {
         service.fail_next_io(DeletionIoFault::CreateRootBarrier);
         let create_error = service.persist_tombstone(&path, &tombstone).err();
         assert!(create_error.is_some());
-        assert!(!path.exists());
+        assert!(service.load_tombstone(&path, id)?.is_none());
         service.persist_tombstone(&path, &tombstone)?;
-        assert!(path.is_file());
+        assert!(service.load_tombstone(&path, id)?.is_some());
 
         service.fail_next_io(DeletionIoFault::RemoveFileBarrier);
         let remove_error = service.remove_tombstone(&path).err();
         assert!(remove_error.is_some());
-        assert!(path.is_file());
+        assert!(service.load_tombstone(&path, id)?.is_some());
         service.remove_tombstone(&path)?;
-        assert!(!path.exists());
+        assert!(service.load_tombstone(&path, id)?.is_none());
         Ok(())
     }
 
@@ -1927,7 +2562,7 @@ mod tests {
         assert_eq!(receipts.len(), 1);
         assert!(receipts.first().is_some_and(|receipt| receipt.resumed));
         assert!(store.get_conversation(id).await?.is_none());
-        assert!(!path.exists());
+        assert!(service.load_tombstone(&path, id)?.is_none());
         assert!(router.records(&target).await?.is_empty());
         Ok(())
     }
@@ -1962,7 +2597,7 @@ mod tests {
         assert_eq!(receipt.conversation_id, id);
         assert!(receipt.resumed);
         assert!(!receipt.cleanup_pending);
-        assert!(!path.exists());
+        assert!(service.load_tombstone(&path, id)?.is_none());
         Ok(())
     }
 
@@ -1998,7 +2633,7 @@ mod tests {
             ConversationDeletionError::AmbiguousAuthorityCommit(ref found) if found == id
         ));
         assert!(store.get_conversation(id).await?.is_some());
-        assert!(path.is_file());
+        assert!(service.load_tombstone(&path, id)?.is_some());
         Ok(())
     }
 
@@ -2015,7 +2650,7 @@ mod tests {
         store.create_conversation(conversation(id)).await?;
         let original = prepare_managed_delete(store.as_ref(), id).await?;
         let mut checkpoint = AgentCheckpoint::new(id);
-        checkpoint.messages_json = AgentCheckpoint::serialize_payload(Vec::new(), None)?;
+        checkpoint.payload = AgentCheckpoint::prepare_payload(Vec::new(), None)?;
         runtime_state
             .save_checkpoint_for_scope(id, &checkpoint)
             .await?;
@@ -2048,7 +2683,7 @@ mod tests {
             serde_json::to_value(prepare_managed_delete(store.as_ref(), id).await?)?,
             serde_json::to_value(original)?
         );
-        assert!(path.is_file());
+        assert!(service.load_tombstone(&path, id)?.is_some());
         Ok(())
     }
 
@@ -2066,7 +2701,7 @@ mod tests {
         store.create_conversation(conversation(id)).await?;
         store.create_conversation(conversation(runtime_id)).await?;
         let mut checkpoint = AgentCheckpoint::new(runtime_id);
-        checkpoint.messages_json = AgentCheckpoint::serialize_payload(Vec::new(), None)?;
+        checkpoint.payload = AgentCheckpoint::prepare_payload(Vec::new(), None)?;
         runtime_state
             .save_checkpoint_for_scope(id, &checkpoint)
             .await?;
@@ -2103,7 +2738,7 @@ mod tests {
                 .map(|scope| scope.lifecycle),
             Some(echo_agent::state::RuntimeScopeLifecycle::Tombstoned)
         ));
-        assert!(!path.exists());
+        assert!(service.load_tombstone(&path, id)?.is_none());
         Ok(())
     }
 
@@ -2191,7 +2826,11 @@ mod tests {
         assert!(!receipt.resumed);
         assert!(!receipt.cleanup_pending);
         assert!(store.get_conversation(id).await?.is_none());
-        assert!(!service.tombstone_path(id).exists());
+        assert!(
+            service
+                .load_tombstone(&service.tombstone_path(id), id)?
+                .is_none()
+        );
         Ok(())
     }
 
@@ -2233,7 +2872,11 @@ mod tests {
             )
             .await?;
         assert!(first_receipt.cleanup_pending);
-        assert!(first.tombstone_path(id).is_file());
+        assert!(
+            first
+                .load_tombstone(&first.tombstone_path(id), id)?
+                .is_some()
+        );
         first_io
             .join_shutdown()
             .await
@@ -2263,7 +2906,11 @@ mod tests {
             .await?;
         assert!(reopened_receipt.resumed);
         assert!(!reopened_receipt.cleanup_pending);
-        assert!(!reopened.tombstone_path(id).exists());
+        assert!(
+            reopened
+                .load_tombstone(&reopened.tombstone_path(id), id)?
+                .is_none()
+        );
         Ok(())
     }
 
@@ -2304,7 +2951,7 @@ mod tests {
             .create_conversation(conversation(initial_runtime_id))
             .await?;
         let mut initial_checkpoint = AgentCheckpoint::new(initial_runtime_id);
-        initial_checkpoint.messages_json = AgentCheckpoint::serialize_payload(Vec::new(), None)?;
+        initial_checkpoint.payload = AgentCheckpoint::prepare_payload(Vec::new(), None)?;
         runtime_state
             .save_checkpoint_for_scope(product_id, &initial_checkpoint)
             .await?;
@@ -2351,7 +2998,7 @@ mod tests {
             .create_conversation(conversation(late_runtime_id))
             .await?;
         let mut late_checkpoint = AgentCheckpoint::new(late_runtime_id);
-        late_checkpoint.messages_json = AgentCheckpoint::serialize_payload(Vec::new(), None)?;
+        late_checkpoint.payload = AgentCheckpoint::prepare_payload(Vec::new(), None)?;
         runtime_state
             .save_checkpoint_for_scope(product_id, &late_checkpoint)
             .await?;
@@ -2381,8 +3028,14 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let store = file_store(&temp.path().join("state"))?;
         let service = ConversationDeletionService::new(temp.path().join("deletions"));
-        let task_runtime = Arc::new(TaskRuntimeStore::new_in_memory_with_shadow_root(
-            temp.path().join("task-runtime"),
+        let task_database = SqliteDatabase::open_in_memory_core(
+            echo_agent::sqlite::DatabaseKind::Workspace,
+            "workspace-delete-all",
+            Some("workspace-delete-all"),
+        )?;
+        let task_runtime = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+            task_database,
+            "workspace-delete-all",
         )?);
         let tools = Arc::new(ToolExecutionRepository::open(temp.path().join("tools"))?);
         let events = Arc::new(ChatEventLog::open(
@@ -2408,6 +3061,23 @@ mod tests {
             "test",
             AttendedMode::Attended,
         )?;
+        let task_database = task_runtime
+            .sqlite_database()
+            .ok_or_else(|| anyhow::anyhow!("TaskRuntime fixture database missing"))?;
+        let session_todos = crate::tasks::task_runtime::WorkArrangementStore::bind(
+            task_runtime.clone(),
+            run_id,
+            task_database.product_data_generation(),
+        )?;
+        session_todos.update(
+            crate::tasks::task_runtime::work_arrangement::WorkTodoInput {
+                todo_id: "delete-with-session".into(),
+                content: "conversation deletion removes this session Todo".into(),
+                status: crate::tasks::task_runtime::work_arrangement::WorkTodoStatus::Pending,
+            },
+            0,
+        )?;
+        let persisted_task_database = task_database.clone();
 
         let owner = ToolExecutionOwner::Chat {
             message_id: turn_id.to_string(),
@@ -2457,7 +3127,7 @@ mod tests {
         for runtime_id in runtime_ids {
             store.create_conversation(conversation(runtime_id)).await?;
             let mut checkpoint = AgentCheckpoint::new(runtime_id);
-            checkpoint.messages_json = AgentCheckpoint::serialize_payload(Vec::new(), None)?;
+            checkpoint.payload = AgentCheckpoint::prepare_payload(Vec::new(), None)?;
             runtime_state
                 .save_checkpoint_for_scope(id, &checkpoint)
                 .await?;
@@ -2525,6 +3195,17 @@ mod tests {
         assert!(!receipt.cleanup_pending);
         assert!(store.get_conversation(id).await?.is_none());
         assert!(task_runtime.list_runs_for_conversation(id)?.is_empty());
+        let remaining_session_todos: i64 =
+            persisted_task_database.read_blocking(None, |connection| {
+                connection
+                    .query_row(
+                        "SELECT count(*) FROM echo_agent_work_todo WHERE conversation_id=?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+            })?;
+        assert_eq!(remaining_session_todos, 0);
         assert!(tools.summaries_for_conversation("global", id).is_empty());
         assert!(
             events
@@ -2554,7 +3235,11 @@ mod tests {
         assert!(router.records(&inbox_target).await?.is_empty());
         assert!(!tool_artifact.path.exists());
         assert!(!user_input.exists());
-        assert!(!service.tombstone_path(id).exists());
+        assert!(
+            service
+                .load_tombstone(&service.tombstone_path(id), id)?
+                .is_none()
+        );
         Ok(())
     }
 }

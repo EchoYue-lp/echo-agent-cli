@@ -6,7 +6,7 @@
 //! - Repeated tool failures across multiple runs, only on explicit request
 
 use chrono::{DateTime, Utc};
-use echo_agent::evolution::{ChangeLog, JsonlChangeLog};
+use echo_agent::evolution::ChangeLog;
 use echo_agent::memory::{MemoryFilter, MemoryStatus, MemoryType, Store, TypedMemoryStore};
 use echo_agent::trace::{RunStore, ToolFailurePattern, TraceAnalyzer};
 use serde::{Deserialize, Serialize};
@@ -69,18 +69,26 @@ pub struct ActivityEntry {
 /// Dashboard for evolution system metrics.
 pub struct Dashboard {
     store: Arc<dyn Store>,
-    change_log: JsonlChangeLog,
+    change_log: Arc<dyn ChangeLog>,
     run_store: Option<Arc<dyn RunStore>>,
 }
 
 impl Dashboard {
-    /// Create a new dashboard.
-    pub fn new(store: Arc<dyn Store>, change_log: JsonlChangeLog) -> Self {
+    /// Create a dashboard over any durable change log (SQLite in Echo).
+    pub fn with_change_log(store: Arc<dyn Store>, change_log: Arc<dyn ChangeLog>) -> Self {
         Self {
             store,
             change_log,
             run_store: None,
         }
+    }
+
+    /// Create a dashboard over the shared SQLite evolution owner.
+    pub fn for_evolution_store(
+        store: Arc<dyn Store>,
+        evolution: &super::sqlite_ops::EvolutionStore,
+    ) -> Self {
+        Self::with_change_log(store, evolution.change_log_dyn())
     }
 
     /// Attach the existing trace store for explicit, on-demand diagnostics.

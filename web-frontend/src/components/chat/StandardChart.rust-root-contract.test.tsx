@@ -1,5 +1,6 @@
 // 原Root完整六模式测试通过后导出的实际JSON；不合成Chart事件或spec。
 // @vitest-environment jsdom
+import { historyDomainFixture, historyDomainRestore } from '../../testing/historyDomainFixture';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import original from '../../fixtures/standard-chart-real-root.json';
@@ -80,8 +81,17 @@ beforeEach(() => {
   ctx.assistantIdRef.current = rootId;
   ctx.currentMessageKeyRef.current = rootId;
   ctx.isCancelledRef.current = false;
-  mocks.get.mockResolvedValue({ messages: original.after_batch_messages });
-  mocks.restore.mockResolvedValue({ success: true });
+  mocks.get.mockResolvedValue(
+    historyDomainFixture(
+      original.after_batch_messages,
+      workspaceId,
+      conversationId,
+      'actual-root-dto'
+    )
+  );
+  mocks.restore.mockResolvedValue(
+    historyDomainRestore(workspaceId, conversationId, 'actual-root-dto')
+  );
   mocks.tools.mockResolvedValue([]);
 });
 afterEach(cleanup);
@@ -105,7 +115,9 @@ describe('真实标准工具Root数据消费', () => {
     expect(JSON.parse(screen.getByText(/\$schema/).textContent ?? 'null')).toEqual(
       original.actual_spec
     );
-    mocks.get.mockResolvedValue({ messages: original.cold_messages });
+    mocks.get.mockResolvedValue(
+      historyDomainFixture(original.cold_messages, workspaceId, conversationId, 'actual-root-dto')
+    );
     for (const envelope of events.slice(batch + 1)) handleChatEventEnvelope(envelope, ctx);
     expect(screen.getAllByRole('group', { name: '图表' })).toHaveLength(1);
     await waitFor(() => {

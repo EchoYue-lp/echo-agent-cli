@@ -12,7 +12,6 @@ export type RuntimeTaskEvent = {
    */
   seq: string;
   run_id: string;
-  task_id: string | null;
   step_id: string | null;
   event_type: RuntimeEventKind;
   payload: unknown;

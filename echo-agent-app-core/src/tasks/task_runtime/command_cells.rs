@@ -41,7 +41,7 @@ type FrameworkShutdownSettlement = Shared<BoxFuture<'static, Result<(), String>>
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RunCellScope {
-    workspace_id: String,
+    store_id: uuid::Uuid,
     run_id: String,
 }
 
@@ -54,6 +54,8 @@ struct ChatCellScope {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CommandCellWatchKey {
+    access_scope: Option<String>,
+    run_store_id: Option<uuid::Uuid>,
     workspace_id: String,
     conversation_id: String,
     run_id: Option<String>,
@@ -261,41 +263,44 @@ struct CommandCellLaunchObservation {
 
 pub struct CommandCellRuntimeService {
     inner: Arc<BackgroundCommandManager>,
-    launch_observations: Mutex<HashMap<String, CommandCellLaunchObservation>>,
-    run_cells: RwLock<HashMap<RunCellScope, HashSet<String>>>,
-    chat_cells: RwLock<HashMap<ChatCellScope, HashSet<String>>>,
-    cell_deadlines: RwLock<HashMap<String, chrono::DateTime<chrono::Utc>>>,
-    stores_by_workspace: RwLock<HashMap<String, Weak<TaskRuntimeStore>>>,
-    projection_degraded: RwLock<HashMap<String, CommandCellProjectionDebt>>,
+    launch_observations: Arc<Mutex<HashMap<String, CommandCellLaunchObservation>>>,
+    run_cells: Arc<RwLock<HashMap<RunCellScope, HashSet<String>>>>,
+    chat_cells: Arc<RwLock<HashMap<ChatCellScope, HashSet<String>>>>,
+    cell_deadlines: Arc<RwLock<HashMap<String, chrono::DateTime<chrono::Utc>>>>,
+    stores_by_workspace: Arc<RwLock<HashMap<String, Weak<TaskRuntimeStore>>>>,
+    projection_degraded: Arc<RwLock<HashMap<String, CommandCellProjectionDebt>>>,
     governor: Arc<super::executor::ProcessExecutionGovernor>,
     observers: TaskTracker,
     shutdown: CancellationToken,
     chat_events: Arc<crate::chat_event_log::ChatEventLog>,
     product_data_flow: crate::product_data_io::ProductDataIoFlow,
-    command_cell_watches: Mutex<CommandCellWatchRuntimeState>,
-    command_cell_delivery_agents: RwLock<
-        HashMap<
-            CommandCellDeliveryAgentKey,
-            std::sync::Weak<tokio::sync::RwLock<echo_agent::agent::ReactAgent>>,
+    command_cell_watches: Arc<Mutex<CommandCellWatchRuntimeState>>,
+    command_cell_delivery_agents: Arc<
+        RwLock<
+            HashMap<
+                CommandCellDeliveryAgentKey,
+                std::sync::Weak<tokio::sync::RwLock<echo_agent::agent::ReactAgent>>,
+            >,
         >,
     >,
-    foreground_turns: RwLock<Option<crate::foreground_turn::ForegroundTurnControl>>,
-    framework_shutdown: Mutex<Option<FrameworkShutdownSettlement>>,
-    command_cell_watch_recovery: tokio::sync::Mutex<CommandCellWatchRecoveryState>,
+    foreground_turns: Arc<RwLock<Option<crate::foreground_turn::ForegroundTurnControl>>>,
+    framework_shutdown: Arc<Mutex<Option<FrameworkShutdownSettlement>>>,
+    command_cell_watch_recovery: Arc<tokio::sync::Mutex<CommandCellWatchRecoveryState>>,
+    projection_bindings: Arc<Mutex<Vec<Weak<CommandCellRuntimeService>>>>,
     #[cfg(test)]
     command_cell_watch_recovery_barrier: Mutex<Option<CommandCellWatchRecoveryTestBarrier>>,
     #[cfg(test)]
     command_cell_watch_recovery_failures: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    command_cell_watch_started_barrier: Mutex<Option<CommandCellWatchStartedTestBarrier>>,
+    command_cell_watch_started_barrier: Arc<Mutex<Option<CommandCellWatchStartedTestBarrier>>>,
     #[cfg(test)]
-    command_cell_watch_snapshot_barrier: Mutex<Option<CommandCellWatchSnapshotTestBarrier>>,
+    command_cell_watch_snapshot_barrier: Arc<Mutex<Option<CommandCellWatchSnapshotTestBarrier>>>,
     #[cfg(test)]
-    command_cell_watch_lease_barrier: Mutex<Option<CommandCellWatchLeaseTestBarrier>>,
+    command_cell_watch_lease_barrier: Arc<Mutex<Option<CommandCellWatchLeaseTestBarrier>>>,
     #[cfg(test)]
-    launch_registration_barrier: Mutex<Option<CommandCellLaunchRegistrationTestBarrier>>,
+    launch_registration_barrier: Arc<Mutex<Option<CommandCellLaunchRegistrationTestBarrier>>>,
     #[cfg(test)]
-    shutdown_registration_probe: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    shutdown_registration_probe: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
 }
 
 impl CommandCellRuntimeService {
@@ -312,41 +317,121 @@ impl CommandCellRuntimeService {
                 BackgroundCommandManagerConfig::default(),
                 executor,
             )?),
-            launch_observations: Mutex::new(HashMap::new()),
-            run_cells: RwLock::new(HashMap::new()),
-            chat_cells: RwLock::new(HashMap::new()),
-            cell_deadlines: RwLock::new(HashMap::new()),
-            stores_by_workspace: RwLock::new(HashMap::new()),
-            projection_degraded: RwLock::new(HashMap::new()),
+            projection_bindings: Arc::new(Mutex::new(Vec::new())),
+            launch_observations: Arc::new(Mutex::new(HashMap::new())),
+            run_cells: Arc::new(RwLock::new(HashMap::new())),
+            chat_cells: Arc::new(RwLock::new(HashMap::new())),
+            cell_deadlines: Arc::new(RwLock::new(HashMap::new())),
+            stores_by_workspace: Arc::new(RwLock::new(HashMap::new())),
+            projection_degraded: Arc::new(RwLock::new(HashMap::new())),
             governor: super::executor::process_execution_governor(),
             observers: TaskTracker::new(),
             shutdown: CancellationToken::new(),
             chat_events,
             product_data_flow,
-            command_cell_watches: Mutex::new(CommandCellWatchRuntimeState::default()),
-            command_cell_delivery_agents: RwLock::new(HashMap::new()),
-            foreground_turns: RwLock::new(None),
-            framework_shutdown: Mutex::new(None),
-            command_cell_watch_recovery: tokio::sync::Mutex::new(
+            command_cell_watches: Arc::new(Mutex::new(CommandCellWatchRuntimeState::default())),
+            command_cell_delivery_agents: Arc::new(RwLock::new(HashMap::new())),
+            foreground_turns: Arc::new(RwLock::new(None)),
+            framework_shutdown: Arc::new(Mutex::new(None)),
+            command_cell_watch_recovery: Arc::new(tokio::sync::Mutex::new(
                 CommandCellWatchRecoveryState::default(),
-            ),
+            )),
             #[cfg(test)]
             command_cell_watch_recovery_barrier: Mutex::new(None),
             #[cfg(test)]
             command_cell_watch_recovery_failures: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            command_cell_watch_started_barrier: Mutex::new(None),
+            command_cell_watch_started_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
-            command_cell_watch_snapshot_barrier: Mutex::new(None),
+            command_cell_watch_snapshot_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
-            command_cell_watch_lease_barrier: Mutex::new(None),
+            command_cell_watch_lease_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
-            launch_registration_barrier: Mutex::new(None),
+            launch_registration_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
-            shutdown_registration_probe: Mutex::new(None),
+            shutdown_registration_probe: Arc::new(Mutex::new(None)),
         });
         service.spawn_started_command_cell_watch_recovery();
         Ok(service)
+    }
+
+    /// Bind only product projection to its original scope. The command
+    /// manager, physical watches, cancellation and shutdown stay shared.
+    pub fn for_chat_events(
+        self: &Arc<Self>,
+        chat_events: Arc<crate::chat_event_log::ChatEventLog>,
+    ) -> Arc<Self> {
+        if Arc::ptr_eq(&self.chat_events, &chat_events) {
+            return self.clone();
+        }
+        let database = chat_events.sqlite_database().ok();
+        let mut bindings = self
+            .projection_bindings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        bindings.retain(|binding| binding.strong_count() > 0);
+        let same_owner = |log: &crate::chat_event_log::ChatEventLog| {
+            database.as_ref().is_some_and(|database| {
+                log.sqlite_database()
+                    .is_ok_and(|other| database.same_owner(&other))
+            })
+        };
+        let mut recovery = if same_owner(&self.chat_events) {
+            Some(self.command_cell_watch_recovery.clone())
+        } else {
+            None
+        };
+        for existing in bindings.iter().filter_map(Weak::upgrade) {
+            if Arc::ptr_eq(&existing.chat_events, &chat_events) {
+                return existing;
+            }
+            if same_owner(&existing.chat_events) {
+                recovery = Some(existing.command_cell_watch_recovery.clone());
+            }
+        }
+        let recovery = recovery.unwrap_or_else(|| {
+            Arc::new(tokio::sync::Mutex::new(
+                CommandCellWatchRecoveryState::default(),
+            ))
+        });
+        let service = Arc::new(Self {
+            projection_bindings: self.projection_bindings.clone(),
+            inner: self.inner.clone(),
+            launch_observations: self.launch_observations.clone(),
+            run_cells: self.run_cells.clone(),
+            chat_cells: self.chat_cells.clone(),
+            cell_deadlines: self.cell_deadlines.clone(),
+            stores_by_workspace: self.stores_by_workspace.clone(),
+            projection_degraded: self.projection_degraded.clone(),
+            command_cell_watches: self.command_cell_watches.clone(),
+            command_cell_delivery_agents: self.command_cell_delivery_agents.clone(),
+            foreground_turns: self.foreground_turns.clone(),
+            framework_shutdown: self.framework_shutdown.clone(),
+            #[cfg(test)]
+            command_cell_watch_started_barrier: self.command_cell_watch_started_barrier.clone(),
+            #[cfg(test)]
+            command_cell_watch_snapshot_barrier: self.command_cell_watch_snapshot_barrier.clone(),
+            #[cfg(test)]
+            command_cell_watch_lease_barrier: self.command_cell_watch_lease_barrier.clone(),
+            #[cfg(test)]
+            launch_registration_barrier: self.launch_registration_barrier.clone(),
+            #[cfg(test)]
+            shutdown_registration_probe: self.shutdown_registration_probe.clone(),
+            governor: self.governor.clone(),
+            observers: self.observers.clone(),
+            shutdown: self.shutdown.clone(),
+            product_data_flow: self.product_data_flow.clone(),
+            chat_events,
+            command_cell_watch_recovery: recovery,
+            #[cfg(test)]
+            command_cell_watch_recovery_barrier: Mutex::new(None),
+            #[cfg(test)]
+            command_cell_watch_recovery_failures: std::sync::atomic::AtomicUsize::new(0),
+        });
+        bindings.push(Arc::downgrade(&service));
+        drop(bindings);
+        service.spawn_started_command_cell_watch_recovery();
+        service
     }
 
     fn spawn_started_command_cell_watch_recovery(self: &Arc<Self>) {
@@ -642,6 +727,8 @@ impl CommandCellRuntimeService {
             service: self.clone(),
             execution_scope,
             executor: None,
+            require_invocation_scope: false,
+            store: store.as_ref().map(Arc::downgrade),
         })
     }
 
@@ -661,6 +748,26 @@ impl CommandCellRuntimeService {
             service: self.clone(),
             execution_scope,
             executor: Some(executor),
+            require_invocation_scope: false,
+            store: store.as_ref().map(Arc::downgrade),
+        })
+    }
+
+    pub(crate) fn scoped_for_agent(
+        self: &Arc<Self>,
+        execution_scope: crate::workspace::WorkspaceExecutionScope,
+        store: Option<Arc<TaskRuntimeStore>>,
+        executor: Arc<dyn SandboxExecutor>,
+    ) -> Arc<dyn CommandCellRegistry> {
+        if let Some(store) = store.as_ref() {
+            self.bind_store(store);
+        }
+        Arc::new(ScopedCommandCellRegistry {
+            service: self.clone(),
+            execution_scope,
+            executor: Some(executor),
+            require_invocation_scope: true,
+            store: store.as_ref().map(Arc::downgrade),
         })
     }
 
@@ -682,16 +789,6 @@ impl CommandCellRuntimeService {
             stores.remove(workspace_id);
         }
         store
-    }
-
-    pub(crate) fn rebind_store_workspace(&self, previous: &str, current: &str) {
-        let mut stores = self
-            .stores_by_workspace
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(store) = stores.remove(previous) {
-            stores.insert(current.to_string(), store);
-        }
     }
 
     fn track(&self, scope: &RunCellScope, cell_id: &str, deadline: chrono::DateTime<chrono::Utc>) {
@@ -844,6 +941,7 @@ impl CommandCellRuntimeService {
     async fn cell_state_for_watch(
         &self,
         key: &CommandCellWatchKey,
+        store: Option<&Arc<TaskRuntimeStore>>,
     ) -> Result<BackgroundCellState, CommandCellError> {
         if let Some(run_id) = key.run_id.as_deref() {
             let current_turn_id = key
@@ -853,10 +951,8 @@ impl CommandCellRuntimeService {
                 .ok_or_else(|| CommandCellError::Validation {
                     message: "watch_cell requires current TaskRun turn identity".to_string(),
                 })?;
-            let store = self.store_for_workspace(&key.workspace_id).ok_or_else(|| {
-                CommandCellError::Validation {
-                    message: "CommandCellWatch requires the exact TaskRuntimeStore".to_string(),
-                }
+            let store = store.cloned().ok_or_else(|| CommandCellError::Validation {
+                message: "CommandCellWatch requires the exact TaskRuntimeStore".to_string(),
             })?;
             let run_id = run_id.to_string();
             let cell_id = key.cell_id.clone();
@@ -915,15 +1011,16 @@ impl CommandCellRuntimeService {
 
     fn owns_active_cell(&self, key: &CommandCellWatchKey) -> bool {
         match key.run_id.as_deref() {
-            Some(run_id) => self
-                .run_cells
-                .read()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(&RunCellScope {
-                    workspace_id: key.workspace_id.clone(),
-                    run_id: run_id.to_string(),
-                })
-                .is_some_and(|cells| cells.contains(&key.cell_id)),
+            Some(run_id) => key.run_store_id.is_some_and(|store_id| {
+                self.run_cells
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&RunCellScope {
+                        store_id,
+                        run_id: run_id.to_owned(),
+                    })
+                    .is_some_and(|cells| cells.contains(&key.cell_id))
+            }),
             None => self
                 .chat_cells
                 .read()
@@ -939,7 +1036,6 @@ impl CommandCellRuntimeService {
 
     async fn watch_cell(
         self: &Arc<Self>,
-        registry: Arc<dyn CommandCellRegistry>,
         execution_scope: &crate::workspace::WorkspaceExecutionScope,
         context: &ToolContext,
         cell_id: &str,
@@ -967,7 +1063,19 @@ impl CommandCellRuntimeService {
                 .filter(|turn_id| !turn_id.is_empty())
                 .map(str::to_string)
         });
+        let access_scope = crate::chat_resources::current_cell_access_scope();
+        let store = if access_scope.is_some() {
+            crate::chat_resources::current_chat_resources()
+                .and_then(|resources| resources.store.clone())
+        } else {
+            self.store_for_workspace(execution_scope.workspace_id())
+        };
         let key = CommandCellWatchKey {
+            access_scope,
+            run_store_id: context
+                .run_id
+                .as_ref()
+                .and_then(|_| store.as_ref().map(|store| store.command_cell_owner_id())),
             workspace_id: execution_scope.workspace_id().to_string(),
             conversation_id,
             run_id: context.run_id.clone(),
@@ -991,11 +1099,19 @@ impl CommandCellRuntimeService {
             }
         }
 
+        if let Some(scope) = key.access_scope.as_deref()
+            && !self.inner.belongs_to_scope(cell_id, scope)
+        {
+            return Err(CommandCellError::NotFound {
+                cell_id: cell_id.to_owned(),
+            });
+        }
+
         // The lease reveals no cell data, but pins any retained framework
         // terminal before disk-backed exact-owner validation begins. A failed
         // durable owner check drops it without creating a receipt or dispatch.
         let watcher = CommandCellWatcher::acquire(
-            registry,
+            self.inner.clone(),
             cell_id,
             CommandCellWatchConfig {
                 yield_ms: 30_000,
@@ -1009,11 +1125,11 @@ impl CommandCellRuntimeService {
         // only proves that a non-terminal process resource still belongs to
         // this process. Re-read after a failed live check to close the window
         // where terminal persistence and active-owner retirement race watch.
-        let mut base_cell = self.cell_state_for_watch(&key).await?;
+        let mut base_cell = self.cell_state_for_watch(&key, store.as_ref()).await?;
         #[cfg(test)]
         self.wait_after_command_cell_watch_snapshot_for_test().await;
         if base_cell.is_active() && !self.owns_active_cell(&key) {
-            base_cell = self.cell_state_for_watch(&key).await?;
+            base_cell = self.cell_state_for_watch(&key, store.as_ref()).await?;
         }
         if base_cell.is_active() && !self.owns_active_cell(&key) {
             return Err(CommandCellError::Validation {
@@ -1183,6 +1299,8 @@ impl CommandCellRuntimeService {
 
     async fn interrupt_command_cell_watch(
         &self,
+        execution_scope: &crate::workspace::WorkspaceExecutionScope,
+        context: &ToolContext,
         execution_id: &str,
         expected_generation: u64,
     ) -> Result<CommandCellWatchReceipt, String> {
@@ -1191,10 +1309,24 @@ impl CommandCellRuntimeService {
                 .command_cell_watches
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            let access_scope = crate::chat_resources::current_cell_access_scope();
             let active = state
                 .active
-                .values()
-                .find(|active| active.receipt.execution_id == execution_id)
+                .iter()
+                .find_map(|(key, active)| {
+                    (active.receipt.execution_id == execution_id
+                        && key.access_scope == access_scope
+                        && key.workspace_id == execution_scope.workspace_id()
+                        && Some(key.conversation_id.as_str()) == context.conversation_id.as_deref()
+                        && (access_scope.is_some()
+                            || (key.run_id == context.run_id
+                                && Some(key.root_turn_id.as_str())
+                                    == context.message_id.as_deref()
+                                && (key.run_id.is_none()
+                                    || key.current_turn_id.as_deref()
+                                        == context.turn_id.as_deref().map(str::trim)))))
+                    .then_some(active)
+                })
                 .ok_or_else(|| {
                     format!("CommandCellWatch execution '{execution_id}' is not active")
                 })?;
@@ -1463,9 +1595,9 @@ impl CommandCellRuntimeService {
         Ok(Some(rendered))
     }
 
-    pub(crate) fn stop_run(&self, workspace_id: &str, run_id: &str) -> usize {
+    pub(crate) fn stop_run(&self, store_id: uuid::Uuid, run_id: &str) -> usize {
         let scope = RunCellScope {
-            workspace_id: workspace_id.to_string(),
+            store_id,
             run_id: run_id.to_string(),
         };
         let cells = self
@@ -1644,9 +1776,28 @@ struct ScopedCommandCellRegistry {
     service: Arc<CommandCellRuntimeService>,
     execution_scope: crate::workspace::WorkspaceExecutionScope,
     executor: Option<Arc<dyn SandboxExecutor>>,
+    require_invocation_scope: bool,
+    store: Option<Weak<TaskRuntimeStore>>,
 }
 
 impl ScopedCommandCellRegistry {
+    fn launch_store(&self) -> Option<Arc<TaskRuntimeStore>> {
+        let store = self.store.as_ref().and_then(Weak::upgrade)?;
+        if self.require_invocation_scope {
+            let resources = crate::chat_resources::current_chat_resources()?;
+            if !Arc::ptr_eq(resources.store.as_ref()?, &store) {
+                return None;
+            }
+        }
+        (store.active_workspace_id() == self.execution_scope.workspace_id()).then_some(store)
+    }
+
+    fn can_access(&self, cell_id: &str) -> bool {
+        !self.require_invocation_scope
+            || crate::chat_resources::current_cell_access_scope()
+                .is_some_and(|scope| self.service.inner.belongs_to_scope(cell_id, &scope))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn spawn_observer(
         &self,
@@ -1715,6 +1866,7 @@ impl ScopedCommandCellRegistry {
     fn spawn_chat_observer(
         &self,
         observation: CommandCellObservationLease,
+        store: Arc<TaskRuntimeStore>,
         scope: ChatCellScope,
         started: BackgroundCellState,
         operation_reservation: super::executor::TaskRuntimeSettlementReservation,
@@ -1726,11 +1878,6 @@ impl ScopedCommandCellRegistry {
         let service = self.service.clone();
         let registry = service.inner.clone();
         let observers = service.observers.clone();
-        let store = service
-            .store_for_workspace(&scope.workspace_id)
-            .ok_or_else(|| CommandCellError::Validation {
-                message: "ordinary Chat cell requires the scoped TaskRuntimeStore".to_string(),
-            })?;
         let operation = super::executor::TaskRuntimeOperation::new(store);
         let debt_owner = operation.clone();
         let operation = operation.spawn_reserved_settlement(
@@ -1781,6 +1928,8 @@ impl ScopedCommandCellRegistry {
     async fn launch_chat(
         &self,
         request: CommandCellRequest,
+        access_scope: Option<String>,
+        store: Arc<TaskRuntimeStore>,
         name: String,
         command_hash: String,
     ) -> Result<CommandCellLaunchReceipt, CommandCellError> {
@@ -1799,19 +1948,17 @@ impl ScopedCommandCellRegistry {
                 .ok_or_else(|| CommandCellError::Validation {
                     message: "ordinary Chat cell requires root message identity".to_string(),
                 })?;
-        let operation_store = self
-            .service
-            .store_for_workspace(self.execution_scope.workspace_id())
-            .ok_or_else(|| CommandCellError::Validation {
-                message: "ordinary Chat cell requires the scoped TaskRuntimeStore".to_string(),
-            })?;
-        let operation = super::executor::TaskRuntimeOperation::new(operation_store);
+        let operation = super::executor::TaskRuntimeOperation::new(store.clone());
         let operation_reservation = operation
             .reserve_settlement("observe ordinary-chat command-cell terminal")
             .map_err(|error| CommandCellError::Runtime {
                 message: error.to_string(),
             })?;
-        let reservation = self.service.inner.prepare_launch(request).await?;
+        let reservation = self
+            .service
+            .inner
+            .prepare_launch_in_scope(request, access_scope)
+            .await?;
         let receipt = reservation.receipt().clone();
         let cell_id = receipt.cell_id.clone();
         let observation = self.service.inner.observe(&cell_id)?;
@@ -1863,10 +2010,10 @@ impl ScopedCommandCellRegistry {
         // cell into a lost receipt.
         let start_result = self.service.inner.start_prepared(reservation).await;
         if let Err(error) = start_result {
-            self.spawn_chat_observer(observation, scope, started, operation_reservation)?;
+            self.spawn_chat_observer(observation, store, scope, started, operation_reservation)?;
             return Err(error);
         }
-        self.spawn_chat_observer(observation, scope, started, operation_reservation)?;
+        self.spawn_chat_observer(observation, store, scope, started, operation_reservation)?;
         Ok(receipt)
     }
 }
@@ -1874,20 +2021,20 @@ impl ScopedCommandCellRegistry {
 /// Install the Task/Auto-safe deterministic command-cell watch surface.
 pub(crate) fn install_watch_cell_tool(
     agent: &mut echo_agent::agent::ReactAgent,
-    registry: Arc<dyn CommandCellRegistry>,
     service: Arc<CommandCellRuntimeService>,
     execution_scope: crate::workspace::WorkspaceExecutionScope,
 ) {
     agent.add_tool(Box::new(WatchCellTool {
-        registry,
         service: service.clone(),
+        execution_scope: execution_scope.clone(),
+    }));
+    agent.add_tool(Box::new(InterruptCommandCellWatchTool {
+        service,
         execution_scope,
     }));
-    agent.add_tool(Box::new(InterruptCommandCellWatchTool { service }));
 }
 
 struct WatchCellTool {
-    registry: Arc<dyn CommandCellRegistry>,
     service: Arc<CommandCellRuntimeService>,
     execution_scope: crate::workspace::WorkspaceExecutionScope,
 }
@@ -1923,10 +2070,14 @@ impl Tool for WatchCellTool {
         parameters: ToolParameters,
         context: &'a ToolContext,
     ) -> BoxFuture<'a, echo_agent::error::Result<ToolResult>> {
-        let registry = Arc::clone(&self.registry);
         let service = self.service.clone();
         let execution_scope = self.execution_scope.clone();
-        Box::pin(async move {
+        let operation: BoxFuture<'a, _> = Box::pin(async move {
+            if crate::chat_resources::current_cell_access_scope().is_none() {
+                return Ok(ToolResult::error(
+                    "watch_cell requires its original conversation",
+                ));
+            }
             let cell_id = parameters
                 .get("cell_id")
                 .and_then(serde_json::Value::as_str)
@@ -1938,7 +2089,7 @@ impl Tool for WatchCellTool {
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             match service
-                .watch_cell(registry, &execution_scope, context, cell_id, new_generation)
+                .watch_cell(&execution_scope, context, cell_id, new_generation)
                 .await
             {
                 Ok(receipt) => serde_json::to_string(&receipt)
@@ -1952,12 +2103,17 @@ impl Tool for WatchCellTool {
                     }),
                 Err(error) => Ok(ToolResult::error(error.to_string())),
             }
-        })
+        });
+        match context.tool_execution_scope.as_ref() {
+            Some(scope) => scope.scope(context, operation),
+            None => operation,
+        }
     }
 }
 
 struct InterruptCommandCellWatchTool {
     service: Arc<CommandCellRuntimeService>,
+    execution_scope: crate::workspace::WorkspaceExecutionScope,
 }
 
 impl Tool for InterruptCommandCellWatchTool {
@@ -1983,10 +2139,16 @@ impl Tool for InterruptCommandCellWatchTool {
     fn execute_with_context<'a>(
         &'a self,
         parameters: ToolParameters,
-        _context: &'a ToolContext,
+        context: &'a ToolContext,
     ) -> BoxFuture<'a, echo_agent::error::Result<ToolResult>> {
         let service = self.service.clone();
-        Box::pin(async move {
+        let execution_scope = self.execution_scope.clone();
+        let operation: BoxFuture<'a, _> = Box::pin(async move {
+            if crate::chat_resources::current_cell_access_scope().is_none() {
+                return Ok(ToolResult::error(
+                    "interrupt_command_cell_watch requires its original conversation",
+                ));
+            }
             let execution_id = parameters
                 .get("execution_id")
                 .and_then(serde_json::Value::as_str)
@@ -2002,7 +2164,12 @@ impl Tool for InterruptCommandCellWatchTool {
                     message: "must be a positive u64".to_string(),
                 })?;
             match service
-                .interrupt_command_cell_watch(execution_id, expected_generation)
+                .interrupt_command_cell_watch(
+                    &execution_scope,
+                    context,
+                    execution_id,
+                    expected_generation,
+                )
                 .await
             {
                 Ok(receipt) => serde_json::to_string(&receipt)
@@ -2016,7 +2183,11 @@ impl Tool for InterruptCommandCellWatchTool {
                     }),
                 Err(error) => Ok(ToolResult::error(error)),
             }
-        })
+        });
+        match context.tool_execution_scope.as_ref() {
+            Some(scope) => scope.scope(context, operation),
+            None => operation,
+        }
     }
 }
 
@@ -2024,6 +2195,8 @@ impl ScopedCommandCellRegistry {
     fn launch_once(
         &self,
         mut request: CommandCellRequest,
+        access_scope: Option<String>,
+        store: Arc<TaskRuntimeStore>,
     ) -> BoxFuture<'_, Result<CommandCellLaunchReceipt, CommandCellError>> {
         Box::pin(async move {
             if let Some(executor) = self.executor.as_ref() {
@@ -2041,21 +2214,17 @@ impl ScopedCommandCellRegistry {
                 request.require_sandbox = true;
             }
             // Scope-local adapters never inherit another host's product
-            // resource policy: every Eclip cell, ordinary Chat or run-owned,
+            // resource policy: every Echo cell, ordinary Chat or run-owned,
             // shares the same process-wide shell ceiling.
             request.resource_admission = Some(self.service.governor.shell_admission());
             let owner = request.owner.clone();
             let name = request.command.chars().take(80).collect::<String>();
             let command_hash = format!("{:x}", Sha256::digest(request.command.as_bytes()));
             let Some(run_id) = owner.run_id.clone() else {
-                return self.launch_chat(request, name, command_hash).await;
+                return self
+                    .launch_chat(request, access_scope, store, name, command_hash)
+                    .await;
             };
-            let store = self
-                .service
-                .store_for_workspace(self.execution_scope.workspace_id())
-                .ok_or_else(|| CommandCellError::Validation {
-                    message: "run-owned cell requires the scoped TaskRuntimeStore".to_string(),
-                })?;
             let lookup_run_id = run_id.clone();
             let run = super::executor::TaskRuntimeOperation::new(store.clone())
                 .run_store("load command-cell TaskRun", move |store| {
@@ -2079,9 +2248,52 @@ impl ScopedCommandCellRegistry {
                 });
             }
             if owner.conversation_id.as_deref() != Some(run.conversation_id.as_str()) {
-                return Err(CommandCellError::Validation {
-                    message: "cell conversation does not match its TaskRun".to_string(),
-                });
+                // Ordinary children keep their own conversation/turn while
+                // their cells remain effects of the original parent Run.
+                // Require the actual admitted invocation before preparation.
+                let child_execution =
+                    owner
+                        .execution_id
+                        .clone()
+                        .ok_or_else(|| CommandCellError::Validation {
+                            message: "child cell has no admitted execution".to_string(),
+                        })?;
+                let expected_owner = owner.clone();
+                let expected_run = run_id.clone();
+                let admitted = super::executor::TaskRuntimeOperation::new(store.clone())
+                    .run_store("validate child command-cell owner", move |store| {
+                        let call =
+                            super::agent_invocation_store::AgentInvocationStore::read_execution(
+                                &store,
+                                &child_execution,
+                            )
+                            .map_err(|error| {
+                                super::store::StoreError::InvalidPlan(error.to_string())
+                            })?;
+                        let epoch = store.owner_process_epoch()?;
+                        Ok(call.is_some_and(|call| {
+                            let call = call.invocation;
+                            call.parent_run_id == expected_run
+                                && call.producer_epoch == epoch
+                                && call.execution_id == child_execution
+                                && Some(call.conversation_id.as_str())
+                                    == expected_owner.conversation_id.as_deref()
+                                && Some(call.turn_id.as_str()) == expected_owner.turn_id.as_deref()
+                                && call.status
+                                    == super::agent_invocation_store::AgentInvocationStatus::Running
+                                && call.outcome.is_none()
+                                && call.result.is_none()
+                        }))
+                    })
+                    .await
+                    .map_err(|error| CommandCellError::Validation {
+                        message: error.to_string(),
+                    })?;
+                if !admitted {
+                    return Err(CommandCellError::Validation {
+                        message: "cell conversation/turn/execution does not match its admitted parent-Run child".to_string(),
+                    });
+                }
             }
 
             let operation = super::executor::TaskRuntimeOperation::new(store.clone());
@@ -2090,12 +2302,16 @@ impl ScopedCommandCellRegistry {
                 .map_err(|error| CommandCellError::Runtime {
                     message: error.to_string(),
                 })?;
-            let reservation = self.service.inner.prepare_launch(request).await?;
+            let reservation = self
+                .service
+                .inner
+                .prepare_launch_in_scope(request, access_scope)
+                .await?;
             let receipt = reservation.receipt().clone();
             let cell_id = receipt.cell_id.clone();
             let observation = self.service.inner.observe(&cell_id)?;
             let scope = RunCellScope {
-                workspace_id: run.workspace_id.clone(),
+                store_id: store.command_cell_owner_id(),
                 run_id: run_id.clone(),
             };
             let start_run_id = run_id.clone();
@@ -2191,7 +2407,18 @@ impl ScopedCommandCellRegistry {
 
 impl CommandCellRegistry for ScopedCommandCellRegistry {
     fn launch(&self, request: CommandCellRequest) -> BoxFuture<'_, CellLaunchResult> {
+        let access_scope = crate::chat_resources::current_cell_access_scope();
         Box::pin(async move {
+            if self.require_invocation_scope && access_scope.is_none() {
+                return Err(CommandCellError::Validation {
+                    message: "command-cell launch requires its original conversation".into(),
+                });
+            }
+            let store = self
+                .launch_store()
+                .ok_or_else(|| CommandCellError::Validation {
+                    message: "command-cell launch requires its original TaskRuntimeStore".into(),
+                })?;
             let canonical = request
                 .owner
                 .execution_id
@@ -2201,6 +2428,7 @@ impl CommandCellRegistry for ScopedCommandCellRegistry {
                 .map(|_| {
                     serde_json::json!([
                         self.execution_scope.workspace_id(),
+                        access_scope,
                         request.owner.conversation_id,
                         request.owner.run_id,
                         request.owner.message_id,
@@ -2265,7 +2493,7 @@ impl CommandCellRegistry for ScopedCommandCellRegistry {
                     // admission token 决定交接前是否可执行；交接后保留原回执供重取。
                     drop(self.service.observers.spawn_on(
                         async move {
-                            let settled = registry.launch_once(request).await;
+                            let settled = registry.launch_once(request, access_scope, store).await;
                             let _ = send.send(Some(settled));
                         },
                         &runtime,
@@ -2294,19 +2522,32 @@ impl CommandCellRegistry for ScopedCommandCellRegistry {
         cursor: u64,
         yield_ms: u64,
     ) -> BoxFuture<'_, Result<CommandCellDelta, CommandCellError>> {
+        if !self.can_access(cell_id) {
+            let cell_id = cell_id.to_owned();
+            return Box::pin(async move { Err(CommandCellError::NotFound { cell_id }) });
+        }
         self.service.inner.wait(cell_id, cursor, yield_ms)
     }
 
     fn observe(&self, cell_id: &str) -> Result<CommandCellObservationLease, CommandCellError> {
+        if !self.can_access(cell_id) {
+            return Err(CommandCellError::NotFound {
+                cell_id: cell_id.to_owned(),
+            });
+        }
         self.service.inner.observe(cell_id)
     }
 
     fn stop(&self, cell_id: &str) -> bool {
-        self.service.inner.stop(cell_id)
+        self.can_access(cell_id) && self.service.inner.stop(cell_id)
     }
 
     fn list(&self) -> BoxFuture<'_, Vec<CommandCellSnapshot>> {
-        self.service.inner.list()
+        Box::pin(async move {
+            let mut cells = self.service.inner.list().await;
+            cells.retain(|cell| self.can_access(&cell.cell_id));
+            cells
+        })
     }
 
     fn shutdown(&self) -> BoxFuture<'_, Result<(), CommandCellError>> {
@@ -2772,12 +3013,13 @@ mod tests {
                     },
                 )),
             )?),
-            launch_observations: Mutex::new(HashMap::new()),
-            run_cells: RwLock::new(HashMap::new()),
-            chat_cells: RwLock::new(HashMap::new()),
-            cell_deadlines: RwLock::new(HashMap::new()),
-            stores_by_workspace: RwLock::new(HashMap::new()),
-            projection_degraded: RwLock::new(HashMap::new()),
+            projection_bindings: Arc::new(Mutex::new(Vec::new())),
+            launch_observations: Arc::new(Mutex::new(HashMap::new())),
+            run_cells: Arc::new(RwLock::new(HashMap::new())),
+            chat_cells: Arc::new(RwLock::new(HashMap::new())),
+            cell_deadlines: Arc::new(RwLock::new(HashMap::new())),
+            stores_by_workspace: Arc::new(RwLock::new(HashMap::new())),
+            projection_degraded: Arc::new(RwLock::new(HashMap::new())),
             // 每个夹具代表独立产品实例，使用同一真实 governor 实现与默认容量。
             // 生产全局共享由下方真实构造器整合控制单独验证。
             governor: super::super::executor::ProcessExecutionGovernor::isolated_for_test(),
@@ -2785,20 +3027,20 @@ mod tests {
             shutdown: CancellationToken::new(),
             chat_events: Arc::new(chat_events),
             product_data_flow,
-            command_cell_watches: Mutex::new(CommandCellWatchRuntimeState::default()),
-            command_cell_delivery_agents: RwLock::new(HashMap::new()),
-            foreground_turns: RwLock::new(None),
-            framework_shutdown: Mutex::new(None),
-            command_cell_watch_recovery: tokio::sync::Mutex::new(
+            command_cell_watches: Arc::new(Mutex::new(CommandCellWatchRuntimeState::default())),
+            command_cell_delivery_agents: Arc::new(RwLock::new(HashMap::new())),
+            foreground_turns: Arc::new(RwLock::new(None)),
+            framework_shutdown: Arc::new(Mutex::new(None)),
+            command_cell_watch_recovery: Arc::new(tokio::sync::Mutex::new(
                 CommandCellWatchRecoveryState::default(),
-            ),
+            )),
             command_cell_watch_recovery_barrier: Mutex::new(None),
             command_cell_watch_recovery_failures: std::sync::atomic::AtomicUsize::new(0),
-            command_cell_watch_started_barrier: Mutex::new(None),
-            command_cell_watch_snapshot_barrier: Mutex::new(None),
-            command_cell_watch_lease_barrier: Mutex::new(None),
-            launch_registration_barrier: Mutex::new(None),
-            shutdown_registration_probe: Mutex::new(None),
+            command_cell_watch_started_barrier: Arc::new(Mutex::new(None)),
+            command_cell_watch_snapshot_barrier: Arc::new(Mutex::new(None)),
+            command_cell_watch_lease_barrier: Arc::new(Mutex::new(None)),
+            launch_registration_barrier: Arc::new(Mutex::new(None)),
+            shutdown_registration_probe: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -3037,7 +3279,6 @@ mod tests {
         let watching = tokio::spawn(async move {
             watching_service
                 .watch_cell(
-                    registry,
                     &watching_scope,
                     &ToolContext {
                         conversation_id: Some("conversation".to_string()),
@@ -3096,7 +3337,6 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let receipt = service
             .watch_cell(
-                registry,
                 &scope,
                 &ToolContext {
                     conversation_id: Some("conversation".to_string()),
@@ -3644,6 +3884,8 @@ mod tests {
             .map(|receipt| receipt.cell_id)
             .map_err(|error| error.to_string())?;
         let key = CommandCellWatchKey {
+            access_scope: None,
+            run_store_id: None,
             workspace_id: "global".to_string(),
             conversation_id: "conversation".to_string(),
             run_id: None,
@@ -3677,15 +3919,21 @@ mod tests {
                 },
             );
 
+        let scope = crate::workspace::WorkspaceExecutionScope::global(temp.path());
+        let context = ToolContext {
+            conversation_id: Some("conversation".into()),
+            message_id: Some("root-message".into()),
+            ..ToolContext::default()
+        };
         assert!(
             service
-                .interrupt_command_cell_watch(&receipt.execution_id, 2)
+                .interrupt_command_cell_watch(&scope, &context, &receipt.execution_id, 2)
                 .await
                 .is_err()
         );
         assert!(!cancel.is_cancelled());
         service
-            .interrupt_command_cell_watch(&receipt.execution_id, 1)
+            .interrupt_command_cell_watch(&scope, &context, &receipt.execution_id, 1)
             .await?;
         assert!(cancel.is_cancelled());
         let cell = registry
@@ -3694,6 +3942,192 @@ mod tests {
             .map_err(|error| error.to_string())?;
         assert!(!cell.snapshot.phase.is_terminal());
         registry.stop(&cell_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agent_command_cells_require_the_original_session() -> anyhow::Result<()> {
+        use crate::chat_resources::{ChatResources, ChatToolExecutionScope};
+        use crate::workspace::WorkspaceExecutionScope;
+        use echo_agent::agent::EventIdentity;
+        use echo_agent::memory::{
+            ConversationStore, EnsureConversationProjectionRequest, NewConversation,
+            SqliteConversationStore,
+        };
+
+        struct SilentSink;
+        impl crate::chat_driver::ChatSink for SilentSink {
+            fn on_event(&self, _: crate::chat_driver::ChatDriverEvent) -> bool {
+                true
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let service = test_service(root.path()).map_err(anyhow::Error::msg)?;
+        let store = Arc::new(TaskRuntimeStore::open_for_workspace(
+            root.path().join("task"),
+            "global",
+        )?);
+        let lifetime = store.test_resource_scope();
+        let execution_scope = WorkspaceExecutionScope::global(root.path());
+        let sandbox = Arc::new(echo_agent::sandbox::LocalSandbox::new(
+            echo_agent::sandbox::LocalConfig {
+                enable_os_sandbox: false,
+                ..Default::default()
+            },
+        ));
+        let registry =
+            service.scoped_for_agent(execution_scope.clone(), Some(store.clone()), sandbox);
+        let database = store
+            .sqlite_database()
+            .ok_or_else(|| anyhow::anyhow!("missing database"))?;
+        let conversations = SqliteConversationStore::from_database(database)?;
+        let context = async |conversation: &str, turn: &str| {
+            let authority = conversations
+                .ensure_projection_epoch(EnsureConversationProjectionRequest {
+                    conversation: NewConversation {
+                        conversation_id: conversation.into(),
+                        user_id: "fixture".into(),
+                        agent_type: None,
+                        title: None,
+                    },
+                    expected_tombstone_epoch: None,
+                })
+                .await?
+                .authority;
+            let scope = ChatToolExecutionScope::capture_root(
+                Arc::new(ChatResources {
+                    execution_scope: execution_scope.clone(),
+                    workspace_io_receipt: None,
+                    pool: None,
+                    store: Some(store.clone()),
+                    sink: Arc::new(SilentSink),
+                    webhook_emitter: None,
+                    conv_id: Some(conversation.into()),
+                    root_message_id: turn.into(),
+                    attachments: Vec::new(),
+                    cancel: echo_agent::agent::CancellationToken::new(),
+                    review_integration: None,
+                    memory_generation: None,
+                    human_loop_provider: None,
+                }),
+                EventIdentity::for_chat(Some(conversation.into()), turn, turn, None)?,
+            )
+            .map_err(anyhow::Error::msg)?;
+            scope.pin_conversation_authority(&authority)?;
+            Ok::<_, anyhow::Error>(ToolContext {
+                tool_execution_scope: Some(scope),
+                conversation_id: Some(conversation.into()),
+                turn_id: Some(turn.into()),
+                message_id: Some(turn.into()),
+                ..Default::default()
+            })
+        };
+        let result = async {
+            let owner = context("owner", "original-turn").await?;
+            let next = context("owner", "next-turn").await?;
+            let other = context("other", "other-turn").await?;
+            let cell = owner
+                .tool_execution_scope
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no owner scope"))?
+                .scope(
+                    &owner,
+                    Box::pin(async {
+                        let launch = registry
+                            .launch(CommandCellRequest {
+                                command: "sleep 30".into(),
+                                owner: CommandCellOwner {
+                                    conversation_id: owner.conversation_id.clone(),
+                                    message_id: owner.message_id.clone(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            })
+                            .await
+                            .map_err(|e| echo_agent::error::ReactError::Other(e.to_string()))?;
+                        Ok(ToolResult::success(launch.cell_id))
+                    }),
+                )
+                .await?
+                .output;
+            let mut agent = echo_agent::agent::ReactAgentBuilder::new()
+                .model("cell-isolation-fixture")
+                .llm_client(Arc::new(echo_agent::testing::MockLlmClient::new()))
+                .command_cells(registry.clone())
+                .build()
+                .map_err(anyhow::Error::msg)?;
+            install_watch_cell_tool(&mut agent, service.clone(), execution_scope.clone());
+            let manager = agent.tool_manager();
+            let call = async |tool: &str, args: serde_json::Value, source: &ToolContext| {
+                let mut context = source.clone();
+                context.call_id = Some(uuid::Uuid::new_v4().to_string());
+                context.canonical_invocation = Some(Arc::new(echo_agent::agent::ToolInvocation {
+                    requested_name: tool.into(),
+                    requested_args: args.clone(),
+                    name: tool.into(),
+                    args: args.clone(),
+                    rewrites: Vec::new(),
+                }));
+                manager
+                    .execute_tool_with_context(tool, serde_json::from_value(args)?, &context)
+                    .await
+            };
+            let cell_args = json!({"cell_id": cell});
+            let watch = call("watch_cell", cell_args.clone(), &owner).await?;
+            assert!(watch.success, "{watch:?}");
+            let watch: CommandCellWatchReceipt = serde_json::from_str(&watch.output)?;
+            let interrupt = json!({
+                "execution_id": watch.execution_id,
+                "expected_generation": watch.watch_generation
+            });
+            let wait = json!({"cell_id": cell, "yield_time_ms": 0});
+            let listed = call("list_cells", json!({}), &other).await?;
+            assert!(listed.success && !listed.output.contains(&cell));
+            for (tool, arguments) in [
+                ("wait", wait.clone()),
+                ("stop_cell", cell_args.clone()),
+                ("watch_cell", cell_args.clone()),
+                ("interrupt_command_cell_watch", interrupt.clone()),
+            ] {
+                let denied = call(tool, arguments, &other).await?;
+                assert!(
+                    !denied.success,
+                    "{tool} returned success for a different session"
+                );
+            }
+            let listed = call("list_cells", json!({}), &next).await?;
+            assert!(listed.success && listed.output.contains(&cell));
+            assert!(
+                call("interrupt_command_cell_watch", interrupt, &next)
+                    .await?
+                    .success
+            );
+            let waited = call("wait", wait, &next).await?;
+            let delta: CommandCellDelta = serde_json::from_value(
+                waited
+                    .data
+                    .ok_or_else(|| anyhow::anyhow!("missing own cell result"))?,
+            )?;
+            assert!(!delta.snapshot.phase.is_terminal());
+            assert!(call("stop_cell", cell_args, &next).await?.success);
+            let ready = wait_for_command_cell_watch_ready(
+                &service,
+                "global",
+                "owner",
+                "original-turn",
+                &cell,
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
+            assert_eq!(ready.receipt.state, CommandCellWatchState::Cancelled);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let shutdown = service.shutdown().await;
+        drop(lifetime);
+        result?;
+        shutdown.map_err(anyhow::Error::msg)?;
         Ok(())
     }
 
@@ -3725,6 +4159,8 @@ mod tests {
             wait_for_chat_cell_terminal(&service, "conversation", "root-message", &cell_id).await?;
         assert_eq!(terminal.phase, BackgroundCellPhase::Succeeded);
         let key = CommandCellWatchKey {
+            access_scope: None,
+            run_store_id: None,
             workspace_id: "global".to_string(),
             conversation_id: "conversation".to_string(),
             run_id: None,
@@ -3742,7 +4178,7 @@ mod tests {
             ..ToolContext::default()
         };
         let receipt = service
-            .watch_cell(registry.clone(), &scope, &context, &cell_id, false)
+            .watch_cell(&scope, &context, &cell_id, false)
             .await
             .map_err(|error| error.to_string())?;
         let ready = wait_for_command_cell_watch_ready(
@@ -3761,7 +4197,7 @@ mod tests {
         assert_eq!(ready.cell.output_excerpt, terminal.output_excerpt);
 
         let repeated = service
-            .watch_cell(registry, &scope, &context, &cell_id, false)
+            .watch_cell(&scope, &context, &cell_id, false)
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(repeated.execution_id, receipt.execution_id);
@@ -3824,6 +4260,8 @@ mod tests {
         wait_for_live_cell_owner_retired(
             &service,
             &CommandCellWatchKey {
+                access_scope: None,
+                run_store_id: None,
                 workspace_id: "global".to_string(),
                 conversation_id: "owner-conversation".to_string(),
                 run_id: None,
@@ -3835,7 +4273,6 @@ mod tests {
         .await?;
         let error = service
             .watch_cell(
-                registry,
                 &scope,
                 &ToolContext {
                     conversation_id: Some("other-conversation".to_string()),
@@ -3933,23 +4370,23 @@ mod tests {
             ..context.clone()
         };
         let error = service
-            .watch_cell(registry.clone(), &scope, &wrong_turn, &cell_id, false)
+            .watch_cell(&scope, &wrong_turn, &cell_id, false)
             .await
             .err()
             .ok_or_else(|| "mismatched TaskRun turn unexpectedly resolved".to_string())?;
         assert!(error.to_string().contains("exact cell owner scope"));
         let receipt = service
-            .watch_cell(registry.clone(), &scope, &context, &cell_id, false)
+            .watch_cell(&scope, &context, &cell_id, false)
             .await
             .map_err(|error| error.to_string())?;
         let error = service
-            .watch_cell(registry.clone(), &scope, &wrong_turn, &cell_id, false)
+            .watch_cell(&scope, &wrong_turn, &cell_id, false)
             .await
             .err()
             .ok_or_else(|| "mismatched turn reused the active receipt".to_string())?;
         assert!(error.to_string().contains("exact cell owner scope"));
         let duplicate = service
-            .watch_cell(registry, &scope, &context, &cell_id, false)
+            .watch_cell(&scope, &context, &cell_id, false)
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(duplicate.execution_id, receipt.execution_id);
@@ -3991,6 +4428,8 @@ mod tests {
             .map(|receipt| receipt.cell_id)
             .map_err(|error| error.to_string())?;
         let key = CommandCellWatchKey {
+            access_scope: None,
+            run_store_id: None,
             workspace_id: "global".to_string(),
             conversation_id: "conversation".to_string(),
             run_id: None,
@@ -4005,13 +4444,11 @@ mod tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(barrier);
         let watching_service = service.clone();
-        let watching_registry = registry.clone();
         let watching_scope = scope.clone();
         let watching_cell_id = cell_id.clone();
         let watching = tokio::spawn(async move {
             watching_service
                 .watch_cell(
-                    watching_registry,
                     &watching_scope,
                     &ToolContext {
                         conversation_id: Some("conversation".to_string()),
@@ -4074,6 +4511,8 @@ mod tests {
             .map_err(|error| error.to_string())?;
         wait_for_chat_cell_terminal(&service, "conversation", "root-message", &cell_id).await?;
         let key = CommandCellWatchKey {
+            access_scope: None,
+            run_store_id: None,
             workspace_id: "global".to_string(),
             conversation_id: "conversation".to_string(),
             run_id: None,
@@ -4089,13 +4528,11 @@ mod tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(barrier);
         let watching_service = service.clone();
-        let watching_registry = registry.clone();
         let watching_scope = scope.clone();
         let watching_cell_id = cell_id.clone();
         let watching = tokio::spawn(async move {
             watching_service
                 .watch_cell(
-                    watching_registry,
                     &watching_scope,
                     &ToolContext {
                         conversation_id: Some("conversation".to_string()),
@@ -4132,6 +4569,8 @@ mod tests {
             wait_for_live_cell_owner_retired(
                 &service,
                 &CommandCellWatchKey {
+                    access_scope: None,
+                    run_store_id: None,
                     workspace_id: "global".to_string(),
                     conversation_id: "conversation".to_string(),
                     run_id: None,
@@ -4198,13 +4637,13 @@ mod tests {
         };
         let started = std::time::Instant::now();
         let receipt = service
-            .watch_cell(registry.clone(), &scope, &context, &cell_id, false)
+            .watch_cell(&scope, &context, &cell_id, false)
             .await
             .map_err(|error| error.to_string())?;
         assert!(started.elapsed() < Duration::from_millis(500));
         assert_eq!(receipt.state, CommandCellWatchState::Started);
         let duplicate = service
-            .watch_cell(registry.clone(), &scope, &context, &cell_id, false)
+            .watch_cell(&scope, &context, &cell_id, false)
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(duplicate.execution_id, receipt.execution_id);
@@ -4383,7 +4822,10 @@ mod tests {
             .map(|receipt| receipt.cell_id)
             .map_err(|error| error.to_string())?;
 
-        assert_eq!(service.stop_run("workspace", "cancel-owned-cells"), 1);
+        assert_eq!(
+            service.stop_run(store.command_cell_owner_id(), "cancel-owned-cells"),
+            1
+        );
         // CI runner 高负载时,取消传播可能超过单轮 wait 的预算,拿到 Running
         // 快照后直接断言会误报;轮询到 terminal 再断言,总预算 30s。
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -4761,7 +5203,7 @@ mod tests {
         let workspace_id = crate::workspace::WorkspaceId::from_name("workspace");
         let registry = service.scoped(
             crate::workspace::WorkspaceExecutionScope::workspace(&workspace_id, temp.path()),
-            Some(store),
+            Some(store.clone()),
         );
 
         for (label, owner) in [
@@ -5390,6 +5832,91 @@ mod tests {
         assert!(terminal.snapshot.phase.is_terminal());
         assert_eq!(terminal.snapshot.exit_code, Some(0));
         assert!(service.shutdown().await.is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn scoped_chat_binding_keeps_one_physical_kernel_and_original_log() -> Result<(), String>
+    {
+        let global = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let service = test_service(global.path())?;
+        let database = echo_agent::sqlite::SqliteDatabase::open_in_memory_core(
+            echo_agent::sqlite::DatabaseKind::Workspace,
+            "command-scope-test",
+            Some("global"),
+        )
+        .map_err(|error| error.to_string())?;
+        let store = Arc::new(
+            TaskRuntimeStore::open_for_workspace_sqlite(database.clone(), "global")
+                .map_err(|error| error.to_string())?,
+        );
+        let log = Arc::new(
+            crate::chat_event_log::ChatEventLog::from_database(database.clone())
+                .map_err(|error| error.to_string())?,
+        );
+        let scoped = service.for_chat_events(log.clone());
+        scoped.ensure_command_cell_watch_recovery().await?;
+        let equivalent = service.for_chat_events(Arc::new(
+            crate::chat_event_log::ChatEventLog::from_database(database)
+                .map_err(|error| error.to_string())?,
+        ));
+        assert!(
+            Arc::ptr_eq(
+                &scoped.command_cell_watch_recovery,
+                &equivalent.command_cell_watch_recovery
+            ),
+            "another log handle must not reclassify this live owner's deliveries"
+        );
+        assert!(Arc::ptr_eq(&service.inner, &scoped.inner));
+        assert!(Arc::ptr_eq(
+            &service.command_cell_watches,
+            &scoped.command_cell_watches
+        ));
+        let registry = scoped.scoped(
+            crate::workspace::WorkspaceExecutionScope::global(workspace.path()),
+            Some(store.clone()),
+        );
+        assert!(store.sqlite_database().is_some_and(|database| {
+            log.sqlite_database()
+                .is_ok_and(|log| database.same_owner(&log))
+        }));
+        assert!(
+            store
+                .original_chat_event_log()
+                .is_some_and(|original| Arc::ptr_eq(&original, &log))
+        );
+        let launched = registry
+            .launch(CommandCellRequest {
+                command: "sleep 30".into(),
+                owner: echo_agent::tools::cell::CommandCellOwner {
+                    conversation_id: Some("bound-conversation".into()),
+                    message_id: Some("bound-root".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        assert!(
+            service.inner.stop(&launched.cell_id),
+            "the original kernel must own and cancel the scoped process"
+        );
+        service.shutdown().await?;
+        assert!(
+            !log.replay("global", Some("bound-conversation"), "bound-root", 0)
+                .map_err(|error| error.to_string())?
+                .events
+                .is_empty()
+        );
+        assert!(
+            service
+                .chat_events
+                .replay("global", Some("bound-conversation"), "bound-root", 0)
+                .map_err(|error| error.to_string())?
+                .events
+                .is_empty(),
+            "scoped command controls must not be written to the seed global log"
+        );
         Ok(())
     }
 }

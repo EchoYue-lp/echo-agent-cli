@@ -10,9 +10,38 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
-use crate::tasks::task_runtime::types::PlanTaskKind;
-
 const SCHEMA_VERSION: u32 = 1;
+
+// 领域声明中的工作类别仅选择角色建议，不代表应用节点或调度状态。
+const WORK_ROLE_DEFAULTS: &[(&str, &str)] = &[
+    ("read_only_review", "explorer"),
+    ("investigation", "explorer"),
+    ("test_plan", "explorer"),
+    ("implementation", "implementer"),
+    ("debugging", "implementer"),
+    ("review", "reviewer"),
+    ("summary", "summarizer"),
+    ("verification", "primary"),
+];
+const RETIRED_GRAPH_TOOLS: &[&str] = &[
+    "task_create",
+    "task_update",
+    "task_list",
+    "task_execute",
+    "create_complex_task",
+];
+
+fn reject_graph_requirement(tools: &[String]) -> Result<(), String> {
+    if let Some(name) = tools
+        .iter()
+        .find(|name| RETIRED_GRAPH_TOOLS.contains(&name.as_str()))
+    {
+        return Err(format!(
+            "Unsupported Echo domain contract: executable DAG tool '{name}' is retired; use an independent Framework DAG consumer"
+        ));
+    }
+    Ok(())
+}
 
 /// Invocation-local proof identity. Pointer equality is process-local only and
 /// never persisted as a plugin version or authorization source.
@@ -123,6 +152,7 @@ impl DomainBinding {
                 "domain binding has an invalid identity, schema or rule digest".to_string(),
             );
         }
+        reject_graph_requirement(&self.snapshot.allowed_tools)?;
         if !self
             .snapshot
             .dependency_closure
@@ -141,7 +171,7 @@ impl DomainBinding {
             .as_deref()
             .unwrap_or("undeclared");
         format!(
-            "[bound_domain]\nPlugin: {} (version: {}; content: {}; binding: {})\nMethod:\n{}\nRequired artifacts: {:?}\nExecutable checks: {:?}\nSemantic criteria: {:?}\nReview checklist: {:?}\nTaskRun policy and the existing task graph remain authoritative. Materialize formal obligations on real task_create nodes; never claim completion from prose alone.\n[/bound_domain]",
+            "[bound_domain]\nPlugin: {} (version: {}; content: {}; binding: {})\nMethod:\n{}\nRequired artifacts: {:?}\nExecutable checks: {:?}\nSemantic criteria: {:?}\nReview checklist: {:?}\nThe main Agent performs or delegates the work. Preserve these original Goal evidence and role/tool obligations; verify actual invocation/tool sources before Goal completion. Todo progress and prose do not prove success.\n[/bound_domain]",
             self.snapshot.plugin.plugin_id,
             version,
             self.snapshot.plugin.content_sha256,
@@ -159,6 +189,7 @@ impl DomainBinding {
         names: &[String],
         disabled: &HashSet<String>,
     ) -> Result<(), String> {
+        self.validate()?;
         let available =
             |name: &str| names.iter().any(|actual| actual == name) && !disabled.contains(name);
         if self
@@ -172,22 +203,11 @@ impl DomainBinding {
                 self.snapshot.plugin.plugin_id
             ));
         }
-        if self.requires_plan()
-            && ["task_create", "task_execute"].iter().any(|name| {
-                !available(name)
-                    || (!self.snapshot.allowed_tools.is_empty()
-                        && !self.snapshot.allowed_tools.iter().any(|tool| tool == name))
-            })
-        {
-            return Err(format!(
-                "domain '{}' formal obligations require task_create/task_execute within its effective tool scope",
-                self.snapshot.plugin.plugin_id
-            ));
-        }
         Ok(())
     }
 
-    pub(crate) fn verify_task_role(
+    #[cfg(test)]
+    pub(crate) fn verify_role(
         &self,
         role: &DomainRoleBinding,
         definitions: &[SubagentDefinition],
@@ -206,7 +226,7 @@ impl DomainBinding {
         Ok(())
     }
 
-    pub fn requires_plan(&self) -> bool {
+    pub fn requires_goal_evidence(&self) -> bool {
         !self.snapshot.required_artifacts.is_empty()
             || !self.snapshot.execution_checks.is_empty()
             || !self.snapshot.acceptance_criteria.is_empty()
@@ -217,45 +237,25 @@ impl DomainBinding {
     /// An actually restricted empty intersection must never become that value.
     pub(crate) fn effective_allowed_tools(
         &self,
-        task_tools: &[String],
+        call_tools: &[String],
     ) -> Result<Option<HashSet<String>>, String> {
         let domain = &self.snapshot.allowed_tools;
-        let effective: HashSet<String> = match (domain.is_empty(), task_tools.is_empty()) {
+        let effective: HashSet<String> = match (domain.is_empty(), call_tools.is_empty()) {
             (true, true) => return Ok(None),
-            (true, false) => task_tools.iter().cloned().collect(),
+            (true, false) => call_tools.iter().cloned().collect(),
             (false, true) => domain.iter().cloned().collect(),
-            (false, false) => task_tools
+            (false, false) => call_tools
                 .iter()
                 .filter(|name| domain.contains(name))
                 .cloned()
                 .collect(),
         };
         if effective.is_empty() {
-            return Err("domain and task tool restrictions have an empty intersection".to_string());
+            return Err(
+                "domain and invocation tool restrictions have an empty intersection".to_string(),
+            );
         }
         Ok(Some(effective))
-    }
-
-    pub(crate) fn role_for_kind(&self, kind: PlanTaskKind) -> Result<&DomainRoleBinding, String> {
-        self.snapshot
-            .default_subagent_roles
-            .get(kind.as_str())
-            .ok_or_else(|| {
-                format!(
-                    "bound domain has no resolved Subagent for {}",
-                    kind.as_str()
-                )
-            })
-    }
-
-    pub(crate) fn review_criteria(&self) -> Vec<String> {
-        let mut values = self.snapshot.acceptance_criteria.clone();
-        for item in &self.snapshot.review_checklist {
-            if !values.contains(item) {
-                values.push(item.clone());
-            }
-        }
-        values
     }
 }
 
@@ -317,17 +317,17 @@ impl DomainDeclaration {
             return Err("domain.yaml requires schema_version 1 and a nonempty method".to_string());
         }
         for (kind, role) in &value.default_subagent_roles {
-            if PlanTaskKind::from_str(kind).is_none() || role.trim().is_empty() {
+            if !WORK_ROLE_DEFAULTS
+                .iter()
+                .any(|(category, _)| category == kind)
+                || role.trim().is_empty()
+            {
                 return Err(format!(
                     "domain.yaml has an invalid Subagent mapping for '{kind}'"
                 ));
             }
-            if (kind == PlanTaskKind::Verification.as_str()) != (role == "primary") {
-                return Err(format!(
-                    "domain.yaml Subagent mapping for '{kind}' must reserve primary exclusively for Verification"
-                ));
-            }
         }
+        reject_graph_requirement(&value.allowed_tools)?;
         for list in [
             &value.allowed_tools,
             &value.required_artifacts,
@@ -468,26 +468,15 @@ impl PreparedDomainComponents {
         };
         let mut roles = fixed_roles.cloned().unwrap_or_default();
         if fixed_roles.is_none() {
-            for kind in [
-                PlanTaskKind::ReadOnlyReview,
-                PlanTaskKind::Investigation,
-                PlanTaskKind::TestPlan,
-                PlanTaskKind::Implementation,
-                PlanTaskKind::Debugging,
-                PlanTaskKind::Review,
-                PlanTaskKind::Summary,
-                PlanTaskKind::Verification,
-            ] {
+            for (category, default_role) in WORK_ROLE_DEFAULTS {
                 let role = declaration
                     .default_subagent_roles
-                    .get(kind.as_str())
+                    .get(*category)
                     .map(String::as_str)
-                    .unwrap_or_else(|| {
-                        crate::tasks::task_runtime::profiles::default_subagent_for(kind)
-                    });
+                    .unwrap_or(default_role);
                 roles.insert(
-                    kind.as_str().to_string(),
-                    resolve_role_for_kind(kind, role, &dependency_closure, definitions)?,
+                    (*category).to_string(),
+                    resolve_role(role, &dependency_closure, definitions)?,
                 );
             }
         }
@@ -562,12 +551,10 @@ impl PreparedDomainComponents {
                     .to_string(),
             );
         }
-        // The primary Verification route is the original Agent, not a registry
-        // role with a coincidentally equal name. General is handled by the caller.
+        // 原协调Agent不是registry中同名角色；普通委派只能消费实际选中的角色。
         if definition.name == "primary" {
             return Err(
-                "domain primary Verification cannot be dispatched as an adhoc registry role"
-                    .to_string(),
+                "domain coordinator cannot be substituted by an adhoc registry role".to_string(),
             );
         }
         let actual_role = resolve_role(
@@ -620,21 +607,6 @@ impl PreparedDomainComponents {
     }
 }
 
-pub(crate) fn resolve_role_for_kind(
-    kind: PlanTaskKind,
-    name: &str,
-    closure: &[DomainPluginIdentity],
-    definitions: &[SubagentDefinition],
-) -> Result<DomainRoleBinding, String> {
-    if (kind == PlanTaskKind::Verification) != (name == "primary") {
-        return Err(format!(
-            "domain {} role '{name}' must reserve primary exclusively for Verification",
-            kind.as_str()
-        ));
-    }
-    resolve_role(name, closure, definitions)
-}
-
 pub(crate) fn resolve_role(
     name: &str,
     closure: &[DomainPluginIdentity],
@@ -645,7 +617,7 @@ pub(crate) fn resolve_role(
             definition.name == name && matches!(definition.kind, SubagentKind::Plugin { .. })
         }) {
             return Err(
-                "domain Verification primary cannot be substituted by a same-name plugin provider"
+                "domain current coordinator cannot be substituted by a same-name plugin provider"
                     .to_string(),
             );
         }
@@ -817,19 +789,9 @@ pub(crate) fn test_binding(formal: bool) -> Result<DomainBinding, String> {
     let definitions = ["explorer", "reviewer", "summarizer", "implementer"]
         .map(|name| SubagentDefinition::new(name, "fixture host role"));
     let mut roles = BTreeMap::new();
-    for kind in [
-        PlanTaskKind::ReadOnlyReview,
-        PlanTaskKind::Investigation,
-        PlanTaskKind::TestPlan,
-        PlanTaskKind::Implementation,
-        PlanTaskKind::Debugging,
-        PlanTaskKind::Review,
-        PlanTaskKind::Summary,
-        PlanTaskKind::Verification,
-    ] {
-        let name = crate::tasks::task_runtime::profiles::default_subagent_for(kind);
+    for (category, name) in WORK_ROLE_DEFAULTS {
         roles.insert(
-            kind.as_str().to_string(),
+            (*category).to_string(),
             resolve_role(name, std::slice::from_ref(&plugin), &definitions)?,
         );
     }
@@ -878,8 +840,8 @@ mod tests {
         );
         let binding = test_binding(false)?;
         assert_eq!(binding.snapshot.plugin.version, None);
-        assert!(!binding.requires_plan());
-        assert!(test_binding(true)?.requires_plan());
+        assert!(!binding.requires_goal_evidence());
+        assert!(test_binding(true)?.requires_goal_evidence());
         Ok(())
     }
 
@@ -920,20 +882,20 @@ mod tests {
             &binding.snapshot.dependency_closure,
             &[definition.clone()],
         )?;
-        binding.verify_task_role(&expected, &[definition.clone()])?;
+        binding.verify_role(&expected, &[definition.clone()])?;
         definition.kind = SubagentKind::Plugin {
             source: "unrelated-provider".to_string(),
         };
         assert!(
             binding
-                .verify_task_role(&expected, &[definition.clone()])
+                .verify_role(&expected, &[definition.clone()])
                 .is_err()
         );
         definition.kind = SubagentKind::Plugin {
             source: binding.snapshot.plugin.plugin_id.clone(),
         };
         definition.system_prompt = Some("Changed method".to_string());
-        assert!(binding.verify_task_role(&expected, &[definition]).is_err());
+        assert!(binding.verify_role(&expected, &[definition]).is_err());
         Ok(())
     }
 
@@ -982,30 +944,62 @@ mod tests {
     }
 
     #[test]
-    fn domain_primary_route_is_kind_bound_and_cannot_name_a_plugin_as_host() -> Result<(), String> {
+    fn domain_work_role_suggestions_preserve_actual_provider_without_graph_kind()
+    -> Result<(), String> {
         let binding = test_binding(false)?;
         let closure = &binding.snapshot.dependency_closure;
-        assert!(
-            resolve_role_for_kind(PlanTaskKind::Investigation, "primary", closure, &[]).is_err()
-        );
-        assert!(
-            resolve_role_for_kind(PlanTaskKind::Implementation, "primary", closure, &[]).is_err()
-        );
-        assert_eq!(
-            resolve_role_for_kind(PlanTaskKind::Verification, "primary", closure, &[])?
-                .provider_kind,
-            "host"
-        );
+        let primary = resolve_role("primary", closure, &[])?;
+        assert_eq!(primary.provider_kind, "host");
+        binding.verify_role(&primary, &[])?;
+        let mut verifier = SubagentDefinition::new("verifier", "验证原范围");
+        verifier.kind = SubagentKind::BuiltIn;
+        let role = resolve_role("verifier", closure, &[verifier.clone()])?;
+        assert_eq!(role.provider_kind, "builtin");
+        binding.verify_role(&role, &[verifier])?;
         let mut impostor = SubagentDefinition::new("primary", "Plugin role with reserved name");
         impostor.kind = SubagentKind::Plugin {
             source: binding.snapshot.plugin.plugin_id.clone(),
         };
-        assert!(
-            resolve_role_for_kind(PlanTaskKind::Verification, "primary", closure, &[impostor])
-                .is_err()
-        );
+        assert!(resolve_role("primary", closure, &[impostor]).is_err());
         let declaration = "schema_version: 1\nmethod: Inspect evidence.\ndefault_subagent_roles:\n  investigation: primary\nallowed_tools: []\nrequired_artifacts: []\nexecution_checks: []\nacceptance_criteria: []\nreview_checklist: []\ninputs: []\n";
-        assert!(DomainDeclaration::parse(declaration).is_err());
+        assert!(DomainDeclaration::parse(declaration).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn goal_evidence_obligations_do_not_require_executable_graph_tools() -> Result<(), String> {
+        let binding = test_binding(true)?;
+        assert!(binding.requires_goal_evidence());
+        binding.check_capabilities(&["read_file".to_string()], &HashSet::new())?;
+        let prompt = binding.prompt_instructions();
+        assert!(prompt.contains("Goal evidence") && !prompt.contains("task_create"));
+        assert_eq!(
+            binding.snapshot.required_artifacts,
+            vec!["reports/result.md"]
+        );
+        assert_eq!(
+            binding.snapshot.execution_checks,
+            vec!["cargo test --locked"]
+        );
+        assert_eq!(
+            binding.snapshot.acceptance_criteria,
+            vec!["Result cites its evidence"]
+        );
+        for tool in RETIRED_GRAPH_TOOLS {
+            let mut snapshot = binding.snapshot.clone();
+            snapshot.allowed_tools = vec![(*tool).to_string()];
+            let error = DomainBinding::new(snapshot)
+                .err()
+                .ok_or("executable graph requirement was silently accepted")?;
+            assert!(error.contains("Unsupported Echo domain contract") && error.contains(tool));
+            let declaration = format!(
+                "schema_version: 1\nmethod: Explicit graph contract.\nallowed_tools: [{tool}]\nrequired_artifacts: []\nexecution_checks: []\nacceptance_criteria: []\nreview_checklist: []\ninputs: []\n"
+            );
+            let error = DomainDeclaration::parse(&declaration)
+                .err()
+                .ok_or("plugin activation silently accepted retired graph capability")?;
+            assert!(error.contains("Unsupported Echo domain contract") && error.contains(tool));
+        }
         Ok(())
     }
 }

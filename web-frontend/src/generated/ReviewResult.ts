@@ -10,11 +10,10 @@ import type { ReviewOutcome } from './ReviewOutcome';
 export type ReviewResult = {
   id: string;
   run_id: string;
-  task_id: string;
+  execution_id: string;
   reviewer_agent: string;
   outcome: ReviewOutcome;
   issues: Array<ReviewIssue>;
   failure_fingerprint: string | null;
-  created_fix_task_id: string | null;
   created_at: string;
 };

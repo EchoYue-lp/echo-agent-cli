@@ -33,9 +33,9 @@ describe('reply Fork action', () => {
     const fork = vi.fn();
     const regenerate = vi.fn();
     render(<MessageBubble message={reply} onFork={fork} onRegenerate={regenerate} />);
-    expect(screen.getByRole('button', { name: '复制' })).toBeDefined();
+    expect(screen.getByRole('button', { name: '复制最终结果' })).toBeDefined();
     expect(screen.getByRole('button', { name: '重新生成' })).toBeDefined();
-    fireEvent.click(screen.getByRole('button', { name: '分叉会话' }));
+    fireEvent.click(screen.getByRole('button', { name: '分拆对话' }));
     expect(fork).toHaveBeenCalledExactlyOnceWith('completed-reply');
     expect(regenerate).not.toHaveBeenCalled();
   });
@@ -43,7 +43,7 @@ describe('reply Fork action', () => {
   it('prevents another Fork while the conversation is busy', () => {
     const fork = vi.fn();
     render(<MessageBubble message={reply} onFork={fork} forkDisabled />);
-    const button = screen.getByRole('button', { name: '分叉会话' });
+    const button = screen.getByRole('button', { name: '分拆对话' });
     expect(button.hasAttribute('disabled')).toBe(true);
     fireEvent.click(button);
     expect(fork).not.toHaveBeenCalled();
@@ -53,8 +53,8 @@ describe('reply Fork action', () => {
     const { rerender } = render(
       <MessageBubble message={{ ...reply, isStreaming: true }} onFork={vi.fn()} />
     );
-    expect(screen.queryByRole('button', { name: '分叉会话' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '分拆对话' })).toBeNull();
     rerender(<MessageBubble message={{ ...reply, internalAgent: true }} onFork={vi.fn()} />);
-    expect(screen.queryByRole('button', { name: '分叉会话' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '分拆对话' })).toBeNull();
   });
 });

@@ -1,8 +1,6 @@
-/// Goals longer than this spill the full text to `objective.md` next to the
-/// journal; in-context projections stay bounded and point at the artifact.
+/// 某一次已捕获原journal前缀的派生读取入口，不拥有任何输入或Goal状态。
 const OBJECTIVE_ARTIFACT_SPILL_CHARS: usize = 8_000;
 
-/// 某一次已捕获原journal前缀的派生读取入口，不拥有任何输入或Goal状态。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawInputHistoryReference {
@@ -15,7 +13,6 @@ pub(crate) struct RawInputHistoryReference {
     pub(crate) artifact: Option<crate::prepared_turn::InputResourceRef>,
 }
 
-/// 当前Goal的不可变读取引用；版本仍由原TaskRuntime Goal CAS拥有。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CanonicalGoalReference {
@@ -30,7 +27,271 @@ pub(crate) struct CanonicalGoalReference {
 pub(crate) type PhysicalCompletionFaultForTest =
     std::sync::Arc<std::sync::Mutex<Option<Result<RuntimeTaskEvent, String>>>>;
 
+use std::sync::Arc;
+
+use echo_agent::state::journal::ApplyReceipt;
+
+use super::file_shadow::ShadowError;
+use super::history_projection::RawInputHistorySnapshot;
+
+#[cfg(test)]
+pub(crate) fn validate_restore_native_source(
+    connection: &echo_agent::sqlite::rusqlite::Connection,
+    owner: &super::work_arrangement::WorkRecordIdentity,
+    event: &RuntimeTaskEvent,
+) -> anyhow::Result<()> {
+    super::work_arrangement::validate_restore_identity(connection, owner)?;
+    let envelope = super::terminal_records::native_envelope(event)?;
+    anyhow::ensure!(
+        event.run_id == owner.owner_run_id
+            && envelope.run_id.as_ref().map(|id| id.as_str()) == Some(owner.owner_run_id.as_str()),
+        "restored native event changed its original Run"
+    );
+    let primary = super::work_arrangement::read_record::<NativePrimaryBinding>(
+        connection,
+        owner,
+        "native_primary_source",
+        &native_primary_binding_id(envelope.turn_id.as_str()),
+    )?;
+    let is_primary = primary.is_some_and(|record| {
+        let binding = record.value;
+        binding.turn_id == envelope.turn_id.as_str()
+            && binding.conversation_id == owner.owner_conversation_id
+            && envelope.conversation_id.as_ref().map(|id| id.as_str())
+                == Some(binding.conversation_id.as_str())
+            && envelope.execution_id.as_ref().map(|id| id.as_str())
+                == binding.execution_id.as_deref()
+            && envelope.message_id.as_ref().map(|id| id.as_str()) == binding.message_id.as_deref()
+    });
+    let call = match envelope.execution_id.as_ref() {
+        Some(execution) => super::agent_invocation_store::read_execution_in_connection(
+            connection,
+            owner,
+            execution.as_str(),
+        )?,
+        None => None,
+    };
+    let is_child = call.is_some_and(|call| {
+        call.invocation.parent_run_id == owner.owner_run_id
+            && call.invocation.execution_id
+                == envelope
+                    .execution_id
+                    .as_ref()
+                    .map(|id| id.as_str())
+                    .unwrap_or("")
+            && envelope.conversation_id.as_ref().map(|id| id.as_str())
+                == Some(call.invocation.conversation_id.as_str())
+            && envelope.turn_id.as_str() == call.invocation.turn_id
+            && event
+                .payload
+                .get("agent")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|agent| agent == call.invocation.agent_role)
+    });
+    anyhow::ensure!(
+        is_primary != is_child,
+        "restored native event has no unique original admitted primary/call source"
+    );
+    Ok(())
+}
+use super::run_authority::RunBatchAppendReceipt;
+
+/// The persistence port behind [`TaskRuntimeStore`].
+///
+/// The store owns one boxed shadow and never names a storage backend, so the
+/// same product runtime runs over either implementation:
+///
+/// - [`FileTaskShadow`] — the retired-but-still-tested file journal authority
+///   (`events.jsonl` + derived projections);
+/// - [`super::business_tables::shadow::SqliteTaskShadow`] — the current
+///   production authority: the six `echo_agent_task_*` business tables.
+///
+/// The port carries the production methods the store really calls on its shadow.
+/// Test-only hooks (`fail_next_*`, `pause_next_*`, `*_for_test`) deliberately
+/// stay on the concrete file implementation: they inject file-authority faults
+/// that have no meaning for a transactional row store.
+///
+/// The trailing read block is the read model the store's projections already
+/// expose (`FileTaskStore` reads through it). A backend answers those from its
+/// own authority: the file one from its journal/checkpoint projections, the
+/// SQLite one from the same current rows — never from a second authority.
+pub(crate) trait TaskRuntimeShadow: Send + Sync {
+    /// Root the derived (non-authoritative) views are written under.
+    ///
+    /// For the SQLite authority this is a read-only diagnostic path: the rows,
+    /// not this directory, are the state.
+    fn root(&self) -> PathBuf;
+
+    /// Actual database identity, absent for an explicit non-SQL backend.
+    fn sqlite_database_id(&self) -> Option<&str> {
+        None
+    }
+
+    fn sqlite_database(&self) -> Option<echo_agent::sqlite::SqliteDatabase> {
+        None
+    }
+
+    /// Epoch stamped into physical-owner intents produced by this owner.
+    fn owner_process_epoch(&self) -> Result<&'static str, ShadowError>;
+
+    /// Current frozen notification admission; SQL backends must not recover it
+    /// from the removable event history family.
+    fn frozen_weixin_admission(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<super::weixin_delivery::FrozenWeixinAdmission>, ShadowError>;
+
+    /// SQL can inventory only completed runs with current, unsettled frozen
+    /// notification admissions. Other explicit backends retain their own query.
+    #[cfg(any(feature = "channels", test))]
+    fn unsettled_weixin_notification_runs(&self) -> Result<Option<Vec<TaskRun>>, ShadowError> {
+        Ok(None)
+    }
+
+    fn current_progress(&self, _run_id: &str) -> Result<Option<(String, bool)>, ShadowError> {
+        Ok(None)
+    }
+
+    fn current_native_fact(
+        &self,
+        run_id: &str,
+        event_id: &str,
+    ) -> Result<Option<RuntimeTaskEvent>, ShadowError>;
+    fn current_native_final(
+        &self,
+        run_id: &str,
+        turn_id: &str,
+        message_id: Option<&str>,
+        answer: &str,
+    ) -> Result<Option<RuntimeTaskEvent>, ShadowError>;
+    fn current_direct_result(
+        &self,
+        run_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<RuntimeTaskEvent>, ShadowError>;
+
+    /// Install the process-wide task/subagent event hook (first call wins).
+    #[cfg(test)]
+    fn try_attach_event_hook(&self, hook: Arc<dyn Fn(&RuntimeTaskEvent) + Send + Sync>) -> bool;
+
+    /// Publish the complete first generation of a run in one atomic step.
+    #[cfg(test)]
+    fn publish_initial_event_batch(
+        &self,
+        run_id: &str,
+        events: Vec<RuntimeJournalEvent>,
+    ) -> Result<(), ShadowError>;
+
+    /// Append one ordered event batch for a run.
+    fn append_event_batch(
+        &self,
+        run_id: &str,
+        events: Vec<RuntimeJournalEvent>,
+    ) -> Result<RunBatchAppendReceipt, ShadowError>;
+
+    /// Append one event and return its committed receipt.
+    fn append_event_line_with_receipt(
+        &self,
+        run_id: &str,
+        step_id: Option<&str>,
+        event_type: RuntimeEventKind,
+        payload: serde_json::Value,
+    ) -> Result<
+        (
+            Arc<RuntimeTaskEvent>,
+            ApplyReceipt,
+            HistoryProjectionApplyStatus,
+        ),
+        ShadowError,
+    >;
+
+    /// Settle the durability and history obligations of this run's head.
+    fn settle_event_state(
+        &self,
+        run_id: &str,
+    ) -> Result<(JournalDurabilityStatus, HistoryProjectionApplyStatus), ShadowError>;
+
+    /// Make sure the derived read projections are current for this run.
+    fn ensure_projections_current(&self, run_id: &str) -> Result<(), ShadowError>;
+
+    fn read_run_state(&self, run_id: &str) -> Result<Option<RunStateSnapshot>, ShadowError>;
+
+    /// Qualified original-input history through one journal cut.
+    fn raw_input_history_snapshot(
+        &self,
+        run_id: &str,
+        requested_cut: Option<u64>,
+    ) -> Result<RawInputHistorySnapshot, ShadowError>;
+
+    /// Remove these runs' authoritative state.
+    fn remove_runs(&self, run_ids: &[String]) -> Result<(), ShadowError>;
+
+    /// Spill an oversized Goal next to the run's derived views.
+    fn write_objective_artifact(
+        &self,
+        run_id: &str,
+        goal_revision: u64,
+        goal_sha256: &str,
+        goal: &str,
+    ) -> Result<PathBuf, ShadowError>;
+
+    /// Path of the spilled objective artifact, when one exists and matches.
+    fn objective_artifact_path(
+        &self,
+        run_id: &str,
+        goal_revision: u64,
+        goal_sha256: &str,
+    ) -> Option<PathBuf>;
+
+    // ── Read model ──────────────────────────────────────────────────────────
+
+    /// Live run ids, in the order the backend lists them.
+    fn list_run_ids(&self) -> Result<Vec<String>, ShadowError>;
+
+    /// Strict variant used for the task inventory; damage must not hide runs.
+    fn list_task_query_run_ids(&self) -> Result<Vec<String>, ShadowError>;
+
+    fn read_artifacts_projection(&self, run_id: &str) -> Result<Vec<Artifact>, ShadowError>;
+
+    fn read_events_after(
+        &self,
+        run_id: &str,
+        after_sequence: u64,
+    ) -> Result<Vec<RuntimeTaskEvent>, ShadowError>;
+
+    fn read_events_after_bounded(
+        &self,
+        run_id: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<RuntimeTaskEvent>, ShadowError>;
+
+    /// Optional header query of a current-state backend. The file fixture
+    /// adapter retains its explicit scan; production SQL implements the query.
+    fn query_run_headers(
+        &self,
+        _query: &super::file_store::RunHeaderQuery<'_>,
+    ) -> Result<Option<Vec<TaskRun>>, ShadowError> {
+        Ok(None)
+    }
+}
+
 impl TaskRuntimeStore {
+    /// Identity of this store's existing SQLite connection. A non-SQL backend
+    /// returns None; callers must not infer its identity from another runtime.
+    pub fn sqlite_database_id(&self) -> Option<&str> {
+        self.shadow.sqlite_database_id()
+    }
+
+    /// Clone this already bound physical owner; never reopen by path or focus.
+    pub fn sqlite_database(&self) -> Option<echo_agent::sqlite::SqliteDatabase> {
+        self.shadow.sqlite_database()
+    }
+
+    pub(crate) fn owner_process_epoch(&self) -> Result<&'static str, StoreError> {
+        self.shadow.owner_process_epoch().map_err(Into::into)
+    }
+
     /// Phase-one process shutdown: close driver admission and broadcast every
     /// accepted driver cancellation without awaiting settlement.
     pub fn begin_run_driver_shutdown(&self) -> Result<(), String> {
@@ -56,33 +317,63 @@ impl TaskRuntimeStore {
             .unwrap_or(false)
     }
 
-    /// Create the store at the default location.
+    /// Open one workspace-owned runtime store on its SQLite business tables.
     ///
-    /// task/plan data lives under the file shadow root (`~/.eko/tasks/`);
-    /// No database is opened. Root authority, durable directory creation, and
-    /// cross-process lease failures are propagated to bootstrap.
-    pub fn new() -> anyhow::Result<Self> {
-        let shadow = std::sync::Arc::new(super::file_shadow::FileTaskShadow::try_new(
-            super::file_shadow::FileTaskShadow::default_root(),
-        )?);
-        Ok(Self::with_shadow(shadow, "global"))
-    }
-
-    /// Open one workspace-owned runtime store at its immutable task root.
+    /// The run, plan, dependency, Subagent attempt, record and operation-receipt
+    /// rows of `echo_agent_task_*` are the authority: appends fold through the
+    /// original domain reducer and commit the current rows plus the original
+    /// operation receipt in one transaction. Every other store field keeps its
+    /// production default, so this is a drop-in replacement for
+    /// [`Self::open_for_workspace`].
     ///
-    /// Unlike [`Self::rebind_shadow_root`], this constructor never changes an
-    /// existing runtime generation. Independent workspace hosts therefore keep
-    /// distinct cancellation, continuation, hook, and file-authority owners.
-    pub fn open_for_workspace(
-        shadow_root: impl Into<PathBuf>,
+    /// `workspace_id` is the business scope (`crate::state::business_schema::
+    /// business_scope_id` for a workspace database) and becomes the store's
+    /// active workspace identity.
+    pub fn open_for_workspace_sqlite(
+        database: echo_agent::sqlite::SqliteDatabase,
         workspace_id: impl Into<String>,
     ) -> anyhow::Result<Self> {
-        let shadow = std::sync::Arc::new(super::file_shadow::FileTaskShadow::try_new(shadow_root)?);
-        Ok(Self::with_shadow(shadow, workspace_id.into()))
+        let workspace_id = workspace_id.into();
+        // Acquire before any runtime authority or recovery is opened. The
+        // shadow retains this same process-canonical scope owner.
+        let _runtime_authority =
+            crate::state::business_authority::BusinessRuntimeAuthority::acquire(
+                &database,
+                &workspace_id,
+            )?;
+        // Idempotent: production already registers this through
+        // `state::business_schema`, while test/memory compositions open a bare
+        // database. Creating only the current format keeps one owner.
+        super::business_tables::ensure_task_runtime_schema(&database)?;
+        let shadow = std::sync::Arc::new(super::business_tables::shadow::SqliteTaskShadow::open(
+            database.clone(),
+            workspace_id.clone(),
+        )?);
+        let mut store = Self::with_shadow(shadow, workspace_id.clone());
+        // IM notification delivery is a business authority of this same
+        // database, so the production path needs no extra wiring: the inboxes
+        // are ready as soon as the workspace store is.
+        store.weixin_delivery_inboxes = std::sync::RwLock::new(Some(std::sync::Arc::new(
+            super::weixin_delivery::SqliteWeixinDeliveryInboxes::new(database, workspace_id)
+                .map_err(anyhow::Error::new)?,
+        )));
+        Ok(store)
+    }
+
+    /// Inject the IM notification inbox provider.
+    ///
+    /// Used by file-authority tests and embedding hosts that keep delivery on
+    /// their own store; the SQLite workspace authority already installs its own.
+    pub fn with_weixin_delivery_inboxes(
+        mut self,
+        inboxes: std::sync::Arc<dyn super::weixin_delivery::WeixinDeliveryInboxes>,
+    ) -> Self {
+        self.weixin_delivery_inboxes = std::sync::RwLock::new(Some(inboxes));
+        self
     }
 
     fn with_shadow(
-        shadow: std::sync::Arc<super::file_shadow::FileTaskShadow>,
+        shadow: std::sync::Arc<dyn TaskRuntimeShadow>,
         workspace_id: impl Into<String>,
     ) -> Self {
         Self {
@@ -91,8 +382,6 @@ impl TaskRuntimeStore {
             subagent_depth_defaults: std::sync::Arc::new(
                 crate::subagent_policy::SubagentDepthDefaults::default(),
             ),
-            task_cancel_tokens: std::sync::Mutex::new(std::collections::HashMap::new()),
-            active_subagent_controls: std::sync::Mutex::new(std::collections::HashMap::new()),
             run_cancel_tokens: std::sync::Mutex::new(std::collections::HashMap::new()),
             next_run_cancel_registration: std::sync::atomic::AtomicU64::new(0),
             run_driver_supervisor: std::sync::Mutex::new(RunDriverSupervisor::default()),
@@ -101,8 +390,8 @@ impl TaskRuntimeStore {
             run_driver_idle: tokio::sync::Notify::new(),
             continuation_runtime: std::sync::OnceLock::new(),
             boot_reconciler: std::sync::OnceLock::new(),
-            execution_target_resolver: std::sync::RwLock::new(None),
             command_cell_runtime: std::sync::RwLock::new(None),
+            command_cell_owner_id: uuid::Uuid::new_v4(),
             #[cfg(test)]
             run_driver_shutdown_started: tokio::sync::Notify::new(),
             #[cfg(test)]
@@ -115,6 +404,10 @@ impl TaskRuntimeStore {
             fail_next_run_driver_registration: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_next_recovery_commit: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_input_acceptance_commit: std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            ),
             #[cfg(test)]
             fail_next_recovery_projection: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -131,7 +424,7 @@ impl TaskRuntimeStore {
                 workspace_id: workspace_id.into(),
                 transitioning: false,
             }),
-            hook_event_dispatcher: std::sync::Mutex::new(None),
+            weixin_delivery_inboxes: std::sync::RwLock::new(None),
             plan_locks: dashmap::DashMap::new(),
             operation_supervisor: super::executor::TaskRuntimeOperationSupervisor::new(),
         }
@@ -173,103 +466,45 @@ impl TaskRuntimeStore {
         .map_err(|_| "TaskRuntime operation shutdown timed out after 30 seconds".to_string())?
     }
 
-    /// In-memory store for tests / fallback. The file shadow is backed by a
-    /// per-process temp dir so every test exercises the file-authority path.
+    /// Open the global current-state owner. No legacy file authority is read.
+    pub fn new() -> anyhow::Result<Self> {
+        let database =
+            crate::state::sqlite::open_global_database_in(crate::data_root::user_data_dir())?;
+        let scope = crate::state::business_schema::business_scope_id(&database);
+        Self::open_for_workspace_sqlite(database, scope)
+    }
+
+    /// Open an explicitly owned new-format task database. Existing legacy
+    /// journals below this path are neither read nor converted.
+    pub fn open_for_workspace(
+        root: impl Into<PathBuf>,
+        workspace_id: impl Into<String>,
+    ) -> anyhow::Result<Self> {
+        let root = root.into();
+        let workspace_id = workspace_id.into();
+        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+            root.join("state.sqlite"),
+            &workspace_id,
+            &workspace_id,
+        )?;
+        Self::open_for_workspace_sqlite(database, workspace_id)
+    }
+
+    /// Construct a genuinely in-memory SQL authority.
     pub fn new_in_memory() -> anyhow::Result<Self> {
-        let shadow_root = std::env::temp_dir().join(format!(
-            "echo-agent-task-runtime-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        Self::new_in_memory_with_shadow_root(shadow_root)
+        let scope = format!("test-{}", uuid::Uuid::new_v4());
+        let database = echo_agent::sqlite::SqliteDatabase::open_in_memory_core(
+            echo_agent::sqlite::DatabaseKind::Workspace,
+            &scope,
+            Some(&scope),
+        )?;
+        Self::open_for_workspace_sqlite(database, scope)
     }
 
-    /// In-memory store whose file shadow is rooted at `shadow_root`. Tests use
-    /// this (with a `tempfile::tempdir()` root) so they can read the written
-    /// `events.jsonl` / projection files back directly and so runs are isolated
-    /// under a known directory. Replaces the old `attach_shadow` test hook.
-    pub fn new_in_memory_with_shadow_root(shadow_root: impl Into<PathBuf>) -> anyhow::Result<Self> {
-        let shadow = std::sync::Arc::new(super::file_shadow::FileTaskShadow::try_new(shadow_root)?);
-        Ok(Self::with_shadow(shadow, "test"))
-    }
-
-    /// Attach the application-layer HookEventDispatcher so every event written
-    /// via `append_event_line` is translated into framework HookEvents.
-    ///
-    /// Idempotent (first call wins). Intended to be called once during
-    /// bootstrap, after the agent + bridges exist (the store is built earlier).
-    /// Until attached, task/subagent events are not dispatched to hooks.
-    pub fn attach_hook_event_dispatcher(
-        &self,
-        dispatcher: super::hook_event_dispatcher::HookEventDispatcher,
-    ) -> Result<bool, StoreError> {
-        let Ok(mut owned_dispatcher) = self.hook_event_dispatcher.lock() else {
-            tracing::warn!("HookEventDispatcher ownership lock is poisoned");
-            return Err(StoreError::LockPoisoned);
-        };
-        if owned_dispatcher.is_some() {
-            return Ok(false);
-        }
-        let event_dispatcher = dispatcher.clone();
-        let hook: std::sync::Arc<dyn Fn(&super::types::RuntimeTaskEvent) + Send + Sync> =
-            std::sync::Arc::new(move |event| {
-                if let Err(error) = event_dispatcher.dispatch(event) {
-                    tracing::warn!(%error, "Failed to enqueue task hook event");
-                }
-            });
-        let _operation = self.shadow_operation()?;
-        if !self.shadow.try_attach_event_hook(hook) {
-            return Ok(false);
-        }
-        *owned_dispatcher = Some(dispatcher);
-        Ok(true)
-    }
-
-    pub fn attach_execution_target_resolver(
-        &self,
-        resolver: std::sync::Arc<dyn super::execution_target::TaskExecutionTargetResolver>,
-    ) {
-        *self
-            .execution_target_resolver
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(resolver);
-    }
-
-    pub(crate) fn execution_target_resolver(
-        &self,
-    ) -> Option<std::sync::Arc<dyn super::execution_target::TaskExecutionTargetResolver>> {
-        self.execution_target_resolver
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    /// Wait for every persisted task/subagent hook event to finish firing.
-    pub async fn flush_hook_events(&self) -> Result<(), String> {
-        let dispatcher = self
-            .hook_event_dispatcher
-            .lock()
-            .map_err(|_| "HookEventDispatcher ownership lock is poisoned".to_string())?
-            .clone();
-        if let Some(dispatcher) = dispatcher {
-            dispatcher.flush().await
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Drain and stop the hook consumer. Repeated calls are harmless.
-    pub async fn shutdown_hook_events(&self) -> Result<(), String> {
-        let dispatcher = self
-            .hook_event_dispatcher
-            .lock()
-            .map_err(|_| "HookEventDispatcher ownership lock is poisoned".to_string())?
-            .clone();
-        if let Some(dispatcher) = dispatcher {
-            dispatcher.shutdown().await
-        } else {
-            Ok(())
-        }
+    /// Open an isolated SQL owner at a caller-provided test root. The explicit
+    /// root persists across restarts; no JSONL/projection files are created.
+    pub fn new_in_memory_with_shadow_root(root: impl Into<PathBuf>) -> anyhow::Result<Self> {
+        Self::open_for_workspace(root, "test")
     }
 
     /// Stop accepting TaskRun drivers, cancel every accepted driver, and await
@@ -558,6 +793,44 @@ impl TaskRuntimeStore {
         }
     }
 
+    /// Healthy process-owned drivers are a read projection of the existing
+    /// supervisor. Retained uncertainty and terminal debt are never healthy.
+    pub(crate) fn healthy_owned_run_ids(
+        &self,
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        let mut supervisor = self
+            .run_driver_supervisor
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        supervisor.reap_completed_drivers();
+        Ok(supervisor
+            .driver_contexts
+            .values()
+            .filter_map(|context| {
+                let token = context.driver_token;
+                if !supervisor.driver_cancels.contains_key(&token)
+                    || supervisor
+                        .uncertain_drivers
+                        .values()
+                        .any(|pending| pending.intent.run_id == context.run_id)
+                    || supervisor
+                        .settlement_debts
+                        .iter()
+                        .any(|debt| debt.run_id == context.run_id)
+                    || supervisor
+                        .tool_receipts
+                        .values()
+                        .any(|receipt| receipt.intent.run_id == context.run_id)
+                {
+                    return None;
+                }
+                let resources = supervisor.execution_receipts.get(&token)?.upgrade()?;
+                let state = resources.state.lock().ok()?;
+                (!state.released && state.observation.is_none()).then(|| context.run_id.clone())
+            })
+            .collect())
+    }
+
     pub(crate) fn active_run_driver_count(&self) -> Result<usize, String> {
         self.run_driver_supervisor
             .lock()
@@ -608,32 +881,6 @@ impl TaskRuntimeStore {
         Ok((reserved_rx, release_tx))
     }
 
-    #[cfg(test)]
-    pub(crate) fn park_next_run_driver_registration_for_test(
-        &self,
-    ) -> Result<
-        (
-            std::sync::mpsc::Receiver<()>,
-            std::sync::mpsc::SyncSender<()>,
-        ),
-        String,
-    > {
-        let (registered_tx, registered_rx) = std::sync::mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-        let mut barrier = self
-            .run_driver_registration_test_barrier
-            .lock()
-            .map_err(|_| "TaskRuntime registration test barrier lock is poisoned".to_string())?;
-        if barrier.is_some() {
-            return Err("TaskRuntime registration test barrier is already installed".to_string());
-        }
-        *barrier = Some(RunDriverRegistrationTestBarrier {
-            registered: registered_tx,
-            release: release_rx,
-        });
-        Ok((registered_rx, release_tx))
-    }
-
     #[doc(hidden)]
     #[cfg(any(test, feature = "test-utils"))]
     pub fn fail_next_run_driver_registration_for_test(&self) {
@@ -645,6 +892,73 @@ impl TaskRuntimeStore {
     pub(crate) fn fail_next_recovery_commit_for_test(&self) {
         self.fail_next_recovery_commit
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_input_acceptance_commit_for_test(
+        &self,
+        run_id: &str,
+    ) -> Result<(), StoreError> {
+        self.get_run(run_id)?
+            .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
+        self.fail_next_input_acceptance_commit
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?
+            .insert(run_id.to_string());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_after_physical_completion_for_test(
+        &self,
+        run_id: &str,
+        inject: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Result<PhysicalCompletionFaultForTest, String> {
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observed = captured.clone();
+        let run_id = run_id.to_string();
+        // The original committed-event seam runs under authority/run locks.
+        // Never query the store from this callback or move the fault before EOF.
+        let installed = self
+            .shadow
+            .try_attach_event_hook(std::sync::Arc::new(move |event| {
+                if event.run_id != run_id
+                    || event.event_type != RuntimeEventKind::RecoveryBlocked
+                    || event
+                        .payload
+                        .get("physical_owner_intent")
+                        .and_then(|intent| intent.get("physical_terminal_observed"))
+                        .and_then(serde_json::Value::as_bool)
+                        != Some(true)
+                {
+                    return;
+                }
+                let mut result = observed.lock().unwrap_or_else(|error| error.into_inner());
+                if result.is_none() {
+                    *result = Some(inject().map(|()| event.clone()).map_err(|error| {
+                        format!("inject after durable physical completion: {error}")
+                    }));
+                }
+            }));
+        if !installed {
+            return Err("physical-completion fixture observer was already installed".into());
+        }
+        Ok(captured)
+    }
+
+    #[cfg(test)]
+    fn fail_input_acceptance_commit_if_armed(&self, run_id: &str) -> Result<(), StoreError> {
+        if self
+            .fail_next_input_acceptance_commit
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?
+            .remove(run_id)
+        {
+            return Err(StoreError::Shadow(ShadowError::Io(
+                "injected input acceptance commit failure before original SQL transaction".into(),
+            )));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -675,57 +989,6 @@ impl TaskRuntimeStore {
     pub(crate) fn fail_cell_terminal_writes_for_test(&self, count: usize) {
         self.fail_cell_terminal_remaining
             .store(count, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn block_shadow_after_physical_completion_for_test(
-        &self,
-        run_id: &str,
-        blocked_root: PathBuf,
-    ) -> Result<PhysicalCompletionFaultForTest, String> {
-        let root = self.shadow.root();
-        self.inject_after_physical_completion_for_test(run_id, move || {
-            std::fs::rename(&root, &blocked_root)
-                .and_then(|()| std::fs::write(&root, b"block directory recreation"))
-        })
-    }
-
-    #[cfg(test)]
-    fn inject_after_physical_completion_for_test(
-        &self,
-        run_id: &str,
-        inject: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
-    ) -> Result<PhysicalCompletionFaultForTest, String> {
-        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let observed = captured.clone();
-        let run_id = run_id.to_string();
-        // Reuse the durable journal observer. Never query/capture the store
-        // here: the callback runs under its original authority/run locks.
-        let installed = self
-            .shadow
-            .try_attach_event_hook(std::sync::Arc::new(move |event| {
-                if event.run_id != run_id
-                    || event.event_type != RuntimeEventKind::RecoveryBlocked
-                    || event
-                        .payload
-                        .get("physical_owner_intent")
-                        .and_then(|intent| intent.get("physical_terminal_observed"))
-                        .and_then(serde_json::Value::as_bool)
-                        != Some(true)
-                {
-                    return;
-                }
-                let mut result = observed.lock().unwrap_or_else(|error| error.into_inner());
-                if result.is_none() {
-                    *result = Some(inject().map(|()| event.clone()).map_err(|error| {
-                        format!("block root after durable physical completion: {error}")
-                    }));
-                }
-            }));
-        if !installed {
-            return Err("physical-completion fixture observer was already installed".to_string());
-        }
-        Ok(captured)
     }
 
     #[cfg(test)]
@@ -842,6 +1105,7 @@ impl TaskRuntimeStore {
     /// Transfer a resource acquired inside a framework-spawned tool task to
     /// the exact canonical driver. Unknown, stale, or mismatched context is
     /// rejected by returning ownership to the caller.
+    #[cfg(test)]
     pub(crate) fn begin_run_tool_receipt<Receipt: RunDriverExecutionReceipt + 'static>(
         self: &std::sync::Arc<Self>,
         run_id: &str,
@@ -909,20 +1173,6 @@ impl TaskRuntimeStore {
         Ok(Some(intent))
     }
 
-    pub(crate) fn observe_run_tool_receipt(&self, intent: &PhysicalOwnerIntent) {
-        let resources = self
-            .run_driver_supervisor
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .tool_receipts
-            .get(&intent.run_id)
-            .filter(|current| current.intent == *intent)
-            .and_then(|current| current.resources.upgrade());
-        if let Some(resources) = resources {
-            resources.observe_unsettled(&intent.run_id, intent.execution_id.as_deref());
-        }
-    }
-
     pub(crate) async fn finish_run_tool_receipt(
         &self,
         intent: &PhysicalOwnerIntent,
@@ -971,6 +1221,7 @@ impl TaskRuntimeStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn retain_run_driver_receipt_from_context<Receipt>(
         &self,
         run_id: &str,
@@ -1047,6 +1298,7 @@ impl TaskRuntimeStore {
                             | TaskRunStatus::Cancelled
                             | TaskRunStatus::Completed
                             | TaskRunStatus::Failed
+                            | TaskRunStatus::Interrupted
                     ) {
                         self.finalize_run(
                             &pending.intent.run_id,
@@ -1108,7 +1360,7 @@ impl TaskRuntimeStore {
                 let run = self.get_run(&debt.run_id)?
                     .ok_or_else(|| StoreError::RunNotFound(debt.run_id.clone()))?;
                 let already_settled = matches!(run.status, TaskRunStatus::Paused
-                    | TaskRunStatus::Cancelled | TaskRunStatus::Completed | TaskRunStatus::Failed);
+                    | TaskRunStatus::Cancelled | TaskRunStatus::Completed | TaskRunStatus::Failed | TaskRunStatus::Interrupted);
                 if let Some(intent) = debt.physical_owner_intent.as_ref() {
                     let acknowledged = self.validate_physical_owner_completion_locked(intent)?;
                     if acknowledged && !already_settled {
@@ -1124,7 +1376,7 @@ impl TaskRuntimeStore {
                     });
                 }
                 if !already_settled {
-                    self.finalize_run_with_note_task_locked(&debt.run_id, debt.target, None, debt.note.as_deref())?;
+                    self.finalize_run_with_note_source_locked(&debt.run_id, debt.target, None, debt.note.as_deref())?;
                 }
                 if let Some(intent) = debt.physical_owner_intent.as_ref() {
                     self.acknowledge_physical_owner_intent_locked(intent)?;
@@ -1369,24 +1621,7 @@ impl TaskRuntimeStore {
             StoreError::InvalidPlan("TaskRun driver token capacity exhausted".to_string())
         })?;
         supervisor.next_driver_token = driver_token;
-        while let Some(result) = supervisor.driver_settlements.try_join_next() {
-            match result {
-                Ok((completed_token, Ok(()))) => {
-                    if !supervisor.uncertain_drivers.contains_key(&completed_token) {
-                        supervisor.driver_cancels.remove(&completed_token);
-                    }
-                }
-                Ok((completed_token, Err(error))) => {
-                    if !supervisor.uncertain_drivers.contains_key(&completed_token) {
-                        supervisor.driver_cancels.remove(&completed_token);
-                    }
-                    tracing::warn!(%error, "completed TaskRun driver owner reported an error");
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "completed TaskRun driver owner failed");
-                }
-            }
-        }
+        supervisor.reap_completed_drivers();
         let settlement_store = std::sync::Arc::clone(self);
         let driver_cancel = cancel.clone();
         let execution_context_id = loop {
@@ -1756,153 +1991,6 @@ impl TaskRuntimeStore {
         Ok((prepared, waiter))
     }
 
-    /// Choose between acceptance retry and durable process-recovery retry while
-    /// the caller's exact driver registration pins one TaskRuntime generation.
-    fn prepare_task_retry(
-        &self,
-        run_id: &str,
-        task_id: &str,
-        has_recovery_blocker: bool,
-    ) -> Result<TaskRetryPreparation, StoreError> {
-        if has_recovery_blocker {
-            self.resolve_recovery_task(run_id, task_id, RecoveryDecision::Retry)?;
-            Ok(TaskRetryPreparation::Recovery)
-        } else {
-            self.retry_blocked_task(run_id, task_id)
-                .map(|next_attempt| TaskRetryPreparation::Acceptance { next_attempt })
-        }
-    }
-
-    /// TUI/CLI retry facade. Exact supervisor registration and generation
-    /// admission complete before resource preflight and before the canonical
-    /// recovery-vs-acceptance mutation is selected.
-    pub fn spawn_supervised_task_retry<Context, F, Factory, Preflight>(
-        self: &std::sync::Arc<Self>,
-        run_id: String,
-        task_id: String,
-        cancel: echo_agent::agent::CancellationToken,
-        preflight: Preflight,
-        factory: Factory,
-    ) -> Result<
-        (
-            TaskRetryPreparation,
-            tokio::sync::oneshot::Receiver<Result<(), String>>,
-        ),
-        StoreError,
-    >
-    where
-        Context: Send + 'static,
-        F: std::future::Future<Output = Result<(), String>> + Send + 'static,
-        Factory: FnOnce(Context, RunDriverReceiptOwner) -> F,
-        Preflight: FnOnce() -> Result<Context, StoreError> + Send + 'static,
-    {
-        let admission = self.reserve_run_driver_admission(run_id.clone(), cancel)?;
-        let generation_lease = self.lease_active_workspace_generation()?;
-        let mut registration = self.register_run_driver::<()>(admission, generation_lease)?;
-        let context = match preflight() {
-            Ok(context) => context,
-            Err(error) => {
-                registration.reject(error.to_string());
-                return Err(error);
-            }
-        };
-        let has_recovery_blocker = match self.list_recovery_blockers(&run_id) {
-            Ok(blockers) => blockers.iter().any(|blocker| blocker.task_id == task_id),
-            Err(error) => {
-                registration.reject(error.to_string());
-                return Err(error);
-            }
-        };
-        registration.mark_preparation_started();
-        let preparation = match self.prepare_task_retry(&run_id, &task_id, has_recovery_blocker) {
-            Ok(preparation) => preparation,
-            Err(error) => {
-                registration.fail_preparation(error.to_string());
-                return Err(error);
-            }
-        };
-        let waiter = match preparation {
-            TaskRetryPreparation::Acceptance { .. } => {
-                registration.start(move |owner| factory(context, owner))
-            }
-            TaskRetryPreparation::Recovery => registration.start(|_| async { Ok(()) }),
-        };
-        Ok((preparation, waiter))
-    }
-
-    /// Async-surface variant of [`Self::spawn_supervised_task_retry`]. Driver
-    /// admission remains on the Tokio runtime, while the journal-backed retry
-    /// preparation runs through the process-wide bounded blocking operation.
-    ///
-    /// The registration is owned by the blocking closure once file I/O starts.
-    /// Dropping the caller therefore cannot release the workspace generation
-    /// while the accepted non-interruptible journal mutation is still running.
-    pub async fn spawn_supervised_task_retry_async<Context, F, Factory, Preflight>(
-        self: &std::sync::Arc<Self>,
-        run_id: String,
-        task_id: String,
-        cancel: echo_agent::agent::CancellationToken,
-        preflight: Preflight,
-        factory: Factory,
-    ) -> Result<
-        (
-            TaskRetryPreparation,
-            tokio::sync::oneshot::Receiver<Result<(), RunDriverFailure>>,
-        ),
-        StoreError,
-    >
-    where
-        Context: Send + 'static,
-        F: std::future::Future<Output = Result<(), RunDriverFailure>> + Send + 'static,
-        Factory: FnOnce(Context, RunDriverReceiptOwner) -> F,
-        Preflight: FnOnce() -> Result<Context, StoreError> + Send + 'static,
-    {
-        let admission = self.reserve_run_driver_admission(run_id.clone(), cancel)?;
-        let generation_lease = self.lease_active_workspace_generation()?;
-        let registration = self.register_observed_run_driver::<()>(admission, generation_lease)?;
-        let operation_store = std::sync::Arc::clone(self);
-        let (registration, preparation, context) =
-            super::executor::TaskRuntimeOperation::new(std::sync::Arc::clone(self))
-                .run_owned("prepare supervised task retry", move || {
-                    let mut registration = registration;
-                    let context = match preflight() {
-                        Ok(context) => context,
-                        Err(error) => {
-                            registration.reject(error.to_string());
-                            return Err(error);
-                        }
-                    };
-                    registration.mark_preparation_started();
-                    let has_recovery_blocker = match operation_store.list_recovery_blockers(&run_id)
-                    {
-                        Ok(blockers) => blockers.iter().any(|blocker| blocker.task_id == task_id),
-                        Err(error) => {
-                            registration.fail_preparation(error.to_string());
-                            return Err(error);
-                        }
-                    };
-                    match operation_store.prepare_task_retry(
-                        &run_id,
-                        &task_id,
-                        has_recovery_blocker,
-                    ) {
-                        Ok(preparation) => Ok((registration, preparation, context)),
-                        Err(error) => {
-                            registration.fail_preparation(error.to_string());
-                            Err(error)
-                        }
-                    }
-                })
-                .await?;
-        let waiter = match preparation {
-            TaskRetryPreparation::Acceptance { .. } => {
-                registration.start(move |owner| factory(context, owner))
-            }
-            TaskRetryPreparation::Recovery => registration.start(|_| async { Ok(()) }),
-        };
-        Ok((preparation, waiter))
-    }
-
     fn confirm_run_settled(&self, run_id: &str) -> Result<(), StoreError> {
         let Some(run) = self.get_run(run_id)? else {
             return Err(StoreError::RunNotFound(run_id.to_string()));
@@ -1912,6 +2000,7 @@ impl TaskRuntimeStore {
             TaskRunStatus::Completed
                 | TaskRunStatus::Failed
                 | TaskRunStatus::Cancelled
+                | TaskRunStatus::Interrupted
                 | TaskRunStatus::Paused
         ) {
             Ok(())
@@ -1973,6 +2062,7 @@ impl TaskRuntimeStore {
     /// Atomically close generation admission when no operation is active.
     /// Workspace IPC gets an observable Busy error instead of blocking a Tokio
     /// runtime thread.
+    #[cfg(test)]
     pub(crate) async fn begin_workspace_transition(
         &self,
     ) -> Result<TaskRuntimeWorkspaceTransition<'_>, StoreError> {
@@ -1984,6 +2074,7 @@ impl TaskRuntimeStore {
             TaskRunStatus::Completed,
             TaskRunStatus::Failed,
             TaskRunStatus::Cancelled,
+            TaskRunStatus::Interrupted,
         ])? {
             self.require_physical_owner_settled(&run.run_id)?;
         }
@@ -2042,17 +2133,6 @@ impl TaskRuntimeStore {
             .map(|lease| TaskRuntimeGenerationReceipt { _lease: lease })
     }
 
-    /// Atomically switch the file authority after all operations using the
-    /// previous root have completed. The store Arc and event hook stay intact.
-    pub async fn rebind_shadow_root(
-        &self,
-        root: impl Into<PathBuf>,
-        workspace_id: impl Into<String>,
-    ) -> Result<(), StoreError> {
-        let transition = self.begin_workspace_transition().await?;
-        transition.rebind_shadow_root(root, workspace_id)
-    }
-
     pub fn active_workspace_id(&self) -> String {
         self.shadow_generation
             .lock()
@@ -2091,8 +2171,12 @@ impl TaskRuntimeStore {
             .as_ref()
             .and_then(std::sync::Weak::upgrade);
         Ok(runtime
-            .map(|runtime| runtime.stop_run(&self.active_workspace_id(), run_id))
+            .map(|runtime| runtime.stop_run(self.command_cell_owner_id(), run_id))
             .unwrap_or(0))
+    }
+
+    pub(crate) fn command_cell_owner_id(&self) -> uuid::Uuid {
+        self.command_cell_owner_id
     }
 
     #[cfg(test)]
@@ -2119,7 +2203,7 @@ impl TaskRuntimeStore {
             goal,
             route,
             attended_mode,
-            TaskRunExecutionProfile::default(),
+            TaskRunExecutionProfile::long_running(),
         )
     }
 
@@ -2150,50 +2234,19 @@ impl TaskRuntimeStore {
         )
     }
 
-    /// Construct a pending run bound to the active workspace without making it
-    /// visible. The caller must publish it with a framework-validated revision
-    /// through `compare_and_publish_initial_revisioned_task_graph`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_run_for_active_workspace(
-        &self,
-        run_id: &str,
-        conversation_id: &str,
-        root_message_id: &str,
-        domain_profile: DomainProfile,
-        goal: &str,
-        route: &str,
-        attended_mode: AttendedMode,
-    ) -> Result<TaskRun, StoreError> {
-        let _operation = self.shadow_operation()?;
-        Ok(new_pending_run(
-            run_id,
-            &self.active_workspace_id(),
-            conversation_id,
-            root_message_id,
-            domain_profile,
-            goal,
-            route,
-            attended_mode,
-        ))
-    }
-
-    /// Build a `FileTaskStore` over the shadow, for read delegation.
+    /// Build the read store over this store's authority, for read delegation.
+    ///
+    /// The same shadow object backs both the write authority and the read
+    /// model, so a SQLite store reads its current rows through exactly the
+    /// authorization path its writes used (no second owner).
     fn file_store(&self) -> Result<ShadowFileStore<'_>, StoreError> {
         let operation = self.shadow_operation()?;
         Ok(ShadowFileStore {
             _operation: operation,
-            store: super::file_store::FileTaskStore::new((*self.shadow).clone()),
+            store: super::file_store::FileTaskStore::from_shadow(std::sync::Arc::clone(
+                &self.shadow,
+            )),
         })
-    }
-
-    pub(crate) fn completion_gate_projection(
-        &self,
-        run_id: &str,
-    ) -> Result<Option<super::event_rebuild::CompletionGateProjection>, StoreError> {
-        let _operation = self.shadow_operation()?;
-        self.shadow
-            .read_completion_gate_projection(run_id)
-            .map_err(StoreError::Shadow)
     }
 
     // ── Runs ────────────────────────────────────────────────────────────
@@ -2221,7 +2274,7 @@ impl TaskRuntimeStore {
             goal,
             route,
             attended_mode,
-            TaskRunExecutionProfile::default(),
+            TaskRunExecutionProfile::long_running(),
         )
     }
 
@@ -2419,13 +2472,6 @@ impl TaskRuntimeStore {
             if domain_profile != DomainProfile::General {
                 return Err(StoreError::InvalidPlan("new domain tasks use the General host projection and an explicit plugin binding".to_string()));
             }
-            if binding.requires_plan()
-                && execution_profile.plan_policy != RunPlanPolicy::RequirePlan
-            {
-                return Err(StoreError::InvalidPlan(
-                    "domain obligations require a committed task graph".to_string(),
-                ));
-            }
         }
         self.with_run_lock(run_id, || {
             if let Some(existing) = self.get_run(run_id)? {
@@ -2461,7 +2507,7 @@ impl TaskRuntimeStore {
                     let original = state.event_index.accepted_user_inputs.get(&input.key()?);
                     if original.is_none_or(|accepted| accepted.role != RunInputRole::InitialGoal || accepted.source != input.source
                         || accepted.identity != input.identity || accepted.turn_id != root_message_id)
-                        || matches!(existing.status, TaskRunStatus::Completed | TaskRunStatus::Cancelled | TaskRunStatus::Failed)
+                        || matches!(existing.status, TaskRunStatus::Completed | TaskRunStatus::Cancelled | TaskRunStatus::Failed | TaskRunStatus::Interrupted)
                     {
                         return Err(StoreError::InvalidPlan("首轮输入原任务归属或执行状态不匹配，保留待恢复".to_string()));
                     }
@@ -2473,7 +2519,21 @@ impl TaskRuntimeStore {
                 return Ok((existing, false));
             }
 
-            if notification.is_some() {
+            if let Some(original_run) = notification
+                .and_then(|target| target.wecom.as_ref())
+                .and_then(|route| route.background_run.as_deref())
+            {
+                if original_run != run_id || occurrence.is_some()
+                    || !conversation_id.starts_with("background:")
+                    || !notification.is_some_and(|target| {
+                        target.workspace_id == workspace_id && target.definition_id == run_id
+                    })
+                {
+                    return Err(StoreError::InvalidPlan(
+                        "企业微信后台通知与原任务、工作区或会话不匹配".into(),
+                    ));
+                }
+            } else if notification.is_some() {
                 let identity = occurrence.ok_or_else(|| {
                     StoreError::InvalidPlan(
                         "Weixin notification admission requires its original occurrence identity"
@@ -2513,7 +2573,6 @@ impl TaskRuntimeStore {
             let created_event = RuntimeJournalEvent::for_append(
                 run.run_id.as_str(),
                 None,
-                None,
                 RuntimeEventKind::RunCreated,
                 serde_json::json!({
                     "goal": goal,
@@ -2533,35 +2592,19 @@ impl TaskRuntimeStore {
                     "weixin_occurrence": if notification.is_some() { occurrence } else { None },
                 }),
             );
-            if input_source.is_some() {
-                let input = input_source.ok_or_else(|| StoreError::InvalidPlan("首轮来源载体丢失".to_string()))?;
-                let accepted_event = RuntimeJournalEvent::for_append(run_id, None, Some(root_message_id),
-                    RuntimeEventKind::RunInputAccepted,
-                    serde_json::json!({"turn_id":root_message_id, "role":RunInputRole::InitialGoal, "input_snapshot":input}));
-                let receipt = self.shadow.append_event_batch(run_id, vec![created_event, accepted_event])?;
-                if !matches!(receipt.apply.journal, JournalDurabilityStatus::Confirmed) {
-                    return Err(StoreError::InvalidPlan("首轮原输入接受尚未确认持久化，未执行".to_string()));
-                }
-                let sequence = i64::try_from(receipt.apply.last_sequence)
-                    .map_err(|_| StoreError::InvalidPlan("首轮来源sequence超出游标范围".to_string()))?;
-                let projection = self.refresh_committed_projection(run_id, sequence);
-                self.observe_projection_receipt(run_id, &projection);
-            } else {
-                self.commit_runtime_event(created_event)?;
+            let mut initial=vec![created_event];
+            if let Some(input)=input_source {
+                initial.push(RuntimeJournalEvent::for_append(run_id,Some(root_message_id),RuntimeEventKind::RunInputAccepted,serde_json::json!({"turn_id":root_message_id,"role":RunInputRole::InitialGoal,"input_snapshot":input})));
             }
-            self.spill_objective_artifact_if_bounded(
-                run_id,
-                run.goal_revision,
-                &run.goal_sha256,
-                goal,
-            );
+            let receipt=self.shadow.append_event_batch(run_id,initial)?;
+            if !matches!(receipt.apply.journal,JournalDurabilityStatus::Confirmed){return Err(StoreError::InvalidPlan("initial Run/source was not confirmed durable".into()));}
+            let sequence=i64::try_from(receipt.apply.last_sequence).map_err(|error|StoreError::InvalidPlan(error.to_string()))?;
+            self.observe_projection_receipt(run_id,&self.refresh_committed_projection(run_id,sequence));
+            self.spill_objective_artifact_if_bounded(run_id, run.goal_revision, &run.goal_sha256, goal);
             Ok((run, true))
         })
     }
 
-    /// Write the full objective next to the journal when a Goal exceeds the
-    /// in-context contract bound. Best-effort derived view; the journal stays
-    /// authoritative.
     fn spill_objective_artifact_if_bounded(
         &self,
         run_id: &str,
@@ -2580,20 +2623,10 @@ impl TaskRuntimeStore {
         }
     }
 
-    /// Path of the spilled objective artifact for a run, when one exists.
     pub fn objective_artifact_path(&self, run_id: &str) -> Option<std::path::PathBuf> {
         let run = self.get_run(run_id).ok().flatten()?;
         self.shadow
             .objective_artifact_path(run_id, run.goal_revision, &run.goal_sha256)
-    }
-
-    #[cfg(all(test, feature = "channels"))]
-    pub(crate) fn fail_next_input_acceptance_durability_for_test(
-        &self,
-        run_id: &str,
-    ) -> Result<(), StoreError> {
-        self.shadow.fail_next_append_durability_for_test(run_id)?;
-        Ok(())
     }
 
     /// 在原输入 attempt 准许 mailbox 之前，持久接受准确 TaskRun 的源版本。
@@ -2615,6 +2648,8 @@ impl TaskRuntimeStore {
         self.with_run_lock(run_id, || {
             let event = self.prepare_input_acceptance_locked(run_id, turn_id, &input)?;
             if let Some(event) = event {
+                #[cfg(test)]
+                self.fail_input_acceptance_commit_if_armed(run_id)?;
                 let receipt = self.shadow.append_event_batch(run_id, vec![event])?;
                 if !matches!(receipt.apply.journal, JournalDurabilityStatus::Confirmed) {
                     return Err(StoreError::InvalidPlan(
@@ -2669,7 +2704,10 @@ impl TaskRuntimeStore {
             || state.run.conversation_id != input.identity.address.conversation_id
             || matches!(
                 state.run.status,
-                TaskRunStatus::Completed | TaskRunStatus::Cancelled | TaskRunStatus::Failed
+                TaskRunStatus::Completed
+                    | TaskRunStatus::Cancelled
+                    | TaskRunStatus::Failed
+                    | TaskRunStatus::Interrupted
             )
         {
             return Err(StoreError::InvalidPlan(
@@ -2710,7 +2748,6 @@ impl TaskRuntimeStore {
         }
         Ok(Some(RuntimeJournalEvent::for_append(
             run_id,
-            None,
             Some(turn_id),
             RuntimeEventKind::RunInputAccepted,
             serde_json::json!({"turn_id":turn_id,"role":RunInputRole::Steer,"input_snapshot":input}),
@@ -2723,6 +2760,13 @@ impl TaskRuntimeStore {
         run_id: &str,
         events: Vec<RuntimeJournalEvent>,
     ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if events
+            .iter()
+            .any(|event| event.event_type() == RuntimeEventKind::RunInputAccepted)
+        {
+            self.fail_input_acceptance_commit_if_armed(run_id)?;
+        }
         let receipt = self.shadow.append_event_batch(run_id, events).map_err(|error| {
             match error {
                 super::file_shadow::ShadowError::BatchOutcomeUnknown {batch_id,payload_digest,detail} => {
@@ -2763,7 +2807,6 @@ impl TaskRuntimeStore {
                 .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
                 run_id,
-                None,
                 Some(turn_id),
                 RuntimeEventKind::RunSteerRecorded,
                 serde_json::json!({ "turn_id": turn_id, "text": text }),
@@ -2783,7 +2826,7 @@ impl TaskRuntimeStore {
         let run = self
             .get_run(run_id)?
             .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-        // 与现有 ProjectExecutionEnvironment::state_dir 和全局 .eko/tasks 布局相同。
+        // 与现有 ProjectExecutionEnvironment::state_dir 和全局 .echo/tasks 布局相同。
         let task_root = self.shadow.root();
         let state_dir = task_root.parent().ok_or_else(|| {
             StoreError::InvalidPlan("原 TaskRuntime 产品数据根缺少父目录".to_string())
@@ -2951,6 +2994,7 @@ impl TaskRuntimeStore {
                     && run.goal == text
                     && visible.iter().any(|message| {
                         message.contains(&format!("Goal: {text}\n"))
+                            || message.contains(&format!("Current user goal:\n{text}\n"))
                             || message
                                 .contains(&format!("Objective:\n{text}\nContinuation contract:"))
                     })
@@ -2963,7 +3007,6 @@ impl TaskRuntimeStore {
         })
     }
 
-    /// 旧tasks/objective文件仍归档保留；模型读取长Goal使用同一个host artifacts根。
     pub(crate) fn canonical_goal_reference(
         &self,
         run_id: &str,
@@ -3127,7 +3170,7 @@ impl TaskRuntimeStore {
                     reason: "run still has an active RunTurn".to_string(),
                 });
             }
-            if !self.active_subagent_boundaries(run_id)?.is_empty() {
+            if !self.active_invocations_settled(run_id)? {
                 return Err(StoreError::GoalUpdateRejected {
                     run_id: run_id.to_string(),
                     reason: "run still has an active Subagent attempt".to_string(),
@@ -3145,45 +3188,7 @@ impl TaskRuntimeStore {
             }
 
             let updated_at = Utc::now();
-            let old_requirements = self
-                .get_plan(run_id)?
-                .as_ref()
-                .map(super::completion_gate::requirements_for_plan)
-                .unwrap_or_default();
-            let mut events = vec![RuntimeJournalEvent::for_append(
-                run_id,
-                None,
-                None,
-                RuntimeEventKind::RunGoalUpdated,
-                serde_json::json!({
-                    "old_goal_revision": run.goal_revision,
-                    "new_goal_revision": new_goal_revision,
-                    "old_goal_sha256": run.goal_sha256,
-                    "new_goal_sha256": new_goal_sha256,
-                    "new_goal": new_goal,
-                    "reason": reason,
-                    "actor_source": actor_source.as_str(),
-                    "actor_user_id": actor_user_id,
-                    "updated_at": echo_agent::utils::time::to_local(updated_at).to_rfc3339(),
-                    "continuation_deferred_reason": "goal_revision_unbound",
-                }),
-            )];
-            for requirement in old_requirements {
-                events.push(RuntimeJournalEvent::for_append(
-                    run_id,
-                    Some(requirement.task_id.as_str()),
-                    None,
-                    RuntimeEventKind::RequirementEvidenceInvalidated,
-                    serde_json::json!({
-                        "requirement_id": requirement.requirement_id,
-                        "requirement_sha256": requirement.requirement_sha256,
-                        "old_goal_revision": run.goal_revision,
-                        "new_goal_revision": new_goal_revision,
-                        "old_plan_revision": requirement.plan_revision,
-                        "reason": reason,
-                    }),
-                ));
-            }
+            let events=vec![RuntimeJournalEvent::for_append(run_id,None,RuntimeEventKind::RunGoalUpdated,serde_json::json!({"new_goal":new_goal,"new_goal_revision":new_goal_revision,"new_goal_sha256":new_goal_sha256,"reason":reason,"actor_source":actor_source,"actor_user_id":actor_user_id,"updated_at":updated_at,"continuation_deferred_reason":"Goal changed; review the current work arrangement before continuing"}))];
             self.commit_runtime_events(run_id, events)?;
             self.spill_objective_artifact_if_bounded(
                 run_id,
@@ -3193,101 +3198,6 @@ impl TaskRuntimeStore {
             );
             self.get_run(run_id)?
                 .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))
-        })
-    }
-
-    /// Record an explicit local-user decision to skip one exact requirement.
-    /// The task must already be Skipped through the canonical revisioned graph.
-    pub fn skip_goal_requirement(
-        &self,
-        run_id: &str,
-        expected_goal_revision: u64,
-        requirement_id: &str,
-        reason: &str,
-        actor_source: RunGoalActorSource,
-    ) -> Result<CompletionGateReport, StoreError> {
-        let actor_user_id = crate::infra::load_or_create_cache_user_id();
-        self.with_run_lock(run_id, || {
-            if reason.trim().is_empty() || requirement_id.trim().is_empty() {
-                return Err(StoreError::RequirementSkipRejected {
-                    run_id: run_id.to_string(),
-                    reason: "requirement id and Skip reason must not be empty".to_string(),
-                });
-            }
-            let run = self
-                .get_run(run_id)?
-                .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-            if run.goal_revision != expected_goal_revision {
-                return Err(StoreError::GoalConflict {
-                    run_id: run_id.to_string(),
-                    expected: expected_goal_revision,
-                    current: run.goal_revision,
-                });
-            }
-            let plan = self
-                .get_plan(run_id)?
-                .ok_or_else(|| StoreError::PlanNotFound(run_id.to_string()))?;
-            validate_plan_goal_binding(&run, &plan)?;
-            let requirement = super::completion_gate::requirements_for_plan(&plan)
-                .into_iter()
-                .find(|item| item.requirement_id == requirement_id)
-                .ok_or_else(|| StoreError::RequirementSkipRejected {
-                    run_id: run_id.to_string(),
-                    reason: format!("unknown requirement '{requirement_id}'"),
-                })?;
-            let task = plan
-                .tasks
-                .iter()
-                .find(|item| item.id == requirement.task_id)
-                .ok_or_else(|| StoreError::TaskNotFound(requirement.task_id.clone()))?;
-            if task.status != echo_agent::tasks::TaskStatus::Skipped {
-                return Err(StoreError::RequirementSkipRejected {
-                    run_id: run_id.to_string(),
-                    reason: format!(
-                        "task '{}' must first be skipped through task_update(base_revision)",
-                        task.id
-                    ),
-                });
-            }
-            // Audit allowlist: requirement acceptance is evidence history, not
-            // operational hot state; exact Goal/hash correlation needs the
-            // complete append-only evidence stream.
-            let duplicate = self.list_events(run_id, 0)?.into_iter().any(|event| {
-                event.event_type == RuntimeEventKind::RequirementSkipped
-                    && event
-                        .payload
-                        .get("requirement_id")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(requirement.requirement_id.as_str())
-                    && event
-                        .payload
-                        .get("requirement_sha256")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(requirement.requirement_sha256.as_str())
-                    && event
-                        .payload
-                        .get("goal_revision")
-                        .and_then(serde_json::Value::as_u64)
-                        == Some(run.goal_revision)
-            });
-            if !duplicate {
-                self.commit_runtime_event(RuntimeJournalEvent::for_append(
-                    run_id,
-                    Some(task.id.as_str()),
-                    None,
-                    RuntimeEventKind::RequirementSkipped,
-                    serde_json::json!({
-                        "requirement_id": requirement.requirement_id,
-                        "requirement_sha256": requirement.requirement_sha256,
-                        "goal_revision": run.goal_revision,
-                        "plan_revision": plan.revision,
-                        "reason": reason,
-                        "actor_source": actor_source.as_str(),
-                        "actor_user_id": actor_user_id,
-                    }),
-                ))?;
-            }
-            self.completion_gate_report(run_id)
         })
     }
 
@@ -3308,7 +3218,6 @@ impl TaskRuntimeStore {
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
                 run_id,
                 None,
-                None,
                 RuntimeEventKind::RunAttachmentsUpdated,
                 serde_json::json!({ "attachments": attachments }),
             ))?;
@@ -3323,6 +3232,11 @@ impl TaskRuntimeStore {
         // F3-3/F3-4: 串行化"读→验证→写", 防并发 transition 丢更新 + 崩溃中态。
         // 用 closure 包裹临界区 (见 with_run_lock 说明)。
         self.with_run_lock(run_id, || {
+            if next == TaskRunStatus::Interrupted {
+                return Err(StoreError::InvalidPlan(
+                    "Interrupted is reserved for boot recovery after owner-epoch validation".into(),
+                ));
+            }
             // U1c phase-0/0bc step-2: file is the read/write authority. Read the
             // current run from the file to validate the transition, then append the
             // status-changed event + rewrite plan.json. No SQL write.
@@ -3330,6 +3244,11 @@ impl TaskRuntimeStore {
                 .get_run(run_id)?
                 .ok_or(StoreError::RunNotFound(run_id.to_string()))?;
             let current = run.status;
+            if next == TaskRunStatus::Completed && !self.can_complete_run_from_actual_result(run_id)? {
+                return Err(StoreError::InvalidPlan(
+                    "run completion requires its successful direct result and settled physical work".into(),
+                ));
+            }
             if !current.can_transition_to(next) {
                 return Err(StoreError::IllegalTransition {
                     run_id: run_id.to_string(),
@@ -3341,14 +3260,12 @@ impl TaskRuntimeStore {
             let mut events = vec![RuntimeJournalEvent::for_append(
                 run_id,
                 None,
-                None,
                 RuntimeEventKind::RunStatusChanged,
                 serde_json::json!({ "from": current.as_str(), "to": next.as_str() }),
             )];
             if next == TaskRunStatus::Cancelled {
                 events.push(RuntimeJournalEvent::for_append(
                     run_id,
-                    None,
                     None,
                     RuntimeEventKind::RunCancelled,
                     serde_json::json!({}),
@@ -3360,6 +3277,42 @@ impl TaskRuntimeStore {
             run.updated_at = now;
             Ok(run)
         })
+    }
+
+    fn can_complete_run_from_actual_result(&self, run_id: &str) -> Result<bool, StoreError> {
+        let Some(state) = self.get_run_state(run_id)? else {
+            return Ok(false);
+        };
+        let Some(result) = self.direct_run_result(run_id)? else {
+            return Ok(false);
+        };
+        let current_turn = state
+            .continuation
+            .as_ref()
+            .and_then(|continuation| continuation.last_turn.as_ref());
+        let matches_turn = result.run_id == run_id
+            && result.status == RunTurnStatus::Ended
+            && current_turn.is_some_and(|turn| {
+                turn.turn_id == result.turn_id && turn.status == RunTurnStatus::Ended
+            });
+        let has_answer = state.execution_profile.is_conversation_turn()
+            || result
+                .final_answer
+                .as_deref()
+                .is_some_and(|answer| !answer.trim().is_empty());
+        Ok(matches_turn
+            && has_answer
+            && state
+                .continuation
+                .as_ref()
+                .is_none_or(|continuation| continuation.active_turn.is_none())
+            && self.active_invocations_settled(run_id)?
+            && self.active_tool_boundaries(run_id)?.is_empty()
+            && !self
+                .list_background_cells(run_id)?
+                .iter()
+                .any(BackgroundCellState::is_active)
+            && self.list_recovery_blockers(run_id)?.is_empty())
     }
 
     /// Persist and verify a terminal TaskRun status before execution receipts
@@ -3389,40 +3342,22 @@ impl TaskRuntimeStore {
         note: Option<&str>,
     ) -> Result<(TaskRun, SuccessEvidenceSettlement), StoreError> {
         self.with_run_lock(run_id, || {
-            self.finalize_run_with_note_task_locked(run_id, target, None, note)
+            self.finalize_run_with_note_source_locked(run_id, target, None, note)
         })
     }
 
-    pub(crate) fn finalize_run_with_note_task(
+    fn finalize_run_with_note_source_locked(
         &self,
         run_id: &str,
         target: TaskRunStatus,
-        note_task_id: Option<&str>,
-        note: Option<&str>,
-    ) -> Result<TaskRun, StoreError> {
-        self.finalize_run_with_note_task_evidence(run_id, target, note_task_id, note)
-            .map(|(run, _settlement)| run)
-    }
-
-    pub(crate) fn finalize_run_with_note_task_evidence(
-        &self,
-        run_id: &str,
-        target: TaskRunStatus,
-        note_task_id: Option<&str>,
+        note_execution_id: Option<&str>,
         note: Option<&str>,
     ) -> Result<(TaskRun, SuccessEvidenceSettlement), StoreError> {
-        self.with_run_lock(run_id, || {
-            self.finalize_run_with_note_task_locked(run_id, target, note_task_id, note)
-        })
-    }
-
-    fn finalize_run_with_note_task_locked(
-        &self,
-        run_id: &str,
-        target: TaskRunStatus,
-        note_task_id: Option<&str>,
-        note: Option<&str>,
-    ) -> Result<(TaskRun, SuccessEvidenceSettlement), StoreError> {
+        if target == TaskRunStatus::Interrupted {
+            return Err(StoreError::InvalidPlan(
+                "Interrupted is reserved for boot recovery after owner-epoch validation".into(),
+            ));
+        }
         if !matches!(
             target,
             TaskRunStatus::Completed | TaskRunStatus::Failed | TaskRunStatus::Cancelled
@@ -3439,8 +3374,7 @@ impl TaskRuntimeStore {
         if let Some(note) = note {
             events.push(RuntimeJournalEvent::for_append(
                 run_id,
-                note_task_id,
-                None,
+                note_execution_id,
                 RuntimeEventKind::Note,
                 serde_json::json!({ "message": note }),
             ));
@@ -3453,7 +3387,7 @@ impl TaskRuntimeStore {
         }
         if matches!(
             current.status,
-            TaskRunStatus::Completed | TaskRunStatus::Cancelled
+            TaskRunStatus::Completed | TaskRunStatus::Cancelled | TaskRunStatus::Interrupted
         ) {
             if !events.is_empty() {
                 self.commit_runtime_events(run_id, events)?;
@@ -3471,6 +3405,11 @@ impl TaskRuntimeStore {
         // restartable through an explicit resume, never through executor
         // success evidence that raced the interruption.
         if target == TaskRunStatus::Completed {
+            if !self.can_complete_run_from_actual_result(run_id)? {
+                return Err(StoreError::InvalidPlan(
+                    "late completion has no successful direct result or has unsettled physical work".into(),
+                ));
+            }
             let settlement = classify_run_completion(current.status);
             if !settlement.is_committed() {
                 if !events.is_empty() {
@@ -3491,7 +3430,6 @@ impl TaskRuntimeStore {
             events.push(RuntimeJournalEvent::for_append(
                 run_id,
                 None,
-                None,
                 RuntimeEventKind::RunStatusChanged,
                 serde_json::json!({
                     "from": from.as_str(),
@@ -3510,14 +3448,12 @@ impl TaskRuntimeStore {
         events.push(RuntimeJournalEvent::for_append(
             run_id,
             None,
-            None,
             RuntimeEventKind::RunStatusChanged,
             serde_json::json!({ "from": from.as_str(), "to": target.as_str() }),
         ));
         if target == TaskRunStatus::Cancelled {
             events.push(RuntimeJournalEvent::for_append(
                 run_id,
-                None,
                 None,
                 RuntimeEventKind::RunCancelled,
                 serde_json::json!({}),
@@ -3538,71 +3474,6 @@ impl TaskRuntimeStore {
         Ok((settled, SuccessEvidenceSettlement::Committed))
     }
 
-    pub(crate) fn finalize_cancelled_tasks_and_run(&self, run_id: &str) -> Result<(), StoreError> {
-        self.with_run_lock(run_id, || {
-            let run = self
-                .get_run(run_id)?
-                .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-            if run.status == TaskRunStatus::Completed {
-                return Ok(());
-            }
-            let mut events = if let Some(graph) = self.load_revisioned_task_graph(run_id)? {
-                let before = graph.snapshot;
-                let mut after = before.clone();
-                let settlement = echo_agent::tasks::settle_runtime_interruption(
-                    &mut after,
-                    before.revision,
-                    echo_agent::tasks::RuntimeInterruptionDisposition::Cancelled,
-                )?;
-                if settlement
-                    == echo_agent::tasks::RuntimeInterruptionSettlementOutcome::ReloadSnapshot
-                {
-                    return Err(StoreError::InvalidPlan(format!(
-                        "run {run_id} changed while holding its cancellation lock"
-                    )));
-                }
-                runtime_execution_change_events(
-                    run_id,
-                    &before,
-                    &after,
-                    Some("cancelled with parent run"),
-                )?
-            } else {
-                Vec::new()
-            };
-            if run.status != TaskRunStatus::Cancelled {
-                if !run.status.can_transition_to(TaskRunStatus::Cancelled) {
-                    return Err(StoreError::IllegalTransition {
-                        run_id: run_id.to_string(),
-                        from: run.status.as_str().to_string(),
-                        to: TaskRunStatus::Cancelled.as_str().to_string(),
-                    });
-                }
-                events.push(RuntimeJournalEvent::for_append(
-                    run_id,
-                    None,
-                    None,
-                    RuntimeEventKind::RunStatusChanged,
-                    serde_json::json!({
-                        "from": run.status.as_str(),
-                        "to": TaskRunStatus::Cancelled.as_str(),
-                    }),
-                ));
-                events.push(RuntimeJournalEvent::for_append(
-                    run_id,
-                    None,
-                    None,
-                    RuntimeEventKind::RunCancelled,
-                    serde_json::json!({}),
-                ));
-            }
-            if !events.is_empty() {
-                self.commit_runtime_events(run_id, events)?;
-            }
-            Ok(())
-        })
-    }
-
     /// Resume a paused run: `Paused → Running`.
     ///
     /// Test-only convenience for state-machine fixtures. Production callers
@@ -3619,7 +3490,7 @@ impl TaskRuntimeStore {
     }
 
     /// Resume one exact paused TaskRun epoch without claiming a continuation
-    /// turn. Ordinary planned-run executors use this path; long-horizon chat
+    /// turn. Direct Run executors use this path; long-horizon chat
     /// uses [`Self::resume_and_claim_run_turn_expected`].
     pub fn resume_task_run_expected(
         &self,
@@ -3702,11 +3573,22 @@ impl TaskRuntimeStore {
         run_id: &str,
         expected: Option<&TaskRunResumeIdentity>,
     ) -> Result<TaskRun, StoreError> {
+        // Direct store callers keep the same physical-owner fence as driver admission.
+        self.require_physical_owner_settled_locked(run_id)?;
         let blockers = self.list_recovery_blockers(run_id)?;
         if !blockers.is_empty() {
             let details = blockers
                 .iter()
-                .map(|blocker| format!("{}: {}", blocker.task_id, blocker.reason))
+                .map(|blocker| {
+                    format!(
+                        "{}: {}",
+                        blocker
+                            .execution_id
+                            .as_deref()
+                            .unwrap_or("unknown-execution"),
+                        blocker.reason
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("; ");
             return Err(StoreError::RecoveryBlocked {
@@ -3755,11 +3637,6 @@ impl TaskRuntimeStore {
                 )));
             }
         }
-        match self.get_plan(run_id)? {
-            Some(plan) => validate_plan_goal_binding(&run, &plan)?,
-            None if snapshot.execution_profile.plan_policy == RunPlanPolicy::AllowDirect => {}
-            None => return Err(StoreError::PlanNotFound(run_id.to_string())),
-        }
         if let Some(continuation) = snapshot.continuation {
             if continuation.active_turn.is_some() {
                 return Err(StoreError::InvalidPlan(format!(
@@ -3793,60 +3670,6 @@ impl TaskRuntimeStore {
         Ok(run)
     }
 
-    /// Evaluate cold-start admission without changing state. The actual
-    /// transition re-runs this policy under the per-run lock.
-    pub fn boot_auto_resume_decision(
-        &self,
-        run_id: &str,
-        launcher_ready: bool,
-        interactive_owner_ready: bool,
-    ) -> Result<BootAutoResumeDecision, StoreError> {
-        self.with_run_lock(run_id, || {
-            self.boot_auto_resume_decision_at(
-                run_id,
-                launcher_ready,
-                interactive_owner_ready,
-                Utc::now(),
-            )
-        })
-    }
-
-    /// Atomically re-check and resume a boot-recovered run. This preserves a
-    /// persisted provider retry schedule; explicit user resume uses
-    /// `resume_task_run` and resets it instead.
-    pub fn resume_task_run_after_boot(
-        &self,
-        run_id: &str,
-        launcher_ready: bool,
-        interactive_owner_ready: bool,
-    ) -> Result<BootAutoResumeOutcome, StoreError> {
-        self.with_run_lock(run_id, || {
-            let now = Utc::now();
-            match self.boot_auto_resume_decision_at(
-                run_id,
-                launcher_ready,
-                interactive_owner_ready,
-                now,
-            )? {
-                BootAutoResumeDecision::Blocked(blockers) => {
-                    Ok(BootAutoResumeOutcome::Blocked(blockers))
-                }
-                BootAutoResumeDecision::Ready {
-                    retry_not_before: Some(deadline),
-                } if deadline > now => Ok(BootAutoResumeOutcome::WaitingUntil(deadline)),
-                BootAutoResumeDecision::Ready { .. } => {
-                    let mut run = self
-                        .get_run(run_id)?
-                        .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-                    self.append_resume_events(run_id, &run, false)?;
-                    run.status = TaskRunStatus::Running;
-                    run.updated_at = now;
-                    Ok(BootAutoResumeOutcome::Resumed(Box::new(run)))
-                }
-            }
-        })
-    }
-
     fn append_resume_events(
         &self,
         run_id: &str,
@@ -3863,45 +3686,10 @@ impl TaskRuntimeStore {
         run: &TaskRun,
         reset_provider_retry: bool,
     ) -> Result<Vec<RuntimeJournalEvent>, StoreError> {
-        let mut events = if let Some(graph) = self.load_revisioned_task_graph(run_id)? {
-            let before = graph.snapshot;
-            let mut after = before.clone();
-            let paused_tasks = before
-                .tasks
-                .iter()
-                .filter(|task| {
-                    matches!(
-                        task.execution.status,
-                        echo_agent::tasks::TaskStatus::Paused(_)
-                    )
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            for paused in paused_tasks {
-                match echo_agent::tasks::resume_runtime_task(&mut after, &paused, before.revision)?
-                {
-                    echo_agent::tasks::RuntimeTaskResumeOutcome::Resumed => {}
-                    echo_agent::tasks::RuntimeTaskResumeOutcome::Superseded => {
-                        return Err(StoreError::InvalidPlan(format!(
-                            "paused task '{}' changed while holding its resume lock",
-                            paused.spec.id
-                        )));
-                    }
-                }
-            }
-            runtime_execution_change_events(
-                run_id,
-                &before,
-                &after,
-                Some("resumed without consuming retry budget"),
-            )?
-        } else {
-            Vec::new()
-        };
+        let mut events = Vec::new();
         events.extend([
             RuntimeJournalEvent::for_append(
                 run_id,
-                None,
                 None,
                 RuntimeEventKind::RunStatusChanged,
                 serde_json::json!({
@@ -3912,13 +3700,11 @@ impl TaskRuntimeStore {
             RuntimeJournalEvent::for_append(
                 run_id,
                 None,
-                None,
                 RuntimeEventKind::RunPauseReasonChanged,
                 serde_json::json!({ "reason": serde_json::Value::Null }),
             ),
             RuntimeJournalEvent::for_append(
                 run_id,
-                None,
                 None,
                 RuntimeEventKind::RunContinuationResumed,
                 serde_json::json!({
@@ -3931,149 +3717,75 @@ impl TaskRuntimeStore {
         Ok(events)
     }
 
-    fn boot_auto_resume_decision_at(
-        &self,
-        run_id: &str,
-        launcher_ready: bool,
-        interactive_owner_ready: bool,
-        now: DateTime<Utc>,
-    ) -> Result<BootAutoResumeDecision, StoreError> {
-        self.require_physical_owner_settled_locked(run_id)?;
-        let run = self
-            .get_run(run_id)?
-            .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-        let snapshot = self
-            .get_run_state(run_id)?
-            .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-        let execution_profile = snapshot.execution_profile;
-        let state = snapshot.continuation;
-        let plan = self.get_plan(run_id)?;
-        let mut blockers = Vec::new();
-        if run.status != TaskRunStatus::Paused {
-            blockers.push(BootAutoResumeBlocker::RunNotPaused);
-        }
-        if state
-            .as_ref()
-            .and_then(|state| state.pause.as_ref())
-            .map(|pause| pause.reason)
-            != Some(RunPauseReason::BootRecovery)
-        {
-            blockers.push(BootAutoResumeBlocker::NotBootRecovery);
-        }
-        if !state.as_ref().is_some_and(|state| state.enabled) {
-            blockers.push(BootAutoResumeBlocker::ContinuationDisabled);
-        }
-        if !state
-            .as_ref()
-            .is_some_and(|state| state.auto_resume_after_restart)
-        {
-            blockers.push(BootAutoResumeBlocker::AutoResumeDisabled);
-        }
-        if !launcher_ready {
-            blockers.push(BootAutoResumeBlocker::LauncherUnavailable);
-        }
-        if run.attended_mode == AttendedMode::Attended && !interactive_owner_ready {
-            blockers.push(BootAutoResumeBlocker::InteractiveOwnerUnavailable);
-        }
-        if run.workspace_id != self.active_workspace_id() {
-            blockers.push(BootAutoResumeBlocker::WorkspaceMismatch);
-        }
-        match plan.as_ref() {
-            None if execution_profile.plan_policy == RunPlanPolicy::AllowDirect => {}
-            None => blockers.push(BootAutoResumeBlocker::PlanUnavailable),
-            Some(plan)
-                if plan.goal_revision != run.goal_revision
-                    || plan.goal_sha256 != run.goal_sha256 =>
-            {
-                blockers.push(BootAutoResumeBlocker::GoalPlanMismatch);
-            }
-            Some(_) => {}
-        }
-        if let Some(state) = state.as_ref() {
-            if state
-                .token_budget
-                .is_some_and(|budget| state.tokens_used >= budget)
-            {
-                blockers.push(BootAutoResumeBlocker::TokenBudgetExhausted);
-            }
-            if state
-                .time_budget_seconds
-                .is_some_and(|budget| state.time_used_seconds >= budget)
-            {
-                blockers.push(BootAutoResumeBlocker::TimeBudgetExhausted);
-            }
-            if state.active_turn.is_some() {
-                blockers.push(BootAutoResumeBlocker::ActiveRunTurn);
-            }
-        }
-        if !self.active_subagent_boundaries(run_id)?.is_empty() {
-            blockers.push(BootAutoResumeBlocker::ActiveSubagent);
-        }
-        if self
-            .list_background_cells(run_id)?
-            .iter()
-            .any(BackgroundCellState::is_active)
-        {
-            blockers.push(BootAutoResumeBlocker::ActiveCommandCell);
-        }
-        if execution_profile.subagent_depth_limit.is_none()
-            || self
-                .validate_project_binding(snapshot.project_binding.as_ref())
-                .is_err()
-            || !self.list_recovery_blockers(run_id)?.is_empty()
-        {
-            blockers.push(BootAutoResumeBlocker::RecoveryBlocker);
-        }
-        if !blockers.is_empty() {
-            return Ok(BootAutoResumeDecision::Blocked(blockers));
-        }
-        let retry_not_before = state
-            .and_then(|state| state.provider_retry)
-            .filter(|retry| !retry.exhausted && retry.next_retry_at > now)
-            .map(|retry| retry.next_retry_at);
-        Ok(BootAutoResumeDecision::Ready { retry_not_before })
-    }
-
     /// Atomically mark a running run completed only when the latest committed
     /// revision is quiescent. A concurrent plan patch wins the same run lock
     /// and makes this return `false`, causing the executor to drain again.
+    pub(crate) fn active_invocations_settled(&self, run_id: &str) -> Result<bool, StoreError> {
+        let mut after = None;
+        loop {
+            let page = super::agent_invocation_store::AgentInvocationStore::read_parent_page(
+                self,
+                run_id,
+                after.as_deref(),
+                128,
+            )
+            .map_err(|error| StoreError::InvalidPlan(error.to_string()))?;
+            if page.items.iter().any(|call| {
+                call.invocation.status
+                    != super::agent_invocation_store::AgentInvocationStatus::Settled
+            }) {
+                return Ok(false);
+            }
+            match page.next_after_id {
+                Some(next) => after = Some(next),
+                None => return Ok(true),
+            }
+        }
+    }
+
+    pub fn work_arrangement_page(
+        &self,
+        run_id: &str,
+        after_id: Option<&str>,
+        limit: u32,
+    ) -> Result<super::work_arrangement::WorkTodoPage, StoreError> {
+        super::work_arrangement::WorkArrangementStore::read_page(self, run_id, after_id, limit)
+            .map_err(|error| StoreError::InvalidPlan(error.to_string()))
+    }
+    pub fn agent_invocation_page(
+        &self,
+        run_id: &str,
+        after_id: Option<&str>,
+        limit: u32,
+    ) -> Result<super::agent_invocation_store::AgentInvocationPage, StoreError> {
+        super::agent_invocation_store::AgentInvocationStore::read_parent_page(
+            self, run_id, after_id, limit,
+        )
+        .map_err(|error| StoreError::InvalidPlan(error.to_string()))
+    }
+
     pub fn complete_run_if_quiescent(&self, run_id: &str) -> Result<bool, StoreError> {
         self.with_run_lock(run_id, || {
             let run = self
                 .get_run(run_id)?
                 .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
             if run.status == TaskRunStatus::Completed {
-                return Ok(true);
+                return self.can_complete_run_from_actual_result(run_id);
             }
             if run.status != TaskRunStatus::Running {
                 return Ok(false);
             }
-            let report = self.completion_gate_report(run_id)?;
-            if !report.ready {
+            if !self.can_complete_run_from_actual_result(run_id)? {
                 return Ok(false);
-            }
-            let active_turn = self
-                .get_run_state(run_id)?
-                .and_then(|state| state.continuation)
-                .and_then(|continuation| continuation.active_turn);
-            if active_turn.is_some() {
-                // The owning RunTurn commits Goal completion in the same
-                // journal batch as RunTurnFinished. Returning true tells the
-                // task executor the graph is quiescent without opening a
-                // Completed + active-turn crash window.
-                return Ok(true);
             }
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
                 run_id,
-                None,
                 None,
                 RuntimeEventKind::RunStatusChanged,
                 serde_json::json!({
                     "from": TaskRunStatus::Running.as_str(),
                     "to": TaskRunStatus::Completed.as_str(),
-                    "plan_revision": report.plan_revision,
-                    "goal_revision": report.goal_revision,
-                    "requirement_count": report.requirements.len(),
+                    "settlement": "direct_result",
                 }),
             ))?;
             Ok(true)
@@ -4083,42 +3795,6 @@ impl TaskRuntimeStore {
     // ── Task-level cancellation ────────────────────────────────────────────
     // These in-memory tokens let runtime control actions stop one Subagent
     // promptly without changing the immutable task specification.
-
-    /// Register a cancellation token for a task that is about to start running.
-    /// Called by the executor before dispatching the subagent. The token is a
-    /// child of the run-level cancel, so run cancel still propagates.
-    pub fn register_task_cancel_token(
-        &self,
-        run_id: &str,
-        task_id: &str,
-        token: echo_agent::agent::CancellationToken,
-    ) {
-        let key = format!("{run_id}::{task_id}");
-        if let Ok(mut map) = self.task_cancel_tokens.lock() {
-            map.insert(key, token);
-        }
-    }
-
-    /// Remove a task's cancellation token after it completes (success/fail).
-    /// Called by the executor when execute_task returns.
-    pub fn unregister_task_cancel_token(&self, run_id: &str, task_id: &str) {
-        let key = format!("{run_id}::{task_id}");
-        if let Ok(mut map) = self.task_cancel_tokens.lock() {
-            map.remove(&key);
-        }
-    }
-
-    /// Cancel a specific task's Subagent if one is currently running.
-    pub fn cancel_task(&self, run_id: &str, task_id: &str) {
-        let key = format!("{run_id}::{task_id}");
-        if let Ok(mut map) = self.task_cancel_tokens.lock() {
-            #[allow(clippy::collapsible_if)]
-            // nested let-Ok/let-Some reads clearer than a let-chain
-            if let Some(token) = map.remove(&key) {
-                token.cancel();
-            }
-        }
-    }
 
     /// Register the active driver token and automatically restore/remove it
     /// when the returned guard is dropped.
@@ -4161,7 +3837,7 @@ impl TaskRuntimeStore {
         })
     }
 
-    /// Whether this process currently owns a live driver for `run_id`.
+    /// Whether this store handle currently owns a live driver for `run_id`.
     /// Persisted `Running` alone is insufficient because a killed/restarted
     /// process can leave that status behind; cleanup uses this in-memory fact
     /// to avoid touching a worktree that an active run still owns.
@@ -4170,6 +3846,60 @@ impl TaskRuntimeStore {
             .lock()
             .map(|map| map.contains_key(run_id))
             .unwrap_or(false)
+    }
+
+    /// Protect an original in-process owner from orphan recovery through a
+    /// second Store handle. A same-epoch unacknowledged intent remains a fence,
+    /// including uncertain settlement; this is not a heartbeat/waiter registry.
+    pub(crate) fn has_current_process_unsettled_owner(
+        &self,
+        run_id: &str,
+    ) -> Result<bool, StoreError> {
+        let state = self
+            .get_run_state(run_id)?
+            .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
+        let epoch = self.shadow.owner_process_epoch()?;
+        uuid::Uuid::parse_str(epoch).map_err(|_| StoreError::RecoveryBlocked {
+            run_id: run_id.to_string(),
+            details: "current physical owner process epoch is unavailable".into(),
+        })?;
+        if let Some(error) = state.event_index.physical_owner_intent_error {
+            return Err(StoreError::RecoveryBlocked {
+                run_id: run_id.to_string(),
+                details: error,
+            });
+        }
+        let mut same_process = false;
+        for intent in state.event_index.physical_owner_intents {
+            if intent.run_id != run_id
+                || intent.workspace_id != state.run.workspace_id
+                || intent.owner_id.trim().is_empty()
+            {
+                return Err(StoreError::RecoveryBlocked {
+                    run_id: run_id.to_string(),
+                    details: "physical owner intent belongs to another run/workspace".into(),
+                });
+            }
+            let original_epoch =
+                intent
+                    .process_epoch
+                    .as_deref()
+                    .ok_or_else(|| StoreError::RecoveryBlocked {
+                        run_id: run_id.to_string(),
+                        details: "original physical owner process epoch is unavailable".into(),
+                    })?;
+            uuid::Uuid::parse_str(original_epoch).map_err(|_| StoreError::RecoveryBlocked {
+                run_id: run_id.to_string(),
+                details: "original physical owner process epoch is invalid".into(),
+            })?;
+            same_process |= original_epoch == epoch;
+        }
+        let local = self
+            .run_cancel_tokens
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?
+            .contains_key(run_id);
+        Ok(local || same_process)
     }
 
     /// Wait until no live driver owns this run. The notification is armed
@@ -4193,60 +3923,30 @@ impl TaskRuntimeStore {
             .unwrap_or_default()
     }
 
-    /// Request cancellation through the single TaskRuntime control path.
-    /// Active runs are stopped through their driver token so the executor owns
-    /// the terminal transition. Runs without a driver may only be cancelled
-    /// directly when they are not executing.
-    fn request_owned_task_interruption(
+    pub fn request_cancel(&self, run_id: &str) -> Result<bool, StoreError> {
+        self.with_run_lock(run_id, || self.request_cancel_locked(run_id))
+    }
+
+    pub(crate) fn request_cancel_for_conversation(
         &self,
         run_id: &str,
-        disposition: echo_agent::tasks::RuntimeInterruptionDisposition,
-    ) -> Result<(), StoreError> {
+        workspace_id: &str,
+        conversation_id: &str,
+    ) -> Result<bool, StoreError> {
         self.with_run_lock(run_id, || {
-            let Some(mut graph) = self.load_revisioned_task_graph(run_id)? else {
-                return Ok(());
-            };
-            let before = graph.snapshot.clone();
-            let claims = before
-                .tasks
-                .iter()
-                .filter_map(|task| {
-                    task.execution
-                        .claim
-                        .clone()
-                        .map(|claim| (task.spec.id.clone(), claim))
-                })
-                .collect::<Vec<_>>();
-            for (task_id, claim) in claims {
-                echo_agent::tasks::request_runtime_task_interruption(
-                    &mut graph.snapshot,
-                    &task_id,
-                    &claim,
-                    disposition.clone(),
-                )?;
-            }
-            self.persist_runtime_execution_changes(
-                run_id,
-                &before,
-                &graph.snapshot,
-                Some("physical owner interruption requested"),
-                Vec::new(),
-            )
+            self.get_run_for_conversation(run_id, workspace_id, conversation_id)?
+                .ok_or_else(|| StoreError::RunNotFound(run_id.to_owned()))?;
+            self.request_cancel_locked(run_id)
         })
     }
 
-    pub fn request_cancel(&self, run_id: &str) -> Result<bool, StoreError> {
-        let _operation = self.shadow_operation()?;
+    fn request_cancel_locked(&self, run_id: &str) -> Result<bool, StoreError> {
         let continuation_cut = super::continuation::capture_generation_cut(self, run_id);
         let tokens = self.active_run_cancel_tokens(run_id);
         let unresolved = self.unresolved_physical_owner_intents(run_id)?;
         if !tokens.is_empty() || !unresolved.is_empty() {
             // The canonical same-claim request is durable before the live
             // token signal. It does not clear a claim or publish Cancelled.
-            self.request_owned_task_interruption(
-                run_id,
-                echo_agent::tasks::RuntimeInterruptionDisposition::Cancelled,
-            )?;
             for token in &tokens {
                 token.cancel();
             }
@@ -4268,27 +3968,20 @@ impl TaskRuntimeStore {
             | TaskRunStatus::Running
             | TaskRunStatus::Paused
             | TaskRunStatus::Failed => {
-                self.finalize_cancelled_tasks_and_run(run_id)?;
+                self.finalize_run_with_note_source_locked(
+                    run_id,
+                    TaskRunStatus::Cancelled,
+                    None,
+                    Some("cancelled original run"),
+                )?;
                 super::continuation::clear_launcher_at_cut(self, run_id, continuation_cut);
                 self.stop_owned_command_cells(run_id)?;
                 Ok(true)
             }
-            TaskRunStatus::Cancelled | TaskRunStatus::Completed => Ok(false),
+            TaskRunStatus::Cancelled | TaskRunStatus::Completed | TaskRunStatus::Interrupted => {
+                Ok(false)
+            }
         }
-    }
-
-    /// Resolve the durable control identity of the currently active
-    /// execution under `execution_id`, if any. Used by the Subagent uplink to
-    /// address sibling attempts without knowing their task/attempt fields.
-    pub fn active_control_identity(
-        &self,
-        execution_id: &str,
-    ) -> Option<crate::tasks::task_runtime::types::SubagentControlIdentity> {
-        self.active_subagent_controls
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(execution_id)
-            .map(|target| target.control_identity())
     }
 
     pub fn request_pause(&self, run_id: &str) -> Result<bool, StoreError> {
@@ -4319,7 +4012,6 @@ impl TaskRuntimeStore {
                     RuntimeJournalEvent::for_append(
                         run_id,
                         None,
-                        None,
                         RuntimeEventKind::RunPauseReasonChanged,
                         serde_json::json!({
                             "reason": reason.as_str(),
@@ -4328,7 +4020,6 @@ impl TaskRuntimeStore {
                     ),
                     RuntimeJournalEvent::for_append(
                         run_id,
-                        None,
                         None,
                         RuntimeEventKind::RunStatusChanged,
                         serde_json::json!({
@@ -4351,661 +4042,7 @@ impl TaskRuntimeStore {
         Ok(true)
     }
 
-    /// Unit-test fixture helper for committing a prepared initial plan.
-    #[cfg(test)]
-    pub(crate) fn attach_plan_for_test(&self, plan: &TaskPlan) -> Result<(), StoreError> {
-        self.with_run_lock(&plan.run_id, || {
-            let run = self
-                .get_run(&plan.run_id)?
-                .ok_or_else(|| StoreError::RunNotFound(plan.run_id.clone()))?;
-            if matches!(
-                run.status,
-                TaskRunStatus::Completed | TaskRunStatus::Cancelled
-            ) {
-                return Err(StoreError::InvalidPlan(format!(
-                    "cannot create a plan for terminal run {} ({:?})",
-                    plan.run_id, run.status
-                )));
-            }
-            if self.get_plan(&plan.run_id)?.is_some() {
-                return Err(StoreError::InvalidPlan(
-                    "plan already exists; submit a revisioned task_update".to_string(),
-                ));
-            }
-            if plan.tasks.iter().any(|task| {
-                task.status != echo_agent::tasks::TaskStatus::Pending
-                    || task.retry_count != 0
-                    || task.failure_fingerprint.is_some()
-            }) {
-                return Err(StoreError::InvalidPlan(
-                    "initial plan tasks must have pending execution state".to_string(),
-                ));
-            }
-            validate_runtime_plan(&plan.tasks)?;
-            let mut committed = plan.clone();
-            committed.revision = 1;
-            committed.goal_revision = run.goal_revision;
-            committed.goal_sha256 = run.goal_sha256;
-            self.commit_runtime_event(RuntimeJournalEvent::for_append(
-                plan.run_id.as_str(),
-                None,
-                None,
-                RuntimeEventKind::PlanRevisionCommitted,
-                serde_json::json!({
-                    "base_revision": 0,
-                    "reason": "initial complete plan",
-                    "created_task_ids": committed.tasks.iter().map(|task| task.id.clone()).collect::<Vec<_>>(),
-                    "plan": committed.specification(),
-                }),
-            ))?;
-            Ok(())
-        })
-    }
-
-    /// Load the product-neutral framework graph without projecting rich task
-    /// execution states through EKO's smaller UI status enum.
-    pub(crate) fn load_revisioned_task_graph(
-        &self,
-        run_id: &str,
-    ) -> Result<Option<echo_agent::tasks::RevisionedTaskGraph>, StoreError> {
-        let _operation = self.shadow_operation()?;
-        self.shadow.ensure_projections_current(run_id)?;
-        let Some(plan) = self.shadow.read_plan(run_id)? else {
-            return Ok(None);
-        };
-        let state = self
-            .shadow
-            .read_run_state(run_id)?
-            .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-        let run = state.run.clone();
-        let mut executions = state
-            .tasks
-            .into_iter()
-            .map(|execution| (execution.task_id.clone(), execution))
-            .collect::<std::collections::HashMap<_, _>>();
-        let mut tasks = Vec::with_capacity(plan.tasks.len());
-        for spec in plan.tasks {
-            let execution = executions
-                .remove(&spec.id)
-                .unwrap_or_else(|| echo_agent::tasks::TaskExecution::pending(spec.id.clone()));
-            let framework_spec: echo_agent::tasks::TaskSpec =
-                spec.try_into().map_err(StoreError::InvalidPlan)?;
-            tasks.push(echo_agent::tasks::Task {
-                spec: framework_spec,
-                execution,
-            });
-        }
-        let context_metadata = serde_json::to_value(EkoPlanMetadata {
-            plan_id: plan.plan_id,
-            domain_profile: plan.domain_profile,
-            domain_binding: run.domain_binding.clone(),
-            goal_revision: plan.goal_revision,
-            goal_sha256: plan.goal_sha256,
-        })?;
-        Ok(Some(echo_agent::tasks::RevisionedTaskGraph {
-            snapshot: echo_agent::tasks::RuntimePlanSnapshot {
-                revision: plan.revision,
-                tasks,
-            },
-            context: echo_agent::tasks::TaskGraphContext {
-                goal: run.goal,
-                assumptions: plan.assumptions,
-                risks: plan.risks,
-                execution_mode: match plan.execution_mode {
-                    ExecutionMode::Sequential => {
-                        echo_agent::tasks::TaskGraphExecutionMode::Sequential
-                    }
-                    ExecutionMode::Parallel => echo_agent::tasks::TaskGraphExecutionMode::Parallel,
-                },
-                metadata: context_metadata,
-            },
-        }))
-    }
-
-    /// Persist the framework's execution-only CAS without advancing relation
-    /// revision. The run lock is shared with direct claim/settlement adapters,
-    /// so those paths cannot overwrite an intervening durable stop or retry.
-    pub(crate) fn compare_and_commit_runtime_task_execution(
-        &self,
-        run_id: &str,
-        commit: echo_agent::tasks::TaskExecutionCommit,
-    ) -> Result<echo_agent::tasks::RevisionedTaskGraph, StoreError> {
-        self.with_run_lock(run_id, || {
-            let current = self
-                .load_revisioned_task_graph(run_id)?
-                .ok_or_else(|| StoreError::PlanNotFound(run_id.to_string()))?;
-            let current_executions = current
-                .snapshot
-                .tasks
-                .iter()
-                .map(|task| (task.spec.id.clone(), task.execution.clone()))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            if current.snapshot.revision != commit.expected_revision
-                || current_executions != commit.expected_executions
-            {
-                return Err(StoreError::PlanConflict {
-                    run_id: run_id.to_string(),
-                    expected: commit.expected_revision,
-                    current: current.snapshot.revision,
-                });
-            }
-            // This is the persistence boundary, not another task validator:
-            // relation changes use compare_and_commit_revisioned_task_graph;
-            // claim validity is checked by the existing framework authority.
-            if commit.next.snapshot.revision != current.snapshot.revision
-                || commit.next.context != current.context
-                || commit
-                    .next
-                    .snapshot
-                    .tasks
-                    .iter()
-                    .map(|task| &task.spec)
-                    .ne(current.snapshot.tasks.iter().map(|task| &task.spec))
-                || commit
-                    .next
-                    .snapshot
-                    .tasks
-                    .iter()
-                    .any(|task| task.execution.task_id != task.spec.id)
-            {
-                return Err(StoreError::InvalidPlan(
-                    "execution CAS cannot change task relations, context, revision or execution identity"
-                        .to_string(),
-                ));
-            }
-            echo_agent::tasks::validate_runtime_snapshot_claims(&commit.next.snapshot)?;
-            self.persist_runtime_execution_changes(
-                run_id,
-                &current.snapshot,
-                &commit.next.snapshot,
-                None,
-                Vec::new(),
-            )?;
-            Ok(commit.next)
-        })
-    }
-
-    /// Persist one framework-computed graph candidate with optimistic
-    /// concurrency. Patch semantics and DAG validation have already run in
-    /// `TaskRevisionService`; this adapter only validates the EKO extension and
-    /// serializes the optimistic commit and all evidence revalidation as one
-    /// atomic journal batch.
-    pub(crate) fn compare_and_commit_revisioned_task_graph(
-        &self,
-        run_id: &str,
-        commit: echo_agent::tasks::TaskGraphCommit,
-    ) -> Result<echo_agent::tasks::RevisionedTaskGraph, StoreError> {
-        self.with_run_lock(run_id, || {
-            let run = self
-                .get_run(run_id)?
-                .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-            if matches!(
-                run.status,
-                TaskRunStatus::Completed | TaskRunStatus::Cancelled
-            ) {
-                return Err(StoreError::InvalidPlan(format!(
-                    "cannot modify terminal run {} ({:?})",
-                    run_id, run.status
-                )));
-            }
-            let previous_plan = self.get_plan(run_id)?;
-            let previous_requirements = previous_plan
-                .as_ref()
-                .map(super::completion_gate::requirements_for_plan)
-                .unwrap_or_default();
-            let current = self.load_revisioned_task_graph(run_id)?;
-            if let Some(binding) = self
-                .get_run_state(run_id)?
-                .and_then(|state| state.domain_binding)
-            {
-                super::revisioned_runtime::check_domain_graph_rules(
-                    &binding,
-                    &commit.next.snapshot.tasks,
-                )
-                .map_err(StoreError::InvalidPlan)?;
-            }
-            let prepared = prepare_revisioned_graph_commit(run_id, &run, current.as_ref(), commit)?;
-            let revalidated_requirements = previous_plan
-                .as_ref()
-                .filter(|previous| previous.goal_revision != run.goal_revision)
-                .map(|_previous| {
-                    super::completion_gate::requirements_for_revision(&prepared.plan)
-                        .into_iter()
-                        .filter_map(|requirement| {
-                            previous_requirements
-                                .iter()
-                                .find(|old| {
-                                    old.requirement_id == requirement.requirement_id
-                                        && old.requirement_sha256 == requirement.requirement_sha256
-                                })
-                                .map(|old| (old.clone(), requirement))
-                        })
-                        .map(|(old, requirement)| {
-                            (old.goal_revision, old.plan_revision, requirement)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let mut events = vec![RuntimeJournalEvent::for_append(
-                run_id,
-                None,
-                None,
-                RuntimeEventKind::PlanRevisionCommitted,
-                prepared.payload,
-            )];
-            for (old_goal_revision, old_plan_revision, requirement) in revalidated_requirements {
-                events.push(RuntimeJournalEvent::for_append(
-                    run_id,
-                    Some(requirement.task_id.as_str()),
-                    None,
-                    RuntimeEventKind::RequirementEvidenceRevalidated,
-                    serde_json::json!({
-                        "requirement_id": requirement.requirement_id,
-                        "requirement_sha256": requirement.requirement_sha256,
-                        "old_goal_revision": old_goal_revision,
-                        "new_goal_revision": run.goal_revision,
-                        "old_plan_revision": old_plan_revision,
-                        "new_plan_revision": requirement.plan_revision,
-                    }),
-                ));
-            }
-            self.commit_runtime_events(run_id, events)?;
-            Ok(prepared.next)
-        })
-    }
-
-    pub(crate) fn compare_and_commit_direct_completion(
-        &self,
-        run_id: &str,
-        commit: echo_agent::tasks::TaskGraphCommit,
-        summary: &TaskExecutionSummary,
-        task_summary: &str,
-    ) -> Result<echo_agent::tasks::RevisionedTaskGraph, StoreError> {
-        self.with_run_lock(run_id, || {
-            let run = self
-                .get_run(run_id)?
-                .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-            if run.status != TaskRunStatus::Running {
-                return Err(StoreError::InvalidPlan(format!(
-                    "direct completion requires a Running TaskRun, got {}",
-                    run.status.as_str()
-                )));
-            }
-            let active_turn = self
-                .get_run_state(run_id)?
-                .and_then(|state| state.continuation)
-                .and_then(|continuation| continuation.active_turn);
-            if active_turn.is_none() {
-                return Err(StoreError::InvalidPlan(
-                    "direct completion requires an active canonical RunTurn".to_string(),
-                ));
-            }
-            let current = self.load_revisioned_task_graph(run_id)?;
-            if let Some(binding) = self
-                .get_run_state(run_id)?
-                .and_then(|state| state.domain_binding)
-            {
-                super::revisioned_runtime::check_domain_graph_rules(
-                    &binding,
-                    &commit.next.snapshot.tasks,
-                )
-                .map_err(StoreError::InvalidPlan)?;
-            }
-            let prepared = prepare_revisioned_graph_commit(run_id, &run, current.as_ref(), commit)?;
-            let task = prepared.plan.tasks.first().ok_or_else(|| {
-                StoreError::InvalidPlan("direct completion contains no task".to_string())
-            })?;
-            if prepared.plan.tasks.len() != 1
-                || task.id != summary.task_id
-                || summary.run_id != run_id
-                || task.kind != PlanTaskKind::Summary
-                || !task.required_artifacts.is_empty()
-                || !task.execution_checks.is_empty()
-                || !task.acceptance_criteria.is_empty()
-                || !task.allowed_tools.is_empty()
-                || task.execution_target.is_some()
-                || summary.outcome.status != SubagentStatus::Completed
-                || summary.outcome.summary.trim().is_empty()
-                || !summary.outcome.remaining_work.is_empty()
-                || summary.outcome.evidence.iter().any(|evidence| {
-                    evidence.kind == "file_write"
-                        && evidence.outcome.as_deref() == Some("succeeded")
-                })
-                || !summary.outcome.touched_files.written.is_empty()
-                || task_summary.trim().is_empty()
-            {
-                return Err(StoreError::InvalidPlan(
-                    "direct completion does not satisfy the fixed single-summary evidence contract"
-                        .to_string(),
-                ));
-            }
-            if !self.active_subagent_boundaries(run_id)?.is_empty()
-                || self
-                    .list_background_cells(run_id)?
-                    .iter()
-                    .any(BackgroundCellState::is_active)
-                || !self.list_recovery_blockers(run_id)?.is_empty()
-            {
-                return Err(StoreError::InvalidPlan(
-                    "direct completion is blocked by active or unresolved runtime work".to_string(),
-                ));
-            }
-            let events = vec![
-                RuntimeJournalEvent::for_append(
-                    run_id,
-                    None,
-                    None,
-                    RuntimeEventKind::PlanRevisionCommitted,
-                    prepared.payload,
-                ),
-                task_status_runtime_event(TaskStatusEvent {
-                    run_id,
-                    task_id: &task.id,
-                    task_subject: &task.title,
-                    status: echo_agent::tasks::TaskStatus::Running,
-                    owner_agent: Some(&task.agent_role),
-                    summary: None,
-                    claim: None,
-                }),
-                RuntimeJournalEvent::for_append(
-                    run_id,
-                    Some(&task.id),
-                    None,
-                    RuntimeEventKind::Note,
-                    serde_json::json!({
-                        "kind": "summary_persisted",
-                        "summary": summary,
-                    }),
-                ),
-                task_status_runtime_event(TaskStatusEvent {
-                    run_id,
-                    task_id: &task.id,
-                    task_subject: &task.title,
-                    status: echo_agent::tasks::TaskStatus::Completed,
-                    owner_agent: Some(&task.agent_role),
-                    summary: Some(task_summary),
-                    claim: None,
-                }),
-            ];
-            self.commit_runtime_events(run_id, events)?;
-            Ok(prepared.next)
-        })
-    }
-
-    /// Publish a pending run and revision 1 as one visible file generation.
-    /// A process failure before the final rename leaves only a hidden staging
-    /// directory, which startup removes without exposing a partial TaskRun.
-    pub(crate) fn compare_and_publish_initial_revisioned_task_graph_with_domain(
-        &self,
-        run: &TaskRun,
-        trigger: &InitialRunTriggerMetadata,
-        continuation: Option<(bool, bool, Option<u64>, Option<u64>)>,
-        domain_binding: Option<&crate::domain_plugin::DomainBinding>,
-        execution_profile: TaskRunExecutionProfile,
-        commit: echo_agent::tasks::TaskGraphCommit,
-    ) -> Result<echo_agent::tasks::RevisionedTaskGraph, StoreError> {
-        if let Some(binding) = domain_binding {
-            binding.validate().map_err(StoreError::InvalidPlan)?;
-        }
-        if run.domain_binding != domain_binding.map(crate::domain_plugin::DomainBinding::reference)
-        {
-            return Err(StoreError::InvalidPlan(
-                "initial RunCreated requires its complete original domain binding".to_string(),
-            ));
-        }
-        if domain_binding.is_some_and(|binding| binding.requires_plan())
-            && execution_profile.plan_policy != RunPlanPolicy::RequirePlan
-        {
-            return Err(StoreError::InvalidPlan(
-                "domain obligations require a real task graph".to_string(),
-            ));
-        }
-        self.with_run_lock(&run.run_id, || {
-            if self.get_run(&run.run_id)?.is_some() {
-                return Err(StoreError::PlanConflict {
-                    run_id: run.run_id.clone(),
-                    expected: 0,
-                    current: self
-                        .load_revisioned_task_graph(&run.run_id)?
-                        .map(|graph| graph.snapshot.revision)
-                        .unwrap_or_default(),
-                });
-            }
-            if run.status != TaskRunStatus::Pending || run.plan_id.is_some() {
-                return Err(StoreError::InvalidPlan(
-                    "initial task publication requires an uncommitted pending run".to_string(),
-                ));
-            }
-            if let Some(binding) = domain_binding {
-                super::revisioned_runtime::check_domain_graph_rules(binding, &commit.next.snapshot.tasks).map_err(StoreError::InvalidPlan)?;
-            }
-            let prepared = prepare_revisioned_graph_commit(&run.run_id, run, None, commit)?;
-            let timestamp = Utc::now();
-            let mut events = vec![
-                super::run_authority::RuntimeJournalEvent::new(
-                    run.run_id.clone(),
-                    None,
-                    None,
-                    RuntimeEventKind::RunCreated,
-                    serde_json::json!({
-                        "goal": run.goal,
-                        "goal_revision": run.goal_revision,
-                        "goal_sha256": run.goal_sha256,
-                        "domain_profile": run.domain_profile.as_str(),
-                        "workspace_id": run.workspace_id,
-                        "conversation_id": run.conversation_id,
-                        "root_message_id": run.root_message_id,
-                        "route": run.route,
-                        "attended_mode": run.attended_mode.as_str(),
-                        "attachments": run.attachments,
-                        "created_at": echo_agent::utils::time::to_local(run.created_at).to_rfc3339(),
-                        "execution_profile": if execution_profile.subagent_depth_limit.is_some() { execution_profile }
-                            else { execution_profile.with_subagent_depth_limit(self.new_execution_subagent_depth()) },
-                        "domain_binding": domain_binding,
-                        "project_binding": self.project_execution_binding(),
-                    }),
-                    timestamp,
-                ),
-                super::run_authority::RuntimeJournalEvent::new(
-                    run.run_id.clone(),
-                    None,
-                    None,
-                    RuntimeEventKind::PlanRevisionCommitted,
-                    prepared.payload,
-                    timestamp,
-                ),
-            ];
-            if let Some((enabled, auto_resume, token_budget, time_budget_seconds)) = continuation {
-                events.push(super::run_authority::RuntimeJournalEvent::new(
-                    run.run_id.clone(),
-                    None,
-                    None,
-                    RuntimeEventKind::RunContinuationConfigured,
-                    serde_json::json!({
-                        "enabled": enabled,
-                        "auto_resume_after_restart": auto_resume,
-                        "token_budget": token_budget,
-                        "time_budget_seconds": time_budget_seconds,
-                    }),
-                    timestamp,
-                ));
-            }
-            events.push(super::run_authority::RuntimeJournalEvent::new(
-                run.run_id.clone(),
-                None,
-                None,
-                RuntimeEventKind::Note,
-                serde_json::json!({
-                    "kind": "trigger_metadata",
-                    "source": trigger.source,
-                    "task_kind": trigger.kind,
-                    "prompt": trigger.prompt,
-                    "priority": trigger.priority.min(10),
-                }),
-                timestamp,
-            ));
-            self.shadow
-                .publish_initial_event_batch(&run.run_id, events)?;
-            Ok(prepared.next)
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_next_initial_publish_before_rename(&self) {
-        self.shadow.fail_next_initial_publish_before_rename();
-    }
-
-    /// Unit-test convenience for exercising the canonical framework patch
-    /// engine through EKO's file commit operation.
-    #[cfg(test)]
-    pub(crate) fn apply_task_patch_for_test(
-        &self,
-        run_id: &str,
-        request: &TaskUpdateRequest,
-    ) -> Result<TaskPlan, StoreError> {
-        self.get_run(run_id)?
-            .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-        let current = self
-            .load_revisioned_task_graph(run_id)?
-            .ok_or_else(|| StoreError::PlanNotFound(run_id.to_string()))?;
-        if current.snapshot.revision != request.base_revision {
-            return Err(StoreError::PlanConflict {
-                run_id: run_id.to_string(),
-                expected: request.base_revision,
-                current: current.snapshot.revision,
-            });
-        }
-        if request.reason.trim().is_empty() {
-            return Err(StoreError::InvalidPlan(
-                "task_update requires a non-empty reason".to_string(),
-            ));
-        }
-        let patch: echo_agent::tasks::TaskPlanPatch =
-            request.try_into().map_err(StoreError::InvalidPlan)?;
-        let application = echo_agent::tasks::TaskPatchEngine::apply_operations(
-            &current.snapshot.tasks,
-            patch.operations,
-            false,
-        )
-        .map_err(|error| StoreError::InvalidPlan(error.to_string()))?;
-        echo_agent::tasks::PlanValidator::default()
-            .validate_task_snapshot(&application.tasks)
-            .map_err(|errors| StoreError::InvalidPlan(errors.join("; ")))?;
-        let next_revision = current
-            .snapshot
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| StoreError::InvalidPlan("plan revision overflow".to_string()))?;
-        self.compare_and_commit_revisioned_task_graph(
-            run_id,
-            echo_agent::tasks::TaskGraphCommit {
-                expected_revision: Some(current.snapshot.revision),
-                expected_executions: Some(
-                    current
-                        .snapshot
-                        .tasks
-                        .iter()
-                        .map(|task| (task.spec.id.clone(), task.execution.clone()))
-                        .collect(),
-                ),
-                next: echo_agent::tasks::RevisionedTaskGraph {
-                    snapshot: echo_agent::tasks::RuntimePlanSnapshot {
-                        revision: next_revision,
-                        tasks: application.tasks,
-                    },
-                    context: current.context,
-                },
-                reason: patch.reason,
-                effects: application.effects,
-            },
-        )?;
-        self.get_plan(run_id)?
-            .ok_or_else(|| StoreError::PlanNotFound(run_id.to_string()))
-    }
-
     // ── Task / todo mutations ───────────────────────────────────────────
-
-    /// Test-only fixture helper. Production task transitions are exclusively
-    /// owned by the framework runtime and revision services above.
-    #[cfg(any(test, feature = "test-utils"))]
-    #[doc(hidden)]
-    pub fn set_task_status(
-        &self,
-        run_id: &str,
-        task_id: &str,
-        status: echo_agent::tasks::TaskStatus,
-        owner_agent: Option<&str>,
-        summary: Option<&str>,
-    ) -> Result<(), StoreError> {
-        self.with_run_lock(run_id, || {
-            let status = match status {
-                echo_agent::tasks::TaskStatus::Failed(detail) if detail.is_empty() => {
-                    echo_agent::tasks::TaskStatus::Failed(
-                        summary.unwrap_or("task failed").to_string(),
-                    )
-                }
-                echo_agent::tasks::TaskStatus::Blocked(detail) if detail.is_empty() => {
-                    echo_agent::tasks::TaskStatus::Blocked(
-                        summary.unwrap_or("task blocked").to_string(),
-                    )
-                }
-                echo_agent::tasks::TaskStatus::TimedOut { error } if error.is_empty() => {
-                    echo_agent::tasks::TaskStatus::TimedOut {
-                        error: summary.unwrap_or("task timed out").to_string(),
-                    }
-                }
-                other => other,
-            };
-            // U1c phase-0/0bc step-2: file authority. Validate the task exists
-            // (read plan from file), then append the canonical task status event with
-            // explicit started_at/completed_at and rewrite plan.json. No SQL write.
-            let plan = self
-                .get_plan(run_id)?
-                .ok_or(StoreError::PlanNotFound(run_id.to_string()))?;
-            let task = plan
-                .tasks
-                .iter()
-                .find(|task| task.id == task_id)
-                .ok_or_else(|| StoreError::TaskNotFound(task_id.to_string()))?;
-            self.append_task_status_event(TaskStatusEvent {
-                run_id,
-                task_id,
-                task_subject: &task.title,
-                status,
-                owner_agent,
-                summary,
-                claim: None,
-            })
-        })
-    }
-
-    /// Load one coherent framework snapshot under the run mutation lock.
-    pub(crate) fn load_runtime_plan_snapshot(
-        &self,
-        run_id: &str,
-    ) -> Result<echo_agent::tasks::RuntimePlanSnapshot, StoreError> {
-        self.with_run_lock(run_id, || {
-            self.load_revisioned_task_graph(run_id)?
-                .map(|graph| graph.snapshot)
-                .ok_or_else(|| StoreError::PlanNotFound(run_id.to_string()))
-        })
-    }
-
-    fn persist_runtime_execution_changes(
-        &self,
-        run_id: &str,
-        before: &echo_agent::tasks::RuntimePlanSnapshot,
-        after: &echo_agent::tasks::RuntimePlanSnapshot,
-        summary: Option<&str>,
-        mut product_events: Vec<RuntimeJournalEvent>,
-    ) -> Result<(), StoreError> {
-        let mut events = runtime_execution_change_events(run_id, before, after, summary)?;
-        events.append(&mut product_events);
-        if events.is_empty() {
-            return Ok(());
-        }
-        self.commit_runtime_events(run_id, events)
-    }
 
     fn commit_runtime_event(&self, event: RuntimeJournalEvent) -> Result<(), StoreError> {
         let run_id = event.run_id().to_string();
@@ -5036,7 +4073,6 @@ impl TaskRuntimeStore {
             sequence,
             committed.apply.journal,
             committed.apply.checkpoint,
-            committed.history,
             projection,
         ))
     }
@@ -5057,23 +4093,10 @@ impl TaskRuntimeStore {
         run_id: &str,
         last_committed_seq: i64,
     ) -> ProjectionCommitReceipt {
-        #[cfg(test)]
-        if self
-            .fail_next_runtime_mutation_projection
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            return ProjectionCommitReceipt::CommittedProjectionDegraded {
-                seq: last_committed_seq,
-                detail: "injected runtime mutation projection degradation".to_string(),
-            };
-        }
-        match self.shadow.rewrite_plan(run_id) {
+        match self.shadow.ensure_projections_current(run_id) {
             Ok(()) => ProjectionCommitReceipt::Durable {
                 seq: last_committed_seq,
             },
-            Err(super::file_shadow::ShadowError::CommittedProjectionDegraded { seq, detail }) => {
-                ProjectionCommitReceipt::CommittedProjectionDegraded { seq, detail }
-            }
             Err(error) => ProjectionCommitReceipt::CommittedProjectionDegraded {
                 seq: last_committed_seq,
                 detail: error.to_string(),
@@ -5085,7 +4108,6 @@ impl TaskRuntimeStore {
         sequence: i64,
         journal: JournalDurabilityStatus,
         checkpoint: CheckpointApplyStatus,
-        history: HistoryProjectionApplyStatus,
         projection: ProjectionCommitReceipt,
     ) -> ProjectionCommitReceipt {
         let mut degraded = Vec::new();
@@ -5101,9 +4123,6 @@ impl TaskRuntimeStore {
         if let CheckpointApplyStatus::Degraded { error } = checkpoint {
             degraded.push(format!("checkpoint durability degraded: {error}"));
         }
-        if let HistoryProjectionApplyStatus::Degraded { error } = history {
-            degraded.push(format!("history projection degraded: {error}"));
-        }
         if let ProjectionCommitReceipt::CommittedProjectionDegraded { detail, .. } = projection {
             degraded.push(format!("projection refresh degraded: {detail}"));
         }
@@ -5117,712 +4136,24 @@ impl TaskRuntimeStore {
         }
     }
 
-    /// Atomically claim a Pending task through the framework's canonical
-    /// compare-and-set transformation.
-    pub fn claim_runtime_task(
-        &self,
-        run_id: &str,
-        expected_task: &echo_agent::tasks::Task,
-        expected_revision: u64,
-    ) -> Result<echo_agent::tasks::RuntimeTaskClaimOutcome, StoreError> {
-        self.with_run_lock(run_id, || {
-            let mut graph = self
-                .load_revisioned_task_graph(run_id)?
-                .ok_or_else(|| StoreError::PlanNotFound(run_id.to_string()))?;
-            let before = graph.snapshot.clone();
-            let outcome = echo_agent::tasks::claim_runtime_task(
-                &mut graph.snapshot,
-                expected_task,
-                expected_revision,
-            )?;
-            self.persist_runtime_execution_changes(
-                run_id,
-                &before,
-                &graph.snapshot,
-                None,
-                Vec::new(),
-            )?;
-            Ok(outcome)
-        })
-    }
-
-    /// Verify one physical claim against the exact persisted framework graph.
-    pub fn runtime_task_claim_is_current(
-        &self,
-        run_id: &str,
-        task_id: &str,
-        claim: &echo_agent::tasks::TaskClaim,
-    ) -> Result<bool, StoreError> {
-        self.with_run_lock(run_id, || {
-            let graph = self
-                .load_revisioned_task_graph(run_id)?
-                .ok_or_else(|| StoreError::PlanNotFound(run_id.to_string()))?;
-            echo_agent::tasks::runtime_claim_is_current(&graph.snapshot, task_id, claim)
-                .map_err(StoreError::from)
-        })
-    }
-
-    /// Atomically commit one framework-owned dispatch resolution.
-    ///
-    /// Interruption-first: when cancellation or pause already settled the run,
-    /// a late success resolution is re-targeted through the framework's exact
-    /// claim interruption authority instead of publishing the attempt's
-    /// success summary. The returned receipt reports the durable outcome so
-    /// the live event stream can project exactly what was committed.
-    pub(crate) fn settle_runtime_task_resolution(
-        &self,
-        run_id: &str,
-        task_id: &str,
-        claim: &echo_agent::tasks::TaskClaim,
-        request: echo_agent::tasks::RuntimeTaskResolutionRequest,
-        product: RuntimeTaskProductSettlement,
-    ) -> Result<RuntimeTaskResolutionReceipt, StoreError> {
-        self.with_run_lock(run_id, || {
-            let run = self
-                .get_run(run_id)?
-                .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-            let mut graph = self
-                .load_revisioned_task_graph(run_id)?
-                .ok_or_else(|| StoreError::PlanNotFound(run_id.to_string()))?;
-            let before = graph.snapshot.clone();
-            let execution_before = before
-                .tasks
-                .iter()
-                .find(|task| task.spec.id == task_id)
-                .map(|task| task.execution.clone());
-            let success_request = matches!(
-                request,
-                echo_agent::tasks::RuntimeTaskResolutionRequest::Completed
-                    | echo_agent::tasks::RuntimeTaskResolutionRequest::CompletedWithResult { .. }
-            );
-            let mut settlement = SuccessEvidenceSettlement::Committed;
-            if success_request {
-                if let Some(execution) = execution_before.as_ref() {
-                    settlement = classify_success_evidence(run.status, claim.attempt, execution);
-                } else {
-                    return Err(StoreError::TaskNotFound(task_id.to_string()));
-                }
-                if matches!(
-                    settlement,
-                    SuccessEvidenceSettlement::Late(LateSuccessEvidence::RunInterrupted { .. })
-                ) {
-                    // Record the exact-claim interruption through the framework
-                    // authority, then settle through the same path. This keeps
-                    // one settlement implementation while making the task
-                    // status agree with the interrupted run.
-                    let current = echo_agent::tasks::runtime_claim_is_current(
-                        &graph.snapshot,
-                        task_id,
-                        claim,
-                    )?;
-                    if current {
-                        let disposition = if run.status == TaskRunStatus::Paused {
-                            echo_agent::tasks::RuntimeInterruptionDisposition::Paused {
-                                reason: "run paused before late success evidence".to_string(),
-                            }
-                        } else {
-                            echo_agent::tasks::RuntimeInterruptionDisposition::Cancelled
-                        };
-                        echo_agent::tasks::request_runtime_task_interruption(
-                            &mut graph.snapshot,
-                            task_id,
-                            claim,
-                            disposition,
-                        )?;
-                    }
-                }
-            }
-            let outcome = echo_agent::tasks::settle_runtime_resolution(
-                &mut graph.snapshot,
-                task_id,
-                claim,
-                request,
-            )?;
-            let RuntimeTaskProductSettlement {
-                summary,
-                execution_summary,
-                review,
-                diagnostic_note,
-                typed_terminal: _,
-            } = product;
-            // Success evidence may only be published when the framework
-            // committed a successful resolution for this exact attempt.
-            let committed_success = outcome == echo_agent::tasks::RuntimeTaskResolution::Completed;
-            // The final run/task truth, not the pre-settlement classification,
-            // decides whether the attempt's execution-success evidence may be
-            // published. Four independent facts can refuse it:
-            //
-            // - the exact claim was superseded, so this attempt committed no
-            //   resolution or product evidence;
-            // - the interruption-first classifier already proved the claim
-            //   late;
-            // - the committed task/run settled as an interruption. This is the
-            //   durable claim interruption case: an active driver requests the
-            //   interruption while the run stays `Running`, so classification
-            //   still reports `Committed` but the framework commits
-            //   `Interrupted`;
-            // - the requested success did not commit for this exact claim.
-            //
-            // A non-success resolution for a healthy attempt (review
-            // `NeedsFix`/`Blocked`, requeue, failure) is deliberately NOT an
-            // interruption: its execution summary and review stay published so
-            // review history, fix-task links and diagnostics survive.
-            let committed_task_status = graph
-                .snapshot
-                .tasks
-                .iter()
-                .find(|task| task.spec.id == task_id)
-                .map(|task| task.execution.status.clone());
-            let task_interrupted = matches!(
-                committed_task_status,
-                Some(
-                    echo_agent::tasks::TaskStatus::Cancelled
-                        | echo_agent::tasks::TaskStatus::Paused(_)
-                )
-            );
-            let run_interrupted =
-                matches!(run.status, TaskRunStatus::Cancelled | TaskRunStatus::Paused);
-            let superseded = outcome == echo_agent::tasks::RuntimeTaskResolution::Superseded;
-            let rejected = superseded
-                || settlement.is_late()
-                || task_interrupted
-                || run_interrupted
-                || (success_request && !committed_success);
-            let acceptance = if rejected {
-                SuccessEvidenceAcceptance::Rejected
-            } else {
-                SuccessEvidenceAcceptance::Accepted
-            };
-            // A superseded claim committed nothing. In particular it must not
-            // borrow the current claim's status to claim an interruption or
-            // publish its own summary as a newly accepted fact.
-            let committed_label =
-                (rejected && !superseded).then_some("settlement superseded by interruption");
-            let mut product_events = Vec::new();
-            if !superseded {
-                // Rejected attempts publish neither the execution summary nor
-                // their review. A review describes work the user already
-                // interrupted (needs-fix gates, fix-task links, pass verdicts);
-                // attaching it to an interrupted task would resurrect product
-                // state the interruption cancelled. The rejection fact below is
-                // the durable record, and `diagnostic_note` still lands so the
-                // interruption reason stays inspectable.
-                if rejected {
-                    // The journal keeps one rejection fact so replay can
-                    // explain why the attempt's evidence never landed. The
-                    // pre-settlement classification is preserved verbatim; a
-                    // `Committed` classification is exactly the case where the
-                    // durable settlement refused the evidence afterwards.
-                    let resolution_label = match &outcome {
-                        echo_agent::tasks::RuntimeTaskResolution::Completed => "completed",
-                        echo_agent::tasks::RuntimeTaskResolution::Interrupted { .. } => {
-                            "interrupted"
-                        }
-                        echo_agent::tasks::RuntimeTaskResolution::Pending => "pending",
-                        echo_agent::tasks::RuntimeTaskResolution::Skipped => "skipped",
-                        echo_agent::tasks::RuntimeTaskResolution::Failed { .. } => "failed",
-                        echo_agent::tasks::RuntimeTaskResolution::TimedOut { .. } => "timed_out",
-                        echo_agent::tasks::RuntimeTaskResolution::Blocked { .. } => "blocked",
-                        echo_agent::tasks::RuntimeTaskResolution::Cancelled => "cancelled",
-                        echo_agent::tasks::RuntimeTaskResolution::Superseded => "superseded",
-                    };
-                    let (classification, rejection_reason) = match &settlement {
-                        SuccessEvidenceSettlement::Late(late) => (
-                            serde_json::to_value(late).unwrap_or(serde_json::Value::Null),
-                            Some(late.as_str()),
-                        ),
-                        _ if task_interrupted || run_interrupted => (
-                            serde_json::json!({
-                                "run_status": run.status,
-                                "task_status": committed_task_status,
-                                "committed_resolution": resolution_label,
-                            }),
-                            Some("settlement_interrupted"),
-                        ),
-                        _ => (
-                            serde_json::json!({
-                                "run_status": run.status,
-                                "task_status": committed_task_status,
-                                "committed_resolution": resolution_label,
-                            }),
-                            Some("settlement_not_committed"),
-                        ),
-                    };
-                    product_events.push(RuntimeJournalEvent::for_append(
-                        run_id,
-                        Some(task_id),
-                        None,
-                        RuntimeEventKind::Note,
-                        serde_json::json!({
-                            "kind": "settlement_evidence_rejected",
-                            "settlement": settlement.as_str(),
-                            "acceptance": acceptance.as_str(),
-                            "reason": rejection_reason,
-                            "classification": classification,
-                            "claim_id": claim.claim_id,
-                            "plan_revision": claim.revision,
-                            "attempt": claim.attempt,
-                        }),
-                    ));
-                } else {
-                    if let Some(execution_summary) = execution_summary {
-                        product_events.push(RuntimeJournalEvent::for_append(
-                            run_id,
-                            Some(task_id),
-                            None,
-                            RuntimeEventKind::Note,
-                            serde_json::json!({
-                                "kind": "summary_persisted",
-                                "summary": execution_summary,
-                                // Attempt fence: replay must never apply this
-                                // fact to a later retry of the same task.
-                                "attempt": claim.attempt,
-                                "claim_id": claim.claim_id,
-                                "plan_revision": claim.revision,
-                            }),
-                        ));
-                    }
-                    if let Some(review) = review {
-                        product_events.push(review_runtime_event(&review, Some(claim)));
-                    }
-                }
-                if let Some(message) = diagnostic_note {
-                    product_events.push(RuntimeJournalEvent::for_append(
-                        run_id,
-                        Some(task_id),
-                        None,
-                        RuntimeEventKind::Note,
-                        serde_json::json!({
-                            "message": message,
-                            "claim_id": claim.claim_id,
-                            "plan_revision": claim.revision,
-                            "attempt": claim.attempt,
-                            "spec_hash": claim.spec_hash,
-                        }),
-                    ));
-                }
-            }
-            // The task event summary must agree with what committed: rejected
-            // attempts fall back to the interruption label instead of leaking
-            // their success text into the projection.
-            let event_summary = if rejected {
-                committed_label
-            } else {
-                summary.as_deref()
-            };
-            self.persist_runtime_execution_changes(
-                run_id,
-                &before,
-                &graph.snapshot,
-                event_summary,
-                product_events,
-            )?;
-            let committed_status = self
-                .runtime_task_execution_locked(run_id, task_id)?
-                .map(|execution| execution.status);
-            let committed_summary = if rejected {
-                committed_label.map(str::to_string)
-            } else {
-                summary
-            };
-            Ok(RuntimeTaskResolutionReceipt {
-                resolution: outcome,
-                settlement,
-                acceptance,
-                committed_summary,
-                committed_status,
-            })
-        })
-    }
-
-    /// Settle one exact claim to a terminal or product-blocked state.
-    pub fn settle_runtime_task_claim(
-        &self,
-        run_id: &str,
-        task_id: &str,
-        claim: &echo_agent::tasks::TaskClaim,
-        status: echo_agent::tasks::TaskStatus,
-        summary: Option<String>,
-    ) -> Result<echo_agent::tasks::RuntimeTaskSettlementOutcome, StoreError> {
-        self.settle_runtime_task_claim_evidence(run_id, task_id, claim, status, summary)
-            .map(|(outcome, _summary)| outcome)
-    }
-
-    /// Return the same summary that the exact-claim transaction persisted.
-    /// A durable stop can replace the requested fallback status; keeping its
-    /// summary in this transaction prevents live and journal projections from
-    /// describing two different outcomes.
-    pub(crate) fn settle_runtime_task_claim_evidence(
-        &self,
-        run_id: &str,
-        task_id: &str,
-        claim: &echo_agent::tasks::TaskClaim,
-        status: echo_agent::tasks::TaskStatus,
-        summary: Option<String>,
-    ) -> Result<
-        (
-            echo_agent::tasks::RuntimeTaskSettlementOutcome,
-            Option<String>,
-        ),
-        StoreError,
-    > {
-        self.with_run_lock(run_id, || {
-            let mut graph = self
-                .load_revisioned_task_graph(run_id)?
-                .ok_or_else(|| StoreError::PlanNotFound(run_id.to_string()))?;
-            let before = graph.snapshot.clone();
-            let outcome = echo_agent::tasks::settle_runtime_claim(
-                &mut graph.snapshot,
-                task_id,
-                claim,
-                status.clone(),
-            )?;
-            let mut diagnostic_events = Vec::new();
-            let committed_summary = match &outcome {
-                echo_agent::tasks::RuntimeTaskSettlementOutcome::Superseded => None,
-                echo_agent::tasks::RuntimeTaskSettlementOutcome::Settled { status: committed }
-                    if committed == &status =>
-                {
-                    summary.clone()
-                }
-                echo_agent::tasks::RuntimeTaskSettlementOutcome::Settled { status: committed } => {
-                    // The fallback error remains inspectable, but it must not
-                    // become the summary of the interruption that won the CAS.
-                    if let Some(message) = summary.as_ref() {
-                        diagnostic_events.push(RuntimeJournalEvent::for_append(
-                            run_id,
-                            Some(task_id),
-                            None,
-                            RuntimeEventKind::Note,
-                            serde_json::json!({
-                                "kind": "abandoned_attempt_diagnostic",
-                                "message": message,
-                                "requested_status": status,
-                                "committed_status": committed,
-                                "claim_id": claim.claim_id,
-                                "plan_revision": claim.revision,
-                                "attempt": claim.attempt,
-                                "spec_hash": claim.spec_hash,
-                            }),
-                        ));
-                    }
-                    match committed {
-                        echo_agent::tasks::TaskStatus::Paused(reason) => Some(reason.clone()),
-                        echo_agent::tasks::TaskStatus::Cancelled => {
-                            Some("dispatch cancelled before resolution".to_string())
-                        }
-                        _ => None,
-                    }
-                }
-            };
-            self.persist_runtime_execution_changes(
-                run_id,
-                &before,
-                &graph.snapshot,
-                committed_summary.as_deref(),
-                diagnostic_events,
-            )?;
-            Ok((outcome, committed_summary))
-        })
-    }
-
-    /// Settle all unfinished tasks for one exact run-level interruption.
-    pub fn settle_runtime_task_interruption(
-        &self,
-        run_id: &str,
-        expected_revision: u64,
-        disposition: echo_agent::tasks::RuntimeInterruptionDisposition,
-    ) -> Result<echo_agent::tasks::RuntimeInterruptionSettlementOutcome, StoreError> {
-        self.with_run_lock(run_id, || {
-            let mut graph = self
-                .load_revisioned_task_graph(run_id)?
-                .ok_or_else(|| StoreError::PlanNotFound(run_id.to_string()))?;
-            let before = graph.snapshot.clone();
-            let summary = match &disposition {
-                echo_agent::tasks::RuntimeInterruptionDisposition::Cancelled => {
-                    "run cancelled".to_string()
-                }
-                echo_agent::tasks::RuntimeInterruptionDisposition::Paused { reason } => {
-                    reason.clone()
-                }
-            };
-            let outcome = echo_agent::tasks::settle_runtime_interruption(
-                &mut graph.snapshot,
-                expected_revision,
-                disposition,
-            )?;
-            self.persist_runtime_execution_changes(
-                run_id,
-                &before,
-                &graph.snapshot,
-                Some(&summary),
-                Vec::new(),
-            )?;
-            Ok(outcome)
-        })
-    }
-
-    /// Explicitly retry one exact unclaimed task. Run restart policy remains
-    /// outside this framework mutation.
-    pub fn retry_runtime_task(
-        &self,
-        run_id: &str,
-        expected_task: &echo_agent::tasks::Task,
-        expected_revision: u64,
-    ) -> Result<echo_agent::tasks::RuntimeTaskRetryOutcome, StoreError> {
-        self.with_run_lock(run_id, || {
-            let mut graph = self
-                .load_revisioned_task_graph(run_id)?
-                .ok_or_else(|| StoreError::PlanNotFound(run_id.to_string()))?;
-            let before = graph.snapshot.clone();
-            let outcome = echo_agent::tasks::retry_runtime_task(
-                &mut graph.snapshot,
-                expected_task,
-                expected_revision,
-            )?;
-            let summary = match outcome {
-                echo_agent::tasks::RuntimeTaskRetryOutcome::Retried { retry_count } => {
-                    Some(format!("explicit retry (retry_count {retry_count})"))
-                }
-                echo_agent::tasks::RuntimeTaskRetryOutcome::Exhausted { .. }
-                | echo_agent::tasks::RuntimeTaskRetryOutcome::Superseded => None,
-            };
-            self.persist_runtime_execution_changes(
-                run_id,
-                &before,
-                &graph.snapshot,
-                summary.as_deref(),
-                Vec::new(),
-            )?;
-            Ok(outcome)
-        })
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    fn append_task_status_event(&self, event: TaskStatusEvent<'_>) -> Result<(), StoreError> {
-        let run_id = event.run_id;
-        self.commit_runtime_events(run_id, vec![task_status_runtime_event(event)])
-    }
-
-    /// Atomically retry a Blocked/Failed task in a Paused/Failed run.
-    ///
-    /// Framework retry state and the EKO run restart event are appended in one
-    /// journal batch. Dependency blockers remain a framework DAG projection;
-    /// this product transaction never discovers descendants from summary text.
-    pub fn retry_blocked_task(&self, run_id: &str, task_id: &str) -> Result<u32, StoreError> {
-        self.with_run_lock(run_id, || {
-            let run = self
-                .get_run(run_id)?
-                .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-            if !matches!(run.status, TaskRunStatus::Paused | TaskRunStatus::Failed) {
-                return Err(StoreError::InvalidPlan(format!(
-                    "run {} is {:?}; retry requires Paused or Failed",
-                    run_id, run.status
-                )));
-            }
-            if !run.status.can_transition_to(TaskRunStatus::Running) {
-                return Err(StoreError::IllegalTransition {
-                    run_id: run_id.to_string(),
-                    from: run.status.as_str().to_string(),
-                    to: TaskRunStatus::Running.as_str().to_string(),
-                });
-            }
-            let mut graph = self
-                .load_revisioned_task_graph(run_id)?
-                .ok_or_else(|| StoreError::PlanNotFound(run_id.to_string()))?;
-            let expected_task = graph
-                .snapshot
-                .tasks
-                .iter()
-                .find(|task| task.spec.id == task_id)
-                .cloned()
-                .ok_or_else(|| StoreError::TaskNotFound(task_id.to_string()))?;
-            let before = graph.snapshot.clone();
-            let outcome = echo_agent::tasks::retry_runtime_task(
-                &mut graph.snapshot,
-                &expected_task,
-                before.revision,
-            )?;
-            let next = match outcome {
-                echo_agent::tasks::RuntimeTaskRetryOutcome::Retried { retry_count } => retry_count,
-                echo_agent::tasks::RuntimeTaskRetryOutcome::Exhausted {
-                    retry_count,
-                    max_retries,
-                } => {
-                    return Err(StoreError::InvalidPlan(format!(
-                        "task {task_id} retry budget exhausted ({retry_count}/{max_retries})"
-                    )));
-                }
-                echo_agent::tasks::RuntimeTaskRetryOutcome::Superseded => {
-                    return Err(StoreError::InvalidPlan(format!(
-                        "task {task_id} changed before retry"
-                    )));
-                }
-            };
-            let product_events = vec![
-                RuntimeJournalEvent::for_append(
-                    run_id,
-                    None,
-                    None,
-                    RuntimeEventKind::Note,
-                    serde_json::json!({
-                        "message": format!("user retried blocked task {task_id} (attempt {next})"),
-                    }),
-                ),
-                RuntimeJournalEvent::for_append(
-                    run_id,
-                    None,
-                    None,
-                    RuntimeEventKind::RunStatusChanged,
-                    serde_json::json!({
-                        "from": run.status.as_str(),
-                        "to": TaskRunStatus::Running.as_str(),
-                    }),
-                ),
-            ];
-            let summary = format!("user-initiated retry (attempt {next})");
-            self.persist_runtime_execution_changes(
-                run_id,
-                &before,
-                &graph.snapshot,
-                Some(&summary),
-                product_events,
-            )?;
-            Ok(next)
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn add_review(&self, r: &ReviewResult) -> Result<(), StoreError> {
-        self.with_run_lock(&r.run_id, || {
-            self.commit_runtime_events(&r.run_id, vec![review_runtime_event(r, None)])
-        })
-    }
-
     pub fn add_artifact(&self, a: &Artifact) -> Result<(), StoreError> {
         self.with_run_lock(&a.run_id, || {
             // U1c phase-0/0bc step-2: file authority. ArtifactProduced carries the
             // full artifact so FileTaskStore.list_artifacts can derive it. No SQL.
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
                 a.run_id.as_str(),
-                a.task_id.as_deref(),
                 None,
                 RuntimeEventKind::ArtifactProduced,
                 serde_json::json!({
                     "artifact_id": a.id,
                     "kind": a.kind.as_str(),
                     "title": a.title,
-                    "task_id": a.task_id,
+                    "execution_id": a.execution_id,
                     "path": a.path,
                     "metadata": a.metadata,
                 }),
             ))
         })
-    }
-
-    /// Persist or overwrite the per-task execution summary. Primary key is
-    /// `(run_id, task_id)` so a re-execution replaces the prior summary. The
-    /// write is transactional and appends a `Note` event so the GUI and the
-    /// recovery path can tell when a summary was updated (consistent with the
-    /// "every state-relevant change writes a TaskEvent" invariant).
-    ///
-    /// Interruption-first fence: a summary that arrives after the run was
-    /// cancelled/paused (for example a review that finished during the
-    /// interruption) is rejected as late and never overwrites interruption
-    /// truth. Re-delivering the identical summary for an already settled
-    /// attempt is a duplicate no-op. The summary is bound to the producing
-    /// attempt so replay cannot apply it to a newer retry.
-    pub fn put_summary(
-        &self,
-        s: &TaskExecutionSummary,
-    ) -> Result<SuccessEvidenceSettlement, StoreError> {
-        self.with_run_lock(&s.run_id, || {
-            let run = self
-                .get_run(&s.run_id)?
-                .ok_or_else(|| StoreError::RunNotFound(s.run_id.clone()))?;
-            let execution = self.runtime_task_execution_locked(&s.run_id, &s.task_id)?;
-            let attempt = execution
-                .as_ref()
-                .map(|execution| execution.retry_count.saturating_add(1))
-                .unwrap_or(1);
-            // Run-level interruption is the binding fence for summary
-            // evidence. Task/claim freshness is enforced on the executor path
-            // (`settle_runtime_task_resolution`), which carries the exact
-            // physical claim; this upsert path only refuses evidence that the
-            // run already settled as an interruption or failure.
-            let run_fence = classify_run_completion(run.status);
-            let settlement = if run_fence.is_late() {
-                run_fence
-            } else if self.existing_summary_matches(s)? {
-                SuccessEvidenceSettlement::Duplicate
-            } else {
-                SuccessEvidenceSettlement::Committed
-            };
-            if !settlement.is_committed() {
-                tracing::debug!(
-                    run_id = %s.run_id,
-                    task_id = %s.task_id,
-                    settlement = settlement.as_str(),
-                    "late execution summary rejected; durable terminal truth preserved"
-                );
-                return Ok(settlement);
-            }
-            // U1c phase-0/0bc step-2: file authority. Note{summary_persisted}
-            // carries the full summary so FileTaskStore.get_summary can derive it.
-            self.commit_runtime_event(RuntimeJournalEvent::for_append(
-                s.run_id.as_str(),
-                Some(s.task_id.as_str()),
-                None,
-                RuntimeEventKind::Note,
-                serde_json::json!({
-                    "kind": "summary_persisted",
-                    // Full summary so events.jsonl can rebuild plan.json task summaries.
-                    "summary": s,
-                    // Attempt fence: replay must never apply this fact to a
-                    // later retry of the same task.
-                    "attempt": attempt,
-                    "claim_id": execution.as_ref().and_then(|execution| {
-                        execution.claim.as_ref().map(|claim| claim.claim_id.clone())
-                    }),
-                }),
-            ))?;
-            Ok(SuccessEvidenceSettlement::Committed)
-        })
-    }
-
-    /// Whether the durable summary for `s` is the same evidence.
-    fn existing_summary_matches(&self, s: &TaskExecutionSummary) -> Result<bool, StoreError> {
-        let Some(existing) = self.get_summary(&s.run_id, &s.task_id)? else {
-            return Ok(false);
-        };
-        Ok(existing.task_id == s.task_id
-            && existing.subagent_name == s.subagent_name
-            && existing.outcome.status == s.outcome.status
-            && existing.outcome.summary == s.outcome.summary)
-    }
-
-    /// Canonical framework execution for one plan task, read without mutation.
-    pub fn runtime_task_execution(
-        &self,
-        run_id: &str,
-        task_id: &str,
-    ) -> Result<Option<echo_agent::tasks::TaskExecution>, StoreError> {
-        self.runtime_task_execution_locked(run_id, task_id)
-    }
-
-    fn runtime_task_execution_locked(
-        &self,
-        run_id: &str,
-        task_id: &str,
-    ) -> Result<Option<echo_agent::tasks::TaskExecution>, StoreError> {
-        Ok(self.load_revisioned_task_graph(run_id)?.and_then(|graph| {
-            graph
-                .snapshot
-                .tasks
-                .iter()
-                .find(|task| task.spec.id == task_id)
-                .map(|task| task.execution.clone())
-        }))
     }
 
     // ── Read paths (used by Tauri query commands + recovery) ────────────
@@ -5831,7 +4162,18 @@ impl TaskRuntimeStore {
         // U1c phase-0/0bc step-2: read delegates to the file store (file authority).
         self.file_store()?
             .get_run(run_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("file read: {e}")))
+            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
+    }
+
+    pub(crate) fn get_run_for_conversation(
+        &self,
+        run_id: &str,
+        workspace_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<TaskRun>, StoreError> {
+        Ok(self.get_run(run_id)?.filter(|run| {
+            run.workspace_id == workspace_id && run.conversation_id == conversation_id
+        }))
     }
 
     /// Read just the `route` column for a given run. Returns `None` when the
@@ -5840,7 +4182,7 @@ impl TaskRuntimeStore {
         // U1c phase-0/0bc step-2: delegate to file store, project the route field.
         self.file_store()?
             .get_run(run_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("file read: {e}")))
+            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
             .map(|r| r.map(|r| r.route))
     }
 
@@ -5851,7 +4193,7 @@ impl TaskRuntimeStore {
     ) -> Result<Option<TaskRun>, StoreError> {
         self.file_store()?
             .latest_run_for_conversation(conversation_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("file read: {e}")))
+            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
     }
 
     /// Latest run that belongs in the task UI. Eager conversation runs remain
@@ -5864,7 +4206,7 @@ impl TaskRuntimeStore {
         let runs = self
             .file_store()?
             .list_runs()
-            .map_err(|error| StoreError::InvalidPlan(format!("file read: {error}")))?;
+            .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))?;
         for run in runs
             .into_iter()
             .filter(|run| run.conversation_id == conversation_id)
@@ -5896,13 +4238,13 @@ impl TaskRuntimeStore {
     ) -> Result<Option<TaskRun>, StoreError> {
         self.file_store()?
             .find_in_progress_run_by_conversation(conversation_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("file read: {e}")))
+            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
     }
 
     pub fn list_runs_in(&self, statuses: &[TaskRunStatus]) -> Result<Vec<TaskRun>, StoreError> {
         self.file_store()?
             .list_runs_in(statuses)
-            .map_err(|e| StoreError::InvalidPlan(format!("file read: {e}")))
+            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
     }
 
     /// Finite formal-task inventory; cursor identity is verified on every read.
@@ -5977,83 +4319,13 @@ impl TaskRuntimeStore {
         })
     }
 
-    /// Rebuild all Subagent execution instances for a run from lifecycle and
-    /// usage events. `SubagentReleased.usage` is the terminal aggregate when
-    /// available; usage events provide the live projection while it is running.
-    pub fn list_subagent_runs(&self, run_id: &str) -> Result<Vec<SubagentRun>, StoreError> {
-        self.list_subagent_run_snapshots(run_id, usize::MAX)
-            .map(|snapshots| snapshots.into_iter().map(|snapshot| snapshot.run).collect())
-    }
-
-    /// Rebuild at most `limit` Subagent attempts while scanning the journal in
-    /// fixed-size pages. The retained map is bounded even when the TaskRun has
-    /// a long history; ordering matches [`Self::list_subagent_runs`].
-    pub fn list_subagent_run_snapshots(
-        &self,
-        run_id: &str,
-        limit: usize,
-    ) -> Result<Vec<SubagentRunSnapshot>, StoreError> {
-        self.project_subagent_runs(run_id, limit, None)
-            .map(|runs| runs.into_values().collect())
-    }
-
-    /// Rebuild one exact Subagent attempt without first constructing the full
-    /// run history vector.
-    pub fn get_subagent_run_snapshot(
-        &self,
-        run_id: &str,
-        execution_id: &str,
-    ) -> Result<Option<SubagentRunSnapshot>, StoreError> {
-        self.project_subagent_runs(run_id, 1, Some(execution_id))
-            .map(|mut runs| runs.remove(execution_id))
-    }
-
-    fn project_subagent_runs(
-        &self,
-        run_id: &str,
-        limit: usize,
-        exact_execution_id: Option<&str>,
-    ) -> Result<std::collections::BTreeMap<String, SubagentRunSnapshot>, StoreError> {
-        const SCAN_PAGE_SIZE: usize = 256;
-
-        if limit == 0 {
-            return Ok(std::collections::BTreeMap::new());
-        }
-        let mut runs = std::collections::BTreeMap::new();
-        let mut after_sequence = 0_i64;
-        loop {
-            let events = self.query_events_bounded(
-                run_id,
-                RuntimeEventQuery::new(after_sequence, SCAN_PAGE_SIZE),
-            )?;
-            let event_count = events.len();
-            if event_count == 0 {
-                break;
-            }
-            for event in events {
-                after_sequence = event.seq;
-                apply_subagent_projection_event(
-                    &mut runs,
-                    run_id,
-                    limit,
-                    exact_execution_id,
-                    event,
-                );
-            }
-            if event_count < SCAN_PAGE_SIZE {
-                break;
-            }
-        }
-        Ok(runs)
-    }
-
     pub fn list_runs_for_conversation(
         &self,
         conversation_id: &str,
     ) -> Result<Vec<TaskRun>, StoreError> {
         self.file_store()?
             .list_runs()
-            .map_err(|error| StoreError::InvalidPlan(format!("file read: {error}")))
+            .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))
             .map(|runs| {
                 runs.into_iter()
                     .filter(|run| run.conversation_id == conversation_id)
@@ -6066,12 +4338,13 @@ impl TaskRuntimeStore {
     /// primitive owns only TaskRuntime files and process-local projections.
     pub fn remove_conversation(&self, conversation_id: &str) -> Result<(), StoreError> {
         let _operation = self.shadow_operation()?;
-        let runs = super::file_store::FileTaskStore::new((*self.shadow).clone())
-            .list_runs()
-            .map_err(|error| StoreError::InvalidPlan(format!("file read: {error}")))?
-            .into_iter()
-            .filter(|run| run.conversation_id == conversation_id)
-            .collect::<Vec<_>>();
+        let runs =
+            super::file_store::FileTaskStore::from_shadow(std::sync::Arc::clone(&self.shadow))
+                .list_runs()
+                .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))?
+                .into_iter()
+                .filter(|run| run.conversation_id == conversation_id)
+                .collect::<Vec<_>>();
         let active_run_ids = runs
             .iter()
             .filter(|run| self.is_run_active(&run.run_id))
@@ -6105,60 +4378,17 @@ impl TaskRuntimeStore {
                 tokens.remove(run_id);
             }
         }
-        if let Ok(mut tokens) = self.task_cancel_tokens.lock() {
-            tokens.retain(|key, _| {
-                !run_ids
-                    .iter()
-                    .any(|run_id| key.starts_with(&format!("{run_id}::")))
-            });
-        }
-        if let Ok(mut controls) = self.active_subagent_controls.lock() {
-            controls
-                .retain(|_, target| !run_ids.iter().any(|run_id| target.belongs_to_run(run_id)));
-        }
         removal.map_err(Into::into)
     }
 
-    pub(crate) fn active_subagent_boundaries(
+    pub(crate) fn active_tool_boundaries(
         &self,
         run_id: &str,
-    ) -> Result<Vec<ActiveSubagentBoundary>, StoreError> {
-        Ok(self
-            .get_run_state(run_id)?
-            .map(|state| state.event_index.active_subagents)
-            .unwrap_or_default())
-    }
-
-    fn active_tool_boundaries(&self, run_id: &str) -> Result<Vec<ActiveToolBoundary>, StoreError> {
+    ) -> Result<Vec<ActiveToolBoundary>, StoreError> {
         Ok(self
             .get_run_state(run_id)?
             .map(|state| state.event_index.active_tools)
             .unwrap_or_default())
-    }
-
-    #[cfg(test)]
-    fn record_recovery_blocker(
-        &self,
-        run_id: &str,
-        task_id: &str,
-        execution_id: Option<&str>,
-        call_id: Option<&str>,
-        tool_name: Option<&str>,
-        reason: &str,
-    ) -> Result<(), StoreError> {
-        let _operation = self.shadow_operation()?;
-        self.commit_runtime_event(RuntimeJournalEvent::for_append(
-            run_id,
-            Some(task_id),
-            execution_id,
-            RuntimeEventKind::RecoveryBlocked,
-            serde_json::json!({
-                "execution_id": execution_id,
-                "call_id": call_id,
-                "tool_name": tool_name,
-                "reason": reason,
-            }),
-        ))
     }
 
     fn unresolved_physical_owner_intents(
@@ -6240,7 +4470,7 @@ impl TaskRuntimeStore {
         self.with_run_lock(&intent.run_id, || {
             self.require_physical_owner_settled_locked(&intent.run_id)?;
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
-                &intent.run_id, None, intent.execution_id.as_deref(), RuntimeEventKind::RecoveryBlocked,
+                &intent.run_id, intent.execution_id.as_deref(), RuntimeEventKind::RecoveryBlocked,
                 serde_json::json!({ "physical_owner_intent": intent, "reason": "physical owner settlement is not confirmed" }),
             ))
         })
@@ -6266,7 +4496,6 @@ impl TaskRuntimeStore {
             completed.physical_terminal_observed = true;
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
                 &intent.run_id,
-                None,
                 intent.execution_id.as_deref(),
                 RuntimeEventKind::RecoveryBlocked,
                 serde_json::json!({"physical_owner_intent":completed}),
@@ -6301,7 +4530,6 @@ impl TaskRuntimeStore {
         }
         self.commit_runtime_event(RuntimeJournalEvent::for_append(
             &intent.run_id,
-            None,
             intent.execution_id.as_deref(),
             RuntimeEventKind::RecoveryResolved,
             serde_json::json!({ "physical_owner_intent": intent }),
@@ -6347,54 +4575,47 @@ impl TaskRuntimeStore {
         Ok(false)
     }
 
-    /// Recover every run whose process-scoped driver disappeared at restart.
-    ///
-    /// One `RunStatusChanged` event contains the complete recovery generation.
-    /// Failure before that append leaves `Running` as the retry marker. Failure
-    /// after it can only leave derived files stale; the next canonical read
-    /// repairs those files from the event tail without appending a duplicate.
+    /// Close old executions after admitting this database's original producer owner.
+    /// Current-process owners keep their physical lifetime. Committed output and
+    /// unknown external effects stay readable; no old execution is relaunched.
     pub fn recover_incomplete(&self) -> Result<usize, StoreError> {
         let _operation = self.shadow_operation()?;
-        // A crash can also interrupt the acknowledgement after terminal
-        // settlement. Clear only its obsolete admission fence; never rewrite
-        // the already committed product status or count it as recovered work.
-        let zombies = self.list_runs_in(&[
+        let recovered_calls =
+            super::agent_invocation_store::AgentInvocationStore::recover_interrupted_calls(self)
+                .map_err(|error| StoreError::InvalidPlan(error.to_string()))?;
+        tracing::debug!(recovered_calls, "closed calls whose producer process ended");
+        let runs = self.list_runs_in(&[
             TaskRunStatus::Pending,
             TaskRunStatus::Running,
             TaskRunStatus::Paused,
-            TaskRunStatus::Completed,
-            TaskRunStatus::Failed,
-            TaskRunStatus::Cancelled,
         ])?;
         let mut recovered = 0_usize;
-        for run in &zombies {
-            let changed = match run.status {
-                TaskRunStatus::Running => self.recover_interrupted_run(run)?,
-                TaskRunStatus::Paused => self.recover_interrupted_run(run)?,
-                _ => {
-                    self.with_run_lock(&run.run_id, || {
-                        if let Some(events) =
-                            self.interrupted_process_owner_events_locked(&run.run_id)?
-                            && !events.is_empty()
-                        {
-                            self.commit_runtime_events(&run.run_id, events)?;
-                        }
-                        Ok(())
-                    })?;
-                    false
-                }
-            };
-            if changed {
+        for run in &runs {
+            if self.recover_interrupted_run(run)? {
                 recovered = recovered.saturating_add(1);
             }
         }
-        super::subagent_control::reconcile_subagent_guidance_at_boot(self)?;
+        let database = self.sqlite_database().ok_or_else(|| {
+            StoreError::InvalidPlan("Run recovery requires its SQLite owner".into())
+        })?;
+        let terminal_runs = super::business_tables::terminal_runs_with_unsettled_owners(
+            &database,
+            &self.active_workspace_id(),
+        )?;
+        for run_id in terminal_runs {
+            self.with_run_lock(&run_id, || {
+                if let Some(events) = self.interrupted_process_owner_events_locked(&run_id)?
+                    && !events.is_empty()
+                {
+                    self.commit_runtime_events(&run_id, events)?;
+                }
+                Ok(())
+            })?;
+        }
         Ok(recovered)
     }
 
-    /// Retire only the admission fence of a previous process. This is not a
-    /// physical completion receipt: boot recovery below must still classify
-    /// interrupted tools, Subagents and command cells without replaying them.
+    /// Retire an old process admission fence, without fabricating physical EOF.
     fn interrupted_process_owner_events_locked(
         &self,
         run_id: &str,
@@ -6418,16 +4639,14 @@ impl TaskRuntimeStore {
         {
             return Ok(None);
         }
-        // The current process is the only producer while holding this OS
-        // lease and always stamps Some(current_epoch). None is therefore an
-        // old-version journal, never a currently admitted in-process owner.
+        // Only the admitted process stamps this epoch. A missing epoch is a
+        // retired older record, never proof that a current tool has ended.
         let events = intents
             .into_iter()
             .filter(|intent| intent.process_epoch.as_deref() != Some(current_epoch))
             .map(|intent| {
                 RuntimeJournalEvent::for_append(
                     run_id,
-                    None,
                     intent.execution_id.as_deref(),
                     RuntimeEventKind::RecoveryResolved,
                     serde_json::json!({
@@ -6437,376 +4656,75 @@ impl TaskRuntimeStore {
                     }),
                 )
             })
-            .collect::<Vec<_>>();
+            .collect();
         Ok(Some(events))
     }
 
     fn recover_interrupted_run(&self, run: &TaskRun) -> Result<bool, StoreError> {
         self.with_run_lock(&run.run_id, || {
-            // Fence retirement is prepared, never published before the same
-            // atomic batch classifies interrupted effects and task requests.
-            // A live current-process owner remains a per-run disposition.
-            let Some(mut recovery_events) = self.interrupted_process_owner_events_locked(&run.run_id)? else {
-                return Ok(false);
-            };
-            let state = self
-                .get_run_state(&run.run_id)?
+            let state = self.get_run_state(&run.run_id)?
                 .ok_or_else(|| StoreError::RunNotFound(run.run_id.clone()))?;
-            if !matches!(state.run.status, TaskRunStatus::Running | TaskRunStatus::Paused) {
-                let was_boot_recovered = state
-                    .continuation
-                    .as_ref()
-                    .and_then(|continuation| continuation.pause.as_ref())
-                    .is_some_and(|pause| pause.reason == RunPauseReason::BootRecovery);
-                self.shadow.rewrite_plan(&run.run_id)?;
-                return Ok(was_boot_recovered);
-            }
-
-            let active_turn = state
-                .continuation
-                .as_ref()
-                .and_then(|continuation| continuation.active_turn.as_ref())
-                .map(|turn| serde_json::json!({ "turn_id": turn.turn_id }));
-            let retention = echo_agent::utils::retention::ContentRetentionPolicy {
-                max_string_chars: 1_200,
-                ..Default::default()
-            };
-            let orphan_cells = state
-                .background_cells
-                .iter()
-                .filter(|cell| cell.is_active())
-                .map(|cell| {
-                    serde_json::json!({
-                        "cell_id": cell.cell_id,
-                        "name": cell.name,
-                        "call_id": cell.call_id,
-                        "total_output_bytes": cell.total_output_bytes,
-                        "output_truncated": cell.output_truncated,
-                        "output_excerpt": retention.sanitize_text(
-                            "cell process ended with the previous application process"
-                        ),
-                        "artifact_path": cell.artifact_path,
-                        "artifact_sha256": cell.artifact_sha256,
-                    })
-                })
-                .collect::<Vec<_>>();
-            let plan = self.get_plan(&run.run_id)?;
-            let active_subagents = self.active_subagent_boundaries(&run.run_id)?;
-            let active_tools = self.active_tool_boundaries(&run.run_id)?;
-            for task_id in active_tools
-                .iter()
-                .filter(|tool| !tool.replay_safe)
-                .map(|tool| &tool.task_id)
-                .chain(active_subagents.iter().filter(|subagent| !subagent.replay_safe).map(|subagent| &subagent.task_id))
-            {
-                if !plan.as_ref().is_some_and(|plan| plan.tasks.iter().any(|task| &task.id == task_id)) {
-                    return Err(StoreError::RecoveryBlocked {
-                        run_id: run.run_id.clone(),
-                        details: format!("unsafe side effect belongs to task {task_id} outside the committed plan"),
-                    });
-                }
-            }
-            let was_paused = state.run.status == TaskRunStatus::Paused;
-            let has_interrupted_work = state.tasks.iter().any(|task| task.status.is_running())
-                || active_turn.is_some() || !orphan_cells.is_empty()
-                || !active_subagents.is_empty() || !active_tools.is_empty();
-            if was_paused && !has_interrupted_work {
-                if !recovery_events.is_empty() {
-                    self.commit_runtime_events(&run.run_id, recovery_events)?;
-                }
+            if self.is_run_active(&run.run_id) {
                 return Ok(false);
             }
-            let conversational_without_plan = plan.is_none()
-                && state.execution_profile.provenance == TaskRunProvenance::ConversationTurn;
-            let completed_turn_waiting_for_settlement = conversational_without_plan
-                && active_turn.is_none()
-                && orphan_cells.is_empty()
-                && active_subagents.is_empty()
-                && active_tools.is_empty()
-                && state
-                    .continuation
-                    .as_ref()
-                    .and_then(|continuation| continuation.last_turn.as_ref())
-                    .is_some_and(|turn| turn.status == RunTurnStatus::Ended);
-            let recovery_target = if was_paused {
-                TaskRunStatus::Paused
-            } else if completed_turn_waiting_for_settlement {
-                TaskRunStatus::Completed
-            } else if conversational_without_plan {
-                TaskRunStatus::Cancelled
-            } else {
-                TaskRunStatus::Paused
+            let Some(mut events) = self.interrupted_process_owner_events_locked(&run.run_id)? else {
+                return Ok(false);
             };
-            let mut running_task_ids = state
-                .tasks
-                .iter()
-                .filter(|task| task.status.is_running())
-                .map(|task| task.task_id.clone())
-                .collect::<Vec<_>>();
-            for task_id in active_tools.iter().filter(|tool| !tool.replay_safe).map(|tool| &tool.task_id)
-                .chain(active_subagents.iter().filter(|subagent| !subagent.replay_safe).map(|subagent| &subagent.task_id))
-            {
-                if !running_task_ids.contains(task_id) {
-                    running_task_ids.push(task_id.clone());
-                }
+            if self.has_current_process_unsettled_owner(&run.run_id)? {
+                return Ok(false);
             }
-            let mut recovery_graph = self.load_revisioned_task_graph(&run.run_id)?;
-            if let Some(graph) = recovery_graph.as_ref() {
-                echo_agent::tasks::validate_runtime_snapshot_claims(&graph.snapshot)?;
-            }
-            let mut recovered_tasks = Vec::with_capacity(running_task_ids.len());
-            for task_id in running_task_ids {
-                let task = plan
-                    .as_ref()
-                    .and_then(|plan| plan.tasks.iter().find(|task| task.id == task_id));
-                let execution_id = task.and_then(|task| {
-                    task.claim
-                        .as_ref()
-                        .map(|claim| claim.execution_id(&run.run_id, &task.id))
-                });
-                let completed_subagent = match task.and_then(|task| task.claim.as_ref()) {
-                    Some(claim) => self.recoverable_subagent_outcome_for_attempt(
-                        &run.run_id,
-                        &task_id,
-                        &claim.execution_id(&run.run_id, &task_id),
-                        claim.revision,
-                        claim.attempt,
-                    )?,
-                    None => None,
-                };
-                let active_tool = active_tools
-                    .iter()
-                    .find(|boundary| boundary.task_id == task_id && !boundary.replay_safe)
-                    .cloned();
-                let active_subagent = active_subagents
-                    .iter()
-                    .find(|boundary| boundary.task_id == task_id && !boundary.replay_safe)
-                    .cloned();
-                let original_execution = task.map(PlanTask::execution);
-                let accepted_interruption = original_execution.as_ref()
-                    .is_some_and(|execution| execution.interruption_requested.is_some());
-                // Only the framework decides the accepted exact-claim
-                // interruption. Keep the resulting complete execution so
-                // replay cannot orphan or forget that durable request.
-                let settled_execution = if accepted_interruption {
-                    let claim = original_execution.as_ref().and_then(|execution| execution.claim.as_ref())
-                        .ok_or_else(|| StoreError::RecoveryBlocked { run_id: run.run_id.clone(), details: "accepted task interruption has no original claim".to_string() })?;
-                    let graph = recovery_graph.as_mut().ok_or_else(|| StoreError::PlanNotFound(run.run_id.clone()))?;
-                    let resolution = echo_agent::tasks::settle_runtime_resolution(
-                        &mut graph.snapshot, &task_id, claim,
-                        echo_agent::tasks::RuntimeTaskResolutionRequest::Failed { error: "physical driver process interrupted".to_string() },
-                    )?;
-                    if !matches!(resolution, echo_agent::tasks::RuntimeTaskResolution::Interrupted { .. }) {
-                        return Err(StoreError::RecoveryBlocked { run_id: run.run_id.clone(), details: "original task interruption could not be settled".to_string() });
-                    }
-                    Some(graph.snapshot.tasks.iter().find(|task| task.spec.id == task_id)
-                        .map(|task|task.execution.clone()).ok_or_else(|| StoreError::TaskNotFound(task_id.clone()))?)
-                } else { None };
-                let (next_status, summary) = if let Some(execution) = settled_execution.as_ref() {
-                    (execution.status.clone(), "accepted interruption settled after owner process ended")
-                } else if let Some(execution) = original_execution.as_ref().filter(|execution| !execution.status.is_running()) {
-                    (execution.status.clone(), "interrupted side effect requires inspection")
-                } else if completed_subagent.is_some() {
-                    (
-                        echo_agent::tasks::TaskStatus::Pending,
-                        "Subagent completed before interruption; pending review",
-                    )
-                } else if active_tool.is_some() || active_subagent.is_some() {
-                    (
-                        echo_agent::tasks::TaskStatus::Blocked(
-                            "mutating side effect is indeterminate after restart".to_string(),
-                        ),
-                        "mutating side effect is indeterminate after restart",
-                    )
-                } else {
-                    (
-                        echo_agent::tasks::TaskStatus::Pending,
-                        "interrupted; pending resume",
-                    )
-                };
-                let blocker = if active_tool.is_some() || active_subagent.is_some() {
-                    let (boundary_execution_id, call_id, tool_name) =
-                        if let Some(tool) = active_tool {
-                            (tool.execution_id, Some(tool.call_id), Some(tool.tool_name))
-                        } else if let Some(subagent) = active_subagent {
-                            (Some(subagent.execution_id), None, None)
-                        } else {
-                            (execution_id, None, None)
-                        };
-                    Some(serde_json::json!({
-                        "execution_id": boundary_execution_id,
-                        "call_id": call_id,
-                        "tool_name": tool_name,
-                        "reason": "mutating side effect is indeterminate after restart",
-                    }))
-                } else {
-                    None
-                };
-                let execution = settled_execution.or_else(|| original_execution.map(|mut execution| {
-                    execution.status = next_status.clone();
-                    execution.claim = None;
-                    execution
-                }));
-                let (status_name, status_detail) = task_status_wire(&next_status);
-                recovered_tasks.push(serde_json::json!({
-                    "task_id": task_id,
-                    "status": status_name,
-                    "status_detail": status_detail,
-                    "summary": summary,
-                    "blocker": blocker,
-                    "execution": execution,
-                }));
-            }
-            let recovered_subagents = active_subagents
-                .iter()
-                .map(|boundary| {
-                    serde_json::json!({
-                        "task_id": boundary.task_id,
-                        "execution_id": boundary.execution_id,
-                        "status": SubagentStatus::Failed.as_str(),
-                        "terminal_cause": "process_interrupted",
-                    })
-                })
-                .collect::<Vec<_>>();
-            let recovered_tools = active_tools
-                .iter()
-                .map(|boundary| {
-                    serde_json::json!({
-                        "task_id": boundary.task_id,
-                        "execution_id": boundary.execution_id,
-                        "call_id": boundary.call_id,
-                        "tool_name": boundary.tool_name,
-                    })
-                })
-                .collect::<Vec<_>>();
-
-            #[cfg(test)]
-            if self
-                .fail_next_recovery_commit
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
-            {
-                return Err(StoreError::InvalidPlan(
-                    "injected recovery commit failure".to_string(),
-                ));
-            }
-            let recovery_event = RuntimeJournalEvent::for_append(
-                &run.run_id,
-                None,
-                None,
-                RuntimeEventKind::RunStatusChanged,
+            let active = state.continuation.as_ref().and_then(|value| value.active_turn.as_ref());
+            let cells = state.background_cells.iter().filter(|cell| cell.is_active()).map(|cell| {
                 serde_json::json!({
-                    "from": state.run.status.as_str(),
-                    "to": recovery_target.as_str(),
-                    "recovery": {
-                        "kind": "boot_recovery",
-                        "message": if completed_turn_waiting_for_settlement {
-                            "completed conversational turn settlement recovered after process restart"
-                        } else {
-                            "recovered from running (interrupted by process restart)"
-                        },
-                        "active_turn": active_turn,
-                        "preserve_pause": was_paused,
-                        "pause": (recovery_target == TaskRunStatus::Paused).then(|| serde_json::json!({
-                            "reason": RunPauseReason::BootRecovery.as_str(),
-                            "detail": "the application process ended while this run was active",
-                        })),
-                        "cells": orphan_cells,
-                        "tasks": recovered_tasks,
-                        "subagents": recovered_subagents,
-                        "tools": recovered_tools,
-                    },
-                }),
-            );
-            recovery_events.push(recovery_event);
-            if was_paused {
-                // Paused cell consumers already use this terminal event.
-                // Retain it in the SAME batch as owner retirement and unsafe
-                // effect barriers, instead of publishing it piecemeal.
-                for cell in state.background_cells.iter().filter(|cell| cell.is_active()) {
-                    let artifact_interrupted = cell.artifact_status == BackgroundCellArtifactStatus::Writing;
-                    recovery_events.push(RuntimeJournalEvent::for_append(
-                        &run.run_id, None, cell.call_id.as_deref(), RuntimeEventKind::BackgroundCellFinished,
-                        serde_json::json!({
-                            "cell_id": cell.cell_id, "name": retention.sanitize_text(&cell.name),
-                            "phase": BackgroundCellPhase::Failed,
-                            "terminal_cause": BackgroundCellTerminalCause::Interrupted,
-                            "terminal_message": "command cell was interrupted by process restart",
-                            "exit_code": null,
-                            "artifact_status": if artifact_interrupted { BackgroundCellArtifactStatus::Failed } else { cell.artifact_status },
-                            "artifact_message": if artifact_interrupted { Some("artifact finalization was interrupted by process restart") } else { cell.artifact_message.as_deref() },
-                            "total_output_bytes": cell.total_output_bytes,
-                            "output_truncated": cell.output_truncated,
-                            "output_excerpt": cell.output_excerpt.as_deref().map(|text|retention.sanitize_text(text)),
-                            "artifact_path": cell.artifact_path, "artifact_sha256": cell.artifact_sha256,
-                            "call_id": cell.call_id,
-                        }),
+                    "cell_id":cell.cell_id,"name":cell.name,"call_id":cell.call_id,
+                    "total_output_bytes":cell.total_output_bytes,"output_truncated":cell.output_truncated,
+                    "output_excerpt":cell.output_excerpt,"artifact_path":cell.artifact_path,
+                    "artifact_sha256":cell.artifact_sha256,
+                })
+            }).collect::<Vec<_>>();
+            let has_unsettled_activity = active.is_some()
+                || !cells.is_empty()
+                || !self.active_invocations_settled(&run.run_id)?
+                || !state.event_index.active_tools.is_empty()
+                || !events.is_empty()
+                || !state.event_index.recovery_blockers.is_empty();
+            // Preserve an explicit user pause only when no old execution owner
+            // or physical obligation remains. Pending means accepted but never
+            // started; it is retired too, so boot never replays admission.
+            if run.status == TaskRunStatus::Paused && !has_unsettled_activity
+            {
+                return Ok(false);
+            }
+            for tool in &state.event_index.active_tools {
+                if !tool.replay_safe {
+                    events.push(RuntimeJournalEvent::for_append(
+                        &run.run_id, tool.execution_id.as_deref(), RuntimeEventKind::RecoveryBlocked,
+                        serde_json::json!({"execution_id":tool.execution_id,"call_id":tool.call_id,
+                            "tool_name":tool.tool_name,"reason":"process ended before this external tool effect was settled"}),
                     ));
                 }
             }
-            if recovery_target == TaskRunStatus::Cancelled {
-                recovery_events.push(RuntimeJournalEvent::for_append(
-                    &run.run_id,
-                    None,
-                    None,
-                    RuntimeEventKind::RunCancelled,
-                    serde_json::json!({ "reason": "process_interrupted" }),
-                ));
-            }
+            events.push(RuntimeJournalEvent::for_append(
+                &run.run_id, None, RuntimeEventKind::RunStatusChanged,
+                serde_json::json!({"from":run.status.as_str(),"to":TaskRunStatus::Interrupted.as_str(),
+                    "recovery":{"kind":"boot_recovery","active_turn":active,"cells":cells,
+                    "tools":state.event_index.active_tools,"preserve_pause":false}}),
+            ));
             #[cfg(test)]
-            let inject_projection_degradation = self
-                .fail_next_recovery_projection
-                .swap(false, std::sync::atomic::Ordering::SeqCst);
-            #[cfg(not(test))]
-            let inject_projection_degradation = false;
-            let receipt = if inject_projection_degradation {
-                let committed = self
-                    .shadow
-                    .append_event_batch(&run.run_id, recovery_events)?;
-                let sequence = i64::try_from(committed.apply.last_sequence).map_err(|_| {
-                    StoreError::InvalidPlan("TaskRuntime sequence exceeds EKO cursor".to_string())
-                })?;
-                Self::classify_committed_projection(
-                    sequence,
-                    committed.apply.journal,
-                    committed.apply.checkpoint,
-                    committed.history,
-                    ProjectionCommitReceipt::CommittedProjectionDegraded {
-                        seq: sequence,
-                        detail: "injected recovery projection degradation".to_string(),
-                    },
-                )
-            } else {
-                self.commit_runtime_events_with_receipt(&run.run_id, recovery_events)?
-            };
-            self.observe_projection_receipt(&run.run_id, &receipt);
-            tracing::info!(
-                run_id = %run.run_id,
-                from = %run.status.as_str(),
-                to = %recovery_target.as_str(),
-                "recovered interrupted run at boot"
-            );
+            if self.fail_next_recovery_commit.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(StoreError::InvalidPlan("injected recovery commit failure before original SQL transaction".into()));
+            }
+            self.commit_runtime_events(&run.run_id, events)?;
+            #[cfg(test)]
+            if self.fail_next_recovery_projection.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let seq = self.get_run_state(&run.run_id)?.ok_or_else(|| StoreError::RunNotFound(run.run_id.clone()))?.journal_sequence;
+                return Err(StoreError::Shadow(ShadowError::CommittedProjectionDegraded {
+                    seq: i64::try_from(seq).map_err(|error| StoreError::InvalidPlan(error.to_string()))?,
+                    detail:"injected degraded observation after committed recovery".into(),
+                }));
+            }
             Ok(true)
         })
-    }
-
-    pub fn get_plan(&self, run_id: &str) -> Result<Option<TaskPlan>, StoreError> {
-        self.file_store()?
-            .get_plan(run_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("file read: {e}")))
-    }
-
-    /// Return the immutable revision artifact without joining execution state.
-    /// Surface callers combine this with the read-only Todo projection.
-    pub fn get_plan_revision(&self, run_id: &str) -> Result<Option<PlanRevision>, StoreError> {
-        self.file_store()?
-            .get_plan_revision(run_id)
-            .map_err(|error| StoreError::InvalidPlan(format!("file read: {error}")))
-    }
-
-    pub fn list_todos(&self, run_id: &str) -> Result<Vec<TodoItem>, StoreError> {
-        self.file_store()?
-            .list_todos(run_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("file read: {e}")))
     }
 
     pub fn list_events(
@@ -6816,7 +4734,7 @@ impl TaskRuntimeStore {
     ) -> Result<Vec<RuntimeTaskEvent>, StoreError> {
         self.file_store()?
             .list_events(run_id, since_seq)
-            .map_err(|e| StoreError::InvalidPlan(format!("file read: {e}")))
+            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
     }
 
     /// Execute a bounded event query at the journal boundary. Filtering is
@@ -6839,7 +4757,7 @@ impl TaskRuntimeStore {
         loop {
             let events = store
                 .list_events_bounded(run_id, after_sequence, SCAN_PAGE_SIZE)
-                .map_err(|error| StoreError::InvalidPlan(format!("file read: {error}")))?;
+                .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))?;
             let event_count = events.len();
             if event_count == 0 {
                 break;
@@ -6870,19 +4788,7 @@ impl TaskRuntimeStore {
     pub fn get_run_state(&self, run_id: &str) -> Result<Option<RunStateSnapshot>, StoreError> {
         self.file_store()?
             .get_run_state(run_id)
-            .map_err(|error| StoreError::InvalidPlan(format!("file read: {error}")))
-    }
-
-    /// Rebuild one diagnostic projection from the complete journal with an
-    /// empty in-memory checkpoint. The production authority remains unchanged.
-    pub fn diagnose_full_journal_projection(
-        &self,
-        run_id: &str,
-    ) -> Result<Option<RunStateSnapshot>, StoreError> {
-        let _operation = self.shadow_operation()?;
-        self.shadow
-            .diagnostic_full_replay(run_id)
-            .map_err(|error| StoreError::InvalidPlan(format!("journal diagnostic: {error}")))
+            .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))
     }
 
     /// Configure long-horizon execution without introducing a second Goal store.
@@ -6890,7 +4796,7 @@ impl TaskRuntimeStore {
         &self,
         run_id: &str,
         enabled: bool,
-        auto_resume_after_restart: bool,
+        _auto_resume_after_restart: bool,
         token_budget: Option<u64>,
         time_budget_seconds: Option<u64>,
     ) -> Result<RunContinuationState, StoreError> {
@@ -6902,7 +4808,6 @@ impl TaskRuntimeStore {
                 .and_then(|state| state.continuation);
             let unchanged = current.as_ref().is_some_and(|state| {
                 state.enabled == enabled
-                    && state.auto_resume_after_restart == auto_resume_after_restart
                     && state.token_budget == token_budget
                     && state.time_budget_seconds == time_budget_seconds
             });
@@ -6910,11 +4815,9 @@ impl TaskRuntimeStore {
                 self.commit_runtime_event(RuntimeJournalEvent::for_append(
                     run_id,
                     None,
-                    None,
                     RuntimeEventKind::RunContinuationConfigured,
                     serde_json::json!({
                         "enabled": enabled,
-                        "auto_resume_after_restart": auto_resume_after_restart,
                         "token_budget": token_budget,
                         "time_budget_seconds": time_budget_seconds,
                     }),
@@ -7039,7 +4942,6 @@ impl TaskRuntimeStore {
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
                 run_id,
                 None,
-                None,
                 RuntimeEventKind::RunProviderRetryScheduled,
                 serde_json::json!({
                     "error_fingerprint": error_fingerprint,
@@ -7128,11 +5030,9 @@ impl TaskRuntimeStore {
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
                 run_id,
                 None,
-                None,
                 RuntimeEventKind::RunContinuationConfigured,
                 serde_json::json!({
                     "enabled": true,
-                    "auto_resume_after_restart": current.auto_resume_after_restart,
                     "token_budget": token_budget,
                     "time_budget_seconds": time_budget_seconds,
                     "pause_reason": pause_reason.map(RunPauseReason::as_str),
@@ -7176,8 +5076,7 @@ impl TaskRuntimeStore {
             let runtime_active = snapshot
                 .background_cells
                 .iter()
-                .any(BackgroundCellState::is_active)
-                || snapshot.tasks.iter().any(|task| task.status.is_running());
+                .any(BackgroundCellState::is_active);
             if matches!(
                 origin,
                 RunTurnOrigin::Continuation | RunTurnOrigin::Recovery
@@ -7191,7 +5090,6 @@ impl TaskRuntimeStore {
                 if continuation.is_some_and(|state| !state.deferred) {
                     self.commit_runtime_event(RuntimeJournalEvent::for_append(
                         run_id,
-                        None,
                         None,
                         RuntimeEventKind::RunContinuationDeferred,
                         serde_json::json!({
@@ -7367,7 +5265,6 @@ impl TaskRuntimeStore {
             RuntimeJournalEvent::for_append(
                 run_id,
                 None,
-                None,
                 RuntimeEventKind::RunTurnStarted,
                 serde_json::json!({
                     "event_id": format!("{run_id}:{turn_id}:started"),
@@ -7436,7 +5333,6 @@ impl TaskRuntimeStore {
                 self.commit_runtime_event(RuntimeJournalEvent::for_append(
                     run_id,
                     None,
-                    None,
                     RuntimeEventKind::RunTurnUsageAccounted,
                     serde_json::json!({
                         "event_id": event_id,
@@ -7491,14 +5387,9 @@ impl TaskRuntimeStore {
                 return Ok(false);
             };
             let state = self.get_run_state(run_id)?;
-            let assigned = state
-                .as_ref()
-                .is_some_and(|state| state.event_index.assigned_subagents.contains(execution_id));
-            if !assigned {
-                return Err(StoreError::InvalidPlan(format!(
-                    "usage event targets unknown Subagent execution {execution_id} in {run_id}"
-                )));
-            }
+            let database=self.sqlite_database().ok_or_else(||StoreError::InvalidPlan("ordinary invocation usage lost original SQL owner".into()))?;
+            let assigned=database.read_blocking(None,|connection|connection.query_row("SELECT EXISTS(SELECT 1 FROM echo_agent_task_record c JOIN echo_agent_task_run r ON r.run_id=c.run_id WHERE r.workspace_id=?1 AND c.record_kind='agent_invocation' AND c.record_id=?2)",echo_agent::sqlite::rusqlite::params![self.active_workspace_id(),execution_id],|row|row.get::<_,bool>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+            if !assigned{return Err(StoreError::InvalidPlan("usage source has no original ordinary invocation".into()));}
             let event_id =
                 format!("{run_id}:subagent:{execution_id}:usage:{source_event_id}");
             let already_recorded = state
@@ -7533,7 +5424,6 @@ impl TaskRuntimeStore {
             if !already_recorded {
                 self.commit_runtime_event(RuntimeJournalEvent::for_append(
                     run_id,
-                    None,
                     Some(execution_id),
                     RuntimeEventKind::RunTurnUsageAccounted,
                     serde_json::json!({
@@ -7548,9 +5438,9 @@ impl TaskRuntimeStore {
                         "elapsed_seconds": elapsed_seconds,
                         "pause_reason": pause_reason.map(RunPauseReason::as_str),
                         "pause_detail": pause_reason.map(|reason| match reason {
-                            RunPauseReason::TokenBudget => "a PlanTask Subagent reached the configured token budget",
-                            RunPauseReason::TimeBudget => "a PlanTask Subagent reached the configured time budget",
-                            _ => "a PlanTask Subagent reached a configured budget",
+                            RunPauseReason::TokenBudget => "an ordinary Agent invocation reached the configured token budget",
+                            RunPauseReason::TimeBudget => "an ordinary Agent invocation reached the configured time budget",
+                            _ => "an ordinary Agent invocation reached a configured budget",
                         }),
                     }),
                 ))?;
@@ -7602,7 +5492,6 @@ impl TaskRuntimeStore {
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
                 run_id,
                 None,
-                None,
                 RuntimeEventKind::RunTurnCompacted,
                 serde_json::json!({
                     "event_id": event_id,
@@ -7628,97 +5517,100 @@ impl TaskRuntimeStore {
         completion: RunTurnCompletion<'_>,
         agent_failure: Option<&echo_agent::error::AgentFailure>,
     ) -> Result<RunContinuationState, StoreError> {
+        self.finish_run_turn_with_result(run_id, completion, agent_failure, None)
+    }
+
+    pub(crate) fn finish_run_turn_with_result(
+        &self,
+        run_id: &str,
+        completion: RunTurnCompletion<'_>,
+        agent_failure: Option<&echo_agent::error::AgentFailure>,
+        final_answer: Option<Option<&str>>,
+    ) -> Result<RunContinuationState, StoreError> {
         self.with_run_lock(run_id, || {
-            self.get_run(run_id)?
-                .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-            // Audit allowlist: the completion progress fingerprint summarizes
-            // task/result history beyond the operational RunStateSnapshot.
-            let events = self.list_events(run_id, 0)?;
-            let already_recorded = self.get_run_state(run_id)?.is_some_and(|state| {
-                state
-                    .event_index
-                    .finished_turns
-                    .contains(completion.turn_id)
-            });
-            if already_recorded {
-                return self
-                    .get_run_state(run_id)?
-                    .and_then(|snapshot| snapshot.continuation)
-                    .ok_or_else(|| {
-                        StoreError::InvalidPlan(format!(
-                            "continuation projection missing after finishing {}",
-                            completion.turn_id
-                        ))
-                    });
+            let state=self.get_run_state(run_id)?.ok_or_else(||StoreError::RunNotFound(run_id.to_string()))?;
+            let continuation=state.continuation.clone().ok_or_else(||StoreError::InvalidPlan("RunTurn has no current continuation".into()))?;
+            if state.event_index.finished_turns.contains(completion.turn_id) {
+                if let Some(answer)=final_answer
+                    && let Some(original)=self.direct_result_for_turn(run_id,completion.turn_id)? {
+                        let event=self.shadow.current_direct_result(run_id,completion.turn_id)?.ok_or_else(||StoreError::InvalidPlan("original direct terminal is missing".into()))?;
+                        if event.payload.get("elapsed_seconds").and_then(serde_json::Value::as_u64)!=Some(completion.elapsed_seconds)
+                            || event.payload.get("error_fingerprint").and_then(serde_json::Value::as_str)!=completion.error_fingerprint
+                            || event.payload.get("agent_failure")!=Some(&serde_json::to_value(agent_failure)?) {
+                            return Err(StoreError::InvalidPlan("RunTurn terminal conflicts with its original outcome receipt".into()));
+                        }
+                        if original.status!=completion.status || original.final_message_id.as_deref()!=completion.final_message_id
+                            || original.final_answer.as_deref()!=answer {
+                            return Err(StoreError::InvalidPlan("RunTurn terminal conflicts with its original current result".into()));
+                        }
+                    }
+                return Ok(continuation);
             }
-            let active_turn_id = self
-                .get_run_state(run_id)?
-                .and_then(|snapshot| snapshot.continuation)
-                .and_then(|state| state.active_turn)
-                .map(|turn| turn.turn_id);
-            if active_turn_id.as_deref() != Some(completion.turn_id) {
-                return Err(StoreError::InvalidPlan(format!(
-                    "finish targets inactive RunTurn {} in {run_id}",
-                    completion.turn_id
-                )));
+            if continuation.active_turn.as_ref().map(|turn|turn.turn_id.as_str())!=Some(completion.turn_id) {
+                return Err(StoreError::InvalidPlan(format!("finish targets inactive RunTurn {} in {run_id}",completion.turn_id)));
+            }
+            let direct=final_answer.is_some();
+            let mut payload=serde_json::json!({
+                "event_id":format!("{run_id}:{}:finished",completion.turn_id),
+                "turn_id":completion.turn_id,"status":completion.status.as_str(),
+                "elapsed_seconds":completion.elapsed_seconds,"final_message_id":completion.final_message_id,
+                "error_fingerprint":completion.error_fingerprint,"agent_failure":agent_failure,
+            });
+            if let Some(answer)=final_answer.filter(|_|direct) {
+                let native=match answer.filter(|_|completion.status==RunTurnStatus::Ended) {
+                    Some(answer)=>self.shadow.current_native_final(run_id,completion.turn_id,completion.final_message_id,answer)?,
+                    None=>None,
+                };
+                let source=if let Some(native)=native.filter(|_|completion.status==RunTurnStatus::Ended && answer.is_some()) {
+                    let envelope=super::terminal_records::native_envelope(&native)?;
+                    match envelope.payload {
+                        echo_agent::agent::AgentEvent::FinalAnswer(ref text)
+                            if Some(text.as_str())==answer
+                                && envelope.message_id.as_ref().map(|id|id.as_str())==completion.final_message_id =>
+                            super::terminal_records::DirectResultSource::Native {event_id:envelope.event_id.to_string()},
+                        _=>return Err(StoreError::InvalidPlan("RunTurn receipt disagrees with its original native final answer".into())),
+                    }
+                } else {
+                    super::terminal_records::DirectResultSource::Receipt {final_answer:answer.map(str::to_string)}
+                };
+                payload["direct_result"]=serde_json::to_value(source)?;
             }
             {
-                let progress_fingerprint = run_progress_fingerprint(&events);
-                let made_progress = run_turn_made_progress(&events, completion.turn_id);
-                let blocker_fingerprint = (!made_progress).then(|| {
-                    blocker_fingerprint(completion.error_fingerprint, &progress_fingerprint)
-                });
-                let mut terminal_events = vec![RuntimeJournalEvent::for_append(
-                    run_id,
-                    None,
-                    None,
-                    RuntimeEventKind::RunTurnFinished,
-                    serde_json::json!({
-                        "event_id": format!("{run_id}:{}:finished", completion.turn_id),
-                        "turn_id": completion.turn_id,
-                        "status": completion.status.as_str(),
-                        "elapsed_seconds": completion.elapsed_seconds,
-                        "final_message_id": completion.final_message_id,
-                        "error_fingerprint": completion.error_fingerprint,
-                        "progress_fingerprint": progress_fingerprint,
-                        "made_progress": made_progress,
-                        "blocker_fingerprint": blocker_fingerprint,
-                        "agent_failure": agent_failure,
-                    }),
-                )];
-                let run = self
-                    .get_run(run_id)?
-                    .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-                if completion.status == RunTurnStatus::Ended && run.status == TaskRunStatus::Running
-                {
-                    let report = self.completion_gate_report(run_id)?;
-                    if report.ready {
-                        terminal_events.push(RuntimeJournalEvent::for_append(
-                            run_id,
-                            None,
-                            None,
-                            RuntimeEventKind::RunStatusChanged,
-                            serde_json::json!({
-                                "from": TaskRunStatus::Running.as_str(),
-                                "to": TaskRunStatus::Completed.as_str(),
-                                "plan_revision": report.plan_revision,
-                                "goal_revision": report.goal_revision,
-                                "requirement_count": report.requirements.len(),
-                                "completed_with_run_turn": completion.turn_id,
-                            }),
-                        ));
-                    }
-                }
-                self.commit_runtime_events(run_id, terminal_events)?;
+                // The original progress policy reads its finite current index;
+                // trimming display history cannot change continuation decisions.
+                let (fingerprint,made_progress)=match self.shadow.current_progress(run_id)? {
+                    Some(progress)=>progress,
+                    None=>return Err(StoreError::InvalidPlan("current RunTurn progress authority is unavailable".into()))
+                };
+                payload["progress_fingerprint"]=serde_json::json!(fingerprint);
+                payload["made_progress"]=serde_json::json!(made_progress);
+                payload["blocker_fingerprint"]=serde_json::json!((!made_progress).then(||blocker_fingerprint(completion.error_fingerprint,&fingerprint)));
             }
-            self.get_run_state(run_id)?
-                .and_then(|snapshot| snapshot.continuation)
-                .ok_or_else(|| {
-                    StoreError::InvalidPlan(format!(
-                        "continuation projection missing after finishing {}",
-                        completion.turn_id
-                    ))
-                })
+            let mut events=vec![RuntimeJournalEvent::for_append(run_id,None,RuntimeEventKind::RunTurnFinished,payload)];
+            if state.run.status==TaskRunStatus::Running {
+                let open=!continuation.enabled || self.is_run_driver_admission_open();
+                let ready=if direct {
+                    (state.execution_profile.is_conversation_turn() || final_answer.flatten().is_some_and(|answer|!answer.trim().is_empty())) && open && self.active_invocations_settled(run_id)?
+                        && self.active_tool_boundaries(run_id)?.is_empty()
+                        && !self.list_background_cells(run_id)?.iter().any(BackgroundCellState::is_active)
+                        && self.list_recovery_blockers(run_id)?.is_empty()
+                } else { false };
+                let status=match completion.status {
+                    RunTurnStatus::Ended if ready=>Some(TaskRunStatus::Completed),
+                    RunTurnStatus::Cancelled if direct && open=>Some(TaskRunStatus::Cancelled),
+                    RunTurnStatus::Failed if direct && open && agent_failure.is_some_and(|failure|!failure.retryable && !super::compact_context::is_required_context_unavailable(failure))=>Some(TaskRunStatus::Failed),
+                    _=>None,
+                };
+                if let Some(status)=status {
+                    events.push(RuntimeJournalEvent::for_append(run_id,None,RuntimeEventKind::RunStatusChanged,serde_json::json!({
+                        "from":state.run.status.as_str(),"to":status.as_str(),"completed_with_run_turn":completion.turn_id,
+                        "settlement":"direct_result",
+                    })));
+                }
+            }
+            self.commit_runtime_events(run_id,events)?;
+            self.get_run_state(run_id)?.and_then(|state|state.continuation)
+                .ok_or_else(||StoreError::InvalidPlan("RunTurn current terminal projection is missing".into()))
         })
     }
 
@@ -7739,7 +5631,6 @@ impl TaskRuntimeStore {
             }
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
                 run_id,
-                None,
                 None,
                 if deferred {
                     RuntimeEventKind::RunContinuationDeferred
@@ -7766,8 +5657,7 @@ impl TaskRuntimeStore {
             let runtime_active = snapshot
                 .background_cells
                 .iter()
-                .any(BackgroundCellState::is_active)
-                || snapshot.tasks.iter().any(|task| task.status.is_running());
+                .any(BackgroundCellState::is_active);
             let resumable = snapshot.run.status == TaskRunStatus::Running
                 && !runtime_active
                 && snapshot
@@ -7778,7 +5668,6 @@ impl TaskRuntimeStore {
             }
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
                 run_id,
-                None,
                 None,
                 RuntimeEventKind::RunContinuationResumed,
                 serde_json::json!({ "deferred": false, "reason": "runtime_quiet" }),
@@ -7800,8 +5689,7 @@ impl TaskRuntimeStore {
             let runtime_active = snapshot
                 .background_cells
                 .iter()
-                .any(BackgroundCellState::is_active)
-                || snapshot.tasks.iter().any(|task| task.status.is_running());
+                .any(BackgroundCellState::is_active);
             if !runtime_active || snapshot.run.status != TaskRunStatus::Running {
                 return Ok(false);
             }
@@ -7812,7 +5700,6 @@ impl TaskRuntimeStore {
             if !continuation.deferred {
                 self.commit_runtime_event(RuntimeJournalEvent::for_append(
                     run_id,
-                    None,
                     None,
                     RuntimeEventKind::RunContinuationDeferred,
                     serde_json::json!({
@@ -7847,7 +5734,6 @@ impl TaskRuntimeStore {
                 self.commit_runtime_event(RuntimeJournalEvent::for_append(
                     run_id,
                     None,
-                    None,
                     RuntimeEventKind::RunContinuationDeferred,
                     serde_json::json!({
                         "deferred": true,
@@ -7870,7 +5756,6 @@ impl TaskRuntimeStore {
                 .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
                 run_id,
-                None,
                 None,
                 RuntimeEventKind::RunPauseReasonChanged,
                 serde_json::json!({
@@ -7958,7 +5843,6 @@ impl TaskRuntimeStore {
             } else {
                 append_receipt = Some(self.shadow.append_event_line_with_receipt(
                     run_id,
-                    None,
                     call_id,
                     RuntimeEventKind::BackgroundCellStarted,
                     payload,
@@ -7981,13 +5865,12 @@ impl TaskRuntimeStore {
             } else {
                 self.refresh_committed_projection(run_id, committed_seq)
             };
-            let Some((_, apply, history)) = append_receipt else {
-                let (journal, history) = self.shadow.settle_event_state(run_id)?;
+            let Some((_, apply, _)) = append_receipt else {
+                let (journal, _) = self.shadow.settle_event_state(run_id)?;
                 return Ok(Self::classify_committed_projection(
                     committed_seq,
                     journal,
                     CheckpointApplyStatus::NotDue,
-                    history,
                     projection,
                 ));
             };
@@ -7995,7 +5878,6 @@ impl TaskRuntimeStore {
                 committed_seq,
                 apply.journal,
                 apply.checkpoint,
-                history,
                 projection,
             ))
         })
@@ -8134,7 +6016,6 @@ impl TaskRuntimeStore {
         } else {
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
                 run_id,
-                None,
                 call_id,
                 RuntimeEventKind::BackgroundCellFinished,
                 payload,
@@ -8146,41 +6027,20 @@ impl TaskRuntimeStore {
     pub fn list_artifacts(&self, run_id: &str) -> Result<Vec<Artifact>, StoreError> {
         self.file_store()?
             .list_artifacts(run_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("file read: {e}")))
-    }
-
-    pub fn list_reviews(
-        &self,
-        run_id: &str,
-        task_id: &str,
-    ) -> Result<Vec<ReviewResult>, StoreError> {
-        self.file_store()?
-            .list_reviews(run_id, task_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("file read: {e}")))
-    }
-
-    pub fn get_summary(
-        &self,
-        run_id: &str,
-        task_id: &str,
-    ) -> Result<Option<TaskExecutionSummary>, StoreError> {
-        self.file_store()?
-            .get_summary(run_id, task_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("file read: {e}")))
+            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
     }
 
     /// Append a free-form `Note` event for diagnostics / trace breadcrumbs.
     pub fn note(
         &self,
         run_id: &str,
-        task_id: Option<&str>,
+        execution_id: Option<&str>,
         message: &str,
     ) -> Result<(), StoreError> {
         let _operation = self.shadow_operation()?;
         self.commit_runtime_event(RuntimeJournalEvent::for_append(
             run_id,
-            task_id,
-            None,
+            execution_id,
             RuntimeEventKind::Note,
             serde_json::json!({ "message": message }),
         ))
@@ -8188,62 +6048,337 @@ impl TaskRuntimeStore {
 
     /// Store a lossless Agent observation in the existing run journal. The
     /// payload never mutates task/run/attempt terminal state.
-    pub(crate) fn record_native_agent_event(
+    pub(crate) fn record_native_agent_event_for(
         &self,
         run_id: &str,
-        task_id: Option<&str>,
-        execution_id: Option<&str>,
+        source: &NativeAgentSource,
         payload: serde_json::Value,
     ) -> Result<(), StoreError> {
-        self.with_run_lock(run_id, || {
-            if self.get_run(run_id)?.is_none() {
-                return Err(StoreError::RunNotFound(run_id.to_string()));
-            }
-            let id = payload
-                .pointer("/agent_envelope/event_id")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    StoreError::InvalidPlan("native envelope requires its original event id".into())
-                })?;
-            // Reuse the original journal under the original run mutation lock.
-            // Bounded pages avoid materializing the whole history; no second index/store.
-            let mut after = 0;
-            loop {
-                let mut query = RuntimeEventQuery::new(after, 256)
-                    .with_event_types(vec![RuntimeEventKind::Note]);
-                if let Some(execution) = execution_id {
-                    query = query.for_execution(execution);
-                }
-                let page = self.query_events_bounded(run_id, query)?;
-                let count = page.len();
-                for existing in page {
-                    after = after.max(existing.seq);
-                    if existing
-                        .payload
-                        .pointer("/agent_envelope/event_id")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(id)
-                    {
-                        if existing.payload == payload {
-                            return Ok(());
-                        }
-                        return Err(StoreError::InvalidPlan(
-                            "native event identity conflicts with its committed original envelope"
-                                .into(),
-                        ));
-                    }
-                }
-                if count < 256 {
-                    break;
-                }
-            }
-            self.commit_runtime_event(RuntimeJournalEvent::for_append(
+        let raw = payload
+            .get("agent_envelope")
+            .cloned()
+            .ok_or_else(|| StoreError::InvalidPlan("native source envelope missing".into()))?;
+        let envelope: echo_agent::agent::EventEnvelope = serde_json::from_value(raw)?;
+        self.record_native_agent_batch_for(
+            run_id,
+            source,
+            vec![RuntimeJournalEvent::new(
                 run_id,
-                task_id,
-                execution_id,
+                envelope.execution_id.as_ref().map(ToString::to_string),
                 RuntimeEventKind::Note,
                 payload,
-            ))
+                envelope.timestamp,
+            )],
+        )
+    }
+
+    pub(crate) fn bind_native_primary_source(
+        self: &Arc<Self>,
+        run_id: &str,
+        identity: &echo_agent::agent::EventIdentity,
+    ) -> Result<NativeAgentSource, StoreError> {
+        identity
+            .validate()
+            .map_err(|error| StoreError::InvalidPlan(error.to_string()))?;
+        let state = self
+            .get_run_state(run_id)?
+            .ok_or_else(|| StoreError::RunNotFound(run_id.into()))?;
+        let turn = state
+            .continuation
+            .as_ref()
+            .and_then(|state| state.active_turn.as_ref())
+            .ok_or_else(|| {
+                StoreError::InvalidPlan(
+                    "native primary source must bind after its real RunTurn claim".into(),
+                )
+            })?;
+        if state.run.status != TaskRunStatus::Running
+            || turn.status != RunTurnStatus::Running
+            || turn.turn_id != identity.turn_id.as_str()
+            || identity.run_id.as_ref().map(|id| id.as_str()) != Some(run_id)
+            || identity.conversation_id.as_ref().map(|id| id.as_str())
+                != Some(state.run.conversation_id.as_str())
+        {
+            return Err(StoreError::InvalidPlan(
+                "native primary binding differs from the admitted original RunTurn/scope".into(),
+            ));
+        }
+        let database = self.sqlite_database().ok_or_else(|| {
+            StoreError::InvalidPlan("native primary original SQL owner is absent".into())
+        })?;
+        let owner = super::work_arrangement::RunRecordOwner::bind(
+            self.clone(),
+            run_id,
+            database.product_data_generation(),
+        )
+        .map_err(|error| StoreError::InvalidPlan(error.to_string()))?;
+        let value = NativePrimaryBinding {
+            id: native_primary_binding_id(identity.turn_id.as_str()),
+            turn_id: identity.turn_id.to_string(),
+            conversation_id: state.run.conversation_id,
+            message_id: identity.message_id.as_ref().map(ToString::to_string),
+            execution_id: identity.execution_id.as_ref().map(ToString::to_string),
+            process_epoch: self.owner_process_epoch()?.into(),
+        };
+        owner.write(|connection|{
+            let head:Vec<u8>=connection.query_row("SELECT position FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='authority' AND record_id='current'",[run_id],|row|row.get(0))?;
+            anyhow::ensure!(echo_agent::sqlite::decode_sequence(&head)?==state.journal_sequence,"native primary admission changed before original source capture");
+
+            if let Some(original)=super::work_arrangement::read_record::<NativePrimaryBinding>(connection,&owner.identity,"native_primary_source",&value.id)?{anyhow::ensure!(original.value==value,"native primary original coordinates cannot be rebound");return Ok(());}
+            super::work_arrangement::save_record(connection,&owner.identity,"native_primary_source",value.clone(),0)?;Ok(())
+        }).map_err(|error|StoreError::InvalidPlan(error.to_string()))?;
+        Ok(NativeAgentSource::Primary {
+            turn_id: value.turn_id,
+            driver_execution_id: value.execution_id,
+        })
+    }
+
+    /// The original connection is already in the ToolRepo admission TX.
+    /// No synthetic event envelope is needed to prove a real primary producer.
+    pub(crate) fn validate_primary_tool_effect_in_connection(
+        &self,
+        connection: &echo_agent::sqlite::rusqlite::Connection,
+        owner: &super::work_arrangement::WorkRecordIdentity,
+        identity: &echo_agent::agent::EventIdentity,
+        producer_epoch: &str,
+    ) -> Result<(), StoreError> {
+        let state = super::business_tables::load_run_state_in_connection(
+            connection,
+            &owner.scope_id,
+            &owner.owner_run_id,
+        )?
+        .ok_or_else(|| StoreError::RunNotFound(owner.owner_run_id.clone()))?;
+        let active = state
+            .continuation
+            .as_ref()
+            .and_then(|continuation| continuation.active_turn.as_ref())
+            .ok_or_else(|| {
+                StoreError::InvalidPlan("primary tool has no active original RunTurn".into())
+            })?;
+        if state.run.status != TaskRunStatus::Running
+            || active.status != RunTurnStatus::Running
+            || active.turn_id != identity.turn_id.as_str()
+            || identity.run_id.as_ref().map(|id| id.as_str()) != Some(owner.owner_run_id.as_str())
+        {
+            return Err(StoreError::InvalidPlan(
+                "primary tool is outside its original active RunTurn".into(),
+            ));
+        }
+        let binding = super::work_arrangement::read_record::<NativePrimaryBinding>(
+            connection,
+            owner,
+            "native_primary_source",
+            &native_primary_binding_id(identity.turn_id.as_str()),
+        )
+        .map_err(|error| StoreError::InvalidPlan(error.to_string()))?
+        .ok_or_else(|| {
+            StoreError::InvalidPlan("primary tool lost its original admitted source binding".into())
+        })?
+        .value;
+        if binding.process_epoch != producer_epoch
+            || binding.turn_id != identity.turn_id.as_str()
+            || binding.conversation_id != owner.owner_conversation_id
+            || identity.conversation_id.as_ref().map(|id| id.as_str())
+                != Some(binding.conversation_id.as_str())
+            || identity.execution_id.as_ref().map(|id| id.as_str())
+                != binding.execution_id.as_deref()
+            || identity.message_id.as_ref().map(|id| id.as_str()) != binding.message_id.as_deref()
+        {
+            return Err(StoreError::InvalidPlan(
+                "primary tool changed its original producer coordinates".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_native_agent_source(
+        &self,
+        run_id: &str,
+        source: &NativeAgentSource,
+        envelope: &echo_agent::agent::EventEnvelope,
+        observed_agent: Option<&str>,
+        require_active: bool,
+    ) -> Result<(), StoreError> {
+        let state = self
+            .get_run_state(run_id)?
+            .ok_or_else(|| StoreError::RunNotFound(run_id.into()))?;
+        if envelope.run_id.as_ref().map(|id| id.as_str()) != Some(run_id)
+            || state.run.workspace_id != self.active_workspace_id()
+        {
+            return Err(StoreError::InvalidPlan(
+                "native producer original runtime scope differs".into(),
+            ));
+        }
+        match source {
+            NativeAgentSource::Invocation {
+                session_id,
+                execution_id,
+            } => {
+                let call = super::agent_invocation_store::AgentInvocationStore::read_execution(
+                    self,
+                    execution_id,
+                )
+                .map_err(|error| StoreError::InvalidPlan(error.to_string()))?
+                .ok_or_else(|| {
+                    StoreError::InvalidPlan(
+                        "native child current invocation authority is absent".into(),
+                    )
+                })?;
+                let call = call.invocation;
+                if observed_agent.is_some_and(|agent| agent != call.agent_role)
+                    || call.session_id != *session_id
+                    || call.execution_id != *execution_id
+                    || call.parent_run_id != run_id
+                    || (require_active
+                        && call.status
+                            != super::agent_invocation_store::AgentInvocationStatus::Running)
+                    || call.producer_epoch != self.owner_process_epoch()?
+                    || (require_active && (call.outcome.is_some() || call.result.is_some()))
+                    || envelope.execution_id.as_ref().map(|id| id.as_str())
+                        != Some(execution_id.as_str())
+                    || envelope.conversation_id.as_ref().map(|id| id.as_str())
+                        != Some(call.conversation_id.as_str())
+                    || envelope.turn_id.as_str() != call.turn_id
+                {
+                    return Err(StoreError::InvalidPlan("native child event contradicts admitted original invocation/session/source".into()));
+                }
+            }
+            NativeAgentSource::Primary {
+                turn_id,
+                driver_execution_id,
+            } => {
+                let database = self.sqlite_database().ok_or_else(|| {
+                    StoreError::InvalidPlan("native primary SQL owner absent".into())
+                })?;
+                let owner = super::work_arrangement::WorkRecordIdentity {
+                    database_id: database.database_id().into(),
+                    product_data_generation: database.product_data_generation().into(),
+                    scope_id: state.run.workspace_id.clone(),
+                    scope_generation: database.product_data_generation().into(),
+                    owner_run_id: run_id.into(),
+                    owner_conversation_id: state.run.conversation_id.clone(),
+                };
+                let binding = database
+                    .read_blocking(None, |connection| {
+                        super::work_arrangement::read_record::<NativePrimaryBinding>(
+                            connection,
+                            &owner,
+                            "native_primary_source",
+                            &native_primary_binding_id(turn_id),
+                        )
+                        .map_err(super::work_arrangement::react_error)
+                    })?
+                    .ok_or_else(|| {
+                        StoreError::InvalidPlan(
+                            "native primary original admitted source binding is absent".into(),
+                        )
+                    })?
+                    .value;
+                if binding.process_epoch != self.owner_process_epoch()?
+                    || binding.turn_id != *turn_id
+                    || binding.execution_id != *driver_execution_id
+                    || envelope.execution_id.as_ref().map(|id| id.as_str())
+                        != binding.execution_id.as_deref()
+                    || envelope.turn_id.as_str() != binding.turn_id
+                    || envelope.conversation_id.as_ref().map(|id| id.as_str())
+                        != Some(binding.conversation_id.as_str())
+                    || envelope.message_id.as_ref().map(|id| id.as_str())
+                        != binding.message_id.as_deref()
+                {
+                    return Err(StoreError::InvalidPlan(
+                        "native primary frame contradicts its original bound owner coordinates"
+                            .into(),
+                    ));
+                }
+                if require_active
+                    && state
+                        .continuation
+                        .as_ref()
+                        .and_then(|state| state.active_turn.as_ref())
+                        .is_none_or(|turn| {
+                            turn.turn_id != *turn_id || turn.status != RunTurnStatus::Running
+                        })
+                {
+                    return Err(StoreError::InvalidPlan(
+                        "fresh native primary source no longer owns its admitted RunTurn".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_native_agent_batch_for(
+        &self,
+        run_id: &str,
+        source: &NativeAgentSource,
+        events: Vec<RuntimeJournalEvent>,
+    ) -> Result<(), StoreError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.with_run_lock(run_id, || {
+            self.get_run(run_id)?
+                .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
+            let mut fresh = Vec::new();
+            let mut identities = std::collections::BTreeMap::new();
+            for event in events {
+                let projected = event.project(1).map_err(|_| {
+                    StoreError::InvalidPlan("native fact projection overflow".into())
+                })?;
+                let envelope = super::terminal_records::native_envelope(&projected)?;
+                self.validate_native_agent_source(
+                    run_id,
+                    source,
+                    &envelope,
+                    projected
+                        .payload
+                        .get("agent")
+                        .and_then(serde_json::Value::as_str),
+                    false,
+                )?;
+                if projected.run_id != run_id || projected.timestamp != envelope.timestamp {
+                    return Err(StoreError::InvalidPlan(
+                        "native fact changed its original run/timestamp".into(),
+                    ));
+                }
+                let id = envelope.event_id.to_string();
+                let canonical = serde_json::to_value(&event)?;
+                if let Some(previous) = identities.insert(id.clone(), canonical.clone()) {
+                    if previous != canonical {
+                        return Err(StoreError::InvalidPlan(
+                            "native event identity conflicts inside its original batch".into(),
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(original) = self.shadow.current_native_fact(run_id, &id)? {
+                    if original.payload == projected.payload
+                        && original.step_id == projected.step_id
+                    {
+                        continue;
+                    }
+                    return Err(StoreError::InvalidPlan(
+                        "native event identity conflicts with its committed original envelope"
+                            .into(),
+                    ));
+                }
+                self.validate_native_agent_source(
+                    run_id,
+                    source,
+                    &envelope,
+                    projected
+                        .payload
+                        .get("agent")
+                        .and_then(serde_json::Value::as_str),
+                    true,
+                )?;
+                fresh.push(event);
+            }
+            if fresh.is_empty() {
+                return Ok(());
+            }
+            self.commit_runtime_events(run_id, fresh)
         })
     }
 
@@ -8260,7 +6395,6 @@ impl TaskRuntimeStore {
         let _operation = self.shadow_operation()?;
         self.commit_runtime_event(RuntimeJournalEvent::for_append(
             run_id,
-            None,
             None,
             RuntimeEventKind::Note,
             serde_json::json!({
@@ -8282,7 +6416,6 @@ impl TaskRuntimeStore {
         self.commit_runtime_event(RuntimeJournalEvent::for_append(
             run_id,
             None,
-            None,
             RuntimeEventKind::Note,
             serde_json::json!({
                 "kind": "execution_path",
@@ -8291,103 +6424,12 @@ impl TaskRuntimeStore {
         ))
     }
 
-    /// Persist the boundary immediately before a task Subagent starts model/tool
-    /// execution. A matching [`record_subagent_released`](Self::record_subagent_released)
-    /// makes the Subagent outcome recoverable without dispatching it again.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_subagent_assigned(
-        &self,
-        run_id: &str,
-        task_id: &str,
-        execution_id: &str,
-        agent_name: &str,
-        task_subject: &str,
-        plan_revision: u64,
-        attempt: u32,
-        replay_safe: bool,
-        dispatch_hook: bool,
-    ) -> Result<(), StoreError> {
-        let _operation = self.shadow_operation()?;
-        self.commit_runtime_event(RuntimeJournalEvent::for_append(
-            run_id,
-            Some(task_id),
-            Some(execution_id),
-            RuntimeEventKind::SubagentAssigned,
-            serde_json::json!({
-                "execution_id": execution_id,
-                "agent_name": agent_name,
-                "title": task_subject,
-                "plan_revision": plan_revision,
-                "attempt": attempt,
-                "replay_safe": replay_safe,
-                "dispatch_hook": dispatch_hook,
-            }),
-        ))
-    }
-
-    /// Persist a Subagent terminal fact with the structured outcome needed for resume.
-    pub(crate) fn record_subagent_released(
-        &self,
-        record: SubagentReleaseRecord<'_>,
-    ) -> Result<(), StoreError> {
-        let _operation = self.shadow_operation()?;
-        let SubagentReleaseRecord {
-            run_id,
-            task_id,
-            execution_id,
-            agent_name,
-            task_subject,
-            plan_revision,
-            attempt,
-            status,
-            outcome,
-            full_output,
-            usage,
-            dispatch_hook,
-        } = record;
-        self.with_run_lock(run_id, || {
-            let summary = outcome.map(|value| bounded_event_text(&value.summary, 2_000));
-            let mut events = vec![RuntimeJournalEvent::for_append(
-                run_id,
-                Some(task_id),
-                Some(execution_id),
-                RuntimeEventKind::SubagentReleased,
-                serde_json::json!({
-                    "execution_id": execution_id,
-                    "agent_name": agent_name,
-                    "title": task_subject,
-                    "plan_revision": plan_revision,
-                    "attempt": attempt,
-                    "status": status,
-                    "summary": summary,
-                    "outcome": outcome,
-                    "full_output": full_output,
-                    "usage": usage,
-                    "dispatch_hook": dispatch_hook,
-                }),
-            )];
-            events.extend(
-                super::subagent_control::control_settlements_for_subagent_release(
-                    self,
-                    run_id,
-                    task_id,
-                    execution_id,
-                    plan_revision,
-                    attempt,
-                    status,
-                )?,
-            );
-            self.commit_runtime_events(run_id, events).map(|_| ())
-        })
-    }
-
     /// Persist a tool dispatch before execution. Raw arguments are deliberately
     /// excluded from the durable event to avoid leaking secrets or inflating
     /// the run file; `call_id` is the idempotency/correlation key.
     pub fn record_tool_started(
         &self,
         run_id: &str,
-        task_id: &str,
         execution_id: &str,
         call_id: &str,
         tool_name: &str,
@@ -8396,8 +6438,7 @@ impl TaskRuntimeStore {
         let _operation = self.shadow_operation()?;
         self.commit_runtime_event(RuntimeJournalEvent::for_append(
             run_id,
-            Some(task_id),
-            Some(call_id),
+            Some(execution_id),
             RuntimeEventKind::ToolStarted,
             serde_json::json!({
                 "execution_id": execution_id,
@@ -8414,7 +6455,6 @@ impl TaskRuntimeStore {
     pub fn record_tool_finished(
         &self,
         run_id: &str,
-        task_id: &str,
         execution_id: &str,
         call_id: &str,
         tool_name: &str,
@@ -8430,8 +6470,7 @@ impl TaskRuntimeStore {
         };
         self.commit_runtime_event(RuntimeJournalEvent::for_append(
             run_id,
-            Some(task_id),
-            Some(call_id),
+            Some(execution_id),
             event_type,
             serde_json::json!({
                 "execution_id": execution_id,
@@ -8445,269 +6484,51 @@ impl TaskRuntimeStore {
         ))
     }
 
-    /// Return a completed Subagent outcome for a stable logical attempt.
-    ///
-    /// A physical claim gets a fresh execution id when an interrupted task is
-    /// reclaimed. Revision and attempt remain stable across that reclaim, so
-    /// they form the durable idempotency key. A later assignment for the same
-    /// logical attempt clears the terminal fact, while a retry or edited task
-    /// has a different attempt or revision and cannot reuse stale output.
-    pub(crate) fn recoverable_subagent_outcome_for_attempt(
-        &self,
-        run_id: &str,
-        task_id: &str,
-        execution_id: &str,
-        plan_revision: u64,
-        attempt: u32,
-    ) -> Result<Option<RecoverableSubagentOutcome>, StoreError> {
-        let events = self.list_events(run_id, 0)?;
-        let current_claim_index = events.iter().position(|event| {
-            event.task_id.as_deref() == Some(task_id)
-                && event.event_type == RuntimeEventKind::TaskStarted
-                && json_string(&event.payload, "execution_id").as_deref() == Some(execution_id)
-        });
-        let mut current_result = None;
-        let mut prior_result = None;
-        // Audit allowlist: exact physical-attempt recovery needs the complete
-        // assignment/release sequence to enforce its TaskStarted cut.
-        // The same physical execution may recover its own completed release.
-        // A reclaimed execution may reuse only a release committed before its
-        // TaskStarted claim event; a late old release cannot cross that cut.
-        for (index, event) in events.into_iter().enumerate() {
-            let matches_attempt = event.task_id.as_deref() == Some(task_id)
-                && event
-                    .payload
-                    .get("plan_revision")
-                    .and_then(serde_json::Value::as_u64)
-                    == Some(plan_revision)
-                && event
-                    .payload
-                    .get("attempt")
-                    .and_then(serde_json::Value::as_u64)
-                    == Some(u64::from(attempt));
-            if !matches_attempt {
-                continue;
-            }
-            let event_execution_id = json_string(&event.payload, "execution_id");
-            let targets_current = event_execution_id.as_deref() == Some(execution_id);
-            let targets_prior = current_claim_index.is_some_and(|claim_index| index < claim_index);
-            match event.event_type {
-                RuntimeEventKind::SubagentAssigned if targets_current => current_result = None,
-                RuntimeEventKind::SubagentAssigned if targets_prior => prior_result = None,
-                RuntimeEventKind::SubagentReleased => {
-                    let candidate = if json_string(&event.payload, "status").as_deref()
-                        == Some("completed")
-                    {
-                        event
-                            .payload
-                            .get("outcome")
-                            .cloned()
-                            .and_then(|value| serde_json::from_value::<SubagentOutcome>(value).ok())
-                            .map(|outcome| RecoverableSubagentOutcome {
-                                full_output: json_string(&event.payload, "full_output")
-                                    .filter(|output| !output.trim().is_empty())
-                                    .unwrap_or_else(|| outcome.summary.clone()),
-                                outcome,
-                            })
-                    } else {
-                        None
-                    };
-                    if targets_current {
-                        current_result = candidate;
-                    } else if targets_prior {
-                        prior_result = candidate;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(current_result.or(prior_result))
-    }
-
     /// Current unresolved recovery barriers, folded from append-only events.
-    pub fn list_recovery_blockers(&self, run_id: &str) -> Result<Vec<RecoveryBlocker>, StoreError> {
-        let _operation = self.shadow_operation()?;
-        let mut blockers = self
-            .get_run_state(run_id)?
-            .map(|state| {
-                state
-                    .event_index
-                    .recovery_blockers
-                    .into_iter()
-                    .map(|blocker| (blocker.task_id.clone(), blocker))
-                    .collect::<std::collections::BTreeMap<_, _>>()
-            })
-            .unwrap_or_default();
-        // If the dedicated RecoveryBlocked append was interrupted after the
-        // canonical TaskStatus landed, synthesize the barrier so resume fails closed.
-        let tasks = self
-            .get_plan(run_id)?
-            .map(|plan| plan.tasks)
-            .unwrap_or_default();
-        for task in tasks.into_iter().filter(|task| {
-            matches!(
-                &task.status,
-                echo_agent::tasks::TaskStatus::Blocked(detail)
-                    if detail == "mutating side effect is indeterminate after restart"
-            )
-        }) {
-            blockers
-                .entry(task.id.clone())
-                .or_insert_with(|| RecoveryBlocker {
-                    run_id: run_id.to_string(),
-                    task_id: task.id,
-                    execution_id: None,
-                    call_id: None,
-                    tool_name: None,
-                    reason: "mutating side effect is indeterminate after restart".to_string(),
-                });
-        }
-        Ok(blockers.into_values().collect())
-    }
-
-    /// Resolve one recovery barrier after the user inspects the workspace.
-    pub fn resolve_recovery_task(
+    /// 人工核对实际执行效果后解除该来源的恢复屏障；不重放工具、不伪造成功。
+    pub fn resolve_recovery_execution(
         &self,
         run_id: &str,
-        task_id: &str,
+        execution_id: Option<&str>,
+        call_id: Option<&str>,
         decision: RecoveryDecision,
+        reason: &str,
     ) -> Result<(), StoreError> {
-        let _operation = self.shadow_operation()?;
-        self.require_physical_owner_settled(run_id)?;
-        self.with_run_lock(run_id, || {
-            let blocker = self
-                .list_recovery_blockers(run_id)?
-                .into_iter()
-                .find(|blocker| blocker.task_id == task_id)
-                .ok_or_else(|| {
-                    StoreError::InvalidPlan(format!(
-                        "task {task_id} has no unresolved recovery barrier"
-                    ))
-                })?;
-            let run = self
-                .get_run(run_id)?
-                .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-            let current = self
-                .load_revisioned_task_graph(run_id)?
-                .ok_or_else(|| StoreError::PlanNotFound(run_id.to_string()))?;
-            let expected_task = current
-                .snapshot
-                .tasks
-                .iter()
-                .find(|task| task.spec.id == task_id)
-                .cloned()
-                .ok_or_else(|| StoreError::TaskNotFound(task_id.to_string()))?;
-            let recovery_event = RuntimeJournalEvent::for_append(
-                run_id,
-                Some(task_id),
-                blocker.execution_id.as_deref(),
-                RuntimeEventKind::RecoveryResolved,
-                serde_json::json!({
-                    "decision": decision.as_str(),
-                    "previous_reason": blocker.reason,
-                }),
-            );
-            let events = match decision {
-                RecoveryDecision::Retry => {
-                    let before = current.snapshot;
-                    let mut after = before.clone();
-                    match echo_agent::tasks::retry_runtime_task(
-                        &mut after,
-                        &expected_task,
-                        before.revision,
-                    )? {
-                        echo_agent::tasks::RuntimeTaskRetryOutcome::Retried { .. } => {}
-                        echo_agent::tasks::RuntimeTaskRetryOutcome::Exhausted {
-                            retry_count,
-                            max_retries,
-                        } => {
-                            return Err(StoreError::InvalidPlan(format!(
-                                "task {task_id} recovery retry budget exhausted ({retry_count}/{max_retries})"
-                            )));
-                        }
-                        echo_agent::tasks::RuntimeTaskRetryOutcome::Superseded => {
-                            return Err(StoreError::InvalidPlan(format!(
-                                "task {task_id} changed before recovery retry"
-                            )));
-                        }
-                    }
-                    let mut events = vec![recovery_event];
-                    events.extend(runtime_execution_change_events(
-                        run_id,
-                        &before,
-                        &after,
-                        Some("recovery retry confirmed by user"),
-                    )?);
-                    events
-                }
-                RecoveryDecision::Skip => {
-                    let application = echo_agent::tasks::TaskPatchEngine::apply_operations(
-                        &current.snapshot.tasks,
-                        vec![echo_agent::tasks::TaskPlanPatchOp::Skip {
-                            task_id: task_id.to_string(),
-                        }],
-                        false,
-                    )
-                    .map_err(|error| StoreError::InvalidPlan(error.to_string()))?;
-                    echo_agent::tasks::PlanValidator::default()
-                        .validate_task_snapshot(&application.tasks)
-                        .map_err(|errors| StoreError::InvalidPlan(errors.join("; ")))?;
-                    let next_revision = current
-                        .snapshot
-                        .revision
-                        .checked_add(1)
-                        .ok_or_else(|| {
-                            StoreError::InvalidPlan("plan revision overflow".to_string())
-                        })?;
-                    let prepared = prepare_revisioned_graph_commit(
-                        run_id,
-                        &run,
-                        Some(&current),
-                        echo_agent::tasks::TaskGraphCommit {
-                            expected_revision: Some(current.snapshot.revision),
-                            expected_executions: Some(
-                                current
-                                    .snapshot
-                                    .tasks
-                                    .iter()
-                                    .map(|task| (task.spec.id.clone(), task.execution.clone()))
-                                    .collect(),
-                            ),
-                            next: echo_agent::tasks::RevisionedTaskGraph {
-                                snapshot: echo_agent::tasks::RuntimePlanSnapshot {
-                                    revision: next_revision,
-                                    tasks: application.tasks,
-                                },
-                                context: current.context.clone(),
-                            },
-                            reason: format!(
-                                "resolve recovery barrier for task {task_id} by skipping it"
-                            ),
-                            effects: application.effects,
-                        },
-                    )?;
-                    let mut events = vec![
-                        RuntimeJournalEvent::for_append(
-                            run_id,
-                            None,
-                            None,
-                            RuntimeEventKind::PlanRevisionCommitted,
-                            prepared.payload,
-                        ),
-                        recovery_event,
-                    ];
-                    events.extend(runtime_execution_change_events(
-                        run_id,
-                        &current.snapshot,
-                        &prepared.next.snapshot,
-                        Some("recovery skip confirmed by user"),
-                    )?);
-                    events
-                }
-            };
-            self.commit_runtime_events(run_id, events)?;
-            Ok(())
+        if reason.trim().is_empty() {
+            return Err(StoreError::InvalidPlan(
+                "execution recovery requires the explicit user's inspection reason".into(),
+            ));
+        }
+        let user = crate::infra::load_or_create_cache_user_id();
+        if user.trim().is_empty() {
+            return Err(StoreError::InvalidPlan(
+                "execution recovery original local user is unavailable".into(),
+            ));
+        }
+        self.with_run_lock(run_id,||{
+            let run=self.get_run(run_id)?.ok_or_else(||StoreError::RunNotFound(run_id.into()))?;
+            if !matches!(
+                run.status,
+                TaskRunStatus::Paused | TaskRunStatus::Interrupted
+            ) || self.is_run_active(run_id)
+            {
+                return Err(StoreError::InvalidPlan(
+                    "execution recovery requires its original paused or interrupted, physically idle run"
+                        .into(),
+                ));
+            }
+            self.require_physical_owner_settled_locked(run_id)?;
+            let original=self.list_recovery_blockers(run_id)?.into_iter().find(|blocker|blocker.execution_id.as_deref()==execution_id && blocker.call_id.as_deref()==call_id).ok_or_else(||StoreError::InvalidPlan("execution recovery target has no original source barrier".into()))?;
+            self.commit_runtime_event(RuntimeJournalEvent::for_append(run_id,execution_id,RuntimeEventKind::RecoveryResolved,serde_json::json!({"execution_id":original.execution_id,"call_id":original.call_id,"tool_name":original.tool_name,"decision":decision.as_str(),"actor_user_id":user,"reason":reason,"effect":"only_original_recovery_barrier_released"})))
         })
+    }
+
+    pub fn list_recovery_blockers(&self, run_id: &str) -> Result<Vec<RecoveryBlocker>, StoreError> {
+        Ok(self
+            .get_run_state(run_id)?
+            .ok_or_else(|| StoreError::RunNotFound(run_id.into()))?
+            .event_index
+            .recovery_blockers)
     }
 }
 
@@ -8718,21 +6539,5 @@ impl TaskRuntimeStore {
         operation: impl FnOnce() -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
         self.with_run_lock(run_id, operation)
-    }
-
-    /// Reuse the registry-owned original authority at this pinned task root.
-    /// No adapter opens a second journal or creates a missing TaskRun.
-    pub(crate) fn weixin_delivery_authority(
-        &self,
-        run_id: &str,
-    ) -> Result<std::sync::Arc<super::run_authority::RunAuthority>, StoreError> {
-        self.get_run(run_id)?
-            .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-        let directory = self.shadow.root().join(run_id);
-        Ok(super::run_authority::RunAuthority::open(
-            &directory.join("events.jsonl"),
-            &directory.join("checkpoint.json"),
-            run_id,
-        )?)
     }
 }

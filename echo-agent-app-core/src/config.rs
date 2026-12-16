@@ -1,4 +1,4 @@
-//! Eclip-owned product configuration.
+//! Echo-owned product configuration.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use echo_agent::llm::{LlmApiProtocol, ModelInputModality};
 use echo_agent::skills::hooks::HooksDefinition;
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_EKO_SYSTEM_PROMPT: &str = r#"You are Eclip, a local personal AI assistant running on the user's machine.
+pub const DEFAULT_EKO_SYSTEM_PROMPT: &str = r#"You are Echo, a local personal AI assistant running on the user's machine.
 
 - Establish facts from available files, configuration, logs, tests, and tool output before making claims.
 - Use tools when they can verify, inspect, execute, or make concrete progress.
@@ -59,7 +59,7 @@ impl Default for EkoConfig {
 
 fn default_eko_agent_settings() -> AgentSettings {
     AgentSettings {
-        name: "eko".to_string(),
+        name: "Echo".to_string(),
         system_prompt: DEFAULT_EKO_SYSTEM_PROMPT.to_string(),
         max_iterations: 0,
         enable_tools: true,
@@ -83,7 +83,7 @@ where
     D: serde::Deserializer<'de>,
 {
     let mut patch = serde_json::Value::deserialize(deserializer)?;
-    // 旧文件中的有限轮数不再是 Eclip 产品配置，不能重新限制主 Agent。
+    // 旧文件中的有限轮数不再是 Echo 产品配置，不能重新限制主 Agent。
     if let Some(fields) = patch.as_object_mut() {
         fields.remove("max_iterations");
     }
@@ -91,7 +91,7 @@ where
         for removed in ["enable_tools", "enable_memory", "enable_human_in_loop"] {
             if fields.contains_key(removed) {
                 return Err(serde::de::Error::custom(format!(
-                    "agent.{removed} is not configurable in Eclip"
+                    "agent.{removed} is not configurable in Echo"
                 )));
             }
         }
@@ -238,10 +238,92 @@ pub struct ChannelsConfig {
     pub qq: QqChannelConfig,
     pub feishu: FeishuChannelConfig,
     pub weixin: WeixinChannelConfig,
+    pub wecom: WecomChannelConfig,
     pub session: SessionYamlConfig,
 }
 
-/// Eclip's local account policy. Protocol types stay optional with `channels`,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WecomAccessMode {
+    All,
+    DirectOnly,
+    Allowlist,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WecomChannelConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<WecomAccessMode>,
+    pub enabled: bool,
+    pub bot_id: String,
+    pub secret: String,
+    pub generation: String,
+    pub direct: bool,
+    pub users: Vec<String>,
+    pub groups: Vec<String>,
+    pub auth: Option<WecomAuthConfig>,
+    pub notifications: std::collections::HashMap<String, WecomDestination>,
+    pub background: Option<WecomDestination>,
+}
+
+/// 企业微信自建应用的扫码授权凭据与绑定成员身份。
+/// `secret` 只保存在本机配置中，普通查询只返回是否存在。
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WecomAuthConfig {
+    pub corp_id: String,
+    pub agent_id: String,
+    pub secret: String,
+    pub user_id: String,
+    pub generation: String,
+}
+impl std::fmt::Debug for WecomAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WecomAuthConfig")
+            .field("corp_id", &self.corp_id)
+            .field("agent_id", &self.agent_id)
+            .field("secret", &"[redacted]")
+            .field("user_id", &self.user_id)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WecomDestination {
+    pub bot_id: String,
+    pub generation: String,
+    pub peer: String,
+    pub group: bool,
+    pub workspace_id: String,
+}
+
+impl WecomChannelConfig {
+    pub fn access_mode(&self) -> WecomAccessMode {
+        // 旧扫码配置只保存了关闭的单聊开关和两份空名单。显式名单即使被清空也保持关闭。
+        self.access.unwrap_or({
+            if self.users.is_empty() && self.groups.is_empty() && !self.direct {
+                WecomAccessMode::All
+            } else {
+                WecomAccessMode::Allowlist
+            }
+        })
+    }
+}
+
+impl std::fmt::Debug for WecomChannelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WecomChannelConfig")
+            .field("enabled", &self.enabled)
+            .field("bot_id", &self.bot_id)
+            .field("secret", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Echo's local account policy. Protocol types stay optional with `channels`,
 /// so ordinary config loading does not activate a transport dependency.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -442,7 +524,7 @@ pub fn load_config_file(path: &Path) -> Result<EkoConfig, String> {
 pub fn save_config_file(path: &Path, config: &EkoConfig) -> Result<(), String> {
     let yaml = serde_yaml::to_string(config)
         .map_err(|error| format!("configuration serialization failed: {error}"))?;
-    let content = format!("# Eclip Configuration\n\n{yaml}");
+    let content = format!("# Echo Configuration\n\n{yaml}");
     echo_agent::utils::fs::atomic_write(path, content.as_bytes())
         .map_err(|error| format!("configuration write failed: {error}"))?;
     #[cfg(unix)]
@@ -461,7 +543,7 @@ pub fn save_config(config: &EkoConfig) -> Result<(), String> {
         .find(|path| path.exists())
         .or_else(|| search.get(1))
         .or_else(|| search.first())
-        .ok_or_else(|| "no Eclip configuration path is available".to_string())?;
+        .ok_or_else(|| "no Echo configuration path is available".to_string())?;
     save_config_file(target, config)
 }
 
@@ -533,7 +615,8 @@ mod tests {
     #[test]
     fn eko_defaults_are_owned_by_the_application() {
         let config = EkoConfig::default();
-        assert!(config.agent.system_prompt.contains("Eclip"));
+        assert_eq!(config.agent.name, "Echo");
+        assert!(config.agent.system_prompt.contains("Echo"));
         assert!(config.agent.enable_tools);
         assert!(config.agent.enable_memory);
         assert_eq!(config.server.host, "127.0.0.1");

@@ -1,3 +1,9 @@
+import type {
+  OrdinaryInvocationTarget,
+  AgentControlReceipt,
+  AgentInspectResponse,
+} from '../generated';
+import type { WorkTodoPage, AgentInvocationPage } from '../types/ordinaryWork';
 import type { AgentCommunicationInput } from '../lib/agentCommunication';
 import { get, post, put, del } from './client';
 import { isTauri, apiInvoke } from '../lib/tauri-bridge';
@@ -16,6 +22,7 @@ import type {
   TauriSkillInfo,
   TauriMcpServerInfo,
   McpConfig,
+  McpServerEntry,
   MemoryEntry,
   ReflectionReceipt,
   NamespacesResponse,
@@ -30,7 +37,14 @@ import type {
   CompressResponse,
   CompressionStats,
   ConversationListItem,
+  SideConversationEntry,
   ConversationRecord,
+  ConversationHistoryContentPage,
+  ConversationHistoryPage,
+  NativePresentationRecord,
+  NativeHistoryDisplayPage,
+  NativeHistoryActivityBodyPage,
+  HistoryViewPage,
   ConversationUsageSnapshot,
   SavedMessage,
   FullConfigUpdateRequest,
@@ -50,25 +64,14 @@ import type {
 import type {
   TaskRun,
   TaskRunPage,
-  TaskEventPage,
-  PlanRevision,
-  TaskUpdateRequest,
-  TodoItem,
+  TaskEventPage as GeneratedTaskEventPage,
   RuntimeArtifact,
-  ReviewResult,
-  TaskExecutionSummary,
   RecoveryBlocker,
   RunContinuationState,
   BackgroundCellState,
-  SubagentControlIdentity,
-  SubagentControlReceipt,
-  CompletionGateReport,
-  TaskRetryReceipt,
   TaskRunControlReceipt,
   TaskRunResumeReceipt,
   WorkspaceTransitionReceipt,
-  StoredWorkflow,
-  WorkflowExecution,
   StructuredExtractionExample,
   StructuredExtractionOutcome,
   StructuredExtractionValidation,
@@ -96,7 +99,6 @@ import type {
 
 export type {
   TaskRunPage,
-  TaskEventPage,
   WorkspaceSubsystemTransition,
   WorkspaceTransitionReceipt,
   WorkspaceTransitionStatus,
@@ -166,34 +168,6 @@ function executeSkillCommand(
     extension: 'skills',
     command,
   });
-}
-
-export type BrowserExtensionDisposition =
-  | { status: 'settled'; message: string }
-  | { status: 'pending'; message: string };
-
-export function browserExtensionDisposition(
-  receipt: ExtensionCommandReceipt
-): BrowserExtensionDisposition {
-  if (receipt.extension !== 'browser') {
-    throw new Error('Unexpected Extension receipt for Browser command');
-  }
-  if (receipt.meta.status === 'failed' || receipt.meta.status === 'degraded') {
-    throw new Error(receipt.meta.error ?? `Browser command ${receipt.meta.status}`);
-  }
-  if (receipt.meta.status === 'committed') {
-    return {
-      status: 'pending',
-      message:
-        receipt.meta.error ??
-        receipt.receipt?.message ??
-        'Browser command committed; runtime settlement is pending',
-    };
-  }
-  if (!receipt.receipt) {
-    throw new Error('Browser command settled without a typed receipt');
-  }
-  return { status: 'settled', message: receipt.receipt.message };
 }
 
 export interface AutoMemoryStatus {
@@ -367,6 +341,21 @@ export const mcpApi = {
         }),
   getConfig: () =>
     isTauri() ? apiInvoke<McpConfig>('get_mcp_config') : get<McpConfig>('/mcp/config'),
+  upsert: async (requestScope: ExtensionRequestScope, name: string, server: McpServerEntry) => {
+    if (isTauri()) {
+      const receipt = await apiInvoke<ExtensionCommandReceipt>('upsert_mcp_server', {
+        requestScope,
+        name,
+        server,
+      });
+      return assertExtensionReceiptScope(receipt, requestScope);
+    }
+    const config = await mcpApi.getConfig();
+    return put<{ success: boolean; message?: string }>('/mcp/config', {
+      ...config,
+      mcpServers: { ...config.mcpServers, [name]: server },
+    });
+  },
   updateConfig: (requestScope: ExtensionRequestScope, config: McpConfig) =>
     isTauri()
       ? apiInvoke<ExtensionCommandReceipt>('update_mcp_config', {
@@ -595,27 +584,6 @@ export const auditApi = {
       : del<{ success: boolean }>('/audit/logs'),
 };
 
-export const workflowApi = {
-  list: () =>
-    isTauri() ? apiInvoke<StoredWorkflow[]>('list_workflows') : get<StoredWorkflow[]>('/workflow'),
-  get: (id: string) =>
-    isTauri()
-      ? apiInvoke<StoredWorkflow>('get_workflow', { id })
-      : get<StoredWorkflow>(`/workflow/${id}`),
-  create: (definition: string, name?: string) =>
-    isTauri()
-      ? apiInvoke<StoredWorkflow>('create_workflow', { definition, name })
-      : post<StoredWorkflow>('/workflow', { definition, name }),
-  delete: (id: string) =>
-    isTauri()
-      ? apiInvoke<{ success: boolean }>('delete_workflow', { id })
-      : del<{ success: boolean }>(`/workflow/${id}`),
-  execute: (id: string, input?: unknown) =>
-    isTauri()
-      ? apiInvoke<WorkflowExecution>('execute_workflow', { id, input })
-      : post<WorkflowExecution>(`/workflow/${id}/execute`, { input }),
-};
-
 export const sandboxApi = {
   status: () =>
     isTauri()
@@ -700,6 +668,23 @@ export interface SideConversationLaunchReceipt {
   launch_error: string | null;
 }
 
+export type ConversationOperationAnchor =
+  | { kind: 'history'; history_message_id: string; snapshot_id: string }
+  | { kind: 'live'; message_id: string };
+
+export function sameConversationAnchor(
+  left: ConversationOperationAnchor,
+  right: ConversationOperationAnchor
+): boolean {
+  return (
+    left.kind === right.kind &&
+    (left.kind === 'history' && right.kind === 'history'
+      ? left.history_message_id === right.history_message_id &&
+        left.snapshot_id === right.snapshot_id
+      : left.kind === 'live' && right.kind === 'live' && left.message_id === right.message_id)
+  );
+}
+
 export type ConversationForkDestination = 'current_workspace' | 'new_worktree';
 
 export interface ConversationForkPreparation {
@@ -707,7 +692,7 @@ export interface ConversationForkPreparation {
   workspace_id: string;
   workspace_generation: string;
   source_id: string;
-  user_turn_index: number;
+  anchor: ConversationOperationAnchor;
   prefix_sha256: string;
   message_count: number;
   worktree: {
@@ -765,19 +750,63 @@ export interface ConversationForkReceipt {
 }
 
 export const conversationApi = {
+  subagentHistory: (
+    scope: ProductDataScope,
+    id: string,
+    snapshotId: string,
+    cursor: string | null
+  ) =>
+    apiInvoke<{
+      workspace_id: string;
+      workspace_generation: string;
+      conversation_id: string;
+      snapshot_id: string;
+      records: (NativePresentationRecord & { preview_only?: boolean })[];
+      next_cursor: string | null;
+      incomplete: boolean;
+    }>('get_conversation_subagent_history', { ...scope, id, snapshotId, cursor }),
   agentInputs: (scope: ProductDataScope, id: string) =>
     apiInvoke<AgentCommunicationInput[]>('get_agent_communication_inputs', {
       ...scope,
       id,
     }),
-  list: (workspaceId: string) =>
-    isTauri()
-      ? apiInvoke<ConversationListItem[]>('list_conversations', { workspaceId })
-      : get<ConversationListItem[]>('/conversations'),
+  listPage: async (workspaceId: string, offset = 0, limit = 50) => {
+    const page = isTauri()
+      ? await apiInvoke<{
+          items: ConversationListItem[];
+          side_conversations: SideConversationEntry[];
+          next_offset: number | null;
+        }>('list_conversations', { workspaceId, offset, limit })
+      : await get<ConversationListItem[]>('/conversations').then((items) => ({
+          items: items.slice(offset, offset + limit),
+          side_conversations: [] as SideConversationEntry[],
+          next_offset: items.length > offset + limit ? offset + limit : null,
+        }));
+    return {
+      items: page.items,
+      sideConversations: page.side_conversations,
+      nextOffset: page.next_offset,
+    };
+  },
+  list: async (workspaceId: string) => {
+    const page = await conversationApi.listPage(workspaceId, 0, 100);
+    return [
+      ...page.items,
+      ...page.sideConversations.map((entry) => ({
+        id: -1,
+        conversation_id: entry.conversation_id,
+        title: entry.title,
+        created_at: entry.created_at,
+        updated_at: entry.updated_at,
+        archived: false,
+        side_conversation: entry,
+      })),
+    ];
+  },
   createSide: (request: SideConversationCreateRequest) => {
     const { workspace_id, ...sideRequest } = request;
     if (!isTauri()) {
-      return Promise.reject(new Error('Side Conversation requires the Eclip desktop GUI'));
+      return Promise.reject(new Error('Side Conversation requires the Echo desktop GUI'));
     }
     return apiInvoke<SideConversationLaunchReceipt>('create_conversation', {
       workspaceId: workspace_id,
@@ -786,7 +815,7 @@ export const conversationApi = {
   },
   updateSideModel: (workspaceId: string, conversationId: string, modelId: string | null) => {
     if (!isTauri()) {
-      return Promise.reject(new Error('Side Conversation requires the Eclip desktop GUI'));
+      return Promise.reject(new Error('Side Conversation requires the Echo desktop GUI'));
     }
     return apiInvoke<{ success: boolean }>('update_conversation', {
       workspaceId,
@@ -796,7 +825,7 @@ export const conversationApi = {
   },
   retrySide: (workspaceId: string, conversationId: string) => {
     if (!isTauri()) {
-      return Promise.reject(new Error('Side Conversation requires the Eclip desktop GUI'));
+      return Promise.reject(new Error('Side Conversation requires the Echo desktop GUI'));
     }
     return apiInvoke<SideConversationLaunchReceipt>('update_conversation', {
       workspaceId,
@@ -806,7 +835,7 @@ export const conversationApi = {
   },
   markSideViewed: (workspaceId: string, conversationId: string) => {
     if (!isTauri()) {
-      return Promise.reject(new Error('Side Conversation requires the Eclip desktop GUI'));
+      return Promise.reject(new Error('Side Conversation requires the Echo desktop GUI'));
     }
     return apiInvoke<{ success: boolean }>('update_conversation', {
       workspaceId,
@@ -821,41 +850,190 @@ export const conversationApi = {
       title: string;
       messages: SavedMessage[];
       model?: string;
+      firstInput?: string;
+      workspaceGeneration?: string;
     }
   ) =>
     isTauri()
       ? apiInvoke<{ kind: string; id: string }>('create_conversation', {
           workspaceId,
-          request: { kind: 'primary', id: data.id, title: data.title },
+          workspaceGeneration: data.workspaceGeneration,
+          request: {
+            kind: 'primary',
+            id: data.id,
+            title: data.title,
+            first_input: data.firstInput,
+          },
         })
-      : post<{ success: boolean; id: string }>('/conversations', data),
-  get: (workspaceId: string, id: string) =>
+      : post<{ success: boolean; id: string }>('/conversations', {
+          id: data.id,
+          title: data.title,
+          messages: data.messages,
+          model: data.model,
+        }),
+  get: (
+    workspaceId: string,
+    id: string,
+    /**
+     * 首屏只取最近一页。`limit` 由后端保证按索引定位（不整段读入再切片）；
+     * 旧后端忽略该参数时仍返回全量，前端据 `history` 元数据决定能否向前翻页。
+     */
+    options?: { limit?: number; workspaceGeneration?: string; dialogue?: boolean }
+  ) =>
     isTauri()
-      ? apiInvoke<ConversationRecord>('get_conversation', { workspaceId, id })
-      : get<ConversationRecord>(`/conversations/${id}`),
+      ? apiInvoke<ConversationRecord>('get_conversation', {
+          workspaceId,
+          id,
+          limit: options?.limit,
+          workspaceGeneration: options?.workspaceGeneration,
+          ...(options?.dialogue && { dialogue: true }),
+        })
+      : get<ConversationRecord>(
+          `/conversations/${id}${options?.limit ? `?limit=${options.limit}` : ''}`
+        ),
+  /**
+   * 读取更早一页历史。游标与快照身份都由后端生成，前端只原样回传：
+   * `snapshotId` 绑定当前视图，`before` 是本页最早消息的排他游标。
+   */
+  historyPage: (
+    scope: ProductDataScope,
+    conversationId: string,
+    query: { snapshotId: string; before: string; limit?: number; dialogue?: boolean }
+  ) =>
+    isTauri()
+      ? apiInvoke<ConversationHistoryPage>('get_conversation_history_page', {
+          ...scope,
+          conversationId,
+          snapshotId: query.snapshotId,
+          before: query.before,
+          limit: query.limit,
+          ...(query.dialogue && { dialogue: true }),
+        })
+      : Promise.reject(new Error('历史分页读取仅支持桌面模式')),
+  /** 按后端内容引用读取超大正文全文；不在前端复原或拼接分片。 */
+  historyContent: (
+    scope: ProductDataScope,
+    conversationId: string,
+    ref: string,
+    cursor: string | null = null
+  ) =>
+    isTauri()
+      ? apiInvoke<ConversationHistoryContentPage>('read_conversation_history_content', {
+          ...scope,
+          conversationId,
+          ref,
+          cursor,
+        })
+      : Promise.reject(new Error('历史正文引用读取仅支持桌面模式')),
+  nativeDisplayPage: (
+    scope: ProductDataScope,
+    conversationId: string,
+    request: {
+      snapshotId: string;
+      historyMessageId: string;
+      displayRef: string;
+      cursor?: string | null;
+    },
+    signal?: AbortSignal
+  ) =>
+    apiInvoke<NativeHistoryDisplayPage>(
+      'get_conversation_native_display_page',
+      { ...scope, id: conversationId, ...request },
+      signal
+    ),
+  nativeActivityBody: (
+    scope: ProductDataScope,
+    conversationId: string,
+    request: {
+      snapshotId: string;
+      historyMessageId: string;
+      displayRef: string;
+      reference: string;
+      cursor?: string | null;
+    },
+    signal?: AbortSignal
+  ) =>
+    apiInvoke<NativeHistoryActivityBodyPage>(
+      'read_conversation_native_activity_body',
+      { ...scope, id: conversationId, ...request },
+      signal
+    ),
+  historyPartPage: (
+    scope: ProductDataScope,
+    conversationId: string,
+    request: { snapshotId: string; viewRef: string; after?: string | null; limit?: number }
+  ) =>
+    apiInvoke<HistoryViewPage>('get_conversation_history_part_page', {
+      ...scope,
+      conversationId,
+      ...request,
+    }),
+  historyToolCallPage: (
+    scope: ProductDataScope,
+    conversationId: string,
+    request: { snapshotId: string; viewRef: string; after?: string | null; limit?: number }
+  ) =>
+    apiInvoke<HistoryViewPage>('get_conversation_history_tool_call_page', {
+      ...scope,
+      conversationId,
+      ...request,
+    }),
+  historyMetadataNodes: (
+    scope: ProductDataScope,
+    conversationId: string,
+    request: { snapshotId: string; selectors: Array<{ history_message_id: string; path: string }> }
+  ) =>
+    apiInvoke<{
+      workspace_id: string;
+      workspace_generation: string;
+      conversation_id: string;
+      snapshot_id: string;
+      items: unknown[];
+    }>('get_conversation_history_metadata_nodes', { ...scope, conversationId, ...request }),
+  historyMetadataPage: (
+    scope: ProductDataScope,
+    conversationId: string,
+    request: { snapshotId: string; viewRef: string; after?: string | null; limit?: number }
+  ) =>
+    apiInvoke<HistoryViewPage>('get_conversation_history_metadata_page', {
+      ...scope,
+      conversationId,
+      ...request,
+    }),
   usage: (workspaceId: string, id: string) =>
     isTauri()
       ? apiInvoke<ConversationUsageSnapshot>('get_conversation_usage', { workspaceId, id })
       : get<ConversationUsageSnapshot>(`/conversations/${id}/usage`),
-  update: (workspaceId: string, id: string, data: { title: string }) =>
+  update: (
+    workspaceId: string,
+    id: string,
+    data: { title: string },
+    workspaceGeneration?: string
+  ) =>
     isTauri()
       ? apiInvoke<{ success: boolean }>('update_conversation', {
           workspaceId,
+          workspaceGeneration,
           id,
           request: { kind: 'rename', title: data.title },
         })
       : put<{ success: boolean }>(`/conversations/${id}`, data),
-  prepareFork: (scope: ProductDataScope, id: string, userTurnIndex: number, requestId: string) =>
+  prepareFork: (
+    scope: ProductDataScope,
+    id: string,
+    anchor: ConversationOperationAnchor,
+    requestId: string
+  ) =>
     apiInvoke<ConversationForkPreparation>('prepare_conversation_fork', {
       ...scope,
       id,
-      userTurnIndex,
+      anchor,
       requestId,
     }),
   branch: (
-    workspaceId: string,
+    scope: ProductDataScope,
     id: string,
-    userTurnIndex: number,
+    anchor: ConversationOperationAnchor,
     includeTurn = false,
     fork?: ConversationForkRequest
   ) =>
@@ -869,9 +1047,9 @@ export const conversationApi = {
             target_content: string;
           } & Partial<ConversationForkReceipt>
         >('branch_conversation', {
-          workspaceId,
+          ...scope,
           id,
-          userTurnIndex,
+          anchor,
           includeTurn,
           fork,
         })
@@ -884,7 +1062,8 @@ export const conversationApi = {
             target_content: string;
           } & Partial<ConversationForkReceipt>
         >(`/conversations/${id}/branch`, {
-          user_turn_index: userTurnIndex,
+          ...scope,
+          anchor,
           include_turn: includeTurn,
         }),
   delete: (workspaceId: string, id: string) =>
@@ -916,18 +1095,18 @@ export const conversationApi = {
           id,
         })
       : get<{ format: string; content: string; id: string }>(`/conversations/${id}/export`),
-  restore: (workspaceId: string, id: string) =>
+  restore: (scope: ProductDataScope, id: string, snapshotId: string) =>
     isTauri()
       ? apiInvoke<{
           success: boolean;
           message_count: number;
           conversation_id: string;
-        }>('restore_conversation', { workspaceId, id })
-      : post<{
-          success: boolean;
-          message_count: number;
-          conversation_id: string;
-        }>(`/conversations/${id}/restore`),
+          workspace_id: string;
+          workspace_generation: string;
+          snapshot_id: string;
+          readiness: 'ready' | 'active';
+        }>('restore_conversation', { ...scope, id, snapshotId })
+      : Promise.reject(new Error('带原快照的上下文恢复仅支持桌面模式')),
   search: (workspaceId: string, query: string, limit?: number) =>
     isTauri()
       ? apiInvoke<ConversationListItem[]>('search_conversations', {
@@ -938,20 +1117,105 @@ export const conversationApi = {
       : get<ConversationListItem[]>(`/conversations/search?q=${encodeURIComponent(query)}`),
 };
 
+export interface ToolExecutionReadScope extends ProductDataScope {
+  databaseId: string;
+  conversationId: string;
+}
+
+export type TaskEventPage = GeneratedTaskEventPage & {
+  tool_database_id: string;
+  tool_product_data_generation: string;
+};
+
+export type AgentDeliveryReceipt = {
+  message_id: string;
+  target: { workspace_id: string; conversation_id: string };
+  phase:
+    | 'persisted'
+    | 'claimed'
+    | 'effect_started'
+    | 'mailbox_accepted'
+    | 'drained'
+    | 'deferred'
+    | 'turn_settled';
+  outcome: 'completed' | 'failed' | 'cancelled' | 'dropped' | 'outcome_unknown' | null;
+  drained: boolean;
+  reason: string | null;
+  persisted_at: string;
+  duplicate: boolean;
+  durability:
+    | { status: 'unconfirmed' }
+    | { status: 'confirmed' }
+    | { status: 'degraded'; error: string };
+};
+
+export type TaskRunFollowupReceipt = {
+  kind: 'followup_queued';
+  previous_run_id: string;
+  delivery: AgentDeliveryReceipt;
+};
+
+export type TaskRunResumeResult = TaskRunResumeReceipt | TaskRunFollowupReceipt;
+
+export type ApplicationBackupRestore = {
+  data_root: string;
+  external_dependencies: Array<{
+    kind: string;
+    location: string;
+    reason: string;
+    status: 'present' | 'missing' | 'reconnect_required' | 'unverified' | 'informational';
+  }>;
+};
+
+export const applicationBackupApi = {
+  create: (scope: ProductDataScope, destination: string) =>
+    isTauri()
+      ? apiInvoke<string>('create_application_backup', { ...scope, destination })
+      : Promise.reject(new Error('应用数据备份仅支持桌面模式')),
+  restore: (packageRoot: string, destinationRoot: string) =>
+    isTauri()
+      ? apiInvoke<ApplicationBackupRestore>('restore_application_backup', {
+          packageRoot,
+          destinationRoot,
+        })
+      : Promise.reject(new Error('应用数据恢复仅支持桌面模式')),
+};
+
 export const toolExecutionApi = {
-  list: (workspaceId: string, conversationId: string) =>
-    apiInvoke<ToolExecution[]>('list_tool_executions', {
-      workspaceId,
-      conversationId,
-    }),
-  detail: (workspaceId: string, detailRef: string) =>
-    apiInvoke<ToolExecutionDetailManifest>('get_tool_execution_detail', {
-      workspaceId,
+  list: (
+    scope: ToolExecutionReadScope,
+    lookups: Array<{ owner: ToolExecution['owner']; call_id: string }>
+  ) =>
+    apiInvoke<{ summaries: ToolExecution[]; pending_detail_count: number }>(
+      'list_tool_executions',
+      { ...scope, lookups }
+    ),
+  detail: (scope: ToolExecutionReadScope, detailRef: string) =>
+    apiInvoke<ToolExecutionDetailManifest>('get_tool_execution_detail', { ...scope, detailRef }),
+  canonicalDetail: (scope: ToolExecutionReadScope, detailRef: string) =>
+    apiInvoke<string>('get_tool_execution_canonical_detail', { ...scope, detailRef }),
+  readMetadata: (
+    scope: ToolExecutionReadScope,
+    detailRef: string,
+    part: 'invocation' | 'result_envelope' | 'result_data',
+    cursor: string | null = null,
+    limit = 64 * 1024
+  ) =>
+    apiInvoke<ToolExecutionDetailPage>('read_tool_execution_metadata', {
+      ...scope,
       detailRef,
+      part,
+      cursor,
+      limit,
     }),
-  readOutput: (workspaceId: string, detailRef: string, cursor?: string | null, limit = 64 * 1024) =>
+  readOutput: (
+    scope: ToolExecutionReadScope,
+    detailRef: string,
+    cursor?: string | null,
+    limit = 64 * 1024
+  ) =>
     apiInvoke<ToolExecutionDetailPage>('read_tool_execution_output', {
-      workspaceId,
+      ...scope,
       detailRef,
       cursor: cursor ?? null,
       limit,
@@ -1016,6 +1280,61 @@ export const tasksApi = {
 // Read paths mirror tasksApi; mutations drive the shared run lifecycle.
 // All Tauri args are snake_case.
 export const taskRuntimeApi = {
+  resolveRecoveryExecution: (
+    workspaceId: string,
+    workspaceGeneration: string,
+    runId: string,
+    executionId: string | null,
+    callId: string | null,
+    reason: string
+  ) =>
+    isTauri()
+      ? apiInvoke<void>('resolve_recovery_execution', {
+          workspaceId,
+          workspaceGeneration,
+          runId,
+          executionId,
+          callId,
+          reason,
+        })
+      : post<void>(`/task_runtime/runs/${runId}/recovery_execution/resolve`, {
+          workspace_id: workspaceId,
+          workspace_generation: workspaceGeneration,
+          execution_id: executionId,
+          call_id: callId,
+          reason,
+        }),
+
+  listWorkTodos: (
+    scope: ProductDataScope,
+    runId: string,
+    afterId: string | null = null,
+    limit = 100
+  ) =>
+    isTauri()
+      ? apiInvoke<WorkTodoPage>('list_work_todos', { ...scope, runId, afterId, limit })
+      : get<WorkTodoPage>(
+          `/task_runtime/runs/${runId}/work_todos?${new URLSearchParams({ workspace_id: scope.workspaceId, workspace_generation: scope.workspaceGeneration, limit: String(limit), ...(afterId ? { after_id: afterId } : {}) })}`
+        ),
+  listAgentInvocations: (
+    scope: ProductDataScope,
+    runId: string,
+    sessionId?: string,
+    afterId: string | null = null,
+    limit = 100
+  ) =>
+    isTauri()
+      ? apiInvoke<AgentInvocationPage>('list_agent_invocations', {
+          ...scope,
+          runId,
+          sessionId,
+          afterId,
+          limit,
+        })
+      : get<AgentInvocationPage>(
+          `/task_runtime/runs/${runId}/agent_invocations?${new URLSearchParams({ workspace_id: scope.workspaceId, workspace_generation: scope.workspaceGeneration, limit: String(limit), ...(sessionId ? { session_id: sessionId } : {}), ...(afterId ? { after_id: afterId } : {}) })}`
+        ),
+
   // ── Reads ────────────────────────────────────────────────────────────
   getRun: (workspaceId: string, runId: string, workspaceGeneration?: string) =>
     isTauri()
@@ -1025,39 +1344,6 @@ export const taskRuntimeApi = {
           workspaceGeneration,
         })
       : get<TaskRun | null>(`/task_runtime/runs/${runId}`),
-  getCompletionGate: (workspaceId: string, runId: string, workspaceGeneration?: string) =>
-    isTauri()
-      ? apiInvoke<CompletionGateReport>('get_task_completion_gate', {
-          workspaceId,
-          runId,
-          workspaceGeneration,
-        })
-      : get<CompletionGateReport>(`/task_runtime/runs/${runId}/completion_gate`),
-  skipGoalRequirement: (
-    workspaceId: string,
-    runId: string,
-    expectedGoalRevision: number,
-    requirementId: string,
-    reason: string,
-    workspaceGeneration: string
-  ) =>
-    isTauri()
-      ? apiInvoke<CompletionGateReport>('skip_task_goal_requirement', {
-          workspaceGeneration,
-          workspaceId,
-          runId,
-          expectedGoalRevision,
-          requirementId,
-          reason,
-        })
-      : post<CompletionGateReport>(
-          `/task_runtime/runs/${runId}/requirements/${requirementId}/skip`,
-          {
-            expected_goal_revision: expectedGoalRevision,
-            reason,
-            workspace_generation: workspaceGeneration,
-          }
-        ),
   getContinuation: (workspaceId: string, runId: string, workspaceGeneration?: string) =>
     isTauri()
       ? apiInvoke<RunContinuationState | null>('get_task_continuation', {
@@ -1111,46 +1397,7 @@ export const taskRuntimeApi = {
           workspace_id: workspaceId,
           workspace_generation: workspaceGeneration,
         }),
-  sendSubagentMessage: (
-    workspaceId: string,
-    identity: SubagentControlIdentity,
-    instruction: string
-  ) =>
-    isTauri()
-      ? apiInvoke<SubagentControlReceipt>('send_task_subagent_message', {
-          workspaceId,
-          identity,
-          instruction,
-        })
-      : post<SubagentControlReceipt>(
-          `/task_runtime/runs/${identity.run_id}/subagents/${identity.execution_id}/message`,
-          { identity, instruction }
-        ),
-  queueSubagentGuidance: (
-    workspaceId: string,
-    identity: SubagentControlIdentity,
-    instruction: string
-  ) =>
-    isTauri()
-      ? apiInvoke<SubagentControlReceipt>('queue_task_subagent_guidance', {
-          workspaceId,
-          identity,
-          instruction,
-        })
-      : post<SubagentControlReceipt>(
-          `/task_runtime/runs/${identity.run_id}/subagents/${identity.task_id}/guidance`,
-          { identity, instruction }
-        ),
-  interruptSubagent: (workspaceId: string, identity: SubagentControlIdentity) =>
-    isTauri()
-      ? apiInvoke<SubagentControlReceipt>('interrupt_task_subagent', {
-          workspaceId,
-          identity,
-        })
-      : post<SubagentControlReceipt>(
-          `/task_runtime/runs/${identity.run_id}/subagents/${identity.execution_id}/interrupt`,
-          { identity }
-        ),
+
   listBackgroundCells: (workspaceId: string, runId: string, workspaceGeneration?: string) =>
     isTauri()
       ? apiInvoke<BackgroundCellState[]>('list_task_background_cells', {
@@ -1187,22 +1434,7 @@ export const taskRuntimeApi = {
       : get<TaskRunPage>(
           `/task_runtime/runs?${new URLSearchParams({ workspace_id: scope.workspaceId, workspace_generation: scope.workspaceGeneration, statuses: statuses.join(','), limit: String(limit), ...(continuation ? { continuation } : {}) })}`
         ),
-  getPlan: (workspaceId: string, runId: string, workspaceGeneration?: string) =>
-    isTauri()
-      ? apiInvoke<PlanRevision | null>('get_task_plan', {
-          workspaceId,
-          runId,
-          workspaceGeneration,
-        })
-      : get<PlanRevision | null>(`/task_runtime/runs/${runId}/plan`),
-  listTodos: (workspaceId: string, runId: string, workspaceGeneration?: string) =>
-    isTauri()
-      ? apiInvoke<TodoItem[]>('list_task_todos', {
-          workspaceId,
-          runId,
-          workspaceGeneration,
-        })
-      : get<TodoItem[]>(`/task_runtime/runs/${runId}/todos`),
+
   listEvents: (workspaceId: string, runId: string, sinceSeq = '0', workspaceGeneration?: string) =>
     isTauri()
       ? apiInvoke<TaskEventPage>('list_task_events', {
@@ -1223,26 +1455,7 @@ export const taskRuntimeApi = {
           workspaceGeneration,
         })
       : get<RuntimeArtifact[]>(`/task_runtime/runs/${runId}/artifacts`),
-  getProgressLedger: (workspaceId: string, runId: string) =>
-    isTauri()
-      ? apiInvoke<string>('get_progress_ledger', { workspaceId, runId })
-      : get<string>(`/task_runtime/runs/${runId}/progress.md`),
-  listReviews: (workspaceId: string, runId: string, taskId: string) =>
-    isTauri()
-      ? apiInvoke<ReviewResult[]>('list_task_reviews', {
-          workspaceId,
-          runId,
-          taskId,
-        })
-      : get<ReviewResult[]>(`/task_runtime/runs/${runId}/tasks/${taskId}/reviews`),
-  getTaskSummary: (workspaceId: string, runId: string, taskId: string) =>
-    isTauri()
-      ? apiInvoke<TaskExecutionSummary | null>('get_task_summary', {
-          workspaceId,
-          runId,
-          taskId,
-        })
-      : get<TaskExecutionSummary | null>(`/task_runtime/runs/${runId}/tasks/${taskId}/summary`),
+
   listRecoveryBlockers: (workspaceId: string, runId: string, workspaceGeneration?: string) =>
     isTauri()
       ? apiInvoke<RecoveryBlocker[]>('list_recovery_blockers', {
@@ -1278,67 +1491,12 @@ export const taskRuntimeApi = {
   // ── Dynamic task operations ──────────────────────────────────────────
   resumeRun: (workspaceId: string, runId: string, workspaceGeneration: string) =>
     isTauri()
-      ? apiInvoke<TaskRunResumeReceipt>('resume_task_run', {
+      ? apiInvoke<TaskRunResumeResult>('resume_task_run', {
           workspaceGeneration,
           workspaceId,
           runId,
         })
-      : post<TaskRunResumeReceipt>(`/task_runtime/runs/${runId}/resume`, {
-          workspace_id: workspaceId,
-          workspace_generation: workspaceGeneration,
-        }),
-  retryBlockedTask: (
-    workspaceId: string,
-    runId: string,
-    taskId: string,
-    workspaceGeneration: string
-  ) =>
-    isTauri()
-      ? apiInvoke<TaskRetryReceipt>('retry_blocked_task', {
-          workspaceGeneration,
-          workspaceId,
-          runId,
-          taskId,
-        })
-      : post<TaskRetryReceipt>(`/task_runtime/runs/${runId}/tasks/${taskId}/retry`, {
-          workspace_id: workspaceId,
-          workspace_generation: workspaceGeneration,
-        }),
-  resolveRecoveryTask: (
-    workspaceId: string,
-    runId: string,
-    taskId: string,
-    decision: 'skip',
-    workspaceGeneration: string
-  ) =>
-    isTauri()
-      ? apiInvoke<void>('resolve_recovery_task', {
-          workspaceGeneration,
-          workspaceId,
-          runId,
-          taskId,
-          decision,
-        })
-      : post(`/task_runtime/runs/${runId}/tasks/${taskId}/resolve_recovery`, {
-          decision,
-          workspace_id: workspaceId,
-          workspace_generation: workspaceGeneration,
-        }),
-  updateTasks: (
-    workspaceId: string,
-    runId: string,
-    request: TaskUpdateRequest,
-    workspaceGeneration: string
-  ) =>
-    isTauri()
-      ? apiInvoke<PlanRevision>('update_tasks', {
-          workspaceGeneration,
-          workspaceId,
-          runId,
-          request,
-        })
-      : post<PlanRevision>(`/task_runtime/runs/${runId}/tasks/update`, {
-          ...request,
+      : post<TaskRunResumeResult>(`/task_runtime/runs/${runId}/resume`, {
           workspace_id: workspaceId,
           workspace_generation: workspaceGeneration,
         }),
@@ -1461,16 +1619,60 @@ export interface RunDiagnostics {
   } | null;
 }
 
+export interface DiagnosticReadScope extends ProductDataScope {
+  databaseId: string;
+}
+export interface DiagnosticRunList {
+  workspace_id: string;
+  workspace_generation: string;
+  database_id: string;
+  runs: DiagnosticRunSummary[];
+}
 export const runDiagnosticsApi = {
-  list: () =>
-    isTauri()
-      ? apiInvoke<DiagnosticRunSummary[]>('list_diagnostic_runs')
-      : get<DiagnosticRunSummary[]>('/run-diagnostics'),
-  get: (diagnosticId: string) =>
-    isTauri()
-      ? apiInvoke<RunDiagnostics>('get_run_diagnostics', { diagnosticId })
-      : get<RunDiagnostics>(`/run-diagnostics/${diagnosticId}`),
+  list: (scope: ProductDataScope) =>
+    apiInvoke<DiagnosticRunList>('list_diagnostic_runs', { ...scope }),
+  get: (scope: DiagnosticReadScope, diagnosticId: string, cursor?: string | null) =>
+    apiInvoke<RunDiagnosticsPage>('get_run_diagnostics', {
+      ...scope,
+      diagnosticId,
+      cursor: cursor ?? null,
+    }),
+  full: (scope: DiagnosticReadScope, diagnosticId: string) =>
+    apiInvoke<RunDiagnostics>('get_run_diagnostics_full', { ...scope, diagnosticId }),
+  readEvent: (
+    scope: DiagnosticReadScope,
+    reference: TraceEventContentRef,
+    offset = '0',
+    limit = 64 * 1024
+  ) =>
+    apiInvoke<{ bytes: number[]; next_offset: string | null; complete: boolean }>(
+      'read_run_diagnostic_event_content',
+      { ...scope, reference, offset, limit }
+    ),
 };
+
+export interface TraceEventContentRef {
+  snapshot: {
+    store_id: string;
+    scope_id: string;
+    run_id: string;
+    history_epoch: string;
+    event_count: string;
+  };
+  position: string;
+  content_id: string;
+  byte_length: string;
+  sha256: string;
+}
+
+export interface RunDiagnosticsPage {
+  diagnostics: RunDiagnostics;
+  diagnostics_complete: boolean;
+  aggregation_scope: 'event_page';
+  next_cursor: string | null;
+  complete: boolean;
+  deferred_events: TraceEventContentRef[];
+}
 
 // ── Files API ───────────────────────────────────────────────────────
 
@@ -1670,7 +1872,7 @@ export interface SaveAnalysisInput {
 }
 
 function analysisRequiresDesktop<T>(): Promise<T> {
-  return Promise.reject(new Error('文件化分析工作台需要 Eclip 桌面运行时'));
+  return Promise.reject(new Error('文件化分析工作台需要 Echo 桌面运行时'));
 }
 
 export const analysisApi = {
@@ -1760,7 +1962,7 @@ export const terminalApi = {
       request.target ?? (request.projectWorkspaceId ? undefined : { kind: 'local' as const });
     if (!isTauri() && (target?.kind === 'ssh' || request.projectWorkspaceId)) {
       return Promise.reject<TerminalSession>(
-        new Error('SSH terminals require the Eclip desktop application')
+        new Error('SSH terminals require the Echo desktop application')
       );
     }
     return isTauri()
@@ -2082,7 +2284,7 @@ export interface ReviewExportArtifact {
 }
 
 function researchRequiresDesktop<T>(): Promise<T> {
-  return Promise.reject(new Error('文件化研究工作台需要 Eclip 桌面运行时'));
+  return Promise.reject(new Error('文件化研究工作台需要 Echo 桌面运行时'));
 }
 
 export const papersApi = {
@@ -2408,7 +2610,53 @@ export const workspaceApi = {
 
 // ── Evolution API (自进化) ─────────────────────────────────────────
 
+export interface ManagedMemoryEntry {
+  memoryId: string;
+  version: string;
+  status: 'draft' | 'active' | 'superseded' | 'archived';
+  content: string;
+  linkedRule: boolean;
+}
+
+export interface ManagedMemoryPage {
+  entries: ManagedMemoryEntry[];
+  nextCursor: string | null;
+  ruleConflicts?: Array<{ ruleId: string; path: string; message: string }>;
+}
+
+export type ManagedMemoryAction = 'confirm' | 'revise' | 'forget';
+
+interface ManagedMemoryMutation {
+  status:
+    | 'applied'
+    | 'already_confirmed'
+    | 'deleted'
+    | 'conflict'
+    | 'partial_rule_conflict'
+    | 'stale_scope';
+  entry?: ManagedMemoryEntry | null;
+  message?: string | null;
+}
+
 export const evolutionApi = {
+  listManagedMemories: (scope: ProductDataScope, after?: string, limit = 20) =>
+    apiInvoke<ManagedMemoryPage>('list_managed_memories', { ...scope, after, limit }),
+  mutateManagedMemory: (
+    scope: ProductDataScope,
+    memoryId: string,
+    expectedVersion: string,
+    action: ManagedMemoryAction,
+    requestId: string,
+    content?: string
+  ) =>
+    apiInvoke<ManagedMemoryMutation>('mutate_managed_memory', {
+      ...scope,
+      memoryId,
+      expectedVersion,
+      action,
+      requestId,
+      content,
+    }),
   review: (runId?: string) =>
     isTauri()
       ? apiInvoke<{
@@ -3295,13 +3543,68 @@ export const weixinQrApi: WeixinQrApi = {
   forget: (expected_revision) => apiInvoke<void>('forget_weixin_login', { expected_revision }),
 };
 
+export interface WecomQrStatus {
+  challenge_id?: string;
+  configuration_revision: string;
+  phase:
+    | 'idle'
+    | 'generating'
+    | 'waiting_scan'
+    | 'waiting_confirmation'
+    | 'saving'
+    | 'authorized'
+    | 'expired'
+    | 'cancelled'
+    | 'failed'
+    | 'stale';
+  qr_svg?: string;
+  error?: string;
+}
+
+export const wecomQrApi = {
+  begin: (expected_revision: string) =>
+    apiInvoke<WecomQrStatus>('begin_wecom_login', { expected_revision }),
+  status: (challenge_id?: string) =>
+    apiInvoke<WecomQrStatus>('get_wecom_login_status', { challenge_id }),
+  cancel: (challenge_id: string) =>
+    apiInvoke<WecomQrStatus>('cancel_wecom_login', { challenge_id }),
+};
+
+export interface WecomDestination {
+  peer: string;
+  group: boolean;
+  bot_id: string;
+}
+export const wecomNotificationApi = {
+  background: () =>
+    apiInvoke<{ revision: string; wecom: WecomDestination | null }>(
+      'get_wecom_background_notification'
+    ),
+  configure: (
+    expected_revision: string,
+    task: { id: string; definition_id: string } | undefined,
+    peer: string | null,
+    group: boolean
+  ) =>
+    apiInvoke<void>('configure_wecom_notification', {
+      expected_revision,
+      task_id: task?.id,
+      definition_id: task?.definition_id,
+      background: !task,
+      peer,
+      group,
+    }),
+};
 export interface WeixinNotificationConfiguration {
+  wecom?: WecomDestination | null;
+  wecom_available?: boolean;
   enabled: boolean;
   revision: string;
   account_id?: string | null;
 }
 
 export interface WeixinNotificationResult {
+  channel?: 'wecom' | 'weixin';
   configured: boolean;
   run_id: string;
   phase?: string | null;
@@ -3333,12 +3636,22 @@ export const weixinNotificationApi = {
 };
 
 // Existing channel management projects the original application owners.
-export type ManagedChannelId = 'qqbot' | 'feishu' | 'weixin';
+export type ManagedChannelId = 'qqbot' | 'feishu' | 'weixin' | 'wecom';
 export type ChannelSecretUpdate =
   | { action: 'preserve' }
   | { action: 'clear' }
   | { action: 'set'; value: string };
+export type WecomAccessMode = 'all' | 'direct_only' | 'allowlist';
 export interface ManagedChannelsConfiguration {
+  wecom?: {
+    access: WecomAccessMode;
+    enabled: boolean;
+    app_id: string;
+    has_secret: boolean;
+    users: string[];
+    groups: string[];
+    direct: boolean;
+  };
   revision: string;
   weixin?: {
     enabled: boolean;
@@ -3358,6 +3671,7 @@ export interface ManagedChannelsConfiguration {
   session: { timeout_minutes: number };
 }
 export interface ManagedChannelStatus {
+  discovered?: [string, string | null][];
   id: ManagedChannelId;
   registered: boolean;
   configuration_revision: string;
@@ -3380,6 +3694,10 @@ export interface ManagedChannelStatusResponse {
   channels: ManagedChannelStatus[];
 }
 export interface ManagedChannelPatch {
+  access?: WecomAccessMode;
+  users?: string[];
+  groups?: string[];
+  direct?: boolean;
   channel: ManagedChannelId;
   expected_revision: string;
   enabled: boolean;
@@ -3457,7 +3775,7 @@ export interface SchedulerManualResponse {
   error?: string | null;
   run_lookup?: SchedulerRunLookup | null;
   terminal_receipt?: Record<string, unknown> | null;
-  journal_failure?: Record<string, unknown> | null;
+  store_failure?: Record<string, unknown> | null;
 }
 export interface SchedulerEditResponse {
   success: boolean;
@@ -3492,7 +3810,7 @@ export type SchedulerHistoryResponse =
   | {
       success: true;
       page: {
-        journal_identity: string;
+        store_identity: string;
         retained_floor: string;
         snapshot_end_sequence: string;
         events: SchedulerHistoryRecord[];
@@ -3505,7 +3823,7 @@ export type SchedulerHistoryResponse =
       cause: string;
       error?: string;
       retained_floor?: string;
-      current_journal_identity?: string;
+      current_store_identity?: string;
     };
 
 export const schedulerApi = {
@@ -3631,4 +3949,50 @@ export const worktreeApi = {
     apiInvoke<UnattendedWorktreeCleanupResult>('cleanup_unattended_worktrees', {
       ...scope,
     }),
+};
+
+/** 原普通调用控制，不创建另一Agent或伪Task节点。 */
+export const ordinaryInvocationApi = {
+  message: (
+    scope: ProductDataScope,
+    target: OrdinaryInvocationTarget,
+    text: string,
+    commandId: string
+  ) =>
+    isTauri()
+      ? apiInvoke<AgentControlReceipt>('send_agent_invocation_message', {
+          ...scope,
+          target,
+          text,
+          commandId,
+        })
+      : post<AgentControlReceipt>('/agent_invocations/message', {
+          ...scope,
+          target,
+          text,
+          command_id: commandId,
+        }),
+  cancel: (
+    scope: ProductDataScope,
+    target: OrdinaryInvocationTarget,
+    commandId: string,
+    reason?: string
+  ) =>
+    isTauri()
+      ? apiInvoke<AgentControlReceipt>('cancel_agent_invocation', {
+          ...scope,
+          target,
+          commandId,
+          reason,
+        })
+      : post<AgentControlReceipt>('/agent_invocations/cancel', {
+          ...scope,
+          target,
+          command_id: commandId,
+          reason,
+        }),
+  inspect: (scope: ProductDataScope, target: OrdinaryInvocationTarget) =>
+    isTauri()
+      ? apiInvoke<AgentInspectResponse>('inspect_agent_invocation', { ...scope, target })
+      : post<AgentInspectResponse>('/agent_invocations/inspect', { ...scope, target }),
 };

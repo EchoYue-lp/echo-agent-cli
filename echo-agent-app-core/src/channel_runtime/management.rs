@@ -1,8 +1,11 @@
-//! Eclip 对原 ChannelManager 与会话/消息泵 owner 的应用控制。
+//! Echo 对原 ChannelManager 与会话/消息泵 owner 的应用控制。
 //! Configuration publication remains ConfigState-owned. Transport observations
 //! are projections; neither a closed watch nor a discarded waiter settles work.
 
 use super::ChannelSessionCoordinator;
+mod wecom;
+mod wecom_qr;
+pub use wecom_qr::WecomQrStatus;
 #[path = "management/weixin_auth.rs"]
 mod weixin_auth;
 use crate::state::AppState;
@@ -25,6 +28,7 @@ pub use weixin_auth::WeixinQrStatus;
 pub enum ManagedChannel {
     Qqbot,
     Feishu,
+    Wecom,
     Weixin,
 }
 impl ManagedChannel {
@@ -32,6 +36,7 @@ impl ManagedChannel {
         match self {
             Self::Qqbot => "qqbot",
             Self::Feishu => "feishu",
+            Self::Wecom => "wecom",
             Self::Weixin => "weixin",
         }
     }
@@ -80,6 +85,10 @@ pub struct ChannelConfigurationPatch {
     pub webhook_path: Option<String>,
     #[serde(default)]
     pub verification_token: ChannelSecretUpdate,
+    pub access: Option<crate::config::WecomAccessMode>,
+    pub users: Option<Vec<String>>,
+    pub groups: Option<Vec<String>>,
+    pub direct: Option<bool>,
 }
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,12 +153,16 @@ pub struct ChannelRuntime {
     completed_cleanup_failures: Mutex<HashMap<String, Vec<String>>>,
     transport_observers: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     observer_cancel: tokio_util::sync::CancellationToken,
+    wecom_qr: Arc<wecom_qr::ScanOwner>,
+    wecom_sender: Mutex<Option<echo_agent::channels::wecom::WecomSender>>,
     weixin_auth: Arc<weixin_auth::AuthOwner>,
     weixin_auth_action: tokio::sync::Mutex<()>,
     weixin_workspace: Arc<Mutex<Option<String>>>,
     // 仅测试依赖绑定：仍由原构造入口创建真实 poll/sender，不模拟准入或执行。
     #[cfg(test)]
     weixin_fixture_address: Option<std::net::SocketAddr>,
+    #[cfg(test)]
+    wecom_fixture_address: Option<std::net::SocketAddr>,
     weixin_delivery: Mutex<
         Option<(
             crate::config::WeixinAccountConfig,
@@ -175,11 +188,15 @@ impl ChannelRuntime {
             completed_cleanup_failures: Mutex::default(),
             transport_observers: Arc::default(),
             observer_cancel: tokio_util::sync::CancellationToken::new(),
+            wecom_qr: Arc::default(),
+            wecom_sender: Mutex::default(),
             weixin_auth: Arc::default(),
             weixin_auth_action: tokio::sync::Mutex::new(()),
             weixin_workspace: Arc::default(),
             #[cfg(test)]
             weixin_fixture_address: None,
+            #[cfg(test)]
+            wecom_fixture_address: None,
             weixin_delivery: Mutex::default(),
         }
     }
@@ -274,10 +291,59 @@ impl ChannelRuntime {
             webhook_bind,
             webhook_path,
             verification_token,
+            access,
+            users,
+            groups,
+            direct,
         } = patch;
+        // 策略或凭据不可在旧接收者仍可执行时替换。先停止并结算该实例。
+        let _wecom_guard = if matches!(channel, ManagedChannel::Wecom) {
+            let lock = self.operation.lock().await;
+            if state.config.configuration_snapshot().await.1 != expected_revision {
+                return Err("配置已变更，请重新载入".into());
+            }
+            if let Some(handle) = self.handle("wecom")?
+                && handle.management_snapshot().await.handler_attached
+            {
+                return Err("请先断开企业微信，再修改凭据或授权范围".into());
+            }
+            self.wecom_qr.stop().await?;
+            Some(lock)
+        } else {
+            None
+        };
         let receipt = state
             .update_channels_config_owned(expected_revision, move |config| {
                 match channel {
+                    ManagedChannel::Wecom => {
+                        let item = &mut config.wecom;
+                        if item.bot_id != app_id
+                            && matches!(secret, ChannelSecretUpdate::Preserve)
+                            && !item.secret.is_empty()
+                        {
+                            return Err("更换 Bot ID 时请重新填写密钥".into());
+                        }
+                        if item.generation.is_empty()
+                            || item.bot_id != app_id
+                            || !matches!(secret, ChannelSecretUpdate::Preserve)
+                        {
+                            item.generation = uuid::Uuid::new_v4().to_string();
+                        }
+                        item.enabled = enabled;
+                        item.bot_id = app_id;
+                        secret.apply(&mut item.secret)?;
+                        // 旧版表单显式提交名单时保持原限制，不能因清空名单升级为所有人。
+                        item.access = Some(access.unwrap_or_else(|| {
+                            if users.is_some() || groups.is_some() || direct.is_some() {
+                                crate::config::WecomAccessMode::Allowlist
+                            } else {
+                                item.access_mode()
+                            }
+                        }));
+                        item.users = users.unwrap_or_default();
+                        item.groups = groups.unwrap_or_default();
+                        item.direct = direct.unwrap_or(false);
+                    }
                     ManagedChannel::Qqbot => {
                         config.qq.enabled = enabled;
                         config.qq.app_id = app_id;
@@ -327,6 +393,12 @@ impl ChannelRuntime {
                         )
                         .validate()
                         .map_err(|_| "Invalid Weixin credentials".to_string())?;
+                    } else if matches!(channel, ManagedChannel::Wecom) {
+                        config
+                            .wecom
+                            .protocol()
+                            .validate()
+                            .map_err(|e| e.to_string())?;
                     } else {
                         let _validated = plugin_from_config(channel, config)?;
                     }
@@ -344,12 +416,14 @@ impl ChannelRuntime {
     }
     pub async fn status(&self) -> Result<Value, String> {
         let state = self.state()?;
-        let (_, revision) = state.config.configuration_snapshot().await;
+        let (config, revision) = state.config.configuration_snapshot().await;
+        let bot = &config.channels.wecom;
         let mut channels = Vec::new();
         for channel in [
             ManagedChannel::Qqbot,
             ManagedChannel::Feishu,
             ManagedChannel::Weixin,
+            ManagedChannel::Wecom,
         ] {
             let id = channel.id();
             let handle = self.handle(id)?;
@@ -407,6 +481,12 @@ impl ChannelRuntime {
                 "pump_shutdown_settled":pump_settled,"transport":{"phase":"unknown","evidence":Value::Null,"error":Value::Null,"observed_at":Value::Null}}));
             }
         }
+        if let Some(sender) = self.current_wecom()?
+            && sender.matches(&bot.bot_id, &bot.generation)
+            && let Some(view) = channels.iter_mut().find(|row| row["id"] == "wecom")
+        {
+            view["discovered"] = json!(sender.discovered().await);
+        }
         Ok(json!({"configuration_revision":revision,"channels":channels}))
     }
     /// 用户明确放弃一条阻塞原微信会话的待恢复输入。
@@ -427,7 +507,11 @@ impl ChannelRuntime {
             .state
             .upgrade()
             .ok_or_else(|| "Channel runtime owner unavailable".to_string())?;
-        let service = state.conversation_inputs();
+        let runtime = state
+            .chat_runtime_for_scope(&identity.address.workspace_id)
+            .await
+            .map_err(|_| "原工作空间代次已变化或不可用；保留原输入，未执行放弃".to_string())?;
+        let service = runtime.conversation_inputs();
         let snapshot = service
             .list(&identity.address)
             .await
@@ -439,9 +523,8 @@ impl ChannelRuntime {
         else {
             // frontier 不包含已取消项；重复动作只观察原日志的准确终态，
             // 不因其它队列项变化再次取消，也不借当前账户改写原绑定。
-            let (inputs, _) = state
-                .storage
-                .chat_events
+            let (inputs, _) = runtime
+                .chat_events()
                 .channel_input_bindings()
                 .await
                 .map_err(|error| error.to_string())?;
@@ -577,7 +660,13 @@ impl ChannelRuntime {
         state: Arc<AppState>,
         id: &str,
         timeout: u64,
-    ) -> Result<(Arc<dyn MessageHandler>, Option<String>), String> {
+    ) -> Result<
+        (
+            Arc<dyn MessageHandler>,
+            Option<crate::state::ScopedChatRuntime>,
+        ),
+        String,
+    > {
         let existing = self
             .coordinators
             .lock()
@@ -610,10 +699,18 @@ impl ChannelRuntime {
             .transpose()?;
         // Bind the original workspace/runtime once per transport instance.
         // GUI project selection must not retarget later messages or HITL.
-        let bound_product_data = if id == "weixin" {
+        let bound_product_data = if matches!(id, "weixin" | "wecom") {
+            let global_runtime = state.global_chat_runtime();
+            let global_generation = global_runtime
+                .workspace_io_receipt()
+                .host_generation()
+                .to_owned();
             Some(
                 state
-                    .current_product_data()
+                    .product_data_for_scope(
+                        global_runtime.execution_scope().workspace_id(),
+                        &global_generation,
+                    )
                     .await
                     .map_err(|error| error.to_string())?,
             )
@@ -625,9 +722,7 @@ impl ChannelRuntime {
             .map(|scope| scope.runtime().clone());
         let bound_workspace_generation =
             bound_product_data.as_ref().map(|scope| scope.generation());
-        let bound_workspace = bound_runtime
-            .as_ref()
-            .map(|runtime| runtime.execution_scope().workspace_id().to_string());
+        let factory_runtime = bound_runtime.clone();
         let weixin_identity = weixin_account
             .as_ref()
             .map(|account| (account.account_id.clone(), account.generation.clone()));
@@ -647,12 +742,12 @@ impl ChannelRuntime {
                     instance.clone(),
                     coordinator.clone(),
                 )
-                .with_admission_gate(admission.clone())
-                .with_gui_hitl_factory(gui_hitl.clone());
-                if let Some(runtime) = bound_runtime.as_ref() {
+                .with_admission_gate(admission.clone());
+                if let Some(runtime) = factory_runtime.as_ref() {
                     handler = handler.with_bound_control_runtime(runtime.clone());
                     handler.bound_workspace_generation = bound_workspace_generation.clone();
                 }
+                handler = handler.with_gui_hitl_factory(gui_hitl.clone());
                 if let Some(delivery) = weixin_delivery.as_ref() {
                     handler = handler.with_weixin_delivery(delivery.clone());
                     if let Some((account, generation)) = weixin_identity.as_ref() {
@@ -674,12 +769,19 @@ impl ChannelRuntime {
                     weixin_auth::ScannerHandler::new(handler, account)
                         .with_coordinator(recovery_coordinator),
                 ),
-                bound_workspace,
+                bound_runtime,
             ));
         }
-        Ok((handler, bound_workspace))
+        Ok((handler, bound_runtime))
     }
     async fn stop_selected(&self, handle: &ChannelHandle) -> Result<Vec<String>, String> {
+        self.stop_selected_with_pending(handle, false).await
+    }
+    async fn stop_selected_with_pending(
+        &self,
+        handle: &ChannelHandle,
+        suppress_pending: bool,
+    ) -> Result<Vec<String>, String> {
         let coordinators = self
             .coordinators
             .lock()
@@ -687,12 +789,108 @@ impl ChannelRuntime {
             .get(handle.id())
             .cloned()
             .unwrap_or_default();
+        // Freeze original runtime scopes before session-end removes their wake handles.
+        let mut output_scopes = Vec::new();
+        let mut output_runtimes = std::collections::BTreeMap::new();
+        if suppress_pending {
+            for coordinator in &coordinators {
+                for wake in coordinator
+                    .session_wakes
+                    .lock()
+                    .map_err(|_| "Original session scopes unavailable")?
+                    .values()
+                {
+                    if let (Some(instance), Some(runtime)) = (
+                        &wake.wiring.session_instance,
+                        &wake.wiring.bound_control_runtime,
+                    ) {
+                        output_runtimes.insert(
+                            runtime.execution_scope().workspace_id().to_string(),
+                            runtime.clone(),
+                        );
+                        output_scopes.push((
+                            runtime.execution_scope().workspace_id().to_string(),
+                            super::AppChannelMessageHandler::conversation_id(
+                                instance.channel_id(),
+                                instance.conversation_id(),
+                                instance.sender_id(),
+                            ),
+                            None::<String>,
+                        ));
+                    }
+                }
+            }
+        }
+        let original_account = if suppress_pending && handle.id() == "weixin" {
+            self.weixin_delivery
+                .lock()
+                .map_err(|_| "Original Weixin account unavailable")?
+                .as_ref()
+                .map(|(account, _)| (account.account_id.clone(), account.generation.clone()))
+        } else {
+            None
+        };
         let mut unknown = Vec::new();
         let mut completed_failures = Vec::new();
         for coordinator in &coordinators {
             if let Err(error) = coordinator.begin_input_pump_shutdown() {
                 unknown.push(error);
             }
+        }
+        if suppress_pending {
+            for coordinator in &coordinators {
+                for slot in coordinator
+                    .input_pumps
+                    .lock()
+                    .map_err(|_| "Original output slots unavailable")?
+                    .values()
+                {
+                    for (workspace, conversation) in slot.output_scopes()? {
+                        output_scopes.push((workspace, conversation, None));
+                    }
+                }
+            }
+        }
+        // Pin current physical namespaces before physical session cleanup releases
+        // the last live writer. A deleted/replaced journal cannot be recreated here.
+        let state = self.state()?;
+        let mut output_capabilities = Vec::new();
+        if suppress_pending {
+            for (workspace, _, _) in &output_scopes {
+                if !output_runtimes.contains_key(workspace) {
+                    let runtime = state
+                        .chat_runtime_for_scope(workspace)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    output_runtimes.insert(workspace.clone(), runtime);
+                }
+            }
+            let runtimes = output_runtimes.clone();
+            let scopes = output_scopes.clone();
+            output_capabilities = crate::chat_event_log::channel_io(move || {
+                let mut captured = Vec::new();
+                for (workspace, conversation, root) in scopes {
+                    let runtime = runtimes.get(&workspace).ok_or(
+                        crate::chat_event_log::ChatEventLogError::NativeHistoryReadChanged,
+                    )?;
+                    let log = runtime.chat_events();
+                    match log.channel_existing_origin(
+                        &workspace,
+                        &conversation,
+                        root.as_deref().unwrap_or("channel-stop"),
+                    ) {
+                        Ok(origin) => {
+                            captured.push((workspace, conversation, root, runtime.clone(), origin))
+                        }
+                        Err(crate::chat_event_log::ChatEventLogError::NativeHistoryReadChanged) => {
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok::<_, crate::chat_event_log::ChatEventLogError>(captured)
+            })
+            .await?
+            .map_err(|error| error.to_string())?;
         }
         if let Err(error) = handle.stop().await {
             unknown.push(error.to_string());
@@ -710,6 +908,94 @@ impl ChannelRuntime {
             {
                 unknown.push("Original channel foreground ownership remains unsettled".to_string());
             }
+        }
+        if suppress_pending && unknown.is_empty() {
+            let state = self.state()?;
+            if let Some((account, generation)) = original_account {
+                let (inputs, complete) =
+                    super::channel_input_inventory(&state, &state.global_chat_runtime(), true)
+                        .await?;
+                if !complete {
+                    return Err(
+                        "Original channel output inventory is incomplete after physical Stop"
+                            .into(),
+                    );
+                }
+                for (_, input) in inputs {
+                    if input
+                        .payload
+                        .channel_binding
+                        .as_ref()
+                        .is_some_and(|binding| {
+                            binding.account_id == account
+                                && binding.credential_generation == generation
+                        })
+                        && let Some(root) = input.receipt.turn_id
+                    {
+                        output_scopes.push((
+                            input.receipt.identity.address.workspace_id,
+                            input.receipt.identity.address.conversation_id,
+                            Some(root),
+                        ));
+                    }
+                }
+            }
+            for (workspace, _, _) in &output_scopes {
+                if !output_runtimes.contains_key(workspace) {
+                    let runtime = state
+                        .chat_runtime_for_scope(workspace)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    output_runtimes.insert(workspace.clone(), runtime);
+                }
+            }
+            crate::chat_event_log::channel_io(move || {
+                // Inventory-only roots were already closed before restart; bind
+                // their still-existing namespace, without a create fallback.
+                for (workspace, conversation, root) in output_scopes {
+                    if output_capabilities.iter().any(
+                        |(known_workspace, known_conversation, known_root, _, _)| {
+                            known_workspace == &workspace
+                                && known_conversation == &conversation
+                                && (known_root.is_none() || known_root == &root)
+                        },
+                    ) {
+                        continue;
+                    }
+                    let runtime = output_runtimes.get(&workspace).ok_or(
+                        crate::chat_event_log::ChatEventLogError::NativeHistoryReadChanged,
+                    )?;
+                    let log = runtime.chat_events();
+                    match log.channel_existing_origin(
+                        &workspace,
+                        &conversation,
+                        root.as_deref().unwrap_or("channel-stop"),
+                    ) {
+                        Ok(origin) => output_capabilities.push((
+                            workspace,
+                            conversation,
+                            root,
+                            runtime.clone(),
+                            origin,
+                        )),
+                        Err(crate::chat_event_log::ChatEventLogError::NativeHistoryReadChanged) => {
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                for (workspace, conversation, root, runtime, origin) in output_capabilities {
+                    let log = runtime.chat_events();
+                    log.suppress_pending_channel_output(
+                        &workspace,
+                        &conversation,
+                        root.as_deref(),
+                        &origin,
+                    )?;
+                }
+                Ok::<_, crate::chat_event_log::ChatEventLogError>(())
+            })
+            .await?
+            .map_err(|error| error.to_string())?;
         }
         self.completed_cleanup_failures
             .lock()
@@ -740,6 +1026,27 @@ impl ChannelRuntime {
         action: ChannelControlAction,
     ) -> Result<Value, String> {
         let _operation = self.operation.lock().await;
+        self.control_locked(
+            channel,
+            expected_revision,
+            expected_mutation_epoch,
+            expected_applied_revision,
+            action,
+            false,
+        )
+        .await
+    }
+
+    // 原 operation 锁同时保护扫码提交和启动，避免断开操作后迟到的授权又重启连接。
+    async fn control_locked(
+        &self,
+        channel: ManagedChannel,
+        expected_revision: String,
+        expected_mutation_epoch: Option<String>,
+        expected_applied_revision: Option<String>,
+        action: ChannelControlAction,
+        from_scan: bool,
+    ) -> Result<Value, String> {
         if !matches!(action, ChannelControlAction::Stop) && !self.accepting.load(Ordering::Acquire)
         {
             return Err("Channel management is shutting down".to_string());
@@ -776,19 +1083,23 @@ impl ChannelRuntime {
         if !matches!(action, ChannelControlAction::Stop) && revision != expected_revision {
             return Err("Channel configuration changed; reload before applying".to_string());
         }
+        if matches!(channel, ManagedChannel::Wecom) && !from_scan {
+            self.wecom_qr.stop().await?;
+        }
         if matches!(channel, ManagedChannel::Weixin) {
             self.weixin_auth.cancel();
             self.weixin_auth.wait().await?;
         }
         if matches!(action, ChannelControlAction::Stop) {
             if let Some(handle) = current {
-                self.stop_selected(&handle).await?;
+                self.stop_selected_with_pending(&handle, true).await?;
             }
             return self.status().await;
         }
         let enabled = match channel {
             ManagedChannel::Qqbot => config.channels.qq.enabled,
             ManagedChannel::Feishu => config.channels.feishu.enabled,
+            ManagedChannel::Wecom => config.channels.wecom.enabled,
             ManagedChannel::Weixin => config.channels.weixin.enabled,
         };
         if !enabled {
@@ -843,7 +1154,7 @@ impl ChannelRuntime {
         let handle = self
             .handle(id)?
             .ok_or_else(|| "Original channel registration missing".to_string())?;
-        let (handler, bound_workspace) = self
+        let (handler, bound_runtime) = self
             .handler(state.clone(), id, config.channels.session.timeout_minutes)
             .await?;
         let started = handle.start(handler.clone()).await;
@@ -852,7 +1163,9 @@ impl ChannelRuntime {
                 .weixin_workspace
                 .lock()
                 .map_err(|_| "Weixin original workspace binding unavailable".to_string())? =
-                bound_workspace;
+                bound_runtime
+                    .as_ref()
+                    .map(|runtime| runtime.execution_scope().workspace_id().into());
         }
         self.watch_original_transport(&handle).await?;
         started.map_err(|error| error.to_string())?;
@@ -867,7 +1180,9 @@ impl ChannelRuntime {
                 .cloned()
                 .ok_or_else(|| "original channel coordinator missing".to_string())?;
             coordinator.start_channel_recovery_initialization(
-                state,
+                state.clone(),
+                bound_runtime
+                    .ok_or_else(|| "original Weixin global runtime unavailable".to_string())?,
                 handler,
                 handle.clone(),
                 account.account_id,
@@ -899,11 +1214,13 @@ impl ChannelRuntime {
             ManagedChannel::Qqbot,
             ManagedChannel::Feishu,
             ManagedChannel::Weixin,
+            ManagedChannel::Wecom,
         ] {
             let (config, revision) = state.config.configuration_snapshot().await;
             let enabled = match channel {
                 ManagedChannel::Qqbot => config.channels.qq.enabled,
                 ManagedChannel::Feishu => config.channels.feishu.enabled,
+                ManagedChannel::Wecom => config.channels.wecom.enabled,
                 ManagedChannel::Weixin => config.channels.weixin.enabled,
             };
             let epoch = match self.handle(channel.id()) {
@@ -963,6 +1280,7 @@ impl ChannelRuntime {
             "qqbot" => "qqbot",
             "feishu" => "feishu",
             "weixin" => "weixin",
+            "wecom" => "wecom",
             _ => "other",
         };
         let initial = if receiver.has_changed().is_err() {
@@ -999,6 +1317,7 @@ impl ChannelRuntime {
 
     fn close_admission(&self) -> Result<(), String> {
         self.accepting.store(false, Ordering::Release);
+        self.wecom_qr.cancel();
         self.weixin_auth.cancel();
         let coordinators = self
             .coordinators
@@ -1021,7 +1340,8 @@ impl ChannelRuntime {
         }
     }
     fn no_registered_owners(&self) -> Result<bool, String> {
-        Ok(!self.weixin_auth.has_operation()
+        Ok(!self.wecom_qr.has_operation()
+            && !self.weixin_auth.has_operation()
             && self
                 .manager
                 .lock()
@@ -1124,6 +1444,7 @@ impl ChannelRuntime {
         let observers = self.transport_observers.clone();
         let observer_cancel = self.observer_cancel.clone();
         let root = self.root();
+        let scan = self.wecom_qr.clone();
         let authentication = self.weixin_auth.clone();
         let weixin_workspace = self.weixin_workspace.clone();
         let (sender, receiver) = tokio::sync::watch::channel(None);
@@ -1131,6 +1452,9 @@ impl ChannelRuntime {
             let _operation = operation.lock().await;
             let mut failures = Vec::new();
             let mut physically_settled = true;
+            if let Err(error) = scan.stop().await {
+                failures.push(error);
+            }
             if let Err(error) = authentication.wait().await {
                 physically_settled = false;
                 failures.push(error);
@@ -1262,7 +1586,7 @@ async fn original_shutdown_facts(
         let manager = manager
             .lock()
             .map_err(|_| "Original manager unavailable".to_string())?;
-        ["qqbot", "feishu", "weixin"]
+        ["qqbot", "feishu", "weixin", "wecom"]
             .into_iter()
             .filter_map(|id| manager.get_owned(id))
             .collect::<Vec<_>>()
@@ -1337,6 +1661,7 @@ fn configuration_view(config: &crate::config::ChannelsConfig, revision: &str) ->
     json!({"revision":revision,"qq":{"enabled":config.qq.enabled,"app_id":config.qq.app_id,"has_secret":!config.qq.client_secret.is_empty()},
         "feishu":{"enabled":config.feishu.enabled,"app_id":config.feishu.app_id,"has_secret":!config.feishu.app_secret.is_empty(),"mode":config.feishu.mode,
             "webhook_bind":config.feishu.webhook_bind,"webhook_path":config.feishu.webhook_path,"has_verification_token":config.feishu.webhook_verification_token.as_ref().is_some_and(|token|!token.is_empty())},
+        "wecom":{"access":config.wecom.access_mode(),"enabled":config.wecom.enabled,"app_id":config.wecom.bot_id,"has_secret":!config.wecom.secret.is_empty(),"users":config.wecom.users,"groups":config.wecom.groups,"direct":config.wecom.direct},
         "weixin":{"enabled":config.weixin.enabled,"has_credential":config.weixin.account.is_some(),"account_id":config.weixin.account.as_ref().map(|account|&account.account_id)},
         "session":{"timeout_minutes":config.session.timeout_minutes}})
 }
@@ -1347,6 +1672,7 @@ fn transport_evidence_name(evidence: ChannelTransportEvidence) -> &'static str {
         ChannelTransportEvidence::QqSessionResumed => "qq_session_resumed",
         ChannelTransportEvidence::FeishuWebSocketHandshake => "feishu_websocket_handshake",
         ChannelTransportEvidence::LocalWebhookListener => "local_webhook_listener",
+        ChannelTransportEvidence::WecomSubscribed => "wecom_subscribed",
         ChannelTransportEvidence::WeixinAuthenticatedPoll => "weixin_authenticated_poll",
     }
 }
@@ -1426,6 +1752,7 @@ fn plugin_from_config(
     config: &crate::config::ChannelsConfig,
 ) -> Result<Box<dyn ChannelPlugin>, String> {
     match channel {
+        ManagedChannel::Wecom => Err("企业微信需要原应用数据库".into()),
         ManagedChannel::Weixin => {
             Err("Weixin requires the original runtime credential owner".to_string())
         }
@@ -1833,10 +2160,13 @@ mod tests {
         }
         Ok(())
     }
-    async fn state(temp: &std::path::Path) -> anyhow::Result<Arc<AppState>> {
+    pub(super) async fn state(temp: &std::path::Path) -> anyhow::Result<Arc<AppState>> {
+        let (conversations, runtime_state) = crate::channel_runtime::test_channel_stores(temp)?;
         let agent = crate::agent_handle::AgentHandle::new(
             echo_agent::agent::ReactAgentBuilder::new()
                 .llm_client(Arc::new(echo_agent::testing::MockLlmClient::new()))
+                .conversation_store(conversations.clone())
+                .state_store(runtime_state.clone())
                 .build()?,
         );
         Ok(Arc::new(
@@ -1844,8 +2174,8 @@ mod tests {
                 agent,
                 None,
                 Arc::new(crate::hitl::HitlDispatcher::new()),
-                None,
-                None,
+                Some(conversations),
+                Some(runtime_state),
                 Default::default(),
                 Arc::new(crate::mcp_config_runtime::McpConfigRuntime::from_snapshot(
                     temp.join("mcp.json"),
@@ -2442,8 +2772,10 @@ mod tests {
     #[tokio::test]
     async fn shutdown_retry_reports_original_failure_before_a_fresh_pending_observation()
     -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let state = state(temp.path()).await?;
         let (plugin, probe) = test_support::channel(false, true, false);
-        let channels = ChannelRuntime::with_original_test_plugin(Weak::new(), plugin)
+        let channels = ChannelRuntime::with_original_test_plugin(Arc::downgrade(&state), plugin)
             .map_err(anyhow::Error::msg)?;
         channels.begin_shutdown().map_err(anyhow::Error::msg)?;
         let mut first = {
@@ -2551,6 +2883,38 @@ mod tests {
             .await
             .map_err(anyhow::Error::msg)?;
         assert_eq!(probe.stops.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wecom_configuration_is_redacted_and_requires_explicit_account_change()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let state = state(temp.path()).await?;
+        let runtime = ChannelRuntime::new(&state);
+        let revision = state.config.configuration_snapshot().await.1;
+        let patch = json!({"channel":"wecom","expected_revision":revision,"enabled":true,"app_id":"bot","secret":{"action":"set","value":"hidden-credential"},"users":["u"],"groups":["g"],"direct":true});
+        let saved = runtime
+            .save_configuration(serde_json::from_value(patch.clone())?)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(saved["wecom"]["users"], json!(["u"]));
+        assert_eq!(saved["wecom"]["has_secret"], true);
+        assert!(!saved.to_string().contains("hidden-credential"));
+        let mut changed = patch;
+        changed["expected_revision"] = saved["revision"].clone();
+        changed["app_id"] = json!("other");
+        changed["secret"] = json!({"action":"preserve"});
+        assert!(
+            runtime
+                .save_configuration(serde_json::from_value(changed)?)
+                .await
+                .is_err()
+        );
+        let config = crate::config::load_config_file(&temp.path().join("eko.yaml"))
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(config.channels.wecom.bot_id, "bot");
+        assert!(!format!("{:?}", config.channels.wecom).contains("hidden-credential"));
         Ok(())
     }
 

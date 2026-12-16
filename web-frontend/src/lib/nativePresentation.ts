@@ -1,3 +1,4 @@
+import { nativeSequence, compareNativeSequence } from './nativeSequence';
 import type {
   ChatEventEnvelope,
   NativeJournalCursor,
@@ -21,7 +22,10 @@ export function isNativeJournalCursor(
   value: NativeJournalCursor | null | undefined
 ): value is NativeJournalCursor {
   return Boolean(
-    value && value.stream_id && Number.isSafeInteger(value.sequence) && value.sequence > 0
+    value &&
+    value.stream_id &&
+    nativeSequence(value.sequence) !== undefined &&
+    nativeSequence(value.sequence)! > 0n
   );
 }
 
@@ -33,7 +37,19 @@ export function earliestNativeJournalCursor(
   if (!isNativeJournalCursor(next)) return previous;
   if (!isNativeJournalCursor(previous)) return next;
   if (previous.stream_id !== next.stream_id) return null;
-  return next.sequence < previous.sequence ? next : previous;
+  return compareNativeSequence(next.sequence, previous.sequence) === -1 ? next : previous;
+}
+
+/** Keep the same Unicode preview contract as the original journal projection. */
+function boundedQuestionPrompt(prompt: string): string {
+  let preview = '';
+  let count = 0;
+  for (const character of prompt.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')) {
+    if (count >= 500) return `${preview}…`;
+    preview += character;
+    count += 1;
+  }
+  return preview;
 }
 
 /** 只从同一个已解码原envelope摘引用；不构造发布、终态或用量事件。 */
@@ -43,7 +59,35 @@ export function presentationRecordFromEnvelope(
   const cursor = { stream_id: envelope.stream_id, sequence: envelope.sequence };
   if (!isNativeJournalCursor(cursor)) return null;
   let payload: NativePresentationRecord['payload'];
-  if (envelope.payload.source === 'agent') {
+  const source = envelope.payload.source;
+  if (
+    source === 'approval_request' ||
+    source === 'input_request' ||
+    source === 'selection_request'
+  ) {
+    const event = envelope.payload.event;
+    const identity = event.identity;
+    if (
+      !identity ||
+      identity.request_id !== event.request_id ||
+      (source === 'approval_request' && identity.kind !== 'approval') ||
+      (source === 'input_request' && identity.kind !== 'input') ||
+      (source === 'selection_request' && identity.kind !== 'selection')
+    )
+      return null;
+    payload = {
+      kind: 'question_request',
+      data: { request_id: event.request_id, identity, prompt: boundedQuestionPrompt(event.prompt) },
+    };
+  } else if (source === 'hitl_request_released') {
+    payload = {
+      kind: 'question_released',
+      data: {
+        identity: envelope.payload.event.identity,
+        outcome: envelope.payload.event.outcome,
+      },
+    };
+  } else if (source === 'agent') {
     const agent = envelope.payload.event;
     if (
       agent.conversation_id !== envelope.conversation_id ||
@@ -76,9 +120,12 @@ export function presentationRecordFromEnvelope(
     const event = envelope.payload.event;
     if (
       event.workspace_id !== envelope.workspace_id ||
-      event.conversation_id !== envelope.conversation_id ||
-      event.scope !== 'subagent' ||
-      ![
+      event.conversation_id !== envelope.conversation_id
+    )
+      return null;
+    if (
+      event.scope === 'subagent' &&
+      [
         'started',
         'completed',
         'failed',
@@ -88,8 +135,8 @@ export function presentationRecordFromEnvelope(
         'isolation_observed',
       ].includes(event.event)
     )
-      return null;
-    payload = { kind: 'subagent', data: { event } };
+      payload = { kind: 'subagent', data: { event } };
+    else return null;
   } else return null;
   return {
     cursor,
@@ -117,6 +164,17 @@ export function recordBelongsToTurn(
     record.scope.root_turn_id !== source.root_turn_id
   )
     return false;
+  // 运行级提交通常没有父execution见证；root/cursor只能排序，不能授权归属。
+  // 无精确关联的记录由会话级运行活动区去重展示，不能复制到同root每个续接轮。
+
+  if (record.payload.kind === 'question_request' || record.payload.kind === 'question_released') {
+    const scope = record.payload.data.identity.scope;
+    return (
+      (scope.workspace_id == null || scope.workspace_id === source.workspace_id) &&
+      (scope.conversation_id == null || scope.conversation_id === source.conversation_id) &&
+      (scope.turn_id == null || scope.turn_id === source.turn_id)
+    );
+  }
   if (record.payload.kind === 'subagent') {
     const event = record.payload.data.event;
     return (
@@ -144,6 +202,51 @@ export function uniquePresentationRecords(
   });
 }
 
+/**
+ * 冷恢复后这份记录能支持多精确的展示口径。
+ *
+ * 只复用已解码的补充事实，不重新解析事件：
+ * - `presentation_unavailable`：后端明确说补充不可读；
+ * - 同一 source 的两份补充 `journal_identity` 不一致：`savedPresentationBySource`
+ *   已置为 null，说明无法判断哪一份才是同一条日志；
+ * - `prefix_complete === false`：只看到了一段前缀，缺口之前可能还有记录；
+ * - 有 turn_source 却完全没有补充：老记录或写入失败，不能当作"从未启动子智能体"。
+ */
+export interface PresentationReadAssessment {
+  status: 'complete' | 'incomplete';
+  reasons: string[];
+}
+
+export function assessPresentationRead(
+  messages: readonly SavedMessage[],
+  sources: Map<string, NativePresentationSupplement | null>
+): PresentationReadAssessment {
+  const reasons = new Set<string>();
+  for (const message of messages) {
+    if (message.presentation_unavailable) reasons.add('展示补充不可用');
+    const source = message.turn_source;
+    if (!source) {
+      if (message.role === 'assistant') reasons.add('历史回复缺少可信执行来源');
+      continue;
+    }
+    const key = nativeSourceKey(source);
+    const value = sources.get(key);
+    if (value === undefined) {
+      reasons.add('历史记录缺少展示补充');
+      continue;
+    }
+    if (value === null) {
+      reasons.add('同一来源的展示补充存在冲突');
+      continue;
+    }
+    if (!value.prefix_complete) reasons.add('展示补充只包含事件前缀');
+  }
+  return {
+    status: reasons.size === 0 ? 'complete' : 'incomplete',
+    reasons: [...reasons],
+  };
+}
+
 /** 一页只传一份源补充，恢复时共享给同source的所有行，不受可见窗口/页首影响。 */
 export function savedPresentationBySource(
   messages: readonly SavedMessage[]
@@ -169,4 +272,75 @@ export function savedPresentationBySource(
     } else sources.set(key, value);
   }
   return sources;
+}
+
+/** Bind tools only inside the message's independently verified runtime source. */
+export function nativeToolMessageBindings(
+  messages: readonly SavedMessage[],
+  presentations: ReadonlyMap<string, NativePresentationSupplement | null>,
+  workspaceId: string,
+  conversationId: string
+): ReadonlyMap<string, string> {
+  const counts = new Map<string, number>();
+  for (const message of messages)
+    for (const call of message.tool_calls ?? [])
+      counts.set(call.id, (counts.get(call.id) ?? 0) + 1);
+
+  const calls = new Map<string, { source: NativeTurnSource; record: NativePresentationRecord }[]>();
+  for (const value of presentations.values()) {
+    if (
+      !value?.prefix_complete ||
+      value.source.workspace_id !== workspaceId ||
+      value.source.conversation_id !== conversationId
+    )
+      continue;
+    for (const record of uniquePresentationRecords(value.records)) {
+      if (
+        record.payload.kind !== 'tool_call' ||
+        !record.payload.data.publication_event_id ||
+        !record.event_id ||
+        !record.content_hash ||
+        !isNativeJournalCursor(record.cursor) ||
+        ![0, -1].includes(
+          compareNativeSequence(record.cursor.sequence, value.through_sequence) ?? 1
+        ) ||
+        !recordBelongsToTurn(record, value.source)
+      )
+        continue;
+      const entries = calls.get(record.payload.data.call_id) ?? [];
+      entries.push({ source: value.source, record });
+      calls.set(record.payload.data.call_id, entries);
+    }
+  }
+
+  const owners = new Map<string, string>();
+  for (const message of messages) {
+    const requested = message.tool_calls ?? [];
+    if (
+      message.role !== 'assistant' ||
+      message.internal_agent ||
+      message.presentation_unavailable ||
+      !message.turn_source ||
+      requested.length === 0
+    )
+      continue;
+    const sourceKey = nativeSourceKey(message.turn_source);
+    const matches = requested.map((call) =>
+      counts.get(call.id) !== 1
+        ? []
+        : (calls.get(call.id) ?? []).filter(
+            ({ source, record }) =>
+              record.payload.kind === 'tool_call' &&
+              record.payload.data.name === call.function.name &&
+              nativeSourceKey(source) === sourceKey
+          )
+    );
+    if (matches.some((entries) => entries.length !== 1)) continue;
+    for (const entries of matches) {
+      const binding = entries.at(0);
+      if (binding?.record.payload.kind === 'tool_call')
+        owners.set(binding.record.payload.data.call_id, binding.record.scope.message_id);
+    }
+  }
+  return owners;
 }

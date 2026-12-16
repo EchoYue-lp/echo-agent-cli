@@ -17,16 +17,8 @@ export type ExecEvent = {
   conversation_id: string;
   run_id: string;
   scope: ExecEventScope;
-  /**
-   * Plan node identity. Present on task and Subagent events.
-   */
-  task_id: string | null;
-  /**
-   * One concrete Subagent execution identity
-   * (`{run_id}:{task_id}:{plan_revision}:{attempt}`).
-   * Present only when `scope == Subagent`.
-   */
-  subagent_run_id: string | null;
+  /** 本次真实调用身份；运行事件可缺席。 */
+  execution_id: string | null;
   event: RuntimeEventKind;
   agent: string | null;
   payload: unknown;

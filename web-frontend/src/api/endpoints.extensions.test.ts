@@ -10,7 +10,6 @@ vi.mock('../lib/tauri-bridge', () => bridge);
 
 import {
   assertExtensionReceiptScope,
-  browserExtensionDisposition,
   extensionApi,
   hooksApi,
   mcpConfigDisposition,
@@ -49,13 +48,13 @@ describe('typed Extension IPC adapters', () => {
       request_id: 'request-1',
       operation_id: 'operation-1',
       scope: requestScope,
-      extension: 'browser',
-      command: { action: 'tabs', tab_action: 'select', index: 3, url: null },
+      extension: 'hooks',
+      command: { action: 'list' },
     };
     const receipt: ExtensionCommandReceipt = {
-      extension: 'browser',
+      extension: 'hooks',
       meta,
-      receipt: { action: 'tabs', message: 'Browser tabs completed.' },
+      receipt: { action: 'listed', sources: { items: [], omitted: 0 } },
     };
     bridge.apiInvoke.mockResolvedValue(receipt);
 
@@ -185,30 +184,6 @@ describe('typed Extension IPC adapters', () => {
         }),
       })
     );
-  });
-
-  it('rejects failed and degraded Browser receipts instead of dropping status', () => {
-    for (const status of ['failed', 'degraded'] as const) {
-      const receipt: ExtensionCommandReceipt = {
-        extension: 'browser',
-        meta: { ...meta, status, error: `browser ${status}` },
-        receipt: null,
-      };
-      expect(() => browserExtensionDisposition(receipt)).toThrow(`browser ${status}`);
-    }
-  });
-
-  it('projects committed Browser receipts as pending, never settled', () => {
-    const receipt: ExtensionCommandReceipt = {
-      extension: 'browser',
-      meta: { ...meta, status: 'committed' },
-      receipt: { action: 'navigate', message: 'Navigation policy committed' },
-    };
-
-    expect(browserExtensionDisposition(receipt)).toEqual({
-      status: 'pending',
-      message: 'Navigation policy committed',
-    });
   });
 
   it('projects committed MCP config as pending, never success', () => {

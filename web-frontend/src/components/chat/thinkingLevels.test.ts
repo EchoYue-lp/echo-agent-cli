@@ -23,3 +23,30 @@ describe('thinking level options', () => {
     expect(isKnownThinkingLevel('ultra')).toBe(false);
   });
 });
+
+it('shows effective provider modes without synthetic levels', () => {
+  const labels = (model: string, levels: string[]) =>
+    thinkingLevelOptions(levels, model).map((item) => item.label);
+  expect(labels('glm-5.4', ['low', 'high', 'max'])).toEqual(['自动（最高）', '低', '高', '最高']);
+  expect(labels('glm-5.2', ['none', 'high', 'max'])).toEqual([
+    '自动（最高）',
+    '关闭',
+    '高',
+    '最高',
+  ]);
+  expect(labels('kimi-k3.1-pro', ['low', 'high', 'max'])).toEqual([
+    '自动（最高）',
+    '低',
+    '高',
+    '最高',
+  ]);
+  expect(labels('kimi-k2.7-code', [])).toEqual(['始终思考']);
+  expect(labels('kimi-k2.6', ['none', 'high'])).toEqual(['自动', '关闭', '开启']);
+  expect(labels('deepseek-flash', ['none', 'low', 'high', 'max'])).toEqual([
+    '自动（高）',
+    '关闭',
+    '低',
+    '高',
+    '最高',
+  ]);
+});

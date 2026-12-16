@@ -25,7 +25,7 @@ launch_domain="gui/$(id -u)"
 
 start_soak() {
   hours="$1"
-  output_dir="$repo_root/.eko/soak/m5-${hours}h"
+  output_dir="$repo_root/.echo/soak/m5-${hours}h"
   pid_file="$output_dir/process.pid"
   log_file="$output_dir/process.log"
   error_log="$output_dir/process.err.log"

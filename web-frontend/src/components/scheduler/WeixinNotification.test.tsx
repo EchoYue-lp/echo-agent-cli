@@ -7,8 +7,12 @@ const api = vi.hoisted(() => ({
   configuration: vi.fn(),
   configure: vi.fn(),
   result: vi.fn(),
+  wecom: vi.fn(),
 }));
-vi.mock('../../api/endpoints', () => ({ weixinNotificationApi: api }));
+vi.mock('../../api/endpoints', () => ({
+  weixinNotificationApi: api,
+  wecomNotificationApi: { configure: api.wecom },
+}));
 
 function deferred<T>() {
   let resolve: ((value: T) => void) | undefined;
@@ -141,4 +145,44 @@ it('ignores a late result after changing runs and stops on no frozen obligation'
   expect(screen.queryByText('微信已接受结果通知')).toBeNull();
   await act(async () => vi.advanceTimersByTimeAsync(10000));
   expect(api.result.mock.calls).toEqual([['run-1'], ['run-2']]);
+});
+
+it('selects a WeCom group for the original scheduler definition and displays its receipt', async () => {
+  api.configuration.mockResolvedValue({ enabled: false, revision: 'rev', wecom_available: true });
+  api.result.mockResolvedValue({
+    configured: true,
+    run_id: 'r',
+    channel: 'wecom',
+    outcome: 'completed',
+  });
+  render(
+    <>
+      <WeixinNotificationConfiguration task={{ id: 't', definition_id: 'd' }} />
+      <WeixinNotificationResult runId="r" />
+    </>
+  );
+  await settle();
+  expect(screen.getByText('企业微信已接受结果通知')).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('定时任务企微目标类型'), { target: { value: 'group' } });
+  fireEvent.change(screen.getByLabelText('定时任务企微目标 ID'), { target: { value: 'g' } });
+  fireEvent.click(screen.getByRole('button', { name: '启用定时任务企微通知' }));
+  await settle();
+  expect(api.wecom).toHaveBeenCalledWith('rev', { id: 't', definition_id: 'd' }, 'g', true);
+});
+
+it('shows only configured background receipts and never reuses a previous result', async () => {
+  api.result
+    .mockResolvedValueOnce({
+      configured: true,
+      run_id: 'first',
+      channel: 'wecom',
+      outcome: 'outcome_unknown',
+    })
+    .mockResolvedValueOnce({ configured: false, run_id: 'second' });
+  const view = render(<WeixinNotificationResult runId="first" hideUnconfigured />);
+  await settle();
+  expect(screen.getByText('企业微信发送结果未知，请勿直接重发')).toBeTruthy();
+  view.rerender(<WeixinNotificationResult runId="second" hideUnconfigured />);
+  await settle();
+  expect(view.container.textContent).toBe('');
 });

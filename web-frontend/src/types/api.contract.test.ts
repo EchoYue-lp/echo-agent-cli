@@ -11,7 +11,6 @@ import type {
   SkillSyncReceipt,
   SkillUninstallSettlementReceipt,
   StreamingEvent,
-  TaskRetryReceipt,
   TaskRunControlReceipt,
   TaskRunResumeReceipt,
   ToolControlReceipt,
@@ -153,7 +152,7 @@ const streamingEvents = [
 const runtimeEventVariants = [
   'run_started',
   'run_steer_recorded',
-  'task_completed',
+  'completed',
   'subagent_assigned',
   'artifact_produced',
   'background_cell_started',
@@ -201,7 +200,6 @@ const serializedBackgroundCell = {
 
 const serializedContinuation = {
   enabled: true,
-  auto_resume_after_restart: false,
   token_budget: 100_000,
   time_budget_seconds: 7_200,
   tokens_used: 12_000,
@@ -254,12 +252,6 @@ const taskRuntimeMutationContracts = {
     run_id: 'run-continuation',
     turn_id: 'turn-1',
   } satisfies TaskRunResumeReceipt,
-  retry: {
-    kind: 'recovery_retry_recorded',
-    run_id: 'retry-run',
-    task_id: 'task-1',
-    next_attempt: null,
-  } satisfies TaskRetryReceipt,
 };
 
 describe('Rust serialization contracts', () => {
@@ -320,6 +312,5 @@ describe('Rust serialization contracts', () => {
     expect(taskRuntimeMutationContracts.control.success).toBe(false);
     expect(taskRuntimeMutationContracts.plannedResume.turn_id).toBeNull();
     expect(taskRuntimeMutationContracts.continuationResume.turn_id).toBe('turn-1');
-    expect(taskRuntimeMutationContracts.retry.kind).toBe('recovery_retry_recorded');
   });
 });

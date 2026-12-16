@@ -1,9 +1,9 @@
 //! Model-callable Agent collaboration control plane.
 //!
 //! This is deliberately an application routing service. `AgentRouter` remains the
-//! durable Conversation inbox owner, `SubagentControlService` remains the
-//! exact TaskRun attempt owner, and `TaskRuntimeStore` remains the event
-//! authority. This module only validates discriminated targets, selects the
+//! durable Conversation inbox owner; ordinary invocation current facts and
+//! command receipts remain in SQLite, and the captured Framework executor
+//! owns live mailbox/cancellation. This module only validates discriminated targets, selects the
 //! existing owner, and projects bounded tool results.
 
 use std::collections::{HashMap, HashSet};
@@ -19,14 +19,13 @@ use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
 use crate::agent_router::{AgentAddress, AgentDeliveryReceipt, AgentRouter};
-use crate::tasks::task_runtime::{
-    RuntimeEventKind, RuntimeEventQuery, StoreError, SubagentControlActorSource,
-    SubagentControlIdentity, SubagentControlPhase, SubagentControlReceipt, SubagentControlService,
-    SubagentGuidanceKind, SubagentRun, SubagentRunSnapshot, TaskPlan, TaskRun, TaskRunStatus,
-    TaskRuntimeOperation, TaskRuntimeStore,
-};
+use crate::tasks::task_runtime::{StoreError, TaskRun, TaskRuntimeOperation, TaskRuntimeStore};
 use crate::workspace::WorkspaceId;
 use crate::workspace::registry::WorkspaceRegistry;
+
+#[path = "ordinary_invocation_control.rs"]
+mod ordinary_invocation_control;
+pub use ordinary_invocation_control::OrdinaryInvocationTarget;
 
 const MAX_LIST_LIMIT: usize = 32;
 const MAX_WAIT_TARGETS: usize = 8;
@@ -34,6 +33,24 @@ const MAX_WAIT_MS: u64 = 30_000;
 const WAIT_INITIAL_POLL_MS: u64 = 100;
 const WAIT_MAX_POLL_MS: u64 = 500;
 const MAX_EVENTS: usize = 32;
+
+/// Stable inbox identity for repeating the same explicit continuation request
+/// after an interrupted Run. This is entry deduplication only; it says nothing
+/// about whether a tool or any other external effect ran.
+pub fn interrupted_run_resume_message_id(
+    workspace_id: &str,
+    conversation_id: &str,
+    run_id: &str,
+    text: &str,
+) -> String {
+    let mut digest = Sha256::new();
+    for value in [workspace_id, conversation_id, run_id, text] {
+        let length = u64::try_from(value.len()).unwrap_or(u64::MAX);
+        digest.update(length.to_be_bytes());
+        digest.update(value.as_bytes());
+    }
+    format!("interrupted-resume:{}", hex::encode(digest.finalize()))
+}
 const MAX_TEXT_CHARS: usize = 16_000;
 const MAX_SUMMARY_CHARS: usize = 800;
 
@@ -58,22 +75,6 @@ impl ConversationTarget {
     }
 }
 
-/// One exact PlanTask execution attempt. This is intentionally not a
-/// conversation address and cannot be used with Conversation operations.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export, rename = "TaskSubagentTarget")]
-pub struct TaskSubagentTarget {
-    pub workspace_id: String,
-    pub run_id: String,
-    pub task_id: String,
-    #[ts(type = "number")]
-    pub plan_revision: u64,
-    pub execution_id: String,
-    pub attempt: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_generation: Option<String>,
-}
-
 /// Discriminator shared by every model-facing collaboration tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -83,9 +84,9 @@ pub enum AgentTarget {
         #[serde(flatten)]
         target: ConversationTarget,
     },
-    TaskSubagent {
+    AgentInvocation {
         #[serde(flatten)]
-        target: TaskSubagentTarget,
+        target: OrdinaryInvocationTarget,
     },
 }
 
@@ -93,7 +94,7 @@ impl AgentTarget {
     fn kind(&self) -> &'static str {
         match self {
             Self::Conversation { .. } => "conversation",
-            Self::TaskSubagent { .. } => "task_subagent",
+            Self::AgentInvocation { .. } => "agent_invocation",
         }
     }
 
@@ -105,15 +106,13 @@ impl AgentTarget {
                 target.conversation_id,
                 target.workspace_generation.as_deref().unwrap_or_default()
             ),
-            Self::TaskSubagent { target } => format!(
-                "task_subagent\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+            Self::AgentInvocation { target } => format!(
+                "agent_invocation\0{}\0{}\0{}\0{}\0{}",
                 target.workspace_id,
-                target.run_id,
-                target.task_id,
-                target.plan_revision,
+                target.parent_run_id,
+                target.session_id,
                 target.execution_id,
-                target.attempt,
-                target.workspace_generation.as_deref().unwrap_or_default()
+                target.scope_generation
             ),
         }
     }
@@ -126,7 +125,7 @@ pub enum AgentListScope {
     #[default]
     All,
     Conversation,
-    TaskSubagent,
+    AgentInvocation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -156,7 +155,6 @@ pub struct AgentListEntry {
     pub target: AgentTarget,
     pub status: String,
     pub summary: Option<String>,
-    pub attempt: Option<u32>,
     pub cursor: Option<String>,
 }
 
@@ -173,15 +171,14 @@ pub struct AgentListResponse {
 pub struct AgentMessageRequest {
     pub target: AgentTarget,
     pub text: String,
-    /// Required for TaskSubagent commands; optional Conversation idempotency.
+    /// Required for ordinary invocation commands; optional Conversation idempotency.
     #[serde(default)]
     pub command_id: Option<String>,
     #[serde(default)]
     pub message_id: Option<String>,
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// `live` sends to the active exact attempt; `next_attempt` queues future
-    /// guidance through the existing SubagentControlService boundary.
+    /// Only the exact live invocation is addressable; future work is an explicit new call.
     #[serde(default)]
     pub delivery: AgentMessageDelivery,
     #[serde(default)]
@@ -194,7 +191,6 @@ pub struct AgentMessageRequest {
 pub enum AgentMessageDelivery {
     #[default]
     Live,
-    NextAttempt,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -205,7 +201,6 @@ pub struct AgentInspectResponse {
     pub phase: Option<String>,
     pub outcome: Option<String>,
     pub summary: Option<String>,
-    pub attempt: Option<u32>,
     pub cursor: String,
     pub needs_attention: bool,
 }
@@ -287,14 +282,6 @@ pub enum AgentControlError {
     WrongWorkspaceGeneration { workspace_id: String },
     #[error("TaskRun '{run_id}' was not found")]
     RunNotFound { run_id: String },
-    #[error("TaskRun '{run_id}' plan revision mismatch: expected {expected}, current {current}")]
-    WrongRevision {
-        run_id: String,
-        expected: u64,
-        current: u64,
-    },
-    #[error("Subagent attempt '{execution_id}' is stale or does not match attempt {attempt}")]
-    StaleAttempt { execution_id: String, attempt: u32 },
     #[error("cursor is invalid for this target")]
     InvalidCursor,
     #[error("target '{0}' is not available")]
@@ -314,49 +301,12 @@ impl AgentControlError {
             Self::WrongTargetKind { .. } => "wrong_target_kind",
             Self::WrongWorkspaceGeneration { .. } => "wrong_workspace_generation",
             Self::RunNotFound { .. } => "run_not_found",
-            Self::WrongRevision { .. } => "wrong_revision",
-            Self::StaleAttempt { .. } => "stale_attempt",
             Self::InvalidCursor => "invalid_cursor",
             Self::TargetUnavailable(_) => "target_unavailable",
             Self::DuplicateConflict => "duplicate_conflict",
             Self::Runtime(_) => "runtime_error",
             Self::Router(_) => "router_error",
         }
-    }
-}
-
-fn runtime_control_error(error: StoreError, target: &TaskSubagentTarget) -> AgentControlError {
-    match error {
-        StoreError::RunNotFound(_) => AgentControlError::RunNotFound {
-            run_id: target.run_id.clone(),
-        },
-        StoreError::PlanNotFound(_) | StoreError::TaskNotFound(_) => {
-            AgentControlError::TargetUnavailable(format!(
-                "task {} in run {} is unavailable",
-                target.task_id, target.run_id
-            ))
-        }
-        StoreError::PlanConflict { current, .. } => AgentControlError::WrongRevision {
-            run_id: target.run_id.clone(),
-            expected: target.plan_revision,
-            current,
-        },
-        StoreError::InvalidPlan(detail)
-            if detail.contains("attempt") || detail.contains("execution") =>
-        {
-            AgentControlError::StaleAttempt {
-                execution_id: target.execution_id.clone(),
-                attempt: target.attempt,
-            }
-        }
-        StoreError::InvalidPlan(detail)
-            if detail.contains("different command payload")
-                || detail.contains("different command")
-                || detail.contains("already bound") =>
-        {
-            AgentControlError::DuplicateConflict
-        }
-        other => AgentControlError::Runtime(other.to_string()),
     }
 }
 
@@ -415,6 +365,8 @@ pub struct AgentControlService {
     /// Optional application operations (spawn/resume/handoff). When absent
     /// those tools fail closed with `app_ops_unavailable`.
     app_ops: Option<Arc<dyn AgentControlAppOps>>,
+    /// 登记时捕获的同一原executor能力；Weak不参与owner重选或全局兜底。
+    invocation_executor: Option<std::sync::Weak<echo_agent::subagent::SubagentExecutor>>,
 }
 
 impl AgentControlService {
@@ -433,6 +385,7 @@ impl AgentControlService {
             conversation_store: None,
             conversation_workspace_id: None,
             app_ops: None,
+            invocation_executor: None,
         }
     }
 
@@ -467,6 +420,53 @@ impl AgentControlService {
         Arc::clone(&self.router)
     }
 
+    /// Bind UI controls to resources the caller already captured. No Agent,
+    /// runtime, database or conversation is created or selected here.
+    pub fn for_invocations(
+        runtime: &crate::state::ScopedChatRuntime,
+        executor: &Arc<echo_agent::subagent::SubagentExecutor>,
+        router: Arc<AgentRouter>,
+        workspace_registry: Arc<WorkspaceRegistry>,
+    ) -> Result<Self, AgentControlError> {
+        let mut service = Self::for_invocation_reads(runtime, router, workspace_registry)?;
+        service.invocation_executor = Some(Arc::downgrade(executor));
+        Ok(service)
+    }
+
+    /// Cold inspection uses only the captured SQL current authority. It never
+    /// recreates an Agent or pretends that a persisted Running row is live.
+    pub fn for_invocation_reads(
+        runtime: &crate::state::ScopedChatRuntime,
+        router: Arc<AgentRouter>,
+        workspace_registry: Arc<WorkspaceRegistry>,
+    ) -> Result<Self, AgentControlError> {
+        let store = runtime.task_runtime().ok_or_else(|| {
+            AgentControlError::TargetUnavailable(
+                "original invocation runtime owner is unavailable".into(),
+            )
+        })?;
+        let database = store.sqlite_database().ok_or_else(|| {
+            AgentControlError::TargetUnavailable(
+                "original invocation database owner is unavailable".into(),
+            )
+        })?;
+        if !database.same_owner(&runtime.business_database())
+            || store.active_workspace_id() != runtime.execution_scope().workspace_id()
+        {
+            return Err(AgentControlError::TargetUnavailable(
+                "invocation control resources belong to different owners".into(),
+            ));
+        }
+        let mut service = Self::new(router, store, workspace_registry);
+        if let Some(conversations) = runtime.conversation_store() {
+            service = service.with_conversation_store(
+                conversations,
+                runtime.execution_scope().workspace_id().to_owned(),
+            );
+        }
+        Ok(service)
+    }
+
     pub fn task_runtime(&self) -> Arc<TaskRuntimeStore> {
         Arc::clone(&self.task_runtime)
     }
@@ -476,71 +476,6 @@ impl AgentControlService {
         self.task_runtime_blocking
             .run_store("read Agent control TaskRun", move |store| {
                 store.get_run(&run_id)
-            })
-            .await
-            .map_err(|error| AgentControlError::Runtime(error.to_string()))
-    }
-
-    async fn get_plan(&self, run_id: &str) -> Result<Option<TaskPlan>, AgentControlError> {
-        let run_id = run_id.to_string();
-        self.task_runtime_blocking
-            .run_store("read Agent control TaskPlan", move |store| {
-                store.get_plan(&run_id)
-            })
-            .await
-            .map_err(|error| AgentControlError::Runtime(error.to_string()))
-    }
-
-    async fn query_events(
-        &self,
-        run_id: &str,
-        query: RuntimeEventQuery,
-    ) -> Result<Vec<crate::tasks::task_runtime::RuntimeTaskEvent>, AgentControlError> {
-        let run_id = run_id.to_string();
-        self.task_runtime_blocking
-            .run_store("read Agent control events", move |store| {
-                store.query_events_bounded(&run_id, query)
-            })
-            .await
-            .map_err(|error| AgentControlError::Runtime(error.to_string()))
-    }
-
-    async fn list_subagent_run_snapshots(
-        &self,
-        run_id: &str,
-        limit: usize,
-    ) -> Result<Vec<SubagentRunSnapshot>, AgentControlError> {
-        let run_id = run_id.to_string();
-        self.task_runtime_blocking
-            .run_store("read Agent control Subagent runs", move |store| {
-                store.list_subagent_run_snapshots(&run_id, limit)
-            })
-            .await
-            .map_err(|error| AgentControlError::Runtime(error.to_string()))
-    }
-
-    async fn get_subagent_run_snapshot(
-        &self,
-        run_id: &str,
-        execution_id: &str,
-    ) -> Result<Option<SubagentRunSnapshot>, AgentControlError> {
-        let run_id = run_id.to_string();
-        let execution_id = execution_id.to_string();
-        self.task_runtime_blocking
-            .run_store("read exact Agent control Subagent run", move |store| {
-                store.get_subagent_run_snapshot(&run_id, &execution_id)
-            })
-            .await
-            .map_err(|error| AgentControlError::Runtime(error.to_string()))
-    }
-
-    async fn list_runs_in(
-        &self,
-        statuses: Vec<TaskRunStatus>,
-    ) -> Result<Vec<TaskRun>, AgentControlError> {
-        self.task_runtime_blocking
-            .run_store("list Agent control TaskRuns", move |store| {
-                store.list_runs_in(&statuses)
             })
             .await
             .map_err(|error| AgentControlError::Runtime(error.to_string()))
@@ -694,7 +629,22 @@ impl AgentControlService {
                 }
                 _ => None,
             };
-        let mut entries = Vec::new();
+        let mut entries = if matches!(
+            request.scope,
+            AgentListScope::All | AgentListScope::AgentInvocation
+        ) {
+            self.list_ordinary_invocations(&request, group_members.as_ref(), limit)
+                .await?
+        } else {
+            Vec::new()
+        };
+        if entries.len() >= limit {
+            return Ok(AgentListResponse {
+                count: entries.len(),
+                entries,
+                truncated: true,
+            });
+        }
         let include_conversations = matches!(
             request.scope,
             AgentListScope::All | AgentListScope::Conversation
@@ -720,7 +670,7 @@ impl AgentControlService {
                 self.conversation_workspace_id.as_deref(),
             ) {
                 let conversations = store
-                    .list_conversations(ConversationFilter {
+                    .list_conversation_summaries(ConversationFilter {
                         limit: Some(MAX_LIST_LIMIT),
                         ..ConversationFilter::default()
                     })
@@ -783,7 +733,6 @@ impl AgentControlService {
                     target: target.clone(),
                     status,
                     summary,
-                    attempt: None,
                     cursor: Some(cursor),
                 });
                 if entries.len() >= limit {
@@ -792,88 +741,6 @@ impl AgentControlService {
                         entries,
                         truncated: true,
                     });
-                }
-            }
-        }
-
-        if matches!(
-            request.scope,
-            AgentListScope::All | AgentListScope::TaskSubagent
-        ) {
-            let statuses = [
-                TaskRunStatus::Pending,
-                TaskRunStatus::Running,
-                TaskRunStatus::Paused,
-                TaskRunStatus::Cancelled,
-                TaskRunStatus::Failed,
-                TaskRunStatus::Completed,
-            ];
-            let runs = self.list_runs_in(statuses.to_vec()).await?;
-            for run in runs {
-                if request
-                    .workspace_id
-                    .as_deref()
-                    .is_some_and(|workspace| workspace != run.workspace_id)
-                {
-                    continue;
-                }
-                let remaining = limit.saturating_sub(entries.len());
-                for snapshot in self
-                    .list_subagent_run_snapshots(&run.run_id, remaining)
-                    .await?
-                {
-                    let subagent = snapshot.run;
-                    // A retry can outlive a later plan revision. The bounded
-                    // snapshot keeps the revision recorded on this exact
-                    // Assigned boundary.
-                    let Some(plan_revision) = snapshot.plan_revision else {
-                        continue;
-                    };
-                    let target = AgentTarget::TaskSubagent {
-                        target: TaskSubagentTarget {
-                            workspace_id: run.workspace_id.clone(),
-                            run_id: subagent.run_id.clone(),
-                            task_id: subagent.task_id.clone(),
-                            plan_revision,
-                            execution_id: subagent.subagent_run_id.clone(),
-                            attempt: subagent.attempt,
-                            workspace_generation: self
-                                .workspace_generation(&run.workspace_id)
-                                .await,
-                        },
-                    };
-                    if let AgentTarget::TaskSubagent { target } = &target
-                        && target.workspace_generation.is_none()
-                    {
-                        continue;
-                    }
-                    let status = subagent.status.as_str().to_string();
-                    if request
-                        .status
-                        .as_deref()
-                        .is_some_and(|wanted| wanted != status)
-                    {
-                        continue;
-                    }
-                    let sequence = snapshot.latest_event.seq;
-                    let cursor = self.cursor_token(&target, sequence);
-                    entries.push(AgentListEntry {
-                        target,
-                        status,
-                        summary: subagent
-                            .outcome
-                            .as_ref()
-                            .map(|result| bounded_text(&result.summary, MAX_SUMMARY_CHARS)),
-                        attempt: Some(subagent.attempt),
-                        cursor: Some(cursor),
-                    });
-                    if entries.len() >= limit {
-                        return Ok(AgentListResponse {
-                            count: entries.len(),
-                            entries,
-                            truncated: true,
-                        });
-                    }
                 }
             }
         }
@@ -893,6 +760,9 @@ impl AgentControlService {
         self.validate_target(&target).await?;
         self.require_readable_target(&target).await?;
         match &target {
+            AgentTarget::AgentInvocation { target: invocation } => {
+                self.inspect_ordinary_invocation(invocation).await
+            }
             AgentTarget::Conversation { .. } => {
                 let (status, summary, cursor) = self.inspect_conversation(&target).await?;
                 Ok(AgentInspectResponse {
@@ -901,39 +771,8 @@ impl AgentControlService {
                     phase: Some(status),
                     outcome: None,
                     summary,
-                    attempt: None,
                     cursor,
                     needs_attention: false,
-                })
-            }
-            AgentTarget::TaskSubagent { target: task } => {
-                // Inspection is valid for a settled attempt as well as a live
-                // one; exact_subagent below enforces identity without
-                // requiring Running status.
-                self.validate_observable_task_target(task).await?;
-                let snapshot = self.exact_subagent_snapshot(task).await?;
-                let subagent = snapshot.run;
-                let latest = snapshot.latest_event;
-                Ok(AgentInspectResponse {
-                    target: target.clone(),
-                    status: subagent.status.as_str().to_string(),
-                    phase: Some(latest.event_type.as_str().to_string()),
-                    outcome: subagent
-                        .outcome
-                        .as_ref()
-                        .map(|result| result.status.as_str().to_string()),
-                    summary: subagent
-                        .outcome
-                        .as_ref()
-                        .map(|result| bounded_text(&result.summary, MAX_SUMMARY_CHARS)),
-                    attempt: Some(subagent.attempt),
-                    cursor: self.cursor_token(
-                        &AgentTarget::TaskSubagent {
-                            target: task.clone(),
-                        },
-                        latest.seq,
-                    ),
-                    needs_attention: latest.event_type.is_attention_event(),
                 })
             }
         }
@@ -960,15 +799,13 @@ impl AgentControlService {
             .await?;
         }
         match request.target.clone() {
+            AgentTarget::AgentInvocation { target } => {
+                self.message_ordinary_invocation(target, &request).await
+            }
             AgentTarget::Conversation { mut target } => {
                 if target.workspace_generation.is_none() {
                     target.workspace_generation =
                         self.workspace_generation(&target.workspace_id).await;
-                }
-                if request.delivery != AgentMessageDelivery::Live {
-                    return Err(AgentControlError::Invalid(
-                        "next_attempt delivery is only valid for TaskSubagentTarget".to_string(),
-                    ));
                 }
                 // AgentRouter enqueue creates an inbox on demand. Guard the
                 // model-facing path with the persisted ConversationStore so a
@@ -1015,67 +852,6 @@ impl AgentControlService {
                 self.remember_conversation(address);
                 Ok(conversation_receipt("message", target, receipt, self).await?)
             }
-            AgentTarget::TaskSubagent { target } => {
-                let command_id = request.command_id.as_deref().ok_or_else(|| {
-                    AgentControlError::Invalid(
-                        "command_id is required for TaskSubagentTarget".to_string(),
-                    )
-                })?;
-                let command_id = self.validate_id(command_id, "command_id")?;
-                let identity = SubagentControlIdentity {
-                    run_id: target.run_id.clone(),
-                    task_id: target.task_id.clone(),
-                    execution_id: target.execution_id.clone(),
-                    plan_revision: target.plan_revision,
-                    attempt: target.attempt,
-                    command_id,
-                };
-                let task_runtime = self.runtime_for_target(&target)?;
-                let control = SubagentControlService::new(task_runtime);
-                let guidance_kind = match request.delivery {
-                    AgentMessageDelivery::Live => SubagentGuidanceKind::LiveMessage,
-                    AgentMessageDelivery::NextAttempt => SubagentGuidanceKind::NextAttempt,
-                };
-                if let Some(existing) = control
-                    .existing_guidance_receipt_async(
-                        identity.clone(),
-                        guidance_kind,
-                        request.text.clone(),
-                    )
-                    .await
-                    .map_err(|error| runtime_control_error(error, &target))?
-                {
-                    return Ok(subagent_receipt("message", target, existing));
-                }
-                if request.delivery == AgentMessageDelivery::Live {
-                    self.validate_task_target(&target, true, true).await?;
-                } else if target.execution_id
-                    != format!(
-                        "pending:{}:{}:{}:{}",
-                        target.run_id, target.task_id, target.plan_revision, target.attempt
-                    )
-                {
-                    return Err(AgentControlError::StaleAttempt {
-                        execution_id: target.execution_id.clone(),
-                        attempt: target.attempt,
-                    });
-                }
-                let receipt = match request.delivery {
-                    AgentMessageDelivery::Live => control
-                        .send_message(identity, &request.text, SubagentControlActorSource::Cli)
-                        .await
-                        .map_err(|error| runtime_control_error(error, &target))?,
-                    AgentMessageDelivery::NextAttempt => control
-                        .queue_guidance_async(
-                            identity,
-                            request.text,
-                            SubagentControlActorSource::Cli,
-                        )
-                        .await
-                        .map_err(|error| runtime_control_error(error, &target))?,
-                };
-                Ok(subagent_receipt("message", target, receipt))
-            }
         }
     }
 
@@ -1100,36 +876,16 @@ impl AgentControlService {
         request: AgentInterruptRequest,
     ) -> Result<AgentControlReceipt, AgentControlError> {
         self.validate_text(&request.reason)?;
-        let AgentTarget::TaskSubagent { target } = request.target.clone() else {
-            return Err(AgentControlError::WrongTargetKind {
+        match request.target.clone() {
+            AgentTarget::AgentInvocation { target } => {
+                self.interrupt_ordinary_invocation(target, &request).await
+            }
+            other => Err(AgentControlError::WrongTargetKind {
                 operation: "agent_interrupt",
-                expected: "task_subagent",
-                actual: request.target.kind(),
-            });
-        };
-        let identity = SubagentControlIdentity {
-            run_id: target.run_id.clone(),
-            task_id: target.task_id.clone(),
-            execution_id: target.execution_id.clone(),
-            plan_revision: target.plan_revision,
-            attempt: target.attempt,
-            command_id: self.validate_id(&request.command_id, "command_id")?,
-        };
-        let task_runtime = self.runtime_for_target(&target)?;
-        let control = SubagentControlService::new(task_runtime);
-        if let Some(existing) = control
-            .existing_command_receipt_async(identity.clone())
-            .await
-            .map_err(|error| runtime_control_error(error, &target))?
-        {
-            return Ok(subagent_receipt("interrupt", target, existing));
+                expected: "agent_invocation",
+                actual: other.kind(),
+            }),
         }
-        self.validate_task_target(&target, true, true).await?;
-        let receipt = control
-            .interrupt_subagent(identity, SubagentControlActorSource::Cli)
-            .await
-            .map_err(|error| runtime_control_error(error, &target))?;
-        Ok(subagent_receipt("interrupt", target, receipt))
     }
 
     pub async fn wait(
@@ -1144,10 +900,7 @@ impl AgentControlService {
         }
         for target in &request.targets {
             self.validate_target(target).await?;
-            if let AgentTarget::TaskSubagent { target } = target {
-                self.validate_observable_task_target(target).await?;
-                self.exact_subagent(target).await?;
-            }
+
             self.require_readable_target(target).await?;
             self.remember_target(target);
         }
@@ -1222,6 +975,9 @@ impl AgentControlService {
         after: i64,
     ) -> Result<Option<AgentWaitEvent>, AgentControlError> {
         match target {
+            AgentTarget::AgentInvocation { target: invocation } => {
+                self.observe_ordinary_invocation(invocation, after).await
+            }
             AgentTarget::Conversation { .. } => {
                 let cursor = self.conversation_cursor(target).await?;
                 if cursor <= after {
@@ -1239,33 +995,14 @@ impl AgentControlService {
                     cursor: self.cursor_token(target, cursor),
                 }))
             }
-            AgentTarget::TaskSubagent { target: task } => {
-                let event = self
-                    .query_events(
-                        &task.run_id,
-                        RuntimeEventQuery::new(after, 1)
-                            .for_execution(task.execution_id.clone())
-                            .with_event_types(subagent_wait_event_types()),
-                    )
-                    .await?
-                    .into_iter()
-                    .next();
-                Ok(event.map(|event| AgentWaitEvent {
-                    target: target.clone(),
-                    kind: event.event_type.as_str().to_string(),
-                    summary: event
-                        .payload
-                        .get("summary")
-                        .and_then(Value::as_str)
-                        .map(|text| bounded_text(text, MAX_SUMMARY_CHARS)),
-                    cursor: self.cursor_token(target, event.seq),
-                }))
-            }
         }
     }
 
     async fn validate_target(&self, target: &AgentTarget) -> Result<(), AgentControlError> {
         match target {
+            AgentTarget::AgentInvocation { target } => {
+                self.load_ordinary_invocation(target).await.map(|_| ())
+            }
             AgentTarget::Conversation { target } => {
                 self.conversation_address(target)?;
                 self.validate_workspace_generation(
@@ -1275,18 +1012,7 @@ impl AgentControlService {
                 .await?;
                 Ok(())
             }
-            AgentTarget::TaskSubagent { target } => {
-                self.validate_observable_task_target(target).await
-            }
         }
-    }
-
-    async fn validate_observable_task_target(
-        &self,
-        target: &TaskSubagentTarget,
-    ) -> Result<(), AgentControlError> {
-        self.validate_task_target_impl(target, false, false, true)
-            .await
     }
 
     async fn require_readable_target(&self, target: &AgentTarget) -> Result<(), AgentControlError> {
@@ -1321,147 +1047,6 @@ impl AgentControlService {
                 target.workspace_id
             )))
         }
-    }
-
-    async fn validate_task_target(
-        &self,
-        target: &TaskSubagentTarget,
-        require_active: bool,
-        reject_terminal: bool,
-    ) -> Result<(), AgentControlError> {
-        self.validate_task_target_impl(target, require_active, reject_terminal, false)
-            .await
-    }
-
-    async fn validate_task_target_impl(
-        &self,
-        target: &TaskSubagentTarget,
-        require_active: bool,
-        reject_terminal: bool,
-        allow_historical_revision: bool,
-    ) -> Result<(), AgentControlError> {
-        for (field, value) in [
-            ("workspace_id", target.workspace_id.as_str()),
-            ("run_id", target.run_id.as_str()),
-            ("task_id", target.task_id.as_str()),
-            ("execution_id", target.execution_id.as_str()),
-        ] {
-            if value.trim().is_empty() || value.contains('\0') {
-                return Err(AgentControlError::Invalid(format!(
-                    "{field} must contain non-empty text without NUL"
-                )));
-            }
-        }
-        if target.plan_revision == 0 || target.attempt == 0 {
-            return Err(AgentControlError::Invalid(
-                "plan_revision and attempt must be positive".to_string(),
-            ));
-        }
-        // A service is bound to one immutable workspace TaskRuntime. Reject
-        // foreign targets before touching that store, so a same-named run in a
-        // different workspace can never be mistaken for this target.
-        self.runtime_for_target(target)?;
-        let run =
-            self.get_run(&target.run_id)
-                .await?
-                .ok_or_else(|| AgentControlError::RunNotFound {
-                    run_id: target.run_id.clone(),
-                })?;
-        self.validate_workspace_generation(
-            &run.workspace_id,
-            target.workspace_generation.as_deref(),
-        )
-        .await?;
-        if run.workspace_id != target.workspace_id {
-            return Err(AgentControlError::TargetUnavailable(format!(
-                "TaskRun {} belongs to workspace {}, not {}",
-                target.run_id, run.workspace_id, target.workspace_id
-            )));
-        }
-        if reject_terminal
-            && matches!(
-                run.status,
-                TaskRunStatus::Completed | TaskRunStatus::Cancelled
-            )
-        {
-            return Err(AgentControlError::TargetUnavailable(format!(
-                "TaskRun {} is terminal",
-                target.run_id
-            )));
-        }
-        let plan = self.get_plan(&target.run_id).await?.ok_or_else(|| {
-            AgentControlError::TargetUnavailable(format!("plan for {}", target.run_id))
-        })?;
-        if !allow_historical_revision && plan.revision != target.plan_revision {
-            return Err(AgentControlError::WrongRevision {
-                run_id: target.run_id.clone(),
-                expected: target.plan_revision,
-                current: plan.revision,
-            });
-        }
-        if !allow_historical_revision && !plan.tasks.iter().any(|task| task.id == target.task_id) {
-            return Err(AgentControlError::TargetUnavailable(format!(
-                "task {} in run {}",
-                target.task_id, target.run_id
-            )));
-        }
-        if require_active {
-            let subagent = self.exact_subagent(target).await?;
-            if subagent.status != crate::tasks::task_runtime::SubagentStatus::Running {
-                return Err(AgentControlError::StaleAttempt {
-                    execution_id: target.execution_id.clone(),
-                    attempt: target.attempt,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn runtime_for_target(
-        &self,
-        target: &TaskSubagentTarget,
-    ) -> Result<Arc<TaskRuntimeStore>, AgentControlError> {
-        let runtime = Arc::clone(&self.task_runtime);
-        if runtime.active_workspace_id() == target.workspace_id {
-            Ok(runtime)
-        } else {
-            Err(AgentControlError::TargetUnavailable(format!(
-                "TaskRuntime for workspace {} is not bound to this Agent",
-                target.workspace_id
-            )))
-        }
-    }
-
-    async fn exact_subagent(
-        &self,
-        target: &TaskSubagentTarget,
-    ) -> Result<SubagentRun, AgentControlError> {
-        self.exact_subagent_snapshot(target)
-            .await
-            .map(|snapshot| snapshot.run)
-    }
-
-    async fn exact_subagent_snapshot(
-        &self,
-        target: &TaskSubagentTarget,
-    ) -> Result<SubagentRunSnapshot, AgentControlError> {
-        let Some(snapshot) = self
-            .get_subagent_run_snapshot(&target.run_id, &target.execution_id)
-            .await?
-        else {
-            return Err(AgentControlError::StaleAttempt {
-                execution_id: target.execution_id.clone(),
-                attempt: target.attempt,
-            });
-        };
-        let run = &snapshot.run;
-        if run.task_id != target.task_id || run.attempt != target.attempt {
-            return Err(AgentControlError::StaleAttempt {
-                execution_id: target.execution_id.clone(),
-                attempt: target.attempt,
-            });
-        }
-        Ok(snapshot)
     }
 
     fn conversation_address(
@@ -1783,61 +1368,6 @@ async fn conversation_receipt(
     })
 }
 
-fn subagent_receipt(
-    operation: &str,
-    target: TaskSubagentTarget,
-    receipt: SubagentControlReceipt,
-) -> AgentControlReceipt {
-    AgentControlReceipt {
-        operation: operation.to_string(),
-        target: AgentTarget::TaskSubagent { target },
-        status: receipt.status.as_str().to_string(),
-        phase: control_phase_name(receipt.phase).to_string(),
-        outcome: receipt.outcome.map(|outcome| outcome.as_str().to_string()),
-        duplicate: receipt.duplicate,
-        message_id: None,
-        command_id: Some(receipt.identity.command_id),
-        cursor: None,
-        detail: receipt.detail,
-    }
-}
-
-fn control_phase_name(phase: SubagentControlPhase) -> &'static str {
-    match phase {
-        SubagentControlPhase::Persisted => "persisted",
-        SubagentControlPhase::MailboxAccepted => "mailbox_accepted",
-        SubagentControlPhase::Drained => "drained",
-        SubagentControlPhase::TurnSettled => "turn_settled",
-    }
-}
-
-fn subagent_wait_event_types() -> Vec<RuntimeEventKind> {
-    vec![
-        RuntimeEventKind::SubagentReleased,
-        RuntimeEventKind::SubagentGuidanceMailboxAccepted,
-        RuntimeEventKind::SubagentGuidanceDrained,
-        RuntimeEventKind::SubagentGuidanceSettled,
-        RuntimeEventKind::RunGoalUpdated,
-        RuntimeEventKind::RequirementEvidenceInvalidated,
-        RuntimeEventKind::RequirementSkipped,
-        RuntimeEventKind::RunFailed,
-        RuntimeEventKind::RunCancelled,
-        RuntimeEventKind::TaskFailed,
-        RuntimeEventKind::TaskCancelled,
-        RuntimeEventKind::TaskTimedOut,
-        RuntimeEventKind::SubagentGuidanceRejected,
-        RuntimeEventKind::SubagentInterruptSettled,
-        RuntimeEventKind::Failed,
-        RuntimeEventKind::Cancelled,
-        RuntimeEventKind::TimedOut,
-        RuntimeEventKind::ArtifactProduced,
-        RuntimeEventKind::BackgroundCellFinished,
-        RuntimeEventKind::MergeStarted,
-        RuntimeEventKind::MergeCompleted,
-        RuntimeEventKind::MergeFailed,
-    ]
-}
-
 fn bounded_text(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
@@ -1894,7 +1424,23 @@ impl AgentControlTool {
         mut request: AgentMessageRequest,
         ctx: &ToolContext,
     ) -> Result<AgentMessageRequest, AgentControlError> {
-        // Exact TaskSubagent controls retain their original lineage/attempt authority.
+        if let AgentTarget::AgentInvocation { target } = &request.target {
+            let source = self
+                .service
+                .validate_ordinary_tool_source(target, ctx)
+                .await?;
+            if request.from.as_ref().is_some_and(|from| {
+                from.workspace_id != source.workspace_id
+                    || from.conversation_id != source.conversation_id
+            }) {
+                return Err(AgentControlError::Invalid(
+                    "ordinary Agent message source differs from this invocation".into(),
+                ));
+            }
+            request.from = Some(source);
+            return Ok(request);
+        }
+        // Conversation and ordinary invocation commands retain separate exact owners.
         if !matches!(&request.target, AgentTarget::Conversation { .. }) {
             return Ok(request);
         }
@@ -1975,20 +1521,24 @@ impl Tool for AgentControlTool {
 
     fn description(&self) -> &str {
         match self.operation {
-            AgentControlOperation::List => "List bounded Conversation and TaskSubagent targets.",
+            AgentControlOperation::List => {
+                "List bounded Conversation and ordinary AgentInvocation targets with complete control identities."
+            }
             AgentControlOperation::Inspect => {
                 "Inspect one exact discriminated Agent target without returning full history."
             }
             AgentControlOperation::Message => {
-                "Send one idempotent message to a Conversation or exact active/future TaskSubagent attempt."
+                "Send one idempotent message to a Conversation or ordinary AgentInvocation. Mailbox acceptance does not mean read or completed."
             }
             AgentControlOperation::Followup => {
-                "Queue one Conversation follow-up; TaskSubagent targets are rejected."
+                "Queue one Conversation follow-up; ordinary AgentInvocation targets are rejected."
             }
             AgentControlOperation::Wait => {
                 "Wait on existing event cursors for mailbox, Subagent terminal, or needs-attention events."
             }
-            AgentControlOperation::Interrupt => "Interrupt one exact active TaskSubagent attempt.",
+            AgentControlOperation::Interrupt => {
+                "Interrupt one exact active ordinary AgentInvocation; queue acceptance is not physical settlement."
+            }
             AgentControlOperation::Spawn => {
                 "Create a new conversation Agent in the current or any registered workspace, with an optional first message and cold-start first turn."
             }
@@ -2011,21 +1561,27 @@ impl Tool for AgentControlTool {
         matches!(self.operation, AgentControlOperation::Wait)
     }
 
+    fn is_execution_supervisor(&self) -> bool {
+        matches!(
+            self.operation,
+            AgentControlOperation::Wait | AgentControlOperation::Interrupt
+        )
+    }
+
     fn parameters(&self) -> Value {
         let target_schema = json!({
             "type": "object",
-            "description": "Discriminated target: {type:'conversation',workspace_id,conversation_id} or {type:'task_subagent',workspace_id,run_id,task_id,plan_revision,execution_id,attempt}.",
+            "description": "Use the complete target returned by agent_list. Ordinary invocation targets have type='agent_invocation', workspace_id, parent_run_id, session_id, execution_id and scope_generation; they have no PlanTask/claim fields.",
             "required": ["type"],
             "properties": {
-                "type": {"type":"string", "enum":["conversation","task_subagent"]},
+                "type": {"type":"string", "enum":["conversation","agent_invocation"]},
                 "workspace_id": {"type":"string"},
                 "conversation_id": {"type":"string"},
                 "workspace_generation": {"type":"string"},
-                "run_id": {"type":"string"},
-                "task_id": {"type":"string"},
-                "plan_revision": {"type":"integer", "minimum":1},
+                "session_id": {"type":"string"},
+                "parent_run_id": {"type":"string"},
+                "scope_generation": {"type":"string"},
                 "execution_id": {"type":"string"},
-                "attempt": {"type":"integer", "minimum":1}
             },
             "additionalProperties": false
         });
@@ -2044,7 +1600,7 @@ impl Tool for AgentControlTool {
             AgentControlOperation::List => json!({
                 "type":"object",
                 "properties": {
-                    "scope":{"type":"string","enum":["all","conversation","task_subagent"]},
+                    "scope":{"type":"string","enum":["all","conversation","agent_invocation"]},
                     "workspace_id":{"type":"string"},
                     "group_id":{"type":"string","description":"Only conversations in this collaboration group."},
                     "status":{"type":"string"},
@@ -2066,7 +1622,7 @@ impl Tool for AgentControlTool {
                     "command_id":{"type":"string","maxLength":128},
                     "message_id":{"type":"string","maxLength":128},
                     "correlation_id":{"type":"string","maxLength":128},
-                    "delivery":{"type":"string","enum":["live","next_attempt"]},
+                    "delivery":{"type":"string","enum":["live"]},
                     "from":conversation_target_schema
                 },
                 "required":["target","text"],
@@ -2158,7 +1714,32 @@ impl Tool for AgentControlTool {
         ctx: &'a ToolContext,
     ) -> futures::future::BoxFuture<'a, echo_agent::error::Result<ToolResult>> {
         Box::pin(async move {
+            let bound = crate::delegation_scope::INVOCATION_CONTROL_EXECUTOR
+                .try_with(|executor| {
+                    let mut service = self.service.as_ref().clone();
+                    service.invocation_executor = executor.as_ref().map(Arc::downgrade);
+                    service
+                })
+                .ok();
+            let service = bound.as_ref().unwrap_or(self.service.as_ref());
             let value = Value::Object(parameters.into_iter().collect());
+            let raw_targets = value
+                .get("targets")
+                .and_then(Value::as_array)
+                .cloned()
+                .or_else(|| value.get("target").cloned().map(|target| vec![target]))
+                .unwrap_or_default();
+            for raw in raw_targets {
+                if let Ok(AgentTarget::AgentInvocation { target }) =
+                    serde_json::from_value::<AgentTarget>(raw)
+                    && let Err(error) = self
+                        .service
+                        .validate_ordinary_tool_source(&target, ctx)
+                        .await
+                {
+                    return Ok(tool_error(error));
+                }
+            }
             let result = match self.operation {
                 AgentControlOperation::List => {
                     let request = serde_json::from_value::<AgentListRequest>(value)
@@ -2183,7 +1764,7 @@ impl Tool for AgentControlTool {
                     };
                     match request {
                         Ok(request) if matches!(self.operation, AgentControlOperation::Message) => {
-                            operation_result(self.service.message(request).await)
+                            operation_result(service.message(request).await)
                         }
                         Ok(request) => operation_result(self.service.followup(request).await),
                         Err(error) => Err(error),
@@ -2203,7 +1784,7 @@ impl Tool for AgentControlTool {
                     let request = serde_json::from_value::<AgentInterruptRequest>(value)
                         .map_err(|error| AgentControlError::Invalid(error.to_string()));
                     match request {
-                        Ok(request) => operation_result(self.service.interrupt(request).await),
+                        Ok(request) => operation_result(service.interrupt(request).await),
                         Err(error) => Err(error),
                     }
                 }
@@ -2346,82 +1927,306 @@ pub struct AgentHandoffRequest {
     pub follow_up: Option<String>,
 }
 
-/// Register all six control tools on the existing shared ToolManager. The
-/// helper is idempotent with respect to repeated post-hoc setup calls.
-pub async fn register_agent_control_tools_on_agent(
+fn agent_control_tool_name(operation: AgentControlOperation) -> &'static str {
+    match operation {
+        AgentControlOperation::List => "agent_list",
+        AgentControlOperation::Inspect => "agent_inspect",
+        AgentControlOperation::Message => "agent_message",
+        AgentControlOperation::Followup => "agent_followup",
+        AgentControlOperation::Wait => "agent_wait",
+        AgentControlOperation::Interrupt => "agent_interrupt",
+        AgentControlOperation::Spawn => "agent_spawn",
+        AgentControlOperation::Resume => "agent_resume",
+        AgentControlOperation::Handoff => "agent_handoff",
+        AgentControlOperation::Group => "agent_group",
+    }
+}
+
+const AGENT_CONTROL_OPERATIONS: [AgentControlOperation; 10] = [
+    AgentControlOperation::List,
+    AgentControlOperation::Inspect,
+    AgentControlOperation::Message,
+    AgentControlOperation::Followup,
+    AgentControlOperation::Wait,
+    AgentControlOperation::Interrupt,
+    AgentControlOperation::Spawn,
+    AgentControlOperation::Resume,
+    AgentControlOperation::Handoff,
+    AgentControlOperation::Group,
+];
+
+/// Result of one physical registration pass over the Agent's tool table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentControlInstallReceipt {
+    /// Tools that did not exist in the table before this pass.
+    pub(crate) added: usize,
+    /// Tools that existed and were atomically replaced with the new service.
+    pub(crate) replaced: usize,
+    /// Whether all ten control tools are present after the pass. Callers may
+    /// only publish a binding after a complete pass.
+    pub(crate) complete: bool,
+}
+
+/// Object identity of one published Agent-control binding.
+///
+/// The identity compares the actual owners instead of names or a process-wide
+/// flag: the workspace incarnation, the Agent handle, the ToolManager the Agent
+/// currently writes into, and the resources the installed service captured must
+/// all still be the same objects. A different ToolManager therefore invalidates
+/// the binding even when the AgentHandle is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentControlBindingIdentity {
+    workspace_id: String,
+    workspace_generation: String,
+    agent: usize,
+    tool_manager: usize,
+    task_runtime: usize,
+    conversation_store: Option<usize>,
+    app_ops: Option<usize>,
+    delivery_wake: Option<usize>,
+}
+
+impl AgentControlBindingIdentity {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        workspace_id: String,
+        workspace_generation: String,
+        agent: usize,
+        tool_manager: usize,
+        task_runtime: usize,
+        conversation_store: Option<usize>,
+        app_ops: Option<usize>,
+        delivery_wake: Option<usize>,
+    ) -> Self {
+        Self {
+            workspace_id,
+            workspace_generation,
+            agent,
+            tool_manager,
+            task_runtime,
+            conversation_store,
+            app_ops,
+            delivery_wake,
+        }
+    }
+
+    /// Capture the identity from the live owners. `tool_manager` is read from
+    /// the Agent under a read lock; the binding itself never takes that read
+    /// lock again while it holds the registration admission.
+    pub(crate) async fn capture(
+        workspace_id: &str,
+        workspace_generation: &str,
+        agent: &AgentHandle,
+        task_runtime: &Arc<TaskRuntimeStore>,
+        conversation_store: Option<&Arc<dyn ConversationStore>>,
+        app_ops: Option<&Arc<dyn AgentControlAppOps>>,
+        delivery_wake: Option<&DeliveryWake>,
+    ) -> Self {
+        let tool_manager = agent
+            .read(|agent| Arc::as_ptr(agent.tool_manager()) as usize)
+            .await;
+        Self::new(
+            workspace_id.to_string(),
+            workspace_generation.to_string(),
+            Arc::as_ptr(agent.inner()) as usize,
+            tool_manager,
+            Arc::as_ptr(task_runtime) as usize,
+            conversation_store.map(|store| Arc::as_ptr(store) as *const () as usize),
+            app_ops.map(|ops| Arc::as_ptr(ops) as *const () as usize),
+            delivery_wake.map(|wake| Arc::as_ptr(wake) as *const () as usize),
+        )
+    }
+}
+
+/// Non-persistent publication state for one execution owner's control binding.
+///
+/// The mutex is the initialization admission: concurrent callers wait for the
+/// same publication, and a caller cancelled mid-install drops the guard without
+/// publishing, so the next read retries. The slot never outlives its owner and
+/// holds no strong references, so it cannot keep a retired workspace reachable.
+pub(crate) struct AgentControlBindingSlot {
+    state: tokio::sync::Mutex<AgentControlBindingState>,
+    #[cfg(test)]
+    attempts: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    installs: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+struct AgentControlBindingState {
+    published: Option<AgentControlBindingIdentity>,
+    last_failure: Option<String>,
+}
+
+impl Default for AgentControlBindingSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Outcome of one identity admission. `first` distinguishes the first binding
+/// of an owner from a necessary replacement (bootstrap, tool table, workspace
+/// generation or binding resources changed).
+#[derive(Debug)]
+pub(crate) enum AgentControlBindOutcome {
+    Reused,
+    Installed {
+        first: bool,
+        receipt: AgentControlInstallReceipt,
+    },
+    Failed {
+        error: String,
+        repeated: bool,
+    },
+}
+
+impl AgentControlBindingSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: tokio::sync::Mutex::new(AgentControlBindingState::default()),
+            #[cfg(test)]
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            installs: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Publish `identity` only after the initializer reports a complete pass.
+    ///
+    /// Holding the admission across the initializer is intentional: it makes
+    /// concurrent first reads share one publication. The initializer must not
+    /// re-enter this slot; it only uses resources already captured by the
+    /// caller, and it never asks this owner for a chat runtime or tool table.
+    pub(crate) async fn ensure<F, Fut>(
+        &self,
+        identity: AgentControlBindingIdentity,
+        initialize: F,
+    ) -> AgentControlBindOutcome
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<AgentControlInstallReceipt, String>>,
+    {
+        let mut state = self.state.lock().await;
+        if state.published.as_ref() == Some(&identity) {
+            return AgentControlBindOutcome::Reused;
+        }
+        let first = state.published.is_none();
+        #[cfg(test)]
+        self.attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let receipt = match initialize().await {
+            Ok(receipt) if receipt.complete => receipt,
+            Ok(_) => {
+                let error = "control tool installation is incomplete".to_string();
+                let repeated = state.last_failure.as_deref() == Some(error.as_str());
+                state.last_failure = Some(error.clone());
+                return AgentControlBindOutcome::Failed { error, repeated };
+            }
+            Err(error) => {
+                let repeated = state.last_failure.as_deref() == Some(error.as_str());
+                state.last_failure = Some(error.clone());
+                return AgentControlBindOutcome::Failed { error, repeated };
+            }
+        };
+        // All ten tools are present; publish the exact identity that produced
+        // them. Any later mismatch (new ToolManager, workspace generation,
+        // bootstrap fallback, app ops) re-enters this path exactly once.
+        state.published = Some(identity);
+        state.last_failure = None;
+        #[cfg(test)]
+        self.installs
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        AgentControlBindOutcome::Installed { first, receipt }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_count(&self) -> usize {
+        self.installs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attempt_count(&self) -> usize {
+        self.attempts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl std::fmt::Debug for AgentControlBindingSlot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentControlBindingSlot")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Install the ten Agent control tools into the Agent's current shared
+/// ToolManager. Each tool is replaced atomically through the registry's
+/// existing replacement boundary, so a necessary update never leaves a window
+/// without the control plane. Callers gate this through
+/// [`AgentControlBindingSlot`] so unchanged reads do not touch the table.
+pub(crate) async fn register_agent_control_tools_on_agent(
     agent_handle: &AgentHandle,
     service: Arc<AgentControlService>,
-) {
-    let replace_existing = service.delivery_wake.is_some();
-    let operations = [
-        AgentControlOperation::List,
-        AgentControlOperation::Inspect,
-        AgentControlOperation::Message,
-        AgentControlOperation::Followup,
-        AgentControlOperation::Wait,
-        AgentControlOperation::Interrupt,
-        AgentControlOperation::Spawn,
-        AgentControlOperation::Resume,
-        AgentControlOperation::Handoff,
-        AgentControlOperation::Group,
-    ];
-    let added = agent_handle
+) -> AgentControlInstallReceipt {
+    let executor = agent_handle
+        .read(|agent| Arc::downgrade(agent.subagent_executor()))
+        .await;
+    let mut bound = service.as_ref().clone();
+    bound.invocation_executor = Some(executor);
+    let service = Arc::new(bound);
+    let (added, replaced, complete) = agent_handle
         .write(|agent| {
             let mut added = 0_usize;
-            for operation in operations {
-                let name = match operation {
-                    AgentControlOperation::List => "agent_list",
-                    AgentControlOperation::Inspect => "agent_inspect",
-                    AgentControlOperation::Message => "agent_message",
-                    AgentControlOperation::Followup => "agent_followup",
-                    AgentControlOperation::Wait => "agent_wait",
-                    AgentControlOperation::Interrupt => "agent_interrupt",
-                    AgentControlOperation::Spawn => "agent_spawn",
-                    AgentControlOperation::Resume => "agent_resume",
-                    AgentControlOperation::Handoff => "agent_handoff",
-                    AgentControlOperation::Group => "agent_group",
-                };
-                if replace_existing
-                    && agent
-                        .tool_names()
-                        .iter()
-                        .any(|registered| registered == name)
-                {
-                    // AppState-bound registration replaces the bootstrap
-                    // fallback so Conversation messages also wake the sole
-                    // delivery supervisor. The ToolManager remains the
-                    // canonical registry; no second tool path is created.
-                    let _ = agent.remove_tool(name);
-                }
-                if !agent
-                    .tool_names()
-                    .iter()
-                    .any(|registered| registered == name)
-                {
-                    agent.add_tool(Box::new(AgentControlTool::new(
-                        Arc::clone(&service),
-                        operation,
-                    )));
+            let mut replaced = 0_usize;
+            for operation in AGENT_CONTROL_OPERATIONS {
+                let displaced = agent.replace_tool(Box::new(AgentControlTool::new(
+                    Arc::clone(&service),
+                    operation,
+                )));
+                if displaced.is_some() {
+                    replaced = replaced.saturating_add(1);
+                } else {
                     added = added.saturating_add(1);
                 }
             }
-            added
+            let tool_names = agent.tool_names();
+            let complete = AGENT_CONTROL_OPERATIONS.iter().all(|operation| {
+                let name = agent_control_tool_name(*operation);
+                tool_names.iter().any(|registered| registered == name)
+            });
+            (added, replaced, complete)
         })
         .await;
-    if added > 0 {
-        tracing::info!(added, "Registered unified model Agent control tools");
+    AgentControlInstallReceipt {
+        added,
+        replaced,
+        complete,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tasks::task_runtime::store::SubagentReleaseRecord;
-    use crate::tasks::task_runtime::{
-        AttendedMode, DomainProfile, ExecutionMode, ExecutionUsage, PlanTask, SubagentOutcome,
-        SubagentStatus, TaskPlan, task_goal_sha256,
-    };
+    use crate::tasks::task_runtime::{AttendedMode, DomainProfile};
     use echo_agent::memory::{ConversationStore, FileConversationStore, NewConversation};
+
+    #[test]
+    fn interrupted_resume_message_identity_deduplicates_only_the_same_request() {
+        let first =
+            interrupted_run_resume_message_id("workspace", "conversation", "run", "continue");
+        assert_eq!(
+            first,
+            interrupted_run_resume_message_id("workspace", "conversation", "run", "continue")
+        );
+        assert_ne!(
+            first,
+            interrupted_run_resume_message_id("workspace", "conversation", "new-run", "continue")
+        );
+        assert_ne!(
+            first,
+            interrupted_run_resume_message_id("workspace", "conversation", "run", "inspect first")
+        );
+        assert!(first.len() <= 128);
+    }
 
     fn service(root: &std::path::Path) -> Result<AgentControlService, String> {
         let router = Arc::new(AgentRouter::new(root.join("router")));
@@ -2473,54 +2278,6 @@ mod tests {
         }
     }
 
-    fn task_subagent_target(run_id: &str) -> AgentTarget {
-        AgentTarget::TaskSubagent {
-            target: TaskSubagentTarget {
-                workspace_id: "global".to_string(),
-                run_id: run_id.to_string(),
-                task_id: "task-a".to_string(),
-                plan_revision: 1,
-                execution_id: "execution-a".to_string(),
-                attempt: 1,
-                workspace_generation: None,
-            },
-        }
-    }
-
-    fn seed_task_plan(store: &TaskRuntimeStore, run_id: &str) -> Result<(), String> {
-        store
-            .create_run(
-                run_id,
-                "global",
-                "conversation-a",
-                "message-a",
-                DomainProfile::General,
-                "goal",
-                "task",
-                AttendedMode::Attended,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .attach_plan_for_test(&TaskPlan {
-                domain_binding: None,
-                plan_id: format!("plan-{run_id}"),
-                run_id: run_id.to_string(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: task_goal_sha256("goal"),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: "task-a".to_string(),
-                    title: "Task A".to_string(),
-                    ..PlanTask::default()
-                }],
-            })
-            .map_err(|error| error.to_string())
-    }
-
     #[test]
     fn agent_target_uses_flat_internal_tag_and_typescript_discriminator() -> Result<(), String> {
         let target = conversation("global", "conversation-a");
@@ -2544,7 +2301,10 @@ mod tests {
         let declaration = AgentTarget::decl();
         assert!(declaration.contains("type"));
         assert!(declaration.contains("conversation"));
-        assert!(declaration.contains("task_subagent"));
+        assert!(!declaration.contains("task_subagent"));
+        assert!(declaration.contains("agent_invocation"));
+        assert!(serde_json::from_value::<AgentTarget>(json!({"type":"task_subagent","workspace_id":"global","run_id":"old-run","task_id":"old-task","execution_id":"old-attempt","plan_revision":1,"attempt":1})).is_err());
+        assert!(serde_json::from_value::<AgentMessageDelivery>(json!("next_attempt")).is_err());
         Ok(())
     }
 
@@ -2710,118 +2470,6 @@ mod tests {
             ])
             .map(|runs| runs.len())
             .map_err(|error| error.to_string())
-    }
-
-    #[tokio::test]
-    async fn task_agent_queries_remain_exact_after_long_unrelated_history() -> Result<(), String> {
-        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = service(root.path())?;
-        seed_task_plan(service.task_runtime.as_ref(), "run-bounded")
-            .map_err(|error| format!("failed to seed bounded Agent-control plan: {error}"))?;
-        service
-            .task_runtime
-            .record_subagent_assigned(
-                "run-bounded",
-                "task-a",
-                "execution-a",
-                "implementer",
-                "Task A",
-                1,
-                1,
-                false,
-                false,
-            )
-            .map_err(|error| error.to_string())?;
-        let assigned = service
-            .task_runtime
-            .query_events_bounded(
-                "run-bounded",
-                RuntimeEventQuery::new(0, 1)
-                    .for_execution("execution-a")
-                    .with_event_types(vec![RuntimeEventKind::SubagentAssigned]),
-            )
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .next()
-            .ok_or_else(|| "assigned event missing".to_string())?;
-        for index in 0..300 {
-            service
-                .task_runtime
-                .note("run-bounded", None, &format!("unrelated event {index}"))
-                .map_err(|error| error.to_string())?;
-        }
-        let result = SubagentOutcome::terminal(
-            SubagentStatus::Completed,
-            "完成 ✅ adapter result",
-            Vec::new(),
-        );
-        let usage = ExecutionUsage {
-            duration_ms: Some(17),
-            tokens_used: Some(23),
-            iterations: Some(2),
-        };
-        service
-            .task_runtime
-            .record_subagent_released(SubagentReleaseRecord {
-                run_id: "run-bounded",
-                task_id: "task-a",
-                execution_id: "execution-a",
-                agent_name: "implementer",
-                task_subject: "Task A",
-                plan_revision: 1,
-                attempt: 1,
-                status: "completed",
-                outcome: Some(&result),
-                full_output: None,
-                usage: Some(&usage),
-                dispatch_hook: false,
-            })
-            .map_err(|error| error.to_string())?;
-
-        let listed = service
-            .list(AgentListRequest {
-                scope: AgentListScope::TaskSubagent,
-                group_id: None,
-                workspace_id: Some("global".to_string()),
-                status: None,
-                limit: 1,
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        let entry = listed
-            .entries
-            .first()
-            .ok_or_else(|| "bounded Agent list entry missing".to_string())?;
-        assert_eq!(entry.attempt, Some(1));
-        assert_eq!(entry.status, "completed");
-        assert_eq!(entry.summary.as_deref(), Some("完成 ✅ adapter result"));
-
-        let target = task_subagent_target("run-bounded");
-        let inspected = service
-            .inspect(target.clone())
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(inspected.phase.as_deref(), Some("subagent_released"));
-        assert_eq!(inspected.outcome.as_deref(), Some("completed"));
-        assert_eq!(inspected.summary.as_deref(), Some("完成 ✅ adapter result"));
-        let waited = service
-            .wait(
-                AgentWaitRequest {
-                    targets: vec![target.clone()],
-                    after_cursor: Some(service.cursor_token(&target, assigned.seq)),
-                    timeout_ms: 0,
-                },
-                None,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(waited.status, AgentWaitStatus::Changed);
-        assert_eq!(waited.events.len(), 1);
-        assert_eq!(
-            waited.events.first().map(|event| event.kind.as_str()),
-            Some("subagent_released")
-        );
-        Ok(())
     }
 
     async fn settle_claim(
@@ -3245,20 +2893,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn followup_rejects_task_subagent_targets_before_runtime_access() -> Result<(), String> {
+    async fn followup_rejects_invocation_targets_before_runtime_access() -> Result<(), String> {
         let root = tempfile::tempdir().map_err(|error| error.to_string())?;
         let service = service(root.path())?;
         let error = match service
             .followup(AgentMessageRequest {
-                target: AgentTarget::TaskSubagent {
-                    target: TaskSubagentTarget {
-                        workspace_id: "global".to_string(),
-                        run_id: "run".to_string(),
-                        task_id: "task".to_string(),
-                        plan_revision: 1,
-                        execution_id: "execution".to_string(),
-                        attempt: 1,
-                        workspace_generation: None,
+                target: AgentTarget::AgentInvocation {
+                    target: OrdinaryInvocationTarget {
+                        workspace_id: "global".into(),
+                        parent_run_id: "run".into(),
+                        session_id: "session".into(),
+                        execution_id: "execution".into(),
+                        scope_generation: "generation".into(),
                     },
                 },
                 text: "follow up".to_string(),
@@ -3270,7 +2916,9 @@ mod tests {
             })
             .await
         {
-            Ok(_) => return Err("Conversation follow-up addressed a TaskSubagent".to_string()),
+            Ok(_) => {
+                return Err("Conversation follow-up addressed an ordinary invocation".to_string());
+            }
             Err(error) => error,
         };
         assert!(matches!(error, AgentControlError::WrongTargetKind { .. }));
@@ -3309,120 +2957,6 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(response.status, AgentWaitStatus::Cancelled);
         assert!(response.events.is_empty());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn task_subagent_next_attempt_command_replays_exactly_once() -> Result<(), String> {
-        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = service(root.path())?;
-        seed_task_plan(&service.task_runtime, "run-a")?;
-        let mut target = task_subagent_target("run-a");
-        if let AgentTarget::TaskSubagent { target } = &mut target {
-            target.execution_id = "pending:run-a:task-a:1:1".to_string();
-        }
-        let request = AgentMessageRequest {
-            target,
-            text: "use the latest fixture".to_string(),
-            command_id: Some("command-a".to_string()),
-            message_id: None,
-            correlation_id: None,
-            delivery: AgentMessageDelivery::NextAttempt,
-            from: None,
-        };
-        let first = service
-            .message(request.clone())
-            .await
-            .map_err(|e| e.to_string())?;
-        let second = service.message(request).await.map_err(|e| e.to_string())?;
-        assert!(!first.duplicate);
-        assert!(second.duplicate);
-        assert_eq!(first.command_id, second.command_id);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn inspect_and_wait_allow_a_settled_subagent_attempt() -> Result<(), String> {
-        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = service(root.path())?;
-        seed_task_plan(&service.task_runtime, "run-terminal")?;
-        service
-            .task_runtime
-            .record_subagent_assigned(
-                "run-terminal",
-                "task-a",
-                "execution-a",
-                "reviewer",
-                "Task A",
-                1,
-                1,
-                true,
-                false,
-            )
-            .map_err(|error| error.to_string())?;
-        service
-            .task_runtime
-            .record_subagent_released(crate::tasks::task_runtime::store::SubagentReleaseRecord {
-                run_id: "run-terminal",
-                task_id: "task-a",
-                execution_id: "execution-a",
-                agent_name: "reviewer",
-                task_subject: "Task A",
-                plan_revision: 1,
-                attempt: 1,
-                status: "completed",
-                outcome: None,
-                full_output: None,
-                usage: None,
-                dispatch_hook: false,
-            })
-            .map_err(|error| error.to_string())?;
-        let target = task_subagent_target("run-terminal");
-        let inspected = service
-            .inspect(target.clone())
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(inspected.status, "completed");
-        let waited = service
-            .wait(
-                AgentWaitRequest {
-                    targets: vec![target],
-                    after_cursor: Some(inspected.cursor),
-                    timeout_ms: 0,
-                },
-                None,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(waited.status, AgentWaitStatus::Timeout);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn task_subagent_target_rejects_a_different_workspace_runtime() -> Result<(), String> {
-        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = service(root.path())?;
-        seed_task_plan(&service.task_runtime, "run-a")?;
-        let mut target = task_subagent_target("run-a");
-        if let AgentTarget::TaskSubagent { target } = &mut target {
-            target.workspace_id = "workspace-b".to_string();
-        }
-        let error = match service
-            .message(AgentMessageRequest {
-                target,
-                text: "must stay in the owning workspace".to_string(),
-                command_id: Some("command-b".to_string()),
-                message_id: None,
-                correlation_id: None,
-                delivery: AgentMessageDelivery::NextAttempt,
-                from: None,
-            })
-            .await
-        {
-            Ok(_) => return Err("cross-workspace TaskSubagent target was accepted".to_string()),
-            Err(error) => error,
-        };
-        assert!(matches!(error, AgentControlError::TargetUnavailable(_)));
         Ok(())
     }
 
@@ -3567,37 +3101,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gui_source_binding_preserves_real_task_subagent_control_without_new_marker()
-    -> anyhow::Result<()> {
-        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(".echo-semantic/local/agent-source-tests");
-        std::fs::create_dir_all(&base)?;
-        let root = tempfile::tempdir_in(base)?;
-        let service = Arc::new(service(root.path()).map_err(anyhow::Error::msg)?);
-        seed_task_plan(&service.task_runtime, "run-a").map_err(anyhow::Error::msg)?;
-        let tool = AgentControlTool::new(Arc::clone(&service), AgentControlOperation::Message);
-        let parameters: ToolParameters = serde_json::from_value(json!({
-            "target": { "type": "task_subagent", "workspace_id": "global", "run_id": "run-a", "task_id": "task-a", "plan_revision": 1, "execution_id": "pending:run-a:task-a:1:1", "attempt": 1 },
-            "delivery": "next_attempt", "command_id": "original-control", "text": "original guidance",
-        }))?;
-        let ctx = ToolContext {
-            conversation_id: Some("runtime-trace".into()),
-            ..ToolContext::default()
-        };
-        let first = tool.execute_with_context(parameters.clone(), &ctx).await?;
-        let second = tool.execute_with_context(parameters, &ctx).await?;
-        assert!(first.success && second.success);
-        assert_eq!(
-            second
-                .data
-                .as_ref()
-                .and_then(|data| data.get("duplicate"))
-                .and_then(Value::as_bool),
-            Some(true)
-        );
-        Ok(())
-    }
-    #[tokio::test]
     async fn gui_source_binding_reads_original_taskrun_for_cron_resume_and_subagent_conversation_sends()
     -> anyhow::Result<()> {
         let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -3605,7 +3108,16 @@ mod tests {
         std::fs::create_dir_all(&base)?;
         let root = tempfile::tempdir_in(base)?;
         let service = Arc::new(service(root.path()).map_err(anyhow::Error::msg)?);
-        seed_task_plan(&service.task_runtime, "run-source").map_err(anyhow::Error::msg)?;
+        service.task_runtime.create_run(
+            "run-source",
+            "global",
+            "conversation-a",
+            "source-root",
+            DomainProfile::General,
+            "continue original source",
+            "conversation_turn",
+            AttendedMode::Attended,
+        )?;
         seed_conversations(&service, &["conversation-a", "target"])
             .await
             .map_err(anyhow::Error::msg)?;
@@ -3663,5 +3175,182 @@ mod tests {
         let target = AgentAddress::new(WorkspaceId::from_raw("global".into()), "target");
         assert!(service.router.records(&target).await?.is_empty());
         Ok(())
+    }
+
+    fn binding_identity(agent: usize, tool_manager: usize) -> AgentControlBindingIdentity {
+        AgentControlBindingIdentity::new(
+            "global".to_string(),
+            "global".to_string(),
+            agent,
+            tool_manager,
+            3,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn complete_receipt() -> AgentControlInstallReceipt {
+        AgentControlInstallReceipt {
+            added: 10,
+            replaced: 0,
+            complete: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn binding_slot_reuses_published_identity_and_rebinds_on_change() {
+        let slot = AgentControlBindingSlot::new();
+        let initializations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let identity = binding_identity(1, 2);
+        let counted = Arc::clone(&initializations);
+        let first = slot
+            .ensure(identity.clone(), move || async move {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(complete_receipt())
+            })
+            .await;
+        assert!(matches!(
+            first,
+            AgentControlBindOutcome::Installed { first: true, .. }
+        ));
+        assert_eq!(slot.install_count(), 1);
+        assert_eq!(slot.attempt_count(), 1);
+        assert_eq!(initializations.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let reused = slot
+            .ensure(identity, || async { Ok(complete_receipt()) })
+            .await;
+        assert!(matches!(reused, AgentControlBindOutcome::Reused));
+        assert_eq!(slot.install_count(), 1);
+        assert_eq!(slot.attempt_count(), 1);
+        assert_eq!(initializations.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let updated = slot
+            .ensure(binding_identity(1, 9), || async {
+                Ok(AgentControlInstallReceipt {
+                    added: 0,
+                    replaced: 10,
+                    complete: true,
+                })
+            })
+            .await;
+        let replaced = matches!(
+            updated,
+            AgentControlBindOutcome::Installed {
+                first: false,
+                receipt,
+            } if receipt.replaced == 10
+        );
+        assert!(replaced, "expected a replacement, got {updated:?}");
+        assert_eq!(slot.install_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn binding_slot_retries_after_failure_and_only_logs_first_failure() {
+        let slot = AgentControlBindingSlot::new();
+        let identity = binding_identity(1, 2);
+        let failed = slot
+            .ensure(identity.clone(), || async {
+                Err("agent write lock unavailable".to_string())
+            })
+            .await;
+        assert!(matches!(
+            failed,
+            AgentControlBindOutcome::Failed {
+                repeated: false,
+                ..
+            }
+        ));
+        assert_eq!(slot.install_count(), 0);
+
+        let repeated = slot
+            .ensure(identity.clone(), || async {
+                Err("agent write lock unavailable".to_string())
+            })
+            .await;
+        assert!(matches!(
+            repeated,
+            AgentControlBindOutcome::Failed { repeated: true, .. }
+        ));
+        assert_eq!(slot.install_count(), 0);
+        assert_eq!(slot.attempt_count(), 2);
+
+        let retried = slot
+            .ensure(identity, || async { Ok(complete_receipt()) })
+            .await;
+        assert!(matches!(
+            retried,
+            AgentControlBindOutcome::Installed { first: true, .. }
+        ));
+        assert_eq!(slot.install_count(), 1);
+        assert_eq!(slot.attempt_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn cancelled_binding_initialization_is_retryable() {
+        let slot = AgentControlBindingSlot::new();
+        let identity = binding_identity(1, 2);
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            slot.ensure(identity.clone(), || async {
+                std::future::pending::<()>().await;
+                Ok(complete_receipt())
+            }),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "the initializer should still be pending"
+        );
+        assert_eq!(slot.install_count(), 0);
+        assert_eq!(slot.attempt_count(), 1);
+
+        let retried = slot
+            .ensure(identity, || async { Ok(complete_receipt()) })
+            .await;
+        assert!(matches!(
+            retried,
+            AgentControlBindOutcome::Installed { first: true, .. }
+        ));
+        assert_eq!(slot.install_count(), 1);
+        assert_eq!(slot.attempt_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_binding_calls_share_one_install() {
+        let slot = Arc::new(AgentControlBindingSlot::new());
+        let initializations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let identity = binding_identity(1, 2);
+        let caller = || {
+            let slot = Arc::clone(&slot);
+            let initializations = Arc::clone(&initializations);
+            let identity = identity.clone();
+            async move {
+                slot.ensure(identity, move || {
+                    let initializations = Arc::clone(&initializations);
+                    async move {
+                        initializations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                        Ok(complete_receipt())
+                    }
+                })
+                .await
+            }
+        };
+        let (left, middle, right) = tokio::join!(caller(), caller(), caller());
+        let installed = [left, middle, right]
+            .into_iter()
+            .filter(|outcome| {
+                matches!(
+                    outcome,
+                    AgentControlBindOutcome::Installed { first: true, .. }
+                )
+            })
+            .count();
+        assert_eq!(installed, 1);
+        assert_eq!(initializations.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(slot.install_count(), 1);
+        assert_eq!(slot.attempt_count(), 1);
     }
 }

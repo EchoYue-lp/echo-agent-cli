@@ -72,6 +72,17 @@ impl echo_agent::state::RuntimeStateStore for CheckpointReadBarrier {
         self.inner.persistence_call_capability()
     }
 
+    // Only intercept the read. The original owner still commits both the
+    // transcript and its window through the production transaction.
+    fn commit_transcript_checkpoint_with_context<'a>(
+        &'a self,
+        context: echo_agent::memory::PersistenceCallContext,
+        store: &'a dyn echo_agent::memory::ConversationStore,
+        request: &'a echo_agent::state::RuntimeCheckpointCasRequest,
+    ) -> BoxFuture<'a, echo_agent::error::Result<Option<echo_agent::state::RuntimeTranscriptCommitOutcome>>> {
+        self.inner.commit_transcript_checkpoint_with_context(context, store, request)
+    }
+
     fn load_runtime_state<'a>(
         &'a self,
         scope_id: &'a str,
@@ -218,15 +229,12 @@ async fn isolated_app_state_at(
         .system_prompt("reliability contract fixture")
         .build()
         .map(AgentHandle::new)?;
-    let seed_pool = Arc::new(
-        crate::agent_pool::AgentPool::new_for_test(primary.clone(), None, None, 4, false).await,
-    );
     let mcp = Arc::new(crate::mcp_config_runtime::McpConfigRuntime::new(
         root.join("mcp.json"),
         Default::default(),
     ));
     let mut state = AppState::from_shared(
-        primary,
+        primary.clone(),
         None,
         Arc::new(crate::hitl::HitlDispatcher::new()),
         None,
@@ -244,6 +252,20 @@ async fn isolated_app_state_at(
         root.join("agent-router"),
     ));
     state.agent_deliveries = Arc::new(crate::agent_router::AgentDeliverySupervisor::default());
+    let seed_cells = crate::tasks::task_runtime::command_cells::CommandCellRuntimeService::new(
+        Arc::new(echo_agent::sandbox::SandboxManager::local_sandbox()),
+        state.storage.chat_events.clone(),
+        state.session.product_data_io.clone(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let seed_pool = Arc::new(
+        crate::agent_pool::AgentPool::new_for_test(primary, None, None, 4, false)
+            .await
+            .with_workspace_fork_services_for_test(
+                seed_cells.clone(),
+                state.session.product_data_io.clone(),
+            )?,
+    );
     state.set_pool(seed_pool.clone());
     state.tasks.runtime = Some(Arc::new(
         crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory_with_shadow_root(
@@ -253,6 +275,13 @@ async fn isolated_app_state_at(
     let state = Arc::new(state);
     let mut lifecycle =
         crate::runtime::ApplicationLifecycleOwner::new(tokio_util::sync::CancellationToken::new());
+    let seed_admission = seed_cells.clone();
+    lifecycle.track_external_owner(
+        "reliability fixture seed command runtime",
+        move || seed_admission.begin_shutdown(),
+        async move { seed_cells.shutdown().await },
+    );
+    lifecycle.bind_product_data_io(state.session.product_data_io.clone());
     lifecycle.bind_app_state(state.clone());
     lifecycle.bind_pool(seed_pool);
     if let Some(store) = state.tasks.runtime.clone() {
@@ -1803,7 +1832,6 @@ async fn f1_cold_acceptance_waits_for_real_context_drain() -> anyhow::Result<()>
     let model = Arc::new(MockLlmClient::new().with_responses([
         r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
         "barrier answer",
-        r#"{"score":9.0,"passed":true,"feedback":"Original reply verified","suggestions":[]}"#,
     ]));
     pool.set_llm_client_override_for_test(model.clone()).await;
 
@@ -1837,10 +1865,11 @@ async fn f1_cold_acceptance_waits_for_real_context_drain() -> anyhow::Result<()>
     assert!(tokio::time::timeout(COLD_DELIVERY_TEST_TIMEOUT, delivery).await???);
     assert_eq!(
         model.call_count(),
-        3,
-        "original classifier, answer and Critic must all execute"
+        2,
+        "classification and one cold answer without an implicit Critic"
     );
-    assert_eq!(model.all_calls().len(), 3);
+    assert_eq!(model.all_calls().len(), 2);
+    assert_eq!(model.remaining(), 0);
     let terminal = state
         .agent_router
         .records(&target)

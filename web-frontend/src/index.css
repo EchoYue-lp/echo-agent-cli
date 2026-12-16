@@ -483,7 +483,7 @@ body {
   font-style: italic;
 }
 .md-content a {
-  color: var(--text-link);
+  color: inherit;
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -548,7 +548,7 @@ body {
 /* Code blocks */
 .md-inline-code {
   background: var(--bg-code);
-  color: var(--color-code-text);
+  color: inherit;
   padding: 0.12em 0.4em;
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
@@ -604,7 +604,7 @@ body {
   border-radius: var(--radius-sm);
   font-size: 0.88em;
   font-family: var(--font-mono);
-  color: var(--accent);
+  color: inherit;
 }
 
 /* Spinner */
@@ -812,4 +812,83 @@ textarea.input {
 
 .eko-workspace-search input:focus-visible {
   outline: none;
+}
+
+/* 聊天阅读局部排版；代码变量只在Markdown内覆盖，避免污染终端、Diff和设置。 */
+.chat-reading {
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI',
+    sans-serif;
+  --font-mono:
+    ui-monospace, 'SF Mono', Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', monospace;
+  font-family: var(--font-sans);
+}
+.chat-reading .md-content {
+  --bg-code: #f3f4f6;
+  --bg-code-header: #e8eaed;
+  --color-code-text: #20252b;
+  font-size: 14px;
+  line-height: 1.6;
+  color: #20252b;
+}
+.dark .chat-reading .md-content {
+  --bg-code: #111315;
+  --bg-code-header: #1c1f24;
+  --color-code-text: #e5e7eb;
+  color: var(--text-primary);
+}
+.chat-reading .chat-message-body {
+  font-size: 14px;
+  line-height: 1.6;
+}
+.chat-reading .md-content code:not(pre code) {
+  font-size: 0.95em;
+}
+.chat-reading .md-content .md-pre-wrap pre {
+  font-size: 11px;
+  line-height: 1.6;
+}
+.chat-reading .md-content a:focus-visible,
+.chat-reading .md-content button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.chat-reading .md-content .md-pre-copy {
+  border-color: var(--border-primary);
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-reading .animate-spin,
+  .chat-reading .animate-pulse {
+    animation: none;
+  }
+}
+
+.chat-reading .md-content p,
+.chat-reading .md-content li {
+  line-height: 1.6;
+}
+
+/* 工具的原始参数/输出不走Markdown，使用同样局部主题。 */
+.chat-reading .chat-tool-details {
+  --bg-code: #f3f4f6;
+  --color-code-text: #20252b;
+}
+.dark .chat-reading .chat-tool-details {
+  --bg-code: #111315;
+  --color-code-text: #e5e7eb;
+}
+.chat-reading .chat-tool-details pre {
+  padding: 8px;
+  background: var(--bg-code);
+  color: var(--color-code-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+/* 原生来源等纯文本原始记录也遵循代码字号；不会作用于聊天范围之外。 */
+.chat-reading pre {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.6;
 }

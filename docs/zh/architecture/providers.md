@@ -29,8 +29,10 @@ Provider 的 `default_api_protocol` 只用于新建模型表单的初始值，�
 | 模型范围                      | 用户可选项（另有 `auto`）                          | 说明                                        |
 | ----------------------------- | -------------------------------------------------- | ------------------------------------------- |
 | GPT-5.6                       | `none/low/medium/high/xhigh/max`                   | `max` 与 `xhigh` 是独立等级                 |
-| DeepSeek V4（直连）           | `none/low/high/max`                                | Chat 与 Responses 分别翻译                  |
-| GLM 5.2+                      | `none/high/max`                                    | 旧于 5.2 不注册                             |
+| DeepSeek Flash / V4 Pro | `none/low/high/max` | 默认 high，Chat、Responses 和 Messages 分别编码 |
+| GLM 5.3 / 5.4（含 5.3 Flash、FlashX） | `low/high/max` | 默认 max，无法关闭 |
+| GLM 5.2 | `none/high/max` | 合并同义档位，默认 max |
+| GLM 4.5–5.1 的已知型号 | `none/high` | 对应关闭和开启 |
 | Claude 4.6                    | `low/medium/high/xhigh/max`                        | 仅 Anthropic 协议发送 Anthropic 字段        |
 | Claude 4.7+                   | 仅 `auto`                                          | 模型自行决定                                |
 | Kimi K3 / K2.7 / K2.6         | `low/high/max` / 仅 `auto` / `none/high`           | 分别是等级、模型自行决定、开关              |
@@ -136,8 +138,8 @@ CLI/TUI 不接收明文 API Key 参数，避免密钥进入 shell/history；它�
 
 思考注册表依据：[OpenAI 模型目录](https://developers.openai.com/api/docs/models)、
 [DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode)、
-[智谱参数说明](https://docs.bigmodel.cn/cn/guide/start/concept-param)、
-[Kimi 文档](https://platform.kimi.com/docs/overview)、
+[智谱参数说明](https://docs.bigmodel.cn/cn/guide/capabilities/thinking)、
+[Kimi 文档](https://platform.kimi.com/docs/api/models-overview)、
 [Qwen 深度思考](https://www.alibabacloud.com/help/en/model-studio/deep-thinking)、
 [Gemini thinking cookbook](https://github.com/google-gemini/cookbook/blob/main/quickstarts/Get_started_thinking.ipynb)、
 [Ollama thinking](https://docs.ollama.com/capabilities/thinking)。

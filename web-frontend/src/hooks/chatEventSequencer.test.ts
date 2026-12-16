@@ -185,8 +185,8 @@ describe('ChatEventSequencer', () => {
           conversation_id: 'one',
           run_id: '',
           scope: 'subagent',
-          task_id: null,
-          subagent_run_id: 'execution-1',
+
+          execution_id: 'execution-1',
           event: 'token_delta',
           agent: 'explorer',
           payload: { content: 'working' },

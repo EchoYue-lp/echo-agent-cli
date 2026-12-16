@@ -1,11 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
+import { ChevronDown, QrCode } from 'lucide-react';
 import { Card } from '../common/Card';
 
-import type { WeixinQrApi, WeixinQrPhase, WeixinQrStatus } from '../../api/endpoints';
+import type {
+  ManagedChannelsConfiguration,
+  ManagedChannelStatus,
+  WeixinQrApi,
+  WeixinQrPhase,
+  WeixinQrStatus,
+} from '../../api/endpoints';
 export type { WeixinQrApi, WeixinQrPhase, WeixinQrStatus } from '../../api/endpoints';
 
 const PHASE_LABELS: Record<WeixinQrPhase, string> = {
-  idle: '尚未开始扫码',
+  idle: '用手机微信扫码即可连接。',
   waiting_scan: '请用微信扫描二维码',
   waiting_confirmation: '已扫码，请在手机上确认',
   need_verify_code: '请填写手机上显示的数字校验码',
@@ -26,14 +33,24 @@ export function WeixinQrCard({
   api,
   expectedRevision,
   onChanged,
+  account,
+  connection,
+  connectionLabel,
+  onControl,
 }: {
   api: WeixinQrApi;
   expectedRevision: string;
   onChanged: () => void | Promise<void>;
+  account?: ManagedChannelsConfiguration['weixin'];
+  connection?: ManagedChannelStatus;
+  connectionLabel?: string;
+  onControl?: (action: 'start' | 'stop' | 'reconnect') => Promise<void>;
 }) {
   const [status, setStatus] = useState<WeixinQrStatus | null>(null);
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
+  const [controlling, setControlling] = useState(false);
+  const [controlError, setControlError] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const current = useRef<WeixinQrStatus | null>(null);
   const generation = useRef(0);
@@ -79,6 +96,7 @@ export function WeixinQrCard({
     setCode('');
     setBusy(false);
     setError(null);
+    setControlError(false);
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pendingGeneration: number | undefined;
@@ -119,7 +137,7 @@ export function WeixinQrCard({
   }, [api, expectedRevision]);
 
   async function perform(action: 'begin' | 'verify' | 'cancel' | 'forget') {
-    if (operationPending.current) return;
+    if (operationPending.current || controlling) return;
     const previous = current.current;
     const challenge = previous?.challenge_id;
     if ((action === 'verify' || action === 'cancel') && !challenge) return;
@@ -178,25 +196,156 @@ export function WeixinQrCard({
     }
   }
 
-  const activeChallenge = status?.challenge_id && isActive(status.phase);
+  const activeChallenge = !!status?.challenge_id && isActive(status.phase);
   const qrVisible = status?.qr_svg && activeChallenge;
+  const hasCredential = status?.has_credential ?? account?.has_credential;
+  const accountId = status ? status.account_id : account?.account_id;
+  const transport = connection?.transport;
+  const ready = transport?.phase === 'ready' && transport.evidence === 'weixin_authenticated_poll';
+  const attached =
+    ready ||
+    transport?.phase === 'connecting' ||
+    (connection?.handler_attached && transport?.phase !== 'stopped');
+  const locked = busy || controlling;
+  const canConnect = !!account?.has_credential && !!connection && !!onControl;
+  const showConnection =
+    hasCredential || attached || connection?.registered || transport?.phase === 'failed';
+  const showScan = activeChallenge || (!hasCredential && !ready);
+  const badge = ready ? '已连接' : transport?.phase === 'stopped' ? '未连接' : connectionLabel;
+  const phaseLabel =
+    status && (status.phase === 'idle' ? showScan : status.phase !== 'authorized' || !ready)
+      ? PHASE_LABELS[status.phase]
+      : null;
   const buttonClass =
-    'rounded border border-[var(--border-primary)] px-3 py-1.5 text-sm disabled:opacity-50';
+    'rounded-md border border-[var(--border-primary)] px-3 py-1.5 text-xs disabled:opacity-50';
+  const linkClass =
+    'rounded-md px-2 py-1.5 text-xs text-[var(--accent)] hover:bg-[var(--accent-bg)] disabled:opacity-50';
+
+  async function control(action: 'start' | 'stop' | 'reconnect') {
+    if (!onControl || locked || activeChallenge) return;
+    setControlling(true);
+    setControlError(false);
+    try {
+      await onControl(action);
+    } catch {
+      setControlError(true);
+    } finally {
+      setControlling(false);
+    }
+  }
+
   return (
-    <Card as="section" className="space-y-3 p-4" aria-label="个人微信扫码授权">
-      <h3 className="font-medium">个人微信</h3>
-      <p className="text-xs text-[var(--text-secondary)]">
-        用微信扫码连接，无需填写密码或应用密钥。
-      </p>
-      <div role="status" aria-live="polite" className="space-y-1 text-sm">
-        <p>{status ? PHASE_LABELS[status.phase] : busy ? '正在处理授权' : '正在读取授权状态'}</p>
-        {status && <p>{status.has_credential ? '本机已保存授权' : '本机未保存授权'}</p>}
-        {status?.account_id && <p>账号：{status.account_id}</p>}
+    <Card as="section" className="space-y-3 p-4" aria-label="个人微信">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="font-medium">个人微信</h3>
+        {showConnection && badge && (
+          <span
+            role="status"
+            className={
+              ready
+                ? 'rounded-full bg-[var(--color-success-bg)] px-2 py-1 text-xs text-[var(--color-success-text)]'
+                : 'text-xs text-[var(--text-secondary)]'
+            }
+          >
+            {badge}
+          </span>
+        )}
+        {onControl && connection && showConnection && !activeChallenge && (
+          <button
+            type="button"
+            className={linkClass + ' ml-auto'}
+            disabled={locked || (!attached && !canConnect)}
+            onClick={() => void control(attached ? 'stop' : 'start')}
+          >
+            {attached ? '断开微信' : '连接微信'}
+          </button>
+        )}
       </div>
+      {hasCredential && accountId && (
+        <p className="break-all text-sm select-text">账号：{accountId}</p>
+      )}
+      <div
+        role="region"
+        aria-label="微信连接状态"
+        className="space-y-1 text-xs text-[var(--text-secondary)] empty:hidden"
+      >
+        {controlError && (
+          <p role="alert" className="text-[var(--color-error-text)]">
+            微信连接操作失败，请检查连接状态后重试。
+          </p>
+        )}
+        {transport?.error && (
+          <p role="alert" className="text-[var(--color-error-text)]">
+            {transport.error}
+          </p>
+        )}
+        {connection?.completed_cleanup_failures.map((failure, index) => (
+          <p key={index} role="status" className="text-[var(--color-warning-text)]">
+            上次清理已结算，保留失败记录：{failure}
+          </p>
+        ))}
+        {showConnection && !activeChallenge && (
+          <details className="group">
+            <summary className="inline-flex cursor-pointer list-none items-center gap-1 py-1 text-xs hover:text-[var(--accent)]">
+              账号与连接管理
+              <ChevronDown aria-hidden="true" size={14} className="group-open:rotate-180" />
+            </summary>
+            <div className="space-y-2 pt-1">
+              {hasCredential && <p>本机已保存授权</p>}
+              {connectionLabel && <p>微信连接：{connectionLabel}</p>}
+              {transport?.observed_at && (
+                <p>观察于 {new Date(transport.observed_at).toLocaleString()}</p>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {canConnect && (
+                  <button
+                    type="button"
+                    className={buttonClass}
+                    disabled={locked}
+                    onClick={() => void control('reconnect')}
+                  >
+                    重新连接
+                  </button>
+                )}
+                {hasCredential && (
+                  <button
+                    type="button"
+                    className={buttonClass}
+                    disabled={locked}
+                    onClick={() => void perform('begin')}
+                  >
+                    重新扫码
+                  </button>
+                )}
+                {status?.has_credential && (
+                  <button
+                    type="button"
+                    className="rounded-md px-2 py-1.5 text-xs text-[var(--color-error-text)] disabled:opacity-50"
+                    disabled={locked}
+                    onClick={() => void perform('forget')}
+                  >
+                    清除本机微信授权
+                  </button>
+                )}
+              </div>
+            </div>
+          </details>
+        )}
+      </div>
+      {phaseLabel && (
+        <p role="status" className="text-xs text-[var(--text-secondary)]">
+          {phaseLabel}
+        </p>
+      )}
+      {!status && (busy || !hasCredential) && (
+        <p role="status" className="text-xs text-[var(--text-secondary)]">
+          {busy ? '正在处理授权' : '正在读取授权状态'}
+        </p>
+      )}
       {qrVisible && (
         <img
           alt="微信登录二维码"
-          className="h-56 w-56 rounded bg-white p-2"
+          className="mx-auto aspect-square w-56 max-w-full rounded bg-white p-2"
           src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(status?.qr_svg ?? '')}`}
           draggable={false}
           referrerPolicy="no-referrer"
@@ -220,11 +369,11 @@ export function WeixinQrCard({
               aria-label="微信数字校验码"
               className="mt-1 w-full rounded border border-[var(--border-primary)] bg-transparent p-2 text-sm"
               value={code}
-              disabled={busy}
+              disabled={locked}
               onChange={(event) => setCode(event.target.value)}
             />
           </label>
-          <button type="submit" className={buttonClass} disabled={busy || !code.trim()}>
+          <button type="submit" className={buttonClass} disabled={locked || !code.trim()}>
             提交数字校验码
           </button>
         </form>
@@ -234,39 +383,29 @@ export function WeixinQrCard({
           {error ?? status?.error}
         </p>
       )}
-      <div className="flex flex-wrap gap-2">
-        <button
-          type="button"
-          className={buttonClass}
-          disabled={busy}
-          onClick={() => void perform('begin')}
-        >
-          {activeChallenge ? '刷新微信二维码' : '获取微信二维码'}
-        </button>
-        {activeChallenge && (
+      {showScan && (
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            className={buttonClass}
-            disabled={busy}
-            onClick={() => void perform('cancel')}
+            className="inline-flex items-center gap-2 rounded-md bg-[var(--accent)] px-3 py-2 text-xs font-medium text-[var(--text-on-accent)] disabled:opacity-50"
+            disabled={locked}
+            onClick={() => void perform('begin')}
           >
-            取消微信扫码
+            <QrCode size={16} aria-hidden="true" />
+            {activeChallenge ? '刷新微信二维码' : '获取微信二维码'}
           </button>
-        )}
-        {status?.has_credential && (
-          <button
-            type="button"
-            className={buttonClass}
-            disabled={busy}
-            onClick={() => void perform('forget')}
-          >
-            清除本机微信授权
-          </button>
-        )}
-      </div>
-      <p className="text-xs text-[var(--text-secondary)]">
-        扫码授权与连接状态分别确认；是否连接成功请查看渠道连接状态。
-      </p>
+          {activeChallenge && (
+            <button
+              type="button"
+              className={linkClass}
+              disabled={locked}
+              onClick={() => void perform('cancel')}
+            >
+              取消微信扫码
+            </button>
+          )}
+        </div>
+      )}
     </Card>
   );
 }

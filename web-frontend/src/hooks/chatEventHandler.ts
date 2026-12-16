@@ -1,3 +1,4 @@
+import { sameNativeSequence } from '../lib/nativeSequence';
 /**
  * Shared chat event handler — eliminates the ~120-line switch duplication
  * between useTauriChat and useWebSocket (Phase 6.3).
@@ -32,6 +33,7 @@ import type {
   ChatEventEnvelope,
   NativeTurnSource,
   SavedMessage,
+  HitlRequestIdentity,
 } from '../types/api';
 import type { ExecEvent } from '../generated';
 
@@ -42,7 +44,37 @@ interface EventContext {
   isCancelledRef: React.MutableRefObject<boolean>;
   currentThinkingIdRef: React.MutableRefObject<string | null>;
   onInputLifecycle?: (workspaceId: string, conversationId: string) => void;
+  onHitlCurrentChanged?: (workspaceId: string, conversationId: string) => void;
   captureProjection?: () => () => boolean;
+}
+
+export function currentGuiHitlEventIdentity(
+  envelope: ChatEventEnvelope
+): HitlRequestIdentity | null {
+  const payload = envelope.payload;
+  if (
+    payload.source !== 'approval_request' &&
+    payload.source !== 'input_request' &&
+    payload.source !== 'selection_request' &&
+    payload.source !== 'hitl_request_released'
+  )
+    return null;
+  const identity = payload.event.identity;
+  if (
+    !isHitlRequestIdentity(identity) ||
+    identity.scope.workspace_id !== envelope.workspace_id ||
+    identity.scope.conversation_id !== envelope.conversation_id ||
+    identity.scope.root_turn_id !== envelope.root_turn_id ||
+    identity.scope.turn_id !== envelope.turn_id
+  )
+    return null;
+  if (
+    payload.source !== 'hitl_request_released' &&
+    (payload.event.request_id !== identity.request_id ||
+      payload.source !== `${identity.kind}_request`)
+  )
+    return null;
+  return identity;
 }
 
 export function handleChatEventEnvelope(envelope: ChatEventEnvelope, ctx: EventContext): void {
@@ -53,15 +85,9 @@ export function handleChatEventEnvelope(envelope: ChatEventEnvelope, ctx: EventC
     payload.source === 'selection_request' ||
     payload.source === 'hitl_request_released'
   ) {
-    const identity = payload.event.identity;
-    if (
-      !isHitlRequestIdentity(identity) ||
-      identity.scope.workspace_id !== envelope.workspace_id ||
-      identity.scope.conversation_id !== envelope.conversation_id ||
-      identity.scope.root_turn_id !== envelope.root_turn_id ||
-      identity.scope.turn_id !== envelope.turn_id
-    )
-      return;
+    if (!currentGuiHitlEventIdentity(envelope)) return;
+    const presentation = presentationRecordFromEnvelope(envelope);
+    if (presentation) useChatStore.getState().recordNativePresentation(presentation);
   }
   switch (payload.source) {
     case 'agent': {
@@ -188,7 +214,7 @@ export function handleChatEventEnvelope(envelope: ChatEventEnvelope, ctx: EventC
       handleChatEvent({ type: 'selection_request', ...payload.event }, ctx);
       break;
     case 'hitl_request_released':
-      useChatStore.getState().removeHitlRequest(payload.event.identity);
+      handleChatEvent({ type: 'hitl_request_released', ...payload.event }, ctx);
       break;
     case 'context_compressed':
       handleChatEvent({ type: 'context_compressed', ...payload.event }, ctx);
@@ -249,25 +275,22 @@ export function applyExecutionEvent(
   event: ExecEvent,
   journal?: Pick<ChatEventEnvelope, 'event_id' | 'stream_id' | 'sequence' | 'timestamp'>
 ): void {
-  if (
-    event.scope === 'run' &&
-    (event.event === 'run_started' || event.event === 'plan_revision_committed')
-  ) {
+  if (event.scope === 'run' && event.event === 'run_started') {
     void useTaskRuntimeStore
       .getState()
       .loadByConversation(event.workspace_id, event.conversation_id)
       .catch((error) => console.warn('[ChatEvent] Failed to refresh TaskRun projection:', error));
     return;
   }
-  if (event.scope !== 'subagent' || !event.subagent_run_id) return;
-  const key = subagentRunStoreKey(event.run_id, event.subagent_run_id);
+  if (event.scope !== 'subagent' || !event.execution_id) return;
+  const key = subagentRunStoreKey(event.run_id, event.execution_id);
   const previous = useSubagentRunStore.getState().runs[key];
   ingestSubagentExecEvent(event, journal);
   const current = useSubagentRunStore.getState().runs[key];
   if (event.event === 'completed' && current?.background && previous?.status !== 'completed') {
     useToastStore
       .getState()
-      .addToast('success', `Subagent ${current.agent || event.subagent_run_id} 已完成`);
+      .addToast('success', `Subagent ${current.agent || event.execution_id} 已完成`);
   }
 }
 
@@ -481,60 +504,54 @@ export function handleChatEvent(event: ChatEvent, ctx: EventContext): void {
       break;
     }
     case 'hitl_request_released':
-      store.removeHitlRequest(event.identity);
+      // None releases this GUI reservation, not the paired business request.
+      store.removeHitlRequest(event.identity, !event.outcome);
+      if (event.identity.scope.workspace_id && event.identity.scope.conversation_id)
+        ctx.onHitlCurrentChanged?.(
+          event.identity.scope.workspace_id,
+          event.identity.scope.conversation_id
+        );
       break;
     case 'approval_request': {
-      if (ctx.isCancelledRef.current) break;
       if (
         !isHitlRequestIdentity(event.identity) ||
         event.identity.request_id !== event.request_id ||
         event.identity.kind !== 'approval'
       )
         break;
-      // P2-5: 用精确 union 后无需强转, 字段名直接可查。
-      store.enqueueHitlRequest({
-        kind: 'approval',
-        identity: event.identity,
-        requestId: event.request_id,
-        toolName: event.tool_name,
-        args: event.args,
-        prompt: event.prompt,
-      });
+      if (event.identity.scope.workspace_id && event.identity.scope.conversation_id)
+        ctx.onHitlCurrentChanged?.(
+          event.identity.scope.workspace_id,
+          event.identity.scope.conversation_id
+        );
       break;
     }
     case 'input_request': {
-      if (ctx.isCancelledRef.current) break;
       if (
         !isHitlRequestIdentity(event.identity) ||
         event.identity.request_id !== event.request_id ||
         event.identity.kind !== 'input'
       )
         break;
-      store.enqueueHitlRequest({
-        kind: 'input',
-        identity: event.identity,
-        requestId: event.request_id,
-        prompt: event.prompt,
-      });
+      if (event.identity.scope.workspace_id && event.identity.scope.conversation_id)
+        ctx.onHitlCurrentChanged?.(
+          event.identity.scope.workspace_id,
+          event.identity.scope.conversation_id
+        );
       break;
     }
     case 'selection_request': {
-      if (ctx.isCancelledRef.current) break;
       if (
         !isHitlRequestIdentity(event.identity) ||
         event.identity.request_id !== event.request_id ||
         event.identity.kind !== 'selection'
       )
         break;
-      store.enqueueHitlRequest({
-        kind: 'selection',
-        identity: event.identity,
-        requestId: event.request_id,
-        prompt: event.prompt,
-        options: event.options,
-        taskId: event.task_id ?? undefined,
-        context: event.context,
-      });
+      if (event.identity.scope.workspace_id && event.identity.scope.conversation_id)
+        ctx.onHitlCurrentChanged?.(
+          event.identity.scope.workspace_id,
+          event.identity.scope.conversation_id
+        );
       break;
     }
     case 'error': {
@@ -645,7 +662,7 @@ async function refreshNativeFinalPresentation(
         source &&
         source.execution_id === status.execution_id &&
         source.request_id === status.request_id &&
-        source.sequence === status.sequence
+        sameNativeSequence(source.sequence, status.sequence)
       );
     });
     const source = matches.length === 1 ? matches.at(0)?.final_answer_source : undefined;
@@ -681,7 +698,7 @@ function applyReadOnlyChartSupplement(
           record.event_id === call.event_id &&
           record.content_hash === call.content_hash &&
           record.cursor.stream_id === call.cursor.stream_id &&
-          record.cursor.sequence === call.cursor.sequence &&
+          sameNativeSequence(record.cursor.sequence, call.cursor.sequence) &&
           recordBelongsToTurn(record, source)
       )
     )

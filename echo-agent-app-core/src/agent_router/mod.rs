@@ -1,5 +1,7 @@
 include!("address.rs");
 include!("persistence.rs");
+include!("routing_state.rs");
+include!("delivery_authority.rs");
 include!("inbox.rs");
 include!("router.rs");
 include!("delivery.rs");

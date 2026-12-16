@@ -1608,12 +1608,14 @@ mod tests {
     -> anyhow::Result<()> {
         const NAME: &str = "plugin_runtime::tests::canonical_compose_binds_cold_workspace_owner_before_boot_dispatch";
         if std::env::var_os("EKO_BOOTSTRAP_ISOLATED").is_none() {
-            let directory = tempfile::tempdir()?;
-            let output = std::process::Command::new(std::env::current_exe()?)
+            let directory = tempfile::tempdir()?.keep();
+            let executable = std::env::current_exe()?;
+            let output = std::process::Command::new(&executable)
                 .args(["--exact", NAME, "--nocapture"])
                 .env("EKO_BOOTSTRAP_ISOLATED", "1")
-                .env("EKO_DATA_DIR", directory.path().join("user-data"))
+                .env("EKO_DATA_DIR", directory.join("user-data"))
                 .output()?;
+            crate::runtime::persist_isolated_native_test_output(&directory, NAME, &executable, &output)?;
             assert!(
                 output.status.success(),
                 "isolated compose failed: {}{}",
@@ -1628,8 +1630,7 @@ mod tests {
             .try_init();
         use crate::runtime::{AgentRuntime, ApplicationLifecycleReason, ApplicationServices};
         use crate::tasks::task_runtime::{
-            AttendedMode, DomainProfile, RunPlanPolicy, TaskRunExecutionProfile, TaskRunStatus,
-            TaskRuntimeStore,
+            AttendedMode, DomainProfile, TaskRunExecutionProfile, TaskRunStatus, TaskRuntimeStore,
         };
         use crate::workspace::{
             WorkspaceKind, layout::WorkspaceLayout, registry::WorkspaceRegistry,
@@ -1642,8 +1643,13 @@ mod tests {
             WorkspaceKind::General,
             directory.path().join("cold"),
         )?;
-        let task_root = WorkspaceLayout::tasks(&workspace.root);
-        let store = TaskRuntimeStore::open_for_workspace(&task_root, workspace.id.to_string())?;
+        let state_root = WorkspaceLayout::state_dir(&workspace.root);
+        let identity = crate::workspace::WorkspaceIoIdentity::workspace(&workspace);
+        let database = crate::state::sqlite::open_workspace_database_in(&state_root, &identity)?;
+        let store = TaskRuntimeStore::open_for_workspace_sqlite(
+            database.clone(),
+            workspace.id.to_string(),
+        )?;
         // Capture the same current binding at original admission, never invent it during cold resume.
         store.bind_project_environment(
             workspace.id.as_str(),
@@ -1661,7 +1667,7 @@ mod tests {
             "Reply once with the requested result",
             "agent_autonomous",
             AttendedMode::Unattended,
-            TaskRunExecutionProfile::orchestrated(RunPlanPolicy::AllowDirect),
+            TaskRunExecutionProfile::long_running(),
         )?;
         store.configure_run_continuation("cold-original", true, true, None, None)?;
         store.transition_run("cold-original", TaskRunStatus::Running)?;
@@ -1714,19 +1720,11 @@ mod tests {
             });
         let project = directory.path().join("project");
         std::fs::create_dir_all(&project)?;
-        let browser = crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig {
-            enabled: false,
-            extension_enabled: false,
-            session_dir: directory.path().join("browser"),
-            ..Default::default()
-        })
-        .await;
         let runtime = Arc::new(
             AgentRuntime::bootstrap(
                 &config,
                 crate::infra::AgentCreateParams {
                     working_dir: Some(project),
-                    browser_runtime: Some(browser),
                     ..Default::default()
                 },
                 directory.path().join("missing-mcp.json"),
@@ -1747,26 +1745,28 @@ mod tests {
             )
             .await
         });
-        let reached_boot_resume = AtomicBool::new(false);
+        let reached_boot_interrupt = AtomicBool::new(false);
         let reached_late_bind = AtomicBool::new(false);
         let observation = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                let cold =
-                    TaskRuntimeStore::open_for_workspace(&task_root, workspace.id.to_string())?;
-                let resumed = cold.list_events("cold-original", 0)?.iter().any(|event| {
-                    event.event_type
-                        == crate::tasks::task_runtime::RuntimeEventKind::RunContinuationResumed
-                });
-                if resumed {
-                    reached_boot_resume.store(true, Ordering::SeqCst);
+                let cold = TaskRuntimeStore::open_for_workspace_sqlite(
+                    database.clone(),
+                    workspace.id.to_string(),
+                )?;
+                let interrupted = cold.get_run("cold-original")?.is_some_and(|run| run.status == TaskRunStatus::Interrupted);
+                anyhow::ensure!(!cold.list_events("cold-original", 0)?.iter().any(|event| {
+                    event.event_type == crate::tasks::task_runtime::RuntimeEventKind::RunContinuationResumed
+                }), "cold recovery must not revive the original Run");
+                if interrupted {
+                    reached_boot_interrupt.store(true, Ordering::SeqCst);
                 }
-                if resumed && plugin.state.try_lock().is_err() {
+                if interrupted && plugin.state.try_lock().is_err() {
                     reached_late_bind.store(true, Ordering::SeqCst);
                     break;
                 }
                 tokio::task::yield_now().await;
             }
-            entered.notified().await;
+            anyhow::ensure!(calls.load(Ordering::SeqCst) == 0, "cold recovery must not replay an unknown original effect");
             Ok::<_, anyhow::Error>(())
         })
         .await;
@@ -1787,10 +1787,13 @@ mod tests {
             "compose bypassed its original scheduler bind barrier"
         );
         if observation.is_err() {
-            let cold = TaskRuntimeStore::open_for_workspace(&task_root, workspace.id.to_string())?;
+            let cold = TaskRuntimeStore::open_for_workspace_sqlite(
+                database.clone(),
+                workspace.id.to_string(),
+            )?;
             eprintln!(
-                "compose observation phases: boot_resumed={} late_bind={} provider_calls={} run={:?} journal={}",
-                reached_boot_resume.load(Ordering::SeqCst),
+                "compose observation phases: boot_interrupted={} late_bind={} provider_calls={} run={:?} journal={}",
+                reached_boot_interrupt.load(Ordering::SeqCst),
                 reached_late_bind.load(Ordering::SeqCst),
                 calls.load(Ordering::SeqCst),
                 cold.get_run("cold-original")?,
@@ -1798,10 +1801,25 @@ mod tests {
             );
         }
         observation??;
+        let cold = TaskRuntimeStore::open_for_workspace_sqlite(database, workspace.id.to_string())?;
+        assert!(reached_boot_interrupt.load(Ordering::SeqCst));
+        assert!(reached_late_bind.load(Ordering::SeqCst));
+        assert_eq!(
+            cold.get_run("cold-original")?.map(|run| run.status),
+            Some(TaskRunStatus::Interrupted)
+        );
+        assert!(
+            !cold
+                .list_events("cold-original", 0)?
+                .iter()
+                .any(|event| event.event_type
+                    == crate::tasks::task_runtime::RuntimeEventKind::RunContinuationResumed)
+        );
+        assert!(cold.resume_task_run("cold-original").is_err());
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            1,
-            "cold boot must dispatch the original run exactly once"
+            0,
+            "cold boot must preserve the original records without replaying the old Run"
         );
         Ok(())
     }
@@ -2580,7 +2598,7 @@ mod tests {
     ///
     /// `RegistrySource::Default` scans the process-wide EKO data root, so a real
     /// `AgentRuntime` bootstrap must not see (or write to) the developer's
-    /// `~/.eko`. The child owns a throwaway root and a private parked-receipt
+    /// `~/.echo`. The child owns a throwaway root and a private parked-receipt
     /// ledger for the whole process lifetime.
     fn isolated_bootstrap_child(name: &str) -> Result<bool, String> {
         if std::env::var_os("EKO_BOOTSTRAP_ISOLATED").is_some() {
@@ -2733,18 +2751,10 @@ mod tests {
         temp_root: &Path,
         project: &Path,
     ) -> anyhow::Result<crate::runtime::AgentRuntime> {
-        let browser = crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig {
-            enabled: false,
-            extension_enabled: false,
-            session_dir: temp_root.join("browser"),
-            ..Default::default()
-        })
-        .await;
         crate::runtime::AgentRuntime::bootstrap(
             &bootstrap_test_config(),
             crate::infra::AgentCreateParams {
                 working_dir: Some(project.to_path_buf()),
-                browser_runtime: Some(browser),
                 ..Default::default()
             },
             temp_root.join("missing-mcp.json"),

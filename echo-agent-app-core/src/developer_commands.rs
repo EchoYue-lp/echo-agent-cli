@@ -1,4 +1,4 @@
-//! Shared terminal and browser commands for every EKO interaction surface.
+//! Shared terminal commands for every EKO interaction surface.
 
 use crate::terminal::TerminalService;
 use std::path::PathBuf;
@@ -18,40 +18,20 @@ pub struct DeveloperCommandOutput {
 
 pub struct DeveloperCommandRegistry {
     terminal: Arc<TerminalService>,
-    app_state: Option<Arc<crate::state::AppState>>,
-    browser_conversation_id: Option<String>,
 }
 
 impl DeveloperCommandRegistry {
-    pub const COMMANDS: [DeveloperCommandDescriptor; 2] = [
-        DeveloperCommandDescriptor {
-            name: "terminal",
-            summary: "Manage and attach to interactive terminal sessions",
-        },
-        DeveloperCommandDescriptor {
-            name: "browser",
-            summary: "Inspect and directly control the workspace browser",
-        },
-    ];
+    pub const COMMANDS: [DeveloperCommandDescriptor; 1] = [DeveloperCommandDescriptor {
+        name: "terminal",
+        summary: "Manage and attach to interactive terminal sessions",
+    }];
 
     pub fn commands() -> &'static [DeveloperCommandDescriptor] {
         &Self::COMMANDS
     }
 
-    pub fn new(
-        terminal: Arc<TerminalService>,
-        app_state: Option<Arc<crate::state::AppState>>,
-    ) -> Self {
-        Self {
-            terminal,
-            app_state,
-            browser_conversation_id: None,
-        }
-    }
-
-    pub fn with_browser_conversation_id(mut self, conversation_id: impl Into<String>) -> Self {
-        self.browser_conversation_id = Some(conversation_id.into());
-        self
+    pub fn new(terminal: Arc<TerminalService>) -> Self {
+        Self { terminal }
     }
 
     pub async fn execute(
@@ -65,7 +45,6 @@ impl DeveloperCommandRegistry {
                 "LSP has been retired from EKO; language-server commands are unsupported"
                     .to_string(),
             ),
-            "browser" => self.execute_browser(args).await,
             other => Err(format!("unknown developer command '{other}'")),
         }
     }
@@ -146,23 +125,6 @@ impl DeveloperCommandRegistry {
             _ => Err("usage: terminal <list|create|attach|write|resize|close> ...".to_string()),
         }
     }
-
-    async fn execute_browser(&self, args: &[&str]) -> Result<DeveloperCommandOutput, String> {
-        let state = self
-            .app_state
-            .as_ref()
-            .ok_or_else(|| "Browser runtime is not initialized".to_string())?;
-        let conversation_id = self
-            .browser_conversation_id
-            .as_deref()
-            .unwrap_or("developer-browser-control");
-        state
-            .extension_control
-            .browser_command(state, conversation_id, args)
-            .await
-            .map(output)
-            .map_err(|error| error.to_string())
-    }
 }
 
 fn output(message: String) -> DeveloperCommandOutput {
@@ -202,7 +164,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_registry_reports_missing_attach_without_spawning() {
-        let registry = DeveloperCommandRegistry::new(TerminalService::new(), None);
+        let registry = DeveloperCommandRegistry::new(TerminalService::new());
         let error = registry.execute("terminal", &["attach", "missing"]).await;
         assert!(error.is_err_and(|error| error.contains("not found")));
     }
@@ -210,7 +172,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_registry_lists_the_shared_service() -> Result<(), String> {
         let terminal = TerminalService::new();
-        let registry = DeveloperCommandRegistry::new(terminal, None);
+        let registry = DeveloperCommandRegistry::new(terminal);
         let result = registry.execute("term", &["list"]).await?;
         assert_eq!(
             result,
@@ -224,7 +186,7 @@ mod tests {
 
     #[tokio::test]
     async fn retired_lsp_fails_without_constructing_a_runtime() {
-        let registry = DeveloperCommandRegistry::new(TerminalService::new(), None);
+        let registry = DeveloperCommandRegistry::new(TerminalService::new());
         let error = registry.execute("lsp", &["status"]).await;
         assert!(error.is_err_and(|error| error.contains("retired")));
         assert!(
@@ -232,12 +194,5 @@ mod tests {
                 .iter()
                 .any(|command| command.name == "lsp")
         );
-    }
-
-    #[tokio::test]
-    async fn browser_registry_fails_closed_without_the_runtime() {
-        let registry = DeveloperCommandRegistry::new(TerminalService::new(), None);
-        let error = registry.execute("browser", &["status"]).await;
-        assert!(error.is_err_and(|error| error.contains("not initialized")));
     }
 }

@@ -12,8 +12,8 @@ use std::sync::Arc;
 // A thin receipt: original global data stays local; registered projects retain
 // the exact host I/O lease across the existing physical blocking operation.
 enum GuiFileControl {
-    Global(echo_agent_app_core::api::product_data_io::ScopedProductData),
-    Project(echo_agent_app_core::api::state::ScopedProjectResources),
+    Global(Box<echo_agent_app_core::api::product_data_io::ScopedProductData>),
+    Project(Box<echo_agent_app_core::api::state::ScopedProjectResources>),
 }
 
 impl GuiFileControl {
@@ -122,13 +122,13 @@ async fn project_file_control(
     if workspace_id == "global" {
         return super::product_data::scoped_control(state, workspace_id, generation)
             .await
-            .map(GuiFileControl::Global);
+            .map(|control| GuiFileControl::Global(Box::new(control)));
     }
     state
         .app_state
         .project_resources_for_workspace(workspace_id, generation)
         .await
-        .map(GuiFileControl::Project)
+        .map(|control| GuiFileControl::Project(Box::new(control)))
         .map_err(|error| IpcError::Validation(error.to_string()))
 }
 

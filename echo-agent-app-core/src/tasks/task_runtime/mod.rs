@@ -1,117 +1,85 @@
 //! EKO product-layer TaskRuntime.
 //!
 //! Interactive, background, scheduled, and pipeline work share the same
-//! file-backed run, plan, todo, event, artifact, review, and summary lifecycle.
-//! Plan review remains an artifact/tool interaction; it is not encoded as a
-//! separate run state.
+//! SQLite current-state Run、Goal、普通Todo与真实Agent调用生命周期。
+//! 工作安排由主模型维护，运行owner不调度图节点。
 //!
-//! # Module layout
-//!
-//! - [`types`] — `DomainProfile`, `TaskRunStatus` state machine, the persisted
-//!   `TaskRun`/`PlanRevision`/`RunStateSnapshot` projections, and the internal
-//!   `TaskPlan`/`PlanTask` spec-execution join used by the runtime.
-//! - [`store`] — file-backed `TaskRuntimeStore`; every state mutation appends a
-//!   `RuntimeTaskEvent` before rebuilding the projections.
-//! - [`profiles`] — General host role mappings; professional methods and
-//!   completion rules come from the TaskRun-bound plugin snapshot.
-//! - [`planner`] — structured plan generation via a JSON-mode LLM call, with
-//!   plan-quality validation.
-//! - [`executor`] — EKO controller/dispatcher integration for the framework
-//!   DAG executor, including review, resource limits, worktrees, and event
-//!   mapping.
-//! - [`review`] — review gates (spec + code quality) + retry circuit breaker.
-//! - [`ledger`] — progress.md export derived from canonical run files.
-//! - [`memory_bridge`] — sinks run/task lifecycle events into long-term
-//!   memory via the single `MemoryLayerManager::write_memory` chokepoint.
-//!
-//! # Naming
-//!
-//! The framework already re-exports a `TaskEvent` from `echo_agent::tasks`.
-//! To avoid shadowing, this module's event type is named `RuntimeTaskEvent`
-//! and its event-kind enum is `RuntimeEventKind`.
-//!
-//! Raw journal and file-store implementations are deliberately not public
-//! bypasses:
-//!
-//! ```compile_fail
-//! use echo_agent_app_core::tasks::task_runtime::file_shadow::FileTaskShadow;
-//! ```
-//!
-//! ```compile_fail
-//! use echo_agent_app_core::tasks::task_runtime::file_store::FileTaskStore;
-//! ```
+//! Run、Goal、真实输入/调用、操作回执与有界历史均沿原SQLite当前状态。
+//! Framework独立可选DAG不由本模块注册或间接初始化。
+
 pub mod boot_reconciler;
+// SQLite current-state business tables + authority (TaskRuntime lane).
+pub(crate) mod business_tables;
 pub mod command_cells;
 pub mod compact_context;
-pub mod completion_gate;
 pub mod continuation;
 pub mod event_rebuild;
-pub mod execution_target;
 pub mod executor;
-// External consumers must use TaskRuntimeStore so mutation receipts and
-// recovery remain authoritative.
-pub(crate) mod file_shadow;
+// 同一SQL当前状态合同用于生产和集成，旧应用File/图后端已退役。
+use current_records as file_shadow;
 pub(crate) mod file_store;
-mod history_projection;
-pub mod hook_event_dispatcher;
-pub mod ledger;
+use current_records as history_projection;
 pub mod memory_bridge;
 pub mod occurrence;
-pub mod planner;
-pub mod profiles;
+#[cfg(test)]
+mod ordinary_command_cell_tests;
+#[cfg(test)]
+mod ordinary_read_tool_tests;
+#[cfg(test)]
+mod ordinary_tool_test_support;
+#[cfg(test)]
+mod ordinary_write_tool_tests;
 #[cfg(test)]
 pub(crate) mod project_environment_tests;
 pub mod register;
-pub mod review;
-pub mod revisioned_runtime;
-mod root_authority;
-mod run_authority;
+pub mod restore_validation;
+pub(crate) mod root_authority;
+use current_records as run_authority;
+mod current_records;
+pub(crate) mod terminal_records;
+pub use terminal_records::DirectRunResult;
 pub mod settlement_evidence;
 pub mod store;
-pub mod subagent_control;
-pub mod task_execute_tool;
 pub mod task_tools;
+#[cfg(test)]
+mod terminal_records_tests;
 pub(crate) mod turn_lifecycle;
 pub mod types;
-pub mod uplink;
 pub mod weixin_delivery;
+// 显式角色隔离与GUI Git工具共享的宿主原语，不承担图调度。
 pub mod worktree;
 
-pub use boot_reconciler::{TaskRunBootOutcome, TaskRunBootReconciler};
+pub use boot_reconciler::TaskRunBootReconciler;
 pub use command_cells::{
     CommandCellWatchSurfaceProjection, project_command_cell_watch_surface_event,
 };
-pub use completion_gate::requirements_for_plan;
-pub use execution_target::TaskExecutionTargetResolver;
 pub use executor::{
-    EkoExecutionLimits, ExecError, ExecSink, PreflightRejection, ProcessExecutionResourceSnapshot,
-    RunOutcome, TaskRunResumeLaunch, TaskRuntimeOperation, execute_run, launch_task_run_resume,
-    preflight_unattended_plan, preflight_unattended_task, process_execution_resource_snapshot,
+    EkoExecutionLimits, ExecError, ExecSink, ProcessExecutionResourceSnapshot, RunOutcome,
+    TaskRunResumeLaunch, TaskRuntimeOperation, launch_task_run_resume,
+    process_execution_resource_snapshot,
 };
-pub use ledger::{export_path, render_progress, write_progress};
 pub use memory_bridge::{
     MemoryEvent, MemoryPolicy, write_memory_candidate_dispatch, write_memory_candidate_settled,
 };
 pub use occurrence::{OccurrenceIdentity, OccurrenceRunRequest};
-pub use planner::{
-    FileOverlapPair, OwnershipReport, analyze_file_ownership, has_writer_file_overlap,
-};
-pub use profiles::ProfileTemplate;
-pub use register::{
-    bind_task_execute_to_pool, default_subagent_catalog, register_task_tools_on_agent,
-    task_revision_service_for_agent,
-};
-pub use review::{BreakerAction, ReviewError, build_fix_task, requires_review, review_task};
-pub use revisioned_runtime::{apply_task_update, build_task_revision_service, commit_task_plan};
+pub use register::register_run_tools_on_agent;
 pub use settlement_evidence::{
-    LateSuccessEvidence, SuccessEvidenceAcceptance, SuccessEvidenceSettlement,
-    classify_run_completion, classify_success_evidence,
+    LateSuccessEvidence, SuccessEvidenceSettlement, classify_run_completion,
 };
 pub use store::{
     AbandonedRunSettlement, BootAutoResumeBlocker, BootAutoResumeDecision, BootAutoResumeOutcome,
     ProviderRetryDisposition, RunDriverReceiptOwner, RuntimeEventQuery, StoreError,
-    SubagentRunSnapshot, TaskRetryPreparation, TaskRunDriverShutdownError, TaskRuntimeStore,
+    TaskRunDriverShutdownError, TaskRuntimeStore,
 };
-pub use subagent_control::SubagentControlService;
-pub use task_execute_tool::ExecuteTaskTool;
 pub use types::*;
+
+pub mod agent_invocation_store;
+pub mod work_arrangement;
+pub use agent_invocation_store::{AgentInvocationPage, AgentInvocationStore};
+pub use work_arrangement::{WorkArrangementStore, WorkTodo, WorkTodoPage};
+
+pub(crate) mod task_delegation_scope;
+pub use task_delegation_scope::{
+    CapturedTaskHost, capture_task_delegation_scope, capture_task_execution_host,
+    capture_task_invocation_resources,
+};

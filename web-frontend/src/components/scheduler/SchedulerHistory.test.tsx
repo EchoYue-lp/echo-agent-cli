@@ -10,7 +10,7 @@ vi.hoisted(() => {
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { SchedulerHistory, SchedulerRunLink } from './SchedulerHistory';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
-import { useConversationStore } from '../../stores/conversationStore';
+import { ensureConversationReady, useConversationStore } from '../../stores/conversationStore';
 import { useTaskRuntimeStore, taskRuntimePresentation } from '../../stores/taskRuntimeStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useContextPaneStore } from '../../stores/contextPaneStore';
@@ -18,6 +18,7 @@ import { useWorkspaceViewStore } from '../../stores/workspaceViewStore';
 import { useToastStore } from '../../stores/toastStore';
 import type { TaskRun } from '../../generated';
 import type { Workspace } from '../../api/endpoints';
+import { historyDomainFixture, historyDomainRestore } from '../../testing/historyDomainFixture';
 const history = vi.hoisted(() => vi.fn());
 const notificationResult = vi.hoisted(() => vi.fn());
 const io = vi.hoisted(() => ({
@@ -26,8 +27,8 @@ const io = vi.hoisted(() => ({
   restore: vi.fn(),
   tools: vi.fn(),
   getRun: vi.fn(),
-  getPlan: vi.fn(),
-  listTodos: vi.fn(),
+  listWorkTodos: vi.fn(),
+  listAgentInvocations: vi.fn(),
   listArtifacts: vi.fn(),
   listRecoveryBlockers: vi.fn(),
   getContinuation: vi.fn(),
@@ -53,7 +54,7 @@ it('preserves the original cursor and read facts on a retention failure without 
     .mockResolvedValueOnce({
       success: true,
       page: {
-        journal_identity: 'journal',
+        store_identity: 'store',
         retained_floor: '1',
         snapshot_end_sequence: '18446744073709551615',
         next_cursor: token,
@@ -97,7 +98,7 @@ it('observes notification status only for the run identified by a loaded history
   history.mockResolvedValue({
     success: true,
     page: {
-      journal_identity: 'journal',
+      store_identity: 'store',
       retained_floor: '1',
       snapshot_end_sequence: '1',
       next_cursor: null,
@@ -157,7 +158,7 @@ describe('original run navigation with real stores and mocked API IO', () => {
     goal: '原自动任务',
     goal_revision: 1,
     goal_sha256: 'original-goal',
-    plan_id: null,
+
     route: 'agent_task_plan',
     attended_mode: 'unattended',
     created_at: '2026-11-01T03:18:00Z',
@@ -166,7 +167,7 @@ describe('original run navigation with real stores and mocked API IO', () => {
   const failure = {
     seq: '1',
     run_id: original.run_id,
-    task_id: null,
+
     step_id: null,
     event_type: 'run_failed',
     payload: { error: 'create message log: File name too long (os error 63)' },
@@ -209,14 +210,16 @@ describe('original run navigation with real stores and mocked API IO', () => {
     io.tools.mockResolvedValue([]);
     io.restore.mockResolvedValue({});
     io.getRun.mockResolvedValue(original);
-    io.getPlan.mockResolvedValue(null);
-    io.listTodos.mockResolvedValue([]);
+    io.listWorkTodos.mockResolvedValue({ items: [], next_after_id: null });
+    io.listAgentInvocations.mockResolvedValue({ items: [], next_after_id: null });
     io.listArtifacts.mockResolvedValue([]);
     io.listRecoveryBlockers.mockResolvedValue([]);
     io.getContinuation.mockResolvedValue(null);
     io.listBackgroundCells.mockResolvedValue([]);
     io.getCompletionGate.mockResolvedValue({ ready: false, requirements: [], blockers: [] });
     io.listEvents.mockResolvedValue({
+      tool_database_id: 'scheduler-original-tool-db',
+      tool_product_data_generation: 'scheduler-original-product-generation',
       events: [failure],
       next_after_sequence: '1',
       has_more: false,
@@ -244,7 +247,7 @@ describe('original run navigation with real stores and mocked API IO', () => {
     await waitFor(() => expect(io.getRun).toHaveBeenCalled());
     await waitFor(() => expect(useTaskRuntimeStore.getState().selectedRunId).toBe(original.run_id));
     expect(taskRuntimePresentation(useTaskRuntimeStore.getState()).activeRun).toEqual(original);
-    expect(taskRuntimePresentation(useTaskRuntimeStore.getState()).plan).toBeNull();
+    expect(taskRuntimePresentation(useTaskRuntimeStore.getState()).todos).toEqual([]);
     expect(taskRuntimePresentation(useTaskRuntimeStore.getState()).events).toEqual([failure]);
     expect(useTaskRuntimeStore.getState().activeRun).toEqual(live);
     expect(useConversationStore.getState().activeId).toBe('foreground-chat');
@@ -260,17 +263,32 @@ describe('original run navigation with real stores and mocked API IO', () => {
   it('still loads an existing transcript before selecting the original run, never its latest run', async () => {
     io.conversations.mockResolvedValue([{ conversation_id: original.conversation_id }]);
     io.conversation.mockResolvedValue({
+      ...historyDomainFixture([], 'global', original.conversation_id, 'global'),
       id: original.conversation_id,
       conversation_id: original.conversation_id,
       title: '原会话',
-      messages: [],
       created_at: original.created_at,
       updated_at: original.updated_at,
     });
+    io.restore.mockResolvedValue(
+      historyDomainRestore('global', original.conversation_id, 'global')
+    );
     click();
     await waitFor(() => expect(useContextPaneStore.getState().target).toEqual({ kind: 'tasks' }));
-    expect(io.conversation).toHaveBeenCalledExactlyOnceWith('global', original.conversation_id);
-    expect(io.restore).toHaveBeenCalledExactlyOnceWith('global', original.conversation_id);
+    expect(io.conversation).toHaveBeenCalledExactlyOnceWith('global', original.conversation_id, {
+      limit: 50,
+      dialogue: true,
+      workspaceGeneration: 'global',
+    });
+    expect(io.restore).not.toHaveBeenCalled();
+    expect(
+      await ensureConversationReady({ workspaceId: 'global', workspaceGeneration: 'global' })
+    ).toBe(true);
+    expect(io.restore).toHaveBeenCalledExactlyOnceWith(
+      { workspaceId: 'global', workspaceGeneration: 'global' },
+      original.conversation_id,
+      `synthetic-domain:global:${original.conversation_id}:global`
+    );
     expect(useConversationStore.getState().activeId).toBe(original.conversation_id);
     expect(taskRuntimePresentation(useTaskRuntimeStore.getState()).activeRun).toEqual(original);
     expect(io.getRun).toHaveBeenCalledExactlyOnceWith('global', original.run_id, 'global');

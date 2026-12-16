@@ -1,15 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import type {
-  ExecEvent,
-  PlanRevision,
-  RuntimeTaskEvent,
-  SubagentEventMetadata,
-  TaskRun,
-} from '../generated';
+import type { ExecEvent, SubagentEventMetadata, TaskRun, RuntimeTaskEvent } from '../generated';
 import {
   ingestSubagentExecEvent,
   ingestTaskRuntimeSubagentEvents,
-  latestSubagentRunsByTask,
   subagentRunStoreKey,
   useSubagentRunStore,
   type ExecutionEvent,
@@ -36,9 +29,6 @@ describe('subagentRunStore terminal result', () => {
       agent_name: 'explorer',
       parent_execution_id: null,
       agent_path: 'primary/explorer',
-      task_id: null,
-      attempt: 1,
-      plan_revision: null,
     });
     const wire = (
       event: ExecEvent['event'],
@@ -49,8 +39,8 @@ describe('subagentRunStore terminal result', () => {
       conversation_id: 'conversation-1',
       run_id: '',
       scope: 'subagent',
-      task_id: null,
-      subagent_run_id: 'execution-1',
+
+      execution_id: 'execution-1',
       event,
       agent: 'explorer',
       payload,
@@ -117,7 +107,7 @@ describe('subagentRunStore terminal result', () => {
       conversation_id: 'conversation-1',
       run_id: 'run-1',
       subagent_run_id: 'execution-1',
-      task_id: 'task-1',
+
       agent: 'explorer',
     };
     useSubagentRunStore.getState().ingest({
@@ -140,17 +130,14 @@ describe('subagentRunStore terminal result', () => {
       agent_name: 'explorer',
       parent_execution_id: null,
       agent_path: 'primary/explorer',
-      task_id: 'task-1',
-      attempt: 1,
-      plan_revision: 1,
     });
     const wire = (event: ExecEvent['event'], sequence: number, payload: unknown): ExecEvent => ({
       workspace_id: 'workspace-1',
       conversation_id: 'conversation-1',
       run_id: 'run-1',
       scope: 'subagent',
-      task_id: 'task-1',
-      subagent_run_id: 'execution-1',
+
+      execution_id: 'execution-1',
       event,
       agent: 'explorer',
       payload,
@@ -198,7 +185,7 @@ describe('subagentRunStore terminal result', () => {
       conversation_id: 'conversation-1',
       subagent_run_id: 'task-1:1',
       run_id: 'run-1',
-      task_id: 'task-1',
+
       agent: 'implementer',
       event: 'timed_out',
       output: 'partial report body',
@@ -250,7 +237,7 @@ describe('subagentRunStore terminal result', () => {
       conversation_id: 'conversation-1',
       subagent_run_id: 'task-merge:1',
       run_id: 'run-merge',
-      task_id: 'task-merge',
+
       agent: 'implementer',
     };
     useSubagentRunStore.getState().ingest({
@@ -278,7 +265,7 @@ describe('subagentRunStore terminal result', () => {
       workspace_id: 'workspace-1',
       conversation_id: 'conversation-1',
       run_id: 'run-retry',
-      task_id: 'task-retry',
+
       agent: 'explorer',
       event: 'started' as const,
     };
@@ -292,42 +279,13 @@ describe('subagentRunStore terminal result', () => {
     ]);
   });
 
-  it('orders physical claim ids by their exact projected attempt', () => {
-    const base = {
-      kind: 'subagent' as const,
-      workspace_id: 'workspace-1',
-      conversation_id: 'conversation-1',
-      run_id: 'run-retry',
-      task_id: 'task-retry',
-      agent: 'explorer',
-      event: 'started' as const,
-    };
-    useSubagentRunStore.getState().ingest({
-      ...base,
-      subagent_run_id: 'run-retry:task-retry:4:1:claim-newer-timestamp',
-      plan_revision: 4,
-      attempt: 1,
-      started_at: 20,
-    });
-    useSubagentRunStore.getState().ingest({
-      ...base,
-      subagent_run_id: 'run-retry:task-retry:4:2:claim-older-timestamp',
-      plan_revision: 4,
-      attempt: 2,
-      started_at: 10,
-    });
-    const latest = latestSubagentRunsByTask(Object.values(useSubagentRunStore.getState().runs));
-    expect(latest).toHaveLength(1);
-    expect(latest[0]?.attempt).toBe(2);
-  });
-
   it('isolates the same legacy execution id across separate TaskRuns', () => {
     const base = {
       kind: 'subagent' as const,
       workspace_id: 'workspace-1',
       conversation_id: 'conversation-1',
       subagent_run_id: 'task-shared:1:1',
-      task_id: 'task-shared',
+
       agent: 'explorer',
     };
     useSubagentRunStore.getState().ingest({
@@ -348,83 +306,6 @@ describe('subagentRunStore terminal result', () => {
     expect(
       useSubagentRunStore.getState().runs[subagentRunStoreKey('run-new', 'task-shared:1:1')]?.status
     ).toBe('running');
-  });
-
-  it('restores the existing Subagent card state from durable TaskRuntime events', () => {
-    const taskRun = {
-      run_id: 'run-restored',
-      workspace_id: 'workspace-1',
-      conversation_id: 'conversation-restored',
-      root_message_id: 'message-restored',
-    } as TaskRun;
-    const plan = {
-      tasks: [
-        {
-          id: 'task-analysis',
-          title: 'CLI 层架构分析',
-          description: '分析 CLI 目录与入口',
-          agent_role: 'explorer',
-        },
-      ],
-    } as PlanRevision;
-    const events = [
-      {
-        seq: '12',
-        run_id: 'run-restored',
-        task_id: 'task-analysis',
-        step_id: 'run-restored:task-analysis:4:1',
-        event_type: 'subagent_assigned',
-        payload: {
-          execution_id: 'run-restored:task-analysis:4:1',
-          agent_name: 'explorer',
-          attempt: 1,
-        },
-        timestamp: '2026-07-30T01:02:03Z',
-      },
-      {
-        seq: '13',
-        run_id: 'run-restored',
-        task_id: 'task-analysis',
-        step_id: 'run-restored:task-analysis:4:1',
-        event_type: 'subagent_released',
-        payload: {
-          execution_id: 'run-restored:task-analysis:4:1',
-          status: 'completed',
-          full_output: 'CLI analysis complete',
-          outcome: {
-            contract_version: 1,
-            status: 'completed',
-            summary: 'CLI analysis complete',
-            artifacts: [],
-            verification: [],
-            remaining_work: [],
-            touched_files: { read: ['src/cli'], written: [] },
-          },
-        },
-        timestamp: '2026-07-30T01:03:03Z',
-      },
-    ] as unknown as RuntimeTaskEvent[];
-
-    ingestTaskRuntimeSubagentEvents(taskRun, plan, events);
-
-    const restored =
-      useSubagentRunStore.getState().runs[
-        subagentRunStoreKey('run-restored', 'run-restored:task-analysis:4:1')
-      ];
-    expect(restored).toMatchObject({
-      runId: 'run-restored',
-      workspaceId: 'workspace-1',
-      taskId: 'task-analysis',
-      agent: 'explorer',
-      task: '分析 CLI 目录与入口',
-      conversationId: 'conversation-restored',
-      messageId: 'message-restored',
-      status: 'completed',
-      startedAt: Date.parse('2026-07-30T01:02:03Z'),
-      finalOutput: 'CLI analysis complete',
-    });
-    expect(restored?.outcome?.summary).toBe('CLI analysis complete');
-    expect(restored?.outcome?.touched_files.read).toEqual(['src/cli']);
   });
 });
 
@@ -476,8 +357,8 @@ describe('canonical native Subagent observation projection', () => {
     conversation_id: 'conversation-1',
     run_id: 'run-1',
     scope: 'subagent',
-    task_id: 'task-1',
-    subagent_run_id: 'execution-1',
+
+    execution_id: 'execution-1',
     agent: 'primary',
     event: 'note',
     payload: {
@@ -529,7 +410,7 @@ describe('canonical native Subagent observation projection', () => {
       goal: 'original',
       goal_revision: 1,
       goal_sha256: 'sha',
-      plan_id: null,
+
       route: '',
       attended_mode: 'attended',
       created_at: '2026-10-28T00:00:00Z',
@@ -540,7 +421,7 @@ describe('canonical native Subagent observation projection', () => {
       {
         seq: '1',
         run_id: 'run-1',
-        task_id: 'task-1',
+
         step_id: 'execution-1',
         event_type: 'note',
         payload: {
@@ -552,7 +433,7 @@ describe('canonical native Subagent observation projection', () => {
         timestamp: '2026-10-28T00:00:00Z',
       },
     ];
-    ingestTaskRuntimeSubagentEvents(taskRun, null, events);
+    ingestTaskRuntimeSubagentEvents(taskRun, events);
     ingestSubagentExecEvent(wire(native));
     const run = useSubagentRunStore.getState().runs[subagentRunStoreKey('run-1', 'execution-1')];
     expect(run?.status).toBe('failed');
@@ -583,7 +464,7 @@ describe('canonical native Subagent observation projection', () => {
       goal: 'original',
       goal_revision: 1,
       goal_sha256: 'sha',
-      plan_id: null,
+
       route: '',
       attended_mode: 'attended',
       created_at: '2026-10-28T00:00:00Z',
@@ -592,7 +473,7 @@ describe('canonical native Subagent observation projection', () => {
     const notes = [1, 3, 5].map((sequence) => ({
       seq: String(sequence),
       run_id: 'run-1',
-      task_id: 'task-1',
+
       step_id: 'execution-1',
       event_type: 'note' as const,
       payload: {
@@ -606,13 +487,13 @@ describe('canonical native Subagent observation projection', () => {
     const tool: RuntimeTaskEvent = {
       seq: '2',
       run_id: 'run-1',
-      task_id: 'task-1',
+
       step_id: 'original-call',
       event_type: 'tool_started',
       payload: { execution_id: 'execution-1', call_id: 'original-call', tool_name: 'read_file' },
       timestamp: '2026-10-28T00:00:00Z',
     };
-    ingestTaskRuntimeSubagentEvents(taskRun, null, [notes[0], tool, notes[1], notes[2]]);
+    ingestTaskRuntimeSubagentEvents(taskRun, [notes[0], tool, notes[1], notes[2]]);
     const run = useSubagentRunStore.getState().runs[subagentRunStoreKey('run-1', 'execution-1')];
     expect(run?.status).toBe('failed');
     expect(
@@ -674,17 +555,17 @@ describe('canonical native Subagent observation projection', () => {
       goal: 'original',
       goal_revision: 1,
       goal_sha256: 'sha',
-      plan_id: null,
+
       route: '',
       attended_mode: 'attended',
       created_at: '2026-10-28T00:00:00Z',
       updated_at: '2026-10-28T00:00:00Z',
     };
-    ingestTaskRuntimeSubagentEvents(taskRun, null, [
+    ingestTaskRuntimeSubagentEvents(taskRun, [
       {
         seq: '3',
         run_id: 'run-1',
-        task_id: 'task-1',
+
         step_id: 'execution-1',
         event_type: 'note',
         payload: {
@@ -717,7 +598,7 @@ describe('canonical native Subagent observation projection', () => {
       goal: 'original',
       goal_revision: 1,
       goal_sha256: 'sha',
-      plan_id: null,
+
       route: '',
       attended_mode: 'attended',
       created_at: '2026-10-28T00:00:00Z',
@@ -726,19 +607,19 @@ describe('canonical native Subagent observation projection', () => {
     const tool: RuntimeTaskEvent = {
       seq: '2',
       run_id: 'run-1',
-      task_id: 'task-1',
+
       step_id: 'middle-call',
       event_type: 'tool_started',
       payload: { execution_id: 'execution-1', call_id: 'middle-call' },
       timestamp: '2026-10-28T00:00:00Z',
     };
-    ingestTaskRuntimeSubagentEvents(taskRun, null, [tool]);
+    ingestTaskRuntimeSubagentEvents(taskRun, [tool]);
     for (const sequence of [3, 1]) {
-      ingestTaskRuntimeSubagentEvents(taskRun, null, [
+      ingestTaskRuntimeSubagentEvents(taskRun, [
         {
           seq: String(sequence),
           run_id: 'run-1',
-          task_id: 'task-1',
+
           step_id: 'execution-1',
           event_type: 'note',
           payload: {
@@ -791,7 +672,7 @@ describe('canonical native Subagent observation projection', () => {
       goal: 'original',
       goal_revision: 1,
       goal_sha256: 'sha',
-      plan_id: null,
+
       route: '',
       attended_mode: 'attended',
       created_at: '2026-10-28T00:00:00Z',
@@ -801,11 +682,11 @@ describe('canonical native Subagent observation projection', () => {
       ['9007199254740993', 3],
       ['9007199254740992', 1],
     ] as const) {
-      ingestTaskRuntimeSubagentEvents(taskRun, null, [
+      ingestTaskRuntimeSubagentEvents(taskRun, [
         {
           seq,
           run_id: 'run-1',
-          task_id: 'task-1',
+
           step_id: 'execution-1',
           event_type: 'note',
           payload: {

@@ -1,6 +1,6 @@
 //! 档案管理器
 //!
-//! 提供档案的 CRUD 操作，数据存储在 `~/.eko/profiles/`。
+//! 提供档案的 CRUD 操作，数据存储在 `~/.echo/profiles/`。
 
 use std::fs;
 use std::path::PathBuf;

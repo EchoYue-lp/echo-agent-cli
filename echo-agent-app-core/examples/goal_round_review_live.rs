@@ -1,6 +1,6 @@
-//! 真实模型轮次总结验证；所有 Goal、任务事实和产物均为专属目录中的验收样本。
+//! 真实模型当前目标上下文样本；所有输入、任务事实和产物均隔离在专属目录。
 //! 应用正常加载配置并构造客户端，配置正文、密钥和密钥摘要均不进入回执。
-//! 此入口验证 ReactAgent + 原 TaskRuntime projector；不冒充 GUI/IM/自动续接验收。
+//! 此入口观察真实Provider请求与输出；不验证Goal验收、GUI/IM或自动续接。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -154,7 +154,7 @@ async fn main() -> Result<()> {
         "endpoint_origin": runtime.base_url.as_deref()
             .and_then(|url| reqwest::Url::parse(url).ok())
             .map(|url| url.origin().ascii_serialization()),
-        "scope": "live provider + ReactAgent + TaskRuntime projector; fixture work observations; no GUI/IM/continuation launcher",
+        "scope": "live provider + ReactAgent + TaskRuntime context projector; fixture observations; no Goal proof gate or GUI/IM qualification",
     });
     write_json(&output.join("identity.json"), &identity)?;
     println!("{}", identity);
@@ -218,7 +218,7 @@ async fn main() -> Result<()> {
             .model(&runtime.model)
             .llm_client(prepared.client.clone())
             .system_prompt(
-                "你是 Eclip。完成已授权工作，事实以本轮宿主观察为准；未验证内容保持未验证。",
+                "你是 Echo。完成已授权工作，事实以本轮宿主观察为准；未验证内容保持未验证。",
             )
             .auto_project_rules(false)
             .max_iterations(6)
@@ -352,7 +352,7 @@ async fn main() -> Result<()> {
                 "requests_so_far":requests, "goal_revision":current.goal_revision,
                 "goal_sha256":current.goal_sha256, "run_status":current.status,
                 "runtime_terminals":terminal_statuses,
-                "completion_gate":store.completion_gate_report(&run_id)?,
+                "direct_result_persisted":store.direct_run_result(&run_id)?.is_some(),
                 "provider_turn_finished":finished, "behavior_assessment":"pending_manual_review",
             });
             write_json(

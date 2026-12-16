@@ -1,106 +1,113 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SubagentRunState } from '../../stores/subagentRunStore';
-
-const mocks = vi.hoisted(() => ({
-  sendSubagentMessage: vi.fn(),
-  queueSubagentGuidance: vi.fn(),
-  interruptSubagent: vi.fn(),
-}));
-
-vi.mock('../../api/endpoints', () => ({
-  taskRuntimeApi: {
-    sendSubagentMessage: mocks.sendSubagentMessage,
-    queueSubagentGuidance: mocks.queueSubagentGuidance,
-    interruptSubagent: mocks.interruptSubagent,
-  },
-}));
-
 import { SubagentDetailView } from './SubagentDetailView';
-
-function run(status: SubagentRunState['status']): SubagentRunState {
+const api = vi.hoisted(() => ({ message: vi.fn(), cancel: vi.fn(), inspect: vi.fn() }));
+vi.mock('../../api/endpoints', () => ({ ordinaryInvocationApi: api }));
+function run(status: SubagentRunState['status'] = 'running'): SubagentRunState {
   return {
-    subagentRunId: 'run-1:task-1:3:2:claim-1',
-    runId: 'run-1',
-    workspaceId: 'workspace-1',
-    taskId: 'task-1',
-    planRevision: 3,
-    attempt: 2,
+    subagentRunId: 'original-execution',
+    runId: 'original-run',
+    workspaceId: 'original-workspace',
     agent: 'explorer',
     status,
     startedAt: 1,
     events: [],
+    agentSessionId: 'original-session',
+    controlScope: {
+      workspaceId: 'original-workspace',
+      workspaceGeneration: 'original-host-receipt',
+    },
+    invocation: {
+      owner: {
+        database_id: 'db',
+        product_data_generation: 'product-generation',
+        scope_generation: 'product-generation',
+        scope_id: 'original-workspace',
+        owner_run_id: 'original-run',
+        owner_conversation_id: 'parent-conversation',
+      },
+      revision: '3',
+      execution_id: 'original-execution',
+      session_id: 'original-session',
+      agent_id: 'original-agent',
+      agent_role: 'explorer',
+      conversation_id: 'child-conversation',
+      parent_run_id: 'original-run',
+      parent_execution_id: null,
+      turn_id: 'child-turn',
+      status: status === 'running' ? 'running' : 'settled',
+      outcome: status === 'running' ? null : 'failed',
+      result: null,
+    },
   };
 }
-
-describe('SubagentDetailView controls', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mocks.sendSubagentMessage.mockResolvedValue({ status: 'accepted' });
-    mocks.queueSubagentGuidance.mockResolvedValue({ status: 'pending' });
-    mocks.interruptSubagent.mockResolvedValue({ status: 'accepted' });
-  });
-
-  afterEach(cleanup);
-
-  it('sends running input to the exact active attempt', async () => {
-    render(<SubagentDetailView run={run('running')} onBack={vi.fn()} />);
-
-    const composer = screen.getByRole('textbox', { name: 'Subagent 消息' });
-    expect(document.activeElement).toBe(composer);
-    fireEvent.change(composer, {
-      target: { value: '检查当前调用链' },
+beforeEach(() => {
+  vi.clearAllMocks();
+  api.message.mockResolvedValue({ status: 'accepted' });
+  api.cancel.mockResolvedValue({ status: 'accepted' });
+});
+afterEach(cleanup);
+describe('ordinary invocation controls', () => {
+  it('sends a message to the original session/execution with separate host and durable generations', async () => {
+    render(<SubagentDetailView run={run()} onBack={vi.fn()} />);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Subagent 消息' }), {
+      target: { value: '核对原调用' },
     });
     fireEvent.click(screen.getByRole('button', { name: '发送 Subagent 消息' }));
-
-    await waitFor(() => expect(mocks.sendSubagentMessage).toHaveBeenCalledOnce());
-    expect(mocks.sendSubagentMessage).toHaveBeenCalledWith(
-      'workspace-1',
-      expect.objectContaining({
-        run_id: 'run-1',
-        task_id: 'task-1',
-        execution_id: 'run-1:task-1:3:2:claim-1',
-        plan_revision: 3,
-        attempt: 2,
-      }),
-      '检查当前调用链'
+    await waitFor(() => expect(api.message).toHaveBeenCalledOnce());
+    expect(api.message).toHaveBeenCalledWith(
+      { workspaceId: 'original-workspace', workspaceGeneration: 'original-host-receipt' },
+      {
+        workspace_id: 'original-workspace',
+        parent_run_id: 'original-run',
+        session_id: 'original-session',
+        execution_id: 'original-execution',
+        scope_generation: 'product-generation',
+      },
+      '核对原调用',
+      expect.any(String)
     );
-    expect(mocks.queueSubagentGuidance).not.toHaveBeenCalled();
+    expect(api.message.mock.calls[0]?.[1]).not.toHaveProperty('task_id');
   });
-
-  it('queues settled input for the next attempt', async () => {
+  it('keeps a cold or imported view without the original control receipt readonly', () => {
+    render(<SubagentDetailView run={{ ...run(), controlScope: undefined }} onBack={vi.fn()} />);
+    expect(
+      (screen.getByRole('textbox', { name: 'Subagent 消息' }) as HTMLTextAreaElement).disabled
+    ).toBe(true);
+    expect(api.message).not.toHaveBeenCalled();
+    expect(api.cancel).not.toHaveBeenCalled();
+  });
+  it('does not turn a terminal session into a fabricated next graph attempt', () => {
     render(<SubagentDetailView run={run('failed')} onBack={vi.fn()} />);
-
-    fireEvent.change(screen.getByRole('textbox', { name: 'Subagent 后续任务' }), {
-      target: { value: '基于失败证据继续' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送 Subagent 后续任务' }));
-
-    await waitFor(() => expect(mocks.queueSubagentGuidance).toHaveBeenCalledOnce());
-    expect(mocks.queueSubagentGuidance).toHaveBeenCalledWith(
-      'workspace-1',
-      expect.objectContaining({
-        run_id: 'run-1',
-        task_id: 'task-1',
-        execution_id: 'pending:run-1:task-1:3:3',
-        plan_revision: 3,
-        attempt: 3,
-      }),
-      '基于失败证据继续'
-    );
-    expect(mocks.sendSubagentMessage).not.toHaveBeenCalled();
+    expect(
+      (screen.getByRole('textbox', { name: 'Subagent 后续任务' }) as HTMLTextAreaElement).disabled
+    ).toBe(true);
+    expect(api.message).not.toHaveBeenCalled();
   });
-
-  it('interrupts only the selected running attempt', async () => {
-    render(<SubagentDetailView run={run('running')} onBack={vi.fn()} />);
-
-    fireEvent.click(screen.getByRole('button', { name: '中断 Subagent' }));
-
-    await waitFor(() => expect(mocks.interruptSubagent).toHaveBeenCalledOnce());
-    expect(mocks.interruptSubagent).toHaveBeenCalledWith(
-      'workspace-1',
-      expect.objectContaining({ execution_id: 'run-1:task-1:3:2:claim-1', attempt: 2 })
+  it('does not clear a replacement invocation draft after the original message settles late', async () => {
+    let finish: (value: { status: string }) => void = () => undefined;
+    api.message.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      })
     );
+    const { rerender } = render(<SubagentDetailView run={run()} onBack={vi.fn()} />);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Subagent 消息' }), {
+      target: { value: '原调用消息' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '发送 Subagent 消息' }));
+    const next = run();
+    next.subagentRunId = 'next-execution';
+    if (next.invocation) next.invocation = { ...next.invocation, execution_id: 'next-execution' };
+    rerender(<SubagentDetailView run={next} onBack={vi.fn()} />);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Subagent 消息' }), {
+      target: { value: '新调用草稿' },
+    });
+    await act(async () => finish({ status: 'accepted' }));
+    expect(
+      (screen.getByRole('textbox', { name: 'Subagent 消息' }) as HTMLTextAreaElement).value
+    ).toBe('新调用草稿');
   });
 });

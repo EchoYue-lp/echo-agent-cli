@@ -1,196 +1,40 @@
 //! Bounded text-channel delivery and presentation policy.
 
-use std::sync::{Mutex, MutexGuard};
+pub(super) const CHANNEL_CONTROL_QUEUE_CAPACITY: usize = 16;
+#[cfg(test)]
+pub(super) const TEST_EVENT_CAPTURE_CAPACITY: usize = 64;
+pub(super) use crate::chat_event_log::{
+    CHANNEL_OVERSIZE_MESSAGE as CHANNEL_LONG_MESSAGE_NOTICE, CHANNEL_PUBLIC_MESSAGE_BYTES,
+};
 
-use super::ChannelRenderEvent;
-
-pub(super) const CHANNEL_EVENT_QUEUE_CAPACITY: usize = 64;
-const CHANNEL_TURN_EVENT_LIMIT: usize = 2_048;
-pub(super) const CHANNEL_TURN_EVENT_BYTES: usize = 512 * 1024;
-const CHANNEL_TURN_ENQUEUED_MESSAGES: usize = 512;
-
-#[derive(Default)]
-struct ChannelSinkBudget {
-    accepted_events: usize,
-    accepted_bytes: usize,
-    enqueued_messages: usize,
-}
-
-/// Ephemeral bounded operation boundary over the canonical journal and tool projection.
-pub(super) struct ChannelSurfaceSink {
-    tx: tokio::sync::mpsc::Sender<ChannelRenderEvent>,
-    cancel: echo_agent::agent::CancellationToken,
-    budget: Mutex<ChannelSinkBudget>,
-}
-
+// 仅隔离 envelope 形状测试的捕获器；生产使用 ChannelJournalSink。
+#[cfg(test)]
+pub(super) struct ChannelSurfaceSink(tokio::sync::mpsc::Sender<super::ChannelRenderEvent>);
+#[cfg(test)]
 impl ChannelSurfaceSink {
     pub(super) fn new(
-        tx: tokio::sync::mpsc::Sender<ChannelRenderEvent>,
-        cancel: echo_agent::agent::CancellationToken,
+        tx: tokio::sync::mpsc::Sender<super::ChannelRenderEvent>,
+        _cancel: echo_agent::agent::CancellationToken,
     ) -> Self {
-        Self {
-            tx,
-            cancel,
-            budget: Mutex::new(ChannelSinkBudget::default()),
-        }
-    }
-
-    fn deliver_driver(&self, event: crate::chat_driver::ChatDriverEvent) -> bool {
-        let mut budget = lock_channel_sink_budget(&self.budget);
-        let event_bytes = match channel_serialized_size(&event, CHANNEL_TURN_EVENT_BYTES) {
-            Some(bytes) => bytes,
-            None => return self.reject_delivery("channel event exceeds turn byte budget"),
-        };
-        if !accept_channel_event(&mut budget, event_bytes) {
-            return self.reject_delivery("channel event budget exhausted");
-        }
-        self.try_send(&mut budget, ChannelRenderEvent::Driver(event))
-    }
-
-    fn deliver_projection(
-        &self,
-        update: crate::tool_execution_projection::ToolExecutionProjectionUpdate,
-    ) -> bool {
-        let event_bytes = match channel_serialized_size(&update.summary, CHANNEL_TURN_EVENT_BYTES) {
-            Some(bytes) => bytes.saturating_add(update.agent.len()),
-            None => return self.reject_delivery("channel tool projection exceeds byte budget"),
-        };
-        let mut budget = lock_channel_sink_budget(&self.budget);
-        if !accept_channel_event(&mut budget, event_bytes) {
-            return self.reject_delivery("channel projection budget exhausted");
-        }
-        self.try_send(&mut budget, ChannelRenderEvent::ToolProjection(update))
-    }
-
-    fn deliver_journaled(&self, envelope: crate::chat_event_log::ChatEventEnvelope) -> bool {
-        let mut budget = lock_channel_sink_budget(&self.budget);
-        let event_bytes = match channel_serialized_size(&envelope, CHANNEL_TURN_EVENT_BYTES) {
-            Some(bytes) => bytes,
-            None => return self.reject_delivery("journaled channel event exceeds byte budget"),
-        };
-        if !accept_channel_event(&mut budget, event_bytes) {
-            return self.reject_delivery("journaled channel event budget exhausted");
-        }
-        self.try_send(
-            &mut budget,
-            ChannelRenderEvent::Journaled(Box::new(envelope)),
-        )
-    }
-
-    fn try_send(&self, budget: &mut ChannelSinkBudget, event: ChannelRenderEvent) -> bool {
-        let native = match &event {
-            ChannelRenderEvent::Driver(crate::chat_driver::ChatDriverEvent::Agent(envelope)) => {
-                matches!(
-                    &envelope.payload,
-                    echo_agent::agent::AgentEvent::AssistantMessage { .. }
-                )
-            }
-            ChannelRenderEvent::Journaled(envelope) => {
-                matches!(&envelope.payload, crate::chat_driver::ChatDriverEvent::Agent(agent)
-                    if matches!(&agent.payload, echo_agent::agent::AgentEvent::AssistantMessage { .. }))
-            }
-            _ => false,
-        };
-        // Native deltas keep their exact envelopes. They already consume the
-        // original event/byte budget; the legacy coalesced-message counter
-        // must not cancel a drained reader after 512 small native deltas.
-        if !native && budget.enqueued_messages >= CHANNEL_TURN_ENQUEUED_MESSAGES {
-            return self.reject_delivery("channel message budget exhausted");
-        }
-        match self.tx.try_send(event) {
-            Ok(()) => {
-                if !native {
-                    budget.enqueued_messages = budget.enqueued_messages.saturating_add(1);
-                }
-                true
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                self.reject_delivery("channel event queue is full")
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                self.reject_delivery("channel event receiver is closed")
-            }
-        }
-    }
-
-    fn reject_delivery(&self, reason: &str) -> bool {
-        tracing::warn!(reason, "channel surface delivery stopped");
-        self.cancel.cancel();
-        false
+        Self(tx)
     }
 }
-
+#[cfg(test)]
 impl crate::chat_driver::ChatSink for ChannelSurfaceSink {
     fn on_event(&self, event: crate::chat_driver::ChatDriverEvent) -> bool {
-        self.deliver_driver(event)
+        self.0
+            .try_send(super::ChannelRenderEvent::Driver(event))
+            .is_ok()
     }
-
-    fn on_journaled_event(&self, envelope: crate::chat_event_log::ChatEventEnvelope) -> bool {
-        self.deliver_journaled(envelope)
-    }
-
-    fn on_tool_execution_projection(
-        &self,
-        update: &crate::tool_execution_projection::ToolExecutionProjectionUpdate,
-    ) -> bool {
-        self.deliver_projection(update.clone())
+    fn on_journaled_event(&self, event: crate::chat_event_log::ChatEventEnvelope) -> bool {
+        self.0
+            .try_send(super::ChannelRenderEvent::Journaled(Box::new(event)))
+            .is_ok()
     }
 }
 
-fn lock_channel_sink_budget(mutex: &Mutex<ChannelSinkBudget>) -> MutexGuard<'_, ChannelSinkBudget> {
-    mutex.lock().unwrap_or_else(|poisoned| {
-        tracing::warn!("channel sink budget lock was poisoned; recovering state");
-        poisoned.into_inner()
-    })
-}
-
-fn accept_channel_event(budget: &mut ChannelSinkBudget, bytes: usize) -> bool {
-    if budget.accepted_events >= CHANNEL_TURN_EVENT_LIMIT
-        || bytes > CHANNEL_TURN_EVENT_BYTES.saturating_sub(budget.accepted_bytes)
-    {
-        return false;
-    }
-    budget.accepted_events = budget.accepted_events.saturating_add(1);
-    budget.accepted_bytes = budget.accepted_bytes.saturating_add(bytes);
-    true
-}
-
-struct ChannelCountingWriter {
-    bytes: usize,
-    limit: usize,
-}
-
-impl std::io::Write for ChannelCountingWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > self.limit.saturating_sub(self.bytes) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::FileTooLarge,
-                "serialized channel event exceeds its delivery budget",
-            ));
-        }
-        self.bytes = self.bytes.saturating_add(bytes.len());
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn channel_serialized_size(value: &impl serde::Serialize, limit: usize) -> Option<usize> {
-    let mut writer = ChannelCountingWriter { bytes: 0, limit };
-    serde_json::to_writer(&mut writer, value)
-        .ok()
-        .map(|()| writer.bytes)
-}
-
-pub(super) const CHANNEL_OUTBOUND_TOTAL_MESSAGES: usize = 256;
-const CHANNEL_OUTBOUND_ORDINARY_MESSAGES: usize = 254;
-const CHANNEL_OUTBOUND_FINAL_MESSAGES: usize = 1;
-const CHANNEL_OUTBOUND_FINAL_BYTES: usize = 2 * 1024;
-const CHANNEL_OUTBOUND_TOTAL_BYTES: usize = 256 * 1024;
-const CHANNEL_OUTBOUND_TERMINAL_BYTES: usize = 4 * 1024;
-const CHANNEL_OUTBOUND_TEXT_CHARS: usize = 4_096;
+#[cfg(test)]
+pub(super) const TEST_OUTPUT_MESSAGE_COUNT: usize = 256;
 const CHANNEL_OUTBOUND_TERMINAL_CHARS: usize = 320;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,14 +49,34 @@ pub(super) struct ChannelOutboundDraft {
     kind: ChannelOutboundKind,
     text: String,
     continuation: bool,
+    observer: Option<std::sync::Arc<dyn echo_agent::channels::OutboundSendObserver>>,
+    message_key: Option<String>,
 }
 
 impl ChannelOutboundDraft {
+    pub(super) fn with_key(mut self, key: String) -> Self {
+        self.message_key = Some(key);
+        self
+    }
+    pub(super) fn hitl(
+        text: String,
+        observer: std::sync::Arc<dyn echo_agent::channels::OutboundSendObserver>,
+    ) -> Self {
+        Self {
+            kind: ChannelOutboundKind::Ordinary,
+            text,
+            continuation: false,
+            observer: Some(observer),
+            message_key: None,
+        }
+    }
     pub(super) fn ordinary(text: impl Into<String>) -> Self {
         Self {
             kind: ChannelOutboundKind::Ordinary,
             text: text.into(),
             continuation: false,
+            observer: None,
+            message_key: None,
         }
     }
 
@@ -221,6 +85,8 @@ impl ChannelOutboundDraft {
             kind: ChannelOutboundKind::Ordinary,
             text: text.into(),
             continuation: true,
+            observer: None,
+            message_key: None,
         }
     }
 
@@ -229,6 +95,8 @@ impl ChannelOutboundDraft {
             kind: ChannelOutboundKind::ConfirmedAnswer,
             text: text.into(),
             continuation: false,
+            observer: None,
+            message_key: None,
         }
     }
 
@@ -237,6 +105,8 @@ impl ChannelOutboundDraft {
             kind: ChannelOutboundKind::Terminal,
             text: text.into(),
             continuation: false,
+            observer: None,
+            message_key: None,
         }
     }
 }
@@ -245,6 +115,7 @@ pub(super) fn channel_transport_chunk_bytes(channel_id: &str) -> usize {
     match channel_id.to_ascii_lowercase().as_str() {
         "qq" | "qqbot" => 1_800,
         "feishu" | "lark" => 4_000,
+        "wecom" => 16_384,
         _ => 2_000,
     }
 }
@@ -252,7 +123,8 @@ pub(super) fn channel_transport_chunk_bytes(channel_id: &str) -> usize {
 pub(super) fn channel_safe_text(value: &str, max_chars: usize) -> String {
     let policy = echo_agent::utils::retention::ContentRetentionPolicy {
         max_string_chars: max_chars,
-        max_array_items: 32,
+        // Message size is bounded as a whole; public JSON arrays retain all items.
+        max_array_items: usize::MAX,
     };
     if let Ok(mut structured) = serde_json::from_str::<serde_json::Value>(value) {
         policy.sanitize_json(&mut structured);
@@ -267,8 +139,13 @@ pub(super) fn channel_outbound_chunks(
     channel_id: &str,
     draft: &ChannelOutboundDraft,
 ) -> Vec<String> {
+    if draft.kind != ChannelOutboundKind::Terminal
+        && draft.text.len() > CHANNEL_PUBLIC_MESSAGE_BYTES
+    {
+        return vec![CHANNEL_LONG_MESSAGE_NOTICE.into()];
+    }
     let max_chars = match draft.kind {
-        ChannelOutboundKind::Ordinary => CHANNEL_OUTBOUND_TEXT_CHARS,
+        ChannelOutboundKind::Ordinary => CHANNEL_REDACTION_PENDING_BYTES,
         ChannelOutboundKind::Buffered | ChannelOutboundKind::ConfirmedAnswer => {
             CHANNEL_REDACTION_PENDING_BYTES
         }
@@ -280,8 +157,7 @@ pub(super) fn channel_outbound_chunks(
     )
 }
 
-const CHANNEL_REDACTION_PENDING_BYTES: usize =
-    CHANNEL_OUTBOUND_TOTAL_BYTES - CHANNEL_OUTBOUND_TERMINAL_BYTES;
+const CHANNEL_REDACTION_PENDING_BYTES: usize = CHANNEL_PUBLIC_MESSAGE_BYTES;
 
 #[derive(Default)]
 /// Holds dynamic continuation text until a semantic boundary permits one
@@ -357,7 +233,7 @@ pub(super) fn channel_rate_policy(channel_id: &str) -> ChannelRatePolicy {
     }
 }
 
-async fn await_channel_rate(
+pub(super) async fn await_channel_rate(
     remaining_burst: &mut usize,
     next_sustained: &mut tokio::time::Instant,
     policy: ChannelRatePolicy,
@@ -406,7 +282,11 @@ pub(super) fn channel_outbound_transport<'a>(
     service_cancel: Option<echo_agent::agent::CancellationToken>,
 ) -> futures::stream::BoxStream<'a, echo_agent::error::Result<echo_agent::channels::OutboundMessage>>
 {
-    let rate_policy = channel_rate_policy(&channel_id);
+    // 此流只准备持久消息；实际 sender 在网络 admission 前按真实渠道限流。
+    let rate_policy = ChannelRatePolicy {
+        burst: usize::MAX,
+        sustained_interval: std::time::Duration::from_secs(1),
+    };
     channel_outbound_transport_with_rate(
         drafts,
         channel_id,
@@ -414,6 +294,7 @@ pub(super) fn channel_outbound_transport<'a>(
         chat_type,
         rate_policy,
         service_cancel,
+        false,
     )
 }
 
@@ -435,6 +316,7 @@ pub(super) fn channel_outbound_transport_unpaced<'a>(
             sustained_interval: std::time::Duration::from_secs(1),
         },
         None,
+        false,
     )
 }
 
@@ -445,151 +327,58 @@ fn channel_outbound_transport_with_rate<'a>(
     chat_type: echo_agent::channels::ChatType,
     rate_policy: ChannelRatePolicy,
     service_cancel: Option<echo_agent::agent::CancellationToken>,
+    limit_terminal_messages: bool,
 ) -> futures::stream::BoxStream<'a, echo_agent::error::Result<echo_agent::channels::OutboundMessage>>
 {
-    use echo_agent::channels::OutboundMessage;
     use futures::StreamExt;
-
     async_stream::try_stream! {
-        let mut ordinary_messages = 0_usize;
-        let mut ordinary_bytes = 0_usize;
-        let mut terminal_messages = 0_usize;
-        let mut terminal_bytes = 0_usize;
-        let mut final_messages = 0_usize;
-        let mut ordinary_limit_reported = false;
+        let mut sanitizer = ChannelStreamingSanitizer::default();
         let mut remaining_burst = rate_policy.burst;
         let mut next_sustained = tokio::time::Instant::now() + rate_policy.sustained_interval;
-        let mut sanitizer = ChannelStreamingSanitizer::default();
-        macro_rules! emit_sanitized {
-            ($kind:expr, $text:expr) => {{
-                let draft = ChannelOutboundDraft {
-                    kind: $kind,
-                    text: $text,
-                    continuation: false,
-                };
-                for chunk in channel_outbound_chunks(&channel_id, &draft) {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    let bytes = chunk.len();
-                    if draft.kind == ChannelOutboundKind::Terminal {
-                        if terminal_messages
-                            >= CHANNEL_OUTBOUND_TOTAL_MESSAGES
-                                .saturating_sub(CHANNEL_OUTBOUND_ORDINARY_MESSAGES)
-                                .saturating_sub(CHANNEL_OUTBOUND_FINAL_MESSAGES)
-                            || bytes
-                                > CHANNEL_OUTBOUND_TERMINAL_BYTES.saturating_sub(CHANNEL_OUTBOUND_FINAL_BYTES).saturating_sub(terminal_bytes)
-                        {
-                            continue;
-                        }
-                        terminal_messages = terminal_messages.saturating_add(1);
-                        terminal_bytes = terminal_bytes.saturating_add(bytes);
-                    } else {
-                        let ordinary_byte_limit = CHANNEL_OUTBOUND_TOTAL_BYTES
-                            .saturating_sub(CHANNEL_OUTBOUND_TERMINAL_BYTES);
-                        let content_message_limit =
-                            CHANNEL_OUTBOUND_ORDINARY_MESSAGES.saturating_sub(1);
-                        if ordinary_messages >= content_message_limit
-                            || bytes > ordinary_byte_limit.saturating_sub(ordinary_bytes)
-                        {
-                            if !ordinary_limit_reported
-                                && ordinary_messages < CHANNEL_OUTBOUND_ORDINARY_MESSAGES
-                            {
-                                let notice = "[channel] additional output was omitted; inspect the durable trace or artifact.";
-                                if notice.len()
-                                    <= ordinary_byte_limit.saturating_sub(ordinary_bytes)
-                                {
-                                    ordinary_limit_reported = true;
-                                    ordinary_messages = ordinary_messages.saturating_add(1);
-                                    ordinary_bytes = ordinary_bytes.saturating_add(notice.len());
-                                    await_channel_rate(
-                                        &mut remaining_burst,
-                                        &mut next_sustained,
-                                        rate_policy, service_cancel.as_ref(),
-                                    )
-                                    .await;
-                                    yield OutboundMessage::new(
-                                        &channel_id,
-                                        &to,
-                                        chat_type,
-                                        notice,
-                                    );
-                                }
-                            }
-                            continue;
-                        }
-                        ordinary_messages = ordinary_messages.saturating_add(1);
-                        ordinary_bytes = ordinary_bytes.saturating_add(bytes);
-                        await_channel_rate(
-                            &mut remaining_burst,
-                            &mut next_sustained,
-                            rate_policy, service_cancel.as_ref(),
-                        )
-                        .await;
-                    }
-                    yield OutboundMessage::new(&channel_id, &to, chat_type, chunk);
-                }
-            }};
-        }
-        while let Some(draft) = drafts.next().await {
-            let draft = draft?;
-            if draft.kind == ChannelOutboundKind::ConfirmedAnswer {
-                if let Some(tail) = sanitizer.finish() {
-                    emit_sanitized!(ChannelOutboundKind::Buffered, tail);
-                }
-                let chunks = channel_outbound_chunks(&channel_id, &draft);
-                let bytes = chunks.iter().fold(0_usize, |total, chunk| total.saturating_add(chunk.len()));
-                let ordinary_byte_limit = CHANNEL_OUTBOUND_TOTAL_BYTES.saturating_sub(CHANNEL_OUTBOUND_TERMINAL_BYTES);
-                let content_limit = CHANNEL_OUTBOUND_ORDINARY_MESSAGES.saturating_sub(1);
-                if chunks.len() <= content_limit.saturating_sub(ordinary_messages)
-                    && bytes <= ordinary_byte_limit.saturating_sub(ordinary_bytes)
-                {
-                    for chunk in chunks {
-                        if chunk.is_empty() { continue; }
-                        ordinary_messages = ordinary_messages.saturating_add(1);
-                        ordinary_bytes = ordinary_bytes.saturating_add(chunk.len());
-                        await_channel_rate(&mut remaining_burst, &mut next_sustained, rate_policy, service_cancel.as_ref(),).await;
-                        yield OutboundMessage::new(&channel_id, &to, chat_type, chunk);
-                    }
-                } else {
-                    if final_messages >= CHANNEL_OUTBOUND_FINAL_MESSAGES {
-                        Err(echo_agent::error::ReactError::Other(
-                            "channel confirmed-answer reserve exhausted; inspect the durable conversation".to_string(),
-                        ))?;
-                    }
-                    let preview = channel_safe_text(&draft.text, CHANNEL_OUTBOUND_TERMINAL_CHARS);
-                    let preview = format!("{preview}（完整结果见原会话记录）");
-                    if preview.len() > CHANNEL_OUTBOUND_FINAL_BYTES {
-                        Err(echo_agent::error::ReactError::Other("channel confirmed-answer preview exceeds its reserve".to_string()))?;
-                    }
-                    final_messages = final_messages.saturating_add(1);
-                    await_channel_rate(&mut remaining_burst, &mut next_sustained, rate_policy, service_cancel.as_ref(),).await;
-                    yield OutboundMessage::new(&channel_id, &to, chat_type, preview);
-                }
+        let mut ordinary_count = 0;
+        loop {
+            let draft = drafts.next().await.transpose()?;
+            if let Some(draft) = &draft
+                && draft.continuation
+            {
+                let _ = sanitizer.push(&draft.text);
                 continue;
             }
-            let input_chars = if draft.kind == ChannelOutboundKind::Terminal {
-                CHANNEL_OUTBOUND_TERMINAL_CHARS
-            } else {
-                CHANNEL_OUTBOUND_TEXT_CHARS
-            };
-            if !draft.continuation {
-                if let Some(tail) = sanitizer.finish() {
-                    emit_sanitized!(ChannelOutboundKind::Buffered, tail);
-                }
-                let bounded_input = channel_safe_text(&draft.text, input_chars);
-                if !bounded_input.is_empty() {
-                    emit_sanitized!(draft.kind, bounded_input);
-                }
-                continue;
+            let mut ready = Vec::new();
+            if let Some(text) = sanitizer.finish() {
+                ready.push(ChannelOutboundDraft { kind: ChannelOutboundKind::Buffered, text, continuation: false, observer: None, message_key: None });
             }
-            let _buffered = sanitizer.push(&draft.text);
+            let source_closed = draft.is_none();
+            if let Some(draft) = draft
+                && !draft.text.is_empty()
+            {
+                ready.push(draft);
+            }
+            for item in ready {
+                for (part, chunk) in channel_outbound_chunks(&channel_id, &item).into_iter().enumerate() {
+                    if chunk.is_empty() { continue; }
+                    if limit_terminal_messages && item.kind != ChannelOutboundKind::Terminal {
+                        // Keep one slot for an exit or detach notice after actual channel splitting.
+                        if ordinary_count == CHANNEL_TERMINAL_MAX_MESSAGES - 1 {
+                            yield echo_agent::channels::OutboundMessage::new(
+                                &channel_id, &to, chat_type,
+                                "Terminal channel forwarding detached after reaching its message budget; use /terminal status or attach to continue.",
+                            );
+                            return;
+                        }
+                        ordinary_count += 1;
+                    }
+                    await_channel_rate(&mut remaining_burst, &mut next_sustained, rate_policy, service_cancel.as_ref()).await;
+                    let mut message = echo_agent::channels::OutboundMessage::new(&channel_id, &to, chat_type, chunk);
+                    message.send_observer = item.message_key.as_ref().map(|key| super::delivery::message_identity(format!("{key}:part:{part}"), item.observer.clone())).or_else(|| item.observer.clone());
+                    yield message;
+                }
+            }
+            if source_closed {
+                break;
+            }
         }
-        if let Some(tail) = sanitizer.finish() {
-            emit_sanitized!(ChannelOutboundKind::Buffered, tail);
-        }
-    }
-    .boxed()
+    }.boxed()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -635,6 +424,7 @@ impl ChannelAnsiStripper {
 }
 
 const CHANNEL_TERMINAL_MAX_EVENTS: usize = 512;
+const CHANNEL_TERMINAL_MAX_MESSAGES: usize = 256;
 const CHANNEL_TERMINAL_MAX_BYTES: usize = 512 * 1024;
 const CHANNEL_TERMINAL_MAX_SECONDS: u64 = 10 * 60;
 
@@ -751,7 +541,64 @@ pub(super) fn channel_terminal_stream(
         }
     }
     .boxed();
-    channel_outbound_transport(drafts, channel_id, reply_target, chat_type, None)
+    channel_outbound_transport_with_rate(
+        drafts,
+        channel_id,
+        reply_target,
+        chat_type,
+        ChannelRatePolicy {
+            burst: usize::MAX,
+            sustained_interval: std::time::Duration::from_secs(1),
+        },
+        None,
+        true,
+    )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn terminal_stream_reserves_detach_notice_after_message_splitting() -> anyhow::Result<()> {
+    use crate::terminal::{TerminalEvent, TerminalExitReason};
+    use echo_agent::channels::{ChatType, InboundMessage};
+    use futures::StreamExt;
+
+    let terminal_id = "message-budget";
+    let (sender, receiver) = tokio::sync::broadcast::channel(256);
+    for _ in 0..120 {
+        sender.send(TerminalEvent::Output {
+            id: terminal_id.into(),
+            bytes: vec![b'x'; 4096],
+        })?;
+    }
+    sender.send(TerminalEvent::Exited {
+        id: terminal_id.into(),
+        reason: TerminalExitReason::ProcessExited,
+        exit_code: 0,
+        signal: None,
+    })?;
+    let message = InboundMessage::new(
+        "qq",
+        "user",
+        "conversation",
+        ChatType::Direct,
+        "/terminal create message-budget",
+        "message-1",
+    );
+    let messages =
+        channel_terminal_stream(&message, "created".into(), receiver, terminal_id.into())
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(messages.len(), TEST_OUTPUT_MESSAGE_COUNT);
+    assert_eq!(messages[0].text, "created");
+    assert!(messages.iter().all(|message| message.text.len() <= 1800));
+    assert!(messages.last().is_some_and(|message| {
+        message
+            .text
+            .contains("detached after reaching its message budget")
+    }));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -791,6 +638,7 @@ mod service_stop_rate_tests {
                 sustained_interval: std::time::Duration::from_secs(60),
             },
             Some(stop),
+            false,
         );
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -822,6 +670,7 @@ mod service_stop_rate_tests {
                 sustained_interval: std::time::Duration::from_secs(60),
             },
             Some(stop.clone()),
+            false,
         );
         {
             let first = stream.next();

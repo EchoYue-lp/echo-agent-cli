@@ -481,7 +481,6 @@ pub struct ApplicationLifecycleOwner {
     plugin_runtime: Option<Arc<crate::plugin_runtime::PluginRuntimeService>>,
     config_watcher: Option<Arc<crate::config_watcher::ConfigWatcherHandle>>,
     mcp_config_runtime: Option<Arc<crate::mcp_config_runtime::McpConfigRuntime>>,
-    browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
     product_data_io: Option<crate::product_data_io::ProductDataIoService>,
     subagent_projection:
         Option<Arc<crate::subagent_event_projection::SubagentEnvelopeProjectionService>>,
@@ -493,6 +492,9 @@ pub struct ApplicationLifecycleOwner {
     specialist_teardown_started: Option<tokio::sync::oneshot::Sender<()>>,
     shutdown_begun: bool,
     armed: bool,
+    // The original lifecycle owner retains admission while any accepted work
+    // remains unknown, including caller cancellation and bootstrap rollback.
+    business_authorities: Vec<crate::state::business_authority::BusinessRuntimeAuthority>,
 }
 
 impl ApplicationLifecycleOwner {
@@ -509,6 +511,7 @@ impl ApplicationLifecycleOwner {
         retention: Arc<ApplicationLifecycleRetention>,
     ) -> Self {
         Self {
+            business_authorities: Vec::new(),
             retention: Arc::downgrade(&retention),
             initial_retention: Some(retention),
             normal_drained: false,
@@ -525,7 +528,6 @@ impl ApplicationLifecycleOwner {
             plugin_runtime: None,
             config_watcher: None,
             mcp_config_runtime: None,
-            browser_runtime: None,
             product_data_io: None,
             subagent_projection: None,
             background_tasks: Vec::new(),
@@ -569,6 +571,14 @@ impl ApplicationLifecycleOwner {
             async { Ok(()) },
         );
         self.channel_runtime = Some(channels);
+    }
+
+    fn bind_business_authorities(
+        &mut self,
+        authorities: &[crate::state::business_authority::BusinessRuntimeAuthority],
+    ) {
+        self.business_authorities
+            .extend(authorities.iter().cloned());
     }
 
     pub fn bind_primary_agent(&mut self, agent: AgentHandle) {
@@ -619,10 +629,6 @@ impl ApplicationLifecycleOwner {
         runtime: Arc<crate::mcp_config_runtime::McpConfigRuntime>,
     ) {
         self.mcp_config_runtime = Some(runtime);
-    }
-
-    pub fn bind_browser_runtime(&mut self, runtime: Arc<crate::browser::BrowserRuntime>) {
-        self.browser_runtime = Some(runtime);
     }
 
     pub fn bind_product_data_io(
@@ -907,9 +913,6 @@ impl ApplicationLifecycleOwner {
                 if let Err(error) = store.shutdown_operations().await {
                     receipt.record("TaskRuntime operations", error);
                 }
-                if let Err(error) = store.shutdown_hook_events().await {
-                    receipt.record("task hook dispatcher", error);
-                }
             }
             // Bootstrap rollback has no AppState yet. The command service owns a
             // ProductData flow, so both paths must settle it before the aggregate join.
@@ -956,7 +959,7 @@ impl ApplicationLifecycleOwner {
             receipt.record_retained("product-data I/O", error);
         }
         // Stop the producer that can mutate Agent configuration before asking
-        // the same Agent's close authority to drain. Tool/plugin/MCP/browser
+        // the same Agent's close authority to drain. Tool/plugin/MCP
         // dependencies themselves stay alive until that close actually succeeds.
         if let Some(watcher) = self.config_watcher.take()
             && let Err(error) = watcher.shutdown().await
@@ -1042,9 +1045,6 @@ impl ApplicationLifecycleOwner {
         if let Some(runtime) = self.mcp_config_runtime.as_ref() {
             runtime.shutdown().await;
         }
-        if let Some(runtime) = self.browser_runtime.as_ref() {
-            runtime.shutdown().await;
-        }
         if let Some(service) = self.subagent_projection.as_ref()
             && let Err(error) = service.shutdown_and_join().await
         {
@@ -1121,8 +1121,6 @@ pub struct AgentRuntime {
     /// and garbage collection. Created in bootstrap when a `Store` is available.
     /// Used by `/memory-review` command and session-end review hooks.
     pub review_integration: Option<Arc<ReviewIntegration>>,
-    /// Application-owned Playwright MCP runtime shared by every agent surface.
-    pub browser_runtime: Arc<crate::browser::BrowserRuntime>,
     /// Static EKO prompt-module budget report captured at agent build time.
     pub prompt_assembly: crate::project::prompt::PromptAssembly,
     /// Process-level shared plugin runtime used by every interaction surface.
@@ -1135,9 +1133,13 @@ pub struct AgentRuntime {
     /// Single application-generation owner for blocking product-data work.
     pub product_data_io: crate::product_data_io::ProductDataIoService,
     /// Current linked project root used for repository `AGENTS.md` and
-    /// project-local `.eko/skills/` discovery. This is separate from EKO's
+    /// project-local `.echo/skills/` discovery. This is separate from EKO's
     /// workspace data root.
     pub project_root: Option<std::path::PathBuf>,
+    /// Bootstrap接纳时捕获的原执行身份；cwd和项目切换不重选该值。
+    pub(crate) execution_scope: crate::workspace::WorkspaceExecutionScope,
+    // Close normal stores before releasing the process producer owner.
+    business_authorities: Vec<crate::state::business_authority::BusinessRuntimeAuthority>,
 }
 
 /// Canonical EKO application composition shared by every interaction surface.
@@ -1167,31 +1169,14 @@ impl Drop for ApplicationServices {
     }
 }
 
-/// Open the scheduler's durable memory store.
-///
-/// A corrupt or unreadable `FileStore` fails application startup instead of
-/// degrading to an in-memory store: a silent fallback would discard every
-/// persisted cron definition and the scheduler's delivery journal while the app
-/// still looked healthy, so the user's schedule would quietly stop firing. The
-/// path and the underlying parse/IO error are logged once here and propagated to
-/// the caller's rollback.
+/// 调度定义的兼容业务接口也使用全局 SQLite owner；旧文件不读取、不回退。
 fn open_scheduler_store(
-    file_path: &std::path::Path,
+    state_root: &std::path::Path,
 ) -> anyhow::Result<Arc<dyn echo_agent::memory::Store>> {
-    match echo_agent::memory::FileStore::new(file_path) {
-        Ok(store) => Ok(Arc::new(store)),
-        Err(error) => {
-            tracing::error!(
-                path = %file_path.display(),
-                %error,
-                "scheduler FileStore is unavailable; refusing to fall back to an in-memory scheduler store"
-            );
-            Err(anyhow::anyhow!(
-                "scheduler FileStore at {} cannot be opened: {error}",
-                file_path.display()
-            ))
-        }
-    }
+    let database = crate::state::sqlite::open_global_database_in(state_root)?;
+    Ok(Arc::new(
+        crate::scheduler::SqliteCronDefinitionStore::for_database(database)?,
+    ))
 }
 
 impl ApplicationServices {
@@ -1208,6 +1193,25 @@ impl ApplicationServices {
     ) -> anyhow::Result<Self> {
         let root_cancel = tokio_util::sync::CancellationToken::new();
         let mut lifecycle = runtime.lifecycle_owner(root_cancel.clone())?;
+        if runtime.execution_scope.workspace_id() != "global" {
+            return Err(rollback_composition(
+                lifecycle,
+                anyhow::anyhow!(
+                    "Echo application compose requires a global primary; workspace '{}' must execute through its registered workspace host",
+                    runtime.execution_scope.workspace_id(),
+                ),
+            )
+            .await);
+        }
+        let conversation_store = match conversation_store {
+            Some(store) => Some(store),
+            None => {
+                runtime
+                    .agent_handle
+                    .read(|agent| agent.conversation_store().clone())
+                    .await
+            }
+        };
         infra::inject_conversation_store(&runtime.agent_handle, &conversation_store);
 
         let webhook_emitter = Arc::new(crate::webhook::WebhookEmitter::from_config(
@@ -1244,6 +1248,8 @@ impl ApplicationServices {
             Ok(state) => state,
             Err(error) => return Err(rollback_composition(lifecycle, error).await),
         };
+        // 应用入口只消费bootstrap捕获的global根；项目目标与数据库保持各自原绑定。
+        state.workspace.global_execution_root = runtime.execution_scope.root().to_path_buf();
         // Cold workspace boot recovery may admit an original driver before
         // compose returns. Its stores must inherit this same root first; the
         // final AppState Arc below only transfers strong ownership.
@@ -1257,10 +1263,11 @@ impl ApplicationServices {
             .with_prompt_assembly(runtime.prompt_assembly.clone())
             .with_plugin_runtime(Some(runtime.plugin_runtime.clone()))
             .with_extension_control(runtime.extension_control.clone())
-            .with_browser_runtime(Some(runtime.browser_runtime.clone()))
-            .with_config_watcher(Some(config_watcher))
-            .with_command_cell_runtime(runtime.command_cell_runtime.clone())
-            .with_workspace_delete_hook(runtime.browser_runtime.clone());
+            .with_config_watcher(Some(config_watcher));
+        state = match state.with_command_cell_runtime(runtime.command_cell_runtime.clone()) {
+            Ok(state) => state,
+            Err(error) => return Err(rollback_composition(lifecycle, error).await),
+        };
         state.webhook.emitter = webhook_emitter;
 
         match state.recover_committed_conversation_deletions().await {
@@ -1286,12 +1293,29 @@ impl ApplicationServices {
             }
         };
         lifecycle.bind_task_runtime(task_runtime.clone());
-        crate::tasks::task_runtime::register_task_tools_on_agent(
+        crate::tasks::task_runtime::register_run_tools_on_agent(
             &runtime.agent_handle,
             task_runtime.clone(),
-            runtime.model_consumers.subagent_catalog(),
         )
         .await;
+
+        // The shared observer preserves background/UI notifications. Execution
+        // admission and durable results do not depend on this subscription.
+        let subagent_projector = Arc::new(
+            crate::subagent_event_projection::SubagentEnvelopeProjector::new(
+                runtime.model_consumers.subagent_event_bus(),
+                Some(task_runtime.clone()),
+                state.workspace.runtimes.clone(),
+                state.session.foreground_turns.clone(),
+                state.storage.chat_events.clone(),
+                state.storage.tool_executions.clone(),
+            ),
+        );
+        let subagent_projection =
+            crate::subagent_event_projection::SubagentEnvelopeProjectionService::start(
+                subagent_projector,
+            );
+        lifecycle.bind_subagent_projection(subagent_projection.clone());
 
         let pool = match runtime
             .init_pool(
@@ -1311,36 +1335,14 @@ impl ApplicationServices {
         // resume a TaskRun. LH6 deliberately bypasses prompts; product surfaces
         // start in Default and may publish later user changes.
         pool.apply_permission_mode(initial_pool_permission).await;
-        crate::tasks::task_runtime::bind_task_execute_to_pool(
-            &runtime.agent_handle,
-            task_runtime.clone(),
-            &pool,
-        )
-        .await;
         // This setter also installs the workspace-aware execution-target
         // resolver. Direct field assignment leaves headless TaskRuns unable to
         // resolve cold or switched workspace targets.
         state.set_pool(pool.clone());
 
-        let subagent_projector = Arc::new(
-            crate::subagent_event_projection::SubagentEnvelopeProjector::new(
-                runtime.model_consumers.subagent_event_bus(),
-                Some(task_runtime.clone()),
-                state.workspace.runtimes.clone(),
-                state.session.foreground_turns.clone(),
-                state.storage.chat_events.clone(),
-                state.storage.tool_executions.clone(),
-            ),
-        );
-        let subagent_projection =
-            crate::subagent_event_projection::SubagentEnvelopeProjectionService::start(
-                subagent_projector,
-            );
-        lifecycle.bind_subagent_projection(subagent_projection.clone());
-
         let scheduler_store: Arc<dyn echo_agent::memory::Store> = {
-            let file_path = crate::data_root::user_data_path("scheduler_store");
-            match open_scheduler_store(&file_path) {
+            let state_root = crate::data_root::user_data_dir();
+            match open_scheduler_store(&state_root) {
                 Ok(store) => store,
                 Err(error) => {
                     lifecycle.bind_app_state(Arc::new(state));
@@ -1535,10 +1537,10 @@ impl AgentRuntime {
             root_cancel,
             self.lifecycle_retention.clone(),
         );
+        owner.bind_business_authorities(&self.business_authorities);
         owner.bind_primary_agent(self.agent_handle.clone());
         owner.bind_plugin_runtime(self.plugin_runtime.clone());
         owner.bind_mcp_config_runtime(self.mcp_config_runtime.clone());
-        owner.bind_browser_runtime(self.browser_runtime.clone());
         owner.bind_product_data_io(self.product_data_io.clone());
         owner.bind_command_cell_runtime(self.command_cell_runtime.clone());
         if let Some(integration) = self.review_integration.as_ref() {
@@ -1568,6 +1570,49 @@ impl AgentRuntime {
         mut params: AgentCreateParams,
         mcp_config_path: PathBuf,
     ) -> anyhow::Result<Self> {
+        let execution_scope = match params.execution_scope.clone() {
+            Some(scope) => scope,
+            None => {
+                crate::workspace::WorkspaceExecutionScope::global(std::env::current_dir().map_err(
+                    |error| anyhow::anyhow!("capture startup execution scope cwd: {error}"),
+                )?)
+            }
+        };
+        params.execution_scope = Some(execution_scope.clone());
+        // Acquire the global and exact review-root producer owners before any
+        // Review/tool/chat recovery. Ordinary SQLite readers and backups keep
+        // their shared lifetime lease and do not acquire this runtime lease.
+        let global_database =
+            crate::state::sqlite::open_global_database_in(crate::data_root::user_data_dir())?;
+        let mut business_authorities = vec![
+            crate::state::business_authority::BusinessRuntimeAuthority::acquire_for_startup(
+                &global_database,
+                &crate::state::business_schema::business_scope_id(&global_database),
+            )?,
+        ];
+        let review_database =
+            infra::agent_business_database(&params).map_err(anyhow::Error::msg)?;
+        if !review_database.same_owner(&global_database) {
+            business_authorities.push(
+                crate::state::business_authority::BusinessRuntimeAuthority::acquire_for_startup(
+                    &review_database,
+                    &crate::state::business_schema::business_scope_id(&review_database),
+                )?,
+            );
+        }
+        let review_echo_agent_dir = review_database
+            .path()
+            .parent()
+            .filter(|root| root.is_absolute())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(crate::data_root::user_data_dir);
+        let review_workspace = bootstrap_review_workspace(&review_echo_agent_dir)?;
+        if params.conversation_store.is_none() {
+            params.conversation_store = Some(crate::state::sqlite::conversation_store(
+                review_database.clone(),
+            )?);
+        }
+        drop(global_database);
         let project_root = crate::project::context::resolve_project_root(
             params.project.as_deref(),
             params.working_dir.as_deref(),
@@ -1577,10 +1622,13 @@ impl AgentRuntime {
         // ── 0a. Runtime state store (must be ready before agent is built so that
         //       conversation_id + state_store land on the AgentConfig together;
         //       otherwise `save_runtime_checkpoint` silently no-ops). ──
-        let state_store = infra::create_runtime_state_store();
-        if params.state_store.is_none() {
-            params.state_store = state_store.clone();
-        }
+        let state_store = match params.state_store.clone() {
+            Some(store) => Some(store),
+            None => Some(crate::state::sqlite::runtime_state_store(
+                review_database.clone(),
+            )?),
+        };
+        params.state_store = state_store.clone();
 
         // Default conversation_id for the *primary* agent. Both
         // `save_runtime_checkpoint` and `save_transcript_projection` early-return
@@ -1609,24 +1657,12 @@ impl AgentRuntime {
         let extension_control =
             Arc::new(crate::extension_control::ExtensionControlService::default());
 
-        let browser_runtime_injected = params.browser_runtime.is_some();
         let command_cell_runtime_injected = params.command_cell_runtime.is_some();
-        let browser_runtime = match params.browser_runtime.clone() {
-            Some(runtime) => runtime,
-            None => {
-                crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig::from_env())
-                    .await
-            }
-        };
-        params.browser_runtime = Some(browser_runtime.clone());
-
         let mut bootstrap_lifecycle =
             ApplicationLifecycleOwner::new(tokio_util::sync::CancellationToken::new());
+        bootstrap_lifecycle.bind_business_authorities(&business_authorities);
         bootstrap_lifecycle.bind_product_data_io(product_data_io.clone());
         bootstrap_lifecycle.bind_mcp_config_runtime(mcp_config_runtime.clone());
-        if !browser_runtime_injected {
-            bootstrap_lifecycle.bind_browser_runtime(browser_runtime.clone());
-        }
 
         // ── 1. Create Agent ──
         let created = match infra::create_agent_with_diagnostics(&params, app_config).await {
@@ -1688,14 +1724,6 @@ impl AgentRuntime {
             bootstrap_lifecycle.bind_command_cell_runtime(command_cell_runtime.clone());
         }
         if let Some(conversation_id) = params.conversation_id.as_deref() {
-            let execution_scope = params.execution_scope.clone().unwrap_or_else(|| {
-                crate::workspace::WorkspaceExecutionScope::global(
-                    params
-                        .working_dir
-                        .clone()
-                        .unwrap_or_else(|| std::path::PathBuf::from(".")),
-                )
-            });
             command_cell_runtime.bind_agent(
                 execution_scope.workspace_id(),
                 conversation_id,
@@ -1717,27 +1745,30 @@ impl AgentRuntime {
         // ── 4. HITL dispatcher ──
         let hitl_dispatcher = {
             let dispatcher = Arc::new(HitlDispatcher::new());
-            agent_handle
-                .write_async(|a| {
-                    let d = dispatcher.clone();
-                    Box::pin(async move {
-                        a.set_human_loop_provider(d);
-                        a.build_permission_service();
-                    })
+            let permissions = agent_handle
+                .write(|agent| {
+                    agent.set_human_loop_provider(dispatcher.clone());
+                    agent.build_permission_service();
+                    agent.permission_service().cloned()
                 })
-                .await;
+                .await
+                .ok_or_else(|| anyhow::anyhow!("primary permission service is unavailable"))
+                .and_then(|service| {
+                    model_consumers
+                        .bind_default_subagent_permissions(service)
+                        .map_err(anyhow::Error::from)
+                });
+            if let Err(error) = permissions {
+                return Err(rollback_composition(bootstrap_lifecycle, error).await);
+            }
             tracing::info!(
                 "HITL dispatcher + PermissionService wired to agent; surfaces register transports"
             );
             dispatcher
         };
-        browser_runtime
-            .set_default_approval_provider(hitl_dispatcher.clone())
-            .await;
-
         // ── 6. User hooks ──
-        // Single merged load: eko.yaml inline + ~/.eko/hooks.yaml +
-        // .eko/hooks.yaml are merged into one HooksDefinition by
+        // Single merged load: eko.yaml inline + ~/.echo/hooks.yaml +
+        // .echo/hooks.yaml are merged into one HooksDefinition by
         // HookConfigLoader (P0-1), then registered once. The previous code
         // loaded inline and file sources separately, each calling
         // clear_user_hooks(), so the second load wiped the first — a silent
@@ -1758,28 +1789,15 @@ impl AgentRuntime {
 
         // ── 8b. Review integration — create when Store is available so
         //       /memory-review and session-end hooks can access it. ──
-        // The `echo_agent_dir` MUST be the same root the memory store was
-        // built from (see infra::create_agent), so hot-layer `MEMORY.md` and
-        // warm-layer `store.json` land in the same project directory and never
-        // diverge. We resolve it from `params.working_dir` (workspace root) —
-        // identical to the store path resolution done in `create_agent`.
-        let (_, review_echo_agent_dir) =
-            infra::resolve_memory_store_paths(params.working_dir.as_deref());
-        // Only the manifest at the Store's exact data root may provide the
-        // durable workspace identity. Ancestor discovery could assign a child
-        // project's Store to another root, and malformed manifests must never
-        // silently downgrade pending workspace debt to global ownership.
-        let review_workspace = match bootstrap_review_workspace(&review_echo_agent_dir) {
-            Ok(workspace) => workspace,
-            Err(error) => return Err(rollback_composition(bootstrap_lifecycle, error).await),
-        };
-        let review_echo_agent_dir = review_workspace
-            .as_ref()
-            .map(|workspace| crate::workspace::layout::WorkspaceLayout::state_dir(&workspace.root))
-            .unwrap_or(review_echo_agent_dir);
-        let review_store = agent_handle.read(|a| a.store().cloned()).await;
+        let review_store = agent_handle.read(|agent| agent.store().cloned()).await;
+        let scope = crate::state::business_schema::business_scope_id(&review_database);
+        let review_evolution =
+            match crate::evolution::sqlite_ops::EvolutionStore::new(review_database, scope) {
+                Ok(store) => Arc::new(store),
+                Err(error) => return Err(rollback_composition(bootstrap_lifecycle, error).await),
+            };
         let review_integration = review_store.map(|store| {
-            Arc::new(match review_workspace.as_ref() {
+            let integration = match review_workspace.as_ref() {
                 Some(workspace) => ReviewIntegration::new_scoped_with_project_root(
                     ReviewConfig::default(),
                     review_echo_agent_dir.clone(),
@@ -1794,7 +1812,9 @@ impl AgentRuntime {
                     store,
                     project_root.clone(),
                 ),
-            })
+            };
+            let integration = integration.with_evolution_store(review_evolution.clone());
+            Arc::new(integration)
         });
         if review_integration.is_some() {
             tracing::info!("ReviewIntegration created for session");
@@ -1805,19 +1825,11 @@ impl AgentRuntime {
                 agent_handle.clone(),
                 project_root.clone(),
             );
-            let execution_scope = params.execution_scope.clone().unwrap_or_else(|| {
-                crate::workspace::WorkspaceExecutionScope::global(
-                    params
-                        .working_dir
-                        .clone()
-                        .unwrap_or_else(|| std::path::PathBuf::from(".")),
-                )
-            });
             let projector = crate::turn_context::EkoContextProjector::new(
                 crate::tasks::task_runtime::compact_context::task_runtime_projection_registry(),
                 crate::turn_context::turn_prompt_context_registry(),
             )
-            .with_command_cell_watches(command_cell_runtime.clone(), execution_scope)
+            .with_command_cell_watches(command_cell_runtime.clone(), execution_scope.clone())
             .with_hot_memory_source(review_integration.hot_memory_projection_source());
             agent_handle
                 .read(|agent| agent.set_pre_model_context_projector(Some(Arc::new(projector))))
@@ -1992,13 +2004,10 @@ impl AgentRuntime {
         bootstrap_lifecycle.bind_plugin_runtime(plugin_runtime.clone());
 
         // ── 11. File-backed research library ──
-        let auto_ingest_identity = crate::workspace::WorkspaceIoIdentity::global(
-            params
-                .working_dir
-                .clone()
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| std::path::PathBuf::from(".")),
-        );
+        // Product consumers use the same original global scope as their
+        // invocation receipts; execution cwd and project selection stay separate.
+        let auto_ingest_identity =
+            crate::workspace::WorkspaceIoIdentity::global(execution_scope.root().to_path_buf());
         let research_workspace_identity = auto_ingest_identity.clone();
         let research_product_data_io = product_data_io.clone();
         agent_handle
@@ -2032,6 +2041,7 @@ impl AgentRuntime {
         bootstrap_lifecycle.disarm();
 
         Ok(Self {
+            business_authorities,
             lifecycle_retention,
             agent_handle,
             model_consumers,
@@ -2042,7 +2052,6 @@ impl AgentRuntime {
             keyword_classifier,
             state_store,
             review_integration,
-            browser_runtime,
             prompt_assembly,
             plugin_runtime,
             mcp_config_runtime,
@@ -2050,6 +2059,7 @@ impl AgentRuntime {
             command_cell_runtime,
             product_data_io,
             project_root,
+            execution_scope,
         })
     }
 
@@ -2067,7 +2077,7 @@ impl AgentRuntime {
     }
 }
 
-fn bootstrap_review_workspace(
+pub(crate) fn bootstrap_review_workspace(
     echo_agent_dir: &std::path::Path,
 ) -> anyhow::Result<Option<crate::workspace::Workspace>> {
     let manifest = echo_agent_dir.join("workspace.json");
@@ -2157,6 +2167,52 @@ pub(crate) fn configure_intent_router(
 }
 
 #[cfg(test)]
+pub(crate) fn persist_isolated_native_test_output(
+    root: &std::path::Path,
+    selector: &str,
+    executable: &std::path::Path,
+    output: &std::process::Output,
+) -> anyhow::Result<()> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut program = std::fs::File::open(executable)?;
+    let mut digest = sha2::Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let read = program.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(
+            buffer
+                .get(..read)
+                .ok_or_else(|| anyhow::anyhow!("invalid executable read length"))?,
+        );
+    }
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&output.status);
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
+    std::fs::write(root.join("child.stdout"), &output.stdout)?;
+    std::fs::write(root.join("child.stderr"), &output.stderr)?;
+    std::fs::write(
+        root.join("child.receipt.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "selector":selector,"executable":executable,"program_sha256":format!("{:x}",digest.finalize()),
+            "data_root":root.join("user-data"),"exit_code":output.status.code(),"signal":signal,
+            "status":output.status.to_string(),"success":output.status.success(),
+            "stdout_bytes":output.stdout.len(),"stdout_sha256":format!("{:x}",sha2::Sha256::digest(&output.stdout)),
+            "stderr_bytes":output.stderr.len(),"stderr_sha256":format!("{:x}",sha2::Sha256::digest(&output.stderr)),
+        }))?,
+    )?;
+    eprintln!(
+        "ISOLATED_NATIVE_CHILD_RECEIPT:{}",
+        root.join("child.receipt.json").display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use echo_agent::intent::IntentClassifier;
@@ -2165,12 +2221,14 @@ mod tests {
         if std::env::var_os("EKO_BOOTSTRAP_ISOLATED").is_some() {
             return Ok(false);
         }
-        let temp = tempfile::tempdir()?;
-        let output = std::process::Command::new(std::env::current_exe()?)
+        let temp = tempfile::tempdir()?.keep();
+        let executable = std::env::current_exe()?;
+        let output = std::process::Command::new(&executable)
             .args(["--exact", name, "--nocapture"])
             .env("EKO_BOOTSTRAP_ISOLATED", "1")
-            .env("EKO_DATA_DIR", temp.path().join("user-data"))
+            .env("EKO_DATA_DIR", temp.join("user-data"))
             .output()?;
+        persist_isolated_native_test_output(&temp, name, &executable, &output)?;
         assert!(
             output.status.success(),
             "isolated bootstrap test failed: {}{}",
@@ -2180,34 +2238,169 @@ mod tests {
         Ok(true)
     }
 
-    /// 损坏的 scheduler FileStore 必须让启动返回明确错误，而不是静默降级到
-    /// 内存 store：降级会丢掉全部持久化 cron 定义和 scheduler 投递账本，
-    /// 而应用看起来仍然正常运行。
-    #[test]
-    fn corrupt_scheduler_file_store_fails_startup_without_memory_fallback() -> anyhow::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let path = temp.path().join("scheduler_store");
-        let corrupt = b"{ this is not a JSON store";
-        std::fs::write(&path, corrupt)?;
-
-        let error = match open_scheduler_store(&path) {
-            Ok(_) => {
-                return Err(anyhow::anyhow!(
-                    "corrupt scheduler FileStore was accepted; startup would lose persisted cron state"
-                ));
-            }
-            Err(error) => error,
+    async fn global_research_receipt_consumer_case(
+        name: &str,
+        separate_working_dir: bool,
+    ) -> anyhow::Result<()> {
+        const CHILD: &str = "ECHO_RESEARCH_RECEIPT_CHILD";
+        const ROOT: &str = "ECHO_RESEARCH_RECEIPT_ROOT";
+        if std::env::var(CHILD).ok().as_deref() != Some(name) {
+            let root = tempfile::tempdir()?.keep().canonicalize()?;
+            let startup = root.join("startup-c");
+            std::fs::create_dir_all(&startup)?;
+            std::fs::create_dir_all(root.join("working-p"))?;
+            let executable = std::env::current_exe()?;
+            let output = std::process::Command::new(&executable)
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .current_dir(&startup)
+                .env(CHILD, name)
+                .env(ROOT, &root)
+                .env("EKO_DATA_DIR", root.join("user-data"))
+                .output()?;
+            persist_isolated_native_test_output(&root, name, &executable, &output)?;
+            anyhow::ensure!(
+                output.status.success(),
+                "original research receipt child failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return Ok(());
+        }
+        let root = PathBuf::from(
+            std::env::var_os(ROOT)
+                .ok_or_else(|| anyhow::anyhow!("research receipt fixture root unavailable"))?,
+        );
+        let startup = std::env::current_dir()?.canonicalize()?;
+        assert_eq!(startup, root.join("startup-c").canonicalize()?);
+        let working_dir = if separate_working_dir {
+            root.join("working-p").canonicalize()?
+        } else {
+            startup.clone()
         };
-        let rendered = error.to_string();
+        let user_data = root.join("user-data");
+        assert_eq!(crate::data_root::user_data_dir(), user_data);
+        // Normal bootstrap captures C itself. U supplies storage and P supplies
+        // execution cwd; this fixture never derives either target from the other.
+        let runtime = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            AgentRuntime::bootstrap(
+                &EkoConfig::default(),
+                AgentCreateParams {
+                    working_dir: Some(working_dir.clone()),
+                    ..Default::default()
+                },
+                root.join("missing-mcp.json"),
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("research bootstrap exceeded original 15-second budget"))??;
+        let model = Arc::new(echo_agent::testing::MockLlmClient::new());
+        runtime
+            .agent_handle
+            .write(|agent| agent.set_llm_client(model.clone()))
+            .await;
+        let services = ApplicationServices::compose(
+            &runtime,
+            None,
+            None,
+            echo_agent::tools::permission::PermissionMode::Default,
+        )
+        .await?;
+        let observed = async {
+            anyhow::ensure!(runtime.execution_scope.root() == startup.as_path(),
+                "bootstrap changed its original startup scope");
+            anyhow::ensure!(services.app_state.workspace.global_execution_root == startup,
+                "compose changed the captured global root");
+            anyhow::ensure!(runtime.agent_handle.read(|agent| agent.working_dir()).await ==
+                Some(working_dir.clone()), "explicit execution cwd changed");
+            let scoped = services.app_state.global_chat_runtime();
+            let database = scoped.sqlite_database().map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(runtime.command_cell_runtime.chat_events().sqlite_database()?.same_owner(&database),
+                "command cells and scope lost their original database owner");
+            anyhow::ensure!(runtime.agent_handle.read(|agent| {
+                agent.conversation_store().as_ref()
+                    .and_then(|store| echo_agent::memory::SqliteConversationTransaction::for_store(store.as_ref()))
+                    .is_some_and(|store| store.database().same_owner(&database))
+            }).await, "primary and scope lost their original conversation database owner");
+            let io = scoped.workspace_io_invocation();
+            anyhow::ensure!(io.data_root() == startup.as_path(),
+                "original receipt changed its captured scope root");
+            let context = echo_agent::tools::ToolContext {
+                working_dir: Some(working_dir.clone()),
+                resource_guards: io.resource_guards(),
+                ..Default::default()
+            };
+            let tool = runtime.agent_handle.read(|agent| {
+                agent.tool_manager().get_tool("research_library")
+            }).await.ok_or_else(|| anyhow::anyhow!("bootstrap research_library descriptor absent"))?;
+            let result = tool.execute_with_context(
+                std::collections::HashMap::from([("action".into(), serde_json::json!("list_sources"))]),
+                &context,
+            ).await?;
+            eprintln!("RESEARCH_ORIGINAL_RECEIPT_CONSUMER:separate_working_dir={separate_working_dir}; success={}; model_calls={}; outcome={result:?}", result.success, model.call_count());
+            drop((tool, context, io, scoped, database));
+            anyhow::ensure!(model.call_count() == 0, "local library read unexpectedly called the model");
+            Ok::<_, anyhow::Error>(result)
+        }.await;
+        // Close the real application even when its registered consumer rejects
+        // the valid original receipt; no failed result is rewritten by cleanup.
+        let settled = services
+            .settle(ApplicationLifecycleReason::Shutdown, None)
+            .await
+            .wait_final()
+            .await;
+        settled.into_result()?;
+        let result = observed?;
         assert!(
-            rendered.contains("scheduler FileStore") && rendered.contains("cannot be opened"),
-            "error must be explicit about the scheduler FileStore: {rendered}"
+            result.success,
+            "registered research_library rejected its captured original receipt: {result:?}"
         );
         assert_eq!(
-            std::fs::read(&path)?,
-            corrupt,
-            "startup must not overwrite the corrupt store"
+            serde_json::from_str::<serde_json::Value>(&result.output)?,
+            serde_json::json!([])
         );
+        assert_eq!(model.call_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn global_research_library_accepts_original_receipt_with_matching_working_dir()
+    -> anyhow::Result<()> {
+        global_research_receipt_consumer_case(
+            "runtime::tests::global_research_library_accepts_original_receipt_with_matching_working_dir",
+            false,
+        ).await
+    }
+
+    #[tokio::test]
+    async fn global_research_library_accepts_original_receipt_with_separate_working_dir()
+    -> anyhow::Result<()> {
+        global_research_receipt_consumer_case(
+            "runtime::tests::global_research_library_accepts_original_receipt_with_separate_working_dir",
+            true,
+        ).await
+    }
+
+    #[test]
+    fn scheduler_uses_sqlite_and_never_reads_retired_file() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let retired = temp.path().join("scheduler_store");
+        std::fs::write(&retired, b"{ invalid retired file")?;
+        let _store = open_scheduler_store(temp.path())?;
+        assert_eq!(std::fs::read(retired)?, b"{ invalid retired file");
+        assert!(temp.path().join("state.sqlite").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn scheduler_corrupt_sqlite_fails_without_file_or_memory_fallback() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("state.sqlite");
+        let corrupt = b"invalid sqlite business database";
+        std::fs::write(&path, corrupt)?;
+        assert!(open_scheduler_store(temp.path()).is_err());
+        assert_eq!(std::fs::read(path)?, corrupt);
+        assert!(!temp.path().join("scheduler_store").exists());
         Ok(())
     }
 
@@ -2223,35 +2416,34 @@ mod tests {
         project: Option<String>,
         fixture_dir: &std::path::Path,
     ) -> anyhow::Result<AgentRuntime> {
-        let browser = crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig {
-            enabled: false,
-            extension_enabled: false,
-            session_dir: fixture_dir.join("browser-sessions"),
-            ..Default::default()
-        })
-        .await;
-        let result = tokio::time::timeout(
+        // Capture one production storage owner explicitly. Execution cwd and
+        // the selected instruction project do not choose storage implicitly.
+        let (_, database, workspace) = infra::resolve_memory_database(root.as_deref())?;
+        let execution_root = root.clone().unwrap_or_else(|| PathBuf::from("."));
+        let execution_scope = match workspace.as_ref() {
+            Some(workspace) => {
+                crate::workspace::WorkspaceExecutionScope::workspace(&workspace.id, execution_root)
+            }
+            None => crate::workspace::WorkspaceExecutionScope::global(execution_root),
+        };
+        tokio::time::timeout(
             std::time::Duration::from_secs(15),
             AgentRuntime::bootstrap(
                 &EkoConfig::default(),
                 AgentCreateParams {
-                    working_dir: root,
+                    working_dir: root.clone(),
                     project,
-                    browser_runtime: Some(browser.clone()),
-                    state_store: Some(Arc::new(echo_agent::state::FileRuntimeStateStore::new(
-                        fixture_dir.join("runtime-state"),
-                    )?)),
+                    workspace_data_root: root,
+                    execution_scope: Some(execution_scope),
+                    state_store: Some(crate::state::sqlite::runtime_state_store(database.clone())?),
+                    conversation_store: Some(crate::state::sqlite::conversation_store(database)?),
                     ..Default::default()
                 },
                 fixture_dir.join("missing-mcp.json"),
             ),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("bootstrap did not settle within 15 seconds"))?;
-        if result.is_err() {
-            browser.shutdown().await;
-        }
-        result
+        .map_err(|_| anyhow::anyhow!("bootstrap did not settle within 15 seconds"))?
     }
 
     async fn projected_test_instructions(agent: &AgentHandle) -> String {
@@ -2353,6 +2545,47 @@ mod tests {
                 .map_err(anyhow::Error::msg)?
         );
         let memory_store = generation.memory_store();
+        generation
+            .layer_manager()?
+            .write_memory(
+                "bootstrap-owner-probe",
+                "same business owner",
+                echo_agent::memory::MemoryMeta::new(
+                    echo_agent::memory::MemoryType::ProjectFact,
+                    echo_agent::memory::MemorySource::ExplicitSave,
+                    "bootstrap-owner",
+                ),
+            )
+            .await?;
+        let agent_store = runtime
+            .agent_handle
+            .read(|agent| agent.store().cloned())
+            .await
+            .ok_or_else(|| anyhow::anyhow!("Agent memory Store missing"))?;
+        assert!(
+            agent_store
+                .get(
+                    echo_agent::evolution::layer::WARM_NAMESPACE,
+                    "bootstrap-owner-probe"
+                )
+                .await?
+                .is_some(),
+            "Review commit was invisible to the Agent Store"
+        );
+        let (_, owner, _) = crate::infra::resolve_memory_database(Some(&workspace.root))?;
+        let scope = crate::state::business_schema::business_scope_id(&owner);
+        let store = echo_agent::memory::SqliteMemoryKv::new(owner, scope)?;
+        assert!(
+            echo_agent::memory::Store::get(
+                &store,
+                echo_agent::evolution::layer::WARM_NAMESPACE,
+                "bootstrap-owner-probe"
+            )
+            .await?
+            .is_some(),
+            "Review commit used a different physical owner or namespace"
+        );
+
         drop(generation);
         let pool = runtime
             .init_pool(
@@ -2475,14 +2708,15 @@ mod tests {
         }
 
         let temp = tempfile::tempdir()?;
-        let registry = WorkspaceRegistry::with_base_dir(temp.path().join("workspaces"))?;
+        let registry = WorkspaceRegistry::new()?;
         let workspace = registry.create_at(
             "restart-workspace",
             WorkspaceKind::General,
             temp.path().join("workspace"),
         )?;
         let state_dir = WorkspaceLayout::state_dir(&workspace.root);
-        let receipts = ReviewReceiptStore::open(&state_dir).map_err(anyhow::Error::msg)?;
+        let receipts = ReviewReceiptStore::open_in_workspace_root(&state_dir, &workspace)
+            .map_err(anyhow::Error::msg)?;
         receipts
             .admit(
                 "workspace-before-exit".to_string(),
@@ -2494,17 +2728,17 @@ mod tests {
             .map_err(anyhow::Error::msg)?;
         drop(receipts);
 
-        let runtime = bootstrap_review_fixture(Some(workspace.root.clone()), temp.path()).await?;
-        let receipt = ReviewReceiptStore::open(&state_dir)
-            .map_err(anyhow::Error::msg)?
-            .receipt("workspace-before-exit")
-            .map_err(anyhow::Error::msg)?
-            .ok_or_else(|| anyhow::anyhow!("workspace recovery lost the admitted operation"))?;
-        assert_eq!(receipt.authority_scope, workspace.id.as_str());
-        assert!(matches!(
-            receipt.terminal,
-            Some(ReviewTerminal::Interrupted { .. })
-        ));
+        // 应用primary走global入口，原workspace在自己的host激活时先恢复Review再发布执行。
+        let runtime = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            AgentRuntime::bootstrap(
+                &EkoConfig::default(),
+                AgentCreateParams::default(),
+                temp.path().join("missing-mcp.json"),
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("bootstrap did not settle within 15 seconds"))??;
         let services = ApplicationServices::compose(
             &runtime,
             None,
@@ -2519,14 +2753,45 @@ mod tests {
             .get_or_open(workspace.clone())
             .await?;
         let execution = host.get_or_open_execution(&services.pool).await?;
+        let receipt = ReviewReceiptStore::open_in_workspace_root(&state_dir, &workspace)
+            .map_err(anyhow::Error::msg)?
+            .receipt("workspace-before-exit")
+            .map_err(anyhow::Error::msg)?
+            .ok_or_else(|| anyhow::anyhow!("workspace recovery lost the admitted operation"))?;
+        assert_eq!(receipt.authority_scope, workspace.id.as_str());
+        assert!(matches!(
+            receipt.terminal,
+            Some(ReviewTerminal::Interrupted { .. })
+        ));
+
         let bootstrap_review = runtime
             .review_integration
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("bootstrap Review owner is missing"))?;
+        let workspace_review = execution.review_integration();
+        assert!(!Arc::ptr_eq(bootstrap_review, &workspace_review));
+        assert!(!Arc::ptr_eq(&services.pool, &execution.pool()));
+        let generation = workspace_review.lease_generation()?;
+        assert!(
+            generation
+                .matches_workspace_binding(
+                    &state_dir,
+                    workspace.id.as_str(),
+                    &workspace.opaque_product_data_generation(),
+                )
+                .map_err(anyhow::Error::msg)?
+        );
+        let same_execution = host.get_or_open_execution(&services.pool).await?;
+        assert!(Arc::ptr_eq(&execution, &same_execution));
         assert!(Arc::ptr_eq(
-            bootstrap_review,
-            &execution.review_integration()
+            &workspace_review,
+            &same_execution.review_integration()
         ));
+        assert_eq!(
+            host.resources().business_database().workspace_id(),
+            Some(workspace.id.as_str())
+        );
+
         assert!(
             services
                 .app_state
@@ -2544,11 +2809,89 @@ mod tests {
             .read(|agent| agent.store().cloned())
             .await
             .ok_or_else(|| anyhow::anyhow!("workspace memory store is missing"))?;
-        assert!(Arc::ptr_eq(&primary_store, &workspace_store));
+        assert!(!Arc::ptr_eq(&primary_store, &workspace_store));
+        assert!(Arc::ptr_eq(&workspace_store, &generation.memory_store()));
+        let same_workspace_store = same_execution
+            .primary_agent()
+            .read(|agent| agent.store().cloned())
+            .await
+            .ok_or_else(|| anyhow::anyhow!("reused workspace memory store is missing"))?;
+        assert!(Arc::ptr_eq(&workspace_store, &same_workspace_store));
+        assert_eq!(
+            services.app_state.workspace.global_execution_root.as_path(),
+            runtime.execution_scope.root()
+        );
+        assert_eq!(runtime.execution_scope.workspace_id(), "global");
         services
             .settle(ApplicationLifecycleReason::Shutdown, None)
             .await
             .into_result()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn application_compose_rejects_workspace_primary_with_original_rollback()
+    -> anyhow::Result<()> {
+        const NAME: &str =
+            "runtime::tests::application_compose_rejects_workspace_primary_with_original_rollback";
+        if run_isolated_bootstrap_test(NAME)? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let registry = crate::workspace::registry::WorkspaceRegistry::with_base_dir(
+            temp.path().join("registry"),
+        )?;
+        let workspace = registry.create_at(
+            "unsupported-primary",
+            crate::workspace::WorkspaceKind::General,
+            temp.path().join("workspace"),
+        )?;
+        let runtime = bootstrap_review_fixture(Some(workspace.root.clone()), temp.path()).await?;
+        assert_eq!(
+            runtime.execution_scope.workspace_id(),
+            workspace.id.as_str()
+        );
+        let error = ApplicationServices::compose(
+            &runtime,
+            None,
+            None,
+            echo_agent::tools::permission::PermissionMode::Default,
+        )
+        .await
+        .err()
+        .ok_or_else(|| {
+            anyhow::anyhow!("workspace primary was silently composed as a global application")
+        })?;
+        let original = error
+            .downcast_ref::<ApplicationLifecycleError>()
+            .ok_or_else(|| {
+                anyhow::anyhow!("unsupported primary lost its original typed rollback receipt")
+            })?;
+        let receipt = original.receipt.clone().wait_final().await;
+        let expected = format!(
+            "Echo application compose requires a global primary; workspace '{}' must execute through its registered workspace host",
+            workspace.id.as_str()
+        );
+        assert_eq!(
+            receipt.reason,
+            ApplicationLifecycleReason::BootstrapRollback
+        );
+        assert_eq!(receipt.primary_error.as_deref(), Some(expected.as_str()));
+        assert!(
+            receipt.failures.is_empty(),
+            "unsupported-primary rollback failed: {receipt}"
+        );
+        assert!(receipt.physically_final);
+        assert!(receipt.continuation.is_none());
+        assert!(!runtime.product_data_io.has_unsettled_flows());
+        assert!(
+            runtime
+                .lifecycle_retention
+                .publications
+                .borrow()
+                .as_ref()
+                .is_some_and(|publication| publication.final_receipt)
+        );
         Ok(())
     }
 
@@ -2567,7 +2910,8 @@ mod tests {
         let root = temp.path().join("plain-project");
         std::fs::create_dir_all(&root)?;
         let state_dir = WorkspaceLayout::state_dir(&root);
-        let receipts = ReviewReceiptStore::open(&state_dir).map_err(anyhow::Error::msg)?;
+        let receipts =
+            ReviewReceiptStore::open_in_global_root(&state_dir).map_err(anyhow::Error::msg)?;
         receipts
             .admit(
                 "global-before-exit".to_string(),
@@ -2579,7 +2923,7 @@ mod tests {
             .map_err(anyhow::Error::msg)?;
         drop(receipts);
         let runtime = bootstrap_review_fixture(Some(root), temp.path()).await?;
-        let receipt = ReviewReceiptStore::open(&state_dir)
+        let receipt = ReviewReceiptStore::open_in_global_root(&state_dir)
             .map_err(anyhow::Error::msg)?
             .receipt("global-before-exit")
             .map_err(anyhow::Error::msg)?
@@ -2620,7 +2964,8 @@ mod tests {
             temp.path().join("workspace"),
         )?;
         let state_dir = WorkspaceLayout::state_dir(&workspace.root);
-        let receipts = ReviewReceiptStore::open(&state_dir).map_err(anyhow::Error::msg)?;
+        let receipts = ReviewReceiptStore::open_in_workspace_root(&state_dir, &workspace)
+            .map_err(anyhow::Error::msg)?;
         receipts
             .admit(
                 "foreign-before-exit".to_string(),
@@ -2671,7 +3016,8 @@ mod tests {
             Some(&workspace.root)
         );
         let state_dir = WorkspaceLayout::state_dir(&workspace.root);
-        let receipts = ReviewReceiptStore::open(&state_dir).map_err(anyhow::Error::msg)?;
+        let receipts = ReviewReceiptStore::open_in_workspace_root(&state_dir, &workspace)
+            .map_err(anyhow::Error::msg)?;
         receipts
             .admit(
                 "cwd-before-exit".to_string(),
@@ -2699,7 +3045,7 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
-        let receipt = ReviewReceiptStore::open(&state_dir)
+        let receipt = ReviewReceiptStore::open_in_workspace_root(&state_dir, &workspace)
             .map_err(anyhow::Error::msg)?
             .receipt("cwd-before-exit")
             .map_err(anyhow::Error::msg)?
@@ -2708,16 +3054,17 @@ mod tests {
             receipt.workspace_generation,
             workspace.opaque_product_data_generation()
         );
-        assert!(matches!(
-            receipt.terminal,
-            Some(ReviewTerminal::Interrupted { .. })
-        ));
+        assert!(
+            receipt.terminal.is_none(),
+            "cwd alone must not adopt or recover another workspace's state"
+        );
 
         // Only cwd is an existing project-free volume root. All writable fixtures remain owned here.
         let global_cwd = std::path::PathBuf::from("/");
         assert!(crate::utils::find_project_root(&global_cwd).is_none());
         let global_root = temp.path().join("global-data");
-        let receipts = ReviewReceiptStore::open(&global_root).map_err(anyhow::Error::msg)?;
+        let receipts =
+            ReviewReceiptStore::open_in_global_root(&global_root).map_err(anyhow::Error::msg)?;
         receipts
             .admit(
                 "global-cwd-before-exit".to_string(),
@@ -2744,7 +3091,7 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let receipt = ReviewReceiptStore::open(&global_root)
+        let receipt = ReviewReceiptStore::open_in_global_root(&global_root)
             .map_err(anyhow::Error::msg)?
             .receipt("global-cwd-before-exit")
             .map_err(anyhow::Error::msg)?
@@ -2763,23 +3110,15 @@ mod tests {
         let Some(fixture_dir) = std::env::var_os("EKO_BOOTSTRAP_WORKSPACE_FIXTURE") else {
             return Ok(());
         };
-        let cwd = std::env::current_dir()?;
-        let resolved = crate::infra::resolve_memory_store_paths(None);
-        if crate::utils::find_project_root(&cwd).is_none() {
-            assert_eq!(resolved, crate::infra::global_memory_paths());
-            assert_eq!(
-                resolved.1,
-                PathBuf::from(
-                    std::env::var_os("EKO_DATA_DIR")
-                        .ok_or_else(|| anyhow::anyhow!("owned global fixture root missing"))?
-                )
-            );
-        } else {
-            assert_eq!(
-                resolved.1,
-                crate::workspace::layout::WorkspaceLayout::state_dir(&cwd)
-            );
-        }
+        let (state_root, _, workspace) = crate::infra::resolve_memory_database(None)?;
+        assert!(workspace.is_none());
+        assert_eq!(
+            state_root,
+            PathBuf::from(
+                std::env::var_os("EKO_DATA_DIR")
+                    .ok_or_else(|| anyhow::anyhow!("owned global fixture root missing"))?
+            )
+        );
         let runtime = bootstrap_review_fixture(None, &PathBuf::from(fixture_dir)).await?;
         runtime
             .lifecycle_owner(tokio_util::sync::CancellationToken::new())?
@@ -3054,18 +3393,10 @@ mod tests {
                 model: "test-model".to_string(),
                 ..Default::default()
             });
-        let browser = crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig {
-            enabled: false,
-            extension_enabled: false,
-            session_dir: temp.path().join("browser"),
-            ..Default::default()
-        })
-        .await;
         let runtime = AgentRuntime::bootstrap(
             &config,
             AgentCreateParams {
                 working_dir: Some(project),
-                browser_runtime: Some(browser),
                 ..Default::default()
             },
             temp.path().join("missing-mcp.json"),
@@ -3321,7 +3652,7 @@ mod tests {
         owner.bind_task_runtime(store.clone());
         store.create_run(
             "panic-original",
-            "global",
+            &store.active_workspace_id(),
             "conversation",
             "message",
             crate::tasks::task_runtime::DomainProfile::General,
@@ -3501,9 +3832,48 @@ mod tests {
         Ok(())
     }
 
+    fn typed_root_retention_observation(
+        phase: &str,
+        root: &Arc<ApplicationLifecycleRetention>,
+        store: &crate::tasks::task_runtime::TaskRuntimeStore,
+        effects: &std::sync::atomic::AtomicUsize,
+        dropped: &std::sync::atomic::AtomicBool,
+    ) -> serde_json::Value {
+        let (polling, parked_owner, normal_drained, revision, io_unsettled) = {
+            let state = root.state.lock().unwrap_or_else(|error| error.into_inner());
+            (
+                state.polling,
+                state.owner.is_some(),
+                state.owner.as_ref().map(|(owner, _)| owner.normal_drained),
+                state.revision,
+                state
+                    .owner
+                    .as_ref()
+                    .and_then(|(owner, _)| owner.product_data_io.as_ref())
+                    .map(|io| io.has_unsettled_flows()),
+            )
+        };
+        let resources = root
+            .driver_resources
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len();
+        serde_json::json!({"phase":phase,"root_strong_count":Arc::strong_count(root),"polling":polling,
+            "parked_owner":parked_owner,"normal_drained":normal_drained,"revision":revision,"io_unsettled":io_unsettled,
+            "driver_resource_bundles":resources,"driver_count":store.active_run_driver_count(),
+            "driver_resources_unsettled":store.has_unsettled_driver_resources(),
+            "run_status":store.get_run("root-unknown").map(|run|run.map(|run|run.status)).map_err(|error|error.to_string()),
+            "effects":effects.load(std::sync::atomic::Ordering::SeqCst),"drop_proof":dropped.load(std::sync::atomic::Ordering::Acquire)})
+    }
+
     #[tokio::test]
     async fn typed_shutdown_error_alone_retains_original_root_until_matching_backend_completion()
     -> anyhow::Result<()> {
+        use crate::tasks::task_runtime::store::RunTurnCompletion;
+        use crate::tasks::task_runtime::{
+            NativeAgentSource, RunTurnOrigin, RunTurnStatus, TurnVisibility,
+        };
+        use echo_agent::runtime::{AgentTurnDriver, EventSink, SinkControl, TurnRequest};
         const NAME: &str = "runtime::tests::typed_shutdown_error_alone_retains_original_root_until_matching_backend_completion";
         if run_isolated_bootstrap_test(NAME)? {
             return Ok(());
@@ -3521,7 +3891,7 @@ mod tests {
         let weak_agent = Arc::downgrade(runtime.agent_handle.inner());
         store.create_run(
             "root-unknown",
-            "global",
+            &store.active_workspace_id(),
             "conversation",
             "message",
             crate::tasks::task_runtime::DomainProfile::General,
@@ -3533,6 +3903,85 @@ mod tests {
             "root-unknown",
             crate::tasks::task_runtime::TaskRunStatus::Running,
         )?;
+        // Produce a genuine finite Turn before shutdown, but keep its result
+        // pending until the original physical backend returns below.
+        struct FiniteTurnSource<'a> {
+            store: &'a crate::tasks::task_runtime::TaskRuntimeStore,
+            source: NativeAgentSource,
+        }
+        #[async_trait::async_trait]
+        impl EventSink for FiniteTurnSource<'_> {
+            async fn on_event(
+                &self,
+                envelope: echo_agent::agent::EventEnvelope,
+            ) -> echo_agent::error::Result<SinkControl> {
+                if matches!(
+                    &envelope.payload,
+                    echo_agent::agent::AgentEvent::AssistantMessage { .. }
+                        | echo_agent::agent::AgentEvent::ExecutionStatus(_)
+                        | echo_agent::agent::AgentEvent::FinalAnswer(_)
+                        | echo_agent::agent::AgentEvent::Error { .. }
+                        | echo_agent::agent::AgentEvent::Cancelled
+                ) {
+                    self.store.record_native_agent_event_for(
+                        "root-unknown", &self.source,
+                        serde_json::json!({"kind":"native_agent_event","execution_id":envelope.execution_id,"agent_envelope":envelope}),
+                    ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+                }
+                Ok(SinkControl::Continue)
+            }
+        }
+        const FINITE_TURN: &str = "typed-root-finite-turn";
+        const FINITE_EXECUTION: &str = "typed-root-finite-execution";
+        store.configure_run_continuation("root-unknown", true, false, None, None)?;
+        assert!(matches!(
+            store.claim_run_turn(
+                "root-unknown",
+                FINITE_TURN,
+                RunTurnOrigin::User,
+                TurnVisibility::Visible,
+            )?,
+            crate::tasks::task_runtime::store::RunTurnClaimOutcome::Started(_)
+        ));
+        let identity =
+            echo_agent::agent::EventIdentity::new("typed-root-finite-stream", FINITE_TURN)?
+                .with_conversation_id("conversation")?
+                .with_run_id("root-unknown")?
+                .with_message_id("message")?
+                .with_execution_id(FINITE_EXECUTION)?;
+        let source = store.bind_native_primary_source("root-unknown", &identity)?;
+        let finite_receipt = AgentTurnDriver
+            .drive(
+                &echo_agent::testing::MockAgent::new("typed-root-source")
+                    .with_response("original accepted answer"),
+                TurnRequest::new(identity, "produce the original finite result").invocation(
+                    echo_agent::agent::AgentInvocationContext {
+                        runtime: Some(echo_agent::tools::ExternalRunContext {
+                            conversation_id: Some("conversation".into()),
+                            run_id: Some("root-unknown".into()),
+                            turn_id: Some(FINITE_TURN.into()),
+                            message_id: Some("message".into()),
+                            execution_id: Some(FINITE_EXECUTION.into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                &FiniteTurnSource {
+                    store: &store,
+                    source,
+                },
+            )
+            .await?;
+        assert!(matches!(
+            finite_receipt.outcome,
+            echo_agent::runtime::TurnOutcome::Completed
+        ));
+        assert!(
+            store
+                .direct_result_for_turn("root-unknown", FINITE_TURN)?
+                .is_none()
+        );
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (scope_tx, scope_rx) = tokio::sync::oneshot::channel();
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
@@ -3598,7 +4047,30 @@ mod tests {
             let completed_normal_write = normal_task.await??;
             completed_normal_write.map_err(anyhow::Error::msg)?;
             assert_eq!(tokio::fs::read_to_string(output).await?, "normal 中文🙂");
-            tokio::time::timeout(std::time::Duration::from_secs(3), join).await?
+            eprintln!(
+                "TYPED_ROOT_RETENTION:{}",
+                typed_root_retention_observation(
+                    "join.before",
+                    &runtime.lifecycle_retention,
+                    &store,
+                    &effects,
+                    &dropped
+                )
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(3), join)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "typed shutdown timeout: {}",
+                        typed_root_retention_observation(
+                            "join.timeout",
+                            &runtime.lifecycle_retention,
+                            &store,
+                            &effects,
+                            &dropped
+                        )
+                    )
+                })?
         };
         let error = anyhow::Error::new(receipt.into_error());
         drop(runtime);
@@ -3610,12 +4082,34 @@ mod tests {
             .continuation
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("typed error lost original root"))?;
+        eprintln!(
+            "TYPED_ROOT_RETENTION:{}",
+            typed_root_retention_observation(
+                "strong-root.before",
+                root,
+                &store,
+                &effects,
+                &dropped
+            )
+        );
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while Arc::strong_count(root) != 1 {
                 tokio::task::yield_now().await;
             }
         })
-        .await?;
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "typed shutdown timeout: {}",
+                typed_root_retention_observation(
+                    "strong-root.timeout",
+                    root,
+                    &store,
+                    &effects,
+                    &dropped
+                )
+            )
+        })?;
         assert!(weak_state.upgrade().is_some());
         assert!(weak_analysis.upgrade().is_some());
         assert!(!dropped.load(std::sync::atomic::Ordering::Acquire));
@@ -3643,7 +4137,23 @@ mod tests {
                     .await
                     .tool_names()
                     .iter()
-                    .any(|name| name == "task_create")
+                    .any(|name| name == "read_file")
+            );
+            assert!(
+                !original_agent
+                    .read()
+                    .await
+                    .tool_names()
+                    .iter()
+                    .any(|name| matches!(
+                        name.as_str(),
+                        "task_create"
+                            | "task_update"
+                            | "task_list"
+                            | "task_execute"
+                            | "create_complex_task"
+                    )),
+                "retained lifecycle owner must keep current non-graph product capabilities"
             );
         }
         let observer = ApplicationLifecycleSettlement {
@@ -3656,11 +4166,50 @@ mod tests {
             .map_err(|_| anyhow::anyhow!("original backend disappeared"))?;
         let owner = backend.await??;
         assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 1);
+        store.finish_run_turn_with_result(
+            "root-unknown",
+            RunTurnCompletion {
+                turn_id: finite_receipt.turn_id.as_str(),
+                status: RunTurnStatus::Ended,
+                elapsed_seconds: finite_receipt
+                    .elapsed
+                    .as_secs()
+                    .saturating_add(u64::from(finite_receipt.elapsed.subsec_nanos() > 0)),
+                final_message_id: finite_receipt
+                    .final_message_id
+                    .as_ref()
+                    .map(|id| id.as_str()),
+                error_fingerprint: None,
+            },
+            None,
+            Some(finite_receipt.final_answer.as_deref()),
+        )?;
+        assert_eq!(
+            store.get_run("root-unknown")?.map(|run| run.status),
+            Some(crate::tasks::task_runtime::TaskRunStatus::Running),
+            "the finite result cannot settle the still-unconfirmed physical owner"
+        );
         store
             .complete_joined_owner_for_test("root-unknown", &owner)
             .await?;
-        let _receipt =
-            tokio::time::timeout(std::time::Duration::from_secs(3), observer.wait()).await?;
+        eprintln!(
+            "TYPED_ROOT_RETENTION:{}",
+            typed_root_retention_observation("backend-matched", root, &store, &effects, &dropped)
+        );
+        let _receipt = tokio::time::timeout(std::time::Duration::from_secs(3), observer.wait())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "typed shutdown timeout: {}",
+                    typed_root_retention_observation(
+                        "observer.timeout",
+                        root,
+                        &store,
+                        &effects,
+                        &dropped
+                    )
+                )
+            })?;
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
                 let final_published = root
@@ -3674,7 +4223,29 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         })
-        .await?;
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "typed shutdown timeout: {}",
+                typed_root_retention_observation(
+                    "final-publication.timeout",
+                    root,
+                    &store,
+                    &effects,
+                    &dropped
+                )
+            )
+        })?;
+        eprintln!(
+            "TYPED_ROOT_RETENTION:{}",
+            typed_root_retention_observation(
+                "final-publication.observed",
+                root,
+                &store,
+                &effects,
+                &dropped
+            )
+        );
         assert!(dropped.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(
             store.get_run("root-unknown")?.map(|run| run.status),
@@ -3688,7 +4259,9 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         })
-        .await?;
+        .await.map_err(|_| anyhow::anyhow!("typed shutdown timeout: phase=weak-root-release root_strong={} state_alive={} analysis_alive={} agent_alive={} effects={} drop_proof={}",
+            weak_root.strong_count(), weak_state.strong_count()>0, weak_analysis.strong_count()>0, weak_agent.strong_count()>0,
+            effects.load(std::sync::atomic::Ordering::SeqCst), dropped.load(std::sync::atomic::Ordering::Acquire)))?;
         assert!(weak_state.upgrade().is_none());
         assert!(weak_analysis.upgrade().is_none());
         assert!(weak_agent.upgrade().is_none());
@@ -3841,14 +4414,42 @@ mod tests {
     -> anyhow::Result<()> {
         use crate::channel_runtime::test_support;
         use std::sync::atomic::Ordering;
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().join("sqlite-runtime");
+        let conversations = crate::infra::create_conversation_store_in(&base)?;
+        let runtime_state = crate::infra::create_runtime_state_store_in(&base)?;
+        let primary = AgentHandle::new(
+            echo_agent::prelude::ReactAgentBuilder::new()
+                .llm_client(Arc::new(echo_agent::testing::MockLlmClient::new()))
+                .conversation_store(conversations.clone())
+                .state_store(runtime_state.clone())
+                .build()?,
+        );
+        let state = Arc::new(AppState::from_shared(
+            primary.clone(),
+            None,
+            Arc::new(HitlDispatcher::new()),
+            Some(conversations),
+            Some(runtime_state),
+            EkoConfig::default(),
+            Arc::new(crate::mcp_config_runtime::McpConfigRuntime::from_snapshot(
+                directory.path().join("mcp.json"),
+                Default::default(),
+            )),
+            crate::product_data_io::ProductDataIoService::new(),
+        )?);
+        let weak_state = Arc::downgrade(&state);
         let (plugin, probe) = test_support::channel(false, true, false);
         let channels = crate::channel_runtime::ChannelRuntime::with_original_test_plugin(
-            std::sync::Weak::new(),
+            Arc::downgrade(&state),
             plugin,
         )
         .map_err(anyhow::Error::msg)?;
         let mut owner = ApplicationLifecycleOwner::new(tokio_util::sync::CancellationToken::new());
+        owner.bind_app_state(state.clone());
+        owner.bind_primary_agent(primary);
         owner.bind_channel_runtime(channels.clone());
+        drop(state);
         let root = owner
             .retention
             .upgrade()
@@ -3936,6 +4537,10 @@ mod tests {
             "legal cleanup retry erased the original failed stop fact"
         );
         assert_eq!(probe.stops.load(Ordering::SeqCst), 2);
+        assert!(
+            weak_state.upgrade().is_none(),
+            "final cleanup retained the original application owner"
+        );
         Ok(())
     }
 

@@ -7,7 +7,6 @@ import { useSubagentRunStore } from './subagentRunStore';
 import { useTaskRuntimeStore } from './taskRuntimeStore';
 import { useToastStore } from './toastStore';
 import { useToolExecutionStore } from './toolExecutionStore';
-import { useBrowserStore } from './browserStore';
 import { GLOBAL_WORKSPACE_ID } from '../lib/viewAddress';
 import { productDataScope, sameProductDataScope } from '../lib/productDataScope';
 
@@ -24,7 +23,6 @@ function detachVisibleWorkspace(workspaceId: string): void {
   useTaskRuntimeStore.getState().reset();
   useToolExecutionStore.getState().clear();
   useSubagentRunStore.getState().clear();
-  useBrowserStore.getState().clearWorkspace(workspaceId);
   useConversationStore.getState().detachForWorkspace(workspaceId);
 }
 
@@ -131,12 +129,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           : await workspaceApi.switch(id);
       if (generation !== workspaceGeneration) return;
       if (import.meta.env.DEV)
-        console.debug(
-          '[workspaceStore] switch API returned:',
-          res.workspace?.name,
-          'debug_conv_count:',
-          (res as any).debug_conversation_count
-        );
+        console.debug('[workspaceStore] switch API returned:', res.workspace?.name);
       if (fenced) {
         if (res.workspace.product_data_generation !== expectedGeneration)
           throw new Error('目标工作空间代际与切换回执不一致');

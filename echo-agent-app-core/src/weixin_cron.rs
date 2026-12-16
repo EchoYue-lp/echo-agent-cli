@@ -10,9 +10,11 @@ use echo_agent::scheduler::SchedulerInvocation;
 use futures::future::BoxFuture;
 
 use crate::channel_runtime::ChannelRuntime;
-use crate::config::WeixinChannelConfig;
+use crate::config::{WecomDestination, WeixinChannelConfig};
 use crate::state::AppState;
+use crate::tasks::task_runtime::weixin_delivery::WecomRoute;
 use crate::tasks::task_runtime::weixin_delivery::{WeixinCronDelivery, WeixinDeliveryTarget};
+use echo_agent::channels::wecom::{SendResult, target as wecom_target};
 
 struct OriginalOwners {
     state: Weak<AppState>,
@@ -38,6 +40,10 @@ impl WeixinCronBinding {
             shutdown,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn is_bound(&self) -> bool {
+        self.owners.get().is_some()
     }
 
     pub(crate) fn bind(
@@ -97,6 +103,63 @@ impl WeixinCronBinding {
     }
 }
 
+fn freeze_wecom(
+    destination: &WecomDestination,
+    definition: &str,
+    background: bool,
+) -> WeixinDeliveryTarget {
+    let kind = if destination.group {
+        ChatType::Group
+    } else {
+        ChatType::Direct
+    };
+    WeixinDeliveryTarget {
+        wecom: Some(WecomRoute {
+            group: destination.group,
+            background_run: background.then(|| definition.to_owned()),
+        }),
+        account_id: destination.bot_id.clone(),
+        credential_generation: destination.generation.clone(),
+        peer_id: destination.peer.clone(),
+        context_ref: String::new(),
+        workspace_id: destination.workspace_id.clone(),
+        channel_conversation: wecom_target(&destination.bot_id, kind, &destination.peer),
+        definition_id: definition.to_owned(),
+    }
+}
+
+impl WeixinCronBinding {
+    pub(crate) async fn freeze_background(
+        &self,
+        run_id: &str,
+        workspace_id: &str,
+    ) -> Option<WeixinDeliveryTarget> {
+        let state = self.owners.get()?.state.upgrade()?;
+        let config = state.config.app_config.read().await;
+        let dest = config.channels.wecom.background.as_ref()?;
+        (dest.workspace_id == workspace_id).then(|| freeze_wecom(dest, run_id, true))
+    }
+}
+
+fn wecom_text(text: &str) -> String {
+    let body = serde_json::from_str::<serde_json::Value>(text).ok();
+    let content = body
+        .as_ref()
+        .and_then(|value| value.pointer("/direct_result/full_output"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(text);
+    let safe = echo_agent::utils::retention::ContentRetentionPolicy {
+        max_string_chars: 20480,
+        ..Default::default()
+    }
+    .sanitize_text(content);
+    if safe.len() > 20480 || content.len() > 20480 {
+        "任务已完成。结果超过企微消息上限，请在 Echo 查看完整记录。".to_owned()
+    } else {
+        safe
+    }
+}
+
 impl WeixinCronDelivery for WeixinCronBinding {
     fn freeze_target<'a>(
         &'a self,
@@ -106,6 +169,19 @@ impl WeixinCronDelivery for WeixinCronBinding {
         Box::pin(async move {
             let (state, _channels) = self.original_owners().await?;
             let config = state.config.app_config.read().await;
+            let definition = &invocation.task.definition_id;
+            if let Some(dest) = config.channels.wecom.notifications.get(definition) {
+                if dest.workspace_id != workspace_id
+                    || config
+                        .channels
+                        .weixin
+                        .notifications
+                        .contains_key(definition)
+                {
+                    return Err("企微通知目标与任务工作区或原通知设置冲突".into());
+                }
+                return Ok(Some(freeze_wecom(dest, definition, false)));
+            }
             freeze_configured_target(&config.channels.weixin, invocation, workspace_id)
         })
     }
@@ -118,6 +194,51 @@ impl WeixinCronDelivery for WeixinCronBinding {
     ) -> BoxFuture<'a, Result<WeixinSendOutcome, String>> {
         Box::pin(async move {
             let (state, channels) = self.original_owners().await?;
+            if let Some(route) = &target.wecom {
+                let kind = if route.group {
+                    ChatType::Group
+                } else {
+                    ChatType::Direct
+                };
+                let config = state.config.app_config.read().await;
+                let bot = &config.channels.wecom;
+                if !bot.enabled
+                    || bot.bot_id != target.account_id
+                    || bot.generation != target.credential_generation
+                    || !bot.protocol().allows(kind, &target.peer_id)
+                    || target.channel_conversation
+                        != wecom_target(&bot.bot_id, kind, &target.peer_id)
+                {
+                    return Err("原企业微信账号或会话已失效".into());
+                }
+                let sender = channels
+                    .current_wecom()?
+                    .filter(|s| s.matches(&bot.bot_id, &bot.generation))
+                    .ok_or("原企业微信连接不可用")?;
+                drop(config);
+                if !sender.wait_connected().await {
+                    return Err("企业微信连接尚未就绪".into());
+                }
+                let result = sender
+                    .push(kind, &target.peer_id, &wecom_text(text))
+                    .await
+                    .map_err(|_| "无法检查企业微信原会话")?;
+                return Ok(match result {
+                    SendResult::Accepted => WeixinSendOutcome::Accepted {
+                        client_id: message_id.into(),
+                        message_id: None,
+                    },
+                    SendResult::Rejected(code) => WeixinSendOutcome::Rejected { code },
+                    SendResult::Unknown => WeixinSendOutcome::Unknown {
+                        client_id: message_id.into(),
+                        reason: "企业微信回执未确认，禁止重复发送".into(),
+                    },
+                    SendResult::NotSent => WeixinSendOutcome::NotSent {
+                        client_id: message_id.into(),
+                        reason: Some("企业微信未接纳投递".into()),
+                    },
+                });
+            }
             let context = frozen_context(target)?;
             let config = state.config.app_config.read().await;
             validate_committed_account(&config.channels.weixin, target)?;
@@ -168,6 +289,7 @@ fn freeze_configured_target(
         );
     }
     let target = WeixinDeliveryTarget {
+        wecom: None,
         account_id: notification.account_id.clone(),
         credential_generation: notification.credential_generation.clone(),
         peer_id: notification.peer_id.clone(),

@@ -40,7 +40,7 @@ describe('首页明确任务选择', () => {
     await showHome();
     expect(screen.getByRole('heading', { level: 1, name: '把想法变成成果' })).toBeTruthy();
     expect(screen.getByText('听见你的声音，让想法飞跃。')).toBeTruthy();
-    expect(screen.getByLabelText('品牌读音').textContent).toBe('Eclip /ˈɛk.lɪp/');
+    expect(screen.getByLabelText('品牌读音').textContent).toBe('Echo /ˈɛk.oʊ/');
   });
 
   it('进入首页不查询最后会话，也不自动恢复其它并行任务', async () => {

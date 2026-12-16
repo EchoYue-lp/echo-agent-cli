@@ -918,7 +918,7 @@ impl TaskContinuationRuntime {
 /// 总结或完成规则，也不重放用户原文。测试复用同一措辞，避免测试与生产漂移。
 pub(crate) fn continuation_turn_instruction(run_id: &str) -> String {
     format!(
-        "Continue the existing TaskRun {run_id} toward its unchanged Goal. Reload the authoritative TaskRuntime projection, execute the next useful work, and use task_execute for the current revision when ready. This is internal continuation context, not a new user request."
+        "Continue the existing TaskRun {run_id} toward its unchanged Goal. Reload the authoritative TaskRuntime projection, execute the next useful work by direct tools or ordinary delegation as needed. This is internal continuation context, not a new user request."
     )
 }
 
@@ -1024,6 +1024,7 @@ async fn stopped_terminal_for_run(
             TaskRunStatus::Pending
             | TaskRunStatus::Running
             | TaskRunStatus::Paused
+            | TaskRunStatus::Interrupted
             | TaskRunStatus::Completed => match previous {
                 crate::chat_driver::TurnOutcome::Cancelled
                     if run.status == TaskRunStatus::Paused =>
@@ -1333,11 +1334,11 @@ pub(crate) fn shutdown(store: &TaskRuntimeStore) {
     }
 }
 
-/// A completed background cell or a settled plan task is a concrete wake-up,
+/// A completed background cell or settled ordinary invocation is a concrete wake-up,
 /// not a reason to spin model turns. Only a Running run that explicitly
 /// deferred (for active cells or in-flight subagent work) is resumed here,
 /// and only once the runtime is quiet — no active background cells and no
-/// Running plan tasks. User-paused and recovery-paused runs remain under
+/// live ordinary calls. User-paused and recovery-paused runs remain under
 /// user control.
 pub(crate) fn wake_deferred_when_runtime_quiet(store: &Arc<TaskRuntimeStore>, run_id: &str) {
     match store.resume_deferred_continuation_if_quiet(run_id) {
@@ -1368,11 +1369,16 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let execution_scope = test_execution_scope();
         let workspace_id = execution_scope.workspace_id().to_string();
-        let store = Arc::new(TaskRuntimeStore::new_in_memory()?);
+        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+            directory.path().join("task-state.sqlite"),
+            "continuation-original-fixture",
+            &workspace_id,
+        )?;
+        let store = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+            database,
+            &workspace_id,
+        )?);
         let _resource_scope = store.test_resource_scope();
-        store
-            .rebind_shadow_root(directory.path().join("tasks"), workspace_id.clone())
-            .await?;
         let root_message = "foreground-retry-surface-root";
         let conversation = "channel:foreground-retry-history";
         let run_id = super::super::task_tools::formal_run_id_for_turn(root_message);
@@ -1599,11 +1605,16 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let execution_scope = test_execution_scope();
         let workspace_id = execution_scope.workspace_id().to_string();
-        let store = Arc::new(TaskRuntimeStore::new_in_memory()?);
+        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+            directory.path().join("task-state.sqlite"),
+            "continuation-original-fixture",
+            &workspace_id,
+        )?;
+        let store = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+            database,
+            &workspace_id,
+        )?);
         let _resource_scope = store.test_resource_scope();
-        store
-            .rebind_shadow_root(directory.path().join("tasks"), &workspace_id)
-            .await?;
         let root_message = "launcher-surface-root";
         let conversation = "channel:launcher-history";
         let run_id = super::super::task_tools::formal_run_id_for_turn(root_message);
@@ -1826,14 +1837,26 @@ mod tests {
         )
     }
 
+    fn scoped_memory_store() -> anyhow::Result<TaskRuntimeStore> {
+        // 与原 ChatResources 共用同一 workspace 身份，不借随机 test scope。
+        let execution_scope = test_execution_scope();
+        let workspace_id = execution_scope.workspace_id();
+        let database = echo_agent::sqlite::SqliteDatabase::open_in_memory_core(
+            echo_agent::sqlite::DatabaseKind::Workspace,
+            "continuation-test-generation",
+            Some(workspace_id),
+        )?;
+        TaskRuntimeStore::open_for_workspace_sqlite(database, workspace_id)
+    }
+
     fn retry_wait_fixture(
         run_id: &str,
     ) -> Result<(Arc<TaskRuntimeStore>, AgentHandle, Arc<ChatResources>), String> {
-        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
+        let store = Arc::new(scoped_memory_store().map_err(|error| error.to_string())?);
         store
             .create_run(
                 run_id,
-                "test",
+                &store.active_workspace_id(),
                 &format!("{run_id}-conversation"),
                 &format!("{run_id}-root"),
                 super::super::types::DomainProfile::General,
@@ -2055,11 +2078,11 @@ mod tests {
     async fn owned_driver_waits_for_deferred_wake_without_detached_handoff() -> Result<(), String> {
         use super::super::types::{AttendedMode, DomainProfile};
 
-        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
+        let store = Arc::new(scoped_memory_store().map_err(|error| error.to_string())?);
         store
             .create_run(
                 "owned-deferred",
-                "default",
+                &store.active_workspace_id(),
                 "conversation",
                 "message",
                 DomainProfile::General,
@@ -2319,11 +2342,11 @@ mod tests {
     #[tokio::test]
     async fn deferred_completion_releases_foreground_renderer_before_receipt() -> Result<(), String>
     {
-        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
+        let store = Arc::new(scoped_memory_store().map_err(|error| error.to_string())?);
         store
             .create_run(
                 "deferred-run",
-                "test",
+                &store.active_workspace_id(),
                 "deferred-conversation",
                 "deferred-root",
                 super::super::types::DomainProfile::General,
@@ -2510,11 +2533,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn deferred_receipt_waits_for_stack_and_registry_renderer_drop() -> Result<(), String> {
-        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
+        let store = Arc::new(scoped_memory_store().map_err(|error| error.to_string())?);
         store
             .create_run(
                 "drop-order-run",
-                "test",
+                &store.active_workspace_id(),
                 "drop-order-conversation",
                 "drop-order-root",
                 super::super::types::DomainProfile::General,
@@ -2601,14 +2624,11 @@ mod tests {
         Ok(())
     }
 
-    /// 自动续接的真实模型请求：唯一一次主模型调用必须携带共享 Goal 合同与
-    /// 轮次收尾要求，并且不能为“补总结”再发起独立请求。
+    /// 自动续接保原目标和单次模型请求；个人桌面设计不恢复通用 Goal 证明门禁。
     #[tokio::test]
-    async fn continuation_model_request_carries_shared_goal_round_review() -> anyhow::Result<()> {
-        use super::super::types::{
-            AttendedMode, DomainProfile, ExecutionMode, PlanTask, PlanTaskKind, RunTurnOrigin,
-            TurnVisibility,
-        };
+    async fn continuation_model_request_carries_shared_goal_without_proof_gate()
+    -> anyhow::Result<()> {
+        use super::super::types::{AttendedMode, DomainProfile, RunTurnOrigin, TurnVisibility};
         use crate::chat_driver::{RunTurnDriveOutcome, drive_chat_continuation_turn};
         use crate::prepared_turn::PreparedUserTurn;
         use crate::tasks::task_runtime::compact_context::{
@@ -2635,25 +2655,6 @@ mod tests {
             "agent_task_plan",
             AttendedMode::Attended,
         )?;
-        store.attach_plan_for_test(&super::super::types::TaskPlan {
-            domain_binding: None,
-            plan_id: "round-review-plan".to_string(),
-            run_id: run_id.to_string(),
-            revision: 1,
-            domain_profile: DomainProfile::General,
-            goal_revision: 1,
-            goal_sha256: super::super::task_goal_sha256(goal),
-            assumptions: Vec::new(),
-            risks: Vec::new(),
-            execution_mode: ExecutionMode::Sequential,
-            tasks: vec![PlanTask {
-                id: "obligation-a".to_string(),
-                title: "推进 A".to_string(),
-                kind: PlanTaskKind::Implementation,
-                agent_role: "implementer".to_string(),
-                ..PlanTask::default()
-            }],
-        })?;
         store.transition_run(run_id, TaskRunStatus::Running)?;
         store.configure_run_continuation(run_id, true, false, None, None)?;
         let _registration = task_runtime_projection_registry().register(run_id, store.clone());
@@ -2724,10 +2725,18 @@ mod tests {
             .first()
             .ok_or_else(|| anyhow::anyhow!("续接请求缺少共享 Goal 合同"))?;
         assert!(contract.contains(goal), "续接必须引用当前 canonical Goal");
-        assert!(contract.contains("read-only for you"));
-        assert!(contract.contains("which Goal obligation this turn advanced"));
-        assert!(contract.contains("the obligations still open"));
-        assert!(contract.contains("does not modify the Goal"));
+        // 旧四句机器验收/封存提示按已确认需求退出；实际目标与执行次数断言保留。
+        for retired in [
+            "read-only for you",
+            "which Goal obligation this turn advanced",
+            "the obligations still open",
+            "does not modify the Goal",
+        ] {
+            assert!(
+                !contract.contains(retired),
+                "续接重新引入了已退役证明要求：{retired}"
+            );
+        }
         assert!(
             request.iter().any(|message| message
                 .content

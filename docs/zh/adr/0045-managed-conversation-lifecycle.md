@@ -46,7 +46,7 @@
 - 只搬运已知产品原文/输出描述符与持久内联附件，不字符串改写用户任意路径，不复制整个 `.eko`、journal、凭据或运行控制。目标副本位于原 reader 根，校验实际 bytes、大小与 SHA，并由原 bounded reader 完整回读。没有资源引用的历史无需 artifact reader 配置。
 - 资源失败不发布半份历史，已写文件仍随回执保留，并明确 reader_verified 是否成立。Git目录、Workspace、conversation 与 import 分别报告真实事实。既有目标没有 managed import 回执时拒绝覆盖，不能以空会话或名称推断所有权；已提交导入继续走原 locator/CAS，不重复推进 epoch。
 
-依据沿 [Git Worktree](https://git-scm.com/docs/git-worktree)、[Claude Code Worktrees](https://code.claude.com/docs/en/worktrees.md) 与既有 managed conversation/Workspace 设计。Eclip 采用用户明确的本地 HEAD-only；对话前缀、提交代码和活动执行资源各由原 owner 负责。该能力属于 EKO 产品策略，不新增框架 Workspace API、任务 store、Git 算法或全局补偿状态机。
+依据沿 [Git Worktree](https://git-scm.com/docs/git-worktree)、[Claude Code Worktrees](https://code.claude.com/docs/en/worktrees.md) 与既有 managed conversation/Workspace 设计。Echo 采用用户明确的本地 HEAD-only；对话前缀、提交代码和活动执行资源各由原 owner 负责。该能力属于 EKO 产品策略，不新增框架 Workspace API、任务 store、Git 算法或全局补偿状态机。
 
 
 ## 2026-10-28 补充：资源关联随原生 Message 持久化

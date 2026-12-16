@@ -1246,6 +1246,74 @@ configured_models:
     }
 
     #[test]
+    fn preset_and_custom_clients_match_the_thinking_menu() -> Result<(), String> {
+        use LlmApiProtocol::{Anthropic, ChatCompletions, Responses};
+        let effort = &["low", "high", "max"][..];
+        let optional = &["none", "low", "high", "max"][..];
+        let toggle = &["none", "high"][..];
+        for (provider, model, protocol, expected) in [
+            ("moonshot", "kimi-k3.1-pro", ChatCompletions, effort),
+            ("moonshot", "kimi-k2.7-code", ChatCompletions, &[][..]),
+            ("moonshot", "kimi-k2.6", ChatCompletions, toggle),
+            ("zhipu", "glm-5.4", ChatCompletions, effort),
+            ("zhipu", "glm-5.3-flash", ChatCompletions, effort),
+            (
+                "zhipu",
+                "glm-5.2",
+                ChatCompletions,
+                &["none", "high", "max"][..],
+            ),
+            ("zhipu", "glm-4.7", ChatCompletions, toggle),
+            ("deepseek", "deepseek-flash", ChatCompletions, optional),
+            ("deepseek", "deepseek-v4-pro", Responses, optional),
+            ("deepseek", "deepseek-flash", Anthropic, optional),
+            ("provider-123", "deepseek-flash", ChatCompletions, optional),
+            ("provider-123", "GLM-5.4", ChatCompletions, effort),
+            ("provider-123", "kimi-k3", ChatCompletions, effort),
+            ("provider-123", "unknown", ChatCompletions, &[][..]),
+        ] {
+            let mut config = EkoConfig::default();
+            upsert_model_provider(
+                &mut config,
+                provider,
+                ModelProviderConfig {
+                    base_url: Some("https://example.test/v1".into()),
+                    ..Default::default()
+                },
+            )?;
+            let mut item = configured_model(provider, model, None);
+            item.api_protocol = protocol;
+            item.enabled = true;
+            let id = upsert_configured_model(&mut config, item)?;
+            let selected = resolve_test_model(&config, Some(&id))?;
+            let view = configured_model_views(&config)
+                .into_iter()
+                .next()
+                .ok_or("model absent")?;
+            assert_eq!(
+                view.thinking_levels, expected,
+                "{provider}/{model}/{protocol:?}"
+            );
+            let prepared = crate::infra::prepare_runtime_llm(&selected)?;
+            assert_eq!(prepared.client.provider_name(), Some(provider));
+            assert_eq!(
+                prepared
+                    .client
+                    .model_profile_resolution()
+                    .profile
+                    .thinking_protocol,
+                selected.thinking_profile.protocol,
+                "{provider}/{model}"
+            );
+            assert_eq!(
+                prepared.config.thinking_protocol,
+                selected.thinking_profile.protocol
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn model_views_expose_only_effective_thinking_levels() -> Result<(), String> {
         let mut config = EkoConfig {
             configured_models: vec![ConfiguredModel {
@@ -1282,7 +1350,7 @@ configured_models:
         let older_view = older
             .first()
             .ok_or_else(|| "GLM-4.6 model view was not created".to_string())?;
-        assert!(older_view.thinking_levels.is_empty());
+        assert_eq!(older_view.thinking_levels, ["none", "high"]);
 
         let configured = config
             .configured_models

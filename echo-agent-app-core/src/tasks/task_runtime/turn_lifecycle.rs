@@ -2,7 +2,7 @@
 //!
 //! Framework `AgentTurnDriver` owns the stream and typed terminal. This module
 //! persists that terminal once, then applies EKO continuation, provider retry,
-//! budget, cancellation, and Goal settlement policy for every caller.
+//! budget, cancellation, and physical-work settlement policy for every caller.
 
 use std::sync::Arc;
 
@@ -35,6 +35,15 @@ pub(crate) async fn persist_run_turn_terminal(
     run_id: &str,
     terminal: &TurnReceipt,
 ) -> Result<PersistedRunTurn, String> {
+    persist_run_turn_terminal_inner(blocking, run_id, terminal, true).await
+}
+
+async fn persist_run_turn_terminal_inner(
+    blocking: &TaskRuntimeOperation,
+    run_id: &str,
+    terminal: &TurnReceipt,
+    observed_result: bool,
+) -> Result<PersistedRunTurn, String> {
     let (status, error_fingerprint) = match &terminal.outcome {
         TurnOutcome::Completed => (RunTurnStatus::Ended, None),
         TurnOutcome::Cancelled => (RunTurnStatus::Cancelled, Some("cancelled".to_string())),
@@ -54,10 +63,11 @@ pub(crate) async fn persist_run_turn_terminal(
         .as_secs()
         .saturating_add(u64::from(terminal.elapsed.subsec_nanos() > 0));
     let final_message_id = terminal.final_message_id.as_ref().map(ToString::to_string);
+    let final_answer = terminal.final_answer.clone();
     let persisted_fingerprint = error_fingerprint.clone();
     let continuation = blocking
         .run_store("persist RunTurn terminal", move |store| {
-            store.finish_run_turn_with_agent_failure(
+            store.finish_run_turn_with_result(
                 &run_id,
                 RunTurnCompletion {
                     turn_id: &turn_id,
@@ -67,6 +77,7 @@ pub(crate) async fn persist_run_turn_terminal(
                     error_fingerprint: persisted_fingerprint.as_deref(),
                 },
                 agent_failure.as_ref(),
+                observed_result.then_some(final_answer.as_deref()),
             )
         })
         .await
@@ -77,31 +88,23 @@ pub(crate) async fn persist_run_turn_terminal(
     })
 }
 
-/// Which turn-end settlement semantics apply after a RunTurn persists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TurnEndPolicy {
-    /// Eager conversation turn (ADR 0037): a run that never committed a
-    /// plan revision settles Completed at turn end instead of entering
-    /// continuation or the policy failure path.
-    ConversationTurn,
-    /// Executor/policy-driven run (`drive_agent_run`, `RunPlanPolicy`):
-    /// RequirePlan / RepeatedBlocker / failed-without-plan semantics are
-    /// unchanged and a missing plan is never treated as a trivial settle.
-    PolicyDriven,
-}
-
 fn decide_after_persisted_run_turn_sync(
     store: &Arc<TaskRuntimeStore>,
     run_id: &str,
     terminal: &TurnReceipt,
     persisted: PersistedRunTurn,
     trace_sink: Option<&ExecSink>,
-    turn_end_policy: TurnEndPolicy,
 ) -> Result<RunTurnDecision, String> {
     let run = store
         .get_run(run_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("TaskRun disappeared while finishing RunTurn: {run_id}"))?;
+    if run.status == TaskRunStatus::Cancelled && matches!(terminal.outcome, TurnOutcome::Cancelled)
+    {
+        store
+            .stop_owned_command_cells(run_id)
+            .map_err(|error| error.to_string())?;
+    }
     if persisted.continuation.enabled && !store.is_run_driver_admission_open() {
         if run.status == TaskRunStatus::Running {
             let _paused = store
@@ -186,35 +189,6 @@ fn decide_after_persisted_run_turn_sync(
         TurnOutcome::Completed => {}
     }
 
-    // ADR 0037: an eagerly bound chat run that never committed a plan
-    // revision is a self-contained conversational turn. Settle it as
-    // Completed right away so trivial turns cannot enter the continuation
-    // loop; structural fact (no plan), never a route string. Only the chat
-    // driver qualifies — policy-driven runs keep RequirePlan semantics.
-    if turn_end_policy == TurnEndPolicy::ConversationTurn
-        && store
-            .get_plan(run_id)
-            .map_err(|error| error.to_string())?
-            .is_none()
-    {
-        store
-            .transition_run(run_id, TaskRunStatus::Completed)
-            .map_err(|error| error.to_string())?;
-        if let Some(trace_sink) = trace_sink {
-            trace_sink(ExecEvent::run(
-                run.workspace_id.clone(),
-                run.conversation_id.clone(),
-                run_id.to_string(),
-                RuntimeEventKind::RunCompleted,
-                serde_json::json!({
-                    "status": "completed",
-                    "settlement": "no_plan_trivial_turn",
-                }),
-            ));
-        }
-        return Ok(RunTurnDecision::Stop);
-    }
-
     if persisted
         .continuation
         .token_budget
@@ -273,25 +247,39 @@ fn decide_after_persisted_run_turn_sync(
         return Ok(RunTurnDecision::Continue);
     }
 
-    let reason = match store.get_plan(run_id) {
-        Ok(Some(_)) => "TaskRun turn ended before task_execute reached a terminal result",
-        _ => "TaskRun turn ended without creating a formal plan",
-    };
-    store
-        .note(run_id, None, reason)
-        .map_err(|error| error.to_string())?;
-    store
-        .transition_run(run_id, TaskRunStatus::Failed)
-        .map_err(|error| error.to_string())?;
-    if let Some(trace_sink) = trace_sink {
-        trace_sink(ExecEvent::run(
-            run.workspace_id,
-            run.conversation_id,
-            run_id.to_string(),
-            RuntimeEventKind::RunFailed,
-            serde_json::json!({ "error": reason }),
-        ));
+    let has_unsettled_work = !store
+        .active_invocations_settled(run_id)
+        .map_err(|error| error.to_string())?
+        || !store
+            .active_tool_boundaries(run_id)
+            .map_err(|error| error.to_string())?
+            .is_empty()
+        || store
+            .list_background_cells(run_id)
+            .map_err(|error| error.to_string())?
+            .iter()
+            .any(super::types::BackgroundCellState::is_active)
+        || !store
+            .list_recovery_blockers(run_id)
+            .map_err(|error| error.to_string())?
+            .is_empty();
+    if has_unsettled_work {
+        store
+            .request_pause_with_reason(
+                run_id,
+                RunPauseReason::NeedsInput,
+                Some("the main Agent turn ended while physical work remains unsettled"),
+            )
+            .map_err(|error| error.to_string())?;
+        return Ok(RunTurnDecision::Stop);
     }
+    store
+        .request_pause_with_reason(
+            run_id,
+            RunPauseReason::NeedsInput,
+            Some("the main Agent turn ended without an accepted direct result"),
+        )
+        .map_err(|error| error.to_string())?;
     Ok(RunTurnDecision::Stop)
 }
 
@@ -302,7 +290,6 @@ pub(crate) async fn decide_after_persisted_run_turn(
     terminal: &TurnReceipt,
     persisted: PersistedRunTurn,
     trace_sink: Option<&ExecSink>,
-    turn_end_policy: TurnEndPolicy,
 ) -> Result<RunTurnDecision, String> {
     let run_id = run_id.to_string();
     let owned_terminal = terminal.clone();
@@ -316,7 +303,6 @@ pub(crate) async fn decide_after_persisted_run_turn(
                 &owned_terminal,
                 persisted,
                 trace_sink.as_ref(),
-                turn_end_policy,
             )
             .map_err(super::store::StoreError::InvalidPlan)
         })
@@ -330,19 +316,9 @@ pub(crate) async fn finalize_run_turn(
     run_id: &str,
     terminal: &TurnReceipt,
     trace_sink: Option<&ExecSink>,
-    turn_end_policy: TurnEndPolicy,
 ) -> Result<RunTurnDecision, String> {
     let persisted = persist_run_turn_terminal(blocking, run_id, terminal).await?;
-    decide_after_persisted_run_turn(
-        blocking,
-        store,
-        run_id,
-        terminal,
-        persisted,
-        trace_sink,
-        turn_end_policy,
-    )
-    .await
+    decide_after_persisted_run_turn(blocking, store, run_id, terminal, persisted, trace_sink).await
 }
 
 pub(crate) async fn reject_before_driver_start(
@@ -365,7 +341,9 @@ pub(crate) async fn reject_before_driver_start(
         ),
     };
     let terminal = terminal.map_err(|error| error.to_string())?;
-    persist_run_turn_terminal(blocking, run_id, &terminal).await?;
+    // No driver ran: retain the existing shutdown/admission pause contract,
+    // without manufacturing a direct result or a failed Goal from rejection.
+    persist_run_turn_terminal_inner(blocking, run_id, &terminal, false).await?;
 
     let run_id = run_id.to_string();
     let cleanup_run_id = run_id.clone();

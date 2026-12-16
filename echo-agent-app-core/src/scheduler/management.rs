@@ -2,37 +2,33 @@
 //! admits/retries occurrences, parses callback result strings, or creates runs.
 
 use echo_agent::scheduler::{
-    SchedulerCommitOutcome, SchedulerEditError, SchedulerHistoryReadError, SchedulerManualCause,
-    SchedulerManualError, SchedulerManualReceipt, SchedulerOccurrenceRef,
-};
-use echo_agent::state::journal::{
-    ApplyBatchReceipt, ApplyReceipt, CheckpointApplyStatus, JournalBatchCommitStatus,
+    SchedulerCommitOutcome, SchedulerEditError, SchedulerHistoryPage, SchedulerHistoryReadError,
+    SchedulerManualCause, SchedulerManualError, SchedulerManualReceipt, SchedulerOccurrenceRef,
+    SchedulerSettlementRecord,
 };
 use serde_json::{Value, json};
 
-fn commit_name(commit: JournalBatchCommitStatus) -> &'static str {
+fn commit_name(commit: SchedulerCommitOutcome) -> &'static str {
     match commit {
-        JournalBatchCommitStatus::Committed => "committed",
-        JournalBatchCommitStatus::AlreadyCommitted => "already_committed",
+        SchedulerCommitOutcome::NotCommitted => "not_committed",
+        SchedulerCommitOutcome::Committed => "committed",
+        SchedulerCommitOutcome::Unknown => "unknown",
     }
 }
-fn checkpoint_view(checkpoint: &CheckpointApplyStatus) -> Value {
-    match checkpoint {
-        CheckpointApplyStatus::NotDue => json!({"status":"not_due"}),
-        CheckpointApplyStatus::Saved => json!({"status":"saved"}),
-        CheckpointApplyStatus::Degraded { error } => json!({"status":"degraded", "error":error}),
-    }
-}
-pub fn apply_receipt_view(receipt: &ApplyReceipt) -> Value {
-    json!({"batch_id":receipt.batch_id,"sequence":receipt.sequence.to_string(),
-        "journal":receipt.journal,"commit":commit_name(receipt.commit),
-        "checkpoint":checkpoint_view(&receipt.checkpoint)})
-}
-fn batch_receipt_view(receipt: &ApplyBatchReceipt) -> Value {
-    json!({"batch_id":receipt.batch_id,"first_sequence":receipt.first_sequence.to_string(),
-        "last_sequence":receipt.last_sequence.to_string(),"record_count":receipt.record_count.to_string(),
-        "journal":receipt.journal,"commit":commit_name(receipt.commit),
-        "checkpoint":checkpoint_view(&receipt.checkpoint)})
+
+/// One terminal scheduler settlement, as the business table now holds it.
+///
+/// This replaces the journal `ApplyReceipt` projection: there is no batch or
+/// checkpoint to report, only the occurrence identity, the exact attempt and the
+/// store identity that retained the terminal status.
+fn settlement_view(settlement: &SchedulerSettlementRecord) -> Value {
+    json!({
+        "occurrence_id": settlement.occurrence_id,
+        "attempt_id": settlement.attempt_id,
+        "attempt": settlement.attempt,
+        "status": settlement.status.as_str(),
+        "store_identity": settlement.store_identity,
+    })
 }
 
 pub fn edit_error_view(error: SchedulerEditError) -> Value {
@@ -57,7 +53,7 @@ pub fn manual_receipt_view(result: Result<SchedulerManualReceipt, SchedulerManua
         Ok(receipt) => json!({"success":true,"cause":Value::Null,"outcome_unknown":false,
             "occurrence":receipt.occurrence,"attempt_id":receipt.attempt_id,"attempt":receipt.attempt,
             "result":receipt.result,"error":Value::Null,
-            "terminal_receipt":apply_receipt_view(&receipt.terminal_receipt)}),
+            "terminal_receipt":settlement_view(&receipt.terminal_receipt)}),
         Err(error) => {
             let cause = match error.cause.as_ref() {
                 SchedulerManualCause::NotFound => "not_found",
@@ -67,35 +63,29 @@ pub fn manual_receipt_view(result: Result<SchedulerManualReceipt, SchedulerManua
                 SchedulerManualCause::Callback(_) => "callback_failed",
                 SchedulerManualCause::PhysicalSettlement(_) => "physical_settlement_unknown",
                 SchedulerManualCause::Projection(_) => "projection_failed",
-                SchedulerManualCause::Journal(_) => "journal_failed",
+                SchedulerManualCause::Store(_) => "store_failed",
                 SchedulerManualCause::Internal(_) => "internal",
                 _ => "unknown_failure",
             };
-            let journal = match error.cause.as_ref() {
-                SchedulerManualCause::Journal(failure) => {
-                    let outcome = match failure.outcome {
-                        SchedulerCommitOutcome::NotCommitted => "not_committed",
-                        SchedulerCommitOutcome::Committed => "committed",
-                        SchedulerCommitOutcome::Unknown => "unknown",
-                    };
-                    json!({"outcome":outcome,"batch_id":failure.batch_id,
-                        "retry_safe":failure.retry_safe,"requires_reopen":failure.requires_reopen,
-                        "receipt":failure.receipt.as_deref().map(apply_receipt_view),
-                        "batch_receipt":failure.batch_receipt.as_deref().map(batch_receipt_view)})
-                }
+            let store = match error.cause.as_ref() {
+                SchedulerManualCause::Store(failure) => json!({
+                    "outcome":commit_name(failure.outcome),
+                    "retry_safe":failure.retry_safe,
+                    "error":failure.cause.to_string(),
+                }),
                 _ => Value::Null,
             };
             let unknown = matches!(
                 error.cause.as_ref(),
                 SchedulerManualCause::PhysicalSettlement(_) | SchedulerManualCause::Authority(_)
-            ) || matches!(error.cause.as_ref(), SchedulerManualCause::Journal(failure) if failure.outcome == SchedulerCommitOutcome::Unknown);
+            ) || matches!(error.cause.as_ref(), SchedulerManualCause::Store(failure) if failure.outcome == SchedulerCommitOutcome::Unknown);
             json!({"success":false,"cause":cause,"outcome_unknown":unknown,
                 "occurrence":error.occurrence,"attempt_id":error.attempt_id,"attempt":error.attempt,
                 "result":error.callback_result,"error":error.to_string(),
                 "callback_error":error.callback_error.as_ref().map(ToString::to_string),
                 "projection_error":error.projection_error.as_ref().map(ToString::to_string),
-                "terminal_receipt":error.terminal_receipt.as_deref().map(apply_receipt_view),
-                "journal_failure":journal})
+                "terminal_receipt":error.terminal_receipt.as_deref().map(settlement_view),
+                "store_failure":store})
         }
     }
 }
@@ -105,17 +95,14 @@ pub fn history_error_view(error: SchedulerHistoryReadError) -> Value {
         SchedulerHistoryReadError::InvalidLimit { limit } => {
             json!({"success":false,"cause":"invalid_limit","limit":limit})
         }
-        SchedulerHistoryReadError::GenerationMismatch { current } => {
-            json!({"success":false,"cause":"generation_mismatch","current_journal_identity":current})
-        }
-        SchedulerHistoryReadError::RetainedFloorChanged { retained_floor } => {
-            json!({"success":false,"cause":"retained_floor_changed","retained_floor":retained_floor.to_string()})
+        SchedulerHistoryReadError::StoreMismatch { current } => {
+            json!({"success":false,"cause":"store_mismatch","current_store_identity":current})
         }
         SchedulerHistoryReadError::InvalidCursor => {
             json!({"success":false,"cause":"invalid_cursor"})
         }
-        SchedulerHistoryReadError::Journal(error) => {
-            json!({"success":false,"cause":"journal_unavailable","error":error.to_string()})
+        SchedulerHistoryReadError::Store(error) => {
+            json!({"success":false,"cause":"store_unavailable","error":error.to_string()})
         }
     }
 }
@@ -142,10 +129,10 @@ pub fn occurrence_run_view(
     }
 }
 
-/// Cursor bytes preserve the original u64 authority across JavaScript's number
-/// boundary. No cursor store or reinterpretation of journal facts is introduced.
+/// Cursor bytes preserve the store's u64 ordering value across JavaScript's
+/// number boundary. No cursor store or reinterpretation of rows is introduced.
 pub fn history_page_view(
-    page: echo_agent::scheduler::SchedulerHistoryPage,
+    page: SchedulerHistoryPage,
     runs: std::collections::BTreeMap<String, Value>,
 ) -> Value {
     let cursor = page
@@ -155,7 +142,7 @@ pub fn history_page_view(
         .transpose();
     match cursor {
         Ok(next_cursor) => json!({"success":true,"runs":runs,"page":{
-            "journal_identity":page.journal_identity,"retained_floor":page.retained_floor.to_string(),
+            "store_identity":page.store_identity,"retained_floor":page.retained_floor.to_string(),
             "snapshot_end_sequence":page.snapshot_end_sequence.to_string(),
             "events":page.events.into_iter().map(|record| json!({"batch_id":record.batch_id,
                 "sequence":record.sequence.to_string(),"event":record.event})).collect::<Vec<_>>(),
@@ -169,9 +156,10 @@ pub fn history_page_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use echo_agent::scheduler::SchedulerStoreFailure;
+
     #[test]
     fn manual_projection_keeps_unknown_commit_and_opaque_callback_result() -> anyhow::Result<()> {
-        use echo_agent::scheduler::SchedulerJournalFailure;
         for outcome in [
             SchedulerCommitOutcome::NotCommitted,
             SchedulerCommitOutcome::Committed,
@@ -185,28 +173,28 @@ mod tests {
                 callback_error: None,
                 projection_error: None,
                 terminal_receipt: None,
-                cause: Box::new(SchedulerManualCause::Journal(SchedulerJournalFailure {
+                cause: Box::new(SchedulerManualCause::Store(SchedulerStoreFailure {
                     outcome,
-                    batch_id: Some("original-batch".into()),
-                    receipt: None,
-                    batch_receipt: None,
                     retry_safe: false,
-                    requires_reopen: Some(true),
-                    cause: Box::new(std::io::Error::other("original journal failure")),
+                    cause: Box::new(std::io::Error::other("original store failure")),
                 })),
             }));
             assert_eq!(view.get("success").and_then(Value::as_bool), Some(false));
+            assert_eq!(
+                view.get("cause").and_then(Value::as_str),
+                Some("store_failed")
+            );
             assert_eq!(
                 view.get("outcome_unknown").and_then(Value::as_bool),
                 Some(outcome == SchedulerCommitOutcome::Unknown)
             );
             assert_eq!(
-                view.pointer("/journal_failure/requires_reopen")
-                    .and_then(Value::as_bool),
-                Some(true)
+                view.pointer("/store_failure/outcome")
+                    .and_then(Value::as_str),
+                Some(commit_name(outcome))
             );
             assert_eq!(
-                view.pointer("/journal_failure/retry_safe")
+                view.pointer("/store_failure/retry_safe")
                     .and_then(Value::as_bool),
                 Some(false)
             );
@@ -220,19 +208,39 @@ mod tests {
     }
 
     #[test]
+    fn settlement_view_keeps_store_identity_attempt_and_status() -> anyhow::Result<()> {
+        let view = settlement_view(&SchedulerSettlementRecord {
+            occurrence_id: "cron-scheduled:abc".into(),
+            attempt_id: "attempt-7".into(),
+            attempt: 7,
+            status: echo_agent::scheduler::ScheduleOccurrenceStatus::Settled,
+            store_identity: "schedule-store:user".into(),
+        });
+        assert_eq!(
+            view.get("occurrence_id").and_then(Value::as_str),
+            Some("cron-scheduled:abc")
+        );
+        assert_eq!(view.get("status").and_then(Value::as_str), Some("settled"));
+        assert_eq!(
+            view.get("store_identity").and_then(Value::as_str),
+            Some("schedule-store:user")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn history_cursor_retains_u64_identity_without_javascript_rounding() -> anyhow::Result<()> {
-        use echo_agent::scheduler::{SchedulerHistoryCursor, SchedulerHistoryPage};
-        let journal = echo_agent::state::journal::JournalIdentity::new();
+        use echo_agent::scheduler::SchedulerHistoryCursor;
         let cursor = SchedulerHistoryCursor {
-            journal_identity: journal.clone(),
-            retained_floor: 1,
+            store_identity: "schedule-store:user".into(),
+            retained_floor: 0,
             snapshot_end_sequence: u64::MAX,
             after_sequence: u64::MAX.saturating_sub(1),
         };
         let value = history_page_view(
             SchedulerHistoryPage {
-                journal_identity: journal,
-                retained_floor: 1,
+                store_identity: "schedule-store:user".into(),
+                retained_floor: 0,
                 snapshot_end_sequence: u64::MAX,
                 events: Vec::new(),
                 next_cursor: Some(cursor.clone()),

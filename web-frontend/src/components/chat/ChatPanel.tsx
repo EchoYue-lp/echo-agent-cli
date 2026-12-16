@@ -1,3 +1,4 @@
+import { prepareHistoryResend } from '../../lib/prepareHistoryResend';
 import {
   agentInputMessages,
   withAgentInputs,
@@ -8,6 +9,7 @@ import {
   useRef,
   useEffect,
   useCallback,
+  useMemo,
   useState,
   useImperativeHandle,
   type RefObject,
@@ -26,10 +28,35 @@ import { useTauriChat, type ChatSendSubmission } from '../../hooks/useTauriChat'
 import { productDataScope, sameProductDataScope } from '../../lib/productDataScope';
 import { configuredModelPresentation, modelLabel } from '../../lib/modelPresentation';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
-import { useConversationStore } from '../../stores/conversationStore';
+import {
+  captureConversationView,
+  conversationCanSubmit,
+  ensureConversationReady,
+  useConversationStore,
+} from '../../stores/conversationStore';
 import type { SideConversationSource } from '../../stores/conversationStore';
 import { useToastStore } from '../../stores/toastStore';
-import { useSubagentRunStore } from '../../stores/subagentRunStore';
+import {
+  ingestSubagentExecEvent,
+  readInputForScope,
+  subagentRunStoreKey,
+  useSubagentRunStore,
+} from '../../stores/subagentRunStore';
+import {
+  conversationTaskProgress,
+  runningSubagentsForRun,
+  scopeSubagentRuns,
+  summarizeSubagents,
+  type RuntimePresentationScope,
+} from '../../lib/conversationRuntimePresentation';
+import {
+  PAUSE_REASON_LABEL,
+  goalPauseAvailability,
+  goalResumeAvailability,
+  taskRunFollowupNotice,
+} from '../../lib/taskRunPresentation';
+import { ConversationRuntimeHeader } from './ConversationRuntimeHeader';
+import { TaskProgressStrip } from './TaskProgressStrip';
 import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { FailureToast } from './FailureToast';
 import {
@@ -41,24 +68,26 @@ import {
   FileCode,
   FileJson,
   FlaskConical,
-  Globe2,
   GripVertical,
   MoreHorizontal,
   PanelRightOpen,
-  Workflow,
   X,
 } from 'lucide-react';
-import { taskRuntimeApi, type ProductDataScope } from '../../api/endpoints';
+import { conversationApi, taskRuntimeApi, type ProductDataScope } from '../../api/endpoints';
 import type { Attachment, ChatMessage } from '../../types/api';
 import type { QueuedChatInput } from '../../hooks/useTauriChat';
 import { useContextPaneStore } from '../../stores/contextPaneStore';
 import { useWorkspaceViewStore } from '../../stores/workspaceViewStore';
 import { useUiStore } from '../../stores/uiStore';
-import { useToolExecutionStore } from '../../stores/toolExecutionStore';
-import { dispatchGuiSlashCommand, parseGuiSlashCommand } from '../../lib/slashCommands';
+import {
+  dispatchGuiSlashCommand,
+  parseGuiSlashCommand,
+  retiredGuiSlashCommandMessage,
+} from '../../lib/slashCommands';
 import { AgentPane } from './AgentPane';
 import { workspaceLocationLabel } from '../../lib/workspacePresentation';
 import { CHAT_GUTTER } from '../../lib/layoutMetrics';
+import { isSubagentSession } from '../../lib/conversationIdentity';
 import type { ConfiguredModel, ModelProviderView, TaskRun } from '../../generated';
 
 // Tauri IPC is the only live transport. The WebSocket transport
@@ -75,6 +104,10 @@ type GoalCommandSource = Omit<SideConversationSource, 'conversationId'> & {
   requestId: string;
   text: string;
 };
+
+function taskRunIsTerminal(status: TaskRun['status']): boolean {
+  return ['completed', 'cancelled', 'failed', 'interrupted'].includes(status);
+}
 
 function ownsCommandContext(source: GoalCommandSource | SideConversationSource) {
   const workspace = useWorkspaceStore.getState();
@@ -96,7 +129,10 @@ function ownsCommandSource(source: GoalCommandSource | SideConversationSource) {
 export function ChatPanel() {
   const messages = useChatStore((s) => s.messages);
   const pendingHitlRequests = useChatStore((s) => s.pendingHitlRequests);
+  const currentGuiHitl = useChatStore((s) => s.currentGuiHitl);
   const pendingHitlRequest = pendingHitlRequests.at(0) ?? null;
+  const focusedHitlIdentity = useChatStore((s) => s.focusedHitlIdentity);
+  const hitlFocusVersion = useChatStore((s) => s.hitlFocusVersion);
   const isStreaming = useChatStore((s) => s.isStreaming);
   const hasActivity = useChatStore((s) => s.activity !== null);
   const isCancelled = useChatStore((s) => s.isCancelled);
@@ -104,13 +140,25 @@ export function ChatPanel() {
   const currentWorkspace = useWorkspaceStore((s) => s.current);
   const contextTarget = useContextPaneStore((state) => state.target);
   const openTasks = useContextPaneStore((state) => state.openTasks);
-  const openBrowser = useContextPaneStore((state) => state.openBrowser);
   const openFiles = useContextPaneStore((state) => state.openFiles);
   const openWorkspaceView = useWorkspaceViewStore((state) => state.open);
   const todoCount = useTaskRuntimeStore((state) => state.todos.length);
   const activeTaskRun = useTaskRuntimeStore((state) => state.activeRun);
   const taskScope = useTaskRuntimeStore((state) => state.taskScope);
   const activeConversationId = useConversationStore((state) => state.activeId);
+  const childHistoryOpen = activeConversationId !== null && isSubagentSession(activeConversationId);
+  const [childHistoryNavigation, setChildHistoryNavigation] = useState<{
+    scope: ProductDataScope;
+    parentId: string;
+    childId: string;
+  }>();
+  const subagentHistorySnapshot = useConversationStore((state) =>
+    state.history.dialogueOnly ? state.history.snapshotId : null
+  );
+  const historyViewGeneration = useConversationStore((state) => state.history.viewGeneration);
+  const historyLoading = useConversationStore((state) => state.isLoading);
+  const loadingConversationId = useConversationStore((state) => state.loadingId);
+  const failedHistoryId = useConversationStore((state) => state.failedHistoryId);
   const conversationEpoch = useConversationStore((state) => state.newConversationEpoch);
   const conversations = useConversationStore((state) => state.conversations);
   const sideConversations = useConversationStore((state) => state.sideConversations);
@@ -131,6 +179,157 @@ export function ChatPanel() {
     (item) => item.conversation_id === activeConversationId
   );
   const activeSideConversationId = activeSide?.conversation_id;
+  const workspaceSwitching = useWorkspaceStore((state) => state.isLoading);
+  const subagentRuns = useSubagentRunStore((state) => state.runs);
+  const subagentReadBinding = useSubagentRunStore((state) => state.readBinding);
+  const openSubagent = useContextPaneStore((state) => state.openSubagent);
+  const openSubagentHistory = (runId: string, executionId: string) => {
+    const run = subagentRuns[subagentRunStoreKey(runId, executionId)];
+    const childId = run?.childConversationId;
+    const scope = productDataScope(useWorkspaceStore.getState().current);
+    if (
+      !run ||
+      run.childTargetConflict ||
+      !childId ||
+      !isSubagentSession(childId) ||
+      !activeConversationId ||
+      run.conversationId !== activeConversationId ||
+      run.workspaceId !== scope.workspaceId ||
+      (run.controlScope && !sameProductDataScope(run.controlScope, scope))
+    ) {
+      openSubagent(runId, executionId);
+      return;
+    }
+    const epoch = useUiStore.getState().beginNavigation();
+    setChildHistoryNavigation({ scope, parentId: activeConversationId, childId });
+    void useConversationStore
+      .getState()
+      .loadConversation(childId, () => useUiStore.getState().navigationEpoch === epoch, false);
+  };
+  const parentHistoryId =
+    childHistoryNavigation?.childId === activeConversationId &&
+    sameProductDataScope(childHistoryNavigation.scope, productDataScope(currentWorkspace))
+      ? childHistoryNavigation.parentId
+      : undefined;
+  const taskTodos = useTaskRuntimeStore((state) => state.todos);
+  const hasMoreWorkTodos = useTaskRuntimeStore((state) => state.nextTodoAfterId !== null);
+  // 顶部摘要只认当前会话范围；右栏查看历史 run 不改变这里。
+  const runtimeScope: RuntimePresentationScope = useMemo(() => {
+    const scope = productDataScope(currentWorkspace);
+    return {
+      workspaceId: scope.workspaceId,
+      workspaceGeneration: scope.workspaceGeneration,
+      conversationId: activeConversationId,
+    };
+  }, [currentWorkspace, activeConversationId]);
+  const scopedSubagentRuns = useMemo(
+    () => scopeSubagentRuns(Object.values(subagentRuns), runtimeScope),
+    [subagentRuns, runtimeScope]
+  );
+  // 底部任务条只认当前会话自己的 run；右栏历史 run 与它无关。
+  const taskStripRun =
+    activeTaskRun &&
+    taskScope &&
+    sameProductDataScope(taskScope, productDataScope(currentWorkspace)) &&
+    activeTaskRun.conversation_id === activeConversationId
+      ? activeTaskRun
+      : null;
+  const taskStripProgress = useMemo(
+    () => conversationTaskProgress(taskStripRun, taskTodos, hasMoreWorkTodos),
+    [taskStripRun, taskTodos, hasMoreWorkTodos]
+  );
+  const taskStripTodos = useMemo(
+    () =>
+      taskStripRun
+        ? taskTodos.filter((todo) => todo.owner.owner_run_id === taskStripRun.run_id)
+        : [],
+    [taskStripRun, taskTodos]
+  );
+  const [subagentHistory, setSubagentHistory] = useState<{
+    key: string;
+    state: 'loading' | 'failed' | 'loaded';
+    cursor: string | null;
+    incomplete: boolean;
+  }>();
+  const subagentRequest = useRef<{ key: string } | null>(null);
+  const subagentHistoryKey = JSON.stringify([
+    runtimeScope,
+    subagentHistorySnapshot,
+    historyViewGeneration,
+  ]);
+  const historyMenu = subagentHistory?.key === subagentHistoryKey ? subagentHistory : undefined;
+  const loadSubagentHistory = async () => {
+    const id = runtimeScope.conversationId;
+    const snapshot = subagentHistorySnapshot;
+    if (!id || !snapshot || subagentRequest.current?.key === subagentHistoryKey) return;
+    if (historyMenu?.state === 'loaded' && !historyMenu.cursor) return;
+    const cursor = historyMenu?.cursor ?? null;
+    const incomplete = historyMenu?.incomplete ?? false;
+    const owns = captureConversationView();
+    const request = { key: subagentHistoryKey };
+    subagentRequest.current = request;
+    setSubagentHistory({ key: request.key, state: 'loading', cursor, incomplete });
+    try {
+      const page = await conversationApi.subagentHistory(runtimeScope, id, snapshot, cursor);
+      if (!owns() || useConversationStore.getState().history.snapshotId !== snapshot) return;
+      if (
+        page.workspace_id !== runtimeScope.workspaceId ||
+        page.workspace_generation !== runtimeScope.workspaceGeneration ||
+        page.conversation_id !== id ||
+        page.snapshot_id !== snapshot ||
+        (page.next_cursor !== null && (!page.next_cursor || page.next_cursor === cursor)) ||
+        page.records.some(
+          (record) =>
+            record.scope.workspace_id !== runtimeScope.workspaceId ||
+            record.scope.conversation_id !== id ||
+            record.payload.kind !== 'subagent' ||
+            record.payload.data.event.workspace_id !== runtimeScope.workspaceId ||
+            record.payload.data.event.conversation_id !== id
+        )
+      )
+        throw new Error('子智能体记录不属于当前历史');
+      for (const record of page.records) {
+        if (record.payload.kind === 'subagent') {
+          ingestSubagentExecEvent(record.payload.data.event, {
+            event_id: record.event_id,
+            stream_id: record.cursor.stream_id,
+            sequence: record.cursor.sequence,
+            timestamp: record.timestamp,
+            preview_only: record.preview_only,
+          });
+        }
+      }
+      setSubagentHistory({
+        key: request.key,
+        state: 'loaded',
+        cursor: page.next_cursor,
+        incomplete: incomplete || page.incomplete,
+      });
+    } catch {
+      if (owns()) setSubagentHistory({ key: request.key, state: 'failed', cursor, incomplete });
+    } finally {
+      if (subagentRequest.current === request) subagentRequest.current = null;
+    }
+  };
+  const subagentSummary = useMemo(
+    () =>
+      summarizeSubagents(
+        Object.values(subagentRuns),
+        runtimeScope,
+        subagentHistorySnapshot
+          ? {
+              status:
+                historyMenu?.state !== 'loaded'
+                  ? 'loading'
+                  : historyMenu.incomplete || historyMenu.cursor
+                    ? 'incomplete'
+                    : 'complete',
+              reasons: historyMenu?.incomplete ? ['部分子智能体记录不可用'] : [],
+            }
+          : readInputForScope(subagentReadBinding, runtimeScope)
+      ),
+    [subagentRuns, runtimeScope, subagentReadBinding, subagentHistorySnapshot, historyMenu]
+  );
 
   // ── 按需卡片状态 ──
   const [failureToastDismissed, setFailureToastDismissed] = useState(false);
@@ -229,6 +428,9 @@ export function ChatPanel() {
   const {
     sendMessage,
     sendApproval,
+    loadCurrentGuiHitlRequest,
+    refreshCurrentGuiHitlRequests,
+    loadMoreCurrentGuiHitlRequests,
     sendInput,
     sendSelection,
     cancel,
@@ -251,42 +453,62 @@ export function ChatPanel() {
     useContextPaneStore.getState().reset();
   }, [cancel, clearQueuedMessages]);
 
+  const resendInFlight = useRef(false);
   const branchAndResend = async (messageId: string, newContent?: string) => {
-    clearQueuedMessages();
-    await cancel();
-    const chatStore = useChatStore.getState();
-    const messageIndex = chatStore.messages.findIndex((message) => message.id === messageId);
-    if (messageIndex < 0) return;
-    const userMessageIndex = newContent
-      ? messageIndex
-      : chatStore.messages
-          .slice(0, messageIndex)
-          .findLastIndex((message) => message.role === 'user' && !message.internalAgent);
-    if (userMessageIndex < 0 || chatStore.messages[userMessageIndex]?.role !== 'user') return;
-    const userTurnIndex = chatStore.messages
-      .slice(0, userMessageIndex)
-      .filter((message) => message.role === 'user' && !message.internalAgent).length;
-    const userMessage = chatStore.messages[userMessageIndex];
-    if (!userMessage) return;
-    const content = newContent ?? userMessage.content;
-    const attachments = userMessage.attachments;
-    const hasUnavailableAttachment = attachments?.some(
-      (attachment) => !attachment.url.includes(';base64,')
-    );
-    if (hasUnavailableAttachment) {
-      useToastStore.getState().addToast('error', '该历史消息的附件已转为文件引用，无法自动重建');
+    if (resendInFlight.current) return;
+    const conversation = useConversationStore.getState();
+    const scope = productDataScope(useWorkspaceStore.getState().current);
+    const ownsView = captureConversationView();
+    const originalMessages = useChatStore.getState().messages;
+    const selectedIndex = originalMessages.findIndex((message) => message.id === messageId);
+    const userIndex =
+      newContent !== undefined
+        ? selectedIndex
+        : originalMessages
+            .slice(0, selectedIndex)
+            .findLastIndex((message) => message.role === 'user' && !message.internalAgent);
+    const original = originalMessages[userIndex];
+    if (
+      selectedIndex < 0 ||
+      !original ||
+      original.role !== 'user' ||
+      original.internalAgent ||
+      !conversation.activeId ||
+      conversation.isLoading ||
+      conversation.workspaceId !== scope.workspaceId ||
+      useWorkspaceStore.getState().isLoading
+    )
       return;
-    }
+    const ownsSource = (expected = original) => {
+      const current = useChatStore
+        .getState()
+        .messages.find((message) => message.id === original.id);
+      return (
+        ownsView() &&
+        !useWorkspaceStore.getState().isLoading &&
+        sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current)) &&
+        current?.role === 'user' &&
+        !current.internalAgent &&
+        current.content === expected.content &&
+        current.timestamp === original.timestamp &&
+        current.historyMessageId === original.historyMessageId &&
+        current.historySnapshotId === original.historySnapshotId &&
+        current.historyWorkspaceGeneration === original.historyWorkspaceGeneration
+      );
+    };
+    resendInFlight.current = true;
     try {
-      const branch = await useConversationStore.getState().branchCurrent(userTurnIndex);
-      const prefix = chatStore.messages.slice(0, userMessageIndex).map((message, index) => ({
-        ...message,
-        id: `loaded-${branch.id}-${index}`,
-      }));
-      chatStore.replaceMessages(prefix);
-      useToolExecutionStore.getState().clear();
-      useTaskRuntimeStore.getState().reset();
-      useSubagentRunStore.getState().clear();
+      clearQueuedMessages();
+      await cancel();
+      if (!ownsSource()) return;
+      const prepared = await prepareHistoryResend(original.id);
+      if (!ownsSource(prepared)) return;
+      const content = newContent ?? prepared.content;
+      const attachments = prepared.attachments;
+      const branch = await useConversationStore.getState().branchCurrent(original.id);
+      // The branch remains created even if navigation overtook its final await.
+      // Never redirect this original resend into a newly selected Ready view.
+      if (!branch.canSend()) return;
       const resendAttachments = attachments?.flatMap((attachment) => {
         const marker = ';base64,';
         const markerIndex = attachment.url.indexOf(marker);
@@ -304,7 +526,11 @@ export function ChatPanel() {
       await sendMessage(newContent ? content : branch.targetContent, resendAttachments);
     } catch (error) {
       console.error('Failed to branch conversation:', error);
-      useToastStore.getState().addToast('error', '创建会话分支失败，请重试');
+      useToastStore
+        .getState()
+        .addToast('error', error instanceof Error ? error.message : '创建会话分支失败，请重试');
+    } finally {
+      resendInFlight.current = false;
     }
   };
 
@@ -328,14 +554,23 @@ export function ChatPanel() {
       !conversation.activeId
     )
       return;
-    const userTurnIndex = completedReplyForks(useChatStore.getState().messages).get(messageId);
-    if (userTurnIndex == null) return;
+    const userMessageId = completedReplyForks(useChatStore.getState().messages).get(messageId);
+    if (userMessageId == null) return;
+    let anchor;
+    try {
+      anchor = conversation.operationAnchor(userMessageId);
+    } catch (error) {
+      useToastStore
+        .getState()
+        .addToast('error', error instanceof Error ? error.message : '历史锚点不可用');
+      return;
+    }
     setForkSource({
       scope: productDataScope(workspace.current),
       conversationId: conversation.activeId,
       conversationEpoch: conversation.newConversationEpoch,
       navigationEpoch: useUiStore.getState().navigationEpoch,
-      userTurnIndex,
+      anchor,
       requestId: crypto.randomUUID(),
     });
   };
@@ -358,7 +593,7 @@ export function ChatPanel() {
     }
   }, [messages, agentInputs, pendingHitlRequest, isStreaming]);
 
-  const openPrimaryWorkbench = (view: 'analysis' | 'research' | 'workflow' | 'extract') => {
+  const openPrimaryWorkbench = (view: 'analysis' | 'research' | 'extract') => {
     useUiStore.getState().beginNavigation();
     useContextPaneStore.getState().reset();
     openWorkspaceView(view);
@@ -371,6 +606,8 @@ export function ChatPanel() {
   ) => {
     const workspace = productDataScope(useWorkspaceStore.getState().current);
     const conversation = useConversationStore.getState();
+    if (useWorkspaceStore.getState().isLoading || !conversationCanSubmit(conversation, workspace))
+      return false;
     const sourceConversationId = conversation.activeId;
     const sourceEpoch = conversation.newConversationEpoch;
     const targetIsCurrent = () =>
@@ -386,6 +623,10 @@ export function ChatPanel() {
     )
       return false;
 
+    if (!(await ensureConversationReady(workspace)) || !targetIsCurrent()) return false;
+
+    const retired = retiredGuiSlashCommandMessage(text);
+    if (retired) throw new Error(retired);
     const parsed = parseGuiSlashCommand(text);
     if (
       attachments?.length &&
@@ -428,7 +669,7 @@ export function ChatPanel() {
             const recorded = await recordedCommandGoal(source);
             const state = useTaskRuntimeStore.getState();
             const current = state.activeRun;
-            if (recorded && !['completed', 'cancelled', 'failed'].includes(recorded.status)) {
+            if (recorded && !taskRunIsTerminal(recorded.status)) {
               if (
                 !current ||
                 !state.taskScope ||
@@ -448,7 +689,7 @@ export function ChatPanel() {
             } else if (argument) {
               await requireCommandModel(source);
               const latest = await recordedCommandGoal(source);
-              if (latest && !['completed', 'cancelled', 'failed'].includes(latest.status))
+              if (latest && !taskRunIsTerminal(latest.status))
                 throw new Error('当前会话已有活动目标，请重新提交命令修改；草稿已保留');
               const accepted = await sendMessage(
                 argument,
@@ -501,9 +742,7 @@ export function ChatPanel() {
           tasks: openTasks,
           analysis: () => openPrimaryWorkbench('analysis'),
           research: () => openPrimaryWorkbench('research'),
-          browser: openBrowser,
           files: openFiles,
-          workflows: () => openPrimaryWorkbench('workflow'),
           extract: () => openPrimaryWorkbench('extract'),
         });
         const commandEpoch = useUiStore.getState().navigationEpoch;
@@ -568,7 +807,7 @@ export function ChatPanel() {
               <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
                 {activeSide
                   ? activeSide.title
-                  : activeConversation?.title || currentWorkspace?.name || 'Eclip'}
+                  : activeConversation?.title || currentWorkspace?.name || 'Echo'}
               </div>
               <div className="truncate text-[10px] text-[var(--text-tertiary)]">
                 {activeSide
@@ -580,6 +819,37 @@ export function ChatPanel() {
                     : '新建任务，或选择一个工作空间'}
               </div>
             </div>
+            {childHistoryOpen && parentHistoryId && (
+              <button
+                type="button"
+                className="text-xs text-[var(--accent)]"
+                onClick={() => {
+                  useUiStore.getState().beginNavigation();
+                  void useConversationStore.getState().loadConversation(parentHistoryId);
+                }}
+              >
+                返回主会话
+              </button>
+            )}
+            {!activeSide && !childHistoryOpen && (
+              <ConversationRuntimeHeader
+                key={subagentHistoryKey}
+                workspace={currentWorkspace}
+                switching={workspaceSwitching}
+                summary={subagentSummary}
+                runs={scopedSubagentRuns}
+                onOpenSubagent={openSubagentHistory}
+                history={
+                  subagentHistorySnapshot
+                    ? {
+                        state: historyMenu?.state ?? 'idle',
+                        hasMore: Boolean(historyMenu?.cursor),
+                        load: () => void loadSubagentHistory(),
+                      }
+                    : undefined
+                }
+              />
+            )}
             <div className="ml-auto flex items-center gap-2 text-xs text-[var(--text-tertiary)]">
               {activeSide && (
                 <label
@@ -625,9 +895,7 @@ export function ChatPanel() {
                     }}
                     openAnalysis={() => openPrimaryWorkbench('analysis')}
                     openResearch={() => openPrimaryWorkbench('research')}
-                    openBrowser={openBrowser}
                     openFiles={openFiles}
-                    openWorkflow={() => openPrimaryWorkbench('workflow')}
                     openExtract={() => openPrimaryWorkbench('extract')}
                   />
                 )}
@@ -654,6 +922,12 @@ export function ChatPanel() {
             <div className={`w-full ${CHAT_GUTTER}`}>
               <HitlDialog
                 requests={pendingHitlRequests}
+                current={currentGuiHitl}
+                onLoadRequest={loadCurrentGuiHitlRequest}
+                onRefreshRequests={refreshCurrentGuiHitlRequests}
+                onMoreRequests={loadMoreCurrentGuiHitlRequests}
+                focus={focusedHitlIdentity}
+                focusVersion={hitlFocusVersion}
                 conversationLabel={pendingConversationLabel}
                 onApproval={(request, approved, reason, scope) =>
                   sendApproval(request.identity, approved, reason, scope)
@@ -683,8 +957,19 @@ export function ChatPanel() {
                 onSteer={steerQueuedMessage}
               />
             )}
+            {taskStripProgress.state !== 'hidden' && taskStripRun && (
+              <div className={`w-full ${CHAT_GUTTER}`}>
+                <TaskProgressStrip
+                  progress={taskStripProgress}
+                  todos={taskStripTodos}
+                  onMore={() => void useTaskRuntimeStore.getState().loadMoreWorkTodos()}
+                />
+              </div>
+            )}
             {activeTaskRun &&
-              !['completed', 'cancelled'].includes(activeTaskRun.status) &&
+              (activeTaskRun.status === 'failed' ||
+                !taskRunIsTerminal(activeTaskRun.status) ||
+                activeTaskRun.status === 'interrupted') &&
               activeTaskRun.conversation_id === activeConversationId &&
               taskScope?.workspaceId === activeTaskRun.workspace_id &&
               sameProductDataScope(taskScope, productDataScope(currentWorkspace)) && (
@@ -702,16 +987,44 @@ export function ChatPanel() {
                   controlsRef={goalControls}
                 />
               )}
-            <ChatInput
-              onSend={handleSend}
-              isStreaming={isStreaming}
-              onCancel={cancel}
-              queuedCount={queuedInputs.length}
-              home={timelineMessages.length === 0}
-            />
+            {!childHistoryOpen && (
+              <ChatInput
+                onSend={handleSend}
+                isStreaming={isStreaming}
+                onCancel={cancel}
+                queuedCount={queuedInputs.length}
+                home={timelineMessages.length === 0}
+              />
+            )}
           </div>
         }
       >
+        {historyLoading && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`w-full py-2 text-xs text-[var(--text-tertiary)] ${CHAT_GUTTER}`}
+          >
+            {loadingConversationId === activeConversationId
+              ? '历史正文已载入，正在恢复会话上下文…'
+              : '正在读取所选历史对话…'}
+          </div>
+        )}
+        {failedHistoryId && (
+          <div
+            role="status"
+            className={`w-full py-2 text-xs text-[var(--text-tertiary)] ${CHAT_GUTTER}`}
+          >
+            所选会话正文读取失败。
+            <button
+              type="button"
+              className="ml-2 text-[var(--accent)] underline"
+              onClick={() => void useConversationStore.getState().loadConversation(failedHistoryId)}
+            >
+              重试读取
+            </button>
+          </div>
+        )}
         {agentInputReadError && (
           <div
             role="status"
@@ -735,9 +1048,9 @@ export function ChatPanel() {
                   productDataScope(currentWorkspace),
                   activeConversationId,
                 ])}
-                onRegenerate={handleRegenerate}
-                onEditAndResend={handleEditAndResend}
-                onFork={activeConversationId ? handleFork : undefined}
+                onRegenerate={childHistoryOpen ? undefined : handleRegenerate}
+                onEditAndResend={childHistoryOpen ? undefined : handleEditAndResend}
+                onFork={activeConversationId && !childHistoryOpen ? handleFork : undefined}
                 forkReplies={forkReplies}
                 forkDisabled={isStreaming || !!forkSource}
               />
@@ -879,7 +1192,7 @@ function GoalCreationDialog({
       if (!mounted.current) return;
       const recorded = await recordedCommandGoal(currentSource);
       if (!mounted.current) return;
-      if (recorded && !['completed', 'cancelled', 'failed'].includes(recorded.status))
+      if (recorded && !taskRunIsTerminal(recorded.status))
         throw new Error('当前会话已有活动目标，请使用 /goal 修改；创建草稿已保留');
       if (submitted.current?.text !== goal)
         submitted.current = { text: goal, externalId: crypto.randomUUID() };
@@ -971,30 +1284,33 @@ function GoalCreationDialog({
   );
 }
 
-// Only the final visible message of a user turn can offer Fork. The backend
+// Only a single confirmed reply in a user turn can offer Fork. The backend
 // independently verifies its canonical prefix and replacement admission.
-export function completedReplyForks(messages: readonly ChatMessage[]): Map<string, number> {
-  const replies = new Map<string, number>();
-  let userTurnIndex = -1;
-  let lastVisible: ChatMessage | undefined;
+export function completedReplyForks(messages: readonly ChatMessage[]): Map<string, string> {
+  const replies = new Map<string, string>();
+  let userMessage: ChatMessage | undefined;
+  let finalReply: ChatMessage | undefined;
+  let conflictingFinals = false;
   const finish = () => {
-    if (
-      userTurnIndex >= 0 &&
-      lastVisible?.role === 'assistant' &&
-      lastVisible.finalAnswerConfirmed === true &&
-      !lastVisible.isStreaming &&
-      lastVisible.content.trim()
-    ) {
-      replies.set(lastVisible.id, userTurnIndex);
+    if (userMessage && finalReply && !conflictingFinals && !finalReply.isStreaming) {
+      replies.set(finalReply.id, userMessage.id);
     }
   };
   for (const message of messages) {
-    if (message.internalAgent) continue;
+    if (message.internalAgent || message.agentInput) continue;
     if (message.role === 'user') {
       finish();
-      userTurnIndex += 1;
+      userMessage = message;
+      finalReply = undefined;
+      conflictingFinals = false;
+    } else if (
+      message.role === 'assistant' &&
+      message.finalAnswerConfirmed &&
+      (message.content.trim() || message.contentRef)
+    ) {
+      if (finalReply) conflictingFinals = true;
+      finalReply = message;
     }
-    lastVisible = message;
   }
   finish();
   return replies;
@@ -1029,6 +1345,20 @@ function GoalBar({
   const mounted = useRef(false);
   const operation = useRef<symbol | null>(null);
   const editInput = useRef<HTMLInputElement>(null);
+  const continuation = useTaskRuntimeStore((state) => state.continuation);
+  const backgroundCells = useTaskRuntimeStore((state) => state.backgroundCells);
+  // 已知仍在结算的执行让"恢复"先等待：提前放行只会换来原 controller 的拒绝。
+  const unsettledSubagents = useSubagentRunStore((state) =>
+    runningSubagentsForRun(
+      Object.values(state.runs),
+      {
+        workspaceId: run.workspace_id,
+        workspaceGeneration: scope.workspaceGeneration,
+        conversationId: run.conversation_id,
+      },
+      run.run_id
+    )
+  );
   useEffect(() => {
     if (editing) editInput.current?.focus();
   }, [editing]);
@@ -1108,8 +1438,7 @@ function GoalBar({
         current = await refreshCurrent();
         if (current.goal_revision !== revision)
           throw new Error('目标版本已变化，请保留草稿并重新核对后编辑');
-        if (['completed', 'cancelled', 'failed'].includes(current.status))
-          throw new Error('运行状态已变化，目标尚未更新');
+        if (taskRunIsTerminal(current.status)) throw new Error('运行状态已变化，目标尚未更新');
         const state = useTaskRuntimeStore.getState();
         const hasVisibleActivity =
           !!state.continuation?.active_turn ||
@@ -1188,6 +1517,68 @@ function GoalBar({
         throw new Error('目标尚未更新，请查看目标栏；草稿已保留');
     },
   }));
+  const pauseGoal = async () => {
+    if (operation.current || !ownsView()) return;
+    const token = Symbol('goal-pause');
+    operation.current = token;
+    setProgress('暂停请求处理中');
+    setNotice(null);
+    try {
+      const receipt = await useTaskRuntimeStore.getState().pause(target);
+      if (!ownsView()) return;
+      if (!receipt?.success || receipt.run_id !== run.run_id)
+        throw new Error(
+          useTaskRuntimeStore.getState().error ?? '暂停请求未被后端接受，请检查运行状态后重试'
+        );
+      const current = await refreshCurrent();
+      if (!ownsView()) return;
+      setNotice({
+        text: current.status === 'paused' ? '目标已暂停' : '暂停请求已接受，等待运行结算',
+        failed: false,
+      });
+    } catch (error) {
+      if (ownsView())
+        setNotice({ text: error instanceof Error ? error.message : String(error), failed: true });
+    } finally {
+      if (mounted.current && operation.current === token) {
+        operation.current = null;
+        setProgress(null);
+      }
+    }
+  };
+  const resumeGoal = async () => {
+    if (operation.current || !ownsView()) return;
+    const token = Symbol('goal-resume');
+    operation.current = token;
+    setProgress('恢复请求处理中');
+    setNotice(null);
+    try {
+      const receipt = await useTaskRuntimeStore.getState().resumeTaskRun(target);
+      if (!ownsView()) return;
+      if (!receipt) throw new Error(useTaskRuntimeStore.getState().error ?? '恢复请求未被后端接受');
+      if ('previous_run_id' in receipt) {
+        if (receipt.previous_run_id !== run.run_id) throw new Error('接续消息回执不属于原运行');
+        if (!ownsView()) return;
+        setNotice({ text: taskRunFollowupNotice(receipt), failed: false });
+        return;
+      }
+      if (receipt.run_id !== run.run_id) throw new Error('恢复回执不属于原运行');
+      const current = await refreshCurrent();
+      if (!ownsView()) return;
+      setNotice({
+        text: current.status === 'paused' ? '恢复请求已接受，等待运行继续' : '目标已恢复运行',
+        failed: false,
+      });
+    } catch (error) {
+      if (ownsView())
+        setNotice({ text: error instanceof Error ? error.message : String(error), failed: true });
+    } finally {
+      if (mounted.current && operation.current === token) {
+        operation.current = null;
+        setProgress(null);
+      }
+    }
+  };
   const endGoal = async () => {
     if (operation.current || !ownsView()) return;
     const token = Symbol('goal-end');
@@ -1220,6 +1611,18 @@ function GoalBar({
       }
     }
   };
+  const paused = run.status === 'paused';
+  const pauseState = goalPauseAvailability(run);
+  const resumeState = goalResumeAvailability({
+    status: run.status,
+    unsettledSubagents,
+    activeTurn: !!continuation?.active_turn,
+    runningCells: backgroundCells.filter((cell) =>
+      ['prepared', 'queued', 'running'].includes(cell.phase)
+    ).length,
+  });
+  const pausedReason =
+    paused && continuation?.pause ? PAUSE_REASON_LABEL[continuation.pause.reason] : null;
   return (
     <section
       className={`mb-2 w-full text-xs ${CHAT_GUTTER}`}
@@ -1227,7 +1630,7 @@ function GoalBar({
       aria-busy={!!progress}
     >
       <div className="flex items-center gap-2">
-        <span className="shrink-0 text-[var(--text-tertiary)]">Goal r{run.goal_revision}</span>
+        <span className="shrink-0 text-[var(--text-tertiary)]">目标</span>
         {editing ? (
           <>
             <input
@@ -1267,6 +1670,40 @@ function GoalBar({
             <span className="min-w-0 flex-1 truncate text-[var(--text-secondary)]" title={run.goal}>
               {run.goal}
             </span>
+            {paused ? (
+              <button
+                type="button"
+                onClick={() => void resumeGoal()}
+                disabled={!!progress || !resumeState.enabled}
+                title={resumeState.reason ?? '继续当前目标'}
+                className="shrink-0 text-[var(--accent)] disabled:text-[var(--text-tertiary)]"
+                aria-label="恢复当前目标"
+              >
+                恢复
+              </button>
+            ) : run.status === 'interrupted' ? (
+              <button
+                type="button"
+                onClick={() => void resumeGoal()}
+                disabled={!!progress}
+                title="向原会话接续消息；原运行保持中断"
+                className="shrink-0 text-[var(--accent)] disabled:text-[var(--text-tertiary)]"
+                aria-label="在本会话接续已中断运行"
+              >
+                接续
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void pauseGoal()}
+                disabled={!!progress || !pauseState.enabled}
+                title={pauseState.reason ?? '暂停当前目标'}
+                className="shrink-0 text-[var(--text-tertiary)] hover:text-[var(--accent)] disabled:text-[var(--text-tertiary)]"
+                aria-label="暂停当前目标"
+              >
+                暂停
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -1275,7 +1712,7 @@ function GoalBar({
                 setNotice(null);
                 setEditing(true);
               }}
-              disabled={!!progress}
+              disabled={!!progress || run.status === 'interrupted'}
               className="text-[var(--text-tertiary)] hover:text-[var(--accent)]"
               aria-label="编辑当前目标"
             >
@@ -1284,15 +1721,21 @@ function GoalBar({
             <button
               type="button"
               onClick={() => void endGoal()}
-              disabled={!!progress}
+              disabled={!!progress || run.status === 'interrupted'}
               className="text-[var(--color-error)]"
               aria-label="结束并删除当前目标"
             >
-              结束目标
+              删除
             </button>
           </>
         )}
       </div>
+      {paused && (
+        <p className="mt-1 text-[var(--text-tertiary)]">
+          已暂停{pausedReason ? ` · ${pausedReason}` : ''}
+          {!resumeState.enabled && resumeState.reason ? ` · ${resumeState.reason}` : ''}
+        </p>
+      )}
       {progress && (
         <p className="mt-1 text-[var(--text-secondary)]" role="status" aria-live="polite">
           {progress}
@@ -1314,25 +1757,19 @@ function WorkspaceMenu({
   onSelect,
   openAnalysis,
   openResearch,
-  openBrowser,
   openFiles,
-  openWorkflow,
   openExtract,
 }: {
   onSelect: (action: () => void) => void;
   openAnalysis: () => void;
   openResearch: () => void;
-  openBrowser: () => void;
   openFiles: () => void;
-  openWorkflow: () => void;
   openExtract: () => void;
 }) {
   const items = [
     { label: '分析', icon: <FlaskConical size={13} />, action: openAnalysis },
     { label: '研究', icon: <BookOpen size={13} />, action: openResearch },
-    { label: '浏览器', icon: <Globe2 size={13} />, action: openBrowser },
     { label: '文件', icon: <FileCode size={13} />, action: openFiles },
-    { label: '工作流', icon: <Workflow size={13} />, action: openWorkflow },
     { label: '结构化提取', icon: <FileJson size={13} />, action: openExtract },
   ];
   return (

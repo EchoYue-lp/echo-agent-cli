@@ -2,8 +2,8 @@
 //!
 //! These tests guard against regressions of the review findings:
 //!
-//! 1. `infra::create_runtime_state_store_in` actually creates a (file-backed)
-//!    runtime_state directory.
+//! 1. `infra::create_runtime_state_store_in` actually creates a SQLite
+//!    state.sqlite file.
 //! 2. `AgentCreateParams::state_store + conversation_id` flow through the
 //!    builder so `agent.state_store()` is `Some` and `agent.conversation_id()`
 //!    matches — without this both `save_runtime_checkpoint` and
@@ -44,18 +44,36 @@ fn make_app_config() -> EkoConfig {
 }
 
 #[tokio::test]
-async fn create_runtime_state_store_creates_file_dir() -> Result<(), String> {
-    // Use the explicit base-dir entrypoint. Mutating HOME is process-global and
-    // races other integration tests that initialize the cached user data path.
+async fn create_runtime_state_store_creates_sqlite_database() -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let base_dir = tmp.path().join(".echo-agent");
-    let _store = infra::create_runtime_state_store_in(&base_dir)
-        .ok_or_else(|| "create_runtime_state_store_in should succeed".to_string())?;
-
-    let dir = base_dir.join("runtime_state");
-    if !dir.is_dir() {
-        return Err("runtime_state/ dir must be created under the requested base path".to_string());
+    let base_dir = tmp.path().join(".echo");
+    let store = infra::create_runtime_state_store_in(&base_dir)
+        .map_err(|error| format!("runtime state factory: {error}"))?;
+    let checkpoint = echo_agent::state::AgentCheckpoint::new("default-store-probe");
+    store
+        .save_checkpoint(&checkpoint)
+        .await
+        .map_err(|error| error.to_string())?;
+    let database_path = base_dir.join("state.sqlite");
+    if !database_path.is_file() {
+        return Err("default runtime factory did not create SQLite state.sqlite".into());
     }
+    if base_dir.join("runtime_state").exists() {
+        return Err("default runtime factory still published a file checkpoint authority".into());
+    }
+    drop(store);
+    // Echo owns the transcript schema. Reopen through the same business
+    // factory so the read exercises the actual product format and scope.
+    let reopened = infra::create_runtime_state_store_in(&base_dir)
+        .map_err(|error| format!("reopen runtime state: {error}"))?;
+    let restored = reopened
+        .get_checkpoint("default-store-probe")
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("default SQLite checkpoint did not survive reopening")?;
+    assert_eq!(restored.conversation_id, checkpoint.conversation_id);
+    assert_eq!(restored.payload, checkpoint.payload);
+    assert_eq!(restored.timestamp, checkpoint.timestamp);
     Ok(())
 }
 
@@ -78,7 +96,6 @@ async fn create_agent_threads_state_store_and_conversation_id() -> Result<(), St
         memory_context_suffix: None,
         working_dir: None,
         task_runtime_store: None,
-        browser_runtime: None,
         command_cell_runtime: None,
         product_data_io: Some(
             echo_agent_app_core::api::product_data_io::ProductDataIoService::new(),
@@ -116,7 +133,6 @@ async fn create_agent_without_explicit_state_store_uses_product_default() -> Res
         memory_context_suffix: None,
         working_dir: None,
         task_runtime_store: None,
-        browser_runtime: None,
         command_cell_runtime: None,
         product_data_io: Some(
             echo_agent_app_core::api::product_data_io::ProductDataIoService::new(),
@@ -156,7 +172,6 @@ async fn memory_context_suffix_lands_in_system_prompt() -> Result<(), String> {
         memory_context_suffix: Some(suffix.clone()),
         working_dir: None,
         task_runtime_store: None,
-        browser_runtime: None,
         command_cell_runtime: None,
         product_data_io: Some(
             echo_agent_app_core::api::product_data_io::ProductDataIoService::new(),
@@ -191,7 +206,6 @@ async fn create_agent_exposes_prompt_assembly_diagnostics() -> Result<(), String
         memory_context_suffix: Some("## Durable instructions\nKeep evidence.".to_string()),
         working_dir: None,
         task_runtime_store: None,
-        browser_runtime: None,
         command_cell_runtime: None,
         product_data_io: Some(
             echo_agent_app_core::api::product_data_io::ProductDataIoService::new(),

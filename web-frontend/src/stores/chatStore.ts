@@ -1,7 +1,8 @@
+import { compareNativeSequence, sameNativeSequence } from '../lib/nativeSequence';
 import type { AgentCommunicationInput } from '../lib/agentCommunication';
 import { create } from 'zustand';
 import { isHitlRequestIdentity, isNativeTurnSource, sameHitlIdentity } from '../types/api';
-import type { HitlRequestIdentity } from '../types/api';
+import type { CurrentGuiHitlItem, CurrentGuiHitlScope, HitlRequestIdentity } from '../types/api';
 import type {
   AssistantMessageBlock,
   NativeExecutionStatus,
@@ -57,7 +58,13 @@ export interface ContextUsageAccumulator {
   totalCached: number;
 }
 
-export type PendingHitlRequest = { identity: HitlRequestIdentity } & (
+export type PendingHitlRequest = {
+  identity: HitlRequestIdentity;
+  currentRevision?: string;
+  canonicalArgsJson?: string;
+  canonicalContextJson?: string;
+  sourcePayloadJson?: string;
+} & (
   | ({ kind: 'approval' } & ApprovalRequest)
   | { kind: 'input'; requestId: string; prompt?: string }
   | {
@@ -70,6 +77,21 @@ export type PendingHitlRequest = { identity: HitlRequestIdentity } & (
       phase?: string;
     }
 );
+
+export interface CurrentGuiHitlProjection {
+  binding: string;
+  /** 原controller捕获的读取receipt；不从UI当前焦点反推子会话代际。 */
+  scope?: CurrentGuiHitlScope;
+  /** 同scope重开时区分controller呈现生命周期；仅内存，不是业务代际。 */
+  observationId?: string;
+  items: CurrentGuiHitlItem[];
+  reading: boolean;
+  error: string | null;
+  nextCursor: string | null;
+  hasMore: boolean;
+  loadingIdentity: HitlRequestIdentity | null;
+  detailError: { identity: HitlRequestIdentity; message: string } | null;
+}
 
 function waitingStatus(request: PendingHitlRequest): ChatRunStatus {
   return request.kind === 'approval' ? 'waiting_approval' : 'waiting_input';
@@ -103,6 +125,13 @@ interface ChatState {
   observeActivity: (key: string, label: string, at?: number, scope?: string) => void;
   noteActivityEvent: (at?: number) => void;
   pendingHitlRequests: PendingHitlRequest[];
+  currentGuiHitl: CurrentGuiHitlProjection | null;
+  /** 用户在活动行里最近点开的原请求；只影响弹窗显示哪一项，不改队列顺序。 */
+  focusedHitlIdentity: HitlRequestIdentity | null;
+  /** 每次原请求定位都形成新的打开意图；不属于回复结果。 */
+  hitlFocusVersion: number;
+  /** 原提交回执确认接纳过的请求身份；只表示已提交，不表示已答复。 */
+  submittedHitlIdentities: HitlRequestIdentity[];
   /** True when viewing a loaded historical conversation (agent has no context) */
   isHistoryView: boolean;
   /** 当前上下文窗口占用（来自最近一次 llm_usage 事件的真实 prompt_tokens）。null = 首次响应前 / 刚压缩后。 */
@@ -143,11 +172,13 @@ interface ChatState {
   setRunStatus: (status: ChatRunStatus) => void;
   clearInactiveTurnProjection: () => void;
   enqueueHitlRequest: (request: PendingHitlRequest) => void;
-  removeHitlRequest: (identity: HitlRequestIdentity) => void;
+  removeHitlRequest: (identity: HitlRequestIdentity, preserveBusinessState?: boolean) => void;
   clearHitlRequests: () => void;
+  focusHitlRequest: (identity: HitlRequestIdentity | null) => void;
+  markHitlSubmitted: (identity: HitlRequestIdentity) => void;
   addChartMessage: (spec: unknown, messageId?: string | null) => void;
-  clearMessages: () => void;
-  replaceMessages: (messages: ChatMessage[]) => void;
+  clearMessages: (preserveHitl?: boolean) => void;
+  replaceMessages: (messages: ChatMessage[], preserveHitl?: boolean) => void;
   setHistoryView: (v: boolean) => void;
   /** 更新上下文窗口占用快照（由 llm_usage 事件驱动，仅 usageReported=true）。 */
   setContextWindow: (usage: ContextWindowUsage) => void;
@@ -243,6 +274,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   activity: null,
   transcriptSaves: {},
   pendingHitlRequests: [],
+  currentGuiHitl: null,
+  focusedHitlIdentity: null,
+  hitlFocusVersion: 0,
+  submittedHitlIdentities: [],
   isHistoryView: false,
   contextWindow: null,
   contextInvalidated: false,
@@ -250,7 +285,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   observeTranscriptSave: (scope, observation) =>
     set((state) => {
-      if (!Number.isFinite(observation.timestamp) || observation.sequence < 1) return state;
+      if (
+        !Number.isFinite(observation.timestamp) ||
+        (compareNativeSequence(observation.sequence, 1) ?? -1) < 0
+      )
+        return state;
       const previous = state.transcriptSaves[scope] ?? [];
       if (previous.some((entry) => entry.eventId === observation.eventId)) return state;
       const confirmed =
@@ -260,7 +299,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // no-op/旧checkpoint的Settled没有新batch回执，不能覆盖未确认的内容保存。
       if (observation.receipt.status === 'settled' && !confirmed) return state;
       // 尾部可以先到；按原序号重投影，不能用“最新观察”丢弃随后补读的历史确认。
-      const observations = [...previous, observation].sort((a, b) => a.sequence - b.sequence);
+      const observations = [...previous, observation].sort(
+        (a, b) => compareNativeSequence(a.sequence, b.sequence) ?? 0
+      );
       const notes = transcriptSaveNotes(observations);
       const sourceIds = new Set(observations.map((entry) => `journal-save:${entry.eventId}`));
       const messages = state.messages.filter((message) => !sourceIds.has(message.id));
@@ -419,7 +460,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
           const previous = blocks[index];
           if (!previous) return message;
           const firstCursor = earliestNativeJournalCursor(previous.journal_source, journalSource);
-          if (previous.block.complete || block.sequence < previous.block.sequence) {
+          if (
+            previous.block.complete ||
+            compareNativeSequence(block.sequence, previous.block.sequence) === -1
+          ) {
             if (firstCursor === previous.journal_source) return message;
             blocks[index] = { ...previous, journal_source: firstCursor };
             return { ...message, assistantBlocks: blocks };
@@ -532,7 +576,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           message.finalAnswerExecutionId === source.execution_id &&
           status.execution_id === source.execution_id &&
           status.request_id === source.request_id &&
-          status.sequence === source.sequence
+          sameNativeSequence(status.sequence, source.sequence)
           ? { ...message, finalAnswerSource: source }
           : message;
       }),
@@ -666,7 +710,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         runStatus: front ? waitingStatus(front) : state.runStatus,
       };
     }),
-  removeHitlRequest: (identity) =>
+  removeHitlRequest: (identity, preserveBusinessState = false) =>
     set((state) => {
       if (!isHitlRequestIdentity(identity)) return state;
       const pendingHitlRequests = state.pendingHitlRequests.filter(
@@ -678,10 +722,36 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const front = pendingHitlRequests.at(0);
       return {
         pendingHitlRequests,
-        runStatus: front ? waitingStatus(front) : 'running',
+        focusedHitlIdentity:
+          state.focusedHitlIdentity && sameHitlIdentity(state.focusedHitlIdentity, identity)
+            ? null
+            : state.focusedHitlIdentity,
+        runStatus: front
+          ? waitingStatus(front)
+          : preserveBusinessState
+            ? state.runStatus
+            : 'running',
       };
     }),
-  clearHitlRequests: () => set({ pendingHitlRequests: [] }),
+  clearHitlRequests: () => set({ pendingHitlRequests: [], focusedHitlIdentity: null }),
+
+  // 只有原队列里仍存在的请求才允许把弹窗焦点移到它；不等同于重排或复制队列。
+  focusHitlRequest: (identity) =>
+    set((state) =>
+      identity &&
+      state.pendingHitlRequests.some((request) => sameHitlIdentity(request.identity, identity))
+        ? { focusedHitlIdentity: identity, hitlFocusVersion: state.hitlFocusVersion + 1 }
+        : { focusedHitlIdentity: null }
+    ),
+
+  // 提交回执确认接纳后才记录；释放/失败不进入这里，避免把本地提交冒作答复结果。
+  markHitlSubmitted: (identity) =>
+    set((state) => {
+      if (!isHitlRequestIdentity(identity)) return state;
+      if (state.submittedHitlIdentities.some((value) => sameHitlIdentity(value, identity)))
+        return state;
+      return { submittedHitlIdentities: [...state.submittedHitlIdentities, identity] };
+    }),
 
   addChartMessage: (spec, messageId) =>
     set((state) => {
@@ -697,8 +767,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       };
     }),
 
-  clearMessages: () =>
-    set({
+  clearMessages: (preserveHitl = false) =>
+    set((state) => ({
       messages: [],
       transcriptSaves: {},
       agentInputs: [],
@@ -708,29 +778,49 @@ export const useChatStore = create<ChatState>((set, get) => ({
       isCancelled: false,
       isThinking: false,
       isHistoryView: false,
-      pendingHitlRequests: [],
+      ...(preserveHitl
+        ? {}
+        : {
+            pendingHitlRequests: [],
+            currentGuiHitl: null,
+            focusedHitlIdentity: null,
+            submittedHitlIdentities: [],
+          }),
       contextWindow: null,
       contextInvalidated: false,
       usageAccumulator: { totalInput: 0, totalCached: 0 },
-      runStatus: 'idle',
+      runStatus:
+        preserveHitl && state.pendingHitlRequests[0]
+          ? waitingStatus(state.pendingHitlRequests[0])
+          : 'idle',
       activity: null,
-    }),
+    })),
 
-  replaceMessages: (messages) =>
-    set({
+  replaceMessages: (messages, preserveHitl = false) =>
+    set((state) => ({
       messages: trimToMax(messages),
       transcriptSaves: {},
       isStreaming: false,
       isCancelled: false,
       isHistoryView: true,
-      pendingHitlRequests: [],
+      ...(preserveHitl
+        ? {}
+        : {
+            pendingHitlRequests: [],
+            currentGuiHitl: null,
+            focusedHitlIdentity: null,
+            submittedHitlIdentities: [],
+          }),
       // 加载历史会话时清空实时上下文占用（历史视图无 live llm_usage，显示旧值会误导）。
       contextWindow: null,
       contextInvalidated: false,
       usageAccumulator: { totalInput: 0, totalCached: 0 },
-      runStatus: 'idle',
+      runStatus:
+        preserveHitl && state.pendingHitlRequests[0]
+          ? waitingStatus(state.pendingHitlRequests[0])
+          : 'idle',
       activity: null,
-    }),
+    })),
 
   setHistoryView: (v) => set({ isHistoryView: v }),
 

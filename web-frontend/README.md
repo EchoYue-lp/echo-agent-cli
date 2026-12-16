@@ -1,3 +1,21 @@
+# Echo 前端测试
+
+完整测试会回放当前 Rust 程序导出的会话、历史记录、普通任务和回答预览。先在同一父目录中准备 `echo-agent-cli`、`echo-agent`，安装 Rust、Python 3.11 以上版本、Node 和 Tauri 构建依赖。从应用仓库根目录运行以下命令。
+
+```bash
+set -eu
+cd web-frontend
+npm ci
+cd ..
+captures=$(python3 -B scripts/capture-current-wire.py)
+while IFS= read -r entry; do export "$entry"; done < "$captures"
+cd web-frontend
+npm test
+npm run build
+```
+
+每次采集在父目录的 `.echo-semantic/local/` 下创建独立目录，保留真实响应、程序、源码摘要、日志及退出状态。可用 `CARGO_TARGET_DIR` 指定本次构建的独立缓存。后端改动后重新采集。单独运行模型设置测试可在前端目录执行 `npm run test:unit -- ProviderPanel thinkingLevels`。
+
 # React + TypeScript + Vite
 
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.

@@ -250,6 +250,7 @@ pub struct SharedResources {
     /// in the process, including workspace-owned pool forks.
     pub(crate) subagent_event_bus: echo_agent::subagent::SubagentEventBus,
     pub tool_manager: Option<Arc<echo_agent::tools::ToolManager>>,
+    pub(crate) agent_dispatch_registration: Option<std::sync::Weak<dyn echo_agent::tools::Tool>>,
     pub hook_registry: Option<Arc<tokio::sync::RwLock<echo_agent::skills::hooks::HookRegistry>>>,
     pub sandbox_manager: Option<Arc<dyn echo_agent::sandbox::SandboxExecutor>>,
     pub local_skill_executor: Option<Arc<dyn echo_agent::sandbox::SandboxExecutor>>,
@@ -263,11 +264,9 @@ pub struct SharedResources {
     pub state_store: Option<Arc<dyn echo_agent::state::RuntimeStateStore>>,
     pub tool_execution_pipeline: Option<Arc<echo_agent::agent::ToolExecutionPipeline>>,
     pub review_integration: Option<Arc<crate::evolution::ReviewIntegration>>,
-    /// TaskRuntime store handle. When present, pool agents get the task
-    /// management tools (task_create/task_update/task_list) registered so
-    /// the main agent can autonomously manage its plan during execution.
+    /// Original lightweight Run/Goal/Todo and invocation owner. Application
+    /// graph tools are not registered by business-runtime binding.
     pub task_runtime_store: Option<Arc<crate::tasks::task_runtime::TaskRuntimeStore>>,
-    pub browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
     pub command_cell_runtime:
         Option<Arc<crate::tasks::task_runtime::command_cells::CommandCellRuntimeService>>,
     pub product_data_io: Option<crate::product_data_io::ProductDataIoService>,
@@ -284,6 +283,8 @@ pub(crate) struct WorkspaceAgentPoolResources {
     pub conversation_store: Arc<dyn echo_agent::memory::ConversationStore>,
     pub state_store: Arc<dyn echo_agent::state::RuntimeStateStore>,
     pub memory_store: Arc<dyn echo_agent::memory::Store>,
+    pub run_store: Arc<dyn echo_agent::trace::RunStore>,
+    pub chat_events: Arc<crate::chat_event_log::ChatEventLog>,
     pub task_runtime_store: Arc<crate::tasks::task_runtime::TaskRuntimeStore>,
     pub review_integration: Arc<crate::evolution::ReviewIntegration>,
     pub execution_scope: crate::workspace::WorkspaceExecutionScope,
@@ -316,6 +317,10 @@ impl SharedResources {
                 SharedResources {
                     subagent_event_bus,
                     tool_manager,
+                    agent_dispatch_registration: a
+                        .builtin_agent_dispatch_tool()
+                        .as_ref()
+                        .map(Arc::downgrade),
                     hook_registry,
                     local_skill_executor: sandbox_manager.clone(),
                     sandbox_manager,
@@ -334,7 +339,6 @@ impl SharedResources {
                     // (AppState / pool init) injects it separately so pooled
                     // agents can register task-management tools.
                     task_runtime_store: None,
-                    browser_runtime: None,
                     command_cell_runtime: None,
                     product_data_io: None,
                     execution_scope: None,
@@ -955,52 +959,78 @@ impl crate::tasks::task_runtime::store::RunDriverExecutionReceipt for OwnedRunPo
     }
 }
 
-/// Thin EKO policy on the framework's original selected registration. No
-/// registry lookup or second dispatcher may replace the record passed here.
-struct DomainRegistrationAdmission {
-    registry: std::sync::Weak<echo_agent::subagent::SubagentRegistry>,
-    generation: std::sync::Weak<RwLock<AgentPluginGeneration>>,
-    admission: std::sync::Weak<AgentPoolAdmission>,
-    store: Option<std::sync::Weak<crate::tasks::task_runtime::store::TaskRuntimeStore>>,
-}
+/// Registry-local requirement: task-bound dispatch must carry the original
+/// invocation owner. Domain policy is evaluated by that value on the exact
+/// selected definition, before any factory or model side effect.
+struct DomainRegistrationAdmission;
 
 #[async_trait::async_trait]
 impl echo_agent::subagent::SubagentRegistrationAdmission for DomainRegistrationAdmission {
     async fn admit(
         &self,
-        registration: &echo_agent::subagent::SubagentRegistration,
+        _registration: &echo_agent::subagent::SubagentRegistration,
         request: &echo_agent::subagent::DispatchRequest,
     ) -> echo_agent::error::Result<()> {
+        if request
+            .runtime_context
+            .as_ref()
+            .is_some_and(|context| context.run_id.is_some() && context.delegation_scope.is_none())
+        {
+            return Err(echo_agent::error::ReactError::Other(
+                "Subagent TaskRun requires its original invocation delegation owner".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl AgentPool {
+    /// Validate against the explicitly captured runtime, never a projection
+    /// registry or a pool fallback. The caller retains this exact pool.
+    pub(crate) async fn admit_original_delegation(
+        &self,
+        store: Arc<crate::tasks::task_runtime::TaskRuntimeStore>,
+        context: &echo_agent::tools::ExternalRunContext,
+        definition: &echo_agent::subagent::SubagentDefinition,
+    ) -> echo_agent::error::Result<()> {
         let fail = |message: String| echo_agent::error::ReactError::Other(message);
-        let Some(context) = request.runtime_context.as_ref() else {
-            return Ok(());
-        };
+        if !self
+            .shared
+            .task_runtime_store
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &store))
+        {
+            return Err(fail(
+                "Subagent pool differs from its explicitly captured runtime owner".into(),
+            ));
+        }
+        let run_id = context
+            .run_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| fail("Subagent lost its original TaskRun identity".into()))?;
         let physical = context
             .resource_guards
             .iter()
             .any(|guard| guard.retains::<AgentPoolPhysicalProjection>());
-        let Some(run_id) = context.run_id.as_deref() else {
-            return if physical {
-                Err(fail(
-                    "bound domain Subagent lost its original TaskRun identity".to_string(),
-                ))
-            } else {
-                Ok(())
-            };
-        };
-        if run_id.trim().is_empty() {
-            return Err(fail("Subagent TaskRun identity is empty".to_string()));
+        let owned_run_id = run_id.to_owned();
+        // Echo consumes only ordinary invocation identities. Framework DAG
+        // fields remain optional for independent consumers and are rejected at
+        // this product boundary rather than interpreted as application nodes.
+        if context.subagent_lineage.as_ref().is_some_and(|lineage| {
+            lineage.task_id.is_some()
+                || lineage.plan_revision.is_some()
+                || lineage.attempt.is_some()
+        }) {
+            return Err(fail(
+                "Echo does not accept retired graph task lineage".into(),
+            ));
         }
-        let store = crate::tasks::task_runtime::compact_context::task_runtime_projection_registry()
-            .store(run_id)
-            .or_else(|| self.store.as_ref().and_then(std::sync::Weak::upgrade))
-            .ok_or_else(|| fail("Subagent TaskRun has no original runtime owner".to_string()))?;
-        let owned_run_id = run_id.to_string();
         let snapshot = crate::tasks::task_runtime::TaskRuntimeOperation::new(store)
-            .run_store("admit exact domain Subagent registration", move |store| {
-                store.get_run_state(&owned_run_id)?.ok_or(
-                    crate::tasks::task_runtime::StoreError::RunNotFound(owned_run_id),
-                )
+            .run_store("admit original invocation Subagent", move |store| {
+                store.get_run_state(&owned_run_id)?.ok_or_else(|| {
+                    crate::tasks::task_runtime::StoreError::RunNotFound(owned_run_id.clone())
+                })
             })
             .await
             .map_err(|error| fail(error.to_string()))?;
@@ -1009,49 +1039,36 @@ impl echo_agent::subagent::SubagentRegistrationAdmission for DomainRegistrationA
                 || snapshot.run.domain_profile != crate::tasks::task_runtime::DomainProfile::General
             {
                 return Err(fail(
-                    "Subagent TaskRun is missing its original domain binding".to_string(),
+                    "Subagent TaskRun is missing its original domain binding".into(),
                 ));
             }
             return Ok(());
         };
         if snapshot.run.domain_binding.as_ref() != Some(&binding.reference()) {
             return Err(fail(
-                "Subagent TaskRun domain projection does not match RunCreated".to_string(),
+                "Subagent domain projection differs from RunCreated".into(),
             ));
         }
-        let owner = self
-            .admission
-            .upgrade()
-            .ok_or_else(|| fail("Subagent pool admission owner is unavailable".to_string()))?;
         let expected = crate::domain_plugin::DomainInvocationIdentity::new(
             run_id,
             binding.reference(),
-            Arc::as_ptr(&owner) as usize,
+            Arc::as_ptr(&self.admission) as usize,
         );
         if !context.resource_guards.iter().any(|guard| {
             guard.retains::<AgentPoolPhysicalProjection>() && guard.matches_identity(&expected)
         }) {
-            return Err(fail("domain Subagent has no physical retention for its actual target pool and original binding".to_string()));
+            return Err(fail(
+                "domain Subagent has no original physical pool retention".into(),
+            ));
         }
-        // Keep the actual registry alive through this check, but do not resolve
-        // the selected name again. F already proves this record's owner.
-        let _registry = self
-            .registry
-            .upgrade()
-            .ok_or_else(|| fail("Subagent registry owner is unavailable".to_string()))?;
-        let generation = self
-            .generation
-            .upgrade()
-            .ok_or_else(|| fail("Subagent plugin generation is unavailable".to_string()))?;
-        let (components, style) = {
-            let generation = generation.read().await;
-            (
-                generation.domain_components.clone(),
-                generation.domain_output_style.clone(),
+        let generation = self.agent_generation.read().await;
+        generation
+            .domain_components
+            .admit_registration(
+                &binding,
+                generation.domain_output_style.as_deref(),
+                definition,
             )
-        };
-        components
-            .admit_registration(&binding, style.as_deref(), registration.definition())
             .map_err(fail)
     }
 }

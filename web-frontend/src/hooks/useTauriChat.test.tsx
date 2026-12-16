@@ -1,14 +1,23 @@
 import type { HitlRequestIdentity } from '../types/api';
 // @vitest-environment jsdom
+import { historyDomainFixture, historyDomainRestore } from '../testing/historyDomainFixture';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useConversationStore } from '../stores/conversationStore';
+import { initialHistoryReadState, useConversationStore } from '../stores/conversationStore';
 import { useChatStore } from '../stores/chatStore';
+import { useChatPreviewStore } from '../stores/chatPreviewStore';
+import { useToolExecutionStore } from '../stores/toolExecutionStore';
 import { useToastStore } from '../stores/toastStore';
 import { useTaskRuntimeStore } from '../stores/taskRuntimeStore';
-import { subagentRunStoreKey, useSubagentRunStore } from '../stores/subagentRunStore';
+import {
+  ingestSubagentExecEvent,
+  ingestOrdinaryInvocations,
+  subagentRunStoreKey,
+  useSubagentRunStore,
+} from '../stores/subagentRunStore';
 import type { ExecEvent, TaskRun, TaskRunResumeReceipt } from '../generated';
-import type { Workspace } from '../api/endpoints';
+import type { TaskRunResumeResult, Workspace } from '../api/endpoints';
+import type { AgentInvocation } from '../types/ordinaryWork';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import type {
   AgentEvent,
@@ -267,6 +276,94 @@ const hitlIdentity = (request_id: string): HitlRequestIdentity => ({
   },
 });
 
+/** Synthetic current/source transport for the existing reply lifecycle tests. */
+async function renderCurrentReplyHook() {
+  const originals = [...useChatStore.getState().pendingHitlRequests];
+  const first = originals.at(0);
+  if (!first) throw new Error('reply test needs an original request');
+  const workspaceId = first.identity.scope.workspace_id!;
+  const conversationId = first.identity.scope.conversation_id!;
+  const generation = workspaceId === 'global' ? 'global' : 'original-data-generation';
+  useWorkspaceStore.setState({
+    current:
+      workspaceId === 'global'
+        ? null
+        : {
+            id: workspaceId,
+            name: '原工作区',
+            root: '/original',
+            kind: { type: 'local' },
+            metadata: { tags: [], project_location: { kind: 'local', path: '/original' } },
+            product_data_generation: generation,
+            created_at: '',
+            last_active: '',
+          },
+    isLoading: false,
+  });
+  useConversationStore.setState({ workspaceId, activeId: conversationId, isLoading: false });
+  const previous = mocks.apiInvoke.getMockImplementation();
+  mocks.apiInvoke.mockImplementation((command, args) => {
+    const scope = {
+      workspace_id: workspaceId,
+      workspace_generation: generation,
+      conversation_id: conversationId,
+    };
+    if (command === 'get_current_gui_hitl_requests')
+      return Promise.resolve({
+        ...scope,
+        items: originals.map((request) => ({
+          identity: request.identity,
+          status: 'pending',
+          outcome: null,
+          revision: 'original-revision',
+          gui_eligible: !useChatStore
+            .getState()
+            .submittedHitlIdentities.some(
+              (submitted) => submitted.response_target === request.identity.response_target
+            ),
+        })),
+        next_cursor: null,
+        has_more: false,
+      });
+    if (command === 'get_current_gui_hitl_request') {
+      const request = originals.find(
+        (value) => value.identity.response_target === args.identity.response_target
+      );
+      if (!request) return Promise.reject(new Error('original source missing'));
+      const event = {
+        identity: request.identity,
+        request_id: request.requestId,
+        prompt: request.prompt ?? '',
+        ...(request.kind === 'approval' ? { tool_name: request.toolName, args: request.args } : {}),
+        ...(request.kind === 'selection'
+          ? {
+              options: request.options,
+              task_id: request.taskId,
+              context: request.context,
+              phase: request.phase,
+            }
+          : {}),
+      };
+      return Promise.resolve({
+        ...scope,
+        identity: request.identity,
+        revision: 'original-revision',
+        event_id: 'original-event',
+        content_hash: 'original-source-hash',
+        payload_json: JSON.stringify({ source: `${request.kind}_request`, event }),
+      });
+    }
+    return previous?.(command, args);
+  });
+  const hook = renderHook(() => useTauriChat());
+  await waitFor(() => expect(useChatStore.getState().currentGuiHitl?.reading).toBe(false));
+  for (const request of originals)
+    await act(async () => {
+      expect(await hook.result.current.loadCurrentGuiHitlRequest(request.identity)).toBe(true);
+    });
+  return hook;
+}
+
 describe('useTauriChat foreground turn recovery', () => {
   afterEach(cleanup);
   const activeSnapshot = {
@@ -291,13 +388,19 @@ describe('useTauriChat foreground turn recovery', () => {
       }
     );
     useWorkspaceStore.setState({ current: null, isLoading: false });
-    useConversationStore.setState({ activeId: null, newConversationEpoch: 0 });
+    useConversationStore.setState({
+      workspaceId: 'global',
+      activeId: null,
+      newConversationEpoch: 0,
+      history: initialHistoryReadState,
+    });
     useChatStore.getState().clearMessages();
     useChatStore.setState({ pendingHitlRequests: [] });
     useChatStore.getState().setRunStatus('running');
     useToastStore.getState().clearAll();
     useTaskRuntimeStore.getState().reset();
     useSubagentRunStore.getState().clear();
+    useToolExecutionStore.getState().clear();
     queuedFrontier = { queue_revision: 0, items: [] };
     mocks.apiInvoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
       if (command === 'get_active_chat_turn') {
@@ -319,6 +422,114 @@ describe('useTauriChat foreground turn recovery', () => {
       }
       return { success: true, turn_id: activeSnapshot.root_turn_id, status: 'cancelled' };
     });
+  });
+
+  it.each(['restoring', 'failed'] as const)(
+    'does not admit a direct public send while current history is %s',
+    async (restore) => {
+      const previous = mocks.apiInvoke.getMockImplementation();
+      mocks.apiInvoke.mockImplementation(async (command, args) =>
+        command === 'get_active_chat_turn' ? null : previous?.(command, args)
+      );
+      useConversationStore.setState({
+        workspaceId: 'global',
+        activeId: 'unready-history',
+        isLoading: false,
+        history: {
+          ...initialHistoryReadState,
+          pages: 1,
+          workspaceId: 'global',
+          conversationId: 'unready-history',
+          snapshotId: 'original-snapshot',
+          restore,
+        },
+      });
+      const hook = renderHook(() => useTauriChat());
+      await waitFor(() => expect(mocks.listeners.has('chat://preview')).toBe(true));
+      await act(async () =>
+        expect(await hook.result.current.sendMessage('不要发送到未恢复历史')).toBe(false)
+      );
+      expect(
+        mocks.apiInvoke.mock.calls.some(
+          ([command]) => command === 'send_chat_message' || command === 'queue_chat_input'
+        )
+      ).toBe(false);
+      expect(useChatStore.getState().messages).toEqual([]);
+    }
+  );
+
+  it.each(['ready-with-deferred-details', 'new-conversation'] as const)(
+    'admits %s without treating isHistoryView or unread presentation details as a restore failure',
+    async (target) => {
+      const previous = mocks.apiInvoke.getMockImplementation();
+      mocks.apiInvoke.mockImplementation(async (command, args) => {
+        if (command === 'get_active_chat_turn') return null;
+        if (command === 'send_chat_message')
+          return {
+            kind: 'started',
+            root_turn_id: args.request.messageKey,
+            active_turn_id: args.request.messageKey,
+          };
+        if (command === 'create_conversation') return { kind: 'primary', id: args.request.id };
+        if (command === 'list_conversations') return [];
+        return previous?.(command, args);
+      });
+      useConversationStore.setState({
+        workspaceId: 'global',
+        activeId: target === 'new-conversation' ? null : 'ready-history',
+        history:
+          target === 'new-conversation'
+            ? initialHistoryReadState
+            : {
+                ...initialHistoryReadState,
+                pages: 1,
+                workspaceId: 'global',
+                conversationId: 'ready-history',
+                snapshotId: 'original-S',
+                restore: 'ready',
+                presentationComplete: false,
+                pendingDetailCount: 2,
+              },
+      });
+      useChatStore.setState({ isHistoryView: true });
+      const hook = renderHook(() => useTauriChat());
+      await waitFor(() => expect(mocks.listeners.has('chat://preview')).toBe(true));
+      await act(async () => expect(await hook.result.current.sendMessage('正常接纳')).toBe(true));
+      expect(
+        mocks.apiInvoke.mock.calls.filter(([command]) => command === 'send_chat_message')
+      ).toHaveLength(1);
+    }
+  );
+
+  it('does not reuse a same-ID history Ready receipt captured for an earlier workspace generation', async () => {
+    const previous = mocks.apiInvoke.getMockImplementation();
+    mocks.apiInvoke.mockImplementation(async (command, args) =>
+      command === 'get_active_chat_turn' ? null : previous?.(command, args)
+    );
+    useConversationStore.setState({
+      workspaceId: 'global',
+      activeId: 'same-id-history',
+      isLoading: false,
+      history: {
+        ...initialHistoryReadState,
+        pages: 1,
+        workspaceId: 'global',
+        workspaceGeneration: 'retired-generation',
+        conversationId: 'same-id-history',
+        snapshotId: 'retired-S',
+        restore: 'ready',
+      },
+    });
+    const hook = renderHook(() => useTauriChat());
+    await waitFor(() => expect(mocks.listeners.has('chat://preview')).toBe(true));
+    await act(async () =>
+      expect(await hook.result.current.sendMessage('不能借旧Ready')).toBe(false)
+    );
+    expect(
+      mocks.apiInvoke.mock.calls.some(
+        ([command]) => command === 'send_chat_message' || command === 'queue_chat_input'
+      )
+    ).toBe(false);
   });
 
   it('restores the real message scope after remount and cancels that exact turn', async () => {
@@ -451,7 +662,7 @@ describe('useTauriChat foreground turn recovery', () => {
       goal: id,
       goal_revision: 1,
       goal_sha256: 'goal',
-      plan_id: null,
+
       route: 'diagnostic-only',
       attended_mode: 'attended',
       created_at: '2026-10-25T00:00:00Z',
@@ -460,7 +671,7 @@ describe('useTauriChat foreground turn recovery', () => {
   }
 
   function conflictBackend(
-    resume: () => Promise<TaskRunResumeReceipt>,
+    resume: () => Promise<TaskRunResumeResult>,
     workspace: Workspace | null = null
   ) {
     const workspaceId = workspace?.id ?? 'global';
@@ -484,27 +695,31 @@ describe('useTauriChat foreground turn recovery', () => {
           workspaceId
         );
       if (command === 'list_task_events')
-        return { events: [], next_after_sequence: args?.sinceSeq ?? '0', has_more: false };
-      if (command === 'get_task_plan' || command === 'get_task_continuation') return null;
+        return {
+          tool_database_id: 'conflict-tool-database',
+          tool_product_data_generation: 'conflict-database-generation',
+          events: [],
+          next_after_sequence: args?.sinceSeq ?? '0',
+          has_more: false,
+        };
+      if (command === 'get_task_continuation') return null;
+      if (command === 'list_work_todos' || command === 'list_agent_invocations')
+        return { items: [], next_after_id: null };
       if (
-        command === 'list_task_todos' ||
         command === 'list_task_artifacts' ||
         command === 'list_recovery_blockers' ||
         command === 'list_task_background_cells'
       )
         return [];
-      if (command === 'get_task_completion_gate')
-        return {
-          run_id: args?.runId,
-          goal_revision: 1,
-          plan_revision: 0,
-          ready: false,
-          requirements: [],
-          blockers: [],
-        };
       return { success: true };
     });
-    useConversationStore.setState({ activeId: 'conversation-conflict' });
+    // This is the original live conversation, not a loaded history page. Its
+    // view must belong to the same workspace as the task and admission route.
+    useConversationStore.setState({
+      workspaceId,
+      activeId: 'conversation-conflict',
+      history: initialHistoryReadState,
+    });
     useTaskRuntimeStore.setState({
       activeRun: conflictRun('run-live', 'paused', workspaceId),
       taskScope: {
@@ -542,6 +757,62 @@ describe('useTauriChat foreground turn recovery', () => {
     });
     expect(useTaskRuntimeStore.getState().activeRun?.run_id).toBe('run-live');
     expect(useTaskRuntimeStore.getState().historySnapshot?.activeRun?.run_id).toBe('run-old');
+    hook.unmount();
+  });
+
+  it('accepts an interrupted run follow-up receipt without resuming the old run', async () => {
+    const delivery = {
+      message_id: 'accepted-followup-message',
+      target: { workspace_id: 'global', conversation_id: 'conversation-conflict' },
+      phase: 'mailbox_accepted' as const,
+      outcome: null,
+      drained: false,
+      reason: null,
+      persisted_at: '2026-11-17T10:00:00Z',
+      duplicate: false,
+      durability: { status: 'confirmed' as const },
+    };
+    conflictBackend(async () => ({
+      kind: 'followup_queued',
+      previous_run_id: 'run-live',
+      delivery,
+    }));
+    useTaskRuntimeStore.setState({
+      activeRun: conflictRun('run-live', 'interrupted'),
+    });
+    const hook = renderHook(() => useTauriChat());
+    await act(async () => {
+      await hook.result.current.sendMessage('continue from saved results');
+    });
+    const prompt = useTaskRuntimeStore.getState().interruptPrompt;
+    const previewBeforeFollowup = {
+      owner: useChatPreviewStore.getState().owner,
+      activation: useChatPreviewStore.getState().activation,
+      closed: useChatPreviewStore.getState().closed,
+      observation: useChatPreviewStore.getState().observation,
+      request: useChatPreviewStore.getState().request,
+    };
+    await act(async () => prompt?.resolve('continue'));
+    expect(mocks.apiInvoke).toHaveBeenCalledWith('resume_task_run', {
+      workspaceGeneration: 'global',
+      workspaceId: 'global',
+      runId: 'run-live',
+    });
+    expect(useTaskRuntimeStore.getState().interruptPrompt).toBeNull();
+    expect(useTaskRuntimeStore.getState().activeRun).toMatchObject({
+      run_id: 'run-live',
+      status: 'interrupted',
+    });
+    expect(useChatPreviewStore.getState()).toMatchObject(previewBeforeFollowup);
+    expect(useChatPreviewStore.getState().closed).toBe(true);
+    expect(useToastStore.getState().toasts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'success',
+          message: expect.stringContaining('accepted-followup-message'),
+        }),
+      ])
+    );
     hook.unmount();
   });
 
@@ -795,6 +1066,56 @@ describe('useTauriChat foreground turn recovery', () => {
     hook.unmount();
   });
 
+  it('restores a cold conversation before dispatching its saved GUI input', async () => {
+    const id = 'cold-queued-conversation';
+    const snapshotId = 'cold-queued-snapshot';
+    const input = inputProjection('durable-input', id, 'continue after restart');
+    const restoration = deferred<ReturnType<typeof historyDomainRestore>>();
+    useConversationStore.setState({
+      activeId: id,
+      history: {
+        ...initialHistoryReadState,
+        conversationId: id,
+        workspaceGeneration: 'global',
+        snapshotId,
+        pages: 1,
+        dialogueOnly: true,
+      },
+    });
+    mocks.apiInvoke.mockImplementation(async (command: string) => {
+      if (command === 'get_active_chat_turn') return null;
+      if (command === 'list_queued_chat_inputs') return { queue_revision: 7, items: [input] };
+      if (command === 'restore_conversation') return restoration.promise;
+      return { kind: 'queued' };
+    });
+    renderHook(() => useTauriChat());
+    await waitFor(() =>
+      expect(mocks.apiInvoke).toHaveBeenCalledWith('restore_conversation', {
+        workspaceId: 'global',
+        workspaceGeneration: 'global',
+        id,
+        snapshotId,
+      })
+    );
+    expect(mocks.apiInvoke).not.toHaveBeenCalledWith('replay_chat_events', expect.anything());
+    expect(mocks.apiInvoke).not.toHaveBeenCalledWith('send_chat_message', expect.anything());
+    await act(async () =>
+      restoration.resolve(historyDomainRestore('global', id, 'global', snapshotId))
+    );
+    await waitFor(() =>
+      expect(mocks.apiInvoke).toHaveBeenCalledWith('send_chat_message', {
+        request: expect.objectContaining({
+          conversationId: id,
+          inputIdentity: input.receipt.identity,
+          expectedQueueRevision: 7,
+        }),
+      })
+    );
+    expect(
+      mocks.apiInvoke.mock.calls.filter(([command]) => command === 'send_chat_message')
+    ).toHaveLength(1);
+  });
+
   it('abandons only an exact recovery-required channel input', async () => {
     const conversationId = 'conversation-channel-recovery';
     useConversationStore.setState({ activeId: conversationId });
@@ -880,15 +1201,25 @@ describe('useTauriChat foreground turn recovery', () => {
           }
           if (command === 'list_conversations' || command === 'list_tool_executions') return [];
           if (command === 'get_conversation')
-            return {
-              messages: [
+            return historyDomainFixture(
+              [
                 {
                   role: 'user',
                   content: 'other conversation contents',
                   created_at: '2026-10-28T00:00:00Z',
                 },
               ],
-            };
+              String(args?.workspaceId ?? 'global'),
+              String(args?.id),
+              String(args?.workspaceGeneration ?? 'global')
+            );
+          if (command === 'restore_conversation')
+            return historyDomainRestore(
+              String(args?.workspaceId ?? 'global'),
+              String(args?.id),
+              String(args?.workspaceGeneration ?? 'global'),
+              String(args?.snapshotId)
+            );
           if (command === 'list_queued_chat_inputs') return { queue_revision: 0, items: [] };
           if (command === 'send_chat_message') {
             requestedRoot = String((args?.request as { messageKey: string }).messageKey);
@@ -2647,12 +2978,12 @@ describe('useTauriChat foreground turn recovery', () => {
       mocks.listeners.get('chat://event')?.({
         payload: executionEnvelope('plan-root', 1, conversationId, {
           scope: 'run',
-          event: 'plan_revision_committed',
+          event: 'run_started',
           workspace_id: 'global',
           conversation_id: conversationId,
           run_id: 'taskrun:conversation-plan-committed',
-          task_id: null,
-          subagent_run_id: null,
+
+          execution_id: null,
           agent: null,
           payload: {},
           framework_event: null,
@@ -3099,8 +3430,8 @@ describe('useTauriChat foreground turn recovery', () => {
       conversation_id: conversationId,
       run_id: '',
       scope: 'subagent',
-      task_id: null,
-      subagent_run_id: 'execution-rehydrate',
+
+      execution_id: 'execution-rehydrate',
       event: 'started',
       agent: 'explorer',
       payload: { task: 'rehydrate' },
@@ -3733,7 +4064,7 @@ describe('useTauriChat foreground turn recovery', () => {
           prompt: 'choose',
           options: ['Continue'],
         });
-      const hook = renderHook(() => useTauriChat());
+      const hook = await renderCurrentReplyHook();
       await act(async () => {
         if (kind === 'input') await hook.result.current.sendInput(identity, '中文\n🙂');
         else await hook.result.current.sendSelection(identity, 'Continue');
@@ -3751,9 +4082,43 @@ describe('useTauriChat foreground turn recovery', () => {
         })
       );
       expect(useChatStore.getState().pendingHitlRequests).toEqual([]);
+      // 提交回执只记录“已提交”，不表示已答复；活动行据此显示回复已提交等待确认。
+      expect(
+        useChatStore
+          .getState()
+          .submittedHitlIdentities.some(
+            (value) =>
+              value.request_id === identity.request_id &&
+              value.response_target === identity.response_target
+          )
+      ).toBe(true);
       hook.unmount();
     }
   );
+
+  it('keeps the draft request unsubmitted when the original reply call fails', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const identity = { ...hitlIdentity('request-failed'), kind: 'input' as const };
+    const previous = mocks.apiInvoke.getMockImplementation();
+    mocks.apiInvoke.mockImplementation(async (command) =>
+      command === 'send_input_response'
+        ? Promise.reject(new Error('reply rejected'))
+        : previous?.(command, {})
+    );
+    useChatStore
+      .getState()
+      .enqueueHitlRequest({ kind: 'input', requestId: identity.request_id, identity, prompt: 'q' });
+    const hook = await renderCurrentReplyHook();
+    let accepted = true;
+    await act(async () => {
+      accepted = await hook.result.current.sendInput(identity, '保留草稿');
+    });
+    expect(accepted).toBe(false);
+    expect(useChatStore.getState().pendingHitlRequests).toHaveLength(1);
+    expect(useChatStore.getState().submittedHitlIdentities).toEqual([]);
+    consoleError.mockRestore();
+    hook.unmount();
+  });
 
   it('does not let an earlier submission acknowledgement remove a reused-id successor', async () => {
     const original = {
@@ -3774,7 +4139,7 @@ describe('useTauriChat foreground turn recovery', () => {
     useChatStore
       .getState()
       .enqueueHitlRequest({ kind: 'input', requestId: 'reusable', identity: original });
-    const hook = renderHook(() => useTauriChat());
+    const hook = await renderCurrentReplyHook();
     let pending: Promise<boolean> | undefined;
     await act(async () => {
       pending = hook.result.current.sendInput(original, 'answer');
@@ -3816,7 +4181,7 @@ describe('useTauriChat foreground turn recovery', () => {
           prompt: 'choose',
           options: ['Continue'],
         });
-      const hook = renderHook(() => useTauriChat());
+      const hook = await renderCurrentReplyHook();
       await act(async () => {
         const submitted =
           kind === 'input'
@@ -3851,7 +4216,7 @@ describe('useTauriChat foreground turn recovery', () => {
       toolName: 'write_file',
       args: { path: 'second.txt' },
     });
-    const hook = renderHook(() => useTauriChat());
+    const hook = await renderCurrentReplyHook();
 
     await act(async () => {
       await hook.result.current.sendApproval(hitlIdentity('approval-first'), true);
@@ -3879,7 +4244,7 @@ describe('useTauriChat foreground turn recovery', () => {
       await hook.result.current.sendApproval(hitlIdentity('approval-second'), false, 'not now');
     });
     expect(useChatStore.getState().pendingHitlRequests).toEqual([]);
-    expect(useChatStore.getState().runStatus).toBe('running');
+    expect(useChatStore.getState().runStatus).toBe('waiting_approval');
     hook.unmount();
   });
 
@@ -3900,16 +4265,32 @@ describe('useTauriChat foreground turn recovery', () => {
       const previous = mocks.apiInvoke.getMockImplementation();
       mocks.apiInvoke.mockImplementation((command, args) => {
         if (command === `send_${kind}_response`) return reply.promise;
-        if (command === 'get_conversation') return Promise.resolve({ messages: [] });
+        if (command === 'get_conversation')
+          return Promise.resolve(
+            historyDomainFixture(
+              [],
+              String(args?.workspaceId ?? 'global'),
+              String(args?.id),
+              String(args?.workspaceGeneration ?? 'global')
+            )
+          );
         if (command === 'list_tool_executions') return Promise.resolve([]);
-        if (command === 'restore_conversation') return Promise.resolve({ success: true });
+        if (command === 'restore_conversation')
+          return Promise.resolve(
+            historyDomainRestore(
+              String(args?.workspaceId ?? 'global'),
+              String(args?.id),
+              String(args?.workspaceGeneration ?? 'global'),
+              String(args?.snapshotId)
+            )
+          );
         return previous?.(command, args);
       });
       useConversationStore.setState({
         workspaceId: 'global',
         activeId: activeSnapshot.conversation_id,
       });
-      const hook = renderHook(() => useTauriChat());
+      const waitingHook = renderHook(() => useTauriChat());
       await waitFor(() =>
         expect(
           useChatStore
@@ -3931,7 +4312,9 @@ describe('useTauriChat foreground turn recovery', () => {
             options: ['Continue'],
           });
       };
+      waitingHook.unmount();
       act(() => enqueue());
+      const hook = await renderCurrentReplyHook();
       let operation: Promise<boolean> | undefined;
       await act(async () => {
         operation =
@@ -4012,4 +4395,301 @@ describe('useTauriChat foreground turn recovery', () => {
       });
     }
   });
+  it('binds an early committed tool summary to its original generation only after the matching GUI admission', async () => {
+    useToolExecutionStore.getState().clear();
+    useConversationStore.setState({ workspaceId: 'global', activeId: 'early-tool-conversation' });
+    const admission = deferred<{ kind: string; root_turn_id: string; active_turn_id: string }>();
+    let root = '';
+    mocks.apiInvoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'get_active_chat_turn') return null;
+      if (command === 'replay_chat_events') return emptyReplay();
+      if (command === 'list_queued_chat_inputs') return { queue_revision: 0, items: [] };
+      if (command === 'send_chat_message') {
+        root = String((args?.request as { messageKey: string }).messageKey);
+        return admission.promise;
+      }
+      return { success: true };
+    });
+    const hook = renderHook(() => useTauriChat());
+    await waitFor(() => expect(mocks.listeners.has('execution://event')).toBe(true));
+    let sending: Promise<boolean> | undefined;
+    act(() => {
+      sending = hook.result.current.sendMessage('original input');
+    });
+    await waitFor(() => expect(root).not.toBe(''));
+    const tool = {
+      kind: 'tool',
+      event: 'started',
+      id: 'original-early-tool',
+      detail_ref: 'original-early-tool',
+      database_id: 'original-tool-database',
+      workspace_id: 'global',
+      conversation_id: 'early-tool-conversation',
+      owner: { kind: 'chat', message_id: root },
+      call_id: 'original-call',
+      name: 'shell',
+      args_preview: '',
+      status: 'running',
+      started_at: 1,
+    };
+    act(() => mocks.listeners.get('execution://event')?.({ payload: tool }));
+    expect(useToolExecutionStore.getState().tools[tool.id]?.workspace_generation).toBeUndefined();
+    await act(async () => {
+      admission.resolve({ kind: 'started', root_turn_id: root, active_turn_id: root });
+      expect(await sending).toBe(true);
+    });
+    expect(useToolExecutionStore.getState().tools[tool.id]?.workspace_generation).toBe('global');
+    act(() =>
+      mocks.listeners.get('execution://event')?.({
+        payload: { ...tool, event: 'completed', status: 'succeeded', finished_at: 2 },
+      })
+    );
+    expect(useToolExecutionStore.getState().tools[tool.id]?.status).toBe('succeeded');
+    expect(useToolExecutionStore.getState().tools[tool.id]?.workspace_generation).toBe('global');
+    hook.unmount();
+  });
+
+  it('routes a child tool summary through parent event metadata and preserves its child address', async () => {
+    const parentConversation = 'parent-tool-conversation';
+    const childConversation = 'child-tool-conversation';
+    const run = {
+      ...conflictRun('parent-tool-run', 'running'),
+      conversation_id: parentConversation,
+    };
+    useConversationStore.setState({ workspaceId: 'global', activeId: parentConversation });
+    useTaskRuntimeStore.setState({
+      activeRun: run,
+      taskScope: { workspaceId: 'global', workspaceGeneration: 'global' },
+      toolDatabaseOwner: {
+        run_id: run.run_id,
+        workspace_id: 'global',
+        workspace_generation: 'global',
+        database_id: 'child-tool-database',
+        product_data_generation: 'actual-child-database-generation',
+      },
+    });
+    ingestSubagentExecEvent({
+      workspace_id: 'global',
+      conversation_id: parentConversation,
+      run_id: run.run_id,
+      scope: 'subagent',
+      execution_id: 'child-execution',
+      event: 'started',
+      agent: 'explorer',
+      payload: { task: 'read original child output' },
+      framework_event: {
+        schema_version: 1,
+        event_id: 'child-start-event',
+        content_hash: 'child-start-hash',
+        sequence: 1,
+        stream_id: 'child-framework-stream',
+        turn_id: 'child-turn',
+        message_id: 'child-message',
+        execution_id: 'child-execution',
+        parent_event_id: 'parent-tool-event',
+        timestamp: '2026-11-17T10:00:00Z',
+        parent_agent: 'Echo',
+        agent_name: 'explorer',
+        parent_execution_id: null,
+        agent_path: 'primary/explorer',
+        agent_session_id: 'stable-child-session',
+        child_conversation_id: childConversation,
+        child_turn_id: 'child-turn',
+        child_message_id: 'child-message',
+      },
+    });
+    mocks.apiInvoke.mockImplementation(async (command: string) => {
+      if (command === 'get_active_chat_turn') return null;
+      if (command === 'replay_chat_events') return emptyReplay();
+      if (command === 'list_queued_chat_inputs') return { queue_revision: 0, items: [] };
+      return { success: true };
+    });
+    const hook = renderHook(() => useTauriChat());
+    await waitFor(() => expect(mocks.listeners.has('execution://event')).toBe(true));
+    const tool = {
+      kind: 'tool',
+      event: 'started',
+      id: 'child-tool-detail',
+      detail_ref: 'child-tool-detail',
+      database_id: 'child-tool-database',
+      workspace_id: 'global',
+      conversation_id: childConversation,
+      run_id: run.run_id,
+      owner: { kind: 'subagent', subagent_run_id: 'child-execution' },
+      call_id: 'child-call',
+      name: 'read_file',
+      args_preview: '',
+      status: 'running',
+      started_at: 1,
+    };
+    act(() => mocks.listeners.get('execution://event')?.({ payload: tool }));
+    expect(useToolExecutionStore.getState().tools[tool.id]).toMatchObject({
+      conversation_id: childConversation,
+      run_id: run.run_id,
+      owner: { kind: 'subagent', subagent_run_id: 'child-execution' },
+      workspace_generation: 'global',
+    });
+    expect(
+      useSubagentRunStore.getState().runs[subagentRunStoreKey(run.run_id, 'child-execution')]
+    ).toMatchObject({
+      conversationId: parentConversation,
+      childConversationId: childConversation,
+    });
+    act(() =>
+      mocks.listeners.get('execution://event')?.({
+        payload: { ...tool, id: 'foreign-child-tool', conversation_id: 'foreign-child' },
+      })
+    );
+    expect(useToolExecutionStore.getState().tools['foreign-child-tool']).toBeUndefined();
+    hook.unmount();
+  });
+
+  it.each([
+    'valid',
+    'prior background',
+    'database',
+    'scope',
+    'parent',
+    'product generation',
+    'scope generation',
+  ] as const)(
+    'validates the %s continued invocation independently of its stable owner and framework fallback',
+    async (variant) => {
+      // Source-congruent Rust JSON; global is the surface token, not this DB generation.
+      const call = JSON.parse(`{
+        "owner":{"database_id":"continued-tool-database","product_data_generation":"actual-global-product-generation",
+          "scope_id":"global","scope_generation":"actual-global-product-generation",
+          "owner_run_id":"first-parent","owner_conversation_id":"first-parent-conversation"},
+        "revision":"3","producer_epoch":"original-producer","execution_id":"continued-execution",
+        "session_id":"stable-child-session","agent_id":"reader","agent_role":"explorer",
+        "conversation_id":"stable-child-conversation","parent_run_id":"later-parent",
+        "parent_execution_id":null,"turn_id":"continued-child-turn","status":"running","outcome":null,"result":null
+      }`) as AgentInvocation;
+      const parent = {
+        ...conflictRun('later-parent', 'running'),
+        conversation_id: 'later-conversation',
+      };
+      const scope = { workspaceId: 'global', workspaceGeneration: 'global' };
+      useConversationStore.setState({ workspaceId: 'global', activeId: parent.conversation_id });
+      useTaskRuntimeStore.setState({
+        activeRun: parent,
+        taskScope: scope,
+        toolDatabaseOwner: {
+          run_id: parent.run_id,
+          workspace_id: 'global',
+          workspace_generation: 'global',
+          database_id: 'continued-tool-database',
+          product_data_generation: 'actual-global-product-generation',
+        },
+      });
+      ingestSubagentExecEvent({
+        workspace_id: 'global',
+        conversation_id: parent.conversation_id,
+        run_id: parent.run_id,
+        scope: 'subagent',
+        execution_id: call.execution_id,
+        event: 'started',
+        agent: 'explorer',
+        payload: {},
+        framework_event: {
+          schema_version: 1,
+          event_id: 'continued-start',
+          content_hash: 'continued-hash',
+          sequence: 1,
+          stream_id: 'continued-stream',
+          turn_id: call.turn_id,
+          message_id: 'continued-message',
+          execution_id: call.execution_id,
+          parent_event_id: 'parent-tool-event',
+          timestamp: '2026-11-18T00:00:00Z',
+          parent_agent: 'Echo',
+          agent_name: 'explorer',
+          parent_execution_id: null,
+          agent_path: 'primary/explorer',
+          agent_session_id: call.session_id,
+          child_conversation_id: call.conversation_id,
+          child_turn_id: call.turn_id,
+          child_message_id: 'continued-message',
+        },
+      });
+      ingestOrdinaryInvocations([call], scope, parent);
+      const key = subagentRunStoreKey(parent.run_id, call.execution_id);
+      expect(useSubagentRunStore.getState().runs[key]).toMatchObject({
+        conversationId: parent.conversation_id,
+        childConversationId: call.conversation_id,
+        invocation: {
+          owner: {
+            owner_run_id: 'first-parent',
+            owner_conversation_id: 'first-parent-conversation',
+          },
+        },
+      });
+      if (variant === 'database') call.owner.database_id = 'foreign-database';
+      if (variant === 'scope') call.owner.scope_id = 'foreign-scope';
+      if (variant === 'parent') call.parent_run_id = 'foreign-parent';
+      if (variant === 'product generation') call.owner.product_data_generation = 'foreign-product';
+      if (variant === 'scope generation') call.owner.scope_generation = 'foreign-product';
+      mocks.apiInvoke.mockImplementation(async (command: string) => {
+        if (command === 'get_active_chat_turn') return null;
+        if (command === 'replay_chat_events') return emptyReplay();
+        if (command === 'list_queued_chat_inputs') return { queue_revision: 0, items: [] };
+        return { success: true };
+      });
+      const hook = renderHook(() => useTauriChat());
+      await waitFor(() => expect(mocks.listeners.has('execution://event')).toBe(true));
+      const tool = {
+        kind: 'tool',
+        event: 'finished',
+        id: 'continued-live-detail',
+        detail_ref: 'continued-live-detail',
+        database_id: 'continued-tool-database',
+        workspace_id: 'global',
+        conversation_id: call.conversation_id,
+        run_id: parent.run_id,
+        owner: { kind: 'subagent' as const, subagent_run_id: call.execution_id },
+        call_id: 'continued-live-call',
+        name: 'read_file',
+        args_preview: '',
+        status: 'failed' as const,
+        started_at: 1,
+        finished_at: 2,
+      };
+      if (variant === 'prior background') {
+        useToolExecutionStore.getState().ingest({
+          ...tool,
+          workspace_generation: 'global',
+          status: 'running',
+          finished_at: null,
+        });
+        useTaskRuntimeStore.setState({
+          activeRun: { ...parent, run_id: 'new-foreground-run' },
+          toolDatabaseOwner: {
+            ...useTaskRuntimeStore.getState().toolDatabaseOwner!,
+            run_id: 'new-foreground-run',
+          },
+        });
+      }
+      act(() => mocks.listeners.get('execution://event')?.({ payload: tool }));
+      if (variant === 'valid' || variant === 'prior background') {
+        expect(useToolExecutionStore.getState().tools[tool.id]).toMatchObject({
+          status: 'failed',
+          conversation_id: 'stable-child-conversation',
+          run_id: parent.run_id,
+          workspace_generation: 'global',
+        });
+      } else {
+        expect(useToolExecutionStore.getState().tools[tool.id]).toBeUndefined();
+        // A formerly accepted detail cannot bypass a now invalid invocation either.
+        useToolExecutionStore.getState().ingest({
+          ...tool,
+          workspace_generation: 'global',
+          status: 'running',
+          finished_at: null,
+        });
+        act(() => mocks.listeners.get('execution://event')?.({ payload: tool }));
+        expect(useToolExecutionStore.getState().tools[tool.id]?.status).toBe('running');
+      }
+      hook.unmount();
+    }
+  );
 });

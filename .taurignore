@@ -1,0 +1,18 @@
+# 前端热更新由Vite负责；它的缓存/构建写入不能重启原生后端。
+web-frontend/*
+# Tauri仍需发现前端清单来解析原beforeDevCommand的工作目录。
+!web-frontend/package.json
+!web-frontend/package-lock.json
+**/node_modules/
+**/.vite/
+**/.vite-temp/
+**/dist/
+# 本地运行数据与工程证据也不是Rust输入。
+.echo-semantic/
+.echo/
+.eclip/
+.eko/
+target/
+
+# PDF 库测试的临时转换产物不触发原生壳重编译。
+**/toPdfViaTempFile*

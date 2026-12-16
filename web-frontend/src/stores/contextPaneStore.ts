@@ -7,18 +7,19 @@ export type SubagentPaneTarget = {
   subagentRunId: string;
 };
 
-export type ContextPaneTarget =
-  | { kind: 'tasks' }
-  | { kind: 'browser' }
-  | { kind: 'files' }
-  | SubagentPaneTarget;
+/**
+ * 绑定范围的任务定位请求。
+ *
+ * 只保存"要打开哪一项"的选择，不携带任务数据；范围与 run 一并带上，迟到的
+ * 定位不会命中另一个工作区或另一个 run 的同名任务。
+ */
+export type ContextPaneTarget = { kind: 'tasks' } | { kind: 'files' } | SubagentPaneTarget;
 
 interface ContextPaneState {
   target: ContextPaneTarget | null;
   returnTarget: SubagentPaneTarget | null;
   width: number;
   openTasks: () => void;
-  openBrowser: () => void;
   openFiles: () => void;
   openSubagent: (runId: string, subagentRunId: string) => void;
   close: () => void;
@@ -59,7 +60,7 @@ export function contextPaneWidthForViewport(
 
 function contextualToolTarget(
   state: ContextPaneState,
-  target: Extract<ContextPaneTarget, { kind: 'browser' | 'files' }>
+  target: Extract<ContextPaneTarget, { kind: 'files' }>
 ): Partial<ContextPaneState> {
   const returnTarget = state.target?.kind === 'subagent' ? state.target : state.returnTarget;
   return { target, returnTarget };
@@ -70,7 +71,6 @@ export const useContextPaneStore = create<ContextPaneState>((set) => ({
   returnTarget: null,
   width: initialWidth(),
   openTasks: () => set({ target: { kind: 'tasks' }, returnTarget: null }),
-  openBrowser: () => set((state) => contextualToolTarget(state, { kind: 'browser' })),
   openFiles: () => set((state) => contextualToolTarget(state, { kind: 'files' })),
   openSubagent: (runId, subagentRunId) =>
     set({ target: { kind: 'subagent', runId, subagentRunId }, returnTarget: null }),

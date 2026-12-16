@@ -1,9 +1,8 @@
 //! Tauri IPC commands for the TaskRuntime.
 //!
 //! Read-only query commands, mutations for creating/managing task runs,
-//! subagent execution, and route feedback learning.
+//! ordinary invocation control, and scoped Goal/continuation lifecycle.
 
-use crate::tauri::commands::chat::TauriExecutionProjector;
 use crate::tauri::error::IpcError;
 use crate::tauri::state::TauriState;
 
@@ -144,14 +143,250 @@ async fn require_scoped_run(
         })
 }
 
-async fn task_runtime_for_run(
-    state: &echo_agent_app_core::api::AppState,
-    workspace_id: &str,
+// Read paths consume only the already scoped SQL owner; UI inspection does
+// not need a foreground ToolExecutionScope and never creates a run.
+fn read_work_todos(
+    store: Arc<TaskRuntimeStore>,
     run_id: &str,
-) -> Result<(ScopedChatRuntime, Arc<TaskRuntimeStore>, TaskRun), IpcError> {
-    let (runtime, store) = task_runtime_for_workspace(state, workspace_id).await?;
-    let run = require_scoped_run(&store, workspace_id, run_id).await?;
-    Ok((runtime, store, run))
+    after_id: Option<&str>,
+    limit: u32,
+) -> Result<
+    echo_agent_app_core::api::tasks::task_runtime::WorkTodoPage,
+    echo_agent_app_core::api::tasks::task_runtime::StoreError,
+> {
+    use echo_agent_app_core::api::tasks::task_runtime::{StoreError, WorkArrangementStore};
+    let database = store.sqlite_database().ok_or_else(|| {
+        StoreError::InvalidPlan("original work-list SQL owner is unavailable".into())
+    })?;
+    WorkArrangementStore::bind(store, run_id, database.product_data_generation())
+        .and_then(|reader| reader.list(after_id, limit))
+        .map_err(|error| StoreError::InvalidPlan(error.to_string()))
+}
+
+fn read_agent_invocations(
+    store: Arc<TaskRuntimeStore>,
+    run_id: &str,
+    session_id: Option<&str>,
+    after_id: Option<&str>,
+    limit: u32,
+) -> Result<
+    echo_agent_app_core::api::tasks::task_runtime::AgentInvocationPage,
+    echo_agent_app_core::api::tasks::task_runtime::StoreError,
+> {
+    let mut page = store.agent_invocation_page(run_id, after_id, limit)?;
+    if let Some(session_id) = session_id {
+        page.items
+            .retain(|call| call.invocation.session_id == session_id);
+    }
+    Ok(page)
+}
+
+#[tauri::command]
+pub async fn list_work_todos(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    run_id: String,
+    after_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<echo_agent_app_core::api::tasks::task_runtime::WorkTodoPage, IpcError> {
+    let (_runtime, store, _) = task_runtime_for_generation_run(
+        &state.app_state,
+        &workspace_id,
+        &run_id,
+        Some(&workspace_generation),
+    )
+    .await?;
+    task_runtime_io(
+        &store,
+        "read current ordinary work-list page",
+        move |store| read_work_todos(store, &run_id, after_id.as_deref(), limit.unwrap_or(100)),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn list_agent_invocations(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    run_id: String,
+    session_id: Option<String>,
+    after_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<echo_agent_app_core::api::tasks::task_runtime::AgentInvocationPage, IpcError> {
+    let (_runtime, store, _) = task_runtime_for_generation_run(
+        &state.app_state,
+        &workspace_id,
+        &run_id,
+        Some(&workspace_generation),
+    )
+    .await?;
+    task_runtime_io(
+        &store,
+        "read current ordinary invocation page",
+        move |store| {
+            read_agent_invocations(
+                store,
+                &run_id,
+                session_id.as_deref(),
+                after_id.as_deref(),
+                limit.unwrap_or(100),
+            )
+        },
+    )
+    .await
+}
+
+fn validate_invocation_control_scope(
+    workspace: &str,
+    store: &TaskRuntimeStore,
+    target: &echo_agent_app_core::api::agent_control::OrdinaryInvocationTarget,
+) -> Result<(), IpcError> {
+    let database = store.sqlite_database().ok_or_else(|| {
+        IpcError::Validation("original invocation SQL owner is unavailable".into())
+    })?;
+    if target.workspace_id != workspace
+        || target.scope_generation != database.product_data_generation()
+    {
+        return Err(IpcError::Validation(
+            "invocation target belongs to another original workspace/database generation".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_agent_invocation_message(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    target: echo_agent_app_core::api::agent_control::OrdinaryInvocationTarget,
+    text: String,
+    command_id: String,
+) -> Result<echo_agent_app_core::api::agent_control::AgentControlReceipt, IpcError> {
+    use echo_agent_app_core::api::agent_control::{
+        AgentControlService, AgentMessageDelivery, AgentMessageRequest, AgentTarget,
+    };
+    let (runtime, store, source) = task_runtime_for_generation_run(
+        &state.app_state,
+        &workspace_id,
+        &target.parent_run_id,
+        Some(&workspace_generation),
+    )
+    .await?;
+    validate_invocation_control_scope(&workspace_id, &store, &target)?;
+    let pool = runtime.pool().ok_or_else(|| {
+        IpcError::Validation("original invocation source pool is unavailable".into())
+    })?;
+    let executor = pool
+        .existing_invocation_executor(&source.conversation_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| {
+            IpcError::Validation(
+                "original invocation source Agent is unavailable; no replacement was created"
+                    .into(),
+            )
+        })?;
+    let service = AgentControlService::for_invocations(
+        &runtime,
+        &executor,
+        state.app_state.agent_router.clone(),
+        state.app_state.workspace.registry.clone(),
+    )
+    .map_err(internal)?;
+    service
+        .message(AgentMessageRequest {
+            target: AgentTarget::AgentInvocation { target },
+            text,
+            command_id: Some(command_id),
+            message_id: None,
+            correlation_id: None,
+            delivery: AgentMessageDelivery::Live,
+            from: None,
+        })
+        .await
+        .map_err(internal)
+}
+
+#[tauri::command]
+pub async fn cancel_agent_invocation(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    target: echo_agent_app_core::api::agent_control::OrdinaryInvocationTarget,
+    command_id: String,
+    reason: Option<String>,
+) -> Result<echo_agent_app_core::api::agent_control::AgentControlReceipt, IpcError> {
+    use echo_agent_app_core::api::agent_control::{
+        AgentControlService, AgentInterruptRequest, AgentTarget,
+    };
+    let (runtime, store, source) = task_runtime_for_generation_run(
+        &state.app_state,
+        &workspace_id,
+        &target.parent_run_id,
+        Some(&workspace_generation),
+    )
+    .await?;
+    validate_invocation_control_scope(&workspace_id, &store, &target)?;
+    let pool = runtime.pool().ok_or_else(|| {
+        IpcError::Validation("original invocation source pool is unavailable".into())
+    })?;
+    let executor = pool
+        .existing_invocation_executor(&source.conversation_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| {
+            IpcError::Validation(
+                "original invocation source Agent is unavailable; no replacement was created"
+                    .into(),
+            )
+        })?;
+    let service = AgentControlService::for_invocations(
+        &runtime,
+        &executor,
+        state.app_state.agent_router.clone(),
+        state.app_state.workspace.registry.clone(),
+    )
+    .map_err(internal)?;
+    service
+        .interrupt(AgentInterruptRequest {
+            target: AgentTarget::AgentInvocation { target },
+            command_id,
+            reason: reason
+                .unwrap_or_else(|| "user requested cancellation of this invocation".into()),
+        })
+        .await
+        .map_err(internal)
+}
+
+#[tauri::command]
+pub async fn inspect_agent_invocation(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    target: echo_agent_app_core::api::agent_control::OrdinaryInvocationTarget,
+) -> Result<echo_agent_app_core::api::agent_control::AgentInspectResponse, IpcError> {
+    use echo_agent_app_core::api::agent_control::{AgentControlService, AgentTarget};
+    let (runtime, store, _) = task_runtime_for_generation_run(
+        &state.app_state,
+        &workspace_id,
+        &target.parent_run_id,
+        Some(&workspace_generation),
+    )
+    .await?;
+    validate_invocation_control_scope(&workspace_id, &store, &target)?;
+    let service = AgentControlService::for_invocation_reads(
+        &runtime,
+        state.app_state.agent_router.clone(),
+        state.app_state.workspace.registry.clone(),
+    )
+    .map_err(internal)?;
+    service
+        .inspect(AgentTarget::AgentInvocation { target })
+        .await
+        .map_err(internal)
 }
 
 // ── Commands ─────────────────────────────────────────────────────────────
@@ -171,57 +406,6 @@ pub async fn get_task_run(
     )
     .await?;
     get_scoped_run(&store, &workspace_id, &run_id).await
-}
-
-/// The one Requirement/Evidence completion report shared by every surface.
-#[tauri::command]
-pub async fn get_task_completion_gate(
-    state: tauri::State<'_, TauriState>,
-    workspace_id: String,
-    run_id: String,
-    workspace_generation: Option<String>,
-) -> Result<CompletionGateReport, IpcError> {
-    let (_runtime, store, _run) = task_runtime_for_generation_run(
-        &state.app_state,
-        &workspace_id,
-        &run_id,
-        workspace_generation.as_deref(),
-    )
-    .await?;
-    task_runtime_io(&store, "load TaskRun completion gate", move |store| {
-        store.completion_gate_report(&run_id)
-    })
-    .await
-}
-
-/// Confirm a Skip for one exact current-Goal requirement from the GUI.
-#[tauri::command]
-pub async fn skip_task_goal_requirement(
-    state: tauri::State<'_, TauriState>,
-    workspace_id: String,
-    workspace_generation: String,
-    run_id: String,
-    expected_goal_revision: u64,
-    requirement_id: String,
-    reason: String,
-) -> Result<CompletionGateReport, IpcError> {
-    let (_runtime, store, _run) = task_runtime_for_generation_run(
-        &state.app_state,
-        &workspace_id,
-        &run_id,
-        Some(&workspace_generation),
-    )
-    .await?;
-    task_runtime_io(&store, "skip TaskRun requirement", move |store| {
-        store.skip_goal_requirement(
-            &run_id,
-            expected_goal_revision,
-            &requirement_id,
-            &reason,
-            RunGoalActorSource::Gui,
-        )
-    })
-    .await
 }
 
 /// Event-folded long-horizon control state for the existing TaskRun.
@@ -303,53 +487,6 @@ pub async fn update_task_run_goal(
     .await
 }
 
-/// Send guidance through the safe point of one exact active Subagent attempt.
-#[tauri::command]
-pub async fn send_task_subagent_message(
-    state: tauri::State<'_, TauriState>,
-    workspace_id: String,
-    identity: SubagentControlIdentity,
-    instruction: String,
-) -> Result<SubagentControlReceipt, IpcError> {
-    let (_runtime, store, _run) =
-        task_runtime_for_run(&state.app_state, &workspace_id, &identity.run_id).await?;
-    echo_agent_app_core::api::tasks::task_runtime::SubagentControlService::new(store)
-        .send_message(identity, &instruction, SubagentControlActorSource::Gui)
-        .await
-        .map_err(internal)
-}
-
-/// Queue guidance for one exact future Subagent attempt.
-#[tauri::command]
-pub async fn queue_task_subagent_guidance(
-    state: tauri::State<'_, TauriState>,
-    workspace_id: String,
-    identity: SubagentControlIdentity,
-    instruction: String,
-) -> Result<SubagentControlReceipt, IpcError> {
-    let (_runtime, store, _run) =
-        task_runtime_for_run(&state.app_state, &workspace_id, &identity.run_id).await?;
-    echo_agent_app_core::api::tasks::task_runtime::SubagentControlService::new(store)
-        .queue_guidance_async(identity, instruction, SubagentControlActorSource::Gui)
-        .await
-        .map_err(internal)
-}
-
-/// Interrupt one exact Subagent attempt without pausing its parent TaskRun.
-#[tauri::command]
-pub async fn interrupt_task_subagent(
-    state: tauri::State<'_, TauriState>,
-    workspace_id: String,
-    identity: SubagentControlIdentity,
-) -> Result<SubagentControlReceipt, IpcError> {
-    let (_runtime, store, _run) =
-        task_runtime_for_run(&state.app_state, &workspace_id, &identity.run_id).await?;
-    echo_agent_app_core::api::tasks::task_runtime::SubagentControlService::new(store)
-        .interrupt_subagent(identity, SubagentControlActorSource::Gui)
-        .await
-        .map_err(internal)
-}
-
 /// Background command cells owned by the run, including bounded terminal facts.
 #[tauri::command]
 pub async fn list_task_background_cells(
@@ -402,7 +539,7 @@ pub async fn latest_task_run_for_conversation(
     Ok(run)
 }
 
-/// Finite formal-task inventory. This is a live read, not a snapshot session.
+/// Finite ordinary-run inventory. This is a live read, not a snapshot session.
 #[tauri::command]
 pub async fn list_task_runs(
     state: tauri::State<'_, TauriState>,
@@ -415,7 +552,7 @@ pub async fn list_task_runs(
     let (_runtime, store) =
         task_runtime_for_generation(&state.app_state, &workspace_id, Some(&workspace_generation))
             .await?;
-    task_runtime_io(&store, "list finite formal TaskRuns", move |store| {
+    task_runtime_io(&store, "list finite TaskRuns", move |store| {
         store.query_task_runs_page(
             &workspace_generation,
             &statuses.unwrap_or_default(),
@@ -426,46 +563,12 @@ pub async fn list_task_runs(
     .await
 }
 
-/// The structured plan attached to a run, or `None` if not yet generated.
-#[tauri::command]
-pub async fn get_task_plan(
-    state: tauri::State<'_, TauriState>,
-    workspace_id: String,
-    run_id: String,
-    workspace_generation: Option<String>,
-) -> Result<Option<PlanRevision>, IpcError> {
-    let (_runtime, store, _run) = task_runtime_for_generation_run(
-        &state.app_state,
-        &workspace_id,
-        &run_id,
-        workspace_generation.as_deref(),
-    )
-    .await?;
-    task_runtime_io(&store, "load TaskRun plan", move |store| {
-        store.get_plan_revision(&run_id)
-    })
-    .await
-}
-
-/// Todo projection for a run — what the right-rail Todo panel renders from.
-#[tauri::command]
-pub async fn list_task_todos(
-    state: tauri::State<'_, TauriState>,
-    workspace_id: String,
-    run_id: String,
-    workspace_generation: Option<String>,
-) -> Result<Vec<TodoItem>, IpcError> {
-    let (_runtime, store, _run) = task_runtime_for_generation_run(
-        &state.app_state,
-        &workspace_id,
-        &run_id,
-        workspace_generation.as_deref(),
-    )
-    .await?;
-    task_runtime_io(&store, "list TaskRun todos", move |store| {
-        store.list_todos(&run_id)
-    })
-    .await
+#[derive(Debug, serde::Serialize)]
+pub struct ScopedTaskEventPage {
+    #[serde(flatten)]
+    pub page: TaskEventPage,
+    pub tool_database_id: String,
+    pub tool_product_data_generation: String,
 }
 
 /// One bounded journal page; an unread suffix remains explicit to the GUI.
@@ -477,23 +580,38 @@ pub async fn list_task_events(
     since_seq: Option<String>,
     limit: Option<usize>,
     workspace_generation: Option<String>,
-) -> Result<TaskEventPage, IpcError> {
+) -> Result<ScopedTaskEventPage, IpcError> {
     let since = since_seq
         .as_deref()
         .unwrap_or("0")
         .parse::<i64>()
         .map_err(|error| IpcError::Validation(format!("invalid event sequence: {error}")))?;
-    let (_runtime, store, _run) = task_runtime_for_generation_run(
+    let (runtime, store, _run) = task_runtime_for_generation_run(
         &state.app_state,
         &workspace_id,
         &run_id,
         workspace_generation.as_deref(),
     )
     .await?;
-    task_runtime_io(&store, "read finite TaskRun event page", move |store| {
+    let tool_database_id = runtime
+        .tool_executions()
+        .database_id()
+        .map_err(internal)?
+        .to_owned();
+    let tool_product_data_generation = runtime
+        .sqlite_database()
+        .map_err(internal)?
+        .product_data_generation()
+        .to_owned();
+    let page = task_runtime_io(&store, "read finite TaskRun event page", move |store| {
         store.query_task_event_page(&run_id, since, limit.unwrap_or(256))
     })
-    .await
+    .await?;
+    Ok(ScopedTaskEventPage {
+        page,
+        tool_database_id,
+        tool_product_data_generation,
+    })
 }
 
 /// Artifacts produced by a run (files, reports, charts, traces).
@@ -513,52 +631,6 @@ pub async fn list_task_artifacts(
     .await?;
     task_runtime_io(&store, "list TaskRun artifacts", move |store| {
         store.list_artifacts(&run_id)
-    })
-    .await
-}
-
-/// Reviews recorded against a task within a run (scoped to run_id + task_id
-/// so task-id collisions across runs don't bleed history).
-#[tauri::command]
-pub async fn list_task_reviews(
-    state: tauri::State<'_, TauriState>,
-    workspace_id: String,
-    run_id: String,
-    task_id: String,
-    workspace_generation: Option<String>,
-) -> Result<Vec<ReviewResult>, IpcError> {
-    let (_runtime, store, _run) = task_runtime_for_generation_run(
-        &state.app_state,
-        &workspace_id,
-        &run_id,
-        workspace_generation.as_deref(),
-    )
-    .await?;
-    task_runtime_io(&store, "list TaskRun reviews", move |store| {
-        store.list_reviews(&run_id, &task_id)
-    })
-    .await
-}
-
-/// The execution summary a subagent produced for a task — used by the Summary
-/// Chain (downstream subagents consume this instead of raw chat history).
-#[tauri::command]
-pub async fn get_task_summary(
-    state: tauri::State<'_, TauriState>,
-    workspace_id: String,
-    run_id: String,
-    task_id: String,
-    workspace_generation: Option<String>,
-) -> Result<Option<TaskExecutionSummary>, IpcError> {
-    let (_runtime, store, _run) = task_runtime_for_generation_run(
-        &state.app_state,
-        &workspace_id,
-        &run_id,
-        workspace_generation.as_deref(),
-    )
-    .await?;
-    task_runtime_io(&store, "load TaskRun summary", move |store| {
-        store.get_summary(&run_id, &task_id)
     })
     .await
 }
@@ -585,36 +657,68 @@ pub async fn list_recovery_blockers(
     .await
 }
 
-/// Resolve an indeterminate side effect after the user inspected the
-/// workspace. Retry must use `retry_blocked_task` so driver admission,
-/// generation pinning, and blocker classification remain one transaction.
+/// 用户已核对原执行效果后仅解除该来源的恢复屏障。接口不接受自动重放
+/// 或模型决策参数；恢复、工具调用和目标结算仍由各自原owner独立处理。
 #[tauri::command]
-pub async fn resolve_recovery_task(
+pub async fn resolve_recovery_execution(
     state: tauri::State<'_, TauriState>,
     workspace_id: String,
     workspace_generation: String,
     run_id: String,
-    task_id: String,
-    decision: String,
+    execution_id: Option<String>,
+    call_id: Option<String>,
+    reason: String,
 ) -> Result<(), IpcError> {
-    let decision = match decision.as_str() {
-        "skip" => RecoveryDecision::Skip,
-        _ => {
-            return Err(IpcError::Validation(
-                "recovery decision must be 'skip'; use retry_blocked_task for retry".to_string(),
-            ));
-        }
-    };
-    let (_runtime, store, _run) = task_runtime_for_generation_run(
+    resolve_recovery_execution_in_state(
         &state.app_state,
-        &workspace_id,
-        &run_id,
-        Some(&workspace_generation),
+        workspace_id,
+        workspace_generation,
+        run_id,
+        execution_id,
+        call_id,
+        reason,
     )
-    .await?;
-    task_runtime_io(&store, "resolve TaskRun recovery", move |store| {
-        store.resolve_recovery_task(&run_id, &task_id, decision)
-    })
+    .await
+}
+
+async fn resolve_recovery_execution_in_state(
+    state: &echo_agent_app_core::api::AppState,
+    workspace_id: String,
+    workspace_generation: String,
+    run_id: String,
+    execution_id: Option<String>,
+    call_id: Option<String>,
+    reason: String,
+) -> Result<(), IpcError> {
+    if workspace_id.trim().is_empty() || workspace_generation.trim().is_empty() {
+        return Err(IpcError::Validation(
+            "original workspace identity and generation are required".into(),
+        ));
+    }
+    if reason.trim().is_empty() {
+        return Err(IpcError::Validation("请填写已检查原执行效果的说明".into()));
+    }
+    let (runtime, store, _) =
+        task_runtime_for_generation_run(state, &workspace_id, &run_id, Some(&workspace_generation))
+            .await?;
+    let generation = store.lease_foreground_generation().map_err(internal)?;
+    task_runtime_io(
+        &store,
+        "release user-inspected original execution barrier",
+        move |store| {
+            // 两份原receipt随真正blocking工作保活；调用者停止观察也不会使
+            // workspace relink/删除或TaskRuntime代际越过尚未结算的原操作。
+            let _runtime = runtime;
+            let _generation = generation;
+            store.resolve_recovery_execution(
+                &run_id,
+                execution_id.as_deref(),
+                call_id.as_deref(),
+                RecoveryDecision::Skip,
+                &reason,
+            )
+        },
+    )
     .await
 }
 
@@ -624,6 +728,7 @@ fn internal<E: std::fmt::Display>(e: E) -> IpcError {
     IpcError::Internal(e.to_string())
 }
 
+#[cfg(test)]
 async fn settle_gui_resume_error(
     lease: echo_agent_app_core::api::foreground_turn::ForegroundTurnLease,
     error: echo_agent_app_core::api::chat_driver::ChatTurnError,
@@ -636,15 +741,13 @@ async fn settle_gui_resume_error(
     }
     lease
         .settle_after_observers(echo_agent_app_core::api::chat_driver::TurnOutcome::Failed(
-            echo_agent::error::AgentFailure::message("planned_resume", error.to_string()),
+            echo_agent::error::AgentFailure::message("run_resume", error.to_string()),
         ))
         .await
         .map(|_| ())
 }
 
-/// Resume a paused run. Transitions `Paused → Running` and re-launches the
-/// executor, which re-reads the plan from the store and skips already-completed
-/// tasks.
+/// Resume an in-process paused run, or queue a new Agent message after a process interruption.
 #[tauri::command]
 pub async fn resume_task_run(
     state: tauri::State<'_, TauriState>,
@@ -652,131 +755,53 @@ pub async fn resume_task_run(
     workspace_id: String,
     workspace_generation: String,
     run_id: String,
-) -> Result<TaskRunResumeReceipt, IpcError> {
-    let (runtime, store, _) = task_runtime_for_generation_run(
+) -> Result<serde_json::Value, IpcError> {
+    let (runtime, store, run) = task_runtime_for_generation_run(
         &state.app_state,
         &workspace_id,
         &run_id,
         Some(&workspace_generation),
     )
     .await?;
+    if run.status == TaskRunStatus::Interrupted {
+        let address = echo_agent_app_core::api::agent_router::AgentAddress::new(
+            echo_agent_app_core::api::workspace::WorkspaceId::from_raw(workspace_id.clone()),
+            run.conversation_id.clone(),
+        );
+        let text = format!(
+            "先读取本会话已保存的消息、Todo和真实结果，再继续之前的工作：{}。上次运行已中断；效果不明的写操作先检查，不自动重发。",
+            run.goal
+        );
+        let mut message = echo_agent_app_core::api::agent_router::AgentMessage::agent_text(
+            None,
+            address,
+            text.clone(),
+        );
+        message.message_id =
+            echo_agent_app_core::api::agent_control::interrupted_run_resume_message_id(
+                &workspace_id,
+                &run.conversation_id,
+                &run_id,
+                &text,
+            );
+        let delivery = state
+            .app_state
+            .send_agent_message_owned(message)
+            .await
+            .map_err(internal)?;
+        return Ok(serde_json::json!({
+            "kind": "followup_queued",
+            "previous_run_id": run_id,
+            "delivery": delivery,
+        }));
+    }
     let state_run_id = run_id.clone();
     let run_state = task_runtime_io(&store, "load TaskRun resume state", move |store| {
         store.get_run_state(&state_run_id)
     })
     .await?;
-    if run_state.as_ref().is_some_and(|snapshot| {
-        snapshot.execution_profile.is_conversation_turn()
-            && snapshot
-                .continuation
-                .as_ref()
-                .is_some_and(|continuation| continuation.enabled)
-    }) {
-        return resume_continuation_run(&state, app, runtime, store, run_id, run_state).await;
-    }
-    let conversation_id = run_state
-        .as_ref()
-        .map(|snapshot| snapshot.run.conversation_id.clone())
-        .ok_or_else(|| IpcError::Validation("TaskRun not found".to_string()))?;
-    let expected_resume =
-        echo_agent_app_core::api::tasks::task_runtime::TaskRunResumeIdentity::capture(
-            run_state
-                .as_ref()
-                .ok_or_else(|| IpcError::Validation("TaskRun not found".to_string()))?,
-        );
-    let turn_id = uuid::Uuid::new_v4().to_string();
-    let lease = runtime
-        .begin_turn(
-            &state.app_state.session.foreground_turns,
-            echo_agent_app_core::api::foreground_turn::ForegroundTurnSurface::Gui,
-            &conversation_id,
-            turn_id,
-        )
-        .await
-        .map_err(|error| IpcError::Validation(error.to_string()))?;
-    let pool_execution = match runtime.agent_for(&conversation_id).await {
-        Ok(execution) => execution,
-        Err(error) => {
-            lease
-                .settle_after_observers(echo_agent_app_core::api::chat_driver::TurnOutcome::Failed(
-                    echo_agent::error::AgentFailure::message("agent_pool", error.to_string()),
-                ))
-                .await
-                .map_err(internal)?;
-            return Err(IpcError::Validation(error.to_string()));
-        }
-    };
-    let primary_agent = pool_execution.agent();
-    let cancel = lease.cancellation_token();
-    let execution_projector = Arc::new(TauriExecutionProjector::new(
-        app,
-        state.app_state.storage.tool_executions.clone(),
-        state.app_state.storage.chat_events.clone(),
-        store.clone(),
-    ));
-    let trace_sink: echo_agent_app_core::api::tasks::task_runtime::ExecSink = Arc::new(move |ev| {
-        execution_projector.emit(ev);
-    });
-    let launch = match echo_agent_app_core::api::tasks::task_runtime::launch_task_run_resume(
-        store,
-        expected_resume,
-        primary_agent,
-        Some(pool_execution),
-        runtime.review_integration(),
-        Some(trace_sink),
-        cancel,
-        Some(runtime.workspace_io_invocation()),
-    )
-    .await
-    {
-        Ok(launch) => launch,
-        Err(error) => {
-            let driver_error = echo_agent_app_core::api::chat_driver::ChatTurnError::from(error);
-            let error = internal(&driver_error);
-            settle_gui_resume_error(lease, driver_error)
-                .await
-                .map_err(internal)?;
-            return Err(error);
-        }
-    };
-    tokio::spawn(async move {
-        let launched_run_id = launch.run_id.clone();
-        let outcome = match launch.wait().await {
-            Ok(echo_agent_app_core::api::tasks::task_runtime::RunOutcome::Completed) => {
-                tracing::info!(run_id = %launched_run_id, "resumed run completed");
-                echo_agent_app_core::api::chat_driver::TurnOutcome::Completed
-            }
-            Ok(echo_agent_app_core::api::tasks::task_runtime::RunOutcome::Cancelled) => {
-                echo_agent_app_core::api::chat_driver::TurnOutcome::Cancelled
-            }
-            Ok(other) => {
-                tracing::warn!(run_id = %launched_run_id, ?other, "resumed run ended non-completed");
-                echo_agent_app_core::api::chat_driver::TurnOutcome::Failed(
-                    echo_agent::error::AgentFailure::message(
-                        "planned_resume",
-                        format!("planned resume ended with {other:?}"),
-                    ),
-                )
-            }
-            Err(error) => {
-                tracing::error!(run_id = %launched_run_id, %error, "resumed run executor error");
-                if let Err(error) = settle_gui_resume_error(lease, error).await {
-                    tracing::error!(run_id = %launched_run_id, %error, "resumed run foreground settlement failed");
-                }
-                return;
-            }
-        };
-        if let Err(error) = lease.settle_after_observers(outcome).await {
-            tracing::error!(run_id = %launched_run_id, %error, "resumed run foreground settlement failed");
-        }
-    });
-    tracing::info!(run_id = %run_id, "task run resumed -> Running");
-
-    Ok(TaskRunResumeReceipt {
-        kind: TaskRunResumeKind::Resumed,
-        run_id,
-        turn_id: None,
-    })
+    let receipt = resume_continuation_run(&state, app, runtime, store, run_id, run_state).await?;
+    serde_json::to_value(receipt).map_err(internal)
 }
 
 async fn resume_continuation_run(
@@ -878,14 +903,33 @@ async fn resume_continuation_run(
             return Err(IpcError::Validation(error.to_string()));
         }
     };
-    let sink = crate::tauri::commands::chat::tauri_chat_sink(
+    let sink = match crate::tauri::commands::chat::tauri_scoped_chat_sink(
         app.clone(),
-        runtime.execution_scope().workspace_id().to_string(),
+        &runtime,
         turn_id.clone(),
         Some(conversation_id.clone()),
-        state.app_state.storage.tool_executions.clone(),
-        state.app_state.storage.chat_events.clone(),
-    );
+        // Optional display bounds do not change the original resume admission.
+        echo_agent_app_core::api::chat_preview::ChatPreviewScope::capture(
+            &runtime,
+            conversation_id.clone(),
+        )
+        .ok(),
+        &lease,
+    ) {
+        Ok(sink) => sink,
+        Err(error) => {
+            lease
+                .settle_after_observers(echo_agent_app_core::api::chat_driver::TurnOutcome::Failed(
+                    echo_agent::error::AgentFailure::message(
+                        "tool_projection_owner",
+                        error.to_string(),
+                    ),
+                ))
+                .await
+                .map_err(internal)?;
+            return Err(IpcError::Validation(error.to_string()));
+        }
+    };
     let _ = sink.on_event(
         echo_agent_app_core::api::chat_driver::ChatDriverEvent::TurnStatus {
             status: "running".to_string(),
@@ -915,6 +959,12 @@ async fn resume_continuation_run(
             &state.app_state,
             hitl_scope,
         )),
+    );
+    let hitl_provider = crate::tauri::commands::chat::invocation_routed_gui_provider(
+        &app,
+        &state.app_state,
+        &runtime,
+        hitl_provider,
     );
     let resources = Arc::new(echo_agent_app_core::api::chat_resources::ChatResources {
         execution_scope: runtime.execution_scope().clone(),
@@ -981,211 +1031,6 @@ async fn resume_continuation_run(
         kind: TaskRunResumeKind::ContinuationResumed,
         run_id,
         turn_id: Some(turn_id),
-    })
-}
-
-/// Explicitly retry a Blocked (or Failed) task in a Paused (or Failed) run.
-///
-/// This is the only sanctioned way to re-run a task whose previous attempt
-/// completed but failed acceptance/review: the executor no longer
-/// auto-redispatches on acceptance failure (M7). Bumps `retry_count`,
-/// resets the task to Pending, transitions the run to Running, and spawns
-/// the executor. Title and description are preserved; the next attempt
-/// gets a fresh `execution_id = "{run_id}:{task_id}:{plan_revision}:{attempt}"`.
-///
-/// Honors the `max_retries` budget: returns a validation error when
-/// `retry_count >= max_retries`.
-#[tauri::command]
-pub async fn retry_blocked_task(
-    state: tauri::State<'_, TauriState>,
-    app: tauri::AppHandle,
-    workspace_id: String,
-    workspace_generation: String,
-    run_id: String,
-    task_id: String,
-) -> Result<TaskRetryReceipt, IpcError> {
-    let (runtime, store, run) = task_runtime_for_generation_run(
-        &state.app_state,
-        &workspace_id,
-        &run_id,
-        Some(&workspace_generation),
-    )
-    .await?;
-    let pool_execution = runtime
-        .agent_for(&run.conversation_id)
-        .await
-        .map_err(|error| IpcError::Validation(error.to_string()))?;
-    let primary_agent = pool_execution.agent();
-    let review_integration = runtime.review_integration();
-    let cancel = echo_agent::agent::CancellationToken::new();
-    // The pinned retry facade selects recovery or acceptance and mutates the
-    // run only after exact driver registration has completed.
-    let execution_projector = Arc::new(TauriExecutionProjector::new(
-        app,
-        state.app_state.storage.tool_executions.clone(),
-        state.app_state.storage.chat_events.clone(),
-        store.clone(),
-    ));
-    let trace_sink: echo_agent_app_core::api::tasks::task_runtime::ExecSink = Arc::new(move |ev| {
-        execution_projector.emit(ev);
-    });
-    let preparation = spawn_tauri_task_retry(
-        store,
-        primary_agent,
-        Some(pool_execution),
-        review_integration,
-        trace_sink,
-        cancel,
-        run_id.clone(),
-        task_id.clone(),
-        Some(runtime.workspace_io_invocation()),
-    )
-    .await
-    .map_err(|error| match error {
-        echo_agent_app_core::api::tasks::task_runtime::StoreError::InvalidPlan(message) => {
-            IpcError::Validation(message)
-        }
-        other => internal(other),
-    })?;
-    let (kind, next_attempt) = match preparation {
-        echo_agent_app_core::api::tasks::task_runtime::TaskRetryPreparation::Acceptance {
-            next_attempt,
-        } => (TaskRetryKind::RetryScheduled, Some(next_attempt)),
-        echo_agent_app_core::api::tasks::task_runtime::TaskRetryPreparation::Recovery => {
-            (TaskRetryKind::RecoveryRetryRecorded, None)
-        }
-    };
-    tracing::info!(run_id = %run_id, task_id = %task_id, ?preparation, "task retry prepared atomically");
-    Ok(TaskRetryReceipt {
-        kind,
-        run_id,
-        task_id,
-        next_attempt,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn spawn_tauri_task_retry(
-    store: Arc<TaskRuntimeStore>,
-    primary_agent: echo_agent_app_core::api::agent_handle::AgentHandle,
-    pool_execution: Option<echo_agent_app_core::api::agent_pool::AgentPoolExecutionLease>,
-    review_integration: Option<Arc<echo_agent_app_core::api::evolution::ReviewIntegration>>,
-    trace_sink: echo_agent_app_core::api::tasks::task_runtime::ExecSink,
-    cancel: echo_agent::agent::CancellationToken,
-    run_id: String,
-    task_id: String,
-    workspace_io: Option<echo_agent_app_core::api::state::WorkspaceIoInvocation>,
-) -> Result<
-    echo_agent_app_core::api::tasks::task_runtime::TaskRetryPreparation,
-    echo_agent_app_core::api::tasks::task_runtime::StoreError,
-> {
-    let driver_store = store.clone();
-    let driver_run_id = run_id.clone();
-    let supervisor_cancel = cancel.clone();
-    let (preparation, result_waiter) = store
-        .spawn_supervised_task_retry_async(
-        run_id,
-        task_id,
-        supervisor_cancel,
-        move || {
-            let memory_generation = review_integration
-                .as_ref()
-                .map(|integration| integration.lease_generation())
-                .transpose()
-                .map_err(|error| {
-                    echo_agent_app_core::api::tasks::task_runtime::StoreError::InvalidPlan(format!(
-                        "memory generation unavailable: {error}"
-                    ))
-                })?;
-            Ok(memory_generation)
-        },
-        move |memory_generation, mut receipt_owner| async move {
-            if let Some(generation) = memory_generation.as_ref() {
-                receipt_owner.retain(generation.clone())?;
-            }
-            if let Some(execution) = pool_execution {
-                receipt_owner.retain(execution)?;
-            }
-            let run_store = primary_agent.read(|agent| agent.run_store().cloned()).await;
-            let reviewer_llm = primary_agent
-                .read(|agent| agent.llm_client().cloned())
-                .await;
-            let outcome = echo_agent_app_core::api::tasks::task_runtime::execute_run(
-                driver_store.clone(),
-                Some(primary_agent),
-                reviewer_llm,
-                memory_generation,
-                run_store,
-                Some(trace_sink),
-                &driver_run_id,
-                cancel,
-                echo_agent_app_core::api::tasks::task_runtime::MemoryPolicy::BestEffortSettled,
-                workspace_io,
-            )
-            .await;
-            match outcome {
-                Ok(echo_agent_app_core::api::tasks::task_runtime::RunOutcome::Completed) => {
-                    tracing::info!(run_id = %driver_run_id, "retried run completed");
-                }
-                Ok(other) => {
-                    tracing::warn!(run_id = %driver_run_id, ?other, "retried run ended non-completed");
-                }
-                Err(error) => {
-                    tracing::error!(run_id = %driver_run_id, %error, "retried run executor error");
-                    return Err(echo_agent_app_core::api::chat_driver::ChatTurnError::from(error));
-                }
-            }
-            Ok(())
-        },
-        )
-        .await?;
-    drop(result_waiter);
-    Ok(preparation)
-}
-
-/// Atomically update tasks and their relations against an expected revision.
-#[tauri::command]
-pub async fn update_tasks(
-    state: tauri::State<'_, TauriState>,
-    workspace_id: String,
-    workspace_generation: String,
-    run_id: String,
-    request: TaskUpdateRequest,
-) -> Result<PlanRevision, IpcError> {
-    let (runtime, store, run) = task_runtime_for_generation_run(
-        &state.app_state,
-        &workspace_id,
-        &run_id,
-        Some(&workspace_generation),
-    )
-    .await?;
-    let execution = runtime
-        .agent_for(&run.conversation_id)
-        .await
-        .map_err(|error| IpcError::Validation(error.to_string()))?;
-    let agent = execution.agent();
-    let service = echo_agent_app_core::api::tasks::task_runtime::task_revision_service_for_agent(
-        &agent,
-        store.clone(),
-        echo_agent_app_core::api::tasks::task_runtime::default_subagent_catalog(),
-    )
-    .await;
-    echo_agent_app_core::api::tasks::task_runtime::apply_task_update(
-        &service, store, &run_id, request,
-    )
-    .await
-    .map_err(|error| match error {
-        echo_agent::tasks::TaskRevisionError::RevisionConflict { .. }
-        | echo_agent::tasks::TaskRevisionError::InvalidInput { .. }
-        | echo_agent::tasks::TaskRevisionError::TaskNotFound { .. }
-        | echo_agent::tasks::TaskRevisionError::InvalidPatch { .. }
-        | echo_agent::tasks::TaskRevisionError::PolicyRejected { .. }
-        | echo_agent::tasks::TaskRevisionError::StoreRejected { .. } => {
-            IpcError::Validation(error.to_string())
-        }
-        echo_agent::tasks::TaskRevisionError::GraphNotFound { .. }
-        | echo_agent::tasks::TaskRevisionError::StoreUnsupported { .. }
-        | echo_agent::tasks::TaskRevisionError::Backend { .. } => internal(error),
     })
 }
 
@@ -1264,58 +1109,35 @@ pub async fn pause_task_run(
     })
 }
 
-/// Render the human-readable progress ledger derived from canonical run files.
-/// It is also written to `.eko/runtime/{run_id}/progress.md` for compact agent
-/// recovery context.
-#[tauri::command]
-pub async fn get_progress_ledger(
-    state: tauri::State<'_, TauriState>,
-    workspace_id: String,
-    run_id: String,
-    workspace_generation: Option<String>,
-) -> Result<String, IpcError> {
-    let (runtime, store, _) = task_runtime_for_generation_run(
-        &state.app_state,
-        &workspace_id,
-        &run_id,
-        workspace_generation.as_deref(),
-    )
-    .await?;
-    let workspace_root = runtime.execution_scope().root().to_path_buf();
-    task_runtime_io(&store, "write TaskRun progress ledger", move |store| {
-        echo_agent_app_core::api::tasks::task_runtime::write_progress(
-            &store,
-            &run_id,
-            Some(&workspace_root),
-        )
-    })
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use echo_agent::error::Result as ReactResult;
-    use echo_agent::llm::types::{ChatCompletionResponse, DeltaMessage, Message};
-    use echo_agent::llm::{ChatChunk, ChatRequest, ChatResponse, LlmClient};
-    use futures::future::BoxFuture;
-    use futures::stream::{self, BoxStream};
+
+    fn identified_sql_store(
+        workspace_id: &str,
+    ) -> anyhow::Result<(echo_agent::sqlite::SqliteDatabase, Arc<TaskRuntimeStore>)> {
+        let database = echo_agent::sqlite::SqliteDatabase::open_in_memory_core(
+            echo_agent::sqlite::DatabaseKind::Workspace,
+            "gui-task-runtime-fixture",
+            Some(workspace_id),
+        )?;
+        let store = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+            database.clone(),
+            workspace_id,
+        )?);
+        Ok((database, store))
+    }
 
     #[tokio::test]
     async fn gui_resume_pending_owner_rejection_keeps_foreground_nonterminal() -> anyhow::Result<()>
     {
-        use echo_agent::state::journal::{EventJournal, FileEventJournal};
-        use echo_agent::utils::fs::FileDurability;
         use echo_agent_app_core::api::chat_driver::ChatTurnError;
         use echo_agent_app_core::api::foreground_turn::{
             ForegroundTurnControl, ForegroundTurnSurface,
         };
-        use echo_agent_app_core::api::tasks::task_runtime::{
-            TaskRunResumeIdentity, launch_task_run_resume,
-        };
+        use echo_agent_app_core::api::tasks::task_runtime::TaskRunResumeIdentity;
 
-        let directory = tempfile::tempdir()?;
-        let store = TaskRuntimeStore::new_in_memory_with_shadow_root(directory.path())?;
+        let (database, store) = identified_sql_store("test")?;
         store.create_run(
             "gui-owner",
             "test",
@@ -1323,37 +1145,50 @@ mod tests {
             "message",
             DomainProfile::General,
             "preserve original owner",
-            "agent_task_plan",
+            "conversation_turn",
             AttendedMode::Attended,
         )?;
         store.transition_run("gui-owner", TaskRunStatus::Running)?;
         store.transition_run("gui-owner", TaskRunStatus::Paused)?;
         drop(store);
-        // Persist an unresolved original-owner fact with the official journal
-        // before reopening; this is a restart fixture, not completion evidence.
-        let journal_path = directory.path().join("gui-owner/events.jsonl");
-        let journal =
-            FileEventJournal::<serde_json::Value>::open(&journal_path, FileDurability::SyncData)?;
-        journal
-            .append(serde_json::json!({
-                "run_id":"gui-owner", "task_id":null, "step_id":"original-execution",
-                "event_type":"recovery_blocked", "timestamp":chrono::Utc::now(),
-                "payload":{"physical_owner_intent":{
-                    "run_id":"gui-owner", "owner_id":"original-owner",
-                    "execution_id":"original-execution", "workspace_id":"test",
-                    "physical_terminal_observed":false
-                }}
-            }))
-            .map_err(|error| anyhow::anyhow!("persist original owner: {error:?}"))?;
-        drop(journal);
-        let store = Arc::new(TaskRuntimeStore::new_in_memory_with_shadow_root(
-            directory.path(),
+        // Seed the current row of a previously accepted physical owner. This
+        // fixture reopens the SQL authority; it never appends to a retired file
+        // journal and never fabricates a physical completion receipt.
+        database.transaction_blocking(None, |transaction| {
+            use echo_agent::sqlite::rusqlite::params;
+            let content_id: String = transaction.query_row(
+                "SELECT payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='fold_residual' AND record_id='current'",
+                ["gui-owner"], |row| row.get(0),
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            let (_, bytes) = echo_agent::sqlite::get_content(transaction, &content_id)?
+                .ok_or_else(|| echo_agent::error::ReactError::Other("current run residual is missing".into()))?;
+            let mut residual: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            let intent = serde_json::json!({
+                "run_id":"gui-owner", "owner_id":"original-owner",
+                "execution_id":"original-execution", "workspace_id":"test",
+                "process_epoch":uuid::Uuid::new_v4().to_string(), "physical_terminal_observed":false,
+            });
+            let map = residual.get_mut("value").and_then(serde_json::Value::as_object_mut)
+                .ok_or_else(|| echo_agent::error::ReactError::Other("current residual value is not an object".into()))?;
+            map.insert("physical_owner_intents".into(), serde_json::json!({"original-owner":intent}));
+            let content_id = echo_agent::sqlite::put_json(transaction, echo_agent::sqlite::CODEC_JSON, &residual)?;
+            transaction.execute(
+                "UPDATE echo_agent_task_record SET payload_content_id=?1, status='pending' WHERE run_id=?2 AND record_kind='fold_residual' AND record_id='current'",
+                params![content_id, "gui-owner"],
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            Ok(())
+        })?;
+        let store = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+            database.clone(),
+            "test",
         )?);
         let snapshot = store
             .get_run_state("gui-owner")?
             .ok_or_else(|| anyhow::anyhow!("original run absent"))?;
         let expected = TaskRunResumeIdentity::capture(&snapshot);
-        let before = std::fs::read(&journal_path)?;
+        let before = serde_json::to_value(store.get_run_state("gui-owner")?)?;
+        let before_events = serde_json::to_value(store.list_events("gui-owner", 0)?)?;
         let control = ForegroundTurnControl::default();
         let lease = control.begin_scoped(
             "test",
@@ -1361,19 +1196,10 @@ mod tests {
             "gui-conversation",
             "resume-turn",
         )?;
-        let error = launch_task_run_resume(
-            store.clone(),
-            expected,
-            test_agent().map_err(anyhow::Error::msg)?,
-            None,
-            None,
-            None,
-            lease.cancellation_token(),
-            None,
-        )
-        .await
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("unresolved owner unexpectedly admitted"))?;
+        let error = store
+            .resume_task_run_expected(&expected)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("unresolved owner unexpectedly admitted"))?;
         assert!(
             matches!(&error, echo_agent_app_core::api::tasks::task_runtime::StoreError::RecoveryBlocked { run_id, .. } if run_id == "gui-owner")
         );
@@ -1382,7 +1208,14 @@ mod tests {
             matches!(&error, ChatTurnError::Observation {run_id, execution_id:None} if run_id == "gui-owner")
         );
         settle_gui_resume_error(lease, error).await?;
-        assert_eq!(std::fs::read(&journal_path)?, before);
+        assert_eq!(
+            serde_json::to_value(store.get_run_state("gui-owner")?)?,
+            before
+        );
+        assert_eq!(
+            serde_json::to_value(store.list_events("gui-owner", 0)?)?,
+            before_events
+        );
         assert!(!store.is_run_active("gui-owner"));
         assert!(
             control
@@ -1438,8 +1271,9 @@ mod tests {
 
     #[tokio::test]
     async fn task_runtime_scope_validation_fails_closed() -> Result<(), String> {
-        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
-        validate_store_workspace(&store, "test").map_err(|error| error.to_string())?;
+        let (_database, store) =
+            identified_sql_store("workspace-a").map_err(|error| error.to_string())?;
+        validate_store_workspace(&store, "workspace-a").map_err(|error| error.to_string())?;
 
         let store_error = validate_store_workspace(&store, "workspace-b")
             .err()
@@ -1458,7 +1292,7 @@ mod tests {
                 "scope-root",
                 DomainProfile::General,
                 "scope validation",
-                "agent_task_plan",
+                "conversation_turn",
                 AttendedMode::Attended,
             )
             .map_err(|error| error.to_string())?;
@@ -1479,271 +1313,128 @@ mod tests {
         }
         Ok(())
     }
-
-    struct TestLlmClient;
-
-    impl LlmClient for TestLlmClient {
-        fn chat(&self, _request: ChatRequest) -> BoxFuture<'_, ReactResult<ChatResponse>> {
-            Box::pin(async {
-                Ok(ChatResponse {
-                    message: Message::assistant("done".to_string()),
-                    finish_reason: Some("stop".to_string()),
-                    usage: None,
-                    raw: ChatCompletionResponse::default(),
-                })
-            })
-        }
-
-        fn chat_stream(
-            &self,
-            _request: ChatRequest,
-        ) -> BoxFuture<'_, ReactResult<BoxStream<'static, ReactResult<ChatChunk>>>> {
-            Box::pin(async {
-                let chunks = vec![
-                    Ok(ChatChunk {
-                        delta: DeltaMessage {
-                            content: Some("done".to_string()),
-                            ..DeltaMessage::default()
-                        },
-                        finish_reason: None,
-                        usage: None,
-                    }),
-                    Ok(ChatChunk {
-                        delta: DeltaMessage::default(),
-                        finish_reason: Some("stop".to_string()),
-                        usage: None,
-                    }),
-                ];
-                Ok(Box::pin(stream::iter(chunks)) as BoxStream<'static, ReactResult<ChatChunk>>)
-            })
-        }
-
-        fn model_name(&self) -> &str {
-            "test"
-        }
-    }
-
-    fn test_agent() -> Result<echo_agent_app_core::api::agent_handle::AgentHandle, String> {
-        echo_agent::agent::ReactAgentBuilder::new()
-            .model("test")
-            .llm_client(Arc::new(TestLlmClient))
-            .build()
-            .map(echo_agent_app_core::api::agent_handle::AgentHandle::new)
-            .map_err(|error| error.to_string())
-    }
-
-    async fn prepare_retry_run(
-        store: Arc<echo_agent_app_core::api::tasks::task_runtime::TaskRuntimeStore>,
-        run_id: &str,
-        task_id: &str,
-        recovery: bool,
-    ) -> Result<(), String> {
-        store
-            .create_run(
-                run_id,
-                "default",
-                "tauri:test",
-                "",
-                DomainProfile::General,
-                "retry from GUI",
-                "agent_task_plan",
-                AttendedMode::Attended,
-            )
-            .map_err(|error| error.to_string())?;
-        echo_agent_app_core::api::tasks::task_runtime::commit_task_plan(
-            store.clone(),
-            TaskPlan {
-                domain_binding: None,
-                plan_id: format!("{run_id}-plan"),
-                run_id: run_id.to_string(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: echo_agent_app_core::api::tasks::task_runtime::task_goal_sha256(
-                    "retry from GUI",
-                ),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: task_id.to_string(),
-                    title: "Retry task".to_string(),
-                    max_retries: 2,
-                    ..PlanTask::default()
-                }],
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        store
-            .transition_run(run_id, TaskRunStatus::Running)
-            .map_err(|error| error.to_string())?;
-        let (task_status, summary, run_status) = if recovery {
-            (
-                echo_agent::tasks::TaskStatus::Blocked(
-                    "mutating side effect is indeterminate after restart".to_string(),
-                ),
-                "mutating side effect is indeterminate after restart",
-                TaskRunStatus::Paused,
-            )
-        } else {
-            (
-                echo_agent::tasks::TaskStatus::Failed("acceptance failed".to_string()),
-                "acceptance failed",
-                TaskRunStatus::Failed,
-            )
+    #[tokio::test]
+    async fn ordinary_readers_keep_bound_current_pages_without_a_foreground_tool_scope()
+    -> anyhow::Result<()> {
+        use echo_agent_app_core::api::tasks::task_runtime::agent_invocation_store::{
+            AgentInvocationInput, AgentInvocationOutcome, AgentInvocationStatus,
+            AgentInvocationStore, AgentSessionInput,
         };
-        store
-            .set_task_status(run_id, task_id, task_status, None, Some(summary))
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run(run_id, run_status)
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    type RetryRuntimeSnapshot = (TaskRunStatus, Option<(TodoStatus, u32)>, usize);
-
-    fn snapshot(
-        store: &echo_agent_app_core::api::tasks::task_runtime::TaskRuntimeStore,
-        run_id: &str,
-    ) -> Result<RetryRuntimeSnapshot, String> {
-        let run = store
-            .get_run(run_id)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("run missing: {run_id}"))?;
-        let task = store
-            .list_todos(run_id)
-            .map_err(|error| error.to_string())?
-            .first()
-            .map(|task| (task.status, task.retry_count));
-        let event_count = store
-            .list_events(run_id, 0)
-            .map_err(|error| error.to_string())?
-            .len();
-        Ok((run.status, task, event_count))
-    }
-
-    fn trace_sink() -> echo_agent_app_core::api::tasks::task_runtime::ExecSink {
-        Arc::new(|_| {})
-    }
-
-    #[tokio::test]
-    async fn gui_retry_selects_acceptance_and_recovery_with_one_pinned_facade() -> Result<(), String>
-    {
-        for (run_id, recovery, expected) in [
-            (
-                "gui-acceptance",
-                false,
-                echo_agent_app_core::api::tasks::task_runtime::TaskRetryPreparation::Acceptance {
-                    next_attempt: 1,
+        use echo_agent_app_core::api::tasks::task_runtime::work_arrangement::{
+            WorkArrangementStore, WorkTodoInput, WorkTodoStatus,
+        };
+        let (database, store) = identified_sql_store("workspace-a")?;
+        store.create_run(
+            "ordinary-read-run",
+            "workspace-a",
+            "source-conversation",
+            "source-root",
+            DomainProfile::General,
+            "ordinary inspection",
+            "conversation_turn",
+            AttendedMode::Attended,
+        )?;
+        let todos = WorkArrangementStore::bind(
+            store.clone(),
+            "ordinary-read-run",
+            database.product_data_generation(),
+        )?;
+        for id in ["a", "b", "c"] {
+            todos.update(
+                WorkTodoInput {
+                    todo_id: id.into(),
+                    content: format!("工作项{id}🙂"),
+                    status: WorkTodoStatus::Pending,
                 },
-            ),
-            (
-                "gui-recovery",
-                true,
-                echo_agent_app_core::api::tasks::task_runtime::TaskRetryPreparation::Recovery,
-            ),
-        ] {
-            let store = Arc::new(
-                echo_agent_app_core::api::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                    .map_err(|error| error.to_string())?,
-            );
-            // Keep the original application owner alive through driver settlement.
-            let mut lifecycle = echo_agent_app_core::api::runtime::ApplicationLifecycleOwner::new(
-                echo_agent::agent::CancellationToken::new(),
-            );
-            lifecycle.bind_task_runtime(store.clone());
-            prepare_retry_run(store.clone(), run_id, "retry-task", recovery).await?;
-            let preparation = spawn_tauri_task_retry(
-                store.clone(),
-                test_agent()?,
-                None,
-                None,
-                trace_sink(),
-                echo_agent::agent::CancellationToken::new(),
-                run_id.to_string(),
-                "retry-task".to_string(),
-                None,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            assert_eq!(preparation, expected);
-            store
-                .shutdown_run_drivers()
-                .await
-                .map_err(|error| error.to_string())?;
-            lifecycle
-                .settle(
-                    echo_agent_app_core::api::runtime::ApplicationLifecycleReason::Shutdown,
-                    None,
-                )
-                .await
-                .into_result()
-                .map_err(|error| error.to_string())?;
+                0,
+            )?;
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn gui_recovery_retry_closed_admission_does_not_mutate_runtime() -> Result<(), String> {
-        let store = Arc::new(
-            echo_agent_app_core::api::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
+        let page = read_work_todos(store.clone(), "ordinary-read-run", None, 2)?;
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.next_after_id.as_deref(), Some("b"));
+        let tail = read_work_todos(
+            store.clone(),
+            "ordinary-read-run",
+            page.next_after_id.as_deref(),
+            2,
+        )?;
+        assert_eq!(tail.items.len(), 1);
+        assert!(tail.next_after_id.is_none());
+        assert_eq!(
+            serde_json::to_value(&page)?
+                .pointer("/items/0/revision")
+                .and_then(serde_json::Value::as_str),
+            Some("1")
         );
-        prepare_retry_run(store.clone(), "gui-closed", "retry-task", true).await?;
-        let before = snapshot(&store, "gui-closed")?;
+        assert!(read_work_todos(store.clone(), "ordinary-read-run", None, 0).is_err());
+        let calls = AgentInvocationStore::bind(
+            store.clone(),
+            "ordinary-read-run",
+            database.product_data_generation(),
+        )?;
+        calls.register_session(AgentSessionInput {
+            session_id: "ordinary-session".into(),
+            agent_id: "ordinary-session".into(),
+            agent_role: "explorer".into(),
+            conversation_id: "ordinary-session".into(),
+        })?;
+        let mut input = AgentInvocationInput {
+            execution_id: "first-execution".into(),
+            session_id: "ordinary-session".into(),
+            parent_run_id: "ordinary-read-run".into(),
+            parent_execution_id: Some("source-execution".into()),
+            turn_id: "first-turn".into(),
+            status: AgentInvocationStatus::Accepted,
+            outcome: None,
+            result: None,
+        };
+        let accepted = calls.record_call(input.clone(), 0)?;
+        input.status = AgentInvocationStatus::Running;
+        let running = calls.record_call(input.clone(), accepted.revision)?;
+        input.status = AgentInvocationStatus::Settled;
+        input.outcome = Some(AgentInvocationOutcome::Failed);
+        calls.record_call(input, running.revision)?;
+        let invocation_page = read_agent_invocations(
+            store.clone(),
+            "ordinary-read-run",
+            Some("ordinary-session"),
+            None,
+            1,
+        )?;
+        assert_eq!(invocation_page.items.len(), 1);
+        let actual = invocation_page
+            .items
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("original invocation was omitted"))?;
+        assert_eq!(
+            actual.invocation.outcome,
+            Some(AgentInvocationOutcome::Failed)
+        );
+        assert_eq!(actual.invocation.status, AgentInvocationStatus::Settled);
+        let target = echo_agent_app_core::api::agent_control::OrdinaryInvocationTarget {
+            workspace_id: "workspace-a".into(),
+            parent_run_id: "ordinary-read-run".into(),
+            session_id: "ordinary-session".into(),
+            execution_id: "first-execution".into(),
+            scope_generation: database.product_data_generation().into(),
+        };
+        validate_invocation_control_scope("workspace-a", &store, &target)?;
+        assert!(validate_invocation_control_scope("workspace-b", &store, &target).is_err());
+        let mut stale = target;
+        stale.scope_generation = "another-database-generation".into();
+        assert!(validate_invocation_control_scope("workspace-a", &store, &stale).is_err());
+        assert_eq!(
+            calls.call("first-execution")?.map(|call| call.revision),
+            running.revision.checked_add(1)
+        );
         store
-            .shutdown_run_drivers()
+            .shutdown_operations()
             .await
-            .map_err(|error| error.to_string())?;
-        let result = spawn_tauri_task_retry(
-            store.clone(),
-            test_agent()?,
-            None,
-            None,
-            trace_sink(),
-            echo_agent::agent::CancellationToken::new(),
-            "gui-closed".to_string(),
-            "retry-task".to_string(),
-            None,
-        )
-        .await;
-        assert!(result.is_err());
-        assert_eq!(before, snapshot(&store, "gui-closed")?);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn gui_retry_registration_infrastructure_failure_does_not_mutate_runtime()
-    -> Result<(), String> {
-        let store = Arc::new(
-            echo_agent_app_core::api::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
-        prepare_retry_run(store.clone(), "gui-registration", "retry-task", false).await?;
-        let before = snapshot(&store, "gui-registration")?;
-        store.fail_next_run_driver_registration_for_test();
-        let error = spawn_tauri_task_retry(
-            store.clone(),
-            test_agent()?,
-            None,
-            None,
-            trace_sink(),
-            echo_agent::agent::CancellationToken::new(),
-            "gui-registration".to_string(),
-            "retry-task".to_string(),
-            None,
-        )
-        .await
-        .err()
-        .ok_or_else(|| "GUI retry registration unexpectedly succeeded".to_string())?;
-        assert!(
-            error
-                .to_string()
-                .contains("injected TaskRun driver registration failure")
-        );
-        assert_eq!(before, snapshot(&store, "gui-registration")?);
+            .map_err(anyhow::Error::msg)?;
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "task_runtime_recovery_tests.rs"]
+mod task_runtime_recovery_tests;

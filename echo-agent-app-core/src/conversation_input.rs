@@ -602,11 +602,39 @@ fn input_observation_error(error: echo_agent::error::ReactError) -> Conversation
 #[derive(Clone)]
 pub struct ConversationInputService {
     log: Arc<ChatEventLog>,
+    workspace_id: Option<String>,
 }
 
 impl ConversationInputService {
     pub fn new(log: Arc<ChatEventLog>) -> Self {
-        Self { log }
+        Self {
+            log,
+            workspace_id: None,
+        }
+    }
+
+    pub(crate) fn for_workspace(log: Arc<ChatEventLog>, workspace_id: String) -> Self {
+        Self {
+            log,
+            workspace_id: Some(workspace_id),
+        }
+    }
+
+    fn validate_address(
+        &self,
+        address: &ConversationInputAddress,
+    ) -> Result<(), ConversationInputError> {
+        validate_address(address)?;
+        if self
+            .workspace_id
+            .as_deref()
+            .is_some_and(|scope| scope != address.workspace_id)
+        {
+            return Err(ConversationInputError::Validation(
+                "conversation input belongs to another captured workspace".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn submit(
@@ -628,7 +656,7 @@ impl ConversationInputService {
         attachments: Vec<crate::types::AttachmentData>,
         domain_plugin: Option<String>,
     ) -> Result<ConversationInputReceipt, ConversationInputError> {
-        validate_address(&address)?;
+        self.validate_address(&address)?;
         if input_id.trim().is_empty() {
             return Err(ConversationInputError::Validation(
                 "conversation input id must not be empty".to_string(),
@@ -650,6 +678,7 @@ impl ConversationInputService {
         domain_plugin: Option<String>,
         binding: ChannelInputBinding,
     ) -> Result<ConversationInputReceipt, ConversationInputError> {
+        self.validate_address(&address)?;
         let payload = ConversationInputPayload::new_for_channel(
             &address,
             text,
@@ -678,7 +707,7 @@ impl ConversationInputService {
         attachments: Vec<crate::types::AttachmentData>,
         domain_plugin: Option<String>,
     ) -> Result<ConversationInputReceipt, ConversationInputError> {
-        validate_address(&identity.address)?;
+        self.validate_address(&identity.address)?;
         let payload = ConversationInputPayload::new_with_domain(text, attachments, domain_plugin)?;
         let revision = identity.revision.checked_add(1).ok_or_else(|| {
             ConversationInputError::Validation("conversation input revision overflow".into())
@@ -704,7 +733,7 @@ impl ConversationInputService {
         &self,
         address: &ConversationInputAddress,
     ) -> Result<ConversationInputFrontier, ConversationInputError> {
-        validate_address(address)?;
+        self.validate_address(address)?;
         self.log.conversation_input_frontier(address).await
     }
 
@@ -714,6 +743,7 @@ impl ConversationInputService {
         expected_queue_revision: u64,
         turn_id: String,
     ) -> Result<ConversationInputProjection, ConversationInputError> {
+        self.validate_address(&identity.address)?;
         if turn_id.trim().is_empty() {
             return Err(ConversationInputError::Validation(
                 "conversation input turn id must not be empty".to_string(),
@@ -734,7 +764,7 @@ impl ConversationInputService {
         turn_id: &str,
         outcome: &crate::chat_driver::TurnOutcome,
     ) -> Result<Vec<ConversationInputReceipt>, ConversationInputError> {
-        validate_address(address)?;
+        self.validate_address(address)?;
         if turn_id.trim().is_empty() {
             return Err(ConversationInputError::Validation(
                 "conversation input settlement turn id must not be empty".to_string(),
@@ -755,6 +785,7 @@ impl ConversationInputService {
         attempt: &ConversationInputAttempt,
         outcome: &crate::chat_driver::TurnOutcome,
     ) -> Result<ConversationInputReceipt, ConversationInputError> {
+        self.validate_address(&attempt.identity.address)?;
         let outcome = match outcome {
             crate::chat_driver::TurnOutcome::Completed => ConversationInputOutcome::Completed,
             crate::chat_driver::TurnOutcome::Cancelled => ConversationInputOutcome::Cancelled,
@@ -770,7 +801,7 @@ impl ConversationInputService {
         address: &ConversationInputAddress,
         turn_id: String,
     ) -> Result<Option<ConversationInputProjection>, ConversationInputError> {
-        validate_address(address)?;
+        self.validate_address(address)?;
         if turn_id.trim().is_empty() {
             return Err(ConversationInputError::Validation(
                 "conversation input turn id must not be empty".to_string(),
@@ -785,6 +816,7 @@ impl ConversationInputService {
         &self,
         identity: ConversationInputIdentity,
     ) -> Result<ConversationInputReceipt, ConversationInputError> {
+        self.validate_address(&identity.address)?;
         self.log.cancel_conversation_input(identity).await
     }
 
@@ -799,6 +831,7 @@ impl ConversationInputService {
         identity: ConversationInputIdentity,
         expected_queue_revision: u64,
     ) -> Result<ConversationInputReceipt, ConversationInputError> {
+        self.validate_address(&identity.address)?;
         self.log
             .cancel_recovery_conversation_input(identity, expected_queue_revision)
             .await
@@ -810,7 +843,7 @@ impl ConversationInputService {
         expected_queue_revision: u64,
         input_ids: Vec<String>,
     ) -> Result<u64, ConversationInputError> {
-        validate_address(address)?;
+        self.validate_address(address)?;
         self.log
             .reorder_conversation_inputs(address, expected_queue_revision, input_ids)
             .await
@@ -824,6 +857,7 @@ impl ConversationInputService {
         attempt: ConversationInputAttempt,
         run_id: String,
     ) -> Result<ConversationInputReceipt, ConversationInputError> {
+        self.validate_address(&attempt.identity.address)?;
         self.log
             .append_conversation_input_fact(ConversationInputFact::TaskRunTargetBound {
                 attempt,
@@ -1125,22 +1159,11 @@ impl ConversationInputService {
         }
     }
 
-    #[cfg(feature = "channels")]
-    pub(crate) async fn accept_task_run_driver(
-        &self,
-        attempt: ConversationInputAttempt,
-    ) -> Result<ConversationInputReceipt, ConversationInputError> {
-        self.append_fact(ConversationInputFact::DriverAccepted {
-            attempt,
-            accepted_at_ms: echo_agent::utils::time::now_millis(),
-        })
-        .await
-    }
-
     async fn append_fact(
         &self,
         fact: ConversationInputFact,
     ) -> Result<ConversationInputReceipt, ConversationInputError> {
+        self.validate_address(&fact.identity().address)?;
         self.log.append_conversation_input_fact(fact).await
     }
 }
@@ -2917,7 +2940,7 @@ mod tests {
         let retention = ChatEventRetention {
             segment_rollover_bytes: 128,
             max_segments: 2,
-            max_replay_events: 4096,
+            max_replay_events: 4,
         };
         let log =
             Arc::new(ChatEventLog::open(&root, retention).map_err(|error| error.to_string())?);

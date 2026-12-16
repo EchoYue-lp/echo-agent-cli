@@ -1,22 +1,22 @@
-//! Lossless projection from canonical tool events into EKO's detail repository.
+//! Read-only notifications for tool results saved by the execution owner.
 //!
-//! The framework owns `ToolInvocation` and `ToolResult`; the application owns
-//! durable UI detail. This module is the only adapter between those layers. It
-//! does not maintain another event log, output file, cursor, or terminal state.
+//! Canonical events validate or query the original SQLite row. They never
+//! create, complete or retire a tool call on behalf of an async consumer.
 
 use crate::chat_driver::ChatDriverEvent;
-use crate::chat_event_log::ChatEventEnvelope;
+use crate::chat_event_log::{ChatEventEnvelope, ChatEventLog};
 use crate::tasks::task_runtime::TaskRuntimeStore;
 use crate::tasks::task_runtime::executor::{ExecEvent, ExecEventScope};
 use crate::tasks::task_runtime::types::RuntimeEventKind;
 use crate::tool_execution::{
-    ToolExecutionDetailChannel, ToolExecutionError, ToolExecutionMutation, ToolExecutionOwner,
-    ToolExecutionRepository, ToolExecutionStatus, ToolExecutionSummary,
+    ToolExecutionError, ToolExecutionOwner, ToolExecutionRepository, ToolExecutionStart,
+    ToolExecutionStatus, ToolExecutionSummary,
 };
 use echo_agent::agent::{AgentEvent, ToolInvocation};
-use echo_agent::tools::{ToolOutputChannel, ToolResult, ToolStreamEvent};
+use echo_agent::tools::ToolResult;
 use serde::Deserialize;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolExecutionProjectionError {
@@ -25,17 +25,11 @@ pub enum ToolExecutionProjectionError {
         event: &'static str,
         message: String,
     },
-    #[error("TaskRuntime store is required to resolve run {0}")]
-    RuntimeStoreUnavailable(String),
-    #[error("TaskRuntime run not found: {0}")]
-    RunNotFound(String),
-    #[error("failed to read TaskRuntime run {run_id}: {message}")]
-    RuntimeStore { run_id: String, message: String },
     #[error(transparent)]
     Repository(#[from] ToolExecutionError),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolExecutionProjectionKind {
     Started,
     Finished,
@@ -74,31 +68,103 @@ struct ToolCompletedPayload {
     result: ToolResult,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ToolOutputPayload {
-    call_id: String,
-    name: String,
-    channel: Option<String>,
-    chunk: Option<String>,
-    message: Option<String>,
-    percent: Option<u8>,
-}
-
-/// Sole app-core adapter from canonical event facts to tool-execution detail.
+/// Read-only adapter from canonical notifications to current tool detail.
 pub struct ToolExecutionProjector {
     repository: Arc<ToolExecutionRepository>,
-    task_runtime_store: Option<Arc<TaskRuntimeStore>>,
+    notified: Mutex<HashSet<(String, ToolExecutionProjectionKind)>>,
+}
+
+/// One original producer identity and its existing retirement/I/O receipt.
+/// This value is transient: address caches retain IDs, never a permanent host.
+#[derive(Clone)]
+pub(crate) struct ToolProjectionOwner {
+    pub(crate) repository: Arc<ToolExecutionRepository>,
+    pub(crate) task_runtime: Option<Arc<TaskRuntimeStore>>,
+    pub(crate) chat_events: Arc<ChatEventLog>,
+    _retention: echo_agent::tools::InvocationResourceGuard,
+}
+
+impl ToolProjectionOwner {
+    pub(crate) fn capture(
+        runtime: &crate::state::ScopedChatRuntime,
+    ) -> Result<Self, ToolExecutionProjectionError> {
+        let invalid = |message: &str| ToolExecutionProjectionError::InvalidPayload {
+            event: "tool_projection_owner",
+            message: message.to_owned(),
+        };
+        let database = runtime.business_database();
+        let workspace_id = runtime.execution_scope().workspace_id();
+        let repository = runtime.tool_executions();
+        let task_runtime = runtime.task_runtime();
+        let chat_events = runtime.chat_events();
+        let receipt = runtime.workspace_io_receipt();
+        if database.workspace_id() != Some(workspace_id)
+            || receipt.workspace_id() != workspace_id
+            || !repository.shares_database_owner(&database)?
+        {
+            return Err(invalid(
+                "captured tool projection owners belong to different scopes or databases",
+            ));
+        }
+        let journal_database = chat_events.sqlite_database().map_err(|error| {
+            ToolExecutionProjectionError::InvalidPayload {
+                event: "tool_projection_owner",
+                message: error.to_string(),
+            }
+        })?;
+        if !journal_database.same_owner(&database) {
+            return Err(invalid(
+                "captured tool projection journal belongs to another database",
+            ));
+        }
+        if let Some(store) = task_runtime.as_ref()
+            && (store.active_workspace_id() != workspace_id
+                || !store
+                    .sqlite_database()
+                    .is_some_and(|owner| owner.same_owner(&database)))
+        {
+            return Err(invalid(
+                "captured tool projection TaskRuntime belongs to another owner",
+            ));
+        }
+        Ok(Self::retained(
+            repository,
+            task_runtime,
+            chat_events,
+            receipt,
+        ))
+    }
+
+    pub(crate) fn retained<R: Send + Sync + 'static>(
+        repository: Arc<ToolExecutionRepository>,
+        task_runtime: Option<Arc<TaskRuntimeStore>>,
+        chat_events: Arc<ChatEventLog>,
+        receipt: R,
+    ) -> Self {
+        Self {
+            repository,
+            task_runtime,
+            chat_events,
+            _retention: echo_agent::tools::InvocationResourceGuard::new(receipt),
+        }
+    }
+
+    pub(crate) fn database_id(&self) -> Result<String, ToolExecutionProjectionError> {
+        self.repository
+            .database_id()
+            .map(str::to_owned)
+            .map_err(Into::into)
+    }
 }
 
 impl ToolExecutionProjector {
     pub fn new(
         repository: Arc<ToolExecutionRepository>,
-        task_runtime_store: Option<Arc<TaskRuntimeStore>>,
+        _task_runtime_store: Option<Arc<TaskRuntimeStore>>,
     ) -> Self {
         Self {
             repository,
-            task_runtime_store,
+            notified: Mutex::new(HashSet::new()),
         }
     }
 
@@ -107,13 +173,9 @@ impl ToolExecutionProjector {
         envelope: &ChatEventEnvelope,
     ) -> Result<Vec<ToolExecutionProjectionUpdate>, ToolExecutionProjectionError> {
         match &envelope.payload {
-            ChatDriverEvent::Agent(event) => self.project_agent_event(
-                &envelope.workspace_id,
-                &event.payload,
-                envelope.conversation_id.as_deref(),
-                &envelope.message_id,
-                &envelope.turn_id,
-            ),
+            ChatDriverEvent::Agent(event) => {
+                self.project_agent_envelope(&envelope.workspace_id, event)
+            }
             ChatDriverEvent::Execution(event) => self.project_execution_event_for_conversation(
                 event,
                 envelope.conversation_id.as_deref(),
@@ -122,9 +184,28 @@ impl ToolExecutionProjector {
         }
     }
 
-    /// Rebuild secondary detail from a bounded retained journal window. A
-    /// retained result may lack an evicted start; canonical replay remains
-    /// valid, and later complete pairs are still projected.
+    /// Observe the original invocation envelope; Goal acceptance is not a tool projection.
+    pub fn project_agent_envelope(
+        &self,
+        workspace_id: &str,
+        event: &echo_agent::agent::EventEnvelope,
+    ) -> Result<Vec<ToolExecutionProjectionUpdate>, ToolExecutionProjectionError> {
+        self.project_agent_event_for_owner(
+            workspace_id,
+            &event.payload,
+            event.conversation_id.as_ref().map(|value| value.as_str()),
+            event
+                .message_id
+                .as_ref()
+                .map(|value| value.as_str())
+                .unwrap_or(event.turn_id.as_str()),
+            event.run_id.as_ref().map(|value| value.as_str()),
+        )
+    }
+
+    /// Fixture-only validation of retained notifications against already-saved
+    /// rows. This does not reconstruct tool state from a change window.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn rebuild_from_retained(
         &self,
         envelopes: &[ChatEventEnvelope],
@@ -155,6 +236,23 @@ impl ToolExecutionProjector {
         message_id: &str,
         turn_id: &str,
     ) -> Result<Vec<ToolExecutionProjectionUpdate>, ToolExecutionProjectionError> {
+        self.project_agent_event_for_owner(
+            workspace_id,
+            event,
+            conversation_id,
+            message_id,
+            Some(turn_id),
+        )
+    }
+
+    fn project_agent_event_for_owner(
+        &self,
+        workspace_id: &str,
+        event: &AgentEvent,
+        conversation_id: Option<&str>,
+        message_id: &str,
+        run_id: Option<&str>,
+    ) -> Result<Vec<ToolExecutionProjectionUpdate>, ToolExecutionProjectionError> {
         let owner = ToolExecutionOwner::Chat {
             message_id: message_id.to_string(),
         };
@@ -162,87 +260,35 @@ impl ToolExecutionProjector {
             AgentEvent::ToolCall {
                 call_id,
                 invocation,
-            } => {
-                let mutation = self.repository.project_start(
+            } => self.observe_started(
+                ToolExecutionStart {
                     workspace_id,
                     owner,
                     conversation_id,
-                    Some(turn_id),
+                    run_id,
                     call_id,
                     invocation,
-                )?;
-                Ok(projection_updates_from_mutation(
-                    ToolExecutionProjectionKind::Started,
-                    "echo-assistant",
-                    mutation,
-                ))
-            }
+                },
+                "echo-assistant",
+            ),
             AgentEvent::ToolResult {
                 call_id,
                 name,
                 result,
-            } => {
-                self.ensure_name_matches(workspace_id, &owner, call_id, name, "tool_result")?;
-                let mutation =
-                    self.repository
-                        .project_finish(workspace_id, &owner, call_id, result)?;
-                Ok(projection_updates_from_mutation(
-                    ToolExecutionProjectionKind::Finished,
-                    "echo-assistant",
-                    mutation,
-                ))
-            }
-            AgentEvent::ToolStream {
+            } => self.observe_finished(
+                workspace_id,
+                &owner,
                 call_id,
                 name,
-                event,
-            } => {
-                self.ensure_name_matches(workspace_id, &owner, call_id, name, "tool_stream")?;
-                match event {
-                    ToolStreamEvent::Progress { message, percent } => {
-                        self.repository.project_stream(
-                            workspace_id,
-                            &owner,
-                            call_id,
-                            ToolExecutionDetailChannel::Log,
-                            &progress_text(message, *percent),
-                        )?
-                    }
-                    ToolStreamEvent::Output { channel, chunk } => self.repository.project_stream(
-                        workspace_id,
-                        &owner,
-                        call_id,
-                        detail_channel(*channel),
-                        chunk,
-                    )?,
-                    ToolStreamEvent::Complete(_) => {}
-                }
-                Ok(Vec::new())
-            }
-            AgentEvent::Cancelled => self.terminate_owner(
-                workspace_id,
-                &owner,
-                ToolExecutionStatus::Cancelled,
+                result,
                 "echo-assistant",
             ),
-            AgentEvent::Error { failure, .. } => {
-                let status = if failure.terminal_kind
-                    == echo_agent::error::AgentTerminalKind::Cancelled
-                {
-                    ToolExecutionStatus::Cancelled
-                } else if failure.terminal_kind == echo_agent::error::AgentTerminalKind::TimedOut {
-                    ToolExecutionStatus::TimedOut
-                } else {
-                    ToolExecutionStatus::Unknown
-                };
-                self.terminate_owner(workspace_id, &owner, status, "echo-assistant")
+            // The original execution scope saves eligible stream chunks and
+            // the final guarded result; notifications never write them again.
+            AgentEvent::ToolStream { .. } => Ok(Vec::new()),
+            AgentEvent::Cancelled | AgentEvent::Error { .. } | AgentEvent::FinalAnswer(_) => {
+                self.observe_settled_owner(workspace_id, &owner, "echo-assistant")
             }
-            AgentEvent::FinalAnswer(_) => self.terminate_owner(
-                workspace_id,
-                &owner,
-                ToolExecutionStatus::Unknown,
-                "echo-assistant",
-            ),
             _ => Ok(Vec::new()),
         }
     }
@@ -257,12 +303,12 @@ impl ToolExecutionProjector {
     pub fn project_execution_event_for_conversation(
         &self,
         event: &ExecEvent,
-        known_conversation_id: Option<&str>,
+        _known_conversation_id: Option<&str>,
     ) -> Result<Vec<ToolExecutionProjectionUpdate>, ToolExecutionProjectionError> {
         if event.scope != ExecEventScope::Subagent {
             return Ok(Vec::new());
         }
-        let Some(subagent_run_id) = event.subagent_run_id.as_deref() else {
+        let Some(subagent_run_id) = event.execution_id.as_deref() else {
             return Err(invalid_payload(
                 "subagent event",
                 "subagent_run_id is missing",
@@ -276,100 +322,48 @@ impl ToolExecutionProjector {
         match event.event {
             RuntimeEventKind::ToolStarted => {
                 let payload = decode_payload::<ToolStartedPayload>(&event.payload, "tool_started")?;
-                let resolved_conversation_id =
-                    self.conversation_id(&event.run_id, known_conversation_id)?;
-                if resolved_conversation_id != event.conversation_id {
-                    return Err(invalid_payload(
-                        "execution event",
-                        "conversation identity does not match its journal envelope",
-                    ));
-                }
-                let conversation_id = &event.conversation_id;
-                let mutation = self.repository.project_start(
-                    &event.workspace_id,
-                    owner,
-                    Some(conversation_id),
-                    Some(&event.run_id),
-                    &payload.call_id,
-                    &payload.invocation,
-                )?;
-                Ok(projection_updates_from_mutation(
-                    ToolExecutionProjectionKind::Started,
+                let conversation_id = event
+                    .framework_event
+                    .as_ref()
+                    .and_then(|metadata| metadata.child_conversation_id.as_deref())
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        invalid_payload(
+                            "execution event",
+                            "original child conversation identity is missing",
+                        )
+                    })?;
+                self.observe_started(
+                    ToolExecutionStart {
+                        workspace_id: &event.workspace_id,
+                        owner,
+                        conversation_id: Some(conversation_id),
+                        run_id: Some(&event.run_id),
+                        call_id: &payload.call_id,
+                        invocation: &payload.invocation,
+                    },
                     agent,
-                    mutation,
-                ))
+                )
             }
             RuntimeEventKind::ToolCompleted => {
                 let payload =
                     decode_payload::<ToolCompletedPayload>(&event.payload, "tool_completed")?;
-                self.ensure_name_matches(
+                self.verify_child_conversation(event, &owner)?;
+                self.observe_finished(
                     &event.workspace_id,
                     &owner,
                     &payload.call_id,
                     &payload.name,
-                    "tool_completed",
-                )?;
-                let mutation = self.repository.project_finish(
-                    &event.workspace_id,
-                    &owner,
-                    &payload.call_id,
                     &payload.result,
-                )?;
-                Ok(projection_updates_from_mutation(
-                    ToolExecutionProjectionKind::Finished,
                     agent,
-                    mutation,
-                ))
+                )
             }
-            RuntimeEventKind::ToolOutput => {
-                let payload = decode_payload::<ToolOutputPayload>(&event.payload, "tool_output")?;
-                self.ensure_name_matches(
-                    &event.workspace_id,
-                    &owner,
-                    &payload.call_id,
-                    &payload.name,
-                    "tool_output",
-                )?;
-                let (channel, text) = match (payload.channel, payload.chunk, payload.message) {
-                    (Some(channel), Some(chunk), None) => (detail_channel_name(&channel)?, chunk),
-                    (None, None, Some(message)) => (
-                        ToolExecutionDetailChannel::Log,
-                        progress_text(&message, payload.percent),
-                    ),
-                    _ => {
-                        return Err(invalid_payload(
-                            "tool_output",
-                            "expected channel+chunk or message+optional percent",
-                        ));
-                    }
-                };
-                self.repository.project_stream(
-                    &event.workspace_id,
-                    &owner,
-                    &payload.call_id,
-                    channel,
-                    &text,
-                )?;
-                Ok(Vec::new())
+            RuntimeEventKind::Cancelled
+            | RuntimeEventKind::TimedOut
+            | RuntimeEventKind::Completed
+            | RuntimeEventKind::Failed => {
+                self.observe_settled_owner(&event.workspace_id, &owner, agent)
             }
-            RuntimeEventKind::Cancelled => self.terminate_owner(
-                &event.workspace_id,
-                &owner,
-                ToolExecutionStatus::Cancelled,
-                agent,
-            ),
-            RuntimeEventKind::TimedOut => self.terminate_owner(
-                &event.workspace_id,
-                &owner,
-                ToolExecutionStatus::TimedOut,
-                agent,
-            ),
-            RuntimeEventKind::Completed | RuntimeEventKind::Failed => self.terminate_owner(
-                &event.workspace_id,
-                &owner,
-                ToolExecutionStatus::Unknown,
-                agent,
-            ),
             _ => Ok(Vec::new()),
         }
     }
@@ -378,14 +372,13 @@ impl ToolExecutionProjector {
         &self,
         workspace_id: &str,
         message_id: &str,
-        status: ToolExecutionStatus,
+        _status: ToolExecutionStatus,
     ) -> Result<Vec<ToolExecutionProjectionUpdate>, ToolExecutionProjectionError> {
-        self.terminate_owner(
+        self.observe_settled_owner(
             workspace_id,
             &ToolExecutionOwner::Chat {
                 message_id: message_id.to_string(),
             },
-            status,
             "echo-assistant",
         )
     }
@@ -394,21 +387,19 @@ impl ToolExecutionProjector {
         &self,
         start: SubagentToolStart<'_>,
     ) -> Result<Vec<ToolExecutionProjectionUpdate>, ToolExecutionProjectionError> {
-        let mutation = self.repository.project_start(
-            start.workspace_id,
-            ToolExecutionOwner::Subagent {
-                subagent_run_id: start.subagent_run_id.to_string(),
+        self.observe_started(
+            ToolExecutionStart {
+                workspace_id: start.workspace_id,
+                owner: ToolExecutionOwner::Subagent {
+                    subagent_run_id: start.subagent_run_id.to_owned(),
+                },
+                conversation_id: start.conversation_id,
+                run_id: start.run_id,
+                call_id: start.call_id,
+                invocation: start.invocation,
             },
-            start.conversation_id,
-            start.run_id,
-            start.call_id,
-            start.invocation,
-        )?;
-        Ok(projection_updates_from_mutation(
-            ToolExecutionProjectionKind::Started,
             start.agent,
-            mutation,
-        ))
+        )
     }
 
     pub fn project_subagent_completed(
@@ -423,59 +414,23 @@ impl ToolExecutionProjector {
         let owner = ToolExecutionOwner::Subagent {
             subagent_run_id: subagent_run_id.to_string(),
         };
-        self.ensure_name_matches(
-            workspace_id,
-            &owner,
-            call_id,
-            name,
-            "subagent_tool_completed",
-        )?;
-        let mutation = self
-            .repository
-            .project_finish(workspace_id, &owner, call_id, result)?;
-        Ok(projection_updates_from_mutation(
-            ToolExecutionProjectionKind::Finished,
-            agent,
-            mutation,
-        ))
+        self.observe_finished(workspace_id, &owner, call_id, name, result, agent)
     }
 
     pub fn terminate_subagent(
         &self,
         workspace_id: &str,
         subagent_run_id: &str,
-        status: ToolExecutionStatus,
+        _status: ToolExecutionStatus,
         agent: &str,
     ) -> Result<Vec<ToolExecutionProjectionUpdate>, ToolExecutionProjectionError> {
-        self.terminate_owner(
+        self.observe_settled_owner(
             workspace_id,
             &ToolExecutionOwner::Subagent {
                 subagent_run_id: subagent_run_id.to_string(),
             },
-            status,
             agent,
         )
-    }
-
-    fn conversation_id(
-        &self,
-        run_id: &str,
-        known_conversation_id: Option<&str>,
-    ) -> Result<String, ToolExecutionProjectionError> {
-        if let Some(conversation_id) = known_conversation_id {
-            return Ok(conversation_id.to_string());
-        }
-        let store = self.task_runtime_store.as_ref().ok_or_else(|| {
-            ToolExecutionProjectionError::RuntimeStoreUnavailable(run_id.to_string())
-        })?;
-        store
-            .get_run(run_id)
-            .map_err(|error| ToolExecutionProjectionError::RuntimeStore {
-                run_id: run_id.to_string(),
-                message: error.to_string(),
-            })?
-            .map(|run| run.conversation_id)
-            .ok_or_else(|| ToolExecutionProjectionError::RunNotFound(run_id.to_string()))
     }
 
     fn ensure_name_matches(
@@ -488,7 +443,7 @@ impl ToolExecutionProjector {
     ) -> Result<(), ToolExecutionProjectionError> {
         let summary = self
             .repository
-            .summary_for(workspace_id, owner, call_id)
+            .checked_summary_for(workspace_id, owner, call_id)?
             .ok_or_else(|| ToolExecutionError::NotFound(call_id.to_string()))?;
         if summary.name == name {
             Ok(())
@@ -503,54 +458,105 @@ impl ToolExecutionProjector {
         }
     }
 
-    fn terminate_owner(
+    fn observe_started(
+        &self,
+        start: ToolExecutionStart<'_>,
+        agent: &str,
+    ) -> Result<Vec<ToolExecutionProjectionUpdate>, ToolExecutionProjectionError> {
+        Ok(self
+            .repository
+            .observe_start(start)?
+            .map(|summary| self.notify_once(ToolExecutionProjectionKind::Started, agent, summary))
+            .unwrap_or_default())
+    }
+
+    fn observe_finished(
         &self,
         workspace_id: &str,
         owner: &ToolExecutionOwner,
-        status: ToolExecutionStatus,
+        call_id: &str,
+        name: &str,
+        result: &ToolResult,
         agent: &str,
     ) -> Result<Vec<ToolExecutionProjectionUpdate>, ToolExecutionProjectionError> {
-        self.repository
-            .terminate_running_for_owner(workspace_id, owner, status)?
+        self.ensure_name_matches(workspace_id, owner, call_id, name, "tool_result")?;
+        let summary = self
+            .repository
+            .observe_result(workspace_id, owner, call_id, result)?;
+        Ok(self.notify_once(ToolExecutionProjectionKind::Finished, agent, summary))
+    }
+
+    fn verify_child_conversation(
+        &self,
+        event: &ExecEvent,
+        owner: &ToolExecutionOwner,
+    ) -> Result<(), ToolExecutionProjectionError> {
+        let expected = event
+            .framework_event
+            .as_ref()
+            .and_then(|metadata| metadata.child_conversation_id.as_deref())
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                invalid_payload(
+                    "execution event",
+                    "original child conversation identity is missing",
+                )
+            })?;
+        let Some(call_id) = event
+            .payload
+            .get("call_id")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Err(invalid_payload(
+                "execution event",
+                "tool call identity is missing",
+            ));
+        };
+        let summary = self
+            .repository
+            .checked_summary_for(&event.workspace_id, owner, call_id)?
+            .ok_or_else(|| ToolExecutionError::NotFound(call_id.to_owned()))?;
+        if summary.conversation_id.as_deref() != Some(expected) {
+            return Err(invalid_payload(
+                "execution event",
+                "child conversation does not match the original saved tool owner",
+            ));
+        }
+        Ok(())
+    }
+
+    fn observe_settled_owner(
+        &self,
+        workspace_id: &str,
+        owner: &ToolExecutionOwner,
+        agent: &str,
+    ) -> Result<Vec<ToolExecutionProjectionUpdate>, ToolExecutionProjectionError> {
+        Ok(self
+            .repository
+            .settled_for_owner(workspace_id, owner)?
             .into_iter()
-            .map(|summary| {
-                Ok(projection_update(
-                    ToolExecutionProjectionKind::Finished,
-                    agent,
-                    summary,
-                ))
+            .flat_map(|summary| {
+                self.notify_once(ToolExecutionProjectionKind::Finished, agent, summary)
             })
-            .collect()
+            .collect())
     }
-}
 
-fn detail_channel(channel: ToolOutputChannel) -> ToolExecutionDetailChannel {
-    match channel {
-        ToolOutputChannel::Stdout => ToolExecutionDetailChannel::Stdout,
-        ToolOutputChannel::Stderr => ToolExecutionDetailChannel::Stderr,
-        ToolOutputChannel::Log => ToolExecutionDetailChannel::Log,
+    fn notify_once(
+        &self,
+        kind: ToolExecutionProjectionKind,
+        agent: &str,
+        summary: ToolExecutionSummary,
+    ) -> Vec<ToolExecutionProjectionUpdate> {
+        let mut notified = self
+            .notified
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if notified.insert((summary.detail_ref.clone(), kind)) {
+            vec![projection_update(kind, agent, summary)]
+        } else {
+            Vec::new()
+        }
     }
-}
-
-fn detail_channel_name(
-    channel: &str,
-) -> Result<ToolExecutionDetailChannel, ToolExecutionProjectionError> {
-    match channel {
-        "stdout" => Ok(ToolExecutionDetailChannel::Stdout),
-        "stderr" => Ok(ToolExecutionDetailChannel::Stderr),
-        "log" => Ok(ToolExecutionDetailChannel::Log),
-        _ => Err(invalid_payload(
-            "tool_output",
-            format!("unknown output channel {channel:?}"),
-        )),
-    }
-}
-
-fn progress_text(message: &str, percent: Option<u8>) -> String {
-    percent.map_or_else(
-        || message.to_string(),
-        |percent| format!("[{percent}%] {message}"),
-    )
 }
 
 fn projection_update(
@@ -563,18 +569,6 @@ fn projection_update(
         agent: agent.to_string(),
         summary,
     }
-}
-
-fn projection_updates_from_mutation(
-    kind: ToolExecutionProjectionKind,
-    agent: &str,
-    mutation: ToolExecutionMutation,
-) -> Vec<ToolExecutionProjectionUpdate> {
-    mutation
-        .changed
-        .then(|| projection_update(kind, agent, mutation.summary))
-        .into_iter()
-        .collect()
 }
 
 fn invalid_payload(
@@ -599,7 +593,7 @@ fn decode_payload<T: serde::de::DeserializeOwned>(
 mod tests {
     use super::*;
     use echo_agent::agent::ToolInvocationRewrite;
-    use echo_agent::tools::{ToolFailure, ToolFailureCategory, ToolOutputChannel};
+    use echo_agent::tools::{ToolFailure, ToolFailureCategory, ToolOutputChannel, ToolStreamEvent};
 
     fn invocation() -> ToolInvocation {
         ToolInvocation {
@@ -612,18 +606,40 @@ mod tests {
     }
 
     fn tool_started(run_id: &str) -> ExecEvent {
-        ExecEvent::subagent(
+        let mut event = ExecEvent::invocation(
             "workspace-1",
             "conversation-1",
             run_id,
-            "task-1",
             format!("{run_id}:task-1:1:1"),
             RuntimeEventKind::ToolStarted,
             serde_json::json!({
                 "call_id": "call-1",
                 "invocation": invocation(),
             }),
-        )
+        );
+        event.framework_event = Some(
+            crate::tasks::task_runtime::executor::SubagentEventMetadata {
+                schema_version: 1,
+                event_id: "child-tool-start".into(),
+                content_hash: "validated-at-source".into(),
+                sequence: 1,
+                stream_id: "child-stream".into(),
+                turn_id: "child-turn".into(),
+                message_id: None,
+                execution_id: event.execution_id.clone().unwrap_or_default(),
+                parent_event_id: None,
+                timestamp: "2026-11-17T00:00:00Z".into(),
+                parent_agent: "coordinator".into(),
+                agent_name: "reader".into(),
+                agent_session_id: Some("child-session".into()),
+                child_conversation_id: Some("conversation-1".into()),
+                child_turn_id: Some("child-turn".into()),
+                child_message_id: None,
+                parent_execution_id: None,
+                agent_path: None,
+            },
+        );
+        event
     }
 
     #[test]
@@ -632,6 +648,16 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let repository = Arc::new(ToolExecutionRepository::open(temp.path())?);
         let projector = ToolExecutionProjector::new(repository.clone(), None);
+        repository.project_start(
+            "workspace-1",
+            ToolExecutionOwner::Chat {
+                message_id: "message-1".into(),
+            },
+            Some("conversation-1"),
+            Some("turn-1"),
+            "call-1",
+            &invocation(),
+        )?;
         let started = projector.project_agent_event(
             "workspace-1",
             &AgentEvent::ToolCall {
@@ -652,6 +678,14 @@ mod tests {
         result
             .metadata
             .insert("attempt".to_string(), "1".to_string());
+        repository.project_finish(
+            "workspace-1",
+            &ToolExecutionOwner::Chat {
+                message_id: "message-1".into(),
+            },
+            "call-1",
+            &result,
+        )?;
         projector.project_agent_event(
             "workspace-1",
             &AgentEvent::ToolResult {
@@ -682,11 +716,21 @@ mod tests {
     }
 
     #[test]
-    fn agent_stream_output_remains_nonterminal_and_visible_in_detail()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn agent_stream_notifications_do_not_write_tool_body() -> Result<(), Box<dyn std::error::Error>>
+    {
         let temp = tempfile::tempdir()?;
         let repository = Arc::new(ToolExecutionRepository::open(temp.path())?);
         let projector = ToolExecutionProjector::new(repository.clone(), None);
+        repository.project_start(
+            "workspace-1",
+            ToolExecutionOwner::Chat {
+                message_id: "message-1".into(),
+            },
+            Some("conversation-1"),
+            Some("turn-1"),
+            "call-stream",
+            &invocation(),
+        )?;
         let started = projector.project_agent_event(
             "workspace-1",
             &AgentEvent::ToolCall {
@@ -717,44 +761,53 @@ mod tests {
         assert_eq!(detail.status, ToolExecutionStatus::Running);
         assert!(detail.result.is_none());
         let page = repository.read_output("workspace-1", &started.summary.detail_ref, None, 64)?;
+        assert!(
+            page.chunks.is_empty(),
+            "notification cannot write the producer body"
+        );
+        assert!(!page.complete);
+        repository.project_finish(
+            "workspace-1",
+            &ToolExecutionOwner::Chat {
+                message_id: "message-1".into(),
+            },
+            "call-stream",
+            &ToolResult::success("live output"),
+        )?;
+        let page = repository.read_output("workspace-1", &started.summary.detail_ref, None, 64)?;
         assert_eq!(
             page.chunks.first().map(|chunk| chunk.text.as_str()),
             Some("live output")
         );
-        assert!(!page.complete);
+        assert!(page.complete);
         Ok(())
     }
 
     #[test]
-    fn runtime_projection_requires_conversation_authority() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let temp = tempfile::tempdir()?;
-        let repository = Arc::new(ToolExecutionRepository::open(temp.path())?);
-        let projector = ToolExecutionProjector::new(repository, None);
-        assert!(matches!(
-            projector.project_execution_event(&tool_started("run-1")),
-            Err(ToolExecutionProjectionError::RuntimeStoreUnavailable(run_id))
-                if run_id == "run-1"
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn runtime_tool_output_uses_the_same_nonterminal_trace()
+    fn runtime_tool_output_notification_preserves_the_saved_owner()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let repository = Arc::new(ToolExecutionRepository::open(temp.path())?);
         let projector = ToolExecutionProjector::new(repository.clone(), None);
+        repository.project_start(
+            "workspace-1",
+            ToolExecutionOwner::Subagent {
+                subagent_run_id: "run-1:task-1:1:1".into(),
+            },
+            Some("conversation-1"),
+            Some("run-1"),
+            "call-1",
+            &invocation(),
+        )?;
         let started = projector.project_execution_event_for_conversation(
             &tool_started("run-1"),
             Some("conversation-1"),
         )?;
         let started = started.first().ok_or("started projection missing")?;
-        let output = ExecEvent::subagent(
+        let output = ExecEvent::invocation(
             "workspace-1",
             "conversation-1",
             "run-1",
-            "task-1",
             "run-1:task-1:1:1",
             RuntimeEventKind::ToolOutput,
             serde_json::json!({
@@ -770,29 +823,33 @@ mod tests {
                 .is_empty()
         );
         let page = repository.read_output("workspace-1", &started.summary.detail_ref, None, 64)?;
-        assert_eq!(
-            page.chunks,
-            vec![crate::tool_execution::ToolExecutionDetailChunk {
-                channel: ToolExecutionDetailChannel::Stderr,
-                text: "warning".to_string(),
-            }]
-        );
+        assert!(page.chunks.is_empty());
         assert!(!page.complete);
+        let saved = repository
+            .checked_summary_for(
+                "workspace-1",
+                &ToolExecutionOwner::Subagent {
+                    subagent_run_id: "run-1:task-1:1:1".into(),
+                },
+                "call-1",
+            )?
+            .ok_or("original child start missing")?;
+        assert_eq!(saved.conversation_id.as_deref(), Some("conversation-1"));
+        assert_eq!(saved.status, ToolExecutionStatus::Running);
         Ok(())
     }
 
     #[test]
-    fn runtime_projection_rejects_missing_run_before_repository_write()
+    fn unowned_child_start_notification_does_not_create_a_tool_row()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let repository = Arc::new(ToolExecutionRepository::open(temp.path())?);
-        let runtime = Arc::new(TaskRuntimeStore::new_in_memory()?);
-        let projector = ToolExecutionProjector::new(repository.clone(), Some(runtime));
-        assert!(matches!(
-            projector.project_execution_event(&tool_started("missing-run")),
-            Err(ToolExecutionProjectionError::RunNotFound(run_id))
-                if run_id == "missing-run"
-        ));
+        let projector = ToolExecutionProjector::new(repository.clone(), None);
+        assert!(
+            projector
+                .project_execution_event(&tool_started("missing-run"))?
+                .is_empty()
+        );
         assert!(
             repository
                 .summaries_for_conversation("workspace-1", "conversation-1")
@@ -802,11 +859,21 @@ mod tests {
     }
 
     #[test]
-    fn parent_terminal_closes_orphan_without_inventing_tool_failure()
+    fn parent_terminal_notification_cannot_settle_a_physical_tool()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let repository = Arc::new(ToolExecutionRepository::open(temp.path())?);
         let projector = ToolExecutionProjector::new(repository.clone(), None);
+        repository.project_start(
+            "workspace-1",
+            ToolExecutionOwner::Chat {
+                message_id: "message-1".into(),
+            },
+            Some("conversation-1"),
+            Some("turn-1"),
+            "call-1",
+            &invocation(),
+        )?;
         projector.project_agent_event(
             "workspace-1",
             &AgentEvent::ToolCall {
@@ -824,10 +891,18 @@ mod tests {
             "message-1",
             "turn-1",
         )?;
-        assert_eq!(updates.len(), 1);
+        assert!(updates.is_empty());
         assert_eq!(
-            updates.first().map(|update| &update.summary.status),
-            Some(&ToolExecutionStatus::Unknown)
+            repository
+                .checked_summary_for(
+                    "workspace-1",
+                    &ToolExecutionOwner::Chat {
+                        message_id: "message-1".into(),
+                    },
+                    "call-1"
+                )?
+                .map(|summary| summary.status),
+            Some(ToolExecutionStatus::Running)
         );
         Ok(())
     }
@@ -837,7 +912,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let repository = Arc::new(ToolExecutionRepository::open(temp.path())?);
-        let projector = ToolExecutionProjector::new(repository, None);
+        let projector = ToolExecutionProjector::new(repository.clone(), None);
 
         let tool_invocation = invocation();
         let start = SubagentToolStart {
@@ -849,12 +924,30 @@ mod tests {
             invocation: &tool_invocation,
             agent: "explorer",
         };
+        repository.project_start(
+            start.workspace_id,
+            ToolExecutionOwner::Subagent {
+                subagent_run_id: start.subagent_run_id.into(),
+            },
+            start.conversation_id,
+            start.run_id,
+            start.call_id,
+            start.invocation,
+        )?;
         let first = projector.project_subagent_started(start)?;
         let replay = projector.project_subagent_started(start)?;
         assert_eq!(first.len(), 1);
         assert!(replay.is_empty());
 
         let result = ToolResult::success("done");
+        repository.project_finish(
+            "workspace-1",
+            &ToolExecutionOwner::Subagent {
+                subagent_run_id: "subagent-run-1".into(),
+            },
+            "call-1",
+            &result,
+        )?;
         let first = projector.project_subagent_completed(
             "workspace-1",
             "subagent-run-1",

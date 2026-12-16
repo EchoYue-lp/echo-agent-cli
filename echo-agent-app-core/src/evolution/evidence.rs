@@ -1,13 +1,22 @@
-//! Workspace-scoped evidence candidates backed by an append-only JSONL log.
+//! Workspace-scoped evidence candidates.
+//!
+//! Current state lives in `echo_agent_evidence_candidate` on the shared
+//! workspace/user `SqliteDatabase` ([`EvolutionStore`]); one row per candidate
+//! carries its status, revision, content reference, update time and the user
+//! interactions recorded for it. Reading the Review Inbox is a direct current
+//! table query — there is no event replay and no JSONL file.
+//!
+//! SQLite is the only backend. A store built without an injected owner fails
+//! every stateful operation explicitly; it never falls back to the retired
+//! `evidence-candidates.jsonl` file.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::sqlite_ops::{EvidenceMutation, EvolutionStore};
+
 use chrono::{DateTime, Utc};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -68,7 +77,7 @@ pub struct EvidenceRef {
     pub quote: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EvidenceAction {
     #[default]
@@ -76,6 +85,54 @@ pub enum EvidenceAction {
     MergeMemories {
         proposal: echo_agent::evolution::MemoryConflictProposal,
     },
+}
+
+/// Hand-written `Deserialize` instead of `#[derive(Deserialize)]` on the tagged
+/// enum.
+///
+/// `echo_core` enables `serde_json`'s `arbitrary_precision` feature, and Cargo
+/// unifies it for the whole graph. Under that feature serde buffers a tagged
+/// enum's body through `Content`, where every JSON number is represented as the
+/// private `{"$serde_json::private::Number": "..."}` map. A buffered `f32`
+/// field (the merge proposal's `confidence`s) then fails to decode with
+/// `invalid type: map, expected f32`. Reading the same wire shape as a plain
+/// struct keeps every field a direct, typed read, so the numbers decode
+/// normally. The serialized format is unchanged.
+impl<'de> Deserialize<'de> for EvidenceAction {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum ActionKind {
+            SaveMemory,
+            MergeMemories,
+        }
+
+        #[derive(Deserialize)]
+        struct RawAction {
+            kind: ActionKind,
+            #[serde(default)]
+            proposal: Option<echo_agent::evolution::MemoryConflictProposal>,
+        }
+
+        let raw = RawAction::deserialize(deserializer)?;
+        match raw.kind {
+            ActionKind::SaveMemory => {
+                if raw.proposal.is_some() {
+                    return Err(<D::Error as serde::de::Error>::custom(
+                        "save_memory evidence action cannot carry a merge proposal",
+                    ));
+                }
+                Ok(Self::SaveMemory)
+            }
+            ActionKind::MergeMemories => raw
+                .proposal
+                .map(|proposal| Self::MergeMemories { proposal })
+                .ok_or_else(|| <D::Error as serde::de::Error>::missing_field("proposal")),
+        }
+    }
 }
 
 impl EvidenceAction {
@@ -106,7 +163,7 @@ pub enum EvidenceCandidateStatus {
     Rejected,
 }
 
-/// User interaction recorded alongside candidate snapshots in the Evidence JSONL.
+/// User interaction recorded alongside a candidate's current-state row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "failure_kind", rename_all = "snake_case")]
 pub enum EvidenceInteractionAction {
@@ -130,7 +187,7 @@ pub enum EvidenceInteractionFailureKind {
     Rollback,
 }
 
-/// Append-only interaction event. Candidate snapshots remain backward compatible.
+/// One interaction event appended to the candidate row that owns it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidenceInteractionEvent {
     pub schema_version: u32,
@@ -146,6 +203,8 @@ pub struct EvidenceInteractionEvent {
 pub enum EvidenceTarget {
     Memory {
         key: String,
+        batch_id: Option<String>,
+        memory_effect: bool,
     },
     MemoryMerge {
         primary_key: String,
@@ -213,30 +272,23 @@ pub struct EvidenceCandidateDraft {
     pub confidence: f32,
 }
 
-#[derive(Debug)]
-enum EvidenceLogRecord {
-    Candidate(Box<EvidenceCandidate>),
-    Interaction(EvidenceInteractionEvent),
+#[derive(Clone)]
+enum EvidenceBackend {
+    /// SQLite current state on the shared database owner.
+    Sqlite(Arc<EvolutionStore>),
+    /// No owner was injected. Every stateful operation fails explicitly with
+    /// [`UNWIRED_EVIDENCE_ERROR`]; there is no file fallback. The state root is
+    /// kept only so a caller can log where the database would live.
+    Unwired(PathBuf),
 }
 
-fn decode_log_record(line: &str) -> Result<EvidenceLogRecord, String> {
-    let value: serde_json::Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
-    match value.get("record_type") {
-        None => serde_json::from_value::<EvidenceCandidate>(value)
-            .map(|candidate| EvidenceLogRecord::Candidate(Box::new(candidate)))
-            .map_err(|error| error.to_string()),
-        Some(serde_json::Value::String(record_type)) if record_type == "interaction" => {
-            serde_json::from_value::<EvidenceInteractionEvent>(value)
-                .map(EvidenceLogRecord::Interaction)
-                .map_err(|error| error.to_string())
-        }
-        Some(record_type) => Err(format!("unknown evidence record_type: {record_type}")),
-    }
-}
+/// Error rendered by every stateful operation of an owner-less store.
+const UNWIRED_EVIDENCE_ERROR: &str = "evidence candidates require an injected EvolutionStore (shared SQLite database owner); \
+     the retired evidence-candidates.jsonl file backend no longer exists";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EvidenceStore {
-    path: PathBuf,
+    backend: EvidenceBackend,
     scope: EvidenceScope,
 }
 
@@ -340,25 +392,61 @@ pub fn capture_memory_conflict(
 }
 
 impl EvidenceStore {
-    pub fn new(echo_agent_dir: impl Into<PathBuf>) -> Self {
-        let echo_agent_dir = echo_agent_dir.into();
-        let scope_root = echo_agent_dir
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| echo_agent_dir.clone());
-        let normalized_root = scope_root
-            .canonicalize()
-            .unwrap_or_else(|_| scope_root.clone());
+    /// Store without an injected owner.
+    ///
+    /// Constructed only by [`crate::evolution::ReviewIntegration`] when no
+    /// [`EvolutionStore`] was injected. Every operation then fails explicitly
+    /// instead of silently writing a JSONL inbox.
+    pub(crate) fn unwired(echo_agent_dir: &Path) -> Self {
         Self {
-            path: echo_agent_dir
-                .join("evolution")
-                .join("evidence-candidates.jsonl"),
-            scope: EvidenceScope::Workspace(normalized_root.display().to_string()),
+            backend: EvidenceBackend::Unwired(echo_agent_dir.to_path_buf()),
+            scope: EvidenceScope::Workspace(
+                evidence_scope_root(echo_agent_dir).display().to_string(),
+            ),
         }
     }
 
+    /// SQLite-backed current state on the shared database owner.
+    ///
+    /// The scope identity is passed in because it feeds the candidate
+    /// fingerprint; it must be the same workspace identity the previous
+    /// file-backed store derived from the state directory.
+    pub fn with_sqlite(store: Arc<EvolutionStore>, echo_agent_dir: &Path) -> Self {
+        Self {
+            backend: EvidenceBackend::Sqlite(store),
+            scope: EvidenceScope::Workspace(
+                evidence_scope_root(echo_agent_dir).display().to_string(),
+            ),
+        }
+    }
+
+    /// Whether this store writes through the shared SQLite owner.
+    pub fn is_sqlite(&self) -> bool {
+        matches!(self.backend, EvidenceBackend::Sqlite(_))
+    }
+
+    /// Storage identity a caller should follow for inbox changes.
+    ///
+    /// With an owner this is the shared database file (never a JSONL inbox
+    /// path). Without one it is the state root that would hold that database.
     pub fn path(&self) -> &Path {
-        &self.path
+        match &self.backend {
+            EvidenceBackend::Sqlite(store) => store.physical_path(),
+            EvidenceBackend::Unwired(state_root) => state_root.as_path(),
+        }
+    }
+
+    fn update_state<T, F>(&self, operation: F) -> Result<T, String>
+    where
+        F: FnOnce(
+            &HashMap<String, EvidenceCandidate>,
+            &mut Vec<EvidenceInteractionEvent>,
+        ) -> Result<(T, Option<EvidenceMutation>), String>,
+    {
+        match &self.backend {
+            EvidenceBackend::Sqlite(store) => store.update_evidence(operation),
+            EvidenceBackend::Unwired(_) => Err(UNWIRED_EVIDENCE_ERROR.to_string()),
+        }
     }
 
     pub fn scope(&self) -> &EvidenceScope {
@@ -376,7 +464,7 @@ impl EvidenceStore {
             return Err("evidence candidate requires at least one source excerpt".to_string());
         }
 
-        self.with_locked_log(|latest, file| {
+        self.update_state(|latest, _interactions| {
             let scope = draft.scope.clone().unwrap_or_else(|| self.scope.clone());
             let action = draft.action.clone().unwrap_or_default();
             let fingerprint = candidate_fingerprint(draft.kind, &scope, &draft.content, &action);
@@ -384,6 +472,8 @@ impl EvidenceStore {
                 .values()
                 .find(|candidate| candidate.fingerprint == fingerprint)
             {
+                let serial=self.external_action_serial(&existing.candidate_id)?;
+                let _guard=serial.try_lock().map_err(|_|"candidate has an external memory action in progress; retry after it settles".to_string())?;
                 let mut updated = existing.clone();
                 let mut changed = false;
                 if updated.status == EvidenceCandidateStatus::Pending && updated.action != action {
@@ -407,9 +497,12 @@ impl EvidenceStore {
                 if changed {
                     updated.revision = updated.revision.saturating_add(1);
                     updated.updated_at = Utc::now();
-                    append_snapshot(file, &updated)?;
+                    return Ok((
+                        updated.clone(),
+                        Some(EvidenceMutation::Candidate(Box::new(updated))),
+                    ));
                 }
-                return Ok(updated);
+                return Ok((updated, None));
             }
 
             let now = Utc::now();
@@ -429,8 +522,10 @@ impl EvidenceStore {
                 created_at: now,
                 updated_at: now,
             };
-            append_snapshot(file, &candidate)?;
-            Ok(candidate)
+            Ok((
+                candidate.clone(),
+                Some(EvidenceMutation::Candidate(Box::new(candidate))),
+            ))
         })
     }
 
@@ -464,10 +559,28 @@ impl EvidenceStore {
     }
 
     pub fn get(&self, candidate_id: &str) -> Result<Option<EvidenceCandidate>, String> {
-        Ok(self.read_latest()?.remove(candidate_id))
+        match &self.backend {
+            EvidenceBackend::Sqlite(store) => Ok(store
+                .read_evidence_candidate(candidate_id)?
+                .map(|row| row.candidate)),
+            EvidenceBackend::Unwired(_) => Err(UNWIRED_EVIDENCE_ERROR.to_string()),
+        }
     }
 
     pub fn edit(&self, candidate_id: &str, content: &str) -> Result<EvidenceCandidate, String> {
+        let serial = self.external_action_serial(candidate_id)?;
+        let _guard = serial.try_lock().map_err(|_| {
+            "candidate has an external memory action in progress; retry after it settles"
+                .to_string()
+        })?;
+        self.edit_unlocked(candidate_id, content)
+    }
+
+    fn edit_unlocked(
+        &self,
+        candidate_id: &str,
+        content: &str,
+    ) -> Result<EvidenceCandidate, String> {
         let normalized = normalize_content(content);
         if normalized.is_empty() {
             return Err("edited candidate content cannot be empty".to_string());
@@ -497,6 +610,11 @@ impl EvidenceStore {
     }
 
     pub fn reject(&self, candidate_id: &str) -> Result<EvidenceCandidate, String> {
+        let serial = self.external_action_serial(candidate_id)?;
+        let _guard = serial.try_lock().map_err(|_| {
+            "candidate has an external memory action in progress; retry after it settles"
+                .to_string()
+        })?;
         let candidate = self.update(candidate_id, |candidate, _| {
             if candidate.status == EvidenceCandidateStatus::Applied {
                 return Err("undo an applied candidate before rejecting it".to_string());
@@ -508,7 +626,321 @@ impl EvidenceStore {
         Ok(candidate)
     }
 
+    /// 仅跨后端外部效果路径使用进程内串行；SQL 原子路径依靠最终事务 CAS，
+    /// 不把此锁声明为跨库或文件事务。
+    fn external_action_serial(
+        &self,
+        candidate_id: &str,
+    ) -> Result<Arc<tokio::sync::Mutex<()>>, String> {
+        type Serials = HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>;
+        static SERIALS: std::sync::OnceLock<std::sync::Mutex<Serials>> = std::sync::OnceLock::new();
+        let store = self.evolution_store()?;
+        let key = serde_json::to_string(&(
+            store.database().path().to_string_lossy(),
+            store.scope_id(),
+            candidate_id,
+        ))
+        .map_err(|e| e.to_string())?;
+        let mut serials = SERIALS
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .map_err(|e| e.to_string())?;
+        serials.retain(|_, weak| weak.strong_count() > 0);
+        Ok(serials
+            .get(&key)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| {
+                let serial = Arc::new(tokio::sync::Mutex::new(()));
+                serials.insert(key, Arc::downgrade(&serial));
+                serial
+            }))
+    }
+
+    fn atomic_memory_committer(
+        &self,
+        manager: &echo_agent::evolution::MemoryLayerManager,
+    ) -> Result<Option<echo_agent::evolution::SqliteMemoryMutationCommitter>, String> {
+        let EvidenceBackend::Sqlite(store) = &self.backend else {
+            return Err(UNWIRED_EVIDENCE_ERROR.into());
+        };
+        echo_agent::evolution::SqliteMemoryMutationCommitter::with_memory(
+            store.database().clone(),
+            store.scope_id(),
+            manager.memory_store(),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn evolution_store(&self) -> Result<&EvolutionStore, String> {
+        match &self.backend {
+            EvidenceBackend::Sqlite(store) => Ok(store),
+            EvidenceBackend::Unwired(_) => Err(UNWIRED_EVIDENCE_ERROR.into()),
+        }
+    }
+
+    /// 同库路径只准备原领域 mutation；最终 SQL 事务同时提交候选和记忆。
     pub async fn accept(
+        &self,
+        candidate_id: &str,
+        edited_content: Option<&str>,
+        manager: &Arc<echo_agent::evolution::MemoryLayerManager>,
+    ) -> Result<EvidenceCandidate, String> {
+        match self.atomic_memory_committer(manager)? {
+            Some(committer) => {
+                self.accept_atomic(candidate_id, edited_content, manager, &committer)
+                    .await
+            }
+            None => {
+                let serial = self.external_action_serial(candidate_id)?;
+                let _guard = serial.lock().await;
+                self.accept_external(candidate_id, edited_content, manager)
+                    .await
+            }
+        }
+    }
+
+    pub async fn undo(
+        &self,
+        candidate_id: &str,
+        manager: &Arc<echo_agent::evolution::MemoryLayerManager>,
+    ) -> Result<EvidenceCandidate, String> {
+        match self.atomic_memory_committer(manager)? {
+            Some(committer) => self.undo_atomic(candidate_id, manager, &committer).await,
+            None => {
+                let serial = self.external_action_serial(candidate_id)?;
+                let _guard = serial.lock().await;
+                self.undo_external(candidate_id, manager).await
+            }
+        }
+    }
+
+    async fn accept_atomic(
+        &self,
+        candidate_id: &str,
+        edited_content: Option<&str>,
+        manager: &Arc<echo_agent::evolution::MemoryLayerManager>,
+        committer: &echo_agent::evolution::SqliteMemoryMutationCommitter,
+    ) -> Result<EvidenceCandidate, String> {
+        let expected = self
+            .get(candidate_id)?
+            .ok_or_else(|| format!("evidence candidate '{candidate_id}' not found"))?;
+        if expected.status == EvidenceCandidateStatus::Applied {
+            return Ok(expected);
+        }
+        let mut result = expected.clone();
+        if let Some(content) = edited_content {
+            if !matches!(result.action, EvidenceAction::SaveMemory) {
+                return Err("memory merge proposals cannot be edited during accept".into());
+            }
+            let content = normalize_content(content);
+            if content.is_empty() {
+                return Err("edited candidate content cannot be empty".into());
+            }
+            result.content = content;
+            result.fingerprint =
+                candidate_fingerprint(result.kind, &result.scope, &result.content, &result.action);
+        }
+        let (operation_id, digest) = evidence_action_identity("accept", &expected, edited_content)?;
+        let store = self.evolution_store()?;
+        if let Some(receipt) = store.evidence_action_receipt(&operation_id, digest)? {
+            return Ok(receipt);
+        }
+        let memory_operation_id = format!("{operation_id}:memory");
+        let prepared = match result.action.clone() {
+            EvidenceAction::SaveMemory => {
+                let key = format!("evidence_{}", result.candidate_id);
+                let meta = echo_agent::memory::MemoryMeta::new(
+                    memory_type_for_kind(result.kind)?,
+                    echo_agent::memory::MemorySource::ExplicitSave,
+                    "evidence_inbox",
+                )
+                .with_confidence(result.confidence);
+                let prepared = manager
+                    .prepare_write_memory(&memory_operation_id, &key, &result.content, meta)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                result.target = Some(EvidenceTarget::Memory {
+                    key,
+                    batch_id: prepared
+                        .has_memory_effect()
+                        .then(|| prepared.batch_id().to_string()),
+                    memory_effect: prepared.has_memory_effect(),
+                });
+                Some(prepared)
+            }
+            EvidenceAction::MergeMemories { proposal } => {
+                let (prepared, applied) = match manager
+                    .prepare_merge_proposal(&memory_operation_id, &proposal)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let kind = if echo_agent::evolution::is_stale_memory_proposal_error(&error)
+                        {
+                            EvidenceInteractionFailureKind::StaleProposal
+                        } else {
+                            EvidenceInteractionFailureKind::Mutation
+                        };
+                        self.record_interaction_best_effort(
+                            candidate_id,
+                            EvidenceInteractionAction::AcceptFailed(kind),
+                        );
+                        return Err(error.to_string());
+                    }
+                };
+                result.target = Some(EvidenceTarget::MemoryMerge {
+                    primary_key: applied.primary_key,
+                    superseded_keys: applied.superseded_keys,
+                    batch_id: prepared.batch_id().to_owned(),
+                });
+                Some(prepared)
+            }
+        };
+        result.status = EvidenceCandidateStatus::Applied;
+        result.revision = expected
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| "evidence revision exhausted".to_string())?;
+        result.updated_at = Utc::now();
+        self.wait_atomic_boundary(candidate_id, false).await;
+        let committed = store.commit_evidence_action(super::sqlite_ops::EvidenceAtomicCommit {
+            operation_id: &operation_id,
+            action: "accept",
+            request_digest: digest,
+            expected: &expected,
+            result,
+            committer,
+            prepared: prepared.as_ref(),
+        })?;
+        self.wait_atomic_boundary(candidate_id, true).await;
+        if committed.newly_committed
+            && let Some(prepared) = prepared.as_ref()
+        {
+            manager.notify_prepared_committed(prepared).await;
+        }
+        Ok(committed.candidate)
+    }
+
+    async fn undo_atomic(
+        &self,
+        candidate_id: &str,
+        manager: &Arc<echo_agent::evolution::MemoryLayerManager>,
+        committer: &echo_agent::evolution::SqliteMemoryMutationCommitter,
+    ) -> Result<EvidenceCandidate, String> {
+        let expected = self
+            .get(candidate_id)?
+            .ok_or_else(|| format!("evidence candidate '{candidate_id}' not found"))?;
+        let store = self.evolution_store()?;
+        if expected.status == EvidenceCandidateStatus::Pending && expected.target.is_none() {
+            if let Some(receipt) = store.latest_evidence_action_receipt(candidate_id, "undo")?
+                && receipt.revision == expected.revision
+            {
+                return Ok(receipt);
+            }
+            return Err("candidate has no applied action to undo".into());
+        }
+        let (operation_id, digest) = evidence_action_identity("undo", &expected, None)?;
+        if let Some(receipt) = store.evidence_action_receipt(&operation_id, digest)? {
+            return Ok(receipt);
+        }
+        let target = expected
+            .target
+            .as_ref()
+            .ok_or_else(|| "candidate has no applied action to undo".to_string())?;
+        let batch = match target {
+            EvidenceTarget::Memory {
+                memory_effect: false,
+                ..
+            } => None,
+            EvidenceTarget::Memory {
+                batch_id: Some(batch),
+                memory_effect: true,
+                ..
+            } => Some(batch.clone()),
+            EvidenceTarget::Memory { .. } => {
+                return Err(
+                    "applied memory has no original mutation batch; cannot safely undo".into(),
+                );
+            }
+            EvidenceTarget::MemoryMerge { batch_id, .. } => Some(batch_id.clone()),
+        };
+        let memory_operation_id = format!("{operation_id}:memory");
+        let prepared = if let Some(batch) = batch {
+            match manager
+                .prepare_rollback_memory(
+                    &memory_operation_id,
+                    echo_agent::evolution::MemoryRollbackTarget::batch_id(batch),
+                )
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                echo_agent::evolution::MemoryRollbackPreparation::Ready { mutation, .. } => {
+                    Some(*mutation)
+                }
+                echo_agent::evolution::MemoryRollbackPreparation::AlreadyApplied(_) => {
+                    return Err(
+                        "memory inverse exists without the matching evidence action receipt".into(),
+                    );
+                }
+                echo_agent::evolution::MemoryRollbackPreparation::Conflict(conflict) => {
+                    return Err(format!(
+                        "evidence undo conflicts with a later memory mutation: {conflict:?}"
+                    ));
+                }
+                echo_agent::evolution::MemoryRollbackPreparation::HistoryUnavailable(
+                    unavailable,
+                ) => {
+                    return Err(format!(
+                        "evidence undo history is unavailable: {unavailable:?}"
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let mut result = expected.clone();
+        result.status = EvidenceCandidateStatus::Pending;
+        result.target = None;
+        result.revision = expected
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| "evidence revision exhausted".to_string())?;
+        result.updated_at = Utc::now();
+        self.wait_atomic_boundary(candidate_id, false).await;
+        let committed = store.commit_evidence_action(super::sqlite_ops::EvidenceAtomicCommit {
+            operation_id: &operation_id,
+            action: "undo",
+            request_digest: digest,
+            expected: &expected,
+            result,
+            committer,
+            prepared: prepared.as_ref(),
+        })?;
+        self.wait_atomic_boundary(candidate_id, true).await;
+        if committed.newly_committed
+            && let Some(prepared) = prepared.as_ref()
+        {
+            manager.notify_prepared_committed(prepared).await;
+        }
+        Ok(committed.candidate)
+    }
+
+    #[cfg(not(test))]
+    async fn wait_atomic_boundary(&self, _candidate_id: &str, _after_commit: bool) {}
+
+    #[cfg(test)]
+    async fn wait_atomic_boundary(&self, candidate_id: &str, after_commit: bool) {
+        let barrier = evidence_atomic_barriers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(candidate_id.to_owned(), after_commit));
+        if let Some((entered, release)) = barrier {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+
+    async fn accept_external(
         &self,
         candidate_id: &str,
         edited_content: Option<&str>,
@@ -522,7 +954,7 @@ impl EvidenceStore {
         }
         self.record_interaction(candidate_id, EvidenceInteractionAction::AcceptAttempt)?;
         if let Some(content) = edited_content {
-            candidate = match self.edit(candidate_id, content) {
+            candidate = match self.edit_unlocked(candidate_id, content) {
                 Ok(candidate) => candidate,
                 Err(error) => {
                     self.record_interaction_best_effort(
@@ -560,7 +992,11 @@ impl EvidenceStore {
 
                 let update_result = self.update(candidate_id, |candidate, _| {
                     candidate.status = EvidenceCandidateStatus::Applied;
-                    candidate.target = Some(EvidenceTarget::Memory { key: key.clone() });
+                    candidate.target = Some(EvidenceTarget::Memory {
+                        key: key.clone(),
+                        batch_id: None,
+                        memory_effect: true,
+                    });
                     Ok(())
                 });
                 match update_result {
@@ -670,7 +1106,7 @@ impl EvidenceStore {
         }
     }
 
-    pub async fn undo(
+    async fn undo_external(
         &self,
         candidate_id: &str,
         layer_manager: &Arc<echo_agent::evolution::MemoryLayerManager>,
@@ -692,7 +1128,7 @@ impl EvidenceStore {
             }
         };
         match target {
-            EvidenceTarget::Memory { key } => {
+            EvidenceTarget::Memory { key, .. } => {
                 let memory_type = memory_type_for_kind(candidate.kind)?;
                 if let Err(error) = layer_manager.delete_memory(&key).await {
                     self.record_interaction_best_effort(
@@ -819,7 +1255,7 @@ impl EvidenceStore {
             &HashMap<String, EvidenceCandidate>,
         ) -> Result<(), String>,
     {
-        self.with_locked_log(|latest, file| {
+        self.update_state(|latest, _interactions| {
             let mut candidate = latest
                 .get(candidate_id)
                 .cloned()
@@ -827,51 +1263,25 @@ impl EvidenceStore {
             mutate(&mut candidate, latest)?;
             candidate.revision = candidate.revision.saturating_add(1);
             candidate.updated_at = Utc::now();
-            append_snapshot(file, &candidate)?;
-            Ok(candidate)
+            Ok((
+                candidate.clone(),
+                Some(EvidenceMutation::Candidate(Box::new(candidate))),
+            ))
         })
     }
 
     fn read_latest(&self) -> Result<HashMap<String, EvidenceCandidate>, String> {
-        if !self.path.exists() {
-            return Ok(HashMap::new());
+        match &self.backend {
+            EvidenceBackend::Sqlite(store) => Ok(store.read_evidence_state()?.0),
+            EvidenceBackend::Unwired(_) => Err(UNWIRED_EVIDENCE_ERROR.to_string()),
         }
-        let lock_path = self.path.with_extension("jsonl.lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|error| format!("failed to open evidence lock: {error}"))?;
-        lock.lock_shared()
-            .map_err(|error| format!("failed to lock evidence log for reading: {error}"))?;
-        let result = File::open(&self.path)
-            .map_err(|error| format!("failed to open evidence log: {error}"))
-            .and_then(read_latest_from);
-        let _ = lock.unlock();
-        result
     }
 
     fn read_interactions(&self) -> Result<Vec<EvidenceInteractionEvent>, String> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
+        match &self.backend {
+            EvidenceBackend::Sqlite(store) => Ok(store.read_evidence_state()?.1),
+            EvidenceBackend::Unwired(_) => Err(UNWIRED_EVIDENCE_ERROR.to_string()),
         }
-        let lock_path = self.path.with_extension("jsonl.lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|error| format!("failed to open evidence lock: {error}"))?;
-        lock.lock_shared()
-            .map_err(|error| format!("failed to lock evidence log for reading: {error}"))?;
-        let result = File::open(&self.path)
-            .map_err(|error| format!("failed to open evidence log: {error}"))
-            .and_then(read_interactions_from);
-        let _ = lock.unlock();
-        result
     }
 
     fn latest_stale_failures(&self) -> Result<HashMap<String, DateTime<Utc>>, String> {
@@ -897,21 +1307,21 @@ impl EvidenceStore {
         candidate_id: &str,
         action: EvidenceInteractionAction,
     ) -> Result<(), String> {
-        self.with_locked_log(|latest, file| {
+        self.update_state(|latest, _interactions| {
             if !latest.contains_key(candidate_id) {
                 return Err(format!("evidence candidate '{candidate_id}' not found"));
             }
-            append_interaction(
-                file,
-                &EvidenceInteractionEvent {
+            Ok((
+                (),
+                Some(EvidenceMutation::Interaction(EvidenceInteractionEvent {
                     schema_version: SCHEMA_VERSION,
                     record_type: "interaction".to_string(),
                     event_id: format!("ei_{}", uuid::Uuid::new_v4().simple()),
                     candidate_id: candidate_id.to_string(),
                     action,
                     timestamp: Utc::now(),
-                },
-            )
+                })),
+            ))
         })
     }
 
@@ -928,103 +1338,43 @@ impl EvidenceStore {
             );
         }
     }
-
-    fn with_locked_log<T, F>(&self, operation: F) -> Result<T, String>
-    where
-        F: FnOnce(&HashMap<String, EvidenceCandidate>, &mut File) -> Result<T, String>,
-    {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("failed to create evidence directory: {error}"))?;
-        }
-        let lock_path = self.path.with_extension("jsonl.lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|error| format!("failed to open evidence lock: {error}"))?;
-        lock.lock_exclusive()
-            .map_err(|error| format!("failed to lock evidence log: {error}"))?;
-
-        let latest = if self.path.exists() {
-            let read_file = File::open(&self.path)
-                .map_err(|error| format!("failed to open evidence log: {error}"))?;
-            read_latest_from(read_file)?
-        } else {
-            HashMap::new()
-        };
-        let mut append_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|error| format!("failed to append evidence log: {error}"))?;
-        let result = operation(&latest, &mut append_file);
-        let _ = lock.unlock();
-        result
-    }
 }
 
-fn read_latest_from(file: File) -> Result<HashMap<String, EvidenceCandidate>, String> {
-    let mut latest = HashMap::new();
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.map_err(|error| format!("failed to read evidence line: {error}"))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let record = decode_log_record(&line).map_err(|error| {
-            format!(
-                "invalid evidence JSONL record at line {}: {error}",
-                index.saturating_add(1)
-            )
-        })?;
-        if let EvidenceLogRecord::Candidate(candidate) = record {
-            let candidate = *candidate;
-            latest.insert(candidate.candidate_id.clone(), candidate);
-        }
-    }
-    Ok(latest)
+fn evidence_action_identity(
+    action: &str,
+    candidate: &EvidenceCandidate,
+    edited: Option<&str>,
+) -> Result<(String, [u8; 32]), String> {
+    let operation_id = format!(
+        "evidence-{action}-{}-{}",
+        candidate.candidate_id, candidate.revision
+    );
+    let payload = serde_json::json!({"action":action,"candidate":candidate,"edited_content":edited.map(normalize_content)});
+    let digest =
+        echo_agent::evolution::mutation_payload_digest(&payload).map_err(|e| e.to_string())?;
+    Ok((operation_id, digest))
 }
 
-fn read_interactions_from(file: File) -> Result<Vec<EvidenceInteractionEvent>, String> {
-    let mut interactions = Vec::new();
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.map_err(|error| format!("failed to read evidence line: {error}"))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let record = decode_log_record(&line).map_err(|error| {
-            format!(
-                "invalid evidence JSONL record at line {}: {error}",
-                index.saturating_add(1)
-            )
-        })?;
-        if let EvidenceLogRecord::Interaction(interaction) = record {
-            interactions.push(interaction);
-        }
-    }
-    Ok(interactions)
+#[cfg(test)]
+type AtomicBoundary = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+#[cfg(test)]
+fn evidence_atomic_barriers() -> &'static std::sync::Mutex<HashMap<(String, bool), AtomicBoundary>>
+{
+    static BARRIERS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<(String, bool), AtomicBoundary>>,
+    > = std::sync::OnceLock::new();
+    BARRIERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-fn append_snapshot(file: &mut File, candidate: &EvidenceCandidate) -> Result<(), String> {
-    let mut line = serde_json::to_vec(candidate)
-        .map_err(|error| format!("failed to serialize evidence candidate: {error}"))?;
-    line.push(b'\n');
-    file.write_all(&line)
-        .map_err(|error| format!("failed to write evidence candidate: {error}"))?;
-    file.sync_data()
-        .map_err(|error| format!("failed to sync evidence candidate: {error}"))
-}
-
-fn append_interaction(file: &mut File, event: &EvidenceInteractionEvent) -> Result<(), String> {
-    let mut line = serde_json::to_vec(event)
-        .map_err(|error| format!("failed to serialize evidence interaction: {error}"))?;
-    line.push(b'\n');
-    file.write_all(&line)
-        .map_err(|error| format!("failed to write evidence interaction: {error}"))?;
-    file.sync_data()
-        .map_err(|error| format!("failed to sync evidence interaction: {error}"))
+fn evidence_scope_root(echo_agent_dir: &Path) -> PathBuf {
+    let scope_root = echo_agent_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| echo_agent_dir.to_path_buf());
+    scope_root.canonicalize().unwrap_or(scope_root)
 }
 
 fn normalize_content(content: &str) -> String {
@@ -1080,6 +1430,31 @@ fn memory_type_for_kind(kind: EvidenceKind) -> Result<echo_agent::memory::Memory
 #[cfg(test)]
 mod tests {
     use super::*;
+    use echo_agent::evolution::SqliteChangeLog;
+    use echo_agent::sqlite::SqliteDatabase;
+
+    fn test_database(root: &Path) -> Result<SqliteDatabase, String> {
+        SqliteDatabase::open_workspace(
+            root.join("workspace.db"),
+            "test-generation",
+            "workspace-test",
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn test_store(root: &Path) -> Result<EvidenceStore, String> {
+        let evolution = std::sync::Arc::new(
+            EvolutionStore::new(test_database(root)?, "workspace-test")
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(EvidenceStore::with_sqlite(evolution, root))
+    }
+
+    fn test_change_log(root: &Path) -> Result<Box<SqliteChangeLog>, String> {
+        SqliteChangeLog::new(test_database(root)?, "workspace-test")
+            .map(Box::new)
+            .map_err(|error| error.to_string())
+    }
 
     fn conflict_proposal() -> echo_agent::evolution::MemoryConflictProposal {
         echo_agent::evolution::MemoryConflictProposal {
@@ -1154,7 +1529,7 @@ mod tests {
     #[test]
     fn deduplicates_by_scope_kind_and_normalized_content() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = test_store(&temp.path().join(".echo"))?;
         let first = store.upsert(draft("Project uses Rust", "first"))?;
         let second = store.upsert(draft("  project   uses RUST ", "second"))?;
 
@@ -1165,63 +1540,112 @@ mod tests {
     }
 
     #[test]
-    fn candidate_snapshot_round_trips_through_log_record() -> Result<(), String> {
+    fn candidate_current_state_round_trips_through_sqlite() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let root = temp.path().join(".echo");
+        let store = test_store(&root)?;
+        assert!(store.is_sqlite(), "test store must use the SQLite owner");
         let candidate = store.upsert(draft("Round trip candidate", "source"))?;
-        let encoded = serde_json::to_string(&candidate).map_err(|error| error.to_string())?;
-        match decode_log_record(&encoded)? {
-            EvidenceLogRecord::Candidate(decoded) => {
-                assert_eq!(decoded.candidate_id, candidate.candidate_id);
-                Ok(())
-            }
-            EvidenceLogRecord::Interaction(_) => {
-                Err("candidate decoded as an interaction event".to_string())
-            }
-        }
+        let reloaded = store
+            .get(&candidate.candidate_id)?
+            .ok_or_else(|| "candidate missing after upsert".to_string())?;
+        assert_eq!(reloaded.candidate_id, candidate.candidate_id);
+        assert_eq!(reloaded.content, candidate.content);
+        assert_eq!(reloaded.revision, candidate.revision);
+        Ok(())
     }
 
     #[test]
-    fn interaction_snapshot_round_trips_and_unknown_record_types_fail_closed() -> Result<(), String>
-    {
-        let interaction = EvidenceInteractionEvent {
-            schema_version: SCHEMA_VERSION,
-            record_type: "interaction".to_string(),
-            event_id: "interaction-round-trip".to_string(),
-            candidate_id: "candidate-round-trip".to_string(),
-            action: EvidenceInteractionAction::Rejected,
-            timestamp: Utc::now(),
-        };
-        let encoded = serde_json::to_string(&interaction).map_err(|error| error.to_string())?;
-        match decode_log_record(&encoded)? {
-            EvidenceLogRecord::Interaction(decoded) => {
-                assert_eq!(decoded.event_id, interaction.event_id);
-            }
-            EvidenceLogRecord::Candidate(_) => {
-                return Err("interaction decoded as a candidate".to_string());
-            }
-        }
-        for invalid in [
-            r#"{"record_type":"candidate"}"#,
-            r#"{"record_type":{"interaction":true}}"#,
-            r#"{"record_type":"interaction","candidate_id":"missing-fields"}"#,
-        ] {
-            if decode_log_record(invalid).is_ok() {
-                return Err(format!(
-                    "invalid evidence record decoded successfully: {invalid}"
-                ));
-            }
-        }
+    fn recorded_interactions_are_part_of_candidate_current_state() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path().join(".echo");
+        let store = test_store(&root)?;
+        let candidate = store.upsert(draft("Interaction round trip", "source"))?;
+        store.record_interaction(
+            &candidate.candidate_id,
+            EvidenceInteractionAction::AcceptAttempt,
+        )?;
+        store.record_interaction(
+            &candidate.candidate_id,
+            EvidenceInteractionAction::AcceptFailed(EvidenceInteractionFailureKind::StaleProposal),
+        )?;
+        store.record_interaction(&candidate.candidate_id, EvidenceInteractionAction::Rejected)?;
+
+        // Reading after a reopen returns the current row and every recorded
+        // interaction, in the order the user interactions happened.
+        let reopened = test_store(&root)?;
+        let interactions = reopened.read_interactions()?;
+        assert_eq!(interactions.len(), 3);
+        assert_eq!(
+            interactions
+                .iter()
+                .map(|event| event.candidate_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                candidate.candidate_id.as_str(),
+                candidate.candidate_id.as_str(),
+                candidate.candidate_id.as_str()
+            ]
+        );
+        let actions = interactions
+            .iter()
+            .map(|event| event.action)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actions,
+            vec![
+                EvidenceInteractionAction::AcceptAttempt,
+                EvidenceInteractionAction::AcceptFailed(
+                    EvidenceInteractionFailureKind::StaleProposal
+                ),
+                EvidenceInteractionAction::Rejected,
+            ]
+        );
+        let current = reopened
+            .get(&candidate.candidate_id)?
+            .ok_or_else(|| "candidate missing after reopen".to_string())?;
+        // Interactions are history, not status: the candidate stays pending.
+        assert_eq!(current.status, EvidenceCandidateStatus::Pending);
+        assert_eq!(current.revision, candidate.revision);
+        assert_eq!(current.content, candidate.content);
+        // Recording for an absent candidate fails closed.
+        assert!(
+            reopened
+                .record_interaction("absent", EvidenceInteractionAction::Rejected)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unwired_store_fails_explicitly_and_writes_no_file() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path().join(".echo");
+        let store = EvidenceStore::unwired(&root);
+        assert!(!store.is_sqlite());
+        assert_eq!(store.path(), root.as_path());
+        let error = store
+            .upsert(draft("unwired candidate", "quote"))
+            .err()
+            .ok_or_else(|| "unwired inbox write unexpectedly succeeded".to_string())?;
+        assert!(
+            error.contains("EvolutionStore"),
+            "error must name the required injection: {error}"
+        );
+        assert!(store.list().is_err());
+        assert!(store.get("anything").is_err());
+        assert!(store.review_items().is_err());
+        assert!(!root.exists(), "unwired store created {}", root.display());
         Ok(())
     }
 
     #[test]
     fn rejected_candidate_is_not_resurrected_by_duplicate_evidence() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
-        let candidate = store.upsert(draft("Keep JSONL", "first"))?;
+        let store = test_store(&temp.path().join(".echo"))?;
+        let candidate = store.upsert(draft("Keep the project fact", "first"))?;
         store.reject(&candidate.candidate_id)?;
-        let duplicate = store.upsert(draft("keep jsonl", "second"))?;
+        let duplicate = store.upsert(draft("keep the project fact", "second"))?;
 
         assert_eq!(duplicate.status, EvidenceCandidateStatus::Rejected);
         assert_eq!(duplicate.evidence.len(), 2);
@@ -1237,7 +1661,7 @@ mod tests {
     #[test]
     fn pending_merge_candidate_refreshes_nonsemantic_proposal_metadata() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = test_store(&temp.path().join(".echo"))?;
         let proposal = conflict_proposal();
         let first = capture_memory_conflict(&store, &proposal)?;
         let mut refreshed = proposal;
@@ -1265,7 +1689,7 @@ mod tests {
     #[test]
     fn editing_does_not_reuse_fingerprint_derived_candidate_ids() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = test_store(&temp.path().join(".echo"))?;
         let original = store.upsert(draft("Original project fact", "first"))?;
         let edited = store.edit(&original.candidate_id, "Edited project fact")?;
         let repeated_original = store.upsert(draft("Original project fact", "second"))?;
@@ -1279,17 +1703,14 @@ mod tests {
     #[tokio::test]
     async fn accept_and_undo_are_backed_by_layered_memory() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
-        let candidate = store.upsert(draft("Use append-only JSONL", "decision evidence"))?;
+        let store = test_store(&temp.path().join(".echo"))?;
+        let candidate = store.upsert(draft("Use the SQLite inbox", "decision evidence"))?;
         let memory_store = Arc::new(echo_agent::memory::InMemoryStore::new());
-        let change_log = echo_agent::evolution::JsonlChangeLog::new(
-            temp.path().join(".eko/evolution/change-log.jsonl"),
-        )
-        .map_err(|error| error.to_string())?;
+        let change_log = test_change_log(&temp.path().join(".echo"))?;
         let layer_manager = Arc::new(echo_agent::evolution::MemoryLayerManager::new(
-            temp.path().join(".eko"),
+            temp.path().join(".echo"),
             memory_store,
-            Box::new(change_log),
+            change_log,
         ));
 
         let accepted = store
@@ -1316,16 +1737,13 @@ mod tests {
     #[tokio::test]
     async fn memory_merge_candidate_accepts_and_restores_exact_metadata() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = test_store(&temp.path().join(".echo"))?;
         let memory_store = Arc::new(echo_agent::memory::InMemoryStore::new());
-        let change_log = echo_agent::evolution::JsonlChangeLog::new(
-            temp.path().join(".eko/evolution/change-log.jsonl"),
-        )
-        .map_err(|error| error.to_string())?;
+        let change_log = test_change_log(&temp.path().join(".echo"))?;
         let layer_manager = Arc::new(echo_agent::evolution::MemoryLayerManager::new(
-            temp.path().join(".eko"),
+            temp.path().join(".echo"),
             memory_store,
-            Box::new(change_log),
+            change_log,
         ));
         seed_conflict(&layer_manager).await?;
         let proposal = conflict_proposal();
@@ -1365,16 +1783,13 @@ mod tests {
     #[tokio::test]
     async fn stale_memory_merge_candidate_fails_before_mutation() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = test_store(&temp.path().join(".echo"))?;
         let memory_store = Arc::new(echo_agent::memory::InMemoryStore::new());
-        let change_log = echo_agent::evolution::JsonlChangeLog::new(
-            temp.path().join(".eko/evolution/change-log.jsonl"),
-        )
-        .map_err(|error| error.to_string())?;
+        let change_log = test_change_log(&temp.path().join(".echo"))?;
         let layer_manager = Arc::new(echo_agent::evolution::MemoryLayerManager::new(
-            temp.path().join(".eko"),
+            temp.path().join(".echo"),
             memory_store,
-            Box::new(change_log),
+            change_log,
         ));
         seed_conflict(&layer_manager).await?;
         let proposal = conflict_proposal();
@@ -1418,7 +1833,7 @@ mod tests {
     #[test]
     fn refreshed_candidate_clears_older_stale_marker() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = EvidenceStore::new(temp.path().join(".eko"));
+        let store = test_store(&temp.path().join(".echo"))?;
         let proposal = conflict_proposal();
         let candidate = capture_memory_conflict(&store, &proposal)?;
         store.record_interaction(
@@ -1443,6 +1858,554 @@ mod tests {
             .review_item(&candidate.candidate_id)?
             .ok_or_else(|| "refreshed candidate missing".to_string())?;
         assert!(!current.expired);
+        Ok(())
+    }
+    struct AtomicEvidenceFixture {
+        _root: tempfile::TempDir,
+        store: EvidenceStore,
+        evolution: Arc<EvolutionStore>,
+        manager: Arc<echo_agent::evolution::MemoryLayerManager>,
+    }
+
+    fn atomic_evidence_fixture() -> Result<AtomicEvidenceFixture, String> {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let database = SqliteDatabase::open_workspace_core(
+            root.path().join("state.sqlite"),
+            "atomic-evidence",
+            "workspace-test",
+        )
+        .map_err(|e| e.to_string())?;
+        let evolution = Arc::new(
+            EvolutionStore::new(database.clone(), "workspace-test").map_err(|e| e.to_string())?,
+        );
+        let committer = Arc::new(
+            echo_agent::evolution::SqliteMemoryMutationCommitter::new(database, "workspace-test")
+                .map_err(|e| e.to_string())?,
+        );
+        let manager = Arc::new(
+            echo_agent::evolution::MemoryLayerManager::try_new_with_warm_committer(
+                root.path().to_path_buf(),
+                committer,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let store = EvidenceStore::with_sqlite(evolution.clone(), root.path());
+        Ok(AtomicEvidenceFixture {
+            _root: root,
+            store,
+            evolution,
+            manager,
+        })
+    }
+
+    fn atomic_barrier(
+        candidate_id: &str,
+        after_commit: bool,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, observe) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        evidence_atomic_barriers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((candidate_id.to_owned(), after_commit), (entered, held));
+        (observe, release)
+    }
+
+    fn candidate_memory_key(candidate: &EvidenceCandidate) -> String {
+        format!("evidence_{}", candidate.candidate_id)
+    }
+
+    #[tokio::test]
+    async fn atomic_accept_rejects_concurrent_edit_before_any_memory_effect() -> Result<(), String>
+    {
+        let fixture = atomic_evidence_fixture()?;
+        let candidate = fixture.store.upsert(draft("original value", "source"))?;
+        let (entered, release) = atomic_barrier(&candidate.candidate_id, false);
+        let store = fixture.store.clone();
+        let manager = fixture.manager.clone();
+        let id = candidate.candidate_id.clone();
+        let accept = tokio::spawn(async move { store.accept(&id, None, &manager).await });
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered)
+            .await
+            .map_err(|e| format!("atomic boundary was not reached: {e}"))?
+            .map_err(|e| e.to_string())?;
+        let peer = EvidenceStore::with_sqlite(fixture.evolution.clone(), fixture._root.path());
+        let edited = peer.edit(&candidate.candidate_id, "new reviewed value")?;
+        release
+            .send(())
+            .map_err(|_| "accept barrier disappeared".to_string())?;
+        let failure = accept
+            .await
+            .map_err(|e| e.to_string())?
+            .err()
+            .ok_or_else(|| "stale accept succeeded".to_string())?;
+        assert!(failure.contains("candidate changed"));
+        assert!(
+            fixture
+                .manager
+                .locate(&candidate_memory_key(&candidate))
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none()
+        );
+        assert_eq!(
+            fixture
+                .store
+                .get(&candidate.candidate_id)?
+                .map(|c| (c.content, c.status, c.revision)),
+            Some((
+                edited.content,
+                EvidenceCandidateStatus::Pending,
+                edited.revision
+            ))
+        );
+        assert!(
+            fixture
+                .evolution
+                .operations()
+                .history("memory_operation")
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+        assert!(
+            fixture
+                .evolution
+                .operations()
+                .history("evidence_action")
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn atomic_duplicate_accept_returns_one_original_action_receipt() -> Result<(), String> {
+        let fixture = atomic_evidence_fixture()?;
+        let candidate = fixture.store.upsert(draft("one value", "source"))?;
+        let (entered, release) = atomic_barrier(&candidate.candidate_id, false);
+        let store = fixture.store.clone();
+        let manager = fixture.manager.clone();
+        let id = candidate.candidate_id.clone();
+        let first = tokio::spawn(async move { store.accept(&id, None, &manager).await });
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered)
+            .await
+            .map_err(|e| format!("atomic boundary was not reached: {e}"))?
+            .map_err(|e| e.to_string())?;
+        let second = fixture
+            .store
+            .accept(&candidate.candidate_id, None, &fixture.manager)
+            .await?;
+        release
+            .send(())
+            .map_err(|_| "first accept disappeared".to_string())?;
+        let first = first.await.map_err(|e| e.to_string())??;
+        assert_eq!(first.revision, second.revision);
+        assert_eq!(first.fingerprint, second.fingerprint);
+        assert_eq!(
+            fixture
+                .evolution
+                .operations()
+                .history("memory_operation")
+                .map_err(|e| e.to_string())?
+                .len(),
+            1
+        );
+        assert_eq!(
+            fixture
+                .evolution
+                .operations()
+                .history("evidence_action")
+                .map_err(|e| e.to_string())?
+                .len(),
+            1
+        );
+        let (id, digest) = evidence_action_identity("accept", &candidate, None)?;
+        assert!(
+            fixture
+                .evolution
+                .evidence_action_receipt(&id, [0; 32])
+                .is_err()
+        );
+        assert!(
+            fixture
+                .evolution
+                .evidence_action_receipt(&id, digest)?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn candidate_terminal_write_failure_rolls_back_memory_audit_and_both_receipts()
+    -> Result<(), String> {
+        let fixture = atomic_evidence_fixture()?;
+        let candidate = fixture.store.upsert(draft("transaction value", "source"))?;
+        fixture.evolution.database().transaction_blocking(None,|transaction|{
+            transaction.execute_batch("CREATE TRIGGER echo_agent_evidence_atomic_fault BEFORE UPDATE ON echo_agent_evidence_candidate WHEN NEW.status='applied' BEGIN SELECT RAISE(ABORT,'injected terminal persistence failure'); END").map_err(|e|echo_agent::error::ReactError::Other(e.to_string()))?;Ok(())
+        }).map_err(|e|e.to_string())?;
+        assert!(
+            fixture
+                .store
+                .accept(&candidate.candidate_id, None, &fixture.manager)
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture
+                .manager
+                .locate(&candidate_memory_key(&candidate))
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none()
+        );
+        assert_eq!(
+            fixture
+                .store
+                .get(&candidate.candidate_id)?
+                .map(|c| c.status),
+            Some(EvidenceCandidateStatus::Pending)
+        );
+        assert!(
+            fixture
+                .evolution
+                .change_log_dyn()
+                .query(&echo_agent::evolution::ChangeFilter::new())
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+        assert!(
+            fixture
+                .evolution
+                .operations()
+                .history("memory_operation")
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+        assert!(
+            fixture
+                .evolution
+                .operations()
+                .history("evidence_action")
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+        fixture
+            .evolution
+            .database()
+            .transaction_blocking(None, |transaction| {
+                transaction
+                    .execute_batch("DROP TRIGGER echo_agent_evidence_atomic_fault")
+                    .map_err(|e| echo_agent::error::ReactError::Other(e.to_string()))?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            fixture
+                .store
+                .accept(&candidate.candidate_id, None, &fixture.manager)
+                .await?
+                .status,
+            EvidenceCandidateStatus::Applied
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn merge_cancel_before_commit_is_empty_and_after_commit_returns_durable_receipt()
+    -> Result<(), String> {
+        let fixture = atomic_evidence_fixture()?;
+        seed_conflict(&fixture.manager).await?;
+        let candidate = capture_memory_conflict(&fixture.store, &conflict_proposal())?;
+        let before = fixture
+            .evolution
+            .operations()
+            .history("memory_operation")
+            .map_err(|e| e.to_string())?
+            .len();
+        let (entered, _release) = atomic_barrier(&candidate.candidate_id, false);
+        let store = fixture.store.clone();
+        let manager = fixture.manager.clone();
+        let id = candidate.candidate_id.clone();
+        let cancelled = tokio::spawn(async move { store.accept(&id, None, &manager).await });
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered)
+            .await
+            .map_err(|e| format!("atomic boundary was not reached: {e}"))?
+            .map_err(|e| e.to_string())?;
+        cancelled.abort();
+        assert!(cancelled.await.err().is_some_and(|e| e.is_cancelled()));
+        assert_eq!(
+            fixture
+                .store
+                .get(&candidate.candidate_id)?
+                .map(|c| c.status),
+            Some(EvidenceCandidateStatus::Pending)
+        );
+        assert_eq!(
+            fixture
+                .evolution
+                .operations()
+                .history("memory_operation")
+                .map_err(|e| e.to_string())?
+                .len(),
+            before
+        );
+        assert_eq!(
+            fixture
+                .manager
+                .locate("make")
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|v| v.1.meta.status),
+            Some(echo_agent::memory::MemoryStatus::Draft)
+        );
+        let (entered, _release) = atomic_barrier(&candidate.candidate_id, true);
+        let store = fixture.store.clone();
+        let manager = fixture.manager.clone();
+        let id = candidate.candidate_id.clone();
+        let cancelled = tokio::spawn(async move { store.accept(&id, None, &manager).await });
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered)
+            .await
+            .map_err(|e| format!("atomic boundary was not reached: {e}"))?
+            .map_err(|e| e.to_string())?;
+        cancelled.abort();
+        assert!(cancelled.await.err().is_some_and(|e| e.is_cancelled()));
+        let committed = fixture
+            .store
+            .get(&candidate.candidate_id)?
+            .ok_or_else(|| "merged candidate missing".to_string())?;
+        assert_eq!(committed.status, EvidenceCandidateStatus::Applied);
+        assert_eq!(
+            fixture
+                .manager
+                .locate("make")
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|v| v.1.meta.status),
+            Some(echo_agent::memory::MemoryStatus::Superseded)
+        );
+        let peer = EvidenceStore::with_sqlite(fixture.evolution.clone(), fixture._root.path());
+        let retry = peer
+            .accept(&candidate.candidate_id, None, &fixture.manager)
+            .await?;
+        assert_eq!(retry.revision, committed.revision);
+        assert_eq!(
+            fixture
+                .evolution
+                .operations()
+                .history("memory_operation")
+                .map_err(|e| e.to_string())?
+                .len(),
+            before + 1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn undo_response_loss_is_idempotent_and_non_tip_memory_is_preserved() -> Result<(), String>
+    {
+        let fixture = atomic_evidence_fixture()?;
+        let candidate = fixture
+            .store
+            .upsert(draft("original undo value", "source"))?;
+        fixture
+            .store
+            .accept(&candidate.candidate_id, None, &fixture.manager)
+            .await?;
+        let (entered, _release) = atomic_barrier(&candidate.candidate_id, true);
+        let store = fixture.store.clone();
+        let manager = fixture.manager.clone();
+        let id = candidate.candidate_id.clone();
+        let cancelled = tokio::spawn(async move { store.undo(&id, &manager).await });
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered)
+            .await
+            .map_err(|e| format!("atomic boundary was not reached: {e}"))?
+            .map_err(|e| e.to_string())?;
+        cancelled.abort();
+        assert!(cancelled.await.err().is_some_and(|e| e.is_cancelled()));
+        let undone = fixture
+            .store
+            .undo(&candidate.candidate_id, &fixture.manager)
+            .await?;
+        assert_eq!(undone.status, EvidenceCandidateStatus::Pending);
+        assert!(undone.target.is_none());
+        assert!(
+            fixture
+                .manager
+                .locate(&candidate_memory_key(&candidate))
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none()
+        );
+        let accepted = fixture
+            .store
+            .accept(&candidate.candidate_id, None, &fixture.manager)
+            .await?;
+        let key = candidate_memory_key(&candidate);
+        let meta = echo_agent::memory::MemoryMeta::new(
+            echo_agent::memory::MemoryType::ProjectFact,
+            echo_agent::memory::MemorySource::ExplicitSave,
+            "external later edit",
+        );
+        fixture
+            .manager
+            .write_memory(&key, "later external value", meta)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(
+            fixture
+                .store
+                .undo(&candidate.candidate_id, &fixture.manager)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fixture
+                .manager
+                .locate(&key)
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|v| v.1.content),
+            Some("later external value".into())
+        );
+        assert_eq!(
+            fixture
+                .store
+                .get(&candidate.candidate_id)?
+                .map(|c| c.revision),
+            Some(accepted.revision)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepared_memory_same_value_aba_and_foreign_owner_cannot_commit_candidate()
+    -> Result<(), String> {
+        let fixture = atomic_evidence_fixture()?;
+        let candidate = fixture.store.upsert(draft("ABA preserved", "source"))?;
+        fixture
+            .store
+            .accept(&candidate.candidate_id, None, &fixture.manager)
+            .await?;
+        let (entered, release) = atomic_barrier(&candidate.candidate_id, false);
+        let store = fixture.store.clone();
+        let manager = fixture.manager.clone();
+        let id = candidate.candidate_id.clone();
+        let undo = tokio::spawn(async move { store.undo(&id, &manager).await });
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered)
+            .await
+            .map_err(|e| format!("atomic boundary was not reached: {e}"))?
+            .map_err(|e| e.to_string())?;
+        let key = candidate_memory_key(&candidate);
+        let meta = echo_agent::memory::MemoryMeta::new(
+            echo_agent::memory::MemoryType::ProjectFact,
+            echo_agent::memory::MemorySource::ExplicitSave,
+            "ABA external",
+        );
+        fixture
+            .manager
+            .write_memory(&key, "temporary", meta.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        fixture
+            .manager
+            .write_memory(&key, "ABA preserved", meta)
+            .await
+            .map_err(|e| e.to_string())?;
+        release
+            .send(())
+            .map_err(|_| "undo disappeared".to_string())?;
+        assert!(undo.await.map_err(|e| e.to_string())?.is_err());
+        assert_eq!(
+            fixture
+                .store
+                .get(&candidate.candidate_id)?
+                .map(|c| c.status),
+            Some(EvidenceCandidateStatus::Applied)
+        );
+        let foreign = atomic_evidence_fixture()?;
+        assert!(
+            fixture
+                .store
+                .accept(&candidate.candidate_id, None, &foreign.manager)
+                .await
+                .is_err(),
+            "foreign SQL owner silently became a fallback"
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn accepting_existing_approved_fact_does_not_downgrade_or_delete_it_on_undo()
+    -> Result<(), String> {
+        use echo_agent::memory::{
+            MemoryApproval, MemoryEvidence, MemoryEvidenceRole, MemoryMeta, MemoryProvenance,
+            MemorySource, MemoryStatus, MemoryTrust, MemoryType, TypedMemoryStore,
+        };
+        let fixture = atomic_evidence_fixture()?;
+        let candidate = fixture
+            .store
+            .upsert(draft("approved existing fact", "source"))?;
+        let key = candidate_memory_key(&candidate);
+        let mut provenance = MemoryProvenance::draft(
+            MemoryTrust::User,
+            vec![MemoryEvidence::new(
+                MemoryEvidenceRole::User,
+                "approved existing fact",
+            )],
+        );
+        provenance.approval = Some(MemoryApproval::new("preexisting-approval", "reviewer", 1));
+        let meta = MemoryMeta::new(
+            MemoryType::ProjectFact,
+            MemorySource::ExplicitSave,
+            "preexisting",
+        )
+        .with_status(MemoryStatus::Active)
+        .with_provenance(provenance);
+        TypedMemoryStore::new(fixture.manager.memory_store())
+            .put_typed(
+                echo_agent::evolution::layer::WARM_NAMESPACE,
+                &key,
+                "approved existing fact",
+                meta.clone(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let accepted = fixture
+            .store
+            .accept(&candidate.candidate_id, None, &fixture.manager)
+            .await?;
+        assert!(matches!(
+            accepted.target,
+            Some(EvidenceTarget::Memory {
+                memory_effect: false,
+                batch_id: None,
+                ..
+            })
+        ));
+        assert!(
+            fixture
+                .evolution
+                .operations()
+                .history("memory_operation")
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+        let undone = fixture
+            .store
+            .undo(&candidate.candidate_id, &fixture.manager)
+            .await?;
+        assert_eq!(undone.status, EvidenceCandidateStatus::Pending);
+        let current = fixture
+            .manager
+            .locate(&key)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "undo deleted preexisting approved fact".to_string())?
+            .1;
+        assert_eq!(current.content, "approved existing fact");
+        assert_eq!(current.meta, meta);
         Ok(())
     }
 }

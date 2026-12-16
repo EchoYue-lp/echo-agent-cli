@@ -9,6 +9,11 @@ use echo_agent::error::AgentFailure;
 use serde::Serialize;
 use thiserror::Error;
 
+type ManagedCompressionStores = Option<(
+    std::sync::Arc<dyn echo_agent::memory::ConversationStore>,
+    std::sync::Arc<dyn echo_agent::state::RuntimeStateStore>,
+)>;
+
 #[derive(Debug, Clone)]
 pub struct ManualCompressionRequest {
     pub workspace_id: String,
@@ -123,6 +128,9 @@ impl AppState {
         };
         let agent = execution.agent();
         let workspace_io_receipt = runtime.workspace_io_receipt();
+        let stores = runtime
+            .conversation_store()
+            .zip(runtime.runtime_state_store());
         let product_data_io = self.session.product_data_io.clone();
         let chat_events = self.storage.chat_events.clone();
         let focus = request.focus;
@@ -140,6 +148,7 @@ impl AppState {
                     agent,
                     focus,
                     workspace_io_receipt,
+                    stores,
                     Some(lease.cancellation_token()),
                 )
                 .await;
@@ -189,6 +198,42 @@ impl AppState {
         workspace_io_receipt: crate::state::ScopedWorkspaceIoReceipt,
         cancel: Option<echo_agent::agent::CancellationToken>,
     ) -> Result<ManualCompressionReceipt, ManualCompressionError> {
+        if workspace_io_receipt.workspace_id() != workspace_id {
+            return Err(ManualCompressionError::Compression(
+                "manual compression receipt belongs to another workspace".into(),
+            ));
+        }
+        // The caller already owns this exact Agent and workspace receipt.
+        // Clone its attached stores rather than resolving a current host again.
+        let attached = agent
+            .read(|agent| {
+                (
+                    agent.conversation_store().clone(),
+                    agent.state_store().clone(),
+                )
+            })
+            .await;
+        let stores = match attached {
+            (Some(conversations), Some(runtime_state)) => {
+                if let Some(participant) =
+                    echo_agent::memory::SqliteConversationTransaction::for_store(
+                        conversations.as_ref(),
+                    )
+                    && participant.database().workspace_id() != Some(workspace_id)
+                {
+                    return Err(ManualCompressionError::Compression(
+                        "manual compression attached database belongs to another workspace".into(),
+                    ));
+                }
+                Some((conversations, runtime_state))
+            }
+            (None, None) => None,
+            _ => {
+                return Err(ManualCompressionError::Compression(
+                    "manual compression has an incomplete managed store binding".into(),
+                ));
+            }
+        };
         start_manual_compression_owned(
             self.session.product_data_io.clone(),
             self.storage.chat_events.clone(),
@@ -199,6 +244,7 @@ impl AppState {
             agent.clone(),
             focus,
             workspace_io_receipt,
+            stores,
             cancel,
         )
         .await
@@ -216,6 +262,7 @@ async fn start_manual_compression_owned(
     agent: crate::agent_handle::AgentHandle,
     focus: Option<String>,
     workspace_io_receipt: crate::state::ScopedWorkspaceIoReceipt,
+    stores: ManagedCompressionStores,
     cancel: Option<echo_agent::agent::CancellationToken>,
 ) -> Result<ManualCompressionReceipt, ManualCompressionError> {
     let actual = agent
@@ -238,10 +285,12 @@ async fn start_manual_compression_owned(
             chat_events,
             workspace_id,
             conversation_id,
+            agent_conversation_id,
             turn_id,
             agent,
             focus,
             workspace_io_receipt,
+            stores,
             cancel,
         )
         .await;
@@ -266,18 +315,70 @@ async fn run_manual_compression_flow(
     chat_events: std::sync::Arc<crate::chat_event_log::ChatEventLog>,
     workspace_id: String,
     conversation_id: String,
+    agent_conversation_id: String,
     turn_id: String,
     agent: crate::agent_handle::AgentHandle,
     focus: Option<String>,
     workspace_io_receipt: crate::state::ScopedWorkspaceIoReceipt,
+    stores: ManagedCompressionStores,
     cancel: Option<echo_agent::agent::CancellationToken>,
 ) -> Result<ManualCompressionReceipt, ManualCompressionError> {
     let focus = focus.filter(|value| !value.trim().is_empty());
+    let selected_runtime = if agent_conversation_id == conversation_id {
+        match stores.as_ref() {
+            Some((conversations, state)) => {
+                crate::managed_conversation::prepare_ordinary_runtime_for_execution(
+                    conversations.as_ref(),
+                    state.as_ref(),
+                    &agent,
+                    &agent_conversation_id,
+                )
+                .await
+                .map_err(|error| ManualCompressionError::Compression(error.to_string()))?
+            }
+            None => agent_conversation_id.clone(),
+        }
+    } else {
+        agent_conversation_id.clone()
+    };
     let provider_cancel = cancel.clone();
     let compression = agent.read_async(|agent| {
         Box::pin(async move {
+            if selected_runtime == agent_conversation_id {
+                // Preserve existing default/manual embeddings, including their
+                // legitimate locally edited, not-yet-persisted context.
+                return agent
+                    .force_compress_context_with_options(focus.as_deref(), provider_cancel)
+                    .await;
+            }
+            // A newly acquired pooled Agent may not have loaded this saved
+            // incarnation. Only an empty conversation window can be restored
+            // automatically; a nonempty foreign/unhydrated window must be
+            // rejected by the explicit Framework API, never overwritten here.
+            let empty = !agent
+                .get_messages()
+                .await
+                .iter()
+                .any(|message| message.role != echo_agent::llm::types::Role::System);
+            if empty {
+                let checkpoint = agent
+                    .resume_from_state_store_for_runtime(&selected_runtime)
+                    .await?;
+                if checkpoint.is_none() {
+                    return Err(echo_agent::error::ReactError::Other(
+                        "manual compression requires the recreated conversation's saved checkpoint"
+                            .into(),
+                    ));
+                }
+            }
+            let invocation = echo_agent::agent::AgentInvocationContext {
+                runtime_state_id: Some(selected_runtime.clone()),
+                transcript_generation_id: Some(selected_runtime),
+                cancel: provider_cancel,
+                ..Default::default()
+            };
             agent
-                .force_compress_context_with_options(focus.as_deref(), provider_cancel)
+                .force_compress_context_with_invocation(focus.as_deref(), &invocation)
                 .await
         })
     });
@@ -334,10 +435,9 @@ async fn run_manual_compression_flow(
 mod tests {
     use super::*;
     use crate::agent_handle::AgentHandle;
-    use crate::chat_event_log::{ChatEventLog, ChatEventRetention};
     use crate::mcp_config_runtime::McpConfigRuntime;
     use echo_agent::agent::ReactAgentBuilder;
-    use echo_agent::memory::{ConversationStore, FileConversationStore, NewConversation};
+    use echo_agent::memory::NewConversation;
     use echo_agent::testing::MockLlmClient;
     use std::error::Error;
     use std::sync::Arc;
@@ -373,14 +473,14 @@ mod tests {
         conversation_id: &str,
     ) -> Result<(AppState, tempfile::TempDir), Box<dyn Error>> {
         let temp = tempfile::tempdir()?;
+        let database = crate::state::sqlite::open_global_database_in(temp.path().join("state"))?;
+        let store = crate::state::sqlite::conversation_store(database.clone())?;
+        let runtime_state = crate::state::sqlite::runtime_state_store(database)?;
         let agent = ReactAgentBuilder::new()
             .model("manual-compression-test")
             .llm_client(Arc::new(MockLlmClient::new()))
             .conversation_id(conversation_id)
             .build()?;
-        let store: Arc<dyn ConversationStore> = Arc::new(FileConversationStore::new(
-            temp.path().join("conversation-state"),
-        )?);
         store
             .create_conversation(NewConversation {
                 conversation_id: conversation_id.to_string(),
@@ -398,27 +498,12 @@ mod tests {
             None,
             Arc::new(crate::hitl::HitlDispatcher::new()),
             Some(store),
-            None,
+            Some(runtime_state),
             Default::default(),
             mcp,
             crate::product_data_io::ProductDataIoService::new(),
         )?;
-        state.storage.chat_events = Arc::new(ChatEventLog::open(
-            temp.path().join("chat-events"),
-            ChatEventRetention::default(),
-        )?);
-        state.storage.tool_executions = Arc::new(
-            crate::tool_execution::ToolExecutionRepository::open(temp.path().join("tools"))?,
-        );
         state.tasks.runtime = None;
-        {
-            let mut binding = state.storage.conversation.write().await;
-            binding.deletions = Arc::new(
-                crate::conversation_deletion::ConversationDeletionService::new(
-                    temp.path().join("deletions"),
-                ),
-            );
-        }
         Ok((state, temp))
     }
 
@@ -751,7 +836,7 @@ mod tests {
             release_rx,
         );
         let operation_state = Arc::clone(&state);
-        let caller = tokio::spawn(async move {
+        let mut caller = tokio::spawn(async move {
             operation_state
                 .compress_conversation_owned(ManualCompressionRequest {
                     workspace_id: "global".to_string(),
@@ -761,7 +846,14 @@ mod tests {
                 })
                 .await
         });
-        entered_rx.await?;
+        tokio::select! {
+            entered = entered_rx => entered?,
+            returned = &mut caller => {
+                return Err(std::io::Error::other(format!(
+                    "compression ended before reaching its persistence safe point: {returned:?}"
+                )).into());
+            }
+        }
         caller.abort();
         let _cancelled_waiter = caller.await;
         assert!(
@@ -795,9 +887,13 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let id = "manual-compression-journal-debt";
         let (state, temp) = state_fixture(id).await?;
-        let chat_root = temp.path().join("chat-events");
-        std::fs::remove_dir_all(&chat_root)?;
-        std::fs::write(&chat_root, b"block chat journal directory")?;
+        let database = crate::state::sqlite::open_global_database_in(temp.path().join("state"))?;
+        database.transaction_blocking(None, |transaction| {
+            transaction.execute_batch(
+                "CREATE TRIGGER reject_manual_compression BEFORE INSERT ON echo_agent_chat_change
+                 BEGIN SELECT RAISE(ABORT, 'injected chat persistence failure'); END;",
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+        })?;
         let agent = state.connection.agent.clone();
         let result = state
             .compress_conversation_with_agent(

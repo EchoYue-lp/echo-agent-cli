@@ -300,18 +300,11 @@ fn persist_message_content(row: &mut StoredMessage, message: &Message) -> anyhow
     Ok(())
 }
 
-pub(super) fn migrate_row(
-    row: &mut StoredMessage,
-    source_root: Option<&Path>,
-    target_root: Option<&Path>,
-    target_conversation: &str,
-    receipts: &mut Vec<ReplyForkResourceReceipt>,
-) -> anyhow::Result<bool> {
-    let mut message = echo_agent::memory::restore_message(row)?;
-    // Reuse the one typed-source reader before any resource copy can create a side effect.
-    let _source = persisted_agent_input(&message)?;
-    let MessageContent::Parts(parts) = &mut message.content else {
-        return Ok(false);
+fn persisted_resource_bindings(message: &Message) -> anyhow::Result<Vec<PendingCopy>> {
+    use echo_agent::llm::types::Role;
+    let _source = persisted_agent_input(message)?;
+    let MessageContent::Parts(parts) = &message.content else {
+        return Ok(Vec::new());
     };
     let mut copies = Vec::new();
     for (index, part) in parts.iter().enumerate() {
@@ -323,7 +316,7 @@ pub(super) fn migrate_row(
         };
         if let Some(value) = meta.get(AGENT_KEY) {
             let binding: AgentInputBinding = serde_json::from_value(value.clone())?;
-            if row.role != "user"
+            if message.role != Role::User
                 || binding.version != 1
                 || resource.uri != input_uri(&binding.reference)
                 || resource.size != Some(i64::try_from(binding.reference.artifact_bytes)?)
@@ -337,7 +330,7 @@ pub(super) fn migrate_row(
                 kind: CopyKind::Agent(binding),
             });
         } else if let Some(value) = meta.get(INPUT_KEY) {
-            if row.role != "user" {
+            if message.role != Role::User {
                 bail!("输入资源link出现在非user消息");
             }
             let binding: InputResourceBinding = serde_json::from_value(value.clone())?;
@@ -354,7 +347,7 @@ pub(super) fn migrate_row(
                 kind: CopyKind::Input(binding),
             });
         } else if let Some(value) = meta.get(TOOL_KEY) {
-            if row.role != "tool" {
+            if message.role != Role::Tool {
                 bail!("工具资源link出现在非tool消息");
             }
             let binding: ToolArtifactBinding = serde_json::from_value(value.clone())?;
@@ -374,6 +367,42 @@ pub(super) fn migrate_row(
             });
         }
     }
+    Ok(copies)
+}
+
+pub(crate) fn persisted_managed_artifacts(
+    message: &Message,
+) -> anyhow::Result<
+    Vec<(
+        crate::application_backup::ManagedFileKind,
+        echo_agent::tools::artifact::ToolOutputArtifactRef,
+    )>,
+> {
+    use crate::application_backup::ManagedFileKind;
+    Ok(persisted_resource_bindings(message)?
+        .into_iter()
+        .map(|binding| {
+            let kind = match binding.kind {
+                CopyKind::Agent(_) | CopyKind::Input(_) => ManagedFileKind::UserInput,
+                CopyKind::Tool(_) => ManagedFileKind::ToolOutput,
+            };
+            (kind, binding.reference)
+        })
+        .collect())
+}
+
+pub(super) fn migrate_row(
+    row: &mut StoredMessage,
+    source_root: Option<&Path>,
+    target_root: Option<&Path>,
+    target_conversation: &str,
+    receipts: &mut Vec<ReplyForkResourceReceipt>,
+) -> anyhow::Result<bool> {
+    let mut message = echo_agent::memory::restore_message(row)?;
+    let mut copies = persisted_resource_bindings(&message)?;
+    let MessageContent::Parts(parts) = &mut message.content else {
+        return Ok(false);
+    };
     if copies.is_empty() {
         return Ok(false);
     }
@@ -479,6 +508,19 @@ pub fn resource_history_display_text(row: &StoredMessage) -> anyhow::Result<Opti
     if !has_owned {
         return Ok(row.content.clone());
     }
+    Ok(resource_history_display_parts(parts, true))
+}
+
+/// The original display rule for a verified bounded set of typed parts.
+/// `original_has_owned` comes from the original message, including parts outside
+/// this page; it is never inferred from model text or a path/URI prefix.
+pub fn resource_history_display_parts(
+    parts: &[ContentPart],
+    original_has_owned: bool,
+) -> Option<String> {
+    if !original_has_owned {
+        return MessageContent::Parts(parts.to_vec()).as_text();
+    }
     let mut texts = Vec::new();
     for part in parts {
         match part {
@@ -493,7 +535,7 @@ pub fn resource_history_display_text(row: &StoredMessage) -> anyhow::Result<Opti
             _ => {}
         }
     }
-    Ok((!texts.is_empty()).then(|| texts.join("\n")))
+    (!texts.is_empty()).then(|| texts.join("\n"))
 }
 
 pub(super) fn persisted_agent_input(

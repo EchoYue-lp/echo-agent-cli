@@ -11,7 +11,6 @@ import {
 } from '../../stores/subagentRunStore';
 
 vi.mock('./RightRail', () => ({ RightRail: () => <div>task-run-content</div> }));
-vi.mock('../browser/BrowserPanel', () => ({ BrowserPanel: () => <div>browser-content</div> }));
 vi.mock('../file-browser/FileBrowser', () => ({ FileBrowser: () => <div>file-content</div> }));
 vi.mock('../task/SubagentDetailView', async () => {
   const { useState } = await import('react');
@@ -67,11 +66,11 @@ describe('ContextPane', () => {
 
   it('replaces the contextual target instead of adding tabs', () => {
     render(<ContextPane />);
-    act(() => useContextPaneStore.getState().openBrowser());
-    expect(screen.getByText('browser-content')).toBeTruthy();
+    act(() => useContextPaneStore.getState().openTasks());
+    expect(screen.getByText('task-run-content')).toBeTruthy();
 
     act(() => useContextPaneStore.getState().openFiles());
-    expect(screen.queryByText('browser-content')).toBeNull();
+    expect(screen.queryByText('task-run-content')).toBeNull();
     expect(screen.getByText('file-content')).toBeTruthy();
   });
 
@@ -164,9 +163,7 @@ function subagentRun(subagentRunId: string): SubagentRunState {
     subagentRunId,
     runId: 'run-1',
     workspaceId: 'workspace-1',
-    taskId: 'task-1',
-    planRevision: 1,
-    attempt: subagentRunId === 'subagent-a' ? 1 : 2,
+
     agent: 'explorer',
     status: 'running',
     startedAt: 1,

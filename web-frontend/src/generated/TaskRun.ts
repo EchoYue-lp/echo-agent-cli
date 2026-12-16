@@ -19,7 +19,6 @@ export type TaskRun = {
   goal: string;
   goal_revision: number;
   goal_sha256: string;
-  plan_id: string | null;
   route: string;
   /**
    * Whether a human is present (Attended) or this is a cron/IM trigger

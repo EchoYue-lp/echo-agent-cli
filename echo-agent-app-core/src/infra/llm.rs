@@ -109,16 +109,43 @@ pub fn prepare_runtime_llm(
 ) -> Result<PreparedRuntimeLlm, String> {
     model_config::validate_runtime_model_requirements(runtime)?;
     let config = build_runtime_llm_config(runtime)?;
-    // 产品身份由应用统一注入：连接测试、主 Agent 和 Subagent 共用真实 Eclip 标识。
+    // 产品身份由应用统一注入：连接测试、主 Agent 和 Subagent 共用真实 Echo 标识。
     // 部分兼容网关会拒绝缺少 User-Agent 的请求；版本随应用包构建，不借用其它产品身份。
     let http_client = reqwest::Client::builder()
-        .user_agent(concat!("Eclip/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Echo/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|error| format!("Failed to create Eclip HTTP client: {error}"))?;
-    let client: Arc<dyn LlmClient> = config
+        .map_err(|error| format!("Failed to create Echo HTTP client: {error}"))?;
+    // 自定义网关使用本机 ID。仅向当前模型传递菜单已解析的思考协议，
+    // 不借用厂商的工具、结构化输出、凭据或历史消息身份。
+    let mut source = echo_agent::llm::SourcedLlmConfig::new(config.clone());
+    let protocol = runtime.thinking_profile.protocol;
+    if config.thinking_protocol != protocol && runtime.thinking_profile.supports_manual_control() {
+        use echo_agent::llm::{
+            ModelFactConfidence, ModelFactMetadata, ModelFactSet, ModelFactSource,
+            ModelProfileOverride,
+        };
+        source = source.with_exact_model_facts(ModelFactSet::new(
+            ModelFactMetadata::new(
+                ModelFactSource::ExactModel,
+                "Echo configured model thinking profile",
+                echo_agent::llm::BUILT_IN_MODEL_FACTS_VERSION,
+                std::time::SystemTime::now(),
+                None,
+                ModelFactConfidence::VERIFIED,
+            ),
+            None,
+            ModelProfileOverride {
+                thinking_protocol: Some(protocol),
+                ..Default::default()
+            },
+        ));
+    }
+    let client: Arc<dyn LlmClient> = source
         .build_client_with_http_client(Arc::new(http_client))
         .map(Arc::from)
         .map_err(|error| format!("Failed to create client: {error}"))?;
+    let mut config = config;
+    config.thinking_protocol = client.model_profile_resolution().profile.thinking_protocol;
     Ok(PreparedRuntimeLlm {
         config,
         client,
@@ -166,27 +193,6 @@ pub(crate) async fn prepare_agent_model_publication(
     prepared: &PreparedRuntimeLlm,
     token_limit: usize,
 ) -> Result<PreparedAgentModelPublication, String> {
-    let (critic_owner, cache_user_id) = handle
-        .read(|agent| {
-            (
-                agent.critic_owner().map(str::to_string),
-                agent.config().get_cache_user_id().map(str::to_string),
-            )
-        })
-        .await;
-    let critic = if critic_owner.as_deref() == Some(EKO_MODEL_CRITIC_OWNER) {
-        let mut critic = echo_agent::agent::critic::LlmCritic::new(prepared.client.clone())
-            .with_pass_threshold(7.0);
-        if let Some(cache_user_id) = cache_user_id {
-            critic = critic.with_cache_user_id(cache_user_id);
-        }
-        echo_agent::agent::PreparedCriticUpdate::ReplaceOwned {
-            owner: EKO_MODEL_CRITIC_OWNER.to_string(),
-            critic: Arc::new(critic),
-        }
-    } else {
-        echo_agent::agent::PreparedCriticUpdate::Preserve
-    };
     let generation = handle
         .prepare_model_generation(
             prepared.config.clone(),
@@ -195,7 +201,7 @@ pub(crate) async fn prepare_agent_model_publication(
             runtime.max_tokens.or(Some(DEFAULT_MAX_TOKENS)),
             prepared.thinking.clone(),
             token_limit,
-            critic,
+            echo_agent::agent::PreparedCriticUpdate::Preserve,
         )
         .await
         .map_err(|error| format!("Failed to prepare agent model generation: {error}"))?;
@@ -239,9 +245,7 @@ pub(crate) async fn prepare_agent_model_deactivation(
     handle: &AgentHandle,
     consumers: AgentModelConsumers,
 ) -> PreparedAgentModelDeactivation {
-    let generation = handle
-        .prepare_model_deactivation(Some(EKO_MODEL_CRITIC_OWNER.to_string()))
-        .await;
+    let generation = handle.prepare_model_deactivation(None).await;
     let mut inherited = Vec::with_capacity(consumers.inherited_factories.len());
     for factory in consumers.inherited_factories.iter() {
         inherited.push(factory.handle.prepare_model_deactivation(None).await);

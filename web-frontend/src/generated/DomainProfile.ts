@@ -11,6 +11,8 @@
  * 4. `General` fallback
  *
  * `General` is always first-class because many tasks declare no domain.
+ * Historical profile projection only. New professional work selects an
+ * explicit domain plugin; this discriminator grants no execution policy.
  */
 export type DomainProfile =
   | 'general'

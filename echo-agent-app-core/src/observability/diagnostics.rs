@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use echo_agent::trace::{Run, RunEvent, RunStatus, RunStore, RunSummary};
+use echo_agent::trace::{Run, RunEvent, RunStatus, RunStore, RunSummary, TraceEventSnapshot};
+use serde::{Deserialize, Serialize};
 
 use crate::project::prompt::PromptAssembly;
 
 use super::types::{
     CacheDiagnostic, CompressionDiagnostic, ContextDiagnostic, DiagnosticIssue,
     DiagnosticRunSummary, DiagnosticSeverity, LlmCallDiagnostic, RunDiagnostics,
-    RunUsageDiagnostic, TraceInvocationDiagnostic, UsageSource,
+    RunDiagnosticsPage, RunUsageDiagnostic, TraceInvocationDiagnostic, UsageSource,
 };
 
 const MAX_LISTED_TRACES: usize = 500;
@@ -60,6 +61,132 @@ pub async fn load_run_diagnostics(
         runs,
         prompt_assembly,
     )))
+}
+
+#[derive(Serialize, Deserialize)]
+struct DiagnosticPageCursor {
+    diagnostic_id: String,
+    selected: Option<TraceEventSnapshot>,
+    roster_cursor: Option<String>,
+    event_cursor: Option<String>,
+    root_only: bool,
+}
+
+/// Ordinary UI reader: one selected trace roster item and one bounded event
+/// page. Large relevant events remain explicit references. The full function
+/// above is reserved for a caller explicitly requesting complete aggregation.
+pub async fn load_run_diagnostics_page(
+    store: &dyn RunStore,
+    diagnostic_id: &str,
+    cursor: Option<&str>,
+    prompt_assembly: Option<PromptAssembly>,
+) -> echo_agent::error::Result<Option<RunDiagnosticsPage>> {
+    use echo_agent::error::ReactError;
+    let invalid = |message: &str| ReactError::Other(format!("trace diagnostic page: {message}"));
+    let mut state = if let Some(cursor) = cursor {
+        let state: DiagnosticPageCursor = serde_json::from_str(
+            cursor
+                .strip_prefix("trace-diagnostic-v1:")
+                .ok_or_else(|| invalid("invalid cursor"))?,
+        )
+        .map_err(|error| invalid(&error.to_string()))?;
+        if state.diagnostic_id != diagnostic_id {
+            return Err(invalid("cursor belongs to another diagnostic"));
+        }
+        state
+    } else {
+        DiagnosticPageCursor {
+            diagnostic_id: diagnostic_id.to_owned(),
+            selected: None,
+            roster_cursor: None,
+            event_cursor: None,
+            root_only: false,
+        }
+    };
+    let header = if let Some(snapshot) = state.selected.as_ref() {
+        let header = store
+            .load_trace_header(&snapshot.run_id)
+            .await?
+            .ok_or_else(|| invalid("selected trace is missing"))?;
+        if header.snapshot.store_id != snapshot.store_id
+            || header.snapshot.scope_id != snapshot.scope_id
+            || header.snapshot.history_epoch != snapshot.history_epoch
+            || header.snapshot.event_count < snapshot.event_count
+            || (!state.root_only && header.summary.parent_run_id.as_deref() != Some(diagnostic_id))
+            || (state.root_only && header.summary.run_id != diagnostic_id)
+        {
+            return Err(invalid("selected trace scope, parent or snapshot changed"));
+        }
+        header
+    } else {
+        let roster = store
+            .list_trace_headers_page(diagnostic_id, state.roster_cursor.as_deref(), 1)
+            .await?;
+        let mut selected = roster.items.into_iter();
+        state.roster_cursor = roster.next_cursor;
+        if let Some(header) = selected.next() {
+            header
+        } else if cursor.is_none() {
+            state.root_only = true;
+            let Some(header) = store.load_trace_header(diagnostic_id).await? else {
+                return Ok(None);
+            };
+            header
+        } else {
+            return Err(invalid("selected parent roster changed or is missing"));
+        }
+    };
+    let snapshot = state
+        .selected
+        .get_or_insert_with(|| header.snapshot.clone())
+        .clone();
+    let page = store
+        .read_event_page(&snapshot, state.event_cursor.as_deref(), 128, 65_536)
+        .await?;
+    let mut indexed = Vec::new();
+    let mut deferred_events = Vec::new();
+    for item in page.items {
+        if !matches!(item.event_type.as_str(), "llm_call" | "context_compression") {
+            continue;
+        }
+        if let Some(json) = item.canonical_json {
+            let event: RunEvent =
+                serde_json::from_str(&json).map_err(|error| invalid(&error.to_string()))?;
+            indexed.push((
+                usize::try_from(item.position).map_err(|error| invalid(&error.to_string()))?,
+                event,
+            ));
+        } else {
+            deferred_events.push(item.content_ref);
+        }
+    }
+    if let Some(next) = page.next_cursor {
+        state.event_cursor = Some(next);
+    } else {
+        state.selected = None;
+        state.event_cursor = None;
+    }
+    let complete = state.selected.is_none() && state.roster_cursor.is_none();
+    let next_cursor = if complete {
+        None
+    } else {
+        Some(format!(
+            "trace-diagnostic-v1:{}",
+            serde_json::to_string(&state).map_err(|error| invalid(&error.to_string()))?
+        ))
+    };
+    Ok(Some(RunDiagnosticsPage {
+        diagnostics: build_indexed_diagnostics(
+            diagnostic_id,
+            vec![(header.summary, indexed)],
+            prompt_assembly,
+        ),
+        diagnostics_complete: cursor.is_none() && complete && deferred_events.is_empty(),
+        aggregation_scope: "event_page",
+        next_cursor,
+        complete,
+        deferred_events,
+    }))
 }
 
 pub fn format_run_diagnostics(diagnostics: &RunDiagnostics) -> String {
@@ -201,18 +328,52 @@ fn build_run_diagnostics(
     runs: Vec<Run>,
     prompt_assembly: Option<PromptAssembly>,
 ) -> RunDiagnostics {
-    let parent_run_id = runs.iter().find_map(|run| run.parent_run_id.clone());
+    let indexed = runs
+        .into_iter()
+        .map(|run| {
+            let summary = RunSummary {
+                run_id: run.run_id,
+                parent_run_id: run.parent_run_id,
+                session_id: run.session_id,
+                agent_name: run.agent_name,
+                model: run.model,
+                provider: run.provider,
+                turn_id: run.turn_id,
+                execution_id: run.execution_id,
+                status: run.status,
+                input_preview: run.input.chars().take(80).collect(),
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+                token_usage: run.token_usage,
+                total_duration_ms: run.timings.total_duration_ms,
+            };
+            (summary, run.events.into_iter().enumerate().collect())
+        })
+        .collect();
+    build_indexed_diagnostics(diagnostic_id, indexed, prompt_assembly)
+}
+
+/// Both explicit full aggregation and the ordinary bounded event page use the
+/// same pure calculation and hash deduplication rules. Positions are original
+/// timeline positions, including events that do not contribute to diagnostics.
+fn build_indexed_diagnostics(
+    diagnostic_id: &str,
+    runs: Vec<(RunSummary, Vec<(usize, RunEvent)>)>,
+    prompt_assembly: Option<PromptAssembly>,
+) -> RunDiagnostics {
+    let parent_run_id = runs.iter().find_map(|(run, _)| run.parent_run_id.clone());
     let mut usage = RunUsageDiagnostic::default();
     let mut context = ContextDiagnostic::default();
     let mut compressions = Vec::new();
     let mut trace_diagnostics = Vec::new();
     let mut component_hashes: HashMap<String, ComponentHashes> = HashMap::new();
 
-    for run in runs {
+    for (run, events) in runs {
         let component_key = format!("{}:{}", run.agent_name, run.model);
         let hashes = component_hashes.entry(component_key).or_default();
         let mut llm_calls = Vec::new();
-        for (sequence, event) in run.events.iter().enumerate() {
+        for (sequence, event) in &events {
+            let sequence = *sequence;
             match event {
                 RunEvent::LlmCall {
                     messages,
@@ -559,6 +720,121 @@ mod tests {
                 .iter()
                 .any(|issue| issue.kind == "protected_context_over_budget")
         );
+    }
+
+    #[tokio::test]
+    async fn sqlite_ui_page_uses_original_diagnostic_rules_and_preserves_sequence_without_full_load()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use echo_agent::sqlite::{DatabaseKind, SqliteDatabase};
+        use echo_agent::trace::SqliteRunStore;
+        let store = SqliteRunStore::new(
+            SqliteDatabase::open_in_memory_core(DatabaseKind::Workspace, "page", Some("scope"))?,
+            "scope",
+        )?;
+        let events = (0..130).map(|_| llm_event(true, 100)).collect();
+        store.save(run_with_calls("trace-page", events)).await?;
+        let first = load_run_diagnostics_page(&store, "task-run", None, None)
+            .await?
+            .ok_or("missing page")?;
+        assert_eq!(first.aggregation_scope, "event_page");
+        assert!(!first.diagnostics_complete);
+        assert!(!first.complete);
+        assert!(first.diagnostics.usage.provider_reported_calls <= 128);
+        assert!(first.diagnostics.usage.provider_reported_calls > 0);
+        let first_count = first.diagnostics.usage.provider_reported_calls;
+        let second =
+            load_run_diagnostics_page(&store, "task-run", first.next_cursor.as_deref(), None)
+                .await?
+                .ok_or("missing continuation")?;
+        let first_position = second.diagnostics.traces[0].llm_calls[0].sequence;
+        assert_eq!(first_position, first_count);
+        assert!(!second.diagnostics_complete);
+        let full = load_run_diagnostics(&store, "task-run", None)
+            .await?
+            .ok_or("missing explicit full")?;
+        assert_eq!(full.usage.provider_reported_calls, 130);
+        assert_eq!(full.usage.total_input_tokens, 156_000);
+        let original = run_with_calls("small", vec![llm_event(true, 100)]);
+        let expected = build_run_diagnostics("other-parent", vec![original.clone()], None);
+        let mut original = original;
+        original.parent_run_id = Some("other-parent".into());
+        store.save(original).await?;
+        let page = load_run_diagnostics_page(&store, "other-parent", None, None)
+            .await?
+            .ok_or("missing complete page")?;
+        assert!(page.diagnostics_complete);
+        assert_eq!(
+            page.diagnostics.usage.total_input_tokens,
+            expected.usage.total_input_tokens
+        );
+        assert_eq!(
+            page.diagnostics.cache.system_prefix_hash_changes,
+            expected.cache.system_prefix_hash_changes
+        );
+        assert!(
+            load_run_diagnostics_page(&store, "foreign-parent", first.next_cursor.as_deref(), None)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn large_relevant_event_is_explicitly_deferred_while_full_diagnostics_remain_available()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use echo_agent::sqlite::{DatabaseKind, SqliteDatabase};
+        use echo_agent::trace::SqliteRunStore;
+        let store = SqliteRunStore::new(
+            SqliteDatabase::open_in_memory_core(
+                DatabaseKind::Workspace,
+                "deferred",
+                Some("scope"),
+            )?,
+            "scope",
+        )?;
+        let mut event = llm_event(true, 100);
+        if let RunEvent::LlmCall {
+            cache_fingerprint, ..
+        } = &mut event
+        {
+            cache_fingerprint.system_prefix_hash = "合法大字段".repeat(20_000);
+        }
+        store
+            .save(run_with_calls("large-relevant", vec![event]))
+            .await?;
+        let page = load_run_diagnostics_page(&store, "task-run", None, None)
+            .await?
+            .ok_or("missing page")?;
+        assert!(page.complete);
+        assert!(!page.diagnostics_complete);
+        assert_eq!(page.deferred_events.len(), 1);
+        assert_eq!(page.diagnostics.usage.provider_reported_calls, 0);
+        assert!(page.deferred_events[0].byte_length > 65_536);
+        let full = load_run_diagnostics(&store, "task-run", None)
+            .await?
+            .ok_or("missing full")?;
+        assert_eq!(full.usage.provider_reported_calls, 1);
+        assert_eq!(full.usage.total_input_tokens, 1_200);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_memory_and_custom_backends_never_silently_full_load_as_paging()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = InMemoryRunStore::new();
+        store
+            .save(run_with_calls("full-only", vec![llm_event(true, 100)]))
+            .await?;
+        assert!(matches!(
+            load_run_diagnostics_page(&store, "task-run", None, None).await,
+            Err(echo_agent::error::ReactError::Memory(inner)) if matches!(inner.as_ref(), echo_agent::error::MemoryError::Unsupported(_))
+        ));
+        assert!(
+            load_run_diagnostics(&store, "task-run", None)
+                .await?
+                .is_some()
+        );
+        Ok(())
     }
 
     #[tokio::test]

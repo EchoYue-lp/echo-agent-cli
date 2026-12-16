@@ -1,10 +1,10 @@
 //! Explicitly invoked fixture/measurement harness. No production benchmark API.
-use echo_agent::tasks::{DefaultTaskToolPolicy, TaskRevisionService};
-use echo_agent_app_core::api::tasks::task_runtime::revisioned_runtime::EkoTaskGraphStore;
+use echo_agent_app_core::api::tasks::task_runtime::work_arrangement::{
+    WorkTodoInput, WorkTodoStatus,
+};
 use echo_agent_app_core::api::tasks::task_runtime::{
-    AttendedMode, DomainProfile, ExecutionMode, PlanTask, PlanTaskKind, TaskPatch, TaskPlan,
-    TaskRunStatus, TaskRuntimeStore, TaskUpdateOperation, TaskUpdateRequest, apply_task_update,
-    commit_task_plan, task_goal_sha256,
+    AttendedMode, DomainProfile, TaskRunStatus, TaskRuntimeStore, WorkArrangementStore, WorkTodo,
+    task_goal_sha256,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -92,14 +92,14 @@ async fn seed_runs(path: &Path, objects: usize) -> TestResult<Dataset> {
 
 async fn seed_gui(path: &Path, objects: usize) -> TestResult<Dataset> {
     if ![1, 10, 50, 100].contains(&objects) {
-        return Err("GUI graph must contain 1, 10, 50 or 100 tasks".into());
+        return Err("GUI arrangement must contain 1, 10, 50 or 100 todos".into());
     }
     let store = Arc::new(TaskRuntimeStore::open_for_workspace(
         path.join("tasks"),
         "baseline",
     )?);
     let run_id = "gui-run";
-    let goal = "验证合法任务图的真实组件 🧪";
+    let goal = "验证原工作安排的真实组件 🧪";
     store.create_run(
         run_id,
         "baseline",
@@ -110,100 +110,94 @@ async fn seed_gui(path: &Path, objects: usize) -> TestResult<Dataset> {
         "task",
         AttendedMode::Attended,
     )?;
-    let tasks = (0..objects)
-        .map(|index| -> TestResult<PlanTask> {
-            Ok(PlanTask {
-                id: format!("task-{index:03}"),
-                title: format!("基准任务 {index:03} 🧪"),
-                description: "核验文件与任务投影".to_string(),
-                kind: PlanTaskKind::Investigation,
-                // Independent tasks have depth 1. They still pass the production
-                // default max_tasks/max_depth validator through commit_task_plan.
-                agent_role: "general".to_string(),
-                sort_order: i64::try_from(index)?.saturating_add(1),
-                ..Default::default()
-            })
+    let database = store
+        .sqlite_database()
+        .ok_or("original GUI SQL owner missing")?;
+    let arrangement =
+        WorkArrangementStore::bind(store.clone(), run_id, database.product_data_generation())?;
+    let seeded = (0..objects)
+        .map(|index| WorkTodoInput {
+            todo_id: format!("task-{index:03}"),
+            content: format!("基准任务 {index:03} 🧪：核验文件与工作安排"),
+            status: WorkTodoStatus::Pending,
+        })
+        .collect::<Vec<_>>();
+    let mut expected = seeded
+        .iter()
+        .map(|todo| -> TestResult<WorkTodo> {
+            let accepted = arrangement.update(todo.clone(), 0)?;
+            assert_eq!(accepted.item, *todo);
+            assert_eq!(accepted.revision, 1);
+            Ok(accepted)
         })
         .collect::<TestResult<Vec<_>>>()?;
-    let accepted = commit_task_plan(
-        store.clone(),
-        TaskPlan {
-            plan_id: format!("gui-plan-{objects}"),
-            run_id: run_id.to_string(),
-            revision: 1,
-            domain_profile: DomainProfile::General,
-            domain_binding: None,
-            goal_revision: 1,
-            goal_sha256: task_goal_sha256(goal),
-            assumptions: Vec::new(),
-            risks: Vec::new(),
-            execution_mode: ExecutionMode::Parallel,
-            tasks,
-        },
-    )
-    .await?;
-    assert_eq!(accepted.tasks.len(), objects);
+    assert_eq!(expected.len(), objects);
     store.transition_run(run_id, TaskRunStatus::Running)?;
     store.transition_run(run_id, TaskRunStatus::Paused)?;
     let mut snapshots = Vec::new();
-    let snapshot = |stage: &str| -> TestResult<serde_json::Value> {
+    let snapshot = |stage: &str, expected: &[WorkTodo]| -> TestResult<serde_json::Value> {
         let run = store.get_run(run_id)?.ok_or("GUI run missing")?;
-        let plan = store
-            .get_plan_revision(run_id)?
-            .ok_or("accepted GUI plan missing")?;
-        let todos = store.list_todos(run_id)?;
-        assert_eq!(plan.tasks.len(), objects);
+        let page = arrangement.list(None, 100)?;
+        let todos = page.items;
+        assert_eq!(expected.len(), objects);
         assert_eq!(todos.len(), objects);
-        for (task, todo) in plan.tasks.iter().zip(todos.iter()) {
-            assert_eq!(task.id, todo.task_id);
-            assert_eq!(task.title, todo.title);
-            assert_eq!(todo.run_id, run.run_id);
+        assert!(page.next_after_id.is_none());
+        for (expected, todo) in expected.iter().zip(todos.iter()) {
+            assert_eq!(expected.item.todo_id, todo.item.todo_id);
+            assert_eq!(expected.item.content, todo.item.content);
+            assert_eq!(expected.revision, todo.revision);
+            assert_eq!(todo.owner.owner_run_id, run.run_id);
+            assert_eq!(todo.owner.owner_conversation_id, run.conversation_id);
+            assert_eq!(todo.owner.scope_id, run.workspace_id);
+            assert_eq!(todo.owner.database_id, database.database_id());
+            assert_eq!(
+                todo.owner.scope_generation,
+                database.product_data_generation()
+            );
         }
-        assert_eq!(run.goal_sha256, plan.goal_sha256);
-        Ok(json!({"stage":stage,"run":run,"plan":plan,"todos":todos}))
+        assert_eq!(run.goal_sha256, task_goal_sha256(goal));
+        Ok(json!({"stage":stage,"run":run,"todos":todos}))
     };
-    snapshots.push(snapshot("initial")?);
-    let service = TaskRevisionService::new(
-        Arc::new(EkoTaskGraphStore::new(store.clone())),
-        Arc::new(DefaultTaskToolPolicy::new(run_id.to_string())),
-    );
-    for (revision, stage, changed) in [(1, "single-row", 1), (2, "batch", objects)] {
-        let operations = accepted
-            .tasks
-            .iter()
-            .take(changed)
-            .map(|task| TaskUpdateOperation::Update {
-                task_id: task.id.clone(),
-                patch: Box::new(TaskPatch {
-                    title: Some(format!("{} · {stage}", task.title)),
-                    ..Default::default()
-                }),
-            })
-            .collect();
-        let updated = apply_task_update(
-            &service,
-            store.clone(),
-            run_id,
-            TaskUpdateRequest {
-                base_revision: revision,
-                reason: format!("fixture {stage} update"),
-                operations,
-            },
-        )
-        .await?;
-        assert_eq!(updated.revision, revision.saturating_add(1));
-        snapshots.push(snapshot(stage)?);
+    snapshots.push(snapshot("initial", &expected)?);
+    for (stage, changed) in [("single-row", 1), ("batch", objects)] {
+        for index in 0..changed {
+            let prior_revision = expected[index].revision;
+            let updated = arrangement.update(
+                WorkTodoInput {
+                    content: format!("{} · {stage}", seeded[index].content),
+                    ..seeded[index].clone()
+                },
+                prior_revision,
+            )?;
+            assert_eq!(
+                updated.revision,
+                prior_revision
+                    .checked_add(1)
+                    .ok_or("todo revision overflow")?
+            );
+            expected[index] = updated;
+        }
+        snapshots.push(snapshot(stage, &expected)?);
     }
     store.transition_run(run_id, TaskRunStatus::Running)?;
-    snapshots.push(snapshot("run-state")?);
+    snapshots.push(snapshot("run-state", &expected)?);
     std::fs::write(
         path.join("gui.json"),
         serde_json::to_vec_pretty(&json!({
-            "qualification":"commit_task_plan + TaskRevisionService.apply_patch",
-            "objects":objects,"graph_depth":1,"max_tasks":100,"max_depth":10,
-            "snapshots":snapshots,"subagent_history":0,"event_history_axis":"not varied",
+            "schema_version":2,"model":"echo-ordinary-work-v1",
+            "qualification":"WorkArrangementStore.update + original SQLite row CAS",
+            "objects":objects,"work_todos":objects,
+            "snapshots":snapshots,"ordinary_invocation_history":0,"event_history_axis":"not varied",
+            "update_workload":{"single_row":1,"batch_rows":objects,"atomicity":"one original CAS per Todo"},
         }))?,
     )?;
+    let fixture_bytes = std::fs::read(path.join("gui.json"))?;
+    println!(
+        "ECHO_ORDINARY_GUI_FIXTURE:{}",
+        json!({"schema_version":2,"model":"echo-ordinary-work-v1",
+            "path":path.join("gui.json"),"bytes":fixture_bytes.len(),
+            "sha256":task_goal_sha256(std::str::from_utf8(&fixture_bytes)?)})
+    );
     Ok(Dataset {
         case: "gui".to_string(),
         objects,
@@ -274,14 +268,15 @@ fn sample_runs(path: &Path, fixture: &Dataset, mode: &str) -> TestResult {
         let state = store
             .get_run_state("run-000000")?
             .ok_or("cold run state missing")?;
-        let todos = store.list_todos("run-000000")?;
+        let todos = WorkArrangementStore::read_page(&store, "run-000000", None, 100)?;
         let elapsed = started.elapsed().as_nanos();
         assert_eq!(state.run.run_id, "run-000000");
         assert_eq!(
             fixture.statuses.get(&state.run.run_id).map(String::as_str),
             Some(state.run.status.as_str())
         );
-        assert!(todos.is_empty());
+        assert!(todos.items.is_empty());
+        assert!(todos.next_after_id.is_none());
         let sequence = serde_json::to_value(state)?
             .get("journal_sequence")
             .and_then(serde_json::Value::as_u64)

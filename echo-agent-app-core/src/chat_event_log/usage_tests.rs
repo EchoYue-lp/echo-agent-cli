@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::chat_event_store_tests::{checkpoint_payload, put_checkpoint_row};
 use super::*;
 use echo_agent::agent::{
     AgentEvent, EventEnvelope, EventIdentity, ModelCallObservation, ModelCallOutcome,
@@ -171,23 +173,15 @@ fn original_usage_retry_duplicates_failure_and_weighted_timing() -> Result<(), S
 }
 
 #[test]
-fn original_usage_recovers_anchor_before_coverage_crash_cut() -> Result<(), String> {
+fn corrupt_usage_position_fails_until_exact_current_snapshot_is_restored() -> Result<(), String> {
     let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
     let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
         .map_err(|error| error.to_string())?;
     configuration(&log)?;
     snapshot(&log)?;
-    let stream =
-        stream_id("workspace", Some("conversation"), "turn").map_err(|error| error.to_string())?;
-    let path = log
-        .stream_dir(&stream)
-        .join(NATIVE_HISTORY_DIRECTORY)
-        .join("coverage.json");
-    let store = FileCheckpointStore::<NativePublicationCoverage>::open(&path);
-    let before = store
-        .load()
-        .map_err(|error| error.to_string())?
-        .ok_or("coverage missing")?;
+    // 表语义替代：usage 的事实权威是 `chat_usage` 当前行本身，不再有派生
+    // coverage 锚。等价的“崩溃切点”是一条停在旧位置的派生 checkpoint 行。
+    let before = serde_json::json!({ "stale_coverage": true });
     append(
         &log,
         1,
@@ -202,15 +196,36 @@ fn original_usage_recovers_anchor_before_coverage_crash_cut() -> Result<(), Stri
         ),
     )?;
     let after = snapshot(&log)?;
-    // 事实锚已落盘，但累计 coverage 仍是上次确认的状态。
-    store
-        .save(&before.journal_identity, &before.state, before.sequence)
-        .map_err(|error| error.to_string())?;
+    let original_current = checkpoint_payload(&log, "workspace", "conversation", "coverage")?
+        .ok_or("current coverage missing")?;
+    put_checkpoint_row(
+        &log,
+        "workspace",
+        "conversation",
+        "coverage",
+        before,
+        Some(1),
+    )?;
     drop(log);
     let cold = ChatEventLog::open(temp.path(), ChatEventRetention::default())
         .map_err(|error| error.to_string())?;
+    assert!(
+        snapshot(&cold).is_err(),
+        "corrupt current position cannot silently fall back to historical usage"
+    );
+    put_checkpoint_row(
+        &cold,
+        "workspace",
+        "conversation",
+        "coverage",
+        original_current,
+        None,
+    )?;
     let recovered = snapshot(&cold)?;
-    assert_eq!(recovered.main, after.main);
+    assert_eq!(
+        recovered.main, after.main,
+        "restoring the exact authoritative snapshot preserves original usage without double counting"
+    );
     assert_eq!(snapshot(&cold)?.main.attempts, 1);
     Ok(())
 }
@@ -266,31 +281,19 @@ pub(crate) fn native_usage_retention_case(root: &std::path::Path) -> Result<(), 
     assert_eq!(recovered.main.input_tokens, 1000);
     assert_eq!(recovered.main.cached_tokens, 800);
     assert_eq!(recovered.turns, 1);
-    assert!(recovered.prefix_complete);
-    // 旧 publication coverage 没有 usage：不能凭旧 prefix 证明已裁的收费前缀。
-    let stream =
-        stream_id("workspace", Some("conversation"), "turn").map_err(|error| error.to_string())?;
-    let path = cold
-        .stream_dir(&stream)
-        .join(NATIVE_HISTORY_DIRECTORY)
-        .join("coverage.json");
-    let store = FileCheckpointStore::<NativePublicationCoverage>::open(&path);
-    let mut old = store
-        .load()
-        .map_err(|error| error.to_string())?
-        .ok_or("coverage missing")?;
-    old.state.usage = None;
-    store
-        .save(&old.journal_identity, &old.state, old.sequence)
-        .map_err(|error| error.to_string())?;
-    let partial = snapshot(&cold)?;
-    assert!(!partial.prefix_complete);
+    // 表语义：change 行与 usage 行各有独立上界。被裁的是 change 前缀，
+    // 因此不能再声称“完整前缀”，但收费 usage 行仍然真实可见。
     assert!(
-        partial
+        !recovered.prefix_complete,
+        "a pruned change prefix must not be reported as complete"
+    );
+    assert_eq!(recovered.auxiliary_coverage, "pruned-prefix");
+    assert!(
+        recovered
             .first_observed_sequence
             .is_some_and(|floor| floor > 2)
     );
-    assert_eq!(partial.main.input_tokens, 0);
+    assert_eq!(recovered.main.attempts, 1);
     Ok(())
 }
 
@@ -387,11 +390,10 @@ fn original_usage_separates_subagent_from_main_and_ignores_run_total_snapshots()
     let payload = serde_json::json!({"model":"child-model", "prompt_tokens":70, "completion_tokens":30,
         "total_tokens":100, "cached_prompt_tokens":20, "cache_creation_prompt_tokens":5,
         "usage_reported":true, "usage_event_id":"original-child-event"});
-    let event = ExecEvent::subagent(
+    let event = ExecEvent::invocation(
         "workspace",
         "conversation",
         "run",
-        "task",
         "subagent-run",
         RuntimeEventKind::Usage,
         payload,

@@ -1,5 +1,5 @@
-//! Worktree lifecycle and integration primitives for Fork-dispatched writer
-//! tasks, plus cleanup/review support for legacy unattended-run worktrees.
+//! 普通角色的显式隔离，以及用户发起的Git工作树管理。
+//! 保留原受控目标/文件系统与清理规则，不调度应用工作节点或自动review/integration。
 //!
 //! This module centralises the git-worktree operations that were previously
 //! scattered across Tauri `panels.rs` commands, so both the CLI and the GUI
@@ -28,6 +28,32 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::Mutex as TokioMutex;
+
+// Pure byte fingerprint used by explicit isolation/Git artifact discovery.
+fn artifact_fingerprint(reader: &mut dyn std::io::Read) -> std::io::Result<(String, u64)> {
+    let mut digest = Sha256::new();
+    let mut bytes = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        let chunk = buffer.get(..read).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "artifact reader returned an invalid byte count",
+            )
+        })?;
+        digest.update(chunk);
+        let count =
+            u64::try_from(read).map_err(|error| std::io::Error::other(error.to_string()))?;
+        bytes = bytes
+            .checked_add(count)
+            .ok_or_else(|| std::io::Error::other("artifact byte count overflow"))?;
+    }
+    Ok((format!("{:x}", digest.finalize()), bytes))
+}
 
 /// Branch-name prefix reserved for unattended-run worktrees.
 pub const BRANCH_PREFIX: &str = "eko-unattended-";
@@ -476,7 +502,7 @@ pub(crate) fn parse_worktree_list_in_environment(
 
 // ── RunWorktree lifecycle (A3–A5) ──────────────────────────────────────
 
-/// An in-progress worktree for a Fork-dispatched writer Subagent.
+/// An in-progress worktree for an explicitly isolated ordinary Subagent.
 ///
 /// Holds the identity needed to generate a diff summary, unlock, and integrate
 /// the worktree after execution.
@@ -494,7 +520,7 @@ pub struct RunWorktree {
 }
 
 impl RunWorktree {
-    /// Acquire the stable worktree for one logical writer task.
+    /// Acquire the stable worktree for the original role isolation identity.
     ///
     /// A retained, unlocked checkout is reused across retries. An existing
     /// branch whose checkout was pruned is materialized again. A locked
@@ -720,83 +746,12 @@ impl WorktreeIntegrationOutcome {
     }
 }
 
-/// Integrate one completed/reviewed Fork writer into the authoritative local
-/// checkout. This function is blocking; async callers must use
-/// `tokio::task::spawn_blocking` and hold [`repo_merge_lock`].
-pub(crate) fn integrate_fork_worktree_in_environment(
-    repo_root: &Path,
-    label: &str,
-    task_id: &str,
-    execution_id: &str,
-    ownership: &super::planner::FileOwnership,
-    environment: Option<&ProjectExecutionEnvironment>,
-) -> Result<WorktreeIntegrationOutcome, WorktreeError> {
-    let branch = fork_branch_name(label);
-    let trailer = format!("EKO-Execution-Id: {execution_id}");
-
-    if let Some(commit) = find_integration_commit_in_environment(repo_root, &trailer, environment)?
-    {
-        let path = find_worktree_path_in_environment(repo_root, &branch, environment)?;
-        let cleanup_warning = path.as_deref().and_then(|path| {
-            cleanup_managed_worktree_in_environment(repo_root, path, &branch, environment).err()
-        });
-        return Ok(WorktreeIntegrationOutcome {
-            status: WorktreeIntegrationStatus::AlreadyIntegrated,
-            branch,
-            path,
-            changed_files: Vec::new(),
-            merge_commit: Some(commit),
-            cleanup_warning,
-        });
-    }
-
-    let path = find_worktree_path_in_environment(repo_root, &branch, environment)?;
-    let branch_exists = branch_exists_in_environment(repo_root, &branch, environment)?;
-    if !branch_exists && path.is_none() {
-        return Ok(WorktreeIntegrationOutcome {
-            status: WorktreeIntegrationStatus::NoChanges,
-            branch,
-            path: None,
-            changed_files: Vec::new(),
-            merge_commit: None,
-            cleanup_warning: None,
-        });
-    }
-
-    let path = match path {
-        Some(path) => path,
-        None => {
-            let path = default_worktree_path(repo_root, &branch)?;
-            validate_worktree_target_in_environment(repo_root, &path, environment)?;
-            let path_text = path
-                .to_str()
-                .ok_or_else(|| WorktreeError::new("worktree path is not valid UTF-8"))?;
-            run_git_in_environment(
-                repo_root,
-                &["worktree", "add", path_text, &branch],
-                environment,
-            )?;
-            canonicalize_target(&path, environment)?
-        }
-    };
-    integrate_existing_worktree_in_environment(
-        repo_root,
-        branch,
-        path,
-        task_id,
-        &trailer,
-        ownership,
-        environment,
-    )
-}
-
 fn integrate_existing_worktree_in_environment(
     repo_root: &Path,
     branch: String,
     path: PathBuf,
-    task_id: &str,
+    description: &str,
     trailer: &str,
-    ownership: &super::planner::FileOwnership,
     environment: Option<&ProjectExecutionEnvironment>,
 ) -> Result<WorktreeIntegrationOutcome, WorktreeError> {
     let preserve_error = |message: String| {
@@ -806,12 +761,6 @@ fn integrate_existing_worktree_in_environment(
             path.display()
         ))
     };
-
-    if matches!(ownership, super::planner::FileOwnership::ReadOnly) {
-        return Err(preserve_error(
-            "read-only task cannot integrate a writer worktree".to_string(),
-        ));
-    }
 
     run_git_in_environment(&path, &["add", "-A"], environment)
         .map_err(|error| preserve_error(format!("failed to stage writer changes: {error}")))?;
@@ -824,7 +773,6 @@ fn integrate_existing_worktree_in_environment(
         environment,
     )
     .map_err(|error| preserve_error(format!("failed to inspect writer changes: {error}")))?;
-    validate_changed_files(ownership, &changed_files).map_err(preserve_error)?;
 
     let staged_against_head =
         git_output_in_environment(&path, &["diff", "--cached", "--quiet", "HEAD"], environment)
@@ -833,8 +781,10 @@ fn integrate_existing_worktree_in_environment(
             })?;
     match staged_against_head.status.code() {
         Some(0) => {}
-        Some(1) => commit_writer_changes_in_environment(&path, task_id, trailer, environment)
-            .map_err(|error| preserve_error(format!("failed to commit writer changes: {error}")))?,
+        Some(1) => commit_writer_changes_in_environment(&path, description, trailer, environment)
+            .map_err(|error| {
+            preserve_error(format!("failed to commit writer changes: {error}"))
+        })?,
         _ => {
             return Err(preserve_error(format!(
                 "failed to compare staged writer changes: {}",
@@ -943,7 +893,7 @@ fn integrate_existing_worktree_in_environment(
         }
     }
 
-    let message = format!("Merge EKO task {task_id}\n\n{trailer}");
+    let message = format!("Merge EKO task {description}\n\n{trailer}");
     let merge = git_output_in_environment(
         repo_root,
         &[
@@ -998,28 +948,6 @@ fn integrate_existing_worktree_in_environment(
     })
 }
 
-fn validate_changed_files(
-    ownership: &super::planner::FileOwnership,
-    changed_files: &[String],
-) -> Result<(), String> {
-    let super::planner::FileOwnership::Known(owned) = ownership else {
-        return Ok(());
-    };
-    let outside: Vec<String> = changed_files
-        .iter()
-        .filter(|path| !owned.contains(path.as_str()))
-        .cloned()
-        .collect();
-    if outside.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "writer changed files outside declared ownership: {}",
-            outside.join(", ")
-        ))
-    }
-}
-
 fn commit_writer_changes_in_environment(
     worktree: &Path,
     task_id: &str,
@@ -1045,6 +973,44 @@ fn commit_writer_changes_in_environment(
     .map(|_| ())
 }
 
+// Git路径、GUI显式merge和角色isolation共用的原有相对路径校验；
+// 不表达工作节点、依赖、执行者或调度权限。
+fn normalize_managed_relative_path(p: &str) -> Option<String> {
+    let trimmed = p.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('\\')
+        || trimmed
+            .chars()
+            .any(|ch| matches!(ch, '*' | '?' | '[' | ']' | '{' | '}'))
+    {
+        return None;
+    }
+    let mut prefix = trimmed.chars();
+    if prefix.next().is_some_and(|ch| ch.is_ascii_alphabetic()) && prefix.next() == Some(':') {
+        return None;
+    }
+
+    let slashed: String = trimmed
+        .chars()
+        .map(|ch| if ch == '\\' { '/' } else { ch })
+        .collect();
+    let mut segments = Vec::new();
+    for segment in slashed.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => return None,
+            value => segments.push(value),
+        }
+    }
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("/"))
+    }
+}
+
 fn git_nul_paths_in_environment(
     repo: &Path,
     args: &[&str],
@@ -1058,7 +1024,7 @@ fn git_nul_paths_in_environment(
         .map_err(|_| WorktreeError::new("git returned a non-UTF-8 path"))?;
     let mut paths = Vec::new();
     for raw in text.split('\0').filter(|value| !value.is_empty()) {
-        let normalized = super::planner::normalize_owned_file(raw)
+        let normalized = normalize_managed_relative_path(raw)
             .ok_or_else(|| WorktreeError::new(format!("git returned unsafe path: {raw}")))?;
         if !paths.contains(&normalized) {
             paths.push(normalized);
@@ -1082,6 +1048,7 @@ fn main_dirty_paths_in_environment(
     Ok(dirty)
 }
 
+#[cfg(test)]
 fn find_worktree_path_in_environment(
     repo_root: &Path,
     branch: &str,
@@ -1419,7 +1386,7 @@ fn unattended_worktree(
 }
 
 /// Merge a retained legacy unattended worktree through the same safe
-/// integration boundary used by formal writer Subagents.
+/// 原GUI显式Git集成边界；不调度节点或审核任务。
 pub(crate) fn merge_unattended_worktree_in_environment(
     repo_root: &Path,
     run_id: &str,
@@ -1470,9 +1437,6 @@ pub(crate) fn merge_unattended_worktree_in_environment(
         path,
         &format!("unattended run {run_id}"),
         &trailer,
-        &super::planner::FileOwnership::Unknown {
-            reason: "legacy unattended worktree",
-        },
         environment,
     )
 }
@@ -1561,10 +1525,10 @@ pub(crate) fn cleanup_unattended_worktrees_in_environment(
 
 // ── Fork-subagent worktree factory (Sprint 8) ────────────────────────────
 
-/// EKO's application-layer git isolation policy. Acquires one git worktree per logical writer task
+/// EKO's application-layer git isolation policy. Acquires one git worktree per explicit role identity
 /// (via [`RunWorktree::acquire_fork`]) and reuses it across retries. Finalize
 /// removes provably clean worktrees immediately and retains changed worktrees
-/// for TaskRuntime's later review/integration stage.
+/// for the original role result and a later explicit Git decision.
 ///
 /// Used by [`EkoIsolationProvider`]; the framework does not know about git.
 #[derive(Debug, Clone)]
@@ -1641,22 +1605,27 @@ impl EkoWorktreeFactory {
                         }],
                     });
                 }
+                // 仅原Git/isolation owner观察真实变化文件；模型声明的hash和
+                // available不能成为证据。指纹读取沿该目标原FileSystem。
+                let artifacts = observed_worktree_artifacts(&wt);
                 let summary = wt.diff_summary();
                 let unlock = wt.unlock();
-                match (summary, unlock) {
-                    (Ok(summary), Ok(())) => Ok(echo_agent::subagent::IsolationOutcome {
-                        summary: summary.clone(),
-                        artifacts: Vec::new(),
-                        evidence: vec![echo_agent::subagent::SubagentEvidence {
-                            kind: "worktree".to_string(),
-                            subject: evidence_subject,
-                            outcome: Some("changed".to_string()),
-                            details: summary,
-                            source: echo_agent::subagent::SubagentEvidenceSource::Observed,
-                            attributes: serde_json::Value::Null,
-                        }],
-                    }),
-                    (Err(error), _) | (_, Err(error)) => {
+                match (summary, artifacts, unlock) {
+                    (Ok(summary), Ok(artifacts), Ok(())) => {
+                        Ok(echo_agent::subagent::IsolationOutcome {
+                            summary: summary.clone(),
+                            artifacts,
+                            evidence: vec![echo_agent::subagent::SubagentEvidence {
+                                kind: "worktree".to_string(),
+                                subject: evidence_subject,
+                                outcome: Some("changed".to_string()),
+                                details: summary,
+                                source: echo_agent::subagent::SubagentEvidenceSource::Observed,
+                                attributes: serde_json::Value::Null,
+                            }],
+                        })
+                    }
+                    (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
                         Err(echo_agent::subagent::IsolationError::new(error.message))
                     }
                 }
@@ -1697,14 +1666,49 @@ pub fn parse_worktree_list(output: &str, repo_root: &Path) -> Vec<WorktreeInfo> 
     parse_worktree_list_in_environment(output, repo_root, None)
 }
 
-pub fn integrate_fork_worktree(
+#[cfg(test)]
+fn merge_fixture_role_checkout(
     repo_root: &Path,
     label: &str,
-    task_id: &str,
-    execution_id: &str,
-    ownership: &super::planner::FileOwnership,
+    description: &str,
+    operation_id: &str,
 ) -> Result<WorktreeIntegrationOutcome, WorktreeError> {
-    integrate_fork_worktree_in_environment(repo_root, label, task_id, execution_id, ownership, None)
+    let branch = fork_branch_name(label);
+    let trailer = format!("EKO-Manual-Operation-Id: {operation_id}");
+    if let Some(commit) = find_integration_commit_in_environment(repo_root, &trailer, None)? {
+        return Ok(WorktreeIntegrationOutcome {
+            status: WorktreeIntegrationStatus::AlreadyIntegrated,
+            branch,
+            path: None,
+            changed_files: Vec::new(),
+            merge_commit: Some(commit),
+            cleanup_warning: None,
+        });
+    }
+    let path = find_worktree_path_in_environment(repo_root, &branch, None)?;
+    if path.is_none() && !branch_exists_in_environment(repo_root, &branch, None)? {
+        return Ok(WorktreeIntegrationOutcome {
+            status: WorktreeIntegrationStatus::NoChanges,
+            branch,
+            path: None,
+            changed_files: Vec::new(),
+            merge_commit: None,
+            cleanup_warning: None,
+        });
+    }
+    let path = match path {
+        Some(path) => path,
+        None => {
+            let path = default_worktree_path(repo_root, &branch)?;
+            validate_worktree_target_in_environment(repo_root, &path, None)?;
+            let text = path
+                .to_str()
+                .ok_or_else(|| WorktreeError::new("fixture worktree path is not UTF-8"))?;
+            run_git(repo_root, &["worktree", "add", text, &branch])?;
+            path
+        }
+    };
+    integrate_existing_worktree_in_environment(repo_root, branch, path, description, &trailer, None)
 }
 
 #[cfg(test)]
@@ -1767,6 +1771,91 @@ pub fn cleanup_unattended_worktrees(
 ) -> Result<UnattendedCleanupResult, WorktreeError> {
     let environment = store.and_then(TaskRuntimeStore::project_environment);
     cleanup_unattended_worktrees_in_environment(repo_root, store, environment.as_ref())
+}
+
+/// 对声明的项目文件做真实目标读取，缺失/删除保持无产物，路径逃逸拒绝。
+/// 返回的SHA/长度只来自该原owner读取，不接受模型自报的指纹。
+pub(crate) fn observe_project_artifact(
+    root: &Path,
+    path: &Path,
+    kind: &str,
+    execution_id: Option<&str>,
+    environment: Option<&ProjectExecutionEnvironment>,
+) -> Result<Option<echo_agent::subagent::SubagentArtifact>, WorktreeError> {
+    let metadata = match environment {
+        Some(environment) => environment
+            .files
+            .symlink_metadata(path)
+            .map(|value| value.is_file())
+            .map_err(|error| WorktreeError::new(error.to_string())),
+        None => std::fs::symlink_metadata(path)
+            .map(|value| value.is_file())
+            .map_err(WorktreeError::from),
+    };
+    let regular = match metadata {
+        Ok(regular) => regular,
+        Err(_) => return Ok(None),
+    };
+    if !regular {
+        return Ok(None);
+    }
+    let canonical_root = canonicalize_target(root, environment)?;
+    let canonical_path = canonicalize_target(path, environment)?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(WorktreeError::new(
+            "project artifact escapes its captured original root",
+        ));
+    }
+    let (sha256, bytes) = match environment {
+        Some(environment) => {
+            let mut reader = environment
+                .files
+                .open_read(&canonical_path)
+                .map_err(|error| WorktreeError::new(error.to_string()))?;
+            artifact_fingerprint(reader.as_mut()).map_err(WorktreeError::from)?
+        }
+        None => artifact_fingerprint(&mut std::fs::File::open(&canonical_path)?)
+            .map_err(WorktreeError::from)?,
+    };
+    Ok(Some(echo_agent::subagent::SubagentArtifact {
+        path: canonical_path.to_string_lossy().into_owned(),
+        kind: kind.to_owned(),
+        bytes: Some(bytes),
+        sha256: Some(sha256),
+        producer_execution_id: execution_id.map(str::to_owned),
+        available: true,
+    }))
+}
+
+fn observed_worktree_artifacts(
+    wt: &RunWorktree,
+) -> Result<Vec<echo_agent::subagent::SubagentArtifact>, WorktreeError> {
+    let environment = wt.environment.as_deref();
+    let mut changed = git_nul_paths_in_environment(
+        &wt.path,
+        &["diff", "--name-only", "-z", &wt.base],
+        environment,
+    )?;
+    changed.extend(git_nul_paths_in_environment(
+        &wt.path,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        environment,
+    )?);
+    changed.sort();
+    changed.dedup();
+    let mut artifacts = Vec::new();
+    for relative in changed {
+        if let Some(artifact) = observe_project_artifact(
+            &wt.path,
+            &wt.path.join(relative),
+            "worktree_output",
+            None,
+            environment,
+        )? {
+            artifacts.push(artifact);
+        }
+    }
+    Ok(artifacts)
 }
 
 // ── Data-subagent workspace factory (Sprint 10) ──────────────────────────
@@ -1897,17 +1986,12 @@ impl EkoDataWorkspaceFactory {
                                 .ok()
                                 .filter(|metadata| metadata.is_file())
                                 .and_then(|_| environment.files.open_read(&path).ok())
-                                .and_then(|mut reader| {
-                                    super::completion_gate::artifact_fingerprint(reader.as_mut())
-                                        .ok()
-                                }),
+                                .and_then(|mut reader| artifact_fingerprint(reader.as_mut()).ok()),
                             None => std::fs::metadata(&path)
                                 .ok()
                                 .filter(|metadata| metadata.is_file())
                                 .and_then(|_| std::fs::File::open(&path).ok())
-                                .and_then(|mut reader| {
-                                    super::completion_gate::artifact_fingerprint(&mut reader).ok()
-                                }),
+                                .and_then(|mut reader| artifact_fingerprint(&mut reader).ok()),
                         };
                         echo_agent::subagent::SubagentArtifact {
                             path: path.to_string_lossy().to_string(),
@@ -2228,12 +2312,6 @@ mod tests {
         Ok((temp, repo))
     }
 
-    fn known_ownership(files: &[&str]) -> super::super::planner::FileOwnership {
-        super::super::planner::FileOwnership::Known(
-            files.iter().map(|file| file.to_string()).collect(),
-        )
-    }
-
     fn create_legacy_unattended_worktree(repo: &Path, run_id: &str) -> Result<PathBuf, String> {
         let branch = format!("{BRANCH_PREFIX}{run_id}");
         let path = default_worktree_path(repo, &branch).map_err(|error| error.to_string())?;
@@ -2289,6 +2367,82 @@ mod tests {
         second.unlock().map_err(|error| error.to_string())?;
         std::fs::remove_file(second.path.join("retry.txt")).map_err(|error| error.to_string())?;
         cleanup_managed_worktree(&repo, &second.path, &second.branch)
+    }
+
+    #[test]
+    fn managed_git_paths_use_the_original_normalizer_without_planner() {
+        for (input, expected) in [
+            ("src/lib.rs", "src/lib.rs"),
+            ("./src//中文文件.rs", "src/中文文件.rs"),
+            ("src\\lib.rs", "src/lib.rs"),
+        ] {
+            assert_eq!(
+                normalize_managed_relative_path(input).as_deref(),
+                Some(expected)
+            );
+        }
+        for input in [
+            "",
+            "/foreign/root",
+            "C:\\foreign",
+            "../foreign",
+            "src/../foreign",
+            "src/*.rs",
+            "src/",
+            "src\\",
+        ] {
+            assert!(
+                normalize_managed_relative_path(input).is_none(),
+                "invalid managed relative path: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_role_isolation_keeps_actual_project_witnesses_without_auto_integration()
+    -> Result<(), String> {
+        let (temporary, repo) = init_repo()?;
+        let factory = EkoWorktreeFactory::new(repo.clone());
+        let handle = factory
+            .isolate("ordinary-role-session")
+            .map_err(|error| error.to_string())?;
+        let path = handle.path.clone();
+        let bytes = "普通角色的真实文件结果🌱\n".as_bytes();
+        let original = path.join("ordinary-result.txt");
+        std::fs::write(&original, bytes).map_err(|error| error.to_string())?;
+        assert!(!repo.join("ordinary-result.txt").exists());
+        let outcome = (handle.finalize)().map_err(|error| error.to_string())?;
+        let artifact = outcome
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.path == original.to_string_lossy())
+            .ok_or_else(|| "original role artifact fingerprint missing".to_string())?;
+        assert_eq!(artifact.kind, "worktree_output");
+        assert_eq!(
+            artifact.sha256,
+            Some(format!("{:x}", Sha256::digest(bytes)))
+        );
+        assert_eq!(artifact.bytes, Some(bytes.len() as u64));
+        assert!(artifact.available);
+        assert!(
+            artifact.producer_execution_id.is_none(),
+            "isolation owner does not invent an invocation or node claim"
+        );
+        assert!(
+            original.exists(),
+            "changed role checkout remains retained until an explicit Git decision"
+        );
+        assert!(
+            !repo.join("ordinary-result.txt").exists(),
+            "role completion does not automatically merge the project"
+        );
+        let foreign = temporary.path().join("foreign-result.txt");
+        std::fs::write(&foreign, bytes).map_err(|error| error.to_string())?;
+        assert!(
+            observe_project_artifact(&repo, &foreign, "worktree_output", None, None).is_err(),
+            "original project fingerprint cannot be rebound to an external file by matching its body"
+        );
+        Ok(())
     }
 
     #[test]
@@ -2388,12 +2542,11 @@ mod tests {
         {
             return Err("clean committed checkout should have been released".to_string());
         }
-        let outcome = integrate_fork_worktree(
+        let outcome = merge_fixture_role_checkout(
             &repo,
             label,
             "cleanup-commit-race",
             "cleanup-commit-race:1",
-            &known_ownership(&["committed.txt"]),
         )
         .map_err(|error| error.to_string())?;
         if outcome.status != WorktreeIntegrationStatus::Merged {
@@ -2418,14 +2571,8 @@ mod tests {
         let handle = factory.isolate(label).map_err(|error| error.to_string())?;
         (handle.finalize)().map_err(|error| error.to_string())?;
 
-        let outcome = integrate_fork_worktree(
-            &repo,
-            label,
-            "task-empty",
-            "task-empty:2",
-            &known_ownership(&["shared.txt"]),
-        )
-        .map_err(|error| error.to_string())?;
+        let outcome = merge_fixture_role_checkout(&repo, label, "task-empty", "task-empty:2")
+            .map_err(|error| error.to_string())?;
         if outcome.status != WorktreeIntegrationStatus::NoChanges {
             return Err(format!(
                 "cleaned worktree should integrate as no changes, got {:?}",
@@ -2445,22 +2592,10 @@ mod tests {
         std::fs::write(wt_a.path.join("a.txt"), "a\n").map_err(|error| error.to_string())?;
         std::fs::write(wt_b.path.join("b.txt"), "b\n").map_err(|error| error.to_string())?;
 
-        let outcome_a = integrate_fork_worktree(
-            &repo,
-            label_a,
-            "task-a",
-            "task-a:1",
-            &known_ownership(&["a.txt"]),
-        )
-        .map_err(|error| error.to_string())?;
-        let outcome_b = integrate_fork_worktree(
-            &repo,
-            label_b,
-            "task-b",
-            "task-b:1",
-            &known_ownership(&["b.txt"]),
-        )
-        .map_err(|error| error.to_string())?;
+        let outcome_a = merge_fixture_role_checkout(&repo, label_a, "task-a", "task-a:1")
+            .map_err(|error| error.to_string())?;
+        let outcome_b = merge_fixture_role_checkout(&repo, label_b, "task-b", "task-b:1")
+            .map_err(|error| error.to_string())?;
 
         assert_eq!(outcome_a.status, WorktreeIntegrationStatus::Merged);
         assert_eq!(outcome_b.status, WorktreeIntegrationStatus::Merged);
@@ -2476,34 +2611,6 @@ mod tests {
     }
 
     #[test]
-    fn ownership_violation_does_not_touch_main_checkout() -> Result<(), String> {
-        let (_temp, repo) = init_repo()?;
-        let label = "implementer-ownership:1";
-        let wt = RunWorktree::create_fork(label, &repo).map_err(|error| error.to_string())?;
-        std::fs::write(wt.path.join("outside.txt"), "outside\n")
-            .map_err(|error| error.to_string())?;
-        let error = integrate_fork_worktree(
-            &repo,
-            label,
-            "ownership",
-            "ownership:1",
-            &known_ownership(&["declared.txt"]),
-        )
-        .err()
-        .ok_or_else(|| "ownership violation should fail integration".to_string())?;
-        if !error.message.contains("outside declared ownership") {
-            return Err(format!("unexpected ownership error: {error}"));
-        }
-        if repo.join("outside.txt").exists() {
-            return Err("ownership violation leaked into main checkout".to_string());
-        }
-        if !wt.path.exists() {
-            return Err("failed integration must preserve the worktree".to_string());
-        }
-        Ok(())
-    }
-
-    #[test]
     fn conflicting_worktree_fails_without_dirtying_main_index() -> Result<(), String> {
         let (_temp, repo) = init_repo()?;
         let label_a = "implementer-conflict-a:1";
@@ -2514,23 +2621,11 @@ mod tests {
             .map_err(|error| error.to_string())?;
         std::fs::write(wt_b.path.join("shared.txt"), "second\n")
             .map_err(|error| error.to_string())?;
-        integrate_fork_worktree(
-            &repo,
-            label_a,
-            "conflict-a",
-            "conflict-a:1",
-            &known_ownership(&["shared.txt"]),
-        )
-        .map_err(|error| error.to_string())?;
-        let error = integrate_fork_worktree(
-            &repo,
-            label_b,
-            "conflict-b",
-            "conflict-b:1",
-            &known_ownership(&["shared.txt"]),
-        )
-        .err()
-        .ok_or_else(|| "second conflicting integration should fail".to_string())?;
+        merge_fixture_role_checkout(&repo, label_a, "conflict-a", "conflict-a:1")
+            .map_err(|error| error.to_string())?;
+        let error = merge_fixture_role_checkout(&repo, label_b, "conflict-b", "conflict-b:1")
+            .err()
+            .ok_or_else(|| "second conflicting integration should fail".to_string())?;
         if !error.message.contains("merge conflict") {
             return Err(format!("unexpected conflict error: {error}"));
         }
@@ -2561,15 +2656,9 @@ mod tests {
             .map_err(|error| error.to_string())?;
         std::fs::write(repo.join("shared.txt"), "local\n").map_err(|error| error.to_string())?;
 
-        let error = integrate_fork_worktree(
-            &repo,
-            label,
-            "local-dirty",
-            "local-dirty:1",
-            &known_ownership(&["shared.txt"]),
-        )
-        .err()
-        .ok_or_else(|| "local dirty ownership overlap should fail".to_string())?;
+        let error = merge_fixture_role_checkout(&repo, label, "local-dirty", "local-dirty:1")
+            .err()
+            .ok_or_else(|| "local dirty ownership overlap should fail".to_string())?;
         if !error.message.contains("uncommitted changes") {
             return Err(format!("unexpected dirty-overlap error: {error}"));
         }
@@ -2591,15 +2680,10 @@ mod tests {
         std::fs::write(repo.join("user.txt"), "user\n").map_err(|error| error.to_string())?;
         run_git(&repo, &["add", "user.txt"]).map_err(|error| error.to_string())?;
 
-        let error = integrate_fork_worktree(
-            &repo,
-            label,
-            "staged-user-change",
-            "staged-user-change:1",
-            &known_ownership(&["subagent.txt"]),
-        )
-        .err()
-        .ok_or_else(|| "staged user change should block integration".to_string())?;
+        let error =
+            merge_fixture_role_checkout(&repo, label, "staged-user-change", "staged-user-change:1")
+                .err()
+                .ok_or_else(|| "staged user change should block integration".to_string())?;
         if !error.message.contains("index is not clean") {
             return Err(format!("unexpected staged-index error: {error}"));
         }
@@ -2635,40 +2719,22 @@ mod tests {
         if !diff.contains("committed.txt") {
             return Err(format!("committed diff lost its creation base: {diff}"));
         }
-        let outcome = integrate_fork_worktree(
-            &repo,
-            label,
-            "committed",
-            "committed:1",
-            &known_ownership(&["committed.txt"]),
-        )
-        .map_err(|error| error.to_string())?;
+        let outcome = merge_fixture_role_checkout(&repo, label, "committed", "committed:1")
+            .map_err(|error| error.to_string())?;
         assert_eq!(outcome.status, WorktreeIntegrationStatus::Merged);
         Ok(())
     }
 
     #[test]
-    fn repeated_integration_detects_completed_execution() -> Result<(), String> {
+    fn repeated_explicit_merge_detects_the_original_operation_receipt() -> Result<(), String> {
         let (_temp, repo) = init_repo()?;
         let label = "implementer-resume:1";
         let wt = RunWorktree::create_fork(label, &repo).map_err(|error| error.to_string())?;
         std::fs::write(wt.path.join("resume.txt"), "done\n").map_err(|error| error.to_string())?;
-        integrate_fork_worktree(
-            &repo,
-            label,
-            "resume",
-            "resume:1",
-            &known_ownership(&["resume.txt"]),
-        )
-        .map_err(|error| error.to_string())?;
-        let second = integrate_fork_worktree(
-            &repo,
-            label,
-            "resume",
-            "resume:1",
-            &known_ownership(&["resume.txt"]),
-        )
-        .map_err(|error| error.to_string())?;
+        merge_fixture_role_checkout(&repo, label, "resume", "resume:1")
+            .map_err(|error| error.to_string())?;
+        let second = merge_fixture_role_checkout(&repo, label, "resume", "resume:1")
+            .map_err(|error| error.to_string())?;
         assert_eq!(second.status, WorktreeIntegrationStatus::AlreadyIntegrated);
         Ok(())
     }

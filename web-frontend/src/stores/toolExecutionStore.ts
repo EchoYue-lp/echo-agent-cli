@@ -74,6 +74,13 @@ function toolActivityTimestamp(tool: ToolExecution): number {
 }
 
 function mergeToolExecution(current: ToolExecution, incoming: ToolExecution): ToolExecution {
+  if (
+    (current.database_id && incoming.database_id && current.database_id !== incoming.database_id) ||
+    (current.workspace_generation &&
+      incoming.workspace_generation &&
+      current.workspace_generation !== incoming.workspace_generation)
+  )
+    return incoming;
   const currentRank = toolStatusRank(current);
   const incomingRank = toolStatusRank(incoming);
   const preferred =
@@ -97,6 +104,8 @@ function mergeToolExecution(current: ToolExecution, incoming: ToolExecution): To
         : preferred.id,
     args_preview: preferred.args_preview || supplemental.args_preview,
     detail_ref: preferred.detail_ref || supplemental.detail_ref,
+    database_id: preferred.database_id ?? supplemental.database_id,
+    workspace_generation: preferred.workspace_generation ?? supplemental.workspace_generation,
     started_at: startedAt,
     finished_at: finishedAt,
     duration_ms: finishedAt == null ? null : Math.max(0, finishedAt - startedAt),
@@ -143,7 +152,8 @@ function indexTools(tools: readonly ToolExecution[]): {
 /** Recover tool rows for TaskRuntime paths without detailed tool persistence. */
 export function taskRuntimeToolExecutions(
   run: TaskRun,
-  events: readonly RuntimeTaskEvent[]
+  events: readonly RuntimeTaskEvent[],
+  childConversations: ReadonlyMap<string, string> = new Map()
 ): ToolExecution[] {
   const tools = new Map<string, ToolExecution>();
 
@@ -172,7 +182,7 @@ export function taskRuntimeToolExecutions(
       workspace_id: run.workspace_id,
       call_id: callId,
       owner: { kind: 'subagent', subagent_run_id: subagentRunId },
-      conversation_id: run.conversation_id,
+      conversation_id: childConversations.get(subagentRunId) ?? null,
       run_id: run.run_id,
       name,
       args_preview: previous?.args_preview ?? '',
@@ -285,17 +295,20 @@ export const useToolExecutionStore = create<ToolExecutionState>((set) => ({
 /** Add runtime-only rows incrementally without duplicating full summaries. */
 export function ingestTaskRuntimeToolExecutions(
   run: TaskRun,
-  events: readonly RuntimeTaskEvent[]
+  events: readonly RuntimeTaskEvent[],
+  childConversations: ReadonlyMap<string, string> = new Map(),
+  persisted: readonly ToolExecution[] = []
 ): void {
-  for (const projected of taskRuntimeToolExecutions(run, events)) {
-    const state = useToolExecutionStore.getState();
-    const matches = Object.values(state.tools).filter(
-      (tool) => executionIdentity(tool) === executionIdentity(projected)
+  const boundaries = taskRuntimeToolExecutions(run, events, childConversations);
+  const current = Object.values(useToolExecutionStore.getState().tools);
+  const persistedDetails = current.filter((tool) => tool.detail_ref);
+  const runtimeOnly = current.filter((tool) => !tool.detail_ref);
+  useToolExecutionStore
+    .getState()
+    .replaceAll(
+      mergeTaskRuntimeToolExecutions(
+        [...persistedDetails, ...persisted],
+        [...runtimeOnly, ...boundaries]
+      )
     );
-    if (matches.length > 1) continue;
-    const existing = matches.at(0);
-    useToolExecutionStore
-      .getState()
-      .ingest(existing ? mergeTaskRuntimeBoundary(existing, projected) : projected);
-  }
 }

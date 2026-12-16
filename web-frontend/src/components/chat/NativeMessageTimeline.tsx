@@ -1,9 +1,11 @@
-import { useId, useState } from 'react';
-import { Brain, ChevronDown, ChevronRight, Wrench } from 'lucide-react';
+import { compareNativeSequence, sameNativeSequence } from '../../lib/nativeSequence';
+import { type ReactElement, useId, useState } from 'react';
+import { ChevronDown, ChevronRight, ListTree } from 'lucide-react';
 import {
   isNativeTurnSource,
   type AssistantBlockView,
   type ChatMessage,
+  type HitlRequestIdentity,
   type NativeJournalCursor,
   type ToolExecution,
 } from '../../types/api';
@@ -13,10 +15,15 @@ import {
   uniquePresentationRecords,
 } from '../../lib/nativePresentation';
 import { useSubagentRunStore, type SubagentRunState } from '../../stores/subagentRunStore';
+import { useChatStore } from '../../stores/chatStore';
+import { sameHitlIdentity, type HitlRequestOutcome } from '../../types/api';
 import { SubagentStreamBlock } from './SubagentStreamBlock';
 import { useToolExecutionStore } from '../../stores/toolExecutionStore';
 import MarkdownContent from '../common/MarkdownContent';
 import { ToolExecutionGroup, toolExecutionGroupPresentation } from './ToolExecutionGroup';
+import { ThinkingSegment } from './ThinkingSegment';
+import { ActivityRow } from './ActivityRow';
+import { previewText, type ActivityStatusView } from '../../lib/activityPresentation';
 
 /** 只读取原 native 块的公开文字；签名、redacted 和 opaque data 不作正文回退。 */
 export function nativeAssistantBlockText(view: AssistantBlockView): string {
@@ -43,7 +50,16 @@ type ProcessEntry =
       message: ChatMessage;
       cursor?: NativeJournalCursor | null;
     }
-  | { type: 'subagent'; key: string; run: SubagentRunState; cursor: NativeJournalCursor };
+  | { type: 'subagent'; key: string; run: SubagentRunState; cursor: NativeJournalCursor }
+  | {
+      type: 'question';
+      key: string;
+      identity: HitlRequestIdentity;
+      prompt: string;
+      released: boolean;
+      outcome?: HitlRequestOutcome | null;
+      cursor: NativeJournalCursor;
+    };
 
 type TimelineItem =
   | { type: 'body'; key: string; content: string; cursor?: NativeJournalCursor | null }
@@ -63,7 +79,7 @@ function messageTimelineItems(message: ChatMessage): TimelineItem[] {
     message.finalAnswerExecutionId === source.execution_id &&
     status.execution_id === source.execution_id &&
     status.request_id === source.request_id &&
-    status.sequence === source.sequence
+    sameNativeSequence(status.sequence, source.sequence)
       ? source
       : undefined;
   const renderedBlockIds = new Set<string>();
@@ -93,7 +109,7 @@ function messageTimelineItems(message: ChatMessage): TimelineItem[] {
         (identity) =>
           identity.request_id === block.request_id &&
           identity.block_id === block.block_id &&
-          identity.sequence === block.sequence &&
+          sameNativeSequence(identity.sequence, block.sequence) &&
           identity.publication_event_id === view.publication_event_id
       )
     )
@@ -137,6 +153,88 @@ export interface NativeTimelineProjection {
   unplaced: SubagentRunState[];
 }
 
+const QUESTION_KIND_ACTIONS: Record<HitlRequestIdentity['kind'], string> = {
+  approval: '操作确认',
+  input: '补充信息',
+  selection: '选择下一步',
+};
+
+const QUESTION_OUTCOME_VIEWS: Record<HitlRequestOutcome, ActivityStatusView> = {
+  approved: { text: '已批准', tone: 'success' },
+  rejected: { text: '已拒绝', tone: 'neutral' },
+  cancelled: { text: '已取消', tone: 'neutral' },
+  timed_out: { text: '已超时', tone: 'warning' },
+  answered: { text: '已回答', tone: 'success' },
+  unavailable: { text: '请求未完成', tone: 'warning' },
+};
+
+/** 提问行只读原请求事实与本地提交回执；普通正文中的问句不会走到这里。 */
+function QuestionActivityRow({ entry }: { entry: Extract<ProcessEntry, { type: 'question' }> }) {
+  const pending = useChatStore((state) => state.pendingHitlRequests);
+  const submitted = useChatStore((state) => state.submittedHitlIdentities);
+  const current = useChatStore((state) => state.currentGuiHitl);
+  const observation =
+    current && !current.reading && !current.error
+      ? current.items.find((item) => sameHitlIdentity(item.identity, entry.identity))
+      : undefined;
+  const isPending = pending.some((request) => sameHitlIdentity(request.identity, entry.identity));
+  const isSubmitted = submitted.some((identity) => sameHitlIdentity(identity, entry.identity));
+  const status: ActivityStatusView =
+    entry.outcome === null
+      ? { text: '请求结果冲突', tone: 'warning' }
+      : entry.outcome
+        ? QUESTION_OUTCOME_VIEWS[entry.outcome]
+        : observation?.status === 'unknown'
+          ? { text: '原请求状态待确认', tone: 'neutral' }
+          : observation?.status === 'pending' && !observation.gui_eligible
+            ? { text: '请求仍在等待 · 当前界面不可回复', tone: 'neutral' }
+            : observation?.status === 'pending' && !isPending
+              ? { text: '等待回复 · 原请求尚未载入', tone: 'warning' }
+              : entry.released && !isPending
+                ? { text: '请求结果未记录', tone: 'neutral' }
+                : isPending && !isSubmitted
+                  ? {
+                      text: entry.identity.kind === 'approval' ? '等待确认' : '等待你回答',
+                      tone: 'warning',
+                    }
+                  : isSubmitted
+                    ? { text: '回复已提交，等待确认', tone: 'neutral' }
+                    : { text: '请求结果未记录', tone: 'neutral' };
+  const preview = previewText(entry.prompt, 96);
+  return (
+    <ActivityRow
+      kind="question"
+      summary={`${QUESTION_KIND_ACTIONS[entry.identity.kind]}${preview ? ` · ${preview}` : ''}`}
+      status={status}
+      title={entry.prompt}
+      onActivate={
+        isPending ? () => useChatStore.getState().focusHitlRequest(entry.identity) : undefined
+      }
+    />
+  );
+}
+
+/** 只按同一原journal游标定位；缺cursor或中间有未定位atom时返回null，不猜位置。 */
+function insertionPosition(
+  atoms: readonly { cursor?: NativeJournalCursor | null }[],
+  anchor: NativeJournalCursor
+): number | null {
+  let before = -1;
+  let after = atoms.length;
+  atoms.forEach((atom, index) => {
+    if (!isNativeJournalCursor(atom.cursor) || atom.cursor.stream_id !== anchor.stream_id) return;
+    if ([0, -1].includes(compareNativeSequence(atom.cursor.sequence, anchor.sequence) ?? 1))
+      before = index;
+    else if (after === atoms.length) after = index;
+  });
+  if (
+    (before === -1 && after === atoms.length) ||
+    atoms.slice(before + 1, after).some((atom) => !isNativeJournalCursor(atom.cursor))
+  )
+    return null;
+  return before + 1;
+}
+
 /** 合入实际parent关系和同一原journal游标；无游标不以时间或最后消息猜位置。 */
 export function projectNativeTimeline(
   input: ChatMessage | readonly ChatMessage[],
@@ -168,6 +266,7 @@ export function projectNativeTimeline(
                 record.payload.kind === 'tool_call' && record.payload.data.call_id === callId
             );
             if (matches.length === 1) cursor = matches.at(0)?.cursor;
+            else if (transcript?.journalSource) cursor = transcript.journalSource;
           }
           return { type: 'entry' as const, entry, cursor };
         })
@@ -178,7 +277,10 @@ export function projectNativeTimeline(
       run.conversationId === source.conversation_id &&
       run.events.some((event) => event.framework_event?.parent_execution_id === source.execution_id)
   );
-  const insertions = new Map<number, Extract<ProcessEntry, { type: 'subagent' }>[]>();
+  const insertions = new Map<
+    number,
+    Extract<ProcessEntry, { type: 'subagent' | 'task' | 'question' }>[]
+  >();
   const unplaced: SubagentRunState[] = [];
   for (const run of subagents) {
     const starts = run.events
@@ -206,21 +308,11 @@ export function projectNativeTimeline(
         parentIds.has(record.payload.data.publication_event_id)
     );
     const anchor = parentTools.length === 1 ? (parentTools.at(0)?.cursor ?? cursor) : cursor;
-    let before = -1;
-    let after = atoms.length;
-    atoms.forEach((atom, index) => {
-      if (!isNativeJournalCursor(atom.cursor) || atom.cursor.stream_id !== anchor.stream_id) return;
-      if (atom.cursor.sequence <= anchor.sequence) before = index;
-      else if (after === atoms.length) after = index;
-    });
-    if (
-      (before === -1 && after === atoms.length) ||
-      atoms.slice(before + 1, after).some((atom) => !isNativeJournalCursor(atom.cursor))
-    ) {
+    const position = insertionPosition(atoms, anchor);
+    if (position === null) {
       unplaced.push(run);
       continue;
     }
-    const position = before + 1;
     const entries = insertions.get(position) ?? [];
     entries.push({
       type: 'subagent',
@@ -230,6 +322,43 @@ export function projectNativeTimeline(
     });
     insertions.set(position, entries);
   }
+  // 人工请求按原 cursor 进入轮次；释放只是同一请求的状态更新，不新增一行。
+  const releasedQuestions = new Map<string, HitlRequestOutcome | null | undefined>();
+  for (const record of records) {
+    if (record.payload.kind !== 'question_released') continue;
+    const key = JSON.stringify(record.payload.data.identity);
+    const outcome = record.payload.data.outcome;
+    const previous = releasedQuestions.get(key);
+    if (!releasedQuestions.has(key)) releasedQuestions.set(key, outcome);
+    else if (previous !== null && outcome) {
+      releasedQuestions.set(key, previous && previous !== outcome ? null : outcome);
+    }
+  }
+  const seenQuestions = new Set<string>();
+  const questions = records
+    .filter((record) => record.payload.kind === 'question_request')
+    .sort((left, right) => compareNativeSequence(left.cursor.sequence, right.cursor.sequence) ?? 0);
+  for (const record of questions) {
+    if (record.payload.kind !== 'question_request') continue;
+    // GUI and IM can both deliver the same original pair. They share one row.
+    const questionKey = JSON.stringify([record.payload.data.identity, record.payload.data.prompt]);
+    if (seenQuestions.has(questionKey)) continue;
+    seenQuestions.add(questionKey);
+    const position = insertionPosition(atoms, record.cursor);
+    if (position === null) continue;
+    const entries = insertions.get(position) ?? [];
+    entries.push({
+      type: 'question',
+      key: `question:${questionKey}`,
+      identity: record.payload.data.identity,
+      prompt: record.payload.data.prompt,
+      released: releasedQuestions.has(JSON.stringify(record.payload.data.identity)),
+      outcome: releasedQuestions.get(JSON.stringify(record.payload.data.identity)),
+      cursor: record.cursor,
+    });
+    insertions.set(position, entries);
+  }
+
   const items: TimelineItem[] = [];
   const append = (entry: ProcessEntry) => {
     const previous = items.at(-1);
@@ -238,7 +367,7 @@ export function projectNativeTimeline(
   };
   for (let index = 0; index <= atoms.length; index += 1) {
     for (const entry of (insertions.get(index) ?? []).sort(
-      (a, b) => a.cursor.sequence - b.cursor.sequence
+      (a, b) => compareNativeSequence(a.cursor.sequence, b.cursor.sequence) ?? 0
     ))
       append(entry);
     const atom = atoms.at(index);
@@ -248,6 +377,55 @@ export function projectNativeTimeline(
   return { items, subagents, unplaced };
 }
 
+/**
+ * 连续的过程条目展开成独立活动行。
+ *
+ * 行按原始事件身份做 key，直接平铺在同一列表里：补入更早的事件时，
+ * 已存在的行不会因为段首变化而重挂载，展开状态、焦点和原顺序都保留。
+ */
+function processEntryRows(
+  item: Extract<TimelineItem, { type: 'process' }>,
+  targetScope?: { workspaceId: string; conversationId: string | null }
+): ReactElement[] {
+  const reasoningTotal = item.entries.filter((entry) => entry.type === 'reasoning').length;
+  let reasoningIndex = 0;
+  return item.entries.map((entry) => {
+    if (entry.type === 'reasoning') {
+      reasoningIndex += 1;
+      return (
+        <ThinkingSegment
+          key={entry.key}
+          index={reasoningIndex}
+          total={reasoningTotal}
+          content={entry.content}
+          kind="reasoning"
+        />
+      );
+    }
+    if (entry.type === 'question') return <QuestionActivityRow key={entry.key} entry={entry} />;
+    if (entry.type === 'tool')
+      return (
+        <ToolExecutionGroup
+          key={entry.key}
+          toolIds={[entry.callId]}
+          transcriptTools={entry.message.transcriptTools}
+          detailsOnly
+        />
+      );
+    return (
+      <SubagentStreamBlock
+        key={entry.key}
+        run={entry.run}
+        readOnlySource={
+          !targetScope ||
+          entry.run.workspaceId !== targetScope.workspaceId ||
+          entry.run.conversationId !== targetScope.conversationId
+        }
+      />
+    );
+  });
+}
+
 interface ProcessChoice {
   anchor: string;
   expanded: boolean;
@@ -255,101 +433,82 @@ interface ProcessChoice {
   explicit: boolean;
 }
 
-/** 两段公开正文之间的连续思考与工具只占一行，展开后仍按原序读取详情。 */
 function NativeProcessSegment({
   item,
-  choice,
+  expanded,
   onChoose,
   onFocus,
   targetScope,
 }: {
   item: Extract<TimelineItem, { type: 'process' }>;
-  choice?: ProcessChoice;
+  expanded: boolean;
   onChoose: (expanded: boolean) => void;
   onFocus: () => void;
   targetScope?: { workspaceId: string; conversationId: string | null };
 }) {
-  const expanded = choice?.expanded ?? false;
   const detailId = useId();
   const tools = useToolExecutionStore((state) => state.tools);
-  const toolIds = item.entries.flatMap((entry) => (entry.type === 'tool' ? [entry.callId] : []));
-  const transcriptTools = item.entries.flatMap((entry) =>
+  const ids = item.entries.flatMap((entry) => (entry.type === 'tool' ? [entry.callId] : []));
+  const transcripts = item.entries.flatMap((entry) =>
     entry.type === 'tool' ? (entry.message.transcriptTools ?? []) : []
   );
-  const presentation = toolExecutionGroupPresentation(toolIds, tools, transcriptTools);
-  const reasoningCount = item.entries.filter((entry) => entry.type === 'reasoning').length;
-  const subagents = item.entries.filter((entry) => entry.type === 'subagent');
-  const label =
-    [
-      toolIds.length > 0 ? presentation.label : '',
-      subagents.length > 0 ? `${subagents.length} 个子代理` : '',
-    ]
-      .filter(Boolean)
-      .join(' · ') || '思考';
-  const action = toolIds.length > 0 || subagents.length > 0 ? '中间过程' : '思考';
-  const suffix = [
-    presentation.failedCount > 0 ? `${presentation.failedCount} 个失败` : '',
-    presentation.cancelledCount > 0 ? `${presentation.cancelledCount} 个已取消` : '',
-    presentation.uncertainCount > 0 ? `${presentation.uncertainCount} 个状态未知` : '',
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  const presentation = toolExecutionGroupPresentation(ids, tools, transcripts);
+  const failedSubagents = item.entries.filter(
+    (entry) => entry.type === 'subagent' && ['failed', 'timed_out'].includes(entry.run.status)
+  ).length;
+  const pending = useChatStore((state) => state.pendingHitlRequests);
+  // 等待人工处理的原请求保持在折叠层之外，仍使用同一请求/原回复入口。
+  const pendingQuestions = item.entries.filter(
+    (entry): entry is Extract<ProcessEntry, { type: 'question' }> =>
+      entry.type === 'question' &&
+      !entry.released &&
+      pending.some((request) => sameHitlIdentity(request.identity, entry.identity))
+  );
   return (
     <div className="min-w-0" onFocusCapture={onFocus}>
       <button
         type="button"
-        className="flex min-h-6 w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-xs text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
+        onClick={() => onChoose(!expanded)}
         aria-expanded={expanded}
         aria-controls={detailId}
-        aria-label={`${expanded ? '折叠' : '展开'}${action}`}
-        onClick={() => onChoose(!expanded)}
+        aria-label={expanded ? '折叠中间过程' : '展开中间过程'}
+        className="flex min-h-7 w-full min-w-0 items-center gap-1.5 py-0.5 text-left text-xs text-[var(--text-tertiary)]"
       >
         {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-        {toolIds.length > 0 ? <Wrench size={13} /> : <Brain size={13} />}
-        <span className="min-w-0 truncate">{label}</span>
-        {reasoningCount > 0 && toolIds.length > 0 && <span>· 含思考</span>}
-        {suffix && (
-          <span
-            className={`shrink-0 ${presentation.failedCount > 0 ? 'text-[var(--color-error)]' : ''}`}
-          >
-            · {suffix}
-          </span>
+        <ListTree size={12} />
+        <span>执行过程 · {item.entries.length} 项活动</span>
+        {presentation.runningCount > 0 && <span>· {presentation.runningCount} 个工具执行中</span>}
+        {presentation.failedCount > 0 && (
+          <span className="text-[var(--color-error)]">· {presentation.failedCount} 个工具失败</span>
+        )}
+        {failedSubagents > 0 && (
+          <span className="text-[var(--color-error)]">· {failedSubagents} 个子智能体失败</span>
+        )}
+        {(presentation.missingCount > 0 || presentation.uncertainCount > 0) && (
+          <span>· 部分状态未恢复</span>
         )}
       </button>
       {expanded && (
-        <div
-          id={detailId}
-          className="ml-3 space-y-1 border-l border-[var(--border-primary)] py-1 pl-3"
-        >
-          {item.entries.map((entry) => (
-            <div key={entry.key} data-process-entry={entry.key}>
-              {entry.type === 'reasoning' ? (
-                <MarkdownContent
-                  content={entry.content}
-                  className="text-sm text-[var(--text-secondary)]"
-                />
-              ) : entry.type === 'tool' ? (
-                <ToolExecutionGroup
-                  toolIds={[entry.callId]}
-                  transcriptTools={entry.message.transcriptTools}
-                  detailsOnly
-                />
-              ) : (
-                <SubagentStreamBlock
-                  run={entry.run}
-                  readOnlySource={
-                    !targetScope ||
-                    entry.run.workspaceId !== targetScope.workspaceId ||
-                    entry.run.conversationId !== targetScope.conversationId
-                  }
-                />
-              )}
-            </div>
-          ))}
+        <div id={detailId} className="min-w-0 space-y-1">
+          {processEntryRows(item, targetScope)}
         </div>
       )}
+      {!expanded &&
+        pendingQuestions.map((entry) => <QuestionActivityRow key={entry.key} entry={entry} />)}
     </div>
   );
+}
+
+/** 折叠摘要只统计真实已恢复的活动行。 */
+export function timelineActivityCount(items: readonly TimelineItem[]): number {
+  return items.reduce(
+    (total, item) => (item.type === 'process' ? total + item.entries.length : total),
+    0
+  );
+}
+
+export function messageActivityCount(message: ChatMessage): number {
+  return timelineActivityCount(nativeTimelineItems([message]));
 }
 
 /** 只呈现显式消息块及原工具引用；执行终态始终来自运行时。 */
@@ -376,7 +535,6 @@ export function NativeMessageTimeline({
       tools
     );
   const items = projected.items;
-  // 展开选择绑定仍在原段内的事件身份。补页改变段首时沿原anchor复用UI状态。
   const [choices, setChoices] = useState<Record<string, ProcessChoice>>({});
   const [focusedAnchor, setFocusedAnchor] = useState<string | null>(null);
   const choose = (
@@ -396,42 +554,43 @@ export function NativeMessageTimeline({
   };
   return (
     <div className="space-y-1" aria-label="消息与工具时间线">
-      {items.map((item) => {
-        if (item.type === 'process') {
-          const known = item.entries.flatMap((entry) =>
-            choices[entry.key] ? [choices[entry.key]] : []
-          );
-          const choice = known.reduce<ProcessChoice | undefined>(
-            (latest, value) =>
-              !latest ||
-              (value.explicit && !latest.explicit) ||
-              (value.explicit === latest.explicit && value.order > latest.order)
-                ? value
-                : latest,
-            undefined
-          );
-          const anchor =
-            known.find((value) => value.anchor === focusedAnchor)?.anchor ??
-            choice?.anchor ??
-            item.key;
+      {items.map((item, index) => {
+        if (item.type === 'body')
           return (
-            <NativeProcessSegment
-              key={anchor}
-              item={item}
-              choice={choice}
-              targetScope={targetScope}
-              onChoose={(expanded) => choose(item, anchor, expanded, true)}
-              onFocus={() => {
-                setFocusedAnchor(anchor);
-                choose(item, anchor, choice?.expanded ?? false, false);
-              }}
-            />
+            <div key={item.key} className="text-sm leading-normal text-[var(--text-assistant-msg)]">
+              <MarkdownContent className="break-words" content={item.content} />
+            </div>
           );
-        }
+        const known = item.entries.flatMap((entry) =>
+          choices[entry.key] ? [choices[entry.key]] : []
+        );
+        const choice = known.reduce<ProcessChoice | undefined>(
+          (latest, value) =>
+            !latest ||
+            (value.explicit && !latest.explicit) ||
+            (value.explicit === latest.explicit && value.order > latest.order)
+              ? value
+              : latest,
+          undefined
+        );
+        const anchor =
+          known.find((value) => value.anchor === focusedAnchor)?.anchor ??
+          choice?.anchor ??
+          item.key;
+        // 后继正文到达即默认收起已结束的过程；活动尾段可见，用户明确选择始终优先。
+        const expanded = choice?.expanded ?? items[index + 1]?.type !== 'body';
         return (
-          <div key={item.key} className="text-sm leading-normal text-[var(--text-assistant-msg)]">
-            <MarkdownContent className="break-words" content={item.content} />
-          </div>
+          <NativeProcessSegment
+            key={anchor}
+            item={item}
+            expanded={expanded}
+            targetScope={targetScope}
+            onChoose={(value) => choose(item, anchor, value, true)}
+            onFocus={() => {
+              setFocusedAnchor(anchor);
+              choose(item, anchor, expanded, false);
+            }}
+          />
         );
       })}
       {projected.unplaced.length > 0 && (

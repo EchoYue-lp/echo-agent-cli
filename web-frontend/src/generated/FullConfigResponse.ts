@@ -10,6 +10,7 @@ import type { ServerConfigResponse } from './ServerConfigResponse';
  * GET /api/config/full — 完整配置（用于前端配置面板）
  */
 export type FullConfigResponse = {
+  max_subagent_depth: number;
   model: ModelConfigResponse;
   agent: AgentConfigResponse;
   mcp: McpConfigResponse;

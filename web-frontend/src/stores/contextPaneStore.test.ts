@@ -52,8 +52,19 @@ describe('useContextPaneStore', () => {
   it('clears all contextual selection on reset', () => {
     const store = useContextPaneStore.getState();
     store.openSubagent('run-1', 'subagent-1');
-    store.openBrowser();
+    store.openFiles();
     store.reset();
     expect(useContextPaneStore.getState()).toMatchObject({ target: null, returnTarget: null });
+  });
+});
+
+describe('任务定位请求', () => {
+  beforeEach(() => {
+    useContextPaneStore.setState({ target: null, returnTarget: null, width: 520 });
+  });
+
+  it('从侧栏打开运行面板不保留已退役节点定位', () => {
+    useContextPaneStore.getState().openTasks();
+    expect(useContextPaneStore.getState().target).toEqual({ kind: 'tasks' });
   });
 });

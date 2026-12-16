@@ -118,11 +118,11 @@ impl Default for HotMemoryProjectionSource {
 /// Which tier of instructions to access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstructionTier {
-    /// User-level instructions (`~/.eko/user.md`).
+    /// User-level instructions (`~/.echo/user.md`).
     User,
-    /// Project-level instructions (`<project-root>/.eko/project.md`).
+    /// Project-level instructions (`<project-root>/.echo/project.md`).
     Project,
-    /// Local directory instructions (`<cwd>/.eko/local.md`).
+    /// Local directory instructions (`<cwd>/.echo/local.md`).
     Local,
 }
 
@@ -194,11 +194,11 @@ impl UnifiedMemory {
                 let pwd = std::env::current_dir().map_err(|e| format!("Failed to get cwd: {e}"))?;
                 let root =
                     crate::utils::find_project_root(&pwd).ok_or("Not in a project directory")?;
-                Ok(root.join(".eko").join("project.md"))
+                Ok(root.join(".echo").join("project.md"))
             }
             InstructionTier::Local => {
                 let pwd = std::env::current_dir().map_err(|e| format!("Failed to get cwd: {e}"))?;
-                Ok(pwd.join(".eko").join("local.md"))
+                Ok(pwd.join(".echo").join("local.md"))
             }
         }
     }
@@ -362,14 +362,14 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let first = temp.path().join("first");
         let second = temp.path().join("second");
-        std::fs::create_dir_all(first.join(".eko"))?;
-        std::fs::create_dir_all(second.join(".eko"))?;
+        std::fs::create_dir_all(first.join(".echo"))?;
+        std::fs::create_dir_all(second.join(".echo"))?;
         for root in [&first, &second] {
             std::fs::create_dir(root.join(".git"))?;
             assert_eq!(crate::utils::find_project_root(root).as_ref(), Some(root));
         }
-        std::fs::write(first.join(".eko/project.md"), "FIRST_WORKSPACE_RULE")?;
-        std::fs::write(second.join(".eko/project.md"), "SECOND_WORKSPACE_RULE")?;
+        std::fs::write(first.join(".echo/project.md"), "FIRST_WORKSPACE_RULE")?;
+        std::fs::write(second.join(".echo/project.md"), "SECOND_WORKSPACE_RULE")?;
 
         let mut agent = echo_agent::agent::ReactAgentBuilder::new()
             .llm_client(Arc::new(echo_agent::testing::MockLlmClient::new()))
@@ -398,9 +398,9 @@ mod tests {
     async fn instruction_and_hot_memory_use_distinct_projections() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
-        std::fs::create_dir_all(root.join(".eko"))?;
-        std::fs::write(root.join(".eko/project.md"), "PROJECT_RULE")?;
-        std::fs::write(root.join(".eko/MEMORY.md"), "HOT_MEMORY")?;
+        std::fs::create_dir_all(root.join(".echo"))?;
+        std::fs::write(root.join(".echo/project.md"), "PROJECT_RULE")?;
+        std::fs::write(root.join(".echo/MEMORY.md"), "HOT_MEMORY")?;
 
         let mut agent = echo_agent::agent::ReactAgentBuilder::new()
             .llm_client(Arc::new(echo_agent::testing::MockLlmClient::new()))
@@ -408,7 +408,7 @@ mod tests {
             .build()?;
         let snapshot = load_instruction_projection_strict(Some(root))?;
         apply_instruction_projection_snapshot(&mut agent, &snapshot).await;
-        let hot = load_hot_memory_projection_snapshot(root.join(".eko"))
+        let hot = load_hot_memory_projection_snapshot(root.join(".echo"))
             .await
             .map_err(anyhow::Error::msg)?;
         let source = HotMemoryProjectionSource::new();

@@ -14,8 +14,15 @@
  *           Cancelled
  * ```
  *
- * 极简 6 态:plan 审批不进状态机;Paused 只表达用户中断、进程恢复或可恢复失败。
+ * Paused 仅表达活进程内可继续的暂停；Interrupted 是原执行 owner 已失效的终态。
  * 删去了 Planning/AwaitingPlanApproval/Ready/WaitingApproval/WaitingInput/Suspended/Cancelling
  * —— 这些交互语义由工具/HITL 和事件流承载,不进入 run 状态机。
  */
-export type TaskRunStatus = 'pending' | 'running' | 'paused' | 'cancelled' | 'failed' | 'completed';
+export type TaskRunStatus =
+  | 'pending'
+  | 'running'
+  | 'paused'
+  | 'cancelled'
+  | 'failed'
+  | 'completed'
+  | 'interrupted';

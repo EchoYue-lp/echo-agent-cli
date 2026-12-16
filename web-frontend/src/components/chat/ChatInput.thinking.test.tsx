@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -73,6 +73,14 @@ vi.mock('../../stores/workspaceViewStore', () => ({
 }));
 
 import { ChatInput } from './ChatInput';
+
+function deferred<T>() {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 describe('ChatInput thinking publication', () => {
   afterEach(cleanup);
@@ -151,7 +159,7 @@ describe('ChatInput thinking publication', () => {
         { id: 'provider-96c1b3d5-a4c2-4db0-88c0-ab197a9e4330', name: '测试中转' },
       ],
     });
-    mocks.setDefault.mockResolvedValue({ success: true });
+    mocks.setDefault.mockResolvedValue({ success: true, model_id: 'other:model' });
     const view = render(<ChatInput onSend={vi.fn()} />);
     const trigger = view.getByRole('button', { name: '选择模型' });
     await waitFor(() => expect(trigger.textContent).toContain('官方 DeepSeek / Model'));
@@ -160,6 +168,86 @@ describe('ChatInput thinking publication', () => {
     fireEvent.click(view.getByRole('button', { name: '测试中转 / Model' }));
     await waitFor(() => expect(mocks.setDefault).toHaveBeenCalledWith('other:model'));
   });
+  it('切换被拒时提示原因，重试成功后即使旧查询迟到也保持新模型', async () => {
+    const {
+      models: [first],
+    } = await mocks.listConfigured();
+    const second = {
+      ...first,
+      id: 'other:flash',
+      provider: 'other',
+      display_name: 'Flash',
+      is_default: false,
+    };
+    const before = { models: [first, second], default_model_id: first.id };
+    const after = {
+      models: [
+        { ...first, is_default: false },
+        { ...second, is_default: true },
+      ],
+      default_model_id: second.id,
+    };
+    mocks.listConfigured.mockResolvedValue(before);
+    mocks.setDefault.mockRejectedValueOnce(
+      new Error(
+        'model mutation publication failed: a foreground turn is active; workspace transition admission cannot be suspended'
+      )
+    );
+    const view = render(<ChatInput onSend={vi.fn()} />);
+    const trigger = view.getByRole('button', { name: '选择模型' });
+    await waitFor(() => expect(trigger.textContent).toContain('provider / Model'));
+    fireEvent.click(trigger);
+    const option = view.getByRole('button', { name: 'other / Flash' });
+    fireEvent.pointerDown(option);
+    fireEvent.click(option);
+    expect((await view.findByRole('alert')).textContent).toContain('对话');
+    expect(trigger.textContent).toContain('provider / Model');
+    expect(localStorage.getItem('echo_thinking_level')).toBe('high');
+    const delayed = deferred<typeof before>();
+    mocks.listConfigured.mockReturnValueOnce(delayed.promise).mockResolvedValue(after);
+    fireEvent.focus(window);
+    const pending = deferred<{ success: boolean; model_id: string }>();
+    mocks.setDefault.mockReturnValueOnce(pending.promise);
+    fireEvent.click(option);
+    expect(trigger.getAttribute('aria-busy')).toBe('true');
+    expect(trigger.textContent).toContain('切换中');
+    await act(async () => pending.resolve({ success: true, model_id: second.id }));
+    await waitFor(() => expect(trigger.textContent).toContain('other / Flash'));
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(localStorage.getItem('echo_thinking_level')).toBe('auto');
+    expect(mocks.setThinking).toHaveBeenLastCalledWith('auto', 'workspace-a');
+    await act(async () => delayed.resolve(before));
+    expect(trigger.textContent).toContain('other / Flash');
+    expect(view.queryByRole('alert')).toBeNull();
+    fireEvent.click(trigger);
+    expect(view.getByRole('button', { name: 'other / Flash' }).getAttribute('aria-pressed')).toBe(
+      'true'
+    );
+    expect(mocks.setDefault).toHaveBeenCalledTimes(2);
+  });
+
+  it('回执未确认目标模型时不显示切换成功', async () => {
+    const {
+      models: [first],
+    } = await mocks.listConfigured();
+    const second = {
+      ...first,
+      id: 'other:flash',
+      provider: 'other',
+      display_name: 'Flash',
+      is_default: false,
+    };
+    mocks.listConfigured.mockResolvedValue({ models: [first, second], default_model_id: first.id });
+    mocks.setDefault.mockResolvedValueOnce({ success: true, model_id: first.id });
+    const view = render(<ChatInput onSend={vi.fn()} />);
+    const trigger = view.getByRole('button', { name: '选择模型' });
+    await waitFor(() => expect(trigger.textContent).toContain('provider / Model'));
+    fireEvent.click(trigger);
+    fireEvent.click(view.getByRole('button', { name: 'other / Flash' }));
+    expect((await view.findByRole('alert')).textContent).toContain('未确认');
+    expect(trigger.textContent).toContain('provider / Model');
+  });
+
   it('名称查询失败时仍显示Provider标识并保留原模型选择', async () => {
     mocks.listProviders.mockRejectedValueOnce(new Error('名称暂不可用'));
     const view = render(<ChatInput onSend={vi.fn()} />);

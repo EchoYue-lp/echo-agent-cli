@@ -72,3 +72,31 @@ terminal result 与 latest sequence）。
 cursor target binding、settled attempt inspect/wait、cancel/timeout wait、增长历史中跨越大量
 无关事件的 exact target 查询、bounded attempt retention 与字段 round-trip，以及六工具
 schema/注册；提交前按 `AGENTS.md` 执行 Rust workspace 门禁。
+
+## 2026-11-11 后继：按 owner 绑定身份幂等注册
+
+真实 GUI 观察到同一工作区轮询期间约每秒出现一次 `added=10` 的注册日志。原实现每次
+`chat_runtime_for_workspace_locked` 都重建 `AgentControlService` 并对十个工具执行
+remove/add；模型数量、任务执行和用户消息均未受影响，但普通读取被错误地当成一次重绑定。
+
+本次把注册改为执行 owner 生命周期内的初始化，并保留原控制面语义：
+
+- 当前实际注册十个工具（六个基础工具加 `agent_spawn`/`agent_resume`/`agent_handoff`/
+  `agent_group`）；本 ADR 上文“六个工具”保留为当时切点，不再作为当前清单。
+- `AgentControlBindingIdentity` 比较 workspace 身份与 opaque generation、实际
+  `AgentHandle`、当前共享 `ToolManager` 对象、`TaskRuntimeStore`、`ConversationStore`、
+  app ops 和正式 delivery wake。进程级 bool、仅工具名或仅 workspace_id 都不能代表绑定
+  正确。
+- `AgentControlBindingSlot` 挂在 `WorkspaceExecutionRuntime`（global 路径挂在
+  `AppState`）。身份一致直接复用；不一致才构造 service 并原子 replace 十个工具。只有
+  全部工具存在才发布成功身份，错误/取消不发布并允许下次重试。
+- 并发首次读取共享同一次准入；bootstrap 若无正式 wake 不计为最终绑定，正式 wake 到达
+  时恰好更新一次。必要更新不再有“先删除全部工具”的空窗。
+- 注册日志只在首次或真实更新出现，区分 `registered`/`updated` 与实际 added/replaced
+  数量；无变化读取不打印日志。没有调低日志级别、延长轮询或删除 generation 校验。
+
+验证：`agent_control::tests` 覆盖复用、身份变更、失败重试、取消后重试与并发首次初始化；
+`state::agent_control_binding_tests` 在隔离 `EKO_DATA_DIR` 下覆盖 L01–L07（100 次重复
+读取、8 路并发首读、bootstrap→正式 wake、ToolManager 替换、A→B→A 与同 id 重建
+generation、stale generation 拒绝）。真实 GUI 30 秒空闲窗口（L08）仍需在有窗口时另行
+观察，不能用静态日志级别修改替代。

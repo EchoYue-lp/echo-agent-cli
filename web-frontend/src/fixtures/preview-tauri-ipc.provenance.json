@@ -1,0 +1,26 @@
+{
+  "schema": "echo-preview-ipc-consumer-provenance-v1",
+  "capture": "r80",
+  "source": ".echo-semantic/local/sqlite-goal-20261113-r01/finalization-r01/preview-tauri-wire-r80.json",
+  "bytes": 22887,
+  "sha256": "fa375a56cf8fb9a1b82fd94f6fb31da91b69fe8cfca13d0313d27cdc659fda27",
+  "producer_executable_sha256": "4b105a500fb1e4d0161b45ca3bac11b180c109a73a81a570b957925eed89892e",
+  "producer_binding": ".echo-semantic/local/sqlite-goal-20261113-r01/finalization-r01/validation-coordinator/gui-preview-r80-artifacts/program-dep-source-binding.json",
+  "producer_binding_sha256": "f7aee203f723f64d9445d20935a2dfc4a59c9f8cca05f285862d7e7aebf505e9",
+  "producer_source_freeze": ".echo-semantic/local/sqlite-goal-20261113-r01/finalization-r01/gui-preview-fixture-source-freeze-r80.json",
+  "producer_source_freeze_sha256": "c3debbe4c6845a4e69025f1dcec727d970c27bee48c49c17e70377815a4fbd39",
+  "export_receipt": ".echo-semantic/local/sqlite-goal-20261113-r01/finalization-r01/gui-real-preview-wire-r80.receipt.json",
+  "export_receipt_sha256": "918afc6a327b8e827daad658bb94adf3e1339e2080c8ac39758dfcb4e5575b18",
+  "qualification": "Original Rust controlled Mock provider + real EOF/critic barrier + driver/Journaled/Cancellation/Tauri wire capture. New frontend replay not yet executed.",
+  "local_consumer_setup": "Frontend-local arm/placeholder only; not an actual send/resume RPC receipt. Uncaptured RPCs reject.",
+  "canonical_consumer_boundary": "Original canonical payloads go through shared handler + preview canonical replacement seam; no sequence renumbering or invented missing events.",
+  "not_exercised": [
+    "canonical_sequencer_gap_recovery",
+    "actual_send_or_resume_RPC_receipt",
+    "actual_OS_GUI",
+    "live_provider",
+    "user_data_adoption",
+    "main_CI",
+    "release"
+  ]
+}

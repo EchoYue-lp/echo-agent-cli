@@ -9,7 +9,8 @@ use echo_agent::human_loop::{HumanLoopProvider, HumanLoopRequest, HumanLoopRespo
 use echo_agent_app_core::api::chat_driver::ChatDriverEvent;
 use echo_agent_app_core::api::chat_driver::ChatSink;
 use echo_agent_app_core::api::chat_event_log::{
-    ChatEventEnvelope, ChatEventLog, ChatSurface, bind_surface_chat_sink,
+    ChatEventEnvelope, ChatEventLog, ChatSurface, HitlRequestAdmission, HitlRequestReceipt,
+    bind_surface_chat_sink,
 };
 use echo_agent_app_core::api::conversation_input::{
     ConversationInputAddress, ConversationInputAttempt, ConversationInputIdentity,
@@ -17,18 +18,26 @@ use echo_agent_app_core::api::conversation_input::{
     ConversationInputReceipt, ConversationInputSource, stable_scoped_input_id,
 };
 use echo_agent_app_core::api::hitl::{
-    HitlRequestIdentity, HitlRequestKind, HitlRequestScope, HitlScopeResolver,
-    PairedHumanLoopProvider, PairedHumanLoopRequest, pair_request,
+    HitlOutcomeGuard, HitlRequestIdentity, HitlRequestKind, HitlRequestOutcome, HitlRequestScope,
+    HitlScopeResolver, ObservedHumanLoopResult, PairedHumanLoopProvider, PairedHumanLoopRequest,
+    pair_request,
 };
+#[cfg(test)]
 use echo_agent_app_core::api::subagent_event_projection::JournaledExecutionProjector;
+#[cfg(test)]
 use echo_agent_app_core::api::tasks::task_runtime::executor::ExecEvent;
-use echo_agent_app_core::api::tool_execution::{ToolExecutionRepository, ToolExecutionSummary};
+#[cfg(test)]
+use echo_agent_app_core::api::tool_execution::ToolExecutionRepository;
+use echo_agent_app_core::api::tool_execution::ToolExecutionSummary;
+#[cfg(test)]
+use echo_agent_app_core::api::tool_execution_projection::ToolExecutionProjector;
 use echo_agent_app_core::api::tool_execution_projection::{
-    ToolExecutionProjectionKind, ToolExecutionProjectionUpdate, ToolExecutionProjector,
+    ToolExecutionProjectionKind, ToolExecutionProjectionUpdate,
 };
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, MutexGuard as StdMutexGuard};
 use tauri::Emitter;
 use tokio::sync::oneshot;
@@ -36,7 +45,10 @@ use uuid::Uuid;
 
 pub(crate) fn emit_chat_envelope(app: &tauri::AppHandle, envelope: &ChatEventEnvelope) -> bool {
     // This is a backend durability fact, not a user conversation event.
-    if matches!(&envelope.payload, ChatDriverEvent::WeixinControlDelivery(_)) {
+    if matches!(
+        &envelope.payload,
+        ChatDriverEvent::WeixinControlDelivery(_) | ChatDriverEvent::ChannelDelivery(_)
+    ) {
         return true;
     }
     if let Err(error) = app.emit("chat://event", envelope) {
@@ -54,6 +66,25 @@ fn conversation_input_address(
         workspace_id: workspace_id.to_string(),
         conversation_id: conversation_id.to_string(),
     }
+}
+
+/// Serialize the already-admitted original input; admission and driving remain
+/// with the shared foreground runtime. The headless wire consumer uses this
+/// same production response after a real dispatch, without an AppHandle.
+pub(crate) fn started_gui_chat_response(
+    started_input: &ConversationInputProjection,
+    message_key: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "started",
+        "success": true,
+        "workspace_id": started_input.receipt.identity.address.workspace_id,
+        "conversation_id": started_input.receipt.identity.address.conversation_id,
+        "input_id": started_input.receipt.identity.input_id,
+        "message_key": message_key,
+        "root_turn_id": message_key,
+        "active_turn_id": message_key,
+    })
 }
 
 fn conversation_input_attempt(
@@ -255,9 +286,12 @@ static PENDING_RESPONSES: LazyLock<Arc<StdMutex<HashMap<String, PendingRequest>>
     LazyLock::new(|| Arc::new(StdMutex::new(HashMap::new())));
 
 struct PendingRequest {
+    expires_at: tokio::time::Instant,
     message_key: String,
     identity: HitlRequestIdentity,
     selection_options: Option<Vec<String>>,
+    authority: Option<(Arc<ChatEventLog>, HitlRequestReceipt)>,
+    execution: Option<echo_agent_app_core::api::hitl::InvocationHitlReceipt>,
     tx: oneshot::Sender<PendingResponse>,
 }
 
@@ -319,6 +353,7 @@ impl Drop for PendingResponseReservation {
         if let Some(sink) = self.sink.as_ref() {
             let _ = sink.on_event(ChatDriverEvent::HitlRequestReleased {
                 identity: self.identity.clone(),
+                outcome: None,
             });
         }
     }
@@ -388,37 +423,68 @@ pub(crate) struct TauriHumanLoopHandler {
     message_key: String,
     scope: HitlRequestScope,
     scope_resolver: Option<HitlScopeResolver>,
+    journal: Option<Arc<ChatEventLog>>,
+    request_receipts: StdMutex<HashMap<String, HitlRequestReceipt>>,
 }
 
 /// A live desktop only observes the already paired original channel request.
 /// Weak host/state links avoid a channel-manager -> AppHandle -> TauriState cycle.
 pub(crate) fn channel_gui_hitl_factory(
     app: std::sync::Weak<tauri::AppHandle>,
-    state: std::sync::Weak<echo_agent_app_core::api::state::AppState>,
+    _state: std::sync::Weak<echo_agent_app_core::api::state::AppState>,
 ) -> echo_agent_app_core::api::hitl::ChannelGuiHitlFactory {
-    Arc::new(move |scope, resolver| {
+    Arc::new(move |scope, resolver, runtime| {
         let unavailable = || {
             echo_agent::error::ReactError::Other(
                 "Original desktop HITL observer unavailable".to_string(),
             )
         };
         let app = app.upgrade().ok_or_else(unavailable)?;
-        let state = state.upgrade().ok_or_else(unavailable)?;
+        let runtime = runtime.ok_or_else(unavailable)?;
         let workspace = scope.workspace_id.clone().ok_or_else(unavailable)?;
         let conversation = scope.conversation_id.clone().ok_or_else(unavailable)?;
         let root = scope.root_turn_id.clone().ok_or_else(unavailable)?;
+        if runtime.workspace_id() != workspace
+            || scope.host_generation.as_deref() != Some(runtime.workspace_generation())
+        {
+            return Err(unavailable());
+        }
         let sink = tauri_chat_sink(
             app.as_ref().clone(),
             workspace,
             root.clone(),
             Some(conversation),
-            state.storage.tool_executions.clone(),
-            state.storage.chat_events.clone(),
+            runtime.tool_executions(),
+            runtime.chat_events(),
+            None,
         );
         Ok(Arc::new(
-            TauriHumanLoopHandler::new(sink, root, scope).with_scope_resolver(resolver),
+            TauriHumanLoopHandler::new(sink, root, scope)
+                .with_journal(runtime.chat_events())
+                .with_scope_resolver(resolver),
         ))
     })
+}
+
+/// 每个GUI入口捕获自己的观察factory和原runtime；后台子调用不重新找焦点。
+pub(crate) fn invocation_routed_gui_provider(
+    app: &tauri::AppHandle,
+    state: &Arc<echo_agent_app_core::api::state::AppState>,
+    runtime: &echo_agent_app_core::api::state::ScopedChatRuntime,
+    original: Arc<dyn HumanLoopProvider>,
+) -> Arc<dyn HumanLoopProvider> {
+    let app_owner = Arc::new(app.clone());
+    let factory = channel_gui_hitl_factory(Arc::downgrade(&app_owner), Arc::downgrade(state));
+    let retained_factory: echo_agent_app_core::api::hitl::ChannelGuiHitlFactory =
+        Arc::new(move |scope, resolver, runtime| {
+            let _original_window = &app_owner;
+            factory(scope, resolver, runtime)
+        });
+    echo_agent_app_core::api::hitl::invocation_routed_provider(
+        original,
+        retained_factory,
+        echo_agent_app_core::api::hitl::ChannelHitlContext::from_runtime(runtime),
+    )
 }
 
 pub(crate) fn gui_hitl_scope_resolver(
@@ -446,17 +512,24 @@ impl TauriHumanLoopHandler {
             message_key,
             scope,
             scope_resolver: None,
+            journal: None,
+            request_receipts: StdMutex::new(HashMap::new()),
         }
+    }
+    pub(crate) fn with_journal(mut self, journal: Arc<ChatEventLog>) -> Self {
+        self.journal = Some(journal);
+        self
     }
     pub(crate) fn with_scope_resolver(mut self, resolver: HitlScopeResolver) -> Self {
         self.scope_resolver = Some(resolver);
         self
     }
     fn request_scope(&self) -> echo_agent::error::Result<HitlRequestScope> {
-        match self.scope_resolver.as_ref() {
-            Some(resolve) => resolve(),
-            None => Ok(self.scope.clone()),
-        }
+        let scope = match self.scope_resolver.as_ref() {
+            Some(resolve) => resolve()?,
+            None => self.scope.clone(),
+        };
+        echo_agent_app_core::api::hitl::invocation_request_scope(scope)
     }
 }
 
@@ -467,7 +540,16 @@ impl HumanLoopProvider for TauriHumanLoopHandler {
     ) -> BoxFuture<'_, echo_agent::error::Result<HumanLoopResponse>> {
         Box::pin(async move {
             let paired = pair_request(request, self.request_scope()?)?;
-            self.request_with_delivery(paired, true).await
+            let mut outcome =
+                HitlOutcomeGuard::new(paired.identity.clone(), |identity, outcome| {
+                    self.observe_outcome(identity, outcome).map(|_| ())
+                });
+            let (response, result) = self
+                .request_with_observation(paired, true)
+                .await
+                .into_parts();
+            outcome.finish(result);
+            response
         })
     }
 }
@@ -477,15 +559,106 @@ impl PairedHumanLoopProvider for TauriHumanLoopHandler {
         &self,
         paired: PairedHumanLoopRequest,
     ) -> BoxFuture<'_, echo_agent::error::Result<HumanLoopResponse>> {
-        self.request_with_delivery(paired, false)
+        Box::pin(async move { self.request_observed(paired).await.into_parts().0 })
+    }
+
+    fn request_observed(
+        &self,
+        paired: PairedHumanLoopRequest,
+    ) -> BoxFuture<'_, ObservedHumanLoopResult> {
+        self.request_with_observation(paired, false)
+    }
+
+    fn observe_outcome(
+        &self,
+        identity: &HitlRequestIdentity,
+        outcome: HitlRequestOutcome,
+    ) -> echo_agent::error::Result<bool> {
+        let mut expected = self.scope.clone();
+        if self.scope_resolver.is_some() {
+            // The resolver may advance the active turn. Settlement keeps the
+            // exact pair admitted earlier, rather than consulting today's turn.
+            expected.turn_id = None;
+        }
+        if !expected.accepts(&identity.scope) || !outcome.matches_kind(identity.kind) {
+            return Err(echo_agent::error::ReactError::Other(
+                "GUI HITL outcome scope mismatch".into(),
+            ));
+        }
+        if let Some(journal) = self.journal.as_ref() {
+            let receipt = {
+                let mut receipts = lock_std(&self.request_receipts, "original GUI HITL receipts");
+                if !receipts
+                    .get(&identity.response_target)
+                    .is_some_and(|receipt| &receipt.identity == identity)
+                {
+                    return Ok(false);
+                }
+                receipts.remove(&identity.response_target)
+            };
+            if let Some(receipt) = receipt {
+                match journal.observe_hitl_outcome(&receipt, Some(outcome)) {
+                    Ok(envelope) => {
+                        let delivery = journal.deliver_projected_event_with_status(&envelope, &[]);
+                        if delivery.had_live_sink && !delivery.all_succeeded {
+                            tracing::warn!(request_id=%identity.request_id, "committed GUI HITL outcome delivery failed; original answer is unchanged");
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error, request_id=%identity.request_id,
+                        "GUI HITL outcome persistence failed; original answer is unchanged"),
+                }
+            }
+            return Ok(true);
+        }
+        // The existing sink journals before publishing to the view. A closed
+        // observer must not change the already selected GUI/IM response.
+        if !self.sink.on_event(ChatDriverEvent::HitlRequestReleased {
+            identity: identity.clone(),
+            outcome: Some(outcome),
+        }) {
+            tracing::warn!(request_id=%identity.request_id, "HITL outcome observation failed; original response is unchanged");
+        }
+        Ok(true)
     }
 }
 
 impl TauriHumanLoopHandler {
+    fn publish_admitted_request(
+        &self,
+        admission: &HitlRequestAdmission,
+    ) -> echo_agent::error::Result<()> {
+        let journal = self.journal.as_ref().ok_or_else(|| {
+            echo_agent::error::ReactError::Other("original GUI HITL journal is unavailable".into())
+        })?;
+        let delivery = journal.deliver_projected_event_with_status(&admission.envelope, &[]);
+        if delivery.had_live_sink && delivery.all_succeeded {
+            Ok(())
+        } else {
+            Err(echo_agent::error::ReactError::Other(
+                "GUI human-loop request could not reach its original surface".into(),
+            ))
+        }
+    }
+
+    fn request_with_observation(
+        &self,
+        paired: PairedHumanLoopRequest,
+        fail_turn_on_delivery_error: bool,
+    ) -> BoxFuture<'_, ObservedHumanLoopResult> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        Box::pin(async move {
+            let response = self
+                .request_with_delivery(paired, fail_turn_on_delivery_error, cancelled.clone())
+                .await;
+            ObservedHumanLoopResult::new(response, cancelled.load(Ordering::Acquire))
+        })
+    }
+
     fn request_with_delivery(
         &self,
         paired: PairedHumanLoopRequest,
         fail_turn_on_delivery_error: bool,
+        cancelled: Arc<AtomicBool>,
     ) -> BoxFuture<'_, echo_agent::error::Result<HumanLoopResponse>> {
         let (tx_response, rx_response) = oneshot::channel();
         let sink = self.sink.clone();
@@ -503,10 +676,40 @@ impl TauriHumanLoopHandler {
             let request_id = identity.request_id.clone();
             let response_target = identity.response_target.clone();
             let req = paired.request;
-            let timeout = req
-                .timeout
-                .unwrap_or(std::time::Duration::from_secs(300))
-                .min(std::time::Duration::from_secs(300));
+            let deadline = paired.deadline;
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(HumanLoopResponse::Timeout);
+            }
+            let canonical = if let Some(journal) = self.journal.as_ref() {
+                let status = match &req.kind {
+                    echo_agent::human_loop::HumanLoopKind::Approval => "waiting_approval",
+                    echo_agent::human_loop::HumanLoopKind::Input
+                    | echo_agent::human_loop::HumanLoopKind::Selection => "waiting_input",
+                };
+                if !sink.on_event(ChatDriverEvent::TurnStatus {
+                    status: status.into(),
+                }) {
+                    return Err(echo_agent::error::ReactError::Other(
+                        "GUI human-loop status could not reach its original durable surface".into(),
+                    ));
+                }
+                let admission = journal
+                    .admit_hitl_request(&identity, &req)
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+                lock_std(&self.request_receipts, "original GUI HITL receipts")
+                    .insert(response_target.clone(), admission.receipt.clone());
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(HumanLoopResponse::Timeout);
+                }
+                Some(admission)
+            } else {
+                None
+            };
+            let authority = canonical.as_ref().and_then(|admission| {
+                self.journal
+                    .as_ref()
+                    .map(|journal| (journal.clone(), admission.receipt.clone()))
+            });
             tracing::debug!(
                 request_id = %request_id,
                 message_key = %message_key,
@@ -528,22 +731,31 @@ impl TauriHumanLoopHandler {
                         pending.clone(),
                         response_target.clone(),
                         PendingRequest {
+                            expires_at: deadline,
                             message_key: message_key.clone(),
                             identity: identity.clone(),
                             selection_options: req.options.clone(),
+                            authority: authority.clone(),
+                            execution:
+                                echo_agent_app_core::api::hitl::current_invocation_hitl_receipt(),
                             tx: tx_response,
                         },
                         Some(sink.clone()),
                     );
-                    deliver_hitl_request(
-                        "waiting_approval",
-                        event,
-                        &sink,
-                        fail_turn_on_delivery_error,
-                    )?;
+                    if let Some(admission) = canonical.as_ref() {
+                        self.publish_admitted_request(admission)?;
+                    } else {
+                        deliver_hitl_request(
+                            "waiting_approval",
+                            event,
+                            &sink,
+                            fail_turn_on_delivery_error,
+                        )?;
+                    }
 
                     tokio::select! {
                         response = rx_response => {
+                            if tokio::time::Instant::now() >= deadline { return Ok(HumanLoopResponse::Timeout); }
                             match response {
                                 Ok(PendingResponse::Approval { approved, reason, scope }) => {
                                     if approved {
@@ -560,12 +772,13 @@ impl TauriHumanLoopHandler {
                                     }
                                 }
                                 Ok(PendingResponse::Cancelled { reason }) => {
+                                    cancelled.store(true, Ordering::Release);
                                     Err(echo_agent::error::ReactError::Other(reason))
                                 }
                                 _ => Err(echo_agent::error::ReactError::Other("GUI HITL response unavailable".to_string())),
                             }
                         }
-                        _ = tokio::time::sleep(timeout) => {
+                        _ = tokio::time::sleep_until(deadline) => {
                             lock_std(&pending, "pending GUI HITL responses").remove(&response_target);
                             Ok(HumanLoopResponse::Timeout)
                         }
@@ -581,31 +794,41 @@ impl TauriHumanLoopHandler {
                         pending.clone(),
                         response_target.clone(),
                         PendingRequest {
+                            expires_at: deadline,
                             message_key: message_key.clone(),
                             identity: identity.clone(),
                             selection_options: req.options.clone(),
+                            authority: authority.clone(),
+                            execution:
+                                echo_agent_app_core::api::hitl::current_invocation_hitl_receipt(),
                             tx: tx_response,
                         },
                         Some(sink.clone()),
                     );
-                    deliver_hitl_request(
-                        "waiting_input",
-                        event,
-                        &sink,
-                        fail_turn_on_delivery_error,
-                    )?;
+                    if let Some(admission) = canonical.as_ref() {
+                        self.publish_admitted_request(admission)?;
+                    } else {
+                        deliver_hitl_request(
+                            "waiting_input",
+                            event,
+                            &sink,
+                            fail_turn_on_delivery_error,
+                        )?;
+                    }
 
                     tokio::select! {
                         response = rx_response => {
+                            if tokio::time::Instant::now() >= deadline { return Ok(HumanLoopResponse::Timeout); }
                             match response {
                                 Ok(PendingResponse::Input { text }) => Ok(HumanLoopResponse::Text(text)),
                                 Ok(PendingResponse::Cancelled { reason }) => {
+                                    cancelled.store(true, Ordering::Release);
                                     Err(echo_agent::error::ReactError::Other(reason))
                                 }
                                 _ => Err(echo_agent::error::ReactError::Other("GUI HITL response unavailable".to_string())),
                             }
                         }
-                        _ = tokio::time::sleep(timeout) => {
+                        _ = tokio::time::sleep_until(deadline) => {
                             lock_std(&pending, "pending GUI HITL responses").remove(&response_target);
                             Ok(HumanLoopResponse::Timeout)
                         }
@@ -625,33 +848,43 @@ impl TauriHumanLoopHandler {
                         pending.clone(),
                         response_target.clone(),
                         PendingRequest {
+                            expires_at: deadline,
                             message_key: message_key.clone(),
                             identity: identity.clone(),
                             selection_options: req.options.clone(),
+                            authority: authority.clone(),
+                            execution:
+                                echo_agent_app_core::api::hitl::current_invocation_hitl_receipt(),
                             tx: tx_response,
                         },
                         Some(sink.clone()),
                     );
-                    deliver_hitl_request(
-                        "waiting_input",
-                        event,
-                        &sink,
-                        fail_turn_on_delivery_error,
-                    )?;
+                    if let Some(admission) = canonical.as_ref() {
+                        self.publish_admitted_request(admission)?;
+                    } else {
+                        deliver_hitl_request(
+                            "waiting_input",
+                            event,
+                            &sink,
+                            fail_turn_on_delivery_error,
+                        )?;
+                    }
 
                     tokio::select! {
                         response = rx_response => {
+                            if tokio::time::Instant::now() >= deadline { return Ok(HumanLoopResponse::Timeout); }
                             match response {
                                 Ok(PendingResponse::Selection { selection, instructions }) => {
                                     Ok(HumanLoopResponse::Selection { selection, instructions })
                                 }
                                 Ok(PendingResponse::Cancelled { reason }) => {
+                                    cancelled.store(true, Ordering::Release);
                                     Err(echo_agent::error::ReactError::Other(reason))
                                 }
                                 _ => Err(echo_agent::error::ReactError::Other("GUI HITL response unavailable".to_string())),
                             }
                         }
-                        _ = tokio::time::sleep(timeout) => {
+                        _ = tokio::time::sleep_until(deadline) => {
                             lock_std(&pending, "pending GUI HITL responses").remove(&response_target);
                             Ok(HumanLoopResponse::Timeout)
                         }
@@ -719,7 +952,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     let message_key = message_key.unwrap_or_else(|| Uuid::new_v4().to_string());
     let address = conversation_input_address(&workspace_id, &conversation_id);
-    let input_service = state.app_state.conversation_inputs();
+    let input_service = scoped_runtime.conversation_inputs();
     let frontier_before = input_service
         .list(&address)
         .await
@@ -779,7 +1012,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         }
         if let Err(error) = emit_conversation_input_lifecycle_after(
             &app,
-            state.app_state.storage.chat_events.as_ref(),
+            scoped_runtime.chat_events().as_ref(),
             &address,
             frontier_before.queue_revision,
         ) {
@@ -799,7 +1032,6 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         .ok_or_else(|| IpcError::Validation("queued input is no longer pending".to_string()))?;
     require_gui_owned_input(&queued_input.payload)?;
     let dispatch_queue_revision = input_frontier.queue_revision;
-    let ws_root = scoped_runtime.execution_scope().root().to_path_buf();
     // ── Persist attachments + build multimodal message (if any) ──────────
     // The frontend base64-encodes uploads; we write them to a per-workspace
     // uploads dir and rebuild a `Message` with the right ContentParts so the
@@ -814,8 +1046,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
     ) = if saved_attachments.is_empty() {
         (Vec::new(), None)
     } else {
-        let uploads_dir =
-            echo_agent_app_core::api::attachments::resolve_uploads_dir(Some(&ws_root));
+        let uploads_dir = scoped_runtime.uploads_dir();
         let saved = echo_agent_app_core::api::attachments::save_attachments(
             &saved_attachments,
             &uploads_dir,
@@ -841,14 +1072,22 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         );
     }
 
-    let sink = tauri_chat_sink(
+    let renderer = tauri_chat_renderer(
         app.clone(),
-        workspace_id.clone(),
+        // Preview bounds cannot introduce a new canonical admission failure.
+        echo_agent_app_core::api::chat_preview::ChatPreviewScope::capture(
+            &scoped_runtime,
+            conversation_id.clone(),
+        )
+        .ok(),
+    );
+    let sink = bind_scoped_gui_renderer(
+        renderer.clone(),
+        &scoped_runtime,
         message_key.clone(),
         Some(conversation_id.clone()),
-        state.app_state.storage.tool_executions.clone(),
-        state.app_state.storage.chat_events.clone(),
-    );
+    )
+    .map_err(|error| IpcError::Validation(error.to_string()))?;
 
     // ── Interrupt detection ─────────────────────────────────────────────
     // If the same conversation already has an in-progress (Running/Paused)
@@ -932,6 +1171,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         }
         Err(error) => return Err(IpcError::Validation(error.to_string())),
     };
+    renderer.bind_preview(&foreground_lease);
     let cancel_token = foreground_lease.cancellation_token();
 
     // Foreground admission must precede pool admission. Retain the pool
@@ -962,7 +1202,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
     // Ensure stable cache_user_id for KVCache isolation (DeepSeek requires this
     // for prompt cache reuse across requests; without it, cache hit rate drops
     // to <1% because every request is treated as from a different user).
-    // Persisted to ~/.eko/cache_user_id — generated once, reused forever.
+    // Persisted to ~/.echo/cache_user_id — generated once, reused forever.
     {
         let cache_id = echo_agent_app_core::api::infra::load_or_create_cache_user_id();
         agent_handle
@@ -991,70 +1231,61 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
     };
     let hitl_handler: Arc<dyn HumanLoopProvider> = Arc::new(
         TauriHumanLoopHandler::new(sink.clone(), message_key.clone(), hitl_scope.clone())
+            .with_journal(scoped_runtime.chat_events())
             .with_scope_resolver(gui_hitl_scope_resolver(&state.app_state, hitl_scope)),
     );
-    agent_handle
-        .write_async(|agent| {
-            let handler = hitl_handler.clone();
-            Box::pin(async move {
-                agent.set_human_loop_provider_preserving_approvals(handler);
-            })
-        })
-        .await;
-    let browser_approval_address = echo_agent_app_core::api::browser::BrowserApprovalAddress::new(
-        workspace_id.clone(),
-        active_turn_key.clone(),
-    );
-    let browser_approval_registration = state
-        .browser_runtime
-        .register_approval_provider(
-            browser_approval_address,
-            scoped_runtime.execution_scope().root().to_path_buf(),
-            hitl_handler.clone(),
-        )
-        .await;
-
-    // Build the GUI sink + per-turn resources, then drive the whole turn
-    // (normal reply AND any complex runs the agent autonomously spins up via
-    // create_complex_task) through the single shared `drive_chat` entry. The
-    // agent decides complexity itself (Phase B3) — no code route pre-judgment.
+    let hitl_handler =
+        invocation_routed_gui_provider(&app, &state.app_state, &scoped_runtime, hitl_handler);
+    // Build the GUI sink and per-turn resources for the shared driver. The
+    // primary Agent works directly or delegates while retaining this owner.
     let agent_handle_clone = agent_handle.clone();
     // Build the prepared turn (instruction + input resources, with long pastes
     // spilled to user-input artifacts). Replaces the old
     // (message, multimodal_message) pair handed to drive_chat.
-    let spill_dir =
-        echo_agent_app_core::api::prepared_turn::resolve_user_input_spill_dir(Some(&ws_root));
-    let prepared_turn = match echo_agent_app_core::api::prepared_turn::PreparedUserTurn::build(
-        echo_agent_app_core::api::prepared_turn::UserTurnInput {
-            text: &queued_input.payload.text,
-            attachments: &attachment_refs,
-            spill_dir: &spill_dir,
-            conversation_id: Some(&conversation_id),
-            turn_id: Some(&message_key),
-        },
-    ) {
-        Ok(turn) => turn,
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to prepare user turn");
-            let settlement_error = foreground_lease
-                .settle_after_observers(echo_agent_app_core::api::chat_driver::TurnOutcome::Failed(
-                    echo_agent::error::AgentFailure::message("prepared_turn", e.to_string()),
-                ))
-                .await
-                .err();
-            let cleanup = staged_attachment_batch
-                .take()
-                .and_then(|batch| batch.rollback().err());
-            let cleanup_suffix = settlement_error
-                .map(|error| format!("; foreground settlement failed: {error}"))
-                .into_iter()
-                .chain(cleanup.map(|error| format!("; staged attachment cleanup failed: {error}")))
-                .collect::<String>();
-            return Err(IpcError::Validation(format!(
-                "failed to prepare user turn: {e}{cleanup_suffix}"
-            )));
-        }
-    };
+    let spill_dir = scoped_runtime.user_input_spill_dir();
+    let file_resolver = scoped_runtime
+        .verified_application_file_resolver()
+        .map_err(IpcError::Validation)?;
+    let prepared_turn =
+        match echo_agent_app_core::api::prepared_turn::PreparedUserTurn::build_with_resolver(
+            echo_agent_app_core::api::prepared_turn::UserTurnInput {
+                text: &queued_input.payload.text,
+                attachments: &attachment_refs,
+                spill_dir: &spill_dir,
+                conversation_id: Some(&conversation_id),
+                turn_id: Some(&message_key),
+            },
+            file_resolver.as_deref(),
+        ) {
+            Ok(turn) => turn,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to prepare user turn");
+                let settlement_error = foreground_lease
+                    .settle_after_observers(
+                        echo_agent_app_core::api::chat_driver::TurnOutcome::Failed(
+                            echo_agent::error::AgentFailure::message(
+                                "prepared_turn",
+                                e.to_string(),
+                            ),
+                        ),
+                    )
+                    .await
+                    .err();
+                let cleanup = staged_attachment_batch
+                    .take()
+                    .and_then(|batch| batch.rollback().err());
+                let cleanup_suffix = settlement_error
+                    .map(|error| format!("; foreground settlement failed: {error}"))
+                    .into_iter()
+                    .chain(
+                        cleanup.map(|error| format!("; staged attachment cleanup failed: {error}")),
+                    )
+                    .collect::<String>();
+                return Err(IpcError::Validation(format!(
+                    "failed to prepare user turn: {e}{cleanup_suffix}"
+                )));
+            }
+        };
     let res = std::sync::Arc::new(echo_agent_app_core::api::chat_resources::ChatResources {
         execution_scope: scoped_runtime.execution_scope().clone(),
         workspace_io_receipt: Some(scoped_runtime.workspace_io_receipt()),
@@ -1082,7 +1313,6 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
                 )
                 .await
                 .err();
-            browser_approval_registration.close().await;
             let prepared_cleanup = prepared_turn.cleanup_resources(&spill_dir).err();
             let staged_cleanup = staged_attachment_batch
                 .take()
@@ -1104,7 +1334,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
     };
     if let Err(error) = emit_conversation_input_lifecycle_after(
         &app,
-        state.app_state.storage.chat_events.as_ref(),
+        scoped_runtime.chat_events().as_ref(),
         &address,
         dispatch_queue_revision,
     ) {
@@ -1115,7 +1345,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
     let observer_attempt = input_attempt.clone();
     let observer_address = address.clone();
     let observer_app = app.clone();
-    let observer_log = state.app_state.storage.chat_events.clone();
+    let observer_log = scoped_runtime.chat_events();
     let observer_after_cursor = started_input.receipt.queue_revision;
     let input_observer: echo_agent_app_core::api::chat_driver::InputReceiptObserver =
         Arc::new(move |receipt| {
@@ -1157,6 +1387,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
     let (run_binding, input_source) = match state
         .app_state
         .bind_initial_user_input(
+            &scoped_runtime,
             echo_agent_app_core::api::conversation_input::ConversationInputSource::Gui,
             &started_input,
             run_binding,
@@ -1180,7 +1411,6 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
             {
                 failures.push(failure.to_string());
             }
-            browser_approval_registration.close().await;
             if let Err(failure) = prepared_turn.cleanup_resources(&spill_dir) {
                 failures.push(failure.to_string());
             }
@@ -1201,7 +1431,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
     let terminal_address = address.clone();
     let terminal_attempt = input_attempt;
     let durable_app = app.clone();
-    let durable_log = state.app_state.storage.chat_events.clone();
+    let durable_log = scoped_runtime.chat_events();
     tokio::spawn(async move {
         let start = std::time::Instant::now();
         // The prepared turn carries instruction + inline resources (images /
@@ -1210,8 +1440,6 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         // (already bound above).
         let held_execution = Arc::new(std::sync::Mutex::new(Some(pool_execution)));
         foreground_lease.retain_execution(held_execution.clone());
-        let held_browser = Arc::new(tokio::sync::Mutex::new(Some(browser_approval_registration)));
-        foreground_lease.retain(held_browser.clone());
         let outcome = echo_agent_app_core::api::chat_driver::with_foreground_pool_execution(
             Arc::downgrade(&held_execution),
             echo_agent_app_core::api::foreground_turn::drive_foreground_chat_with_source_ingress(
@@ -1277,9 +1505,6 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
                 })
             })
             .await;
-        if let Some(registration) = held_browser.lock().await.take() {
-            registration.close().await;
-        }
         held_execution
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1291,16 +1516,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         );
     });
 
-    Ok(serde_json::json!({
-        "kind": "started",
-        "success": true,
-        "workspace_id": workspace_id,
-        "conversation_id": conversation_id,
-        "input_id": started_input.receipt.identity.input_id,
-        "message_key": message_key,
-        "root_turn_id": message_key,
-        "active_turn_id": message_key,
-    }))
+    Ok(started_gui_chat_response(&started_input, &message_key))
 }
 
 /// Inject additional user input into the active foreground turn.
@@ -1341,7 +1557,7 @@ pub async fn steer_chat_message(
         )));
     }
     let expected_turn_id = snapshot.active_turn_id.clone();
-    let service = state.app_state.conversation_inputs();
+    let service = scoped_runtime.conversation_inputs();
     let frontier = service
         .list(&address)
         .await
@@ -1383,8 +1599,7 @@ pub async fn steer_chat_message(
         }
     }
     let saved_attachments = queued.payload.attachments.clone();
-    let ws_root = scoped_runtime.execution_scope().root();
-    let uploads_dir = echo_agent_app_core::api::attachments::resolve_uploads_dir(Some(ws_root));
+    let uploads_dir = scoped_runtime.uploads_dir();
     let saved = echo_agent_app_core::api::attachments::save_attachments(
         &saved_attachments,
         &uploads_dir,
@@ -1398,28 +1613,32 @@ pub async fn steer_chat_message(
             echo_agent_app_core::api::attachments::AttachmentRef::from_saved(path.clone(), att)
         })
         .collect();
-    let spill_dir =
-        echo_agent_app_core::api::prepared_turn::resolve_user_input_spill_dir(Some(ws_root));
-    let prepared = match echo_agent_app_core::api::prepared_turn::PreparedUserTurn::build(
-        echo_agent_app_core::api::prepared_turn::UserTurnInput {
-            text: &queued.payload.text,
-            attachments: &attachment_refs,
-            spill_dir: &spill_dir,
-            conversation_id: Some(&conversation_id),
-            turn_id: Some(&expected_turn_id),
-        },
-    ) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            let cleanup = staged_attachment_batch
-                .take()
-                .and_then(|batch| batch.rollback().err());
-            let suffix = cleanup
-                .map(|cleanup| format!("; staged attachment cleanup failed: {cleanup}"))
-                .unwrap_or_default();
-            return Err(IpcError::Validation(format!("{error}{suffix}")));
-        }
-    };
+    let spill_dir = scoped_runtime.user_input_spill_dir();
+    let file_resolver = scoped_runtime
+        .verified_application_file_resolver()
+        .map_err(IpcError::Validation)?;
+    let prepared =
+        match echo_agent_app_core::api::prepared_turn::PreparedUserTurn::build_with_resolver(
+            echo_agent_app_core::api::prepared_turn::UserTurnInput {
+                text: &queued.payload.text,
+                attachments: &attachment_refs,
+                spill_dir: &spill_dir,
+                conversation_id: Some(&conversation_id),
+                turn_id: Some(&expected_turn_id),
+            },
+            file_resolver.as_deref(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let cleanup = staged_attachment_batch
+                    .take()
+                    .and_then(|batch| batch.rollback().err());
+                let suffix = cleanup
+                    .map(|cleanup| format!("; staged attachment cleanup failed: {cleanup}"))
+                    .unwrap_or_default();
+                return Err(IpcError::Validation(format!("{error}{suffix}")));
+            }
+        };
     let steer_message = match prepared.to_message() {
         Ok(message) => message,
         Err(error) => {
@@ -1464,7 +1683,7 @@ pub async fn steer_chat_message(
     };
     if let Err(error) = emit_conversation_input_lifecycle_after(
         &app,
-        state.app_state.storage.chat_events.as_ref(),
+        scoped_runtime.chat_events().as_ref(),
         &address,
         expected_queue_revision,
     ) {
@@ -1474,7 +1693,7 @@ pub async fn steer_chat_message(
     let observer_service = service.clone();
     let observer_attempt = attempt.clone();
     let observer_address = address.clone();
-    let observer_log = state.app_state.storage.chat_events.clone();
+    let observer_log = scoped_runtime.chat_events();
     let observer_app = app.clone();
     let observer_after_cursor = started.receipt.queue_revision;
     let observer_prepared = prepared.clone();
@@ -1483,7 +1702,7 @@ pub async fn steer_chat_message(
     let terminal_address = address.clone();
     let terminal_attempt = attempt.clone();
     let terminal_app = app.clone();
-    let terminal_log = state.app_state.storage.chat_events.clone();
+    let terminal_log = scoped_runtime.chat_events();
     let terminal_projector: echo_agent_app_core::api::foreground_turn::ForegroundTerminalProjector =
         Arc::new(move |outcome| {
             let service = terminal_service.clone();
@@ -1707,6 +1926,24 @@ pub async fn get_active_chat_turn(
     )
 }
 
+#[tauri::command]
+pub fn get_active_chat_preview(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    conversation_id: String,
+    root_turn_id: String,
+    active_turn_id: String,
+) -> Option<echo_agent_app_core::api::chat_preview::ChatPreviewSnapshot> {
+    state.app_state.session.foreground_turns.preview_snapshot(
+        &workspace_id,
+        &workspace_generation,
+        &conversation_id,
+        &root_turn_id,
+        &active_turn_id,
+    )
+}
+
 /// Replay the canonical ordered journal after the WebView's last applied cursor.
 #[tauri::command]
 pub async fn replay_chat_events(
@@ -1724,35 +1961,25 @@ pub async fn replay_chat_events(
                 "conversation_id or message_key is required for chat replay".to_string(),
             )
         })?;
-    let retained = state
-        .app_state
-        .storage
-        .chat_events
-        .replay(&workspace_id, conversation_id.as_deref(), &turn_id, 0)
-        .map_err(|error| IpcError::Internal(error.to_string()))?;
     let runtime = state
         .app_state
         .chat_runtime_for_scope(&workspace_id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
-    ToolExecutionProjector::new(
-        state.app_state.storage.tool_executions.clone(),
-        runtime.task_runtime(),
-    )
-    .rebuild_from_retained(&retained.events)
-    .map_err(|error| IpcError::Internal(error.to_string()))?;
-    let cursor = after_cursor.unwrap_or(0);
-    if cursor == 0 {
-        Ok(retained)
-    } else {
-        state
-            .app_state
-            .storage
-            .chat_events
-            .replay(&workspace_id, conversation_id.as_deref(), &turn_id, cursor)
-            .map_err(|error| IpcError::Internal(error.to_string()))
-    }
+    // Tool details are current SQL authority; replay is a read-only delivery
+    // history query and must never rebuild or overwrite them from old events.
+    runtime
+        .chat_events()
+        .replay(
+            &workspace_id,
+            conversation_id.as_deref(),
+            &turn_id,
+            after_cursor.unwrap_or(0),
+        )
+        .map_err(|error| IpcError::Internal(error.to_string()))
 }
+
+include!("chat_hitl_current.rs");
 
 // This is an ownership boundary for local recovery, not an agent permission:
 // GUI dispatch/edit must not consume channel input without its original route.
@@ -1771,7 +1998,7 @@ async fn validate_queue_address(
     state: &TauriState,
     workspace_id: &str,
     conversation_id: &str,
-) -> Result<(), IpcError> {
+) -> Result<echo_agent_app_core::api::state::ScopedChatRuntime, IpcError> {
     let runtime = state
         .app_state
         .chat_runtime_for_scope(workspace_id)
@@ -1790,7 +2017,7 @@ async fn validate_queue_address(
             "Conversation '{conversation_id}' not found in workspace '{workspace_id}'"
         )));
     }
-    Ok(())
+    Ok(runtime)
 }
 
 #[expect(
@@ -1808,9 +2035,9 @@ pub async fn queue_chat_input(
     attachments: Option<Vec<echo_agent_app_core::api::types::AttachmentData>>,
     domain_plugin: Option<String>,
 ) -> Result<ConversationInputReceipt, IpcError> {
-    validate_queue_address(&state, &workspace_id, &conversation_id).await?;
+    let scoped_runtime = validate_queue_address(&state, &workspace_id, &conversation_id).await?;
     let address = conversation_input_address(&workspace_id, &conversation_id);
-    let service = state.app_state.conversation_inputs();
+    let service = scoped_runtime.conversation_inputs();
     let before = service
         .list(&address)
         .await
@@ -1829,7 +2056,7 @@ pub async fn queue_chat_input(
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     if let Err(error) = emit_conversation_input_lifecycle_after(
         &app,
-        state.app_state.storage.chat_events.as_ref(),
+        scoped_runtime.chat_events().as_ref(),
         &address,
         before.queue_revision,
     ) {
@@ -1844,9 +2071,8 @@ pub async fn list_queued_chat_inputs(
     workspace_id: String,
     conversation_id: String,
 ) -> Result<echo_agent_app_core::api::conversation_input::ConversationInputFrontier, IpcError> {
-    validate_queue_address(&state, &workspace_id, &conversation_id).await?;
-    state
-        .app_state
+    let scoped_runtime = validate_queue_address(&state, &workspace_id, &conversation_id).await?;
+    scoped_runtime
         .conversation_inputs()
         .list(&conversation_input_address(&workspace_id, &conversation_id))
         .await
@@ -1859,13 +2085,13 @@ pub async fn remove_queued_chat_input(
     app: tauri::AppHandle,
     identity: ConversationInputIdentity,
 ) -> Result<ConversationInputReceipt, IpcError> {
-    validate_queue_address(
+    let scoped_runtime = validate_queue_address(
         &state,
         &identity.address.workspace_id,
         &identity.address.conversation_id,
     )
     .await?;
-    let service = state.app_state.conversation_inputs();
+    let service = scoped_runtime.conversation_inputs();
     let before = service
         .list(&identity.address)
         .await
@@ -1883,7 +2109,7 @@ pub async fn remove_queued_chat_input(
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     if let Err(error) = emit_conversation_input_lifecycle_after(
         &app,
-        state.app_state.storage.chat_events.as_ref(),
+        scoped_runtime.chat_events().as_ref(),
         &identity.address,
         before.queue_revision,
     ) {
@@ -1905,13 +2131,13 @@ pub async fn replace_queued_chat_input(
     attachments: Vec<echo_agent_app_core::api::types::AttachmentData>,
     domain_plugin: Option<String>,
 ) -> Result<ConversationInputReceipt, IpcError> {
-    validate_queue_address(
+    let scoped_runtime = validate_queue_address(
         &state,
         &identity.address.workspace_id,
         &identity.address.conversation_id,
     )
     .await?;
-    let service = state.app_state.conversation_inputs();
+    let service = scoped_runtime.conversation_inputs();
     let before = service
         .list(&identity.address)
         .await
@@ -1928,7 +2154,7 @@ pub async fn replace_queued_chat_input(
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     if let Err(error) = emit_conversation_input_lifecycle_after(
         &app,
-        state.app_state.storage.chat_events.as_ref(),
+        scoped_runtime.chat_events().as_ref(),
         &identity.address,
         before.queue_revision,
     ) {
@@ -1946,17 +2172,16 @@ pub async fn reorder_queued_chat_inputs(
     expected_queue_revision: u64,
     input_ids: Vec<String>,
 ) -> Result<u64, IpcError> {
-    validate_queue_address(&state, &workspace_id, &conversation_id).await?;
+    let scoped_runtime = validate_queue_address(&state, &workspace_id, &conversation_id).await?;
     let address = conversation_input_address(&workspace_id, &conversation_id);
-    let queue_revision = state
-        .app_state
+    let queue_revision = scoped_runtime
         .conversation_inputs()
         .reorder(&address, expected_queue_revision, input_ids)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     if let Err(error) = emit_conversation_input_lifecycle_after(
         &app,
-        state.app_state.storage.chat_events.as_ref(),
+        scoped_runtime.chat_events().as_ref(),
         &address,
         expected_queue_revision,
     ) {
@@ -2071,20 +2296,69 @@ pub async fn cancel_chat(
     }))
 }
 
-/// Respond to an approval request.
-fn validate_hitl_response_scope(
+async fn original_hitl_workspace_control(
+    state: &echo_agent_app_core::api::AppState,
+    workspace_id: &str,
+    scope: &HitlRequestScope,
+) -> Result<echo_agent_app_core::api::state::ScopedWorkspaceControl, IpcError> {
+    let generation = scope.host_generation.as_deref().ok_or_else(|| {
+        IpcError::Validation("original HITL workspace generation is required".into())
+    })?;
+    let control = state
+        .workspace_control_for_scope(workspace_id)
+        .await
+        .map_err(|error| IpcError::Validation(error.to_string()))?;
+    if control.runtime().workspace_io_receipt().host_generation() != generation {
+        return Err(IpcError::Validation(
+            "original HITL workspace host changed; reload before replying".into(),
+        ));
+    }
+    Ok(control)
+}
+
+async fn validate_hitl_response_scope(
     state: &TauriState,
     workspace_id: &str,
     conversation_id: &str,
     expected_root_turn_id: Option<&str>,
     expected_active_turn_id: Option<&str>,
-) -> Result<(), IpcError> {
+    identity: &HitlRequestIdentity,
+) -> Result<echo_agent_app_core::api::state::ScopedWorkspaceControl, IpcError> {
     let root_turn_id = expected_root_turn_id
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| IpcError::Validation("expected_root_turn_id is required".to_string()))?;
+        .ok_or_else(|| IpcError::Validation("expected_root_turn_id is required".into()))?;
     let active_turn_id = expected_active_turn_id
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| IpcError::Validation("expected_active_turn_id is required".to_string()))?;
+        .ok_or_else(|| IpcError::Validation("expected_active_turn_id is required".into()))?;
+    let original =
+        original_hitl_workspace_control(&state.app_state, workspace_id, &identity.scope).await?;
+    let execution = {
+        let pending = lock_std(&PENDING_RESPONSES, "pending GUI HITL responses");
+        let request = pending
+            .get(&identity.response_target)
+            .filter(|request| {
+                request.identity == *identity
+                    && !request.tx.is_closed()
+                    && tokio::time::Instant::now() < request.expires_at
+            })
+            .ok_or_else(|| IpcError::NotFound("original HITL responder is unavailable".into()))?;
+        request.execution.clone()
+    };
+    if let Some(execution) = execution {
+        let runtime = original.runtime().clone();
+        let identity = identity.clone();
+        let current =
+            tokio::task::spawn_blocking(move || execution.is_current(&runtime, &identity))
+                .await
+                .map_err(|error| IpcError::Internal(error.to_string()))?
+                .map_err(|error| IpcError::Internal(error.to_string()))?;
+        if current {
+            return Ok(original);
+        }
+        return Err(IpcError::Validation(
+            "HITL original Agent invocation or task claim has ended".into(),
+        ));
+    }
     let snapshots = state
         .app_state
         .session
@@ -2092,22 +2366,34 @@ fn validate_hitl_response_scope(
         .snapshots_for_conversation_scoped(workspace_id, conversation_id)
         .map_err(|error| IpcError::Internal(error.to_string()))?;
     if snapshots.iter().any(|snapshot| {
-        snapshot.root_turn_id == root_turn_id && snapshot.active_turn_id == active_turn_id
+        snapshot.root_turn_id == root_turn_id
+            && snapshot.active_turn_id == active_turn_id
+            && !snapshot.cancellation_requested
     }) {
-        Ok(())
+        Ok(original)
     } else {
         Err(IpcError::Validation(
-            "HITL response does not match an active workspace turn".to_string(),
+            "HITL response does not match an active original execution".into(),
         ))
     }
 }
 
 // Validate the complete pair before removal. A stale reply never cancels
 // or settles another foreground owner as a side effect of validation.
+#[cfg(test)]
 fn take_pending_hitl(
     identity: &HitlRequestIdentity,
     expected_kind: HitlRequestKind,
     response: &PendingResponse,
+) -> Result<PendingRequest, IpcError> {
+    take_pending_hitl_for_runtime(identity, expected_kind, response, None)
+}
+
+fn take_pending_hitl_for_runtime(
+    identity: &HitlRequestIdentity,
+    expected_kind: HitlRequestKind,
+    response: &PendingResponse,
+    runtime: Option<&echo_agent_app_core::api::state::ScopedChatRuntime>,
 ) -> Result<PendingRequest, IpcError> {
     if identity.response_target.trim().is_empty()
         || identity.request_id.trim().is_empty()
@@ -2125,6 +2411,35 @@ fn take_pending_hitl(
         return Err(IpcError::Validation(
             "HITL response does not match its original owner and kind".to_string(),
         ));
+    }
+    if request.tx.is_closed() || tokio::time::Instant::now() >= request.expires_at {
+        return Err(IpcError::NotFound("HITL response target is expired".into()));
+    }
+    if let Some((journal, receipt)) = request.authority.as_ref() {
+        if !journal
+            .hitl_request_is_pending(receipt)
+            .map_err(|error| IpcError::Internal(error.to_string()))?
+        {
+            return Err(IpcError::Validation(
+                "The original HITL request is no longer pending".into(),
+            ));
+        }
+        if tokio::time::Instant::now() >= request.expires_at {
+            return Err(IpcError::NotFound("HITL response target is expired".into()));
+        }
+    }
+    if let Some(execution) = request.execution.as_ref() {
+        let runtime = runtime.ok_or_else(|| {
+            IpcError::Validation("original HITL execution runtime is required".into())
+        })?;
+        if !execution
+            .is_current(runtime, identity)
+            .map_err(|error| IpcError::Internal(error.to_string()))?
+        {
+            return Err(IpcError::Validation(
+                "original HITL execution ended before response submission".into(),
+            ));
+        }
     }
     let valid = match (expected_kind, response) {
         (HitlRequestKind::Approval, PendingResponse::Approval { scope, .. }) => {
@@ -2196,19 +2511,26 @@ pub async fn send_approval_response(
         expected_root_turn_id.as_deref(),
         expected_active_turn_id.as_deref(),
     )?;
-    validate_hitl_response_scope(
+    let _original = validate_hitl_response_scope(
         &state,
         &workspace_id,
         &conversation_id,
         expected_root_turn_id.as_deref(),
         expected_active_turn_id.as_deref(),
-    )?;
+        &identity,
+    )
+    .await?;
     let response = PendingResponse::Approval {
         approved,
         reason,
         scope,
     };
-    let request = take_pending_hitl(&identity, HitlRequestKind::Approval, &response)?;
+    let request = take_pending_hitl_for_runtime(
+        &identity,
+        HitlRequestKind::Approval,
+        &response,
+        Some(_original.runtime()),
+    )?;
     request
         .tx
         .send(response)
@@ -2245,15 +2567,22 @@ pub async fn send_input_response(
         expected_root_turn_id.as_deref(),
         expected_active_turn_id.as_deref(),
     )?;
-    validate_hitl_response_scope(
+    let _original = validate_hitl_response_scope(
         &state,
         &workspace_id,
         &conversation_id,
         expected_root_turn_id.as_deref(),
         expected_active_turn_id.as_deref(),
-    )?;
+        &identity,
+    )
+    .await?;
     let response = PendingResponse::Input { text };
-    let request = take_pending_hitl(&identity, HitlRequestKind::Input, &response)?;
+    let request = take_pending_hitl_for_runtime(
+        &identity,
+        HitlRequestKind::Input,
+        &response,
+        Some(_original.runtime()),
+    )?;
     request
         .tx
         .send(response)
@@ -2291,18 +2620,25 @@ pub async fn send_selection_response(
         expected_root_turn_id.as_deref(),
         expected_active_turn_id.as_deref(),
     )?;
-    validate_hitl_response_scope(
+    let _original = validate_hitl_response_scope(
         &state,
         &workspace_id,
         &conversation_id,
         expected_root_turn_id.as_deref(),
         expected_active_turn_id.as_deref(),
-    )?;
+        &identity,
+    )
+    .await?;
     let response = PendingResponse::Selection {
         selection,
         instructions,
     };
-    let request = take_pending_hitl(&identity, HitlRequestKind::Selection, &response)?;
+    let request = take_pending_hitl_for_runtime(
+        &identity,
+        HitlRequestKind::Selection,
+        &response,
+        Some(_original.runtime()),
+    )?;
     request
         .tx
         .send(response)
@@ -2313,28 +2649,14 @@ pub async fn send_selection_response(
 
 /// Commits app-owned TaskRuntime events to the canonical chat journal before
 /// publishing them, then derives the same tool detail used by every surface.
+#[cfg(test)]
 pub(crate) struct TauriExecutionProjector {
     app: Option<tauri::AppHandle>,
     projector: Arc<JournaledExecutionProjector>,
 }
 
+#[cfg(test)]
 impl TauriExecutionProjector {
-    pub(crate) fn new(
-        app: tauri::AppHandle,
-        tool_executions: Arc<ToolExecutionRepository>,
-        chat_events: Arc<ChatEventLog>,
-        task_runtime_store: Arc<echo_agent_app_core::api::tasks::task_runtime::TaskRuntimeStore>,
-    ) -> Self {
-        Self {
-            app: Some(app),
-            projector: Arc::new(JournaledExecutionProjector::new(
-                chat_events,
-                tool_executions,
-                task_runtime_store,
-            )),
-        }
-    }
-
     pub(crate) fn emit(&self, event: ExecEvent) {
         match self.projector.project(event) {
             Ok(projected) => {
@@ -2388,11 +2710,13 @@ impl TauriExecutionProjector {
 /// are secondary projections derived and committed by app-core first.
 ///
 /// This is the GUI equivalent of the TUI/channel `ChatSink`: the whole chat
-/// turn (normal reply + any complex runs the agent autonomously spins up via
-/// `create_complex_task`) flows through one unified `drive_chat`.
+/// turn (direct work or ordinary delegation) flows through one shared driver.
 struct TauriChatSink {
     emit_envelope: Arc<dyn Fn(&ChatEventEnvelope) -> bool + Send + Sync>,
     emit_tool_projection: Arc<dyn Fn(&ToolExecutionProjectionUpdate) -> bool + Send + Sync>,
+    preview: Option<Arc<echo_agent_app_core::api::chat_preview::ChatPreviewHub>>,
+    // Only the live surface owns this handle; producer callbacks retain a Weak.
+    _preview_app_owner: Option<Arc<tauri::AppHandle>>,
 }
 
 pub(crate) fn tauri_chat_sink(
@@ -2402,19 +2726,9 @@ pub(crate) fn tauri_chat_sink(
     conversation_id: Option<String>,
     tool_executions: Arc<echo_agent_app_core::api::tool_execution::ToolExecutionRepository>,
     chat_events: Arc<ChatEventLog>,
+    preview_scope: Option<echo_agent_app_core::api::chat_preview::ChatPreviewScope>,
 ) -> Arc<dyn ChatSink> {
-    let envelope_app = app.clone();
-    let projection_app = app.clone();
-    let renderer = Arc::new(TauriChatSink {
-        emit_envelope: Arc::new(move |envelope| emit_chat_envelope(&envelope_app, envelope)),
-        emit_tool_projection: Arc::new(move |update| {
-            let event_name = match update.kind {
-                ToolExecutionProjectionKind::Started => "started",
-                ToolExecutionProjectionKind::Finished => "finished",
-            };
-            emit_tool_execution_summary(&projection_app, event_name, &update.agent, &update.summary)
-        }),
-    });
+    let renderer = tauri_chat_renderer(app, preview_scope);
     bind_surface_chat_sink(
         ChatSurface::Gui,
         renderer,
@@ -2426,7 +2740,81 @@ pub(crate) fn tauri_chat_sink(
     )
 }
 
+pub(crate) fn tauri_scoped_chat_sink(
+    app: tauri::AppHandle,
+    runtime: &echo_agent_app_core::api::state::ScopedChatRuntime,
+    message_key: String,
+    conversation_id: Option<String>,
+    preview_scope: Option<echo_agent_app_core::api::chat_preview::ChatPreviewScope>,
+    lease: &echo_agent_app_core::api::foreground_turn::ForegroundTurnLease,
+) -> Result<
+    Arc<dyn ChatSink>,
+    echo_agent_app_core::api::tool_execution_projection::ToolExecutionProjectionError,
+> {
+    let renderer = tauri_chat_renderer(app, preview_scope);
+    let sink = bind_scoped_gui_renderer(renderer.clone(), runtime, message_key, conversation_id)?;
+    renderer.bind_preview(lease);
+    Ok(sink)
+}
+
+fn bind_scoped_gui_renderer(
+    renderer: Arc<TauriChatSink>,
+    runtime: &echo_agent_app_core::api::state::ScopedChatRuntime,
+    message_key: String,
+    conversation_id: Option<String>,
+) -> Result<
+    Arc<dyn ChatSink>,
+    echo_agent_app_core::api::tool_execution_projection::ToolExecutionProjectionError,
+> {
+    echo_agent_app_core::api::chat_event_log::bind_scoped_surface_chat_sink(
+        ChatSurface::Gui,
+        renderer,
+        runtime,
+        conversation_id,
+        message_key,
+    )
+}
+
+fn tauri_chat_renderer(
+    app: tauri::AppHandle,
+    preview_scope: Option<echo_agent_app_core::api::chat_preview::ChatPreviewScope>,
+) -> Arc<TauriChatSink> {
+    let envelope_app = app.clone();
+    let projection_app = app.clone();
+    let preview_app_owner = preview_scope.as_ref().map(|_| Arc::new(app.clone()));
+    let preview = preview_scope
+        .zip(preview_app_owner.as_ref())
+        .map(|(scope, owner)| {
+            let app = Arc::downgrade(owner);
+            Arc::new(echo_agent_app_core::api::chat_preview::ChatPreviewHub::new(
+                scope,
+                Arc::new(move |envelope| {
+                    app.upgrade()
+                        .is_some_and(|app| app.emit("chat://preview", envelope).is_ok())
+                }),
+            ))
+        });
+    Arc::new(TauriChatSink {
+        emit_envelope: Arc::new(move |envelope| emit_chat_envelope(&envelope_app, envelope)),
+        emit_tool_projection: Arc::new(move |update| {
+            let event_name = match update.kind {
+                ToolExecutionProjectionKind::Started => "started",
+                ToolExecutionProjectionKind::Finished => "finished",
+            };
+            emit_tool_execution_summary(&projection_app, event_name, &update.agent, &update.summary)
+        }),
+        preview,
+        _preview_app_owner: preview_app_owner,
+    })
+}
+
 impl TauriChatSink {
+    fn bind_preview(&self, lease: &echo_agent_app_core::api::foreground_turn::ForegroundTurnLease) {
+        if let Some(preview) = &self.preview {
+            lease.bind_preview(preview.clone());
+        }
+    }
+
     #[cfg(test)]
     fn without_app(emit_envelope: Arc<dyn Fn(&ChatEventEnvelope) -> bool + Send + Sync>) -> Self {
         Self::without_app_with_projection(emit_envelope, Arc::new(|_| true))
@@ -2440,6 +2828,8 @@ impl TauriChatSink {
         Self {
             emit_envelope,
             emit_tool_projection,
+            preview: None,
+            _preview_app_owner: None,
         }
     }
 }
@@ -2452,12 +2842,22 @@ fn lock_std<'a, T>(mutex: &'a StdMutex<T>, label: &str) -> StdMutexGuard<'a, T> 
 }
 
 impl echo_agent_app_core::api::chat_driver::ChatSink for TauriChatSink {
+    fn preview_sink(
+        &self,
+        identity: &echo_agent::agent::EventIdentity,
+    ) -> Option<echo_agent::agent::AssistantPreviewSink> {
+        self.preview.as_ref()?.preview_sink(identity)
+    }
+
     fn on_event(&self, _event: ChatDriverEvent) -> bool {
         tracing::error!("TauriChatSink received an event before the ordered chat journal boundary");
         false
     }
 
     fn on_journaled_event(&self, envelope: ChatEventEnvelope) -> bool {
+        if let Some(preview) = self.preview.as_ref() {
+            preview.observe_canonical(&envelope);
+        }
         (self.emit_envelope)(&envelope)
     }
 
@@ -2465,6 +2865,10 @@ impl echo_agent_app_core::api::chat_driver::ChatSink for TauriChatSink {
         (self.emit_tool_projection)(update)
     }
 }
+
+#[cfg(test)]
+#[path = "chat_preview_tests.rs"]
+mod preview_integration_tests;
 
 #[cfg(test)]
 mod chat_sink_contract_tests {
@@ -2956,16 +3360,33 @@ mod chat_sink_contract_tests {
             "message-1",
             None,
         )?;
+        let original_invocation = invocation();
+        let owner = echo_agent_app_core::api::tool_execution::ToolExecutionOwner::Chat {
+            message_id: "message-1".into(),
+        };
+        // The execution producer saves the original fact before the UI observes it.
+        repository.project_start(
+            "workspace-1",
+            owner.clone(),
+            Some("conversation-1"),
+            identity.run_id.as_ref().map(|run_id| run_id.as_str()),
+            "call-1",
+            &original_invocation,
+        )?;
         let call = EventEnvelope::new(
             &identity,
             1,
             None,
             AgentEvent::ToolCall {
                 call_id: "call-1".to_string(),
-                invocation: invocation(),
+                invocation: original_invocation,
             },
         )?;
         assert!(sink.on_event(ChatDriverEvent::Agent(Box::new(call))));
+        let original_result = ToolResult::success("complete output")
+            .with_meta("duration_ms", "10")
+            .with_truncated(true);
+        repository.project_finish("workspace-1", &owner, "call-1", &original_result)?;
         let result = EventEnvelope::new(
             &identity,
             2,
@@ -2973,14 +3394,12 @@ mod chat_sink_contract_tests {
             AgentEvent::ToolResult {
                 call_id: "call-1".to_string(),
                 name: "sandbox_shell".to_string(),
-                result: ToolResult::success("complete output")
-                    .with_meta("duration_ms", "10")
-                    .with_truncated(true),
+                result: original_result,
             },
         )?;
-        assert!(!sink.on_event(ChatDriverEvent::Agent(Box::new(result))));
+        assert!(sink.on_event(ChatDriverEvent::Agent(Box::new(result))));
         assert_eq!(projection_count.load(Ordering::SeqCst), 2);
-        assert_eq!(envelope_count.load(Ordering::SeqCst), 1);
+        assert_eq!(envelope_count.load(Ordering::SeqCst), 2);
 
         let detail_ref = repository
             .summaries_for_conversation("workspace-1", "conversation-1")
@@ -3012,8 +3431,8 @@ mod chat_sink_contract_tests {
     }
 
     #[test]
-    fn retained_replay_rebuilds_tool_detail_idempotently() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn retained_replay_observes_saved_detail_without_reconstructing_missing_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
         let temp = TestDir::new()?;
         let log = ChatEventLog::open(temp.path().join("chat"), ChatEventRetention::default())?;
         let identity = EventIdentity::for_chat(
@@ -3051,9 +3470,53 @@ mod chat_sink_contract_tests {
 
         let repository = Arc::new(ToolExecutionRepository::open(temp.path().join("tools"))?);
         let replay = log.replay("workspace-1", Some("conversation-replay"), "root-replay", 0)?;
+        let owner = echo_agent_app_core::api::tool_execution::ToolExecutionOwner::Chat {
+            message_id: "root-replay".into(),
+        };
+        // Original execution facts are seeded for this observer unit. Retained
+        // UI events do not reconstruct missing business rows or execute work.
+        let saved = repository.project_start(
+            "workspace-1",
+            owner.clone(),
+            Some("conversation-replay"),
+            None,
+            "call-replay",
+            &invocation(),
+        )?;
+        repository.project_finish(
+            "workspace-1",
+            &owner,
+            "call-replay",
+            &ToolResult::success("replayed output")
+                .with_meta("artifact_path", "/tmp/replayed-output.txt"),
+        )?;
+        let canonical_before = serde_json::to_vec(&serde_json::to_value(
+            repository.detail_manifest("workspace-1", &saved.summary.detail_ref)?,
+        )?)?;
         let projector = ToolExecutionProjector::new(repository.clone(), None);
-        projector.rebuild_from_retained(&replay.events)?;
-        projector.rebuild_from_retained(&replay.events)?;
+        for _ in 0..2 {
+            projector.rebuild_from_retained(&replay.events)?;
+            assert_eq!(
+                serde_json::to_vec(&serde_json::to_value(
+                    repository.detail_manifest("workspace-1", &saved.summary.detail_ref)?
+                )?)?,
+                canonical_before,
+                "retained notification replay must preserve the entire canonical value"
+            );
+        }
+        let missing = Arc::new(ToolExecutionRepository::open(
+            temp.path().join("missing-tools"),
+        )?);
+        let missing_projector = ToolExecutionProjector::new(missing.clone(), None);
+        for _ in 0..2 {
+            missing_projector.rebuild_from_retained(&replay.events)?;
+            assert!(
+                missing
+                    .summaries_for_conversation("workspace-1", "conversation-replay")
+                    .is_empty(),
+                "retained events cannot rebuild a missing tool repository"
+            );
+        }
 
         let summaries = repository.summaries_for_conversation("workspace-1", "conversation-replay");
         assert_eq!(summaries.len(), 1);
@@ -3072,7 +3535,6 @@ mod chat_sink_contract_tests {
         );
         Ok(())
     }
-
     #[tokio::test]
     async fn unavailable_paired_gui_does_not_fail_the_original_channel_turn() -> anyhow::Result<()>
     {
@@ -3117,7 +3579,7 @@ mod chat_sink_contract_tests {
                 TauriHumanLoopHandler::new(sink, root.clone(), scope.clone())
                     .with_scope_resolver(resolver.clone()),
             );
-            let factory: ChannelGuiHitlFactory = Arc::new(move |_, _| Ok(gui.clone()));
+            let factory: ChannelGuiHitlFactory = Arc::new(move |_, _, _| Ok(gui.clone()));
             let im =
                 Arc::new(ChannelHumanLoopProvider::new().with_scope_resolver(resolver.clone()));
             let mut prompts = im.subscribe_prompts();
@@ -3195,6 +3657,134 @@ mod chat_sink_contract_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn child_hitl_real_sql_observer_and_original_sender_complete_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (request, response) in [
+            (
+                HumanLoopRequest::approval("read", serde_json::json!({})),
+                PendingResponse::Approval {
+                    approved: true,
+                    reason: None,
+                    scope: None,
+                },
+            ),
+            (
+                HumanLoopRequest::input("子调用需要确认🙂"),
+                PendingResponse::Input {
+                    text: "原回答🙂".into(),
+                },
+            ),
+            (
+                HumanLoopRequest::selection("task", "choose", vec!["Continue".into()]),
+                PendingResponse::Selection {
+                    selection: "Continue".into(),
+                    instructions: None,
+                },
+            ),
+        ] {
+            let temp = TestDir::new()?;
+            let log = Arc::new(ChatEventLog::open(
+                temp.path().join("chat"),
+                ChatEventRetention::default(),
+            )?);
+            let tools = Arc::new(ToolExecutionRepository::open(temp.path().join("tools"))?);
+            let root = format!("child-execution-{}", Uuid::new_v4());
+            let scope = HitlRequestScope {
+                workspace_id: Some("child-workspace".into()),
+                host_generation: Some("original-host".into()),
+                conversation_id: Some("child-conversation".into()),
+                root_turn_id: Some(root.clone()),
+                turn_id: Some(root.clone()),
+                run_id: Some("original-parent-run".into()),
+                task_id: request.task_id.clone(),
+                ..Default::default()
+            };
+            let delivered = Arc::new(StdMutex::new(Vec::<ChatEventEnvelope>::new()));
+            let capture = delivered.clone();
+            let renderer: Arc<dyn ChatSink> =
+                Arc::new(TauriChatSink::without_app(Arc::new(move |event| {
+                    lock_std(&capture, "child observer").push(event.clone());
+                    true
+                })));
+            let sink = bind_surface_chat_sink(
+                ChatSurface::Gui,
+                renderer,
+                log.clone(),
+                tools,
+                "child-workspace",
+                Some("child-conversation".into()),
+                &root,
+            );
+            let handler = Arc::new(
+                TauriHumanLoopHandler::new(sink, root.clone(), scope.clone())
+                    .with_journal(log.clone()),
+            );
+            let waiting = tokio::spawn(async move { handler.request(request).await });
+            let identity = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let identity = {
+                        let pending = lock_std(&PENDING_RESPONSES, "child pending request");
+                        pending
+                            .values()
+                            .find(|pending| pending.identity.scope == scope)
+                            .map(|pending| pending.identity.clone())
+                    };
+                    if let Some(identity) = identity {
+                        break identity;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            let mut foreign = identity.clone();
+            foreign.scope.conversation_id = Some("parent-conversation".into());
+            assert!(take_pending_hitl(&foreign, identity.kind, &response).is_err());
+            let admitted = take_pending_hitl(&identity, identity.kind, &response)?;
+            admitted
+                .tx
+                .send(response)
+                .map_err(|_| "original child sender ended")?;
+            let answer =
+                tokio::time::timeout(std::time::Duration::from_secs(2), waiting).await???;
+            assert!(matches!(
+                answer,
+                HumanLoopResponse::Approved
+                    | HumanLoopResponse::Text(_)
+                    | HumanLoopResponse::Selection { .. }
+            ));
+            let seen = lock_std(&delivered, "child observer");
+            assert!(
+                seen.iter()
+                    .all(|envelope| envelope.conversation_id.as_deref()
+                        == Some("child-conversation"))
+            );
+            let replay = log.replay("child-workspace", Some("child-conversation"), &root, 0)?;
+            let requests = replay
+                .events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        &event.payload,
+                        ChatDriverEvent::ApprovalRequest { .. }
+                            | ChatDriverEvent::InputRequest { .. }
+                            | ChatDriverEvent::SelectionRequest { .. }
+                    )
+                })
+                .count();
+            assert_eq!(
+                requests, 1,
+                "child request must have one original SQL writer"
+            );
+            assert!(
+                log.replay("child-workspace", Some("parent-conversation"), &root, 0)?
+                    .events
+                    .is_empty()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn failed_durable_hitl_delivery_is_rejected_before_waiting()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3261,6 +3851,84 @@ mod hitl_pending_tests {
                 .push(event);
             true
         }
+    }
+
+    #[tokio::test]
+    async fn gui_reply_uses_the_original_sql_pending_receipt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let journal = Arc::new(ChatEventLog::open(
+            directory.path(),
+            echo_agent_app_core::api::chat_event_log::ChatEventRetention::default(),
+        )?);
+        for interrupt in [false, true] {
+            let scope = HitlRequestScope {
+                workspace_id: Some("gui-current".into()),
+                conversation_id: Some("original-conversation".into()),
+                root_turn_id: Some("original-root".into()),
+                turn_id: Some("original-root".into()),
+                ..Default::default()
+            };
+            let paired = pair_request(HumanLoopRequest::input("原确认内容🙂"), scope)?;
+            let admission = journal.admit_hitl_request(&paired.identity, &paired.request)?;
+            let (tx, mut response) = oneshot::channel();
+            let _reservation = PendingResponseReservation::insert(
+                PENDING_RESPONSES.clone(),
+                paired.identity.response_target.clone(),
+                PendingRequest {
+                    expires_at: paired.deadline,
+                    message_key: "original-root".into(),
+                    identity: paired.identity.clone(),
+                    selection_options: None,
+                    authority: Some((journal.clone(), admission.receipt.clone())),
+                    execution: None,
+                    tx,
+                },
+                None,
+            );
+            if interrupt {
+                let current = journal
+                    .current_hitl_request(&paired.identity)?
+                    .ok_or("current HITL request missing")?;
+                assert!(journal.mark_hitl_request_unknown(&admission.receipt, current.revision)?);
+                let denied = take_pending_hitl(
+                    &paired.identity,
+                    HitlRequestKind::Input,
+                    &PendingResponse::Input {
+                        text: "late answer".into(),
+                    },
+                );
+                assert!(denied.is_err());
+                assert!(matches!(
+                    response.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+                assert!(
+                    lock_std(&PENDING_RESPONSES, "pending GUI HITL responses")
+                        .contains_key(&paired.identity.response_target)
+                );
+            } else {
+                let pending = take_pending_hitl(
+                    &paired.identity,
+                    HitlRequestKind::Input,
+                    &PendingResponse::Input {
+                        text: "原回答🙂".into(),
+                    },
+                )?;
+                assert!(
+                    pending
+                        .tx
+                        .send(PendingResponse::Input {
+                            text: "原回答🙂".into()
+                        })
+                        .is_ok()
+                );
+                assert!(
+                    matches!(response.await?, PendingResponse::Input { text } if text == "原回答🙂")
+                );
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -3354,7 +4022,14 @@ mod hitl_pending_tests {
                     )
             ));
             assert!(sink.0.lock().unwrap_or_else(|error| error.into_inner()).iter().any(|event|
-                matches!(event, ChatDriverEvent::HitlRequestReleased { identity: released } if released == &identity)));
+                matches!(event, ChatDriverEvent::HitlRequestReleased { identity: released, .. } if released == &identity)));
+            let expected_outcome = if kind == HitlRequestKind::Approval {
+                HitlRequestOutcome::Approved
+            } else {
+                HitlRequestOutcome::Answered
+            };
+            assert!(sink.0.lock().unwrap_or_else(|error| error.into_inner()).iter().any(|event|
+                matches!(event, ChatDriverEvent::HitlRequestReleased { identity: released, outcome: Some(outcome) } if released == &identity && *outcome == expected_outcome)));
         }
         Ok(())
     }
@@ -3407,9 +4082,12 @@ mod hitl_pending_tests {
                 PENDING_RESPONSES.clone(),
                 identity.response_target.clone(),
                 PendingRequest {
+                    expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(300),
                     message_key: identity.request_id.clone(),
                     identity: identity.clone(),
                     selection_options: options,
+                    authority: None,
+                    execution: None,
                     tx,
                 },
                 None,
@@ -3460,9 +4138,12 @@ mod hitl_pending_tests {
             PENDING_RESPONSES.clone(),
             current.response_target.clone(),
             PendingRequest {
+                expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(300),
                 message_key: id,
                 identity: current.clone(),
                 selection_options: None,
+                authority: None,
+                execution: None,
                 tx,
             },
             None,
@@ -3521,6 +4202,45 @@ mod hitl_pending_tests {
         );
         Ok(())
     }
+    #[tokio::test]
+    async fn gui_reply_rejects_original_expired_deadline_before_timer_cleanup() -> anyhow::Result<()>
+    {
+        let mut identity = test_identity(&Uuid::new_v4().to_string());
+        identity.kind = HitlRequestKind::Approval;
+        let (tx, mut receiver) = oneshot::channel();
+        let _reservation = PendingResponseReservation::insert(
+            PENDING_RESPONSES.clone(),
+            identity.response_target.clone(),
+            PendingRequest {
+                expires_at: tokio::time::Instant::now(),
+                message_key: identity.request_id.clone(),
+                identity: identity.clone(),
+                selection_options: None,
+                authority: None,
+                execution: None,
+                tx,
+            },
+            None,
+        );
+        assert!(matches!(
+            take_pending_hitl(
+                &identity,
+                HitlRequestKind::Approval,
+                &PendingResponse::Approval {
+                    approved: true,
+                    reason: None,
+                    scope: None
+                }
+            ),
+            Err(IpcError::NotFound(_))
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        Ok(())
+    }
+
     fn test_identity(id: &str) -> HitlRequestIdentity {
         HitlRequestIdentity {
             request_id: id.to_string(),
@@ -3543,9 +4263,12 @@ mod hitl_pending_tests {
             pending.clone(),
             "request-1".to_string(),
             PendingRequest {
+                expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(300),
                 message_key: "root-message".to_string(),
                 identity: test_identity("request-1"),
                 selection_options: None,
+                authority: None,
+                execution: None,
                 tx: sender,
             },
             None,
@@ -3575,9 +4298,12 @@ mod hitl_pending_tests {
         lock_std(&PENDING_RESPONSES, "test pending GUI HITL responses").insert(
             request_id.clone(),
             PendingRequest {
+                expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(300),
                 message_key: message_key.clone(),
                 identity: test_identity(&request_id),
                 selection_options: None,
+                authority: None,
+                execution: None,
                 tx: sender,
             },
         );
@@ -3636,88 +4362,95 @@ mod execution_projector_tests {
     }
 
     #[test]
-    fn task_runtime_tools_preserve_canonical_result_and_unknown_orphan_status()
+    fn task_runtime_tool_observer_preserves_saved_results_and_leaves_unsettled_calls_running()
     -> Result<(), Box<dyn std::error::Error>> {
+        use echo_agent::agent::ToolInvocation;
+        use echo_agent::tools::ToolResult;
+        use echo_agent_app_core::api::tool_execution::{
+            ToolExecutionDetailChannel, ToolExecutionOwner,
+        };
+
         let temp = TestDir::new()?;
-        let repository = Arc::new(ToolExecutionRepository::open(temp.path().join("tools"))?);
-        let chat_events = Arc::new(ChatEventLog::open(
-            temp.path().join("chat-events"),
-            echo_agent_app_core::api::chat_event_log::ChatEventRetention::default(),
+        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+            temp.path().join("state.sqlite"),
+            "tool-projector-fixture",
+            "workspace-1",
+        )?;
+        let runtime = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+            database.clone(),
+            "workspace-1",
         )?);
-        let runtime = Arc::new(TaskRuntimeStore::new_in_memory()?);
+        let repository = Arc::new(ToolExecutionRepository::from_database(database.clone())?);
+        let chat_events = Arc::new(ChatEventLog::from_database(database)?);
         runtime.create_run(
             "run-1",
             "workspace-1",
             "conversation-1",
             "message-1",
-            DomainProfile::AiCoding,
+            DomainProfile::General,
             "analyze project",
-            "formal_plan",
+            "",
             AttendedMode::Attended,
         )?;
-        let projector = TauriExecutionProjector::without_app(
-            chat_events.clone(),
-            repository.clone(),
-            runtime.clone(),
-        );
-        let execution_id = "run-1:task-1:1:1";
+        let projector =
+            TauriExecutionProjector::without_app(chat_events.clone(), repository.clone(), runtime);
+        let execution_id = "invocation-1";
+        let owner = ToolExecutionOwner::Subagent {
+            subagent_run_id: execution_id.into(),
+        };
+        let invocation = ToolInvocation {
+            requested_name: "read_file".into(),
+            requested_args: serde_json::json!({"path":"src/main.rs"}),
+            name: "read_file".into(),
+            args: serde_json::json!({"path":"src/main.rs"}),
+            rewrites: Vec::new(),
+        };
+        let mut canonical = ToolResult::success("main output")
+            .with_meta("source", "canonical-result")
+            .with_data(serde_json::json!({"opaque":"original🙂", "integer":u64::MAX}));
+        canonical.mime_type = Some("text/plain".into());
+        // This is an observer unit: prepare facts through the original Repo
+        // API. It does not prove production execution or physical EOF.
+        let started = repository.project_start(
+            "workspace-1",
+            owner.clone(),
+            Some("conversation-1"),
+            Some("run-1"),
+            "call-1",
+            &invocation,
+        )?;
+        repository.project_stream(
+            "workspace-1",
+            &owner,
+            "call-1",
+            ToolExecutionDetailChannel::Stdout,
+            "main output",
+        )?;
+        repository.project_finish("workspace-1", &owner, "call-1", &canonical)?;
+        let before = serde_json::to_value(
+            repository.detail_manifest("workspace-1", &started.summary.detail_ref)?,
+        )?;
 
         projector.emit(
-            ExecEvent::subagent(
+            ExecEvent::invocation(
                 "workspace-1",
                 "conversation-1",
                 "run-1",
-                "task-1",
                 execution_id,
                 RuntimeEventKind::ToolStarted,
-                serde_json::json!({
-                    "call_id": "call-1",
-                    "invocation": {
-                        "requested_name": "read_file",
-                        "requested_args": {"path": "src/main.rs"},
-                        "name": "read_file",
-                        "args": {"path": "src/main.rs"},
-                        "rewrites": [],
-                    },
-                }),
+                serde_json::json!({"call_id":"call-1", "invocation":invocation}),
             )
             .with_agent("explorer"),
         );
-        projector.emit(ExecEvent::subagent(
+        projector.emit(ExecEvent::invocation("workspace-1", "conversation-1", "run-1", execution_id,
+            RuntimeEventKind::ToolOutput, serde_json::json!({"call_id":"call-1", "name":"read_file", "channel":"stdout", "chunk":"main output"})));
+        projector.emit(ExecEvent::invocation(
             "workspace-1",
             "conversation-1",
             "run-1",
-            "task-1",
-            execution_id,
-            RuntimeEventKind::ToolOutput,
-            serde_json::json!({
-                "call_id": "call-1",
-                "name": "read_file",
-                "channel": "stdout",
-                "chunk": "main output",
-            }),
-        ));
-        projector.emit(ExecEvent::subagent(
-            "workspace-1",
-            "conversation-1",
-            "run-1",
-            "task-1",
             execution_id,
             RuntimeEventKind::ToolCompleted,
-            serde_json::json!({
-                "call_id": "call-1",
-                "name": "read_file",
-                "result": {
-                    "kind": {"kind_type": "text"},
-                    "success": true,
-                    "output": "main output",
-                    "error": null,
-                    "data": null,
-                    "truncated": false,
-                    "mime_type": "text/plain",
-                    "metadata": {"source": "canonical-result"},
-                },
-            }),
+            serde_json::json!({"call_id":"call-1", "name":"read_file", "result":canonical}),
         ));
 
         let summaries = repository.summaries_for_conversation("workspace-1", "conversation-1");
@@ -3729,53 +4462,75 @@ mod execution_projector_tests {
         assert_eq!(completed.run_id.as_deref(), Some("run-1"));
         let detail = repository.detail_manifest("workspace-1", &completed.detail_ref)?;
         assert_eq!(
-            detail
-                .result
-                .as_ref()
-                .and_then(|result| result.metadata.get("source"))
-                .map(String::as_str),
+            serde_json::to_value(&detail)?,
+            before,
+            "notifications must not change canonical facts"
+        );
+        let result = detail.result.as_ref().ok_or("saved result missing")?;
+        assert_eq!(
+            result.metadata.get("source").map(String::as_str),
             Some("canonical-result")
         );
+        assert_eq!(result.mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(
+            result.data,
+            Some(serde_json::json!({"opaque":"original🙂", "integer":u64::MAX}))
+        );
         let output = repository.read_output("workspace-1", &completed.detail_ref, None, 1024)?;
+        assert_eq!(
+            output.chunks.len(),
+            1,
+            "output notification cannot append a second stream chunk"
+        );
         assert_eq!(
             output.chunks.first().map(|chunk| chunk.text.as_str()),
             Some("main output")
         );
+        assert_eq!(
+            output.chunks.first().map(|chunk| &chunk.channel),
+            Some(&ToolExecutionDetailChannel::Stdout)
+        );
+        assert!(output.complete);
 
-        projector.emit(ExecEvent::subagent(
+        let pending = ToolInvocation {
+            requested_name: "shell".into(),
+            requested_args: serde_json::json!({"command":"sleep 1"}),
+            name: "shell".into(),
+            args: serde_json::json!({"command":"sleep 1"}),
+            rewrites: Vec::new(),
+        };
+        let unsettled = repository.project_start(
+            "workspace-1",
+            owner.clone(),
+            Some("conversation-1"),
+            Some("run-1"),
+            "call-2",
+            &pending,
+        )?;
+        projector.emit(ExecEvent::invocation(
             "workspace-1",
             "conversation-1",
             "run-1",
-            "task-1",
             execution_id,
             RuntimeEventKind::ToolStarted,
-            serde_json::json!({
-                "call_id": "call-2",
-                "invocation": {
-                    "requested_name": "shell",
-                    "requested_args": {"command": "sleep 1"},
-                    "name": "shell",
-                    "args": {"command": "sleep 1"},
-                    "rewrites": [],
-                },
-            }),
+            serde_json::json!({"call_id":"call-2", "invocation":pending}),
         ));
-        projector.emit(ExecEvent::subagent(
+        projector.emit(ExecEvent::invocation(
             "workspace-1",
             "conversation-1",
             "run-1",
-            "task-1",
             execution_id,
             RuntimeEventKind::Completed,
             serde_json::json!({}),
         ));
-
-        let summaries = repository.summaries_for_conversation("workspace-1", "conversation-1");
-        let orphaned = summaries
-            .iter()
-            .find(|summary| summary.call_id == "call-2")
-            .ok_or_else(|| "missing orphaned tool summary".to_string())?;
-        assert_eq!(orphaned.status, ToolExecutionStatus::Unknown);
+        let still_running =
+            repository.detail_manifest("workspace-1", &unsettled.summary.detail_ref)?;
+        assert_eq!(
+            still_running.status,
+            ToolExecutionStatus::Running,
+            "parent terminal notification cannot settle a physical tool"
+        );
+        assert!(still_running.result.is_none());
         assert_eq!(
             chat_events
                 .replay("workspace-1", Some("conversation-1"), "message-1", 0)?
@@ -3783,10 +4538,36 @@ mod execution_projector_tests {
                 .len(),
             5
         );
+
+        // Only a fact saved by the original owner changes the tool's state.
+        // This seed represents an unknown outcome, never a synthetic success.
+        repository.terminate_orphan(
+            "workspace-1",
+            &owner,
+            "call-2",
+            ToolExecutionStatus::Unknown,
+        )?;
+        projector.emit(ExecEvent::invocation(
+            "workspace-1",
+            "conversation-1",
+            "run-1",
+            execution_id,
+            RuntimeEventKind::Completed,
+            serde_json::json!({}),
+        ));
+        let orphaned = repository.detail_manifest("workspace-1", &unsettled.summary.detail_ref)?;
+        assert_eq!(orphaned.status, ToolExecutionStatus::Unknown);
+        assert!(orphaned.result.is_none());
+        assert_eq!(
+            chat_events
+                .replay("workspace-1", Some("conversation-1"), "message-1", 0)?
+                .events
+                .len(),
+            6
+        );
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod foreground_turn_command_tests {
     use super::*;

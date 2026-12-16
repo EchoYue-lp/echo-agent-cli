@@ -31,11 +31,11 @@ export function AgentPane({
 }: AgentPaneProps) {
   return (
     <section
-      className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--bg-chat)]"
+      className="chat-reading flex h-full min-h-0 min-w-0 flex-col bg-[var(--bg-chat)]"
       role={role}
       aria-label={ariaLabel}
     >
-      <header className="flex h-[52px] shrink-0 items-center border-b border-[var(--border-secondary)] bg-[var(--bg-primary)] px-3">
+      <header className="@container flex h-[52px] shrink-0 items-center border-b border-[var(--border-secondary)] bg-[var(--bg-primary)] px-3">
         {header}
       </header>
       <div

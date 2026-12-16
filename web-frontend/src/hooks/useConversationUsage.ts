@@ -1,3 +1,4 @@
+import { compareNativeSequence } from '../lib/nativeSequence';
 import { useEffect, useState } from 'react';
 import { conversationApi } from '../api/endpoints';
 import { useChatStore } from '../stores/chatStore';
@@ -13,6 +14,12 @@ export function useConversationUsage() {
     (state) => state.current?.product_data_generation ?? 'global'
   );
   const conversation = useConversationStore((state) => state.activeId);
+  const coldHistory = useConversationStore(
+    (state) =>
+      state.history.conversationId === state.activeId &&
+      state.history.snapshotId !== null &&
+      state.history.restore !== 'ready'
+  );
   const streaming = useChatStore((state) => state.isStreaming);
   const [view, setView] = useState<{
     key: string;
@@ -21,7 +28,7 @@ export function useConversationUsage() {
   } | null>(null);
   const key = JSON.stringify([workspace, generation, conversation]);
   useEffect(() => {
-    if (!conversation) return;
+    if (!conversation || (coldHistory && !streaming)) return;
     let cancelled = false;
     let busy = false;
     const refresh = async () => {
@@ -41,7 +48,7 @@ export function useConversationUsage() {
               previous.value &&
               JSON.stringify(previous.value.journal_identity) ===
                 JSON.stringify(value.journal_identity) &&
-              previous.value.through_sequence > value.through_sequence
+              compareNativeSequence(previous.value.through_sequence, value.through_sequence) === 1
             )
               return previous;
             return { key, value, error: null };
@@ -65,6 +72,6 @@ export function useConversationUsage() {
       cancelled = true;
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [workspace, generation, conversation, streaming, key]);
+  }, [workspace, generation, conversation, coldHistory, streaming, key]);
   return view?.key === key ? view : { value: null, error: null };
 }

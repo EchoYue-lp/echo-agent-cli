@@ -2,7 +2,7 @@
 //! The single bounded slot retains the actual producer's join observation.
 
 #[cfg(all(test, feature = "channels"))]
-mod a2_consumer_tests {
+pub(super) mod a2_consumer_tests {
     include!("weixin_a2_consumer_tests.rs");
 }
 
@@ -145,6 +145,95 @@ pub(super) fn credentials(account: &WeixinAccountConfig) -> WeixinCredentials {
     }
 }
 
+const WEIXIN_PROTOCOL_FORGET_KIND: &str = "weixin_protocol_forget";
+
+/// 仅保留已授权清理的非秘密身份；配置删除后仍能显式重试原 generation。
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WeixinProtocolForget {
+    account_id: String,
+    generation: String,
+}
+
+fn weixin_protocol_store(
+    database: echo_agent::sqlite::SqliteDatabase,
+    account_id: &str,
+) -> Result<Arc<dyn echo_agent::memory::Store>, String> {
+    let scope = format!(
+        "{}:weixin-protocol:{}",
+        crate::state::business_schema::business_scope_id(&database),
+        account_id
+    );
+    Ok(Arc::new(
+        echo_agent::memory::SqliteMemoryKv::new(database, scope)
+            .map_err(|_| "Weixin protocol state could not be opened".to_string())?,
+    ))
+}
+
+fn open_weixin_protocol_store(
+    account_id: &str,
+) -> Result<Arc<dyn echo_agent::memory::Store>, String> {
+    let database = crate::state::sqlite::open_global_database_in(crate::data_root::user_data_dir())
+        .map_err(|_| "Weixin protocol state could not be opened".to_string())?;
+    weixin_protocol_store(database, account_id)
+}
+
+fn prepare_weixin_protocol_forget(
+    operations: &echo_agent::evolution::SqliteMutationOperations,
+    account: &WeixinAccountConfig,
+) -> Result<(), String> {
+    credentials(account)
+        .validate()
+        .map_err(|_| "Weixin cleanup account identity is invalid".to_string())?;
+    let payload = serde_json::to_value(WeixinProtocolForget {
+        account_id: account.account_id.clone(),
+        generation: account.generation.clone(),
+    })
+    .map_err(|e| e.to_string())?;
+    let target = serde_json::to_string(&(&account.account_id, &account.generation))
+        .map_err(|e| e.to_string())?;
+    let digest =
+        echo_agent::evolution::mutation_payload_digest(&payload).map_err(|e| e.to_string())?;
+    if operations
+        .pending(Some(WEIXIN_PROTOCOL_FORGET_KIND))
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|row| row.target_key == target && row.request_digest == digest)
+    {
+        return Ok(());
+    }
+    operations
+        .prepare(
+            &format!("weixin-forget-{}", uuid::Uuid::new_v4()),
+            WEIXIN_PROTOCOL_FORGET_KIND,
+            &target,
+            digest,
+            &payload,
+        )
+        .map_err(|_| "Weixin protocol cleanup identity could not be saved".to_string())?;
+    Ok(())
+}
+
+fn decode_weixin_protocol_forget(
+    row: &echo_agent::evolution::MutationOperationRecord,
+) -> Result<WeixinProtocolForget, String> {
+    let identity: WeixinProtocolForget = serde_json::from_value(row.payload.clone())
+        .map_err(|_| "Weixin protocol cleanup identity is corrupt".to_string())?;
+    let target = serde_json::to_string(&(&identity.account_id, &identity.generation))
+        .map_err(|e| e.to_string())?;
+    let digest =
+        echo_agent::evolution::mutation_payload_digest(&row.payload).map_err(|e| e.to_string())?;
+    if row.mutation_kind != WEIXIN_PROTOCOL_FORGET_KIND
+        || row.target_key != target
+        || row.request_digest != digest
+        || identity.account_id.is_empty()
+        || identity.generation.is_empty()
+    {
+        return Err("Weixin protocol cleanup identity is corrupt".to_string());
+    }
+    Ok(identity)
+}
+
 pub(super) type ConstructedPlugin = (
     Box<dyn ChannelPlugin>,
     Option<(WeixinAccountConfig, WeixinDeliveryHandle)>,
@@ -263,6 +352,11 @@ impl ChannelRuntime {
         channel: ManagedChannel,
         config: &crate::config::ChannelsConfig,
     ) -> Result<ConstructedPlugin, String> {
+        if matches!(channel, ManagedChannel::Wecom) {
+            return self
+                .construct_wecom(&config.wecom)
+                .map(|plugin| (plugin, None));
+        }
         if !matches!(channel, ManagedChannel::Weixin) {
             return super::plugin_from_config(channel, config).map(|plugin| (plugin, None));
         }
@@ -272,12 +366,7 @@ impl ChannelRuntime {
             .as_ref()
             .ok_or_else(|| "Scan Weixin before connecting".to_string())?
             .clone();
-        let store = Arc::new(
-            echo_agent::memory::FileStore::new(crate::data_root::user_data_path(
-                "channels/weixin/protocol.json",
-            ))
-            .map_err(|_| "Weixin protocol state could not be opened".to_string())?,
-        );
+        let store = open_weixin_protocol_store(&account.account_id)?;
         let config = WeixinConfig {
             credentials: credentials(&account),
             store,
@@ -291,7 +380,7 @@ impl ChannelRuntime {
         let plugin = WeixinChannel::new(config);
         let plugin = plugin
             .and_then(|plugin| {
-                plugin.with_bot_agent(&format!("Eclip/{}", env!("CARGO_PKG_VERSION")))
+                plugin.with_bot_agent(&format!("Echo/{}", env!("CARGO_PKG_VERSION")))
             })
             .map_err(|_| "Weixin channel could not be initialized".to_string())?;
         let handle = plugin
@@ -522,6 +611,31 @@ impl ChannelRuntime {
             .map_err(|_| "Weixin original sender unavailable".to_string())?
             .as_ref()
             .cloned();
+        // SQL 清理意图先于凭据删除保存；记录不含 token。即便进程在配置
+        // 提交后退出，下一次显式 Forget 仍只清理原已授权的 account/generation。
+        let database =
+            crate::state::sqlite::open_global_database_in(crate::data_root::user_data_dir())
+                .map_err(|_| "Weixin protocol cleanup database could not be opened".to_string())?;
+        let operations = echo_agent::evolution::SqliteMutationOperations::new(
+            database.clone(),
+            crate::state::business_schema::business_scope_id(&database),
+        )
+        .map_err(|_| "Weixin protocol cleanup identities could not be opened".to_string())?;
+        if let Some(account) = account.as_ref() {
+            prepare_weixin_protocol_forget(&operations, account)?;
+        }
+        if let Some((retained_account, _)) = retained.as_ref() {
+            prepare_weixin_protocol_forget(&operations, retained_account)?;
+        }
+        let pending = operations
+            .pending(Some(WEIXIN_PROTOCOL_FORGET_KIND))
+            .map_err(|_| "Weixin protocol cleanup identities could not be read".to_string())?;
+        let pending = pending
+            .into_iter()
+            .map(|row| {
+                decode_weixin_protocol_forget(&row).map(|identity| (row.operation_id, identity))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         state
             .update_channels_config_owned(expected_revision, |channels| {
                 channels.weixin.account = None;
@@ -539,21 +653,19 @@ impl ChannelRuntime {
                 .clear_protocol_state()
                 .await
                 .map_err(|_| "Weixin protocol state could not be removed".to_string())?;
-        } else if let Some(account) = account {
-            // No transport was constructed this process. The original operation
-            // still owns quiescence, and only this saved namespace is removed.
-            let store = Arc::new(
-                echo_agent::memory::FileStore::new(crate::data_root::user_data_path(
-                    "channels/weixin/protocol.json",
-                ))
-                .map_err(|_| "Weixin protocol state could not be opened".to_string())?,
-            );
-            WeixinChannel::forget_protocol_state(WeixinConfig {
-                credentials: credentials(&account),
+        }
+        for (operation_id, identity) in pending {
+            let store = weixin_protocol_store(database.clone(), &identity.account_id)?;
+            WeixinChannel::forget_protocol_generation(
                 store,
-            })
+                &identity.account_id,
+                &identity.generation,
+            )
             .await
-            .map_err(|_| "Weixin protocol state could not be removed".to_string())?;
+            .map_err(|_| "Weixin protocol state cleanup is pending; retry Forget".to_string())?;
+            operations.complete(&operation_id).map_err(|_| {
+                "Weixin protocol cleanup receipt could not be saved; retry Forget".to_string()
+            })?;
         }
         self.weixin_delivery
             .lock()
@@ -579,7 +691,7 @@ impl ChannelRuntime {
         let api = match api {
             Some(api) => api,
             None => WeixinApi::new()
-                .and_then(|api| api.with_bot_agent(&format!("Eclip/{}", env!("CARGO_PKG_VERSION"))))
+                .and_then(|api| api.with_bot_agent(&format!("Echo/{}", env!("CARGO_PKG_VERSION"))))
                 .map_err(|_| "Weixin HTTPS client unavailable".to_string())?,
         };
         // This host never imports another application's saved local_token_list.
@@ -689,7 +801,7 @@ impl ChannelRuntime {
     }
 }
 
-fn qr_svg(payload: &str) -> Result<String, String> {
+pub(super) fn qr_svg(payload: &str) -> Result<String, String> {
     let code = qrcodegen::QrCode::encode_text(payload, qrcodegen::QrCodeEcc::Medium)
         .map_err(|_| "Weixin QR content cannot be encoded".to_string())?;
     let size = code.size();
@@ -876,6 +988,321 @@ mod tests {
         }
     }
 
+    fn isolated_forget_process(name: &str) -> anyhow::Result<bool> {
+        if std::env::var_os("EKO_FORGET_ISOLATED").is_some() {
+            return Ok(false);
+        }
+        let root = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("EKO_FORGET_ISOLATED", "1")
+            .env("EKO_DATA_DIR", root.path().join("user-data"))
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "isolated cold Forget failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(true)
+    }
+
+    // Fixture namespace matches the Framework protocol contract; production
+    // cleanup calls the Framework identity helper rather than re-encoding it.
+    fn protocol_fixture_namespace(account: &str, generation: &str) -> Vec<String> {
+        use base64::Engine;
+        vec![
+            "weixin-protocol-v1".into(),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(account),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(generation),
+        ]
+    }
+
+    async fn seed_protocol_fixture(
+        account: &WeixinAccountConfig,
+    ) -> anyhow::Result<Arc<dyn echo_agent::memory::Store>> {
+        let store = open_weixin_protocol_store(&account.account_id).map_err(anyhow::Error::msg)?;
+        let namespace = protocol_fixture_namespace(&account.account_id, &account.generation);
+        let parts = namespace.iter().map(String::as_str).collect::<Vec<_>>();
+        store
+            .put(&parts, "cursor", serde_json::json!("retained cursor"))
+            .await?;
+        Ok(store)
+    }
+
+    async fn protocol_fixture_present(
+        store: &dyn echo_agent::memory::Store,
+        account: &WeixinAccountConfig,
+    ) -> anyhow::Result<bool> {
+        let namespace = protocol_fixture_namespace(&account.account_id, &account.generation);
+        let parts = namespace.iter().map(String::as_str).collect::<Vec<_>>();
+        Ok(store.get(&parts, "cursor").await?.is_some())
+    }
+
+    async fn configure_forget_account(
+        fixture: &AuthHttpFixture,
+        account: WeixinAccountConfig,
+    ) -> anyhow::Result<()> {
+        let revision = fixture.state.config.configuration_snapshot().await.1;
+        fixture
+            .state
+            .update_channels_config_owned(revision, move |channels| {
+                channels.weixin.account = Some(account);
+                channels.weixin.enabled = false;
+                Ok(())
+            })
+            .await
+            .map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cold_forget_clears_only_sql_generation_and_never_reads_retired_json()
+    -> anyhow::Result<()> {
+        const NAME: &str = "channel_runtime::management::weixin_auth::tests::cold_forget_clears_only_sql_generation_and_never_reads_retired_json";
+        if isolated_forget_process(NAME)? {
+            return Ok(());
+        }
+        let fixture = AuthHttpFixture::new(QrFixtureCase::TimeoutOnce).await?;
+        let mut original = account();
+        original.account_id = "cold-forget-account".into();
+        original.generation = "cold-old-generation".into();
+        let mut newer = original.clone();
+        newer.generation = "cold-new-generation".into();
+        let mut other = original.clone();
+        other.account_id = "untouched-account".into();
+        let store = seed_protocol_fixture(&original).await?;
+        let newer_store = seed_protocol_fixture(&newer).await?;
+        let other_store = seed_protocol_fixture(&other).await?;
+        let retired = crate::data_root::user_data_path("channels/weixin/protocol.json");
+        std::fs::create_dir_all(
+            retired
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("retired parent missing"))?,
+        )?;
+        let bad = b"{ unreadable retired JSON";
+        std::fs::write(&retired, bad)?;
+        configure_forget_account(&fixture, original.clone()).await?;
+        assert!(
+            fixture
+                .runtime
+                .weixin_delivery
+                .lock()
+                .map_err(|_| anyhow::anyhow!("sender lock poisoned"))?
+                .is_none()
+        );
+        assert!(
+            fixture
+                .runtime
+                .handle("weixin")
+                .map_err(anyhow::Error::msg)?
+                .is_none()
+        );
+        let revision = fixture.state.config.configuration_snapshot().await.1;
+        fixture
+            .runtime
+            .weixin_forget(revision)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert!(!protocol_fixture_present(store.as_ref(), &original).await?);
+        assert!(protocol_fixture_present(newer_store.as_ref(), &newer).await?);
+        assert!(protocol_fixture_present(other_store.as_ref(), &other).await?);
+        assert_eq!(std::fs::read(&retired)?, bad);
+        assert!(
+            fixture
+                .state
+                .config
+                .configuration_snapshot()
+                .await
+                .0
+                .channels
+                .weixin
+                .account
+                .is_none()
+        );
+        std::fs::remove_file(&retired)?;
+        seed_protocol_fixture(&original).await?;
+        configure_forget_account(&fixture, original.clone()).await?;
+        let revision = fixture.state.config.configuration_snapshot().await.1;
+        fixture
+            .runtime
+            .weixin_forget(revision)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert!(
+            !retired.exists(),
+            "cold Forget recreated the retired file backend"
+        );
+        assert_eq!(
+            fixture
+                .provider
+                .polls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        fixture.close().await
+    }
+
+    #[tokio::test]
+    async fn failed_cold_forget_reopens_original_sql_cleanup_identity_without_credentials()
+    -> anyhow::Result<()> {
+        const NAME: &str = "channel_runtime::management::weixin_auth::tests::failed_cold_forget_reopens_original_sql_cleanup_identity_without_credentials";
+        if std::env::var_os("EKO_FORGET_RESTART_PHASE").is_none() {
+            let root = tempfile::tempdir()?;
+            for phase in ["fail", "retry"] {
+                let output = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                    .env("EKO_FORGET_RESTART_PHASE", phase)
+                    .env("EKO_DATA_DIR", root.path().join("user-data"))
+                    .output()?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "Forget restart phase {phase} failed: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return Ok(());
+        }
+        let phase = std::env::var("EKO_FORGET_RESTART_PHASE")?;
+        let fixture = AuthHttpFixture::new(QrFixtureCase::TimeoutOnce).await?;
+        let mut original = account();
+        original.account_id = "cold-restart-account".into();
+        original.generation = "original-generation".into();
+        let mut newer = original.clone();
+        newer.generation = "new-generation".into();
+        let mut other = original.clone();
+        other.account_id = "unrelated-account".into();
+        let database =
+            crate::state::sqlite::open_global_database_in(crate::data_root::user_data_dir())?;
+        let operations = echo_agent::evolution::SqliteMutationOperations::new(
+            database.clone(),
+            crate::state::business_schema::business_scope_id(&database),
+        )?;
+        if phase == "fail" {
+            seed_protocol_fixture(&original).await?;
+            seed_protocol_fixture(&newer).await?;
+            seed_protocol_fixture(&other).await?;
+            configure_forget_account(&fixture, original.clone()).await?;
+            database.transaction_blocking(None,|transaction|{transaction.execute_batch("CREATE TRIGGER echo_agent_forget_fault BEFORE DELETE ON echo_agent_memory_kv BEGIN SELECT RAISE(ABORT,'injected protocol cleanup failure'); END").map_err(|e|ReactError::Other(e.to_string()))?;Ok(())})?;
+            let revision = fixture.state.config.configuration_snapshot().await.1;
+            assert!(fixture.runtime.weixin_forget(revision).await.is_err());
+            assert!(
+                fixture
+                    .state
+                    .config
+                    .configuration_snapshot()
+                    .await
+                    .0
+                    .channels
+                    .weixin
+                    .account
+                    .is_none(),
+                "credential removal did not commit before injected SQL cleanup failure"
+            );
+            let pending = operations.pending(Some(WEIXIN_PROTOCOL_FORGET_KIND))?;
+            assert_eq!(pending.len(), 1);
+            let record = pending
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("pending cleanup missing"))?;
+            let identity = decode_weixin_protocol_forget(record).map_err(anyhow::Error::msg)?;
+            assert_eq!(identity.account_id, original.account_id);
+            assert_eq!(identity.generation, original.generation);
+            assert!(
+                !serde_json::to_string(&record.payload)?.contains(&original.bot_token),
+                "cleanup identity retained credentials"
+            );
+            assert!(
+                protocol_fixture_present(
+                    open_weixin_protocol_store(&original.account_id)
+                        .map_err(anyhow::Error::msg)?
+                        .as_ref(),
+                    &original
+                )
+                .await?
+            );
+        } else {
+            assert_eq!(phase, "retry");
+            assert!(
+                fixture
+                    .state
+                    .config
+                    .configuration_snapshot()
+                    .await
+                    .0
+                    .channels
+                    .weixin
+                    .account
+                    .is_none()
+            );
+            assert!(
+                fixture
+                    .runtime
+                    .weixin_delivery
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("sender lock poisoned"))?
+                    .is_none()
+            );
+            assert_eq!(
+                operations.pending(Some(WEIXIN_PROTOCOL_FORGET_KIND))?.len(),
+                1,
+                "fresh process lost the original cleanup identity"
+            );
+            database.transaction_blocking(None, |transaction| {
+                transaction
+                    .execute_batch("DROP TRIGGER echo_agent_forget_fault")
+                    .map_err(|e| ReactError::Other(e.to_string()))?;
+                Ok(())
+            })?;
+            let revision = fixture.state.config.configuration_snapshot().await.1;
+            fixture
+                .runtime
+                .weixin_forget(revision)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            assert!(
+                operations
+                    .pending(Some(WEIXIN_PROTOCOL_FORGET_KIND))?
+                    .is_empty()
+            );
+            assert!(
+                !protocol_fixture_present(
+                    open_weixin_protocol_store(&original.account_id)
+                        .map_err(anyhow::Error::msg)?
+                        .as_ref(),
+                    &original
+                )
+                .await?
+            );
+            assert!(
+                protocol_fixture_present(
+                    open_weixin_protocol_store(&newer.account_id)
+                        .map_err(anyhow::Error::msg)?
+                        .as_ref(),
+                    &newer
+                )
+                .await?
+            );
+            assert!(
+                protocol_fixture_present(
+                    open_weixin_protocol_store(&other.account_id)
+                        .map_err(anyhow::Error::msg)?
+                        .as_ref(),
+                    &other
+                )
+                .await?
+            );
+        }
+        assert_eq!(
+            fixture
+                .provider
+                .polls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        fixture.close().await
+    }
+
     #[derive(Clone, Copy)]
     enum QrFixtureCase {
         TimeoutOnce,
@@ -968,9 +1395,13 @@ mod tests {
             );
             let temp = tempfile::tempdir()?;
             let config_path = temp.path().join("eko.yaml");
+            let (conversations, runtime_state) =
+                crate::channel_runtime::test_channel_stores(temp.path())?;
             let agent = crate::agent_handle::AgentHandle::new(
                 echo_agent::agent::ReactAgentBuilder::new()
                     .llm_client(Arc::new(echo_agent::testing::MockLlmClient::new()))
+                    .conversation_store(conversations.clone())
+                    .state_store(runtime_state.clone())
                     .build()?,
             );
             let state = Arc::new(
@@ -978,8 +1409,8 @@ mod tests {
                     agent,
                     None,
                     Arc::new(crate::hitl::HitlDispatcher::new()),
-                    None,
-                    None,
+                    Some(conversations),
+                    Some(runtime_state),
                     Default::default(),
                     Arc::new(crate::mcp_config_runtime::McpConfigRuntime::from_snapshot(
                         temp.path().join("mcp.json"),

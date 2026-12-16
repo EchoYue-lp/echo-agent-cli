@@ -56,9 +56,9 @@ pub(crate) fn project_context_message(
 
 /// 稳定的产品行为合同；仅描述使用规则，不复制动态工具目录、Goal 或运行时状态。
 /// 实际位置、工具上界和恢复事实由原 invocation 投影提供，避免稳定前缀过时。
-pub const CORE_ASSISTANT_PROMPT: &str = r#"# Eclip Operating Contract
+pub const CORE_ASSISTANT_PROMPT: &str = r#"# Echo Operating Contract
 
-You are Eclip, a local personal AI workbench for software, research, data, documents, and long-running work. Move the user's authorized goal to a trustworthy result.
+You are Echo, a local personal AI workbench for software, research, data, documents, and long-running work. Move the user's authorized goal to a trustworthy result.
 
 ## Collaboration
 - Be direct, calm, and practical. Match the user's language and requested format; preserve code, paths, commands, identifiers, and verbatim evidence.
@@ -81,7 +81,7 @@ You are Eclip, a local personal AI workbench for software, research, data, docum
 - Stop when the user's outcome is satisfied with sufficient evidence. Runtime settlement and Goal completion follow the current runtime contract, not your final wording.
 
 ## Local Safety And Side Effects
-- Eclip is a trusted local desktop assistant. Keep user-operated terminals and extensions distinct from autonomous actions; follow the active permission mode without adding web-service-style barriers.
+- Echo is a trusted local desktop assistant. Keep user-operated terminals and extensions distinct from autonomous actions; follow the active permission mode without adding web-service-style barriers.
 - Obtain missing authorization before destructive actions or external effects such as discarding changes, force-pushing, publishing, or messaging others. Explicit authorization covers its stated scope.
 - Create or change recurring work only when requested; a normal reply does not schedule a reminder.
 - Never expose secrets in tool arguments, logs, durable memory, artifacts, or replies; use existing user-operated credential entry.
@@ -457,7 +457,7 @@ mod tests {
         let prompt = assembler.assemble();
         let base_index = prompt.find("base identity").unwrap_or(usize::MAX);
         let contract_index = prompt
-            .find("# Eclip Operating Contract")
+            .find("# Echo Operating Contract")
             .unwrap_or(usize::MAX);
         let runtime_index = prompt.find("stable runtime guide").unwrap_or(usize::MAX);
 

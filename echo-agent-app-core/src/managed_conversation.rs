@@ -101,7 +101,7 @@ pub fn validate_import_history(conversation_id: &str, messages: &[StoredMessage]
         .collect::<Result<Vec<_>>>()?;
     let checkpoint = AgentCheckpoint {
         conversation_id: conversation_id.to_string(),
-        messages_json: AgentCheckpoint::serialize_payload(
+        payload: AgentCheckpoint::prepare_payload(
             restored,
             Some(TranscriptProjectionCheckpoint {
                 generation_id: conversation_id.to_string(),
@@ -155,19 +155,31 @@ async fn settled_state(
     store: &dyn ConversationStore,
     runtime_state: &dyn RuntimeStateStore,
     conversation_id: &str,
+    runtime_state_id: &str,
 ) -> Result<Option<ManagedRuntimeStateSnapshot>> {
     let existing = runtime_state
-        .load_runtime_state(conversation_id, conversation_id)
+        .load_runtime_state(conversation_id, runtime_state_id)
         .await?;
-    if existing.is_none() {
+    let Some(state) = existing else {
         return Ok(None);
+    };
+    // 无 durable pending 时，原加载已验证完整 owner；不要为无副作用的
+    // settle 再读取两次同一 checkpoint。存在 pending 仍沿原结算再 fresh load。
+    let pending = state
+        .checkpoint
+        .as_ref()
+        .map(AgentCheckpoint::restore_managed_runtime_payload)
+        .transpose()?
+        .is_some_and(|payload| payload.pending_transcript_projection.is_some());
+    if !pending {
+        return Ok(Some(state));
     }
     let context = PersistenceCallContext::with_timeout(Duration::from_secs(30))?;
     let settlement = settle_pending_transcript_projection(
         store,
         runtime_state,
         conversation_id,
-        conversation_id,
+        runtime_state_id,
         context,
     )
     .await?;
@@ -175,7 +187,7 @@ async fn settled_state(
         bail!("conversation {conversation_id} has an unsettled transcript projection");
     }
     Ok(runtime_state
-        .load_runtime_state(conversation_id, conversation_id)
+        .load_runtime_state(conversation_id, runtime_state_id)
         .await?)
 }
 
@@ -209,6 +221,10 @@ async fn checkpoint_import(
         );
     }
     let conversation_id = import.conversation_id.clone();
+    let runtime_state_id = import
+        .generation_id
+        .clone()
+        .context("managed import has no runtime generation")?;
     let scope = match state_before.as_ref() {
         Some(state) => Some(state.scope.clone()),
         None => runtime_state.load_scope_authority(&conversation_id).await?,
@@ -235,11 +251,11 @@ async fn checkpoint_import(
     let message_count = messages.len();
     let previous = state_before.and_then(|state| state.checkpoint);
     let checkpoint = AgentCheckpoint {
-        conversation_id: conversation_id.clone(),
-        messages_json: AgentCheckpoint::serialize_payload(
+        conversation_id: runtime_state_id.clone(),
+        payload: AgentCheckpoint::prepare_payload(
             messages,
             Some(TranscriptProjectionCheckpoint {
-                generation_id: conversation_id.clone(),
+                generation_id: runtime_state_id.clone(),
                 next_ordinal,
                 projected,
                 context_only: None,
@@ -260,7 +276,7 @@ async fn checkpoint_import(
     let saved = runtime_state
         .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
             scope_id: conversation_id.clone(),
-            runtime_state_id: conversation_id.clone(),
+            runtime_state_id: runtime_state_id.clone(),
             conversation_epoch: Some(receipt.authority.epoch),
             expected_scope_revision,
             expected_state_version,
@@ -278,7 +294,13 @@ async fn checkpoint_import(
         );
     }
     let restored = agent
-        .read_async(|agent| Box::pin(async move { agent.resume_from_state_store().await }))
+        .read_async(|agent| {
+            Box::pin(async move {
+                agent
+                    .resume_from_state_store_for_runtime(&runtime_state_id)
+                    .await
+            })
+        })
         .await?;
     if restored.is_none() {
         bail!("managed import checkpoint disappeared before Agent hydration");
@@ -286,21 +308,26 @@ async fn checkpoint_import(
     Ok(message_count)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the import keeps the selected generation and captured stores explicit across awaits"
+)]
 async fn fresh_import_and_resume(
     store: &dyn ConversationStore,
     runtime_state: &dyn RuntimeStateStore,
     agent: &AgentHandle,
     conversation_id: &str,
+    runtime_state_id: &str,
     rows: Vec<StoredMessage>,
     state_before: Option<ManagedRuntimeStateSnapshot>,
-    current: ConversationProjectionAuthority,
+    current: &ConversationProjectionAuthority,
 ) -> Result<usize> {
     validate_import_history(conversation_id, &rows)?;
     let import = ManagedConversationImport::prepare_for_generation(
         conversation_id,
         current.epoch,
         current.revision,
-        conversation_id,
+        runtime_state_id,
         rows,
     )?;
     let receipt = store.import_managed_messages(import.clone()).await?;
@@ -318,8 +345,16 @@ pub async fn replace_and_resume(
 ) -> Result<usize> {
     let rows = canonical_rows(conversation_id, messages);
     validate_import_history(conversation_id, &rows)?;
-    let mut state_before = settled_state(store, runtime_state, conversation_id).await?;
     let mut current = authority(store, conversation_id).await?;
+    let runtime_state_id = crate::managed_runtime_identity::select_ordinary_runtime_state_id(
+        store,
+        runtime_state,
+        conversation_id,
+    )
+    .await?
+    .runtime_state_id;
+    let mut state_before =
+        settled_state(store, runtime_state, conversation_id, &runtime_state_id).await?;
     let scope_epoch = state_before
         .as_ref()
         .and_then(|state| state.scope.conversation_epoch);
@@ -336,7 +371,8 @@ pub async fn replace_and_resume(
         if committed == rows {
             return Ok(rows.len());
         }
-        state_before = settled_state(store, runtime_state, conversation_id).await?;
+        state_before =
+            settled_state(store, runtime_state, conversation_id, &runtime_state_id).await?;
         current = authority(store, conversation_id).await?;
     }
     fresh_import_and_resume(
@@ -344,9 +380,10 @@ pub async fn replace_and_resume(
         runtime_state,
         agent,
         conversation_id,
+        &runtime_state_id,
         rows,
         state_before,
-        current,
+        &current,
     )
     .await
 }
@@ -358,23 +395,94 @@ pub async fn resume_or_import(
     agent: &AgentHandle,
     conversation_id: &str,
 ) -> Result<usize> {
-    let state_before = settled_state(store, runtime_state, conversation_id).await?;
     let current = authority(store, conversation_id).await?;
-    let stored = store.get_messages(conversation_id).await?;
+    let runtime_state_id = crate::managed_runtime_identity::select_ordinary_runtime_state_id(
+        store,
+        runtime_state,
+        conversation_id,
+    )
+    .await?
+    .runtime_state_id;
+    resume_or_import_for_runtime(
+        store,
+        runtime_state,
+        agent,
+        current,
+        &runtime_state_id,
+        false,
+    )
+    .await
+}
+
+/// Prepare the selected generation under the caller's existing turn admission.
+/// A transcript import may be durable before its checkpoint enters the index.
+pub(crate) async fn prepare_ordinary_runtime_for_execution(
+    store: &dyn ConversationStore,
+    runtime_state: &dyn RuntimeStateStore,
+    agent: &AgentHandle,
+    conversation_id: &str,
+) -> Result<String> {
+    let selected = crate::managed_runtime_identity::select_ordinary_runtime_state_id(
+        store,
+        runtime_state,
+        conversation_id,
+    )
+    .await?;
+    if selected.committed_import_pending {
+        let current = authority(store, conversation_id).await?;
+        resume_or_import_for_runtime(
+            store,
+            runtime_state,
+            agent,
+            current,
+            &selected.runtime_state_id,
+            true,
+        )
+        .await?;
+    }
+    Ok(selected.runtime_state_id)
+}
+
+async fn resume_or_import_for_runtime(
+    store: &dyn ConversationStore,
+    runtime_state: &dyn RuntimeStateStore,
+    agent: &AgentHandle,
+    current: ConversationProjectionAuthority,
+    runtime_state_id: &str,
+    require_committed_import: bool,
+) -> Result<usize> {
+    let conversation_id = current.conversation_id.as_str();
+    let state_before =
+        settled_state(store, runtime_state, conversation_id, runtime_state_id).await?;
     if let Some(state) = state_before.as_ref()
         && state.scope.conversation_epoch == Some(current.epoch)
         && state.checkpoint.is_some()
     {
+        let runtime_state_id = runtime_state_id.to_owned();
         let restored = agent
-            .read_async(|agent| Box::pin(async move { agent.resume_from_state_store().await }))
+            .read_async(|agent| {
+                Box::pin(async move {
+                    agent
+                        .resume_from_state_store_for_runtime(&runtime_state_id)
+                        .await
+                })
+            })
             .await?;
-        let checkpoint = restored.context("managed runtime checkpoint disappeared")?;
-        return Ok(checkpoint
-            .restore_messages()?
-            .into_iter()
-            .filter(|message| message.role != Role::System)
-            .count());
+        restored.context("managed runtime checkpoint disappeared")?;
+        return Ok(agent
+            .read_async(|agent| {
+                Box::pin(async move {
+                    agent
+                        .get_messages()
+                        .await
+                        .into_iter()
+                        .filter(|message| message.role != Role::System)
+                        .count()
+                })
+            })
+            .await);
     }
+    let stored = store.get_messages(conversation_id).await?;
     let rows = canonical_rows(conversation_id, &stored);
     let scope_epoch = state_before
         .as_ref()
@@ -385,7 +493,7 @@ pub async fn resume_or_import(
         && scope_epoch != Some(current.epoch)
     {
         if scope_epoch.is_some_and(|epoch| epoch != locator.expected_epoch)
-            || locator.generation_id != conversation_id
+            || locator.generation_id != runtime_state_id
         {
             bail!("conversation {conversation_id} import locator does not match runtime scope");
         }
@@ -393,7 +501,7 @@ pub async fn resume_or_import(
             conversation_id,
             locator.expected_epoch,
             locator.expected_revision,
-            conversation_id,
+            runtime_state_id,
             rows,
         )?;
         if !locator.matches(&import) {
@@ -405,7 +513,7 @@ pub async fn resume_or_import(
         }
         return checkpoint_import(runtime_state, agent, import, receipt, state_before).await;
     }
-    if scope_epoch.is_some_and(|epoch| epoch != current.epoch) {
+    if require_committed_import || scope_epoch.is_some_and(|epoch| epoch != current.epoch) {
         bail!("conversation {conversation_id} has no matching committed import locator");
     }
     if stored.is_empty() && state_before.is_none() {
@@ -416,9 +524,10 @@ pub async fn resume_or_import(
         runtime_state,
         agent,
         conversation_id,
+        runtime_state_id,
         rows,
         state_before,
-        current,
+        &current,
     )
     .await
 }
@@ -475,7 +584,7 @@ mod tests {
         ))
     }
 
-    async fn test_conversation(store: &FileConversationStore, conversation_id: &str) -> Result<()> {
+    async fn test_conversation(store: &dyn ConversationStore, conversation_id: &str) -> Result<()> {
         store
             .ensure_projection_epoch(EnsureConversationProjectionRequest {
                 conversation: NewConversation {
@@ -487,6 +596,75 @@ mod tests {
                 expected_tombstone_epoch: None,
             })
             .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ordinary_execution_repairs_sqlite_import_before_using_checkpoint() -> Result<()> {
+        let database = echo_agent::sqlite::SqliteDatabase::open_in_memory_core(
+            echo_agent::sqlite::DatabaseKind::Workspace,
+            "ordinary-import-tests",
+            Some("workspace"),
+        )?;
+        let store = Arc::new(echo_agent::memory::SqliteConversationStore::from_database(
+            database.clone(),
+        )?);
+        let runtime = Arc::new(echo_agent::state::SqliteRuntimeStateStore::from_database(
+            database,
+        )?);
+        let id = "ordinary-import";
+        test_conversation(store.as_ref(), id).await?;
+        let model = Arc::new(echo_agent::testing::MockLlmClient::new());
+        let agent = AgentHandle::new(
+            ReactAgentBuilder::new()
+                .llm_client(model.clone())
+                .system_prompt("current prompt")
+                .conversation_id(id)
+                .conversation_store(store.clone())
+                .state_store(runtime.clone())
+                .build()?,
+        );
+        let live = authority(store.as_ref(), id).await?;
+        let row = echo_agent::memory::project_message(
+            id,
+            &Message::user("committed prefix".to_string()),
+        )?;
+        let import = ManagedConversationImport::prepare_for_generation(
+            id,
+            live.epoch,
+            live.revision,
+            id,
+            vec![row],
+        )?;
+        let applied = store.import_managed_messages(import).await?;
+        assert_eq!(applied.status, TranscriptProjectionApplyStatus::Applied);
+        assert!(runtime.load_runtime_state(id, id).await?.is_none());
+        let rows_before = serde_json::to_value(store.get_messages(id).await?)?;
+
+        assert_eq!(
+            prepare_ordinary_runtime_for_execution(store.as_ref(), runtime.as_ref(), &agent, id)
+                .await?,
+            id,
+        );
+        let saved = runtime
+            .load_runtime_state(id, id)
+            .await?
+            .context("preparation did not recover the committed import checkpoint")?;
+        assert_eq!(
+            saved.scope.conversation_epoch,
+            Some(applied.authority.epoch)
+        );
+        assert_eq!(authority(store.as_ref(), id).await?, applied.authority);
+        assert_eq!(
+            serde_json::to_value(store.get_messages(id).await?)?,
+            rows_before
+        );
+        let messages = agent
+            .read_async(|agent| Box::pin(async move { agent.get_messages().await }))
+            .await;
+        assert!(messages.iter().any(|message| message.role == Role::User
+            && message.text_content().as_deref() == Some("committed prefix")));
+        assert!(model.last_messages().is_none());
         Ok(())
     }
 
@@ -674,7 +852,7 @@ mod tests {
         let agent = test_agent("recovery", store.clone(), runtime_state.clone())?;
         let initial = AgentCheckpoint {
             conversation_id: "recovery".to_string(),
-            messages_json: AgentCheckpoint::serialize_payload(
+            payload: AgentCheckpoint::prepare_payload(
                 vec![Message::system("old prompt".to_string())],
                 None,
             )?,

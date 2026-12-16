@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { WecomNotification } from '../channels/WecomNotification';
 import { weixinNotificationApi } from '../../api/endpoints';
 import type {
   WeixinNotificationConfiguration as NotificationConfiguration,
@@ -57,7 +58,9 @@ export function WeixinNotificationConfiguration({
         configuration.revision,
         !configuration.enabled
       );
-      if (request === generation.current) setConfiguration(next);
+      if (request === generation.current) {
+        setConfiguration({ ...next, wecom_available: configuration.wecom_available });
+      }
     } catch {
       if (request === generation.current) {
         setConfiguration(null);
@@ -91,7 +94,7 @@ export function WeixinNotificationConfiguration({
       <div className="flex gap-3">
         <button
           type="button"
-          disabled={busy || !configuration}
+          disabled={busy || !configuration || !!configuration.wecom}
           onClick={() => void toggle()}
           className="underline disabled:opacity-50"
         >
@@ -106,6 +109,18 @@ export function WeixinNotificationConfiguration({
           重新载入通知配置
         </button>
       </div>
+      {configuration &&
+        !configuration.enabled &&
+        (configuration.wecom_available || configuration.wecom) && (
+          <WecomNotification
+            key={task.definition_id + configuration.revision}
+            task={task}
+            revision={configuration.revision}
+            destination={configuration.wecom}
+            onChanged={() => setReload((value) => value + 1)}
+          />
+        )}
+      {configuration?.wecom && <p>切换到个人微信前，请先停用企微通知。</p>}
       {error && (
         <p role="alert" className="text-[var(--color-error-text)]">
           {error}
@@ -151,7 +166,13 @@ function receiptLabel(result: NotificationResult): string {
 }
 
 /** Observe only the original run's journal projection; task completion is a separate fact. */
-export function WeixinNotificationResult({ runId }: { runId: string }) {
+export function WeixinNotificationResult({
+  runId,
+  hideUnconfigured = false,
+}: {
+  runId: string;
+  hideUnconfigured?: boolean;
+}) {
   const [result, setResult] = useState<NotificationResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
@@ -183,10 +204,15 @@ export function WeixinNotificationResult({ runId }: { runId: string }) {
   }, [runId, reload]);
 
   const visibleResult = result?.run_id === runId ? result : null;
+  if (hideUnconfigured && !error && !visibleResult?.configured) return null;
   return (
     <div className="space-y-1 text-xs" aria-label="本次运行微信通知">
       <p role="status">
-        {visibleResult ? receiptLabel(visibleResult) : '正在读取本次微信通知结果'}
+        {visibleResult
+          ? visibleResult.channel === 'wecom'
+            ? receiptLabel(visibleResult).replace('微信', '企业微信')
+            : receiptLabel(visibleResult)
+          : '正在读取本次微信通知结果'}
       </p>
       {visibleResult?.reason && (
         <p className="text-[var(--text-secondary)]">{visibleResult.reason}</p>

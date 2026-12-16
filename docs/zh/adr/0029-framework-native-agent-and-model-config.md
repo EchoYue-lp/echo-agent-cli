@@ -97,6 +97,6 @@ lib测试程序。r04实际NoRun自然0、零compiler warning/error，features=[
 回放资格，也不宣称所有推理参数通用支持。此处只追加事实，不修改当前Rust/Toml/TS或运行客户端。
 
 
-## 2026-11-06：Eclip 产品身份
+## 2026-11-06：Echo 产品身份
 
-当前 GUI 品牌为 Eclip。应用在既有 `prepare_runtime_llm` 主路径创建带有 `Eclip/<版本>` User-Agent 的 reqwest::Client，经 framework 的 `build_client_with_http_client` 注入；不在应用重做协议分派，也不在通用框架硬编码品牌。模型配置结构与现有用户数据位置保持原合同。普通/流式、三协议及连接测试的实际请求头由 loopback 回归覆盖；真实 Ls-ds 的无头 403/有头 200 为修复前的故障证据。
+当前 GUI 品牌为 Echo。应用在既有 `prepare_runtime_llm` 主路径创建带有 `Echo/<版本>` User-Agent 的 reqwest::Client，经 framework 的 `build_client_with_http_client` 注入；不在应用重做协议分派，也不在通用框架硬编码品牌。模型配置结构与现有用户数据位置保持原合同。普通/流式、三协议及连接测试的实际请求头由 loopback 回归覆盖；真实 Ls-ds 的无头 403/有头 200 为修复前的故障证据。

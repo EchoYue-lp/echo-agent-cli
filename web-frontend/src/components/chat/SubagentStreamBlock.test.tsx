@@ -25,9 +25,8 @@ describe('SubagentStreamBlock', () => {
   it('renders as a one-line status row without inline tabs', () => {
     render(<SubagentStreamBlock run={run} taskTitle="核证 Agent 实例并发问题" />);
 
-    expect(screen.getByText('Subagent')).toBeTruthy();
-    expect(screen.getByText('explorer')).toBeTruthy();
-    expect(screen.getByText('核证 Agent 实例并发问题')).toBeTruthy();
+    expect(screen.getByText('子智能体')).toBeTruthy();
+    expect(screen.getByText('核证 Agent 实例并发问题 · explorer')).toBeTruthy();
     expect(screen.queryByText('提示词 / 任务')).toBeNull();
     expect(screen.queryByText('执行过程')).toBeNull();
     expect(screen.queryByText('结果')).toBeNull();

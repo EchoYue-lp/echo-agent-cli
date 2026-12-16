@@ -160,6 +160,82 @@ pub struct NativeHistoryImport {
     pub events: Vec<crate::chat_event_log::ChatEventEnvelope>,
 }
 
+/// Validate the original imported carrier, not final-answer or execution approval.
+/// The digest remains SHA256(serde_json::to_vec(Message)); it is distinct from
+/// canonical Store/message/block digests. Error text is retained from the IPC
+/// implementation, including its historical "canonical Message SHA" wording.
+pub fn verify_native_history_import(
+    message: &echo_agent::llm::types::Message,
+    import: &NativeHistoryImport,
+) -> Result<(), String> {
+    use crate::chat_driver::ChatDriverEvent;
+    use sha2::{Digest as _, Sha256};
+    let digest = hex::encode(Sha256::digest(
+        serde_json::to_vec(message).map_err(|error| error.to_string())?,
+    ));
+    if digest != import.message_content_sha256 {
+        return Err("导入 native 历史的 canonical Message SHA 不匹配".into());
+    }
+    if let Some(status) = message.execution_status.as_ref() {
+        if status.execution_id != import.execution_id {
+            return Err("导入 native 历史 execution 身份不匹配".into());
+        }
+    } else {
+        let progress = native_progress_publication_events(
+            message,
+            &import.source_workspace_id,
+            &import.source_conversation_id,
+            &import.events,
+        )?;
+        let original_records = progress
+            .iter()
+            .map(echo_agent::utils::canonical_json::canonical_json_bytes)
+            .collect::<Result<std::collections::HashSet<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        let imported_records = import
+            .events
+            .iter()
+            .map(echo_agent::utils::canonical_json::canonical_json_bytes)
+            .collect::<Result<std::collections::HashSet<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        // 仅允许完整原中间块的幂等重放，额外事件或最终授权仍须拒绝。
+        if original_records.is_empty() || original_records != imported_records {
+            return Err("导入普通进度包含非进度事件或缺少批准记录".into());
+        }
+    }
+    let mut agent_seen = false;
+    for event in &import.events {
+        if event.workspace_id != import.source_workspace_id
+            || event.conversation_id.as_deref() != Some(import.source_conversation_id.as_str())
+            || event.root_turn_id != import.source_root_turn_id
+            || event.turn_id != import.source_turn_id
+            || event.message_id != import.source_message_id
+        {
+            return Err("导入 native 历史 source scope 不匹配".into());
+        }
+        match &event.payload {
+            ChatDriverEvent::Agent(agent) => {
+                if !agent
+                    .execution_id
+                    .as_ref()
+                    .is_some_and(|value| value.as_str() == import.execution_id)
+                {
+                    return Err("导入 native 历史 Agent execution 身份不匹配".into());
+                }
+                agent_seen = true;
+            }
+            ChatDriverEvent::TurnStatus { .. } => {}
+            _ => {
+                return Err("导入 native 历史包含未批准的事件类型".into());
+            }
+        }
+    }
+    if !agent_seen {
+        return Err("导入 native 历史缺少 Agent publication".into());
+    }
+    Ok(())
+}
+
 fn publication_agent(
     event: &crate::chat_event_log::ChatEventEnvelope,
 ) -> Option<&echo_agent::agent::EventEnvelope> {
@@ -235,8 +311,36 @@ fn publication_turn_source<'a>(
     source
 }
 
-/// 无终态坐标的中间块只能依据同一原消息的批准块与实际发布记录呈现。
-/// 返回原 envelope，供 Fork 原样迁移；这条路径不赋予最终回复或执行完成资格。
+/// 原生纯工具回复仍保留原模型请求号；这不是工具或任务完成证明。
+pub(crate) fn tool_only_request_id(message: &echo_agent::llm::types::Message) -> Option<&str> {
+    if message.role != echo_agent::llm::types::Role::Assistant
+        || message.execution_status.is_some()
+        || (message.assistant_blocks.is_none() && message.approved_assistant_blocks.is_none())
+        || message
+            .approved_assistant_blocks
+            .as_ref()
+            .is_some_and(|blocks| !blocks.is_empty())
+        || message.tool_calls.as_ref().is_none_or(Vec::is_empty)
+    {
+        return None;
+    }
+    let metadata = message.provider_response.as_ref()?;
+    let request_id = metadata
+        .request_id
+        .as_deref()
+        .filter(|request| !request.trim().is_empty())?;
+    for call in message.tool_calls.as_deref().unwrap_or_default() {
+        if let Some(source) = call.provider_source.as_ref()
+            && (source.request_id != request_id || source.protocol != metadata.protocol)
+        {
+            return None;
+        }
+    }
+    Some(request_id)
+}
+
+/// 无终态坐标的进度须匹配原批准块，纯工具回复须匹配原 ToolPending 请求。
+/// 返回原 envelope，供 Fork 原样迁移；不赋予最终回复或执行完成资格。
 pub fn native_progress_publication_events(
     message: &echo_agent::llm::types::Message,
     workspace_id: &str,
@@ -327,6 +431,46 @@ pub fn native_progress_publication_events(
             }
         }
         selected.push(event.clone());
+    }
+    if selected.is_empty()
+        && let Some(request_id) = tool_only_request_id(message)
+    {
+        let mut original = None;
+        for event in events {
+            let Some(agent) = publication_agent(event) else {
+                continue;
+            };
+            let AgentEvent::ExecutionStatus(status) = &agent.payload else {
+                continue;
+            };
+            if event.workspace_id != workspace_id
+                || event.conversation_id.as_deref() != Some(conversation_id)
+                || status.status != echo_agent::agent::ExecutionStatusKind::ToolPending
+                || status.request_id.as_deref() != Some(request_id)
+                || status.adapter_generated
+            {
+                continue;
+            }
+            if publication_turn_source(std::iter::once(event)).is_none()
+                || agent.execution_id.as_ref().map(|id| id.as_str())
+                    != Some(status.execution_id.as_str())
+                || status.phase != echo_agent::agent::AgentPhase::Acting
+            {
+                return Err("原工具请求的执行身份不一致，原始消息已保留".into());
+            }
+            let encoded = echo_agent::utils::canonical_json::canonical_json_bytes(event)
+                .map_err(|error| error.to_string())?;
+            if original
+                .as_ref()
+                .is_some_and(|(_, previous)| previous != &encoded)
+            {
+                return Err("原工具请求存在多个发布来源，原始消息已保留".into());
+            }
+            original = Some((event, encoded));
+        }
+        if let Some((event, _)) = original {
+            selected.push(event.clone());
+        }
     }
     Ok(selected)
 }
@@ -658,6 +802,198 @@ pub type SavedToolCall = echo_agent::llm::types::ToolCall;
 mod tests {
     use super::*;
 
+    fn shared_import_original_fixture()
+    -> Result<(echo_agent::llm::types::Message, NativeHistoryImport), Box<dyn std::error::Error>>
+    {
+        use crate::chat_driver::ChatDriverEvent;
+        use crate::chat_event_log::{ChatEventLog, ChatEventRetention};
+        use echo_agent::agent::{
+            AgentEvent, AssistantMessageBlock, AssistantPhase, EventEnvelope, EventIdentity,
+        };
+        use sha2::{Digest, Sha256};
+        let directory = tempfile::tempdir()?;
+        let block = AssistantMessageBlock {
+            provider_source: None,
+            block_id: "original-block".into(),
+            request_id: "original-model-request".into(),
+            sequence: u64::MAX,
+            phase: AssistantPhase::Commentary,
+            delta: "原始进度🙂 {not-json}".into(),
+            complete: true,
+            provider: Some("fixture".into()),
+            reasoning: None,
+        };
+        let mut message = echo_agent::llm::types::Message::assistant(block.delta.clone());
+        message.assistant_blocks = Some(vec![block.clone()]);
+        message.approved_assistant_blocks = Some(vec![block]);
+        let log = ChatEventLog::open(directory.path(), ChatEventRetention::default())?;
+        let identity = EventIdentity::new("original-stream", "original-turn")?
+            .with_conversation_id("original-conversation")?
+            .with_message_id("original-root")?
+            .with_execution_id("original-execution")?;
+        log.append(
+            "original-workspace",
+            Some("original-conversation"),
+            "original-root",
+            ChatDriverEvent::Agent(Box::new(EventEnvelope::new(
+                &identity,
+                1,
+                None,
+                AgentEvent::AssistantMessage {
+                    block: message
+                        .assistant_blocks
+                        .as_ref()
+                        .and_then(|blocks| blocks.first())
+                        .ok_or("original block missing")?
+                        .clone(),
+                },
+            )?)),
+        )?;
+        let events = log.native_history_publications(
+            "original-workspace",
+            "original-conversation",
+            &message,
+        )?;
+        let source = publication_turn_source(events.iter()).ok_or("original source missing")?;
+        let message_id = events
+            .first()
+            .ok_or("original publication missing")?
+            .message_id
+            .clone();
+        let import = NativeHistoryImport {
+            source_workspace_id: source.workspace_id,
+            source_conversation_id: source.conversation_id,
+            source_root_turn_id: source.root_turn_id,
+            source_turn_id: source.turn_id,
+            source_message_id: message_id,
+            execution_id: source.execution_id,
+            message_content_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&message)?)),
+            events,
+        };
+        Ok((message, import))
+    }
+
+    #[test]
+    fn shared_native_import_accepts_original_progress_and_idempotent_records()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (message, mut import) = shared_import_original_fixture()?;
+        verify_native_history_import(&message, &import)?;
+        let view = project_native_history_publication(
+            &message,
+            &import.source_workspace_id,
+            &import.source_conversation_id,
+            &import.events,
+        )?
+        .ok_or("original progress view missing")?;
+        assert!(!view.final_answer_confirmed);
+        assert_eq!(view.blocks.len(), 1);
+        assert!(view.execution_status.is_none());
+        import.events.push(
+            import
+                .events
+                .first()
+                .ok_or("original record missing")?
+                .clone(),
+        );
+        verify_native_history_import(&message, &import)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_native_import_keeps_serde_digest_distinct_from_canonical_message_and_block()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sha2::{Digest, Sha256};
+        let (message, import) = shared_import_original_fixture()?;
+        let canonical = hex::encode(Sha256::digest(
+            echo_agent::utils::canonical_json::canonical_json_bytes(&message)?,
+        ));
+        assert_ne!(canonical, import.message_content_sha256);
+        let mut wrong = import.clone();
+        wrong.message_content_sha256 = canonical;
+        assert!(verify_native_history_import(&message, &wrong).is_err());
+        let block = message
+            .approved_assistant_blocks
+            .as_ref()
+            .and_then(|blocks| blocks.first())
+            .ok_or("original block missing")?;
+        wrong.message_content_sha256 = hex::encode(Sha256::digest(
+            echo_agent::utils::canonical_json::canonical_json_bytes(block)?,
+        ));
+        assert!(verify_native_history_import(&message, &wrong).is_err());
+        let mut changed = message.clone();
+        changed.content = echo_agent::llm::types::MessageContent::Text("changed candidate".into());
+        assert!(verify_native_history_import(&changed, &import).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_native_import_rejects_foreign_scope_execution_and_unapproved_event_kinds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::chat_driver::ChatDriverEvent;
+        use echo_agent::agent::{AgentPhase, ExecutionStatus, ExecutionStatusKind};
+        use sha2::{Digest, Sha256};
+        let (mut message, mut import) = shared_import_original_fixture()?;
+        message.execution_status = Some(ExecutionStatus {
+            adapter_generated: false,
+            execution_id: import.execution_id.clone(),
+            request_id: Some("original-model-request".into()),
+            sequence: u64::MAX,
+            phase: AgentPhase::Thinking,
+            status: ExecutionStatusKind::Candidate,
+            reason: None,
+        });
+        import.message_content_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&message)?));
+        verify_native_history_import(&message, &import)?;
+        for index in 0..5 {
+            let mut wrong = import.clone();
+            let event = wrong.events.first_mut().ok_or("original event missing")?;
+            match index {
+                0 => event.workspace_id = "foreign".into(),
+                1 => event.conversation_id = Some("foreign".into()),
+                2 => event.root_turn_id = "foreign".into(),
+                3 => event.turn_id = "foreign".into(),
+                _ => event.message_id = "foreign".into(),
+            }
+            assert!(verify_native_history_import(&message, &wrong).is_err());
+        }
+        let mut foreign = import.clone();
+        foreign.execution_id = "foreign".into();
+        assert!(verify_native_history_import(&message, &foreign).is_err());
+        let mut wrong = import.clone();
+        let event = wrong.events.first_mut().ok_or("event missing")?;
+        let ChatDriverEvent::Agent(agent) = &mut event.payload else {
+            return Err("original fixture must have Agent event".into());
+        };
+        agent.execution_id =
+            echo_agent::agent::EventIdentity::new("foreign-stream", "foreign-turn")?
+                .with_execution_id("foreign")?
+                .execution_id;
+        assert!(verify_native_history_import(&message, &wrong).is_err());
+        let mut no_agent = import.clone();
+        no_agent.events.clear();
+        assert!(verify_native_history_import(&message, &no_agent).is_err());
+        let mut wrong = import;
+        wrong.events.first_mut().ok_or("event missing")?.payload = ChatDriverEvent::ExecutionPath {
+            observed_path: "foreign/path".into(),
+        };
+        assert!(verify_native_history_import(&message, &wrong).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_native_import_progress_rejects_extra_nonprogress_events()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::chat_driver::ChatDriverEvent;
+        let (message, mut import) = shared_import_original_fixture()?;
+        let mut extra = import.events.first().ok_or("record missing")?.clone();
+        extra.payload = ChatDriverEvent::TurnStatus {
+            status: "completed".into(),
+        };
+        import.events.push(extra);
+        assert!(verify_native_history_import(&message, &import).is_err());
+        Ok(())
+    }
+
     #[test]
     fn native_turn_source_survives_original_journal_reopen_without_final_inference()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -851,3 +1187,10 @@ mod tests {
         }
     }
 }
+
+#[path = "conversation_resource_display.rs"]
+mod resource_display;
+pub use resource_display::{
+    ResourceDisplayAttachment, ResourceDisplayContentKind, ResourceDisplayPage,
+    ResourceDisplayPart, ResourceDisplayPartKind, read_non_assistant_history_display_page,
+};

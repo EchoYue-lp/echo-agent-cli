@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use echo_agent::agent::Agent;
-use echo_agent::memory::{ConversationStore, FileConversationStore, FileStore, Store};
-use echo_agent::state::{FileRuntimeStateStore, RuntimeStateStore};
+use echo_agent::memory::{ConversationStore, Store};
+use echo_agent::state::RuntimeStateStore;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use tokio::sync::{Mutex, OnceCell, RwLock};
@@ -38,11 +38,24 @@ type WorkspaceLifecycleBinding =
 pub(crate) struct WorkspaceRuntimeResources {
     workspace: Workspace,
     state_dir: PathBuf,
+    #[cfg(test)]
     tasks_dir: PathBuf,
     conversation_store: Arc<dyn ConversationStore>,
     runtime_state_store: Arc<dyn RuntimeStateStore>,
     memory_store: Arc<dyn Store>,
+    tool_executions: Arc<crate::tool_execution::ToolExecutionRepository>,
+    chat_events: Arc<crate::chat_event_log::ChatEventLog>,
+    trace_store: Arc<dyn echo_agent::trace::RunStore>,
+    artifact_config: echo_agent::tools::artifact::ToolOutputArtifactConfig,
+    verified_application_files:
+        Option<Arc<dyn crate::application_backup::VerifiedApplicationFileResolver>>,
     deletion_service: Arc<ConversationDeletionService>,
+    /// One shared owner for every workspace business table (task, chat, tool,
+    /// trace, evolution). Stores receive clones of this handle, never a second
+    /// connection to the same file.
+    business_database: echo_agent::sqlite::SqliteDatabase,
+    // 先准入、最后释放；不让另一进程恢复尚在真实 host 中存活的业务 owner。
+    _business_runtime_authority: crate::state::business_authority::BusinessRuntimeAuthority,
 }
 
 /// Stable application-layer owner for one workspace's file resources.
@@ -153,6 +166,10 @@ pub(crate) struct WorkspaceExecutionRuntime {
     task_runtime: Arc<TaskRuntimeStore>,
     review_integration: Arc<ReviewIntegration>,
     plugin_runtime: Option<Arc<crate::plugin_runtime::PluginRuntimeService>>,
+    /// Non-persistent publication state for this owner's Agent control tools.
+    /// It lives exactly as long as the execution generation, so a retired or
+    /// rebuilt workspace can never reuse another generation's binding.
+    control_binding: crate::agent_control::AgentControlBindingSlot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,7 +231,7 @@ impl WorkspaceRuntimeResources {
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         let prepare_product_data_io = flow.service();
         let resources = flow
-            .run("prepare workspace runtime file stores", move || {
+            .run("prepare workspace SQLite runtime stores", move || {
                 let mut workspace = workspace;
                 let root = validated_workspace_root(&workspace.root)?;
                 WorkspaceLayout::ensure_dirs(&root).map_err(|error| {
@@ -224,45 +241,87 @@ impl WorkspaceRuntimeResources {
                     )
                 })?;
                 let state_dir = WorkspaceLayout::state_dir(&root);
-                let sessions_dir = WorkspaceLayout::sessions(&root);
+                #[cfg(test)]
                 let tasks_dir = WorkspaceLayout::tasks(&root);
-                let conversation_store: Arc<dyn ConversationStore> =
-                    Arc::new(FileConversationStore::new(&state_dir).map_err(|error| {
-                        anyhow::anyhow!(
-                            "Failed to prepare workspace conversation store at {}: {error}",
-                            state_dir.display()
-                        )
-                    })?);
-                let runtime_state_store: Arc<dyn RuntimeStateStore> =
-                    Arc::new(FileRuntimeStateStore::new(&sessions_dir).map_err(|error| {
-                        anyhow::anyhow!(
-                            "Failed to prepare workspace runtime state store at {}: {error}",
-                            sessions_dir.display()
-                        )
-                    })?);
-                let memory_path = WorkspaceLayout::memory_store(&root);
-                let memory_store: Arc<dyn Store> =
-                    Arc::new(FileStore::new(&memory_path).map_err(|error| {
-                        anyhow::anyhow!(
-                            "Failed to prepare workspace memory store at {}: {error}",
-                            memory_path.display()
-                        )
-                    })?);
-                let deletion_service =
-                    Arc::new(ConversationDeletionService::new_with_product_data_io(
-                        state_dir.join("conversation-deletions"),
-                        prepare_product_data_io,
-                    ));
+                let identity = super::WorkspaceIoIdentity::workspace(&workspace);
+                let database =
+                    crate::state::sqlite::open_workspace_database_in(&state_dir, &identity)?;
+                let business_runtime_authority =
+                    crate::state::business_authority::BusinessRuntimeAuthority::acquire_for_startup(
+                        &database,
+                        &crate::state::business_schema::business_scope_id(&database),
+                    )?;
+                let tool_executions = Arc::new(
+                    crate::tool_execution::ToolExecutionRepository::from_database(
+                        database.clone(),
+                    )?,
+                );
+                tool_executions.recover_running_after_owner_admission()?;
+                let artifact_config =
+                    crate::infra::tool_output_artifact_config_at(WorkspaceLayout::artifacts(&root));
+                tool_executions.register_artifact_config(artifact_config.clone());
+                let chat_events = Arc::new(
+                    crate::chat_event_log::ChatEventLog::from_database(database.clone())
+                        .map_err(anyhow::Error::msg)?,
+                );
+                let trace_store: Arc<dyn echo_agent::trace::RunStore> = Arc::new(
+                    echo_agent::trace::SqliteRunStore::for_database(database.clone())?,
+                );
+                let conversation_store =
+                    crate::state::sqlite::conversation_store(database.clone())?;
+                let runtime_state_store =
+                    crate::state::sqlite::runtime_state_store(database.clone())?;
+                // Long-term memory KV is a business table on the same owner, not
+                // a JSON/file store: memory writes join the workspace database.
+                let memory_scope = crate::state::business_schema::business_scope_id(&database);
+                let memory_store: Arc<dyn Store> = Arc::new(
+                    echo_agent::memory::SqliteMemoryKv::new(database.clone(), memory_scope)
+                        .map_err(|error| {
+                            anyhow::anyhow!("Failed to prepare workspace memory KV store: {error}")
+                        })?,
+                );
+                let deletion_service = Arc::new(ConversationDeletionService::from_database(
+                    database.clone(),
+                    prepare_product_data_io,
+                )?);
                 workspace.root = root;
                 workspace.refresh_product_data_generation();
+                let verified_application_files =
+                    crate::application_backup::VerifiedApplicationBackup::capture_managed_files(
+                        &state_dir, &database,
+                    )?
+                    .map(
+                        |backup| -> anyhow::Result<
+                            Arc<dyn crate::application_backup::VerifiedApplicationFileResolver>,
+                        > {
+                            anyhow::ensure!(
+                                backup.matches_database(&database)?,
+                                "restored application package belongs to another SQLite database"
+                            );
+                            anyhow::ensure!(
+                                backup.scope_id()? == workspace.id.as_str(),
+                                "restored application package belongs to another workspace scope"
+                            );
+                            Ok(backup)
+                        },
+                    )
+                    .transpose()?;
                 Ok::<Self, anyhow::Error>(Self {
+                    _business_runtime_authority: business_runtime_authority,
                     workspace,
                     state_dir,
+                    #[cfg(test)]
                     tasks_dir,
                     conversation_store,
                     runtime_state_store,
                     memory_store,
+                    tool_executions,
+                    chat_events,
+                    trace_store,
+                    artifact_config,
+                    verified_application_files,
                     deletion_service,
+                    business_database: database,
                 })
             })
             .await
@@ -287,6 +346,7 @@ impl WorkspaceRuntimeResources {
         &self.state_dir
     }
 
+    #[cfg(test)]
     pub(crate) fn tasks_dir(&self) -> &Path {
         &self.tasks_dir
     }
@@ -301,6 +361,32 @@ impl WorkspaceRuntimeResources {
 
     pub(crate) fn memory_store(&self) -> Arc<dyn Store> {
         self.memory_store.clone()
+    }
+
+    pub(crate) fn tool_executions(&self) -> Arc<crate::tool_execution::ToolExecutionRepository> {
+        self.tool_executions.clone()
+    }
+
+    pub(crate) fn chat_events(&self) -> Arc<crate::chat_event_log::ChatEventLog> {
+        self.chat_events.clone()
+    }
+
+    pub(crate) fn trace_store(&self) -> Arc<dyn echo_agent::trace::RunStore> {
+        self.trace_store.clone()
+    }
+
+    pub(crate) fn artifact_config(&self) -> echo_agent::tools::artifact::ToolOutputArtifactConfig {
+        self.artifact_config.clone()
+    }
+
+    pub(crate) fn verified_application_file_resolver(
+        &self,
+    ) -> Option<Arc<dyn crate::application_backup::VerifiedApplicationFileResolver>> {
+        self.verified_application_files.clone()
+    }
+
+    pub(crate) fn business_database(&self) -> echo_agent::sqlite::SqliteDatabase {
+        self.business_database.clone()
     }
 
     pub(crate) fn deletion_service(&self) -> Arc<ConversationDeletionService> {
@@ -556,9 +642,12 @@ impl WorkspaceRuntimeHost {
                 {
                     anyhow::bail!("workspace TaskRuntime operation admission is closed");
                 }
+                // TaskRuntime current state lives in the workspace business
+                // database; the file shadow is no longer a production authority.
+                let business_database = self.resources.business_database();
                 let store = Arc::new(
-                    TaskRuntimeStore::open_for_workspace(
-                        self.resources.tasks_dir(),
+                    TaskRuntimeStore::open_for_workspace_sqlite(
+                        business_database,
                         self.id().to_string(),
                     )?
                     .with_subagent_depth_defaults(self.subagent_depth_defaults.clone()),
@@ -651,14 +740,24 @@ impl WorkspaceRuntimeHost {
                             &workspace.opaque_product_data_generation(),
                         ).map_err(anyhow::Error::msg)? => (owner, generation, false),
                     _ => {
-                        let owner = Arc::new(ReviewIntegration::new_scoped_with_project_root(
-                            echo_agent::evolution::ReviewConfig::default(),
-                            self.resources.state_dir().to_path_buf(),
-                            self.resources.memory_store(),
-                            workspace.id.to_string(),
-                            workspace.opaque_product_data_generation(),
-                            project_root.clone(),
-                        ).with_project_file_system(self.project_file_system.clone()));
+                        let database = self.resources.business_database();
+                        let scope = crate::state::business_schema::business_scope_id(&database);
+                        let evolution = Arc::new(
+                            crate::evolution::sqlite_ops::EvolutionStore::new(database, scope)
+                                .map_err(|error| anyhow::anyhow!(error.to_string()))?,
+                        );
+                        let owner = Arc::new(
+                            ReviewIntegration::new_scoped_with_project_root(
+                                echo_agent::evolution::ReviewConfig::default(),
+                                self.resources.state_dir().to_path_buf(),
+                                self.resources.memory_store(),
+                                workspace.id.to_string(),
+                                workspace.opaque_product_data_generation(),
+                                project_root.clone(),
+                            )
+                            .with_project_file_system(self.project_file_system.clone())
+                            .with_evolution_store(evolution),
+                        );
                         let generation = owner
                             .lease_generation()
                             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -695,6 +794,11 @@ impl WorkspaceRuntimeHost {
                         conversation_store: self.resources.conversation_store(),
                         state_store: self.resources.runtime_state_store(),
                         memory_store,
+                        // A workspace's diagnostic rows use its own business
+                        // owner; inheriting the seed pool would route them to
+                        // the global database after a workspace switch.
+                        run_store: self.resources.trace_store(),
+                        chat_events: self.resources.chat_events(),
                         task_runtime_store: task_runtime.clone(),
                         review_integration: review_integration.clone(),
                         execution_scope: self.execution_scope(),
@@ -742,6 +846,7 @@ impl WorkspaceRuntimeHost {
                         task_runtime,
                         review_integration,
                         plugin_runtime,
+                        control_binding: crate::agent_control::AgentControlBindingSlot::new(),
                     },
                 );
                 // Shutdown can close a borrowed owner while the pool is being
@@ -819,9 +924,6 @@ impl WorkspaceRuntimeHost {
                 })?;
             }
         }
-        if let Err(error) = store.shutdown_hook_events().await {
-            errors.push(format!("task hooks: {error}"));
-        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -877,6 +979,11 @@ impl WorkspaceRuntimeHost {
 impl WorkspaceExecutionRuntime {
     pub(crate) fn primary_agent(&self) -> crate::agent_handle::AgentHandle {
         self.primary_agent.clone()
+    }
+
+    /// Publication slot for this owner's Agent control-tool binding.
+    pub(crate) fn control_binding(&self) -> &crate::agent_control::AgentControlBindingSlot {
+        &self.control_binding
     }
 
     pub(crate) fn pool(&self) -> Arc<AgentPool> {
@@ -950,9 +1057,6 @@ impl WorkspaceExecutionRuntime {
             && let Err(error) = plugin_runtime.shutdown().await
         {
             errors.push(format!("plugin runtime: {error}"));
-        }
-        if let Err(error) = self.task_runtime.shutdown_hook_events().await {
-            errors.push(format!("task hooks: {error}"));
         }
         if errors.is_empty() {
             Ok(())
@@ -1115,6 +1219,20 @@ impl WorkspaceRuntimeRegistry {
 
     fn product_data_io(&self) -> crate::product_data_io::ProductDataIoService {
         self.product_data_io.clone()
+    }
+
+    /// Return the one loaded host for a workspace, opening it on first use.
+    /// Background scans must leave an inactive SSH project dormant. A loaded
+    /// host still owns its original recovery/settlement debt after disconnect.
+    pub(crate) async fn can_open_in_background(&self, workspace: &Workspace) -> bool {
+        matches!(
+            workspace.project_location(),
+            super::ProjectLocation::Local { .. }
+        ) || self.loaded_host(&workspace.id).await.is_some()
+            || self
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.project_ssh(workspace.id.as_str()).is_ok())
     }
 
     /// Return the one loaded host for a workspace, opening it on first use.
@@ -1344,34 +1462,64 @@ impl WorkspaceRuntimeRegistry {
     pub(crate) async fn resolve_run_owner(
         &self,
         global_store: Option<Arc<TaskRuntimeStore>>,
+        global_tools: Arc<crate::tool_execution::ToolExecutionRepository>,
+        global_chat_events: Arc<crate::chat_event_log::ChatEventLog>,
         run_id: &str,
-    ) -> anyhow::Result<Option<(Arc<TaskRuntimeStore>, crate::tasks::task_runtime::TaskRun)>> {
-        let mut stores = Vec::new();
+    ) -> anyhow::Result<
+        Option<(
+            crate::tool_execution_projection::ToolProjectionOwner,
+            crate::tasks::task_runtime::TaskRun,
+        )>,
+    > {
+        use crate::tool_execution_projection::ToolProjectionOwner;
+        let mut candidates = Vec::new();
         if let Some(store) = global_store {
-            stores.push(store);
+            candidates.push((store, global_tools, None));
         }
         {
             let hosts = self.hosts.lock().await;
             for host in hosts.values() {
-                if let Some(store) = host.task_runtime.get()
-                    && !stores.iter().any(|candidate| Arc::ptr_eq(candidate, store))
-                {
-                    stores.push(Arc::clone(store));
+                if let Some(store) = host.task_runtime.get() {
+                    if candidates
+                        .iter()
+                        .any(|(candidate, _, _)| Arc::ptr_eq(candidate, store))
+                    {
+                        continue;
+                    }
+                    // Retain the exact host instance, never just its name. An
+                    // unrelated closing host need not admit a new control.
+                    candidates.push((
+                        store.clone(),
+                        host.resources().tool_executions(),
+                        Some(host.clone()),
+                    ));
                 }
             }
         }
-        let run_id = run_id.to_string();
-        tokio::task::spawn_blocking(move || {
-            let mut owner: Option<(Arc<TaskRuntimeStore>, crate::tasks::task_runtime::TaskRun)> =
-                None;
-            for store in stores {
+        let run_id = run_id.to_owned();
+        let selected = tokio::task::spawn_blocking(move || {
+            type SelectedRunOwner = (
+                Arc<TaskRuntimeStore>,
+                crate::tasks::task_runtime::TaskRun,
+                Arc<crate::tool_execution::ToolExecutionRepository>,
+                Option<Arc<WorkspaceRuntimeHost>>,
+            );
+            let mut selected: Option<SelectedRunOwner> = None;
+            for (store, repository, host) in candidates {
                 let Some(run) = store
                     .get_run(&run_id)
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?
                 else {
                     continue;
                 };
-                if let Some((_, previous)) = owner.as_ref() {
+                let actual = store.sqlite_database_id().ok_or_else(|| {
+                    anyhow::anyhow!("Task projection requires the actual SQLite owner identity")
+                })?;
+                anyhow::ensure!(
+                    actual == repository.database_id()?,
+                    "Task store and tool repository have different original databases"
+                );
+                if let Some((_, previous, _, _)) = selected.as_ref() {
                     anyhow::bail!(
                         "TaskRun '{}' has multiple runtime owners ('{}' and '{}')",
                         run_id,
@@ -1379,12 +1527,57 @@ impl WorkspaceRuntimeRegistry {
                         run.workspace_id
                     );
                 }
-                owner = Some((store, run));
+                selected = Some((store, run, repository, host));
             }
-            Ok(owner)
+            Ok::<_, anyhow::Error>(selected)
         })
         .await
-        .map_err(|error| anyhow::anyhow!("TaskRun owner lookup task failed: {error}"))?
+        .map_err(|error| anyhow::anyhow!("TaskRun owner lookup task failed: {error}"))??;
+        let Some((store, run, repository, host)) = selected else {
+            return Ok(None);
+        };
+        let owner = if let Some(host) = host {
+            // A and StoreA remain retained across this await. This method
+            // validates the same Arc under membership lock; replacement B is
+            // rejected rather than looked up as a new owner for A's result.
+            let lease = self.acquire_control_for_host(&host).await?;
+            ToolProjectionOwner::retained(
+                repository,
+                Some(store),
+                host.resources().chat_events(),
+                lease,
+            )
+        } else {
+            ToolProjectionOwner::retained(repository, Some(store), global_chat_events, ())
+        };
+        Ok(Some((owner, run)))
+    }
+
+    /// Re-admit a cached address only in its already captured physical owner.
+    /// The registry membership lock and original host control are one cut.
+    pub(crate) async fn tool_projection_owner(
+        &self,
+        workspace_id: &str,
+        database_id: &str,
+    ) -> anyhow::Result<crate::tool_execution_projection::ToolProjectionOwner> {
+        let hosts = self.hosts.lock().await;
+        let host = hosts
+            .get(&WorkspaceId::from_raw(workspace_id.to_owned()))
+            .ok_or_else(|| anyhow::anyhow!("original workspace tool owner is not loaded"))?;
+        let lease = host.acquire_control_lease()?;
+        let repository = host.resources().tool_executions();
+        anyhow::ensure!(
+            repository.database_id()? == database_id,
+            "original tool projection database was replaced"
+        );
+        Ok(
+            crate::tool_execution_projection::ToolProjectionOwner::retained(
+                repository,
+                host.task_runtime.get().cloned(),
+                host.resources().chat_events(),
+                lease,
+            ),
+        )
     }
 
     /// Pin every initialized workspace execution generation for one global
@@ -1559,6 +1752,31 @@ mod tests {
     use crate::agent_handle::AgentHandle;
     use crate::workspace::{WorkspaceId, WorkspaceKind, WorkspaceMetadata};
 
+    fn seed_fork_services(
+        root: &std::path::Path,
+    ) -> Result<
+        (
+            Arc<crate::tasks::task_runtime::command_cells::CommandCellRuntimeService>,
+            crate::product_data_io::ProductDataIoService,
+        ),
+        String,
+    > {
+        let io = crate::product_data_io::ProductDataIoService::new();
+        let events = Arc::new(
+            crate::chat_event_log::ChatEventLog::open(
+                root.join("seed-chat-events"),
+                crate::chat_event_log::ChatEventRetention::default(),
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let cells = crate::tasks::task_runtime::command_cells::CommandCellRuntimeService::new(
+            Arc::new(echo_agent::sandbox::SandboxManager::local_sandbox()),
+            events,
+            io.clone(),
+        )?;
+        Ok((cells, io))
+    }
+
     fn workspace(name: &str, root: PathBuf) -> Workspace {
         Workspace {
             id: WorkspaceId::from_name(name),
@@ -1573,6 +1791,613 @@ mod tests {
             created_at: Utc::now(),
             last_active: Utc::now(),
         }
+    }
+
+    #[derive(Default, serde::Serialize)]
+    struct WorkspaceToolProjectionObservation {
+        events: Vec<serde_json::Value>,
+        updates: Vec<crate::tool_execution::ToolExecutionSummary>,
+        errors: Vec<String>,
+    }
+
+    struct WorkspaceToolProjectionSink {
+        projector: crate::tool_execution_projection::ToolExecutionProjector,
+        workspace: String,
+        observed: Arc<std::sync::Mutex<WorkspaceToolProjectionObservation>>,
+    }
+
+    struct WorkspaceToolScopeSink;
+    impl crate::chat_driver::ChatSink for WorkspaceToolScopeSink {
+        fn on_event(&self, _event: crate::chat_driver::ChatDriverEvent) -> bool {
+            true
+        }
+    }
+
+    const WORKSPACE_BACKUP_CHILD: &str =
+        "workspace::runtime::tests::workspace_tool_trace_backup_child";
+    const WORKSPACE_BACKUP_MODE: &str = "ECHO_WORKSPACE_BACKUP_CHILD_MODE";
+    const WORKSPACE_BACKUP_MANIFEST: &str = "ECHO_WORKSPACE_BACKUP_CHILD_MANIFEST";
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct WorkspaceBackupManifest {
+        source_database: PathBuf,
+        source_state_dir: PathBuf,
+        backup: PathBuf,
+        product_generation: String,
+        database_id: String,
+        detail_ref: String,
+        output_sha256: String,
+        result_sha256: String,
+        trace_run_id: String,
+        trace_event_count: u64,
+    }
+
+    fn payload_sha256(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    async fn workspace_backup_child(mode: &str, manifest: &Path) -> anyhow::Result<()> {
+        let mode = mode.to_owned();
+        let manifest = manifest.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let executable=std::env::current_exe()?;
+            let output=std::process::Command::new(&executable)
+                .args(["--exact",WORKSPACE_BACKUP_CHILD,"--ignored","--nocapture","--test-threads=1"])
+                .env(WORKSPACE_BACKUP_MODE,&mode).env(WORKSPACE_BACKUP_MANIFEST,&manifest)
+                .env("EKO_DATA_DIR",manifest.parent().ok_or_else(||anyhow::anyhow!("manifest parent absent"))?.join("child-user-data"))
+                .output()?;
+            let root=manifest.parent().ok_or_else(||anyhow::anyhow!("manifest parent absent"))?;
+            std::fs::write(root.join(format!("{mode}.stdout")),&output.stdout)?;
+            std::fs::write(root.join(format!("{mode}.stderr")),&output.stderr)?;
+            std::fs::write(root.join(format!("{mode}.receipt.json")),serde_json::to_vec_pretty(&serde_json::json!({
+                "executable":executable,"sha256":payload_sha256(&std::fs::read(&executable)?),"selector":WORKSPACE_BACKUP_CHILD,"mode":mode,
+                "status_code":output.status.code(),"success":output.status.success(),"child_armed":true,
+            }))?)?;
+            // Preserve the child's original bytes outside this TempDir through
+            // the parent's raw log; each mode remains an independently armed test.
+            println!("WORKSPACE_BACKUP_CHILD_ORIGINAL:{}", serde_json::to_string(&serde_json::json!({
+                "executable": executable, "sha256": payload_sha256(&std::fs::read(&executable)?),
+                "selector": WORKSPACE_BACKUP_CHILD, "mode": mode,
+                "status_code": output.status.code(), "success": output.status.success(),
+                "stdout_hex": hex::encode(&output.stdout), "stderr_hex": hex::encode(&output.stderr),
+                "manifest_hex": hex::encode(std::fs::read(&manifest)?),
+            }))?);
+            anyhow::ensure!(output.status.success(),"workspace backup child {mode} failed: {}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            anyhow::ensure!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed; 0 failed;"),
+                "workspace backup child {mode} did not execute its exact nonzero test");
+            Ok::<(),anyhow::Error>(())
+        }).await??;
+        Ok(())
+    }
+
+    /// The normal parent below invokes this exact helper in an isolated process.
+    #[tokio::test]
+    #[ignore = "由workspace备份父用例显式设置manifest并在独立子进程运行"]
+    async fn workspace_tool_trace_backup_child() -> anyhow::Result<()> {
+        use echo_agent::trace::{RunStore, SqliteRunStore};
+        let mode = std::env::var(WORKSPACE_BACKUP_MODE)?;
+        let manifest: WorkspaceBackupManifest = serde_json::from_slice(&std::fs::read(
+            std::env::var_os(WORKSPACE_BACKUP_MANIFEST)
+                .ok_or_else(|| anyhow::anyhow!("workspace backup manifest is absent"))?,
+        )?)?;
+        if mode == "live-owner" || mode == "released-owner" {
+            let database = crate::state::sqlite::open_workspace_database(
+                &manifest.source_database,
+                &manifest.product_generation,
+                "a",
+            )?;
+            let authority =
+                crate::state::business_authority::BusinessRuntimeAuthority::acquire(&database, "a");
+            if mode == "live-owner" {
+                let error = authority.err().ok_or_else(|| {
+                    anyhow::anyhow!("second process acquired the live workspace producer lease")
+                })?;
+                anyhow::ensure!(
+                    error.to_string().contains("already owned"),
+                    "unexpected producer admission failure: {error}"
+                );
+            } else {
+                drop(authority?);
+            }
+            return Ok(());
+        }
+        anyhow::ensure!(mode == "backup-read", "unknown workspace backup child mode");
+        assert!(
+            !manifest.source_database.exists(),
+            "source A database is still available to the cold reader"
+        );
+        assert!(
+            !manifest.source_state_dir.exists(),
+            "source A state root is still available to the cold reader"
+        );
+        // The first open validates the complete snapshot using a read-only
+        // SQLite connection, before any domain reader is constructed.
+        let inspection = crate::application_backup::inspect_application_snapshot(&manifest.backup)?;
+        assert_eq!(inspection.database_id, manifest.database_id);
+        assert_eq!(inspection.workspace_id.as_deref(), Some("a"));
+        let database = crate::state::sqlite::open_workspace_database(
+            &manifest.backup,
+            &manifest.product_generation,
+            "a",
+        )?;
+        let tools =
+            crate::tool_execution::ToolExecutionRepository::from_database(database.clone())?;
+        tools.validate_detail_binding(
+            "a",
+            "owner-conversation",
+            &manifest.database_id,
+            &manifest.detail_ref,
+        )?;
+        let display = tools.display_manifest("a", &manifest.detail_ref)?;
+        assert!(display.result.is_some());
+        let canonical = tools.detail_manifest("a", &manifest.detail_ref)?;
+        let result = canonical
+            .result
+            .ok_or_else(|| anyhow::anyhow!("backup lacks canonical tool result"))?;
+        assert!(
+            result.artifact.is_none(),
+            "this workspace fixture qualifies only inline database payloads"
+        );
+        assert_eq!(
+            payload_sha256(result.output.as_bytes()),
+            manifest.output_sha256
+        );
+        assert_eq!(
+            payload_sha256(&echo_agent::utils::canonical_json::canonical_json_bytes(
+                &result
+            )?),
+            manifest.result_sha256
+        );
+        let mut cursor = None;
+        let mut output = String::new();
+        loop {
+            let page = tools.read_output("a", &manifest.detail_ref, cursor.as_deref(), 4)?;
+            assert!(
+                page.chunks
+                    .iter()
+                    .map(|chunk| chunk.text.len())
+                    .sum::<usize>()
+                    <= 4
+            );
+            for chunk in page.chunks {
+                output.push_str(&chunk.text);
+            }
+            if page.complete {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+            cursor = Some(
+                page.next_cursor
+                    .ok_or_else(|| anyhow::anyhow!("tool page lost continuation"))?,
+            );
+        }
+        assert_eq!(payload_sha256(output.as_bytes()), manifest.output_sha256);
+        let traces = SqliteRunStore::for_database(database)?;
+        let header = traces
+            .load_trace_header(&manifest.trace_run_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("backup lacks selected trace"))?;
+        assert_eq!(header.snapshot.event_count, manifest.trace_event_count);
+        let mut cursor = None;
+        let mut count = 0u64;
+        loop {
+            let page = traces
+                .read_event_page(&header.snapshot, cursor.as_deref(), 1, 1024)
+                .await?;
+            assert!(page.items.len() <= 1);
+            for item in page.items {
+                let bytes = if let Some(json) = item.canonical_json {
+                    json.into_bytes()
+                } else {
+                    let mut bytes = Vec::new();
+                    let mut offset = 0;
+                    loop {
+                        let part = traces
+                            .read_event_content(&item.content_ref, offset, 1024)
+                            .await?;
+                        assert!(part.bytes.len() <= 1024);
+                        bytes.extend(part.bytes);
+                        if part.complete {
+                            assert!(part.next_offset.is_none());
+                            break;
+                        }
+                        offset = part
+                            .next_offset
+                            .ok_or_else(|| anyhow::anyhow!("trace range lost continuation"))?;
+                    }
+                    bytes
+                };
+                assert_eq!(payload_sha256(&bytes), item.content_ref.sha256);
+                let _: echo_agent::trace::RunEvent = serde_json::from_slice(&bytes)?;
+                count += 1;
+            }
+            if page.complete {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+            cursor = Some(
+                page.next_cursor
+                    .ok_or_else(|| anyhow::anyhow!("trace page lost continuation"))?,
+            );
+        }
+        assert_eq!(count, manifest.trace_event_count);
+        assert_eq!(
+            u64::try_from(
+                traces
+                    .load(&manifest.trace_run_id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("full trace capability missing"))?
+                    .events
+                    .len()
+            )?,
+            count
+        );
+        Ok(())
+    }
+
+    #[async_trait::async_trait]
+    impl echo_agent::runtime::EventSink for WorkspaceToolProjectionSink {
+        async fn on_event(
+            &self,
+            event: echo_agent::agent::EventEnvelope,
+        ) -> echo_agent::error::Result<echo_agent::runtime::SinkControl> {
+            use echo_agent::agent::AgentEvent;
+            let safe = |text: &str| echo_agent::utils::retention::redact_secrets(text);
+            let payload = match &event.payload {
+                AgentEvent::ExecutionStatus(status) => {
+                    serde_json::json!({"kind":"execution_status","execution_id":status.execution_id,"sequence":status.sequence.to_string(),"phase":status.phase,"status":status.status,"adapter_generated":status.adapter_generated,"reason":status.reason.as_deref().map(safe)})
+                }
+                AgentEvent::ToolCall {
+                    call_id,
+                    invocation,
+                } => {
+                    serde_json::json!({"kind":"tool_call","call_id":call_id,"requested_name":invocation.requested_name,"name":invocation.name,
+                    "requested_path":invocation.requested_args.get("path").and_then(serde_json::Value::as_str),"effective_path":invocation.args.get("path").and_then(serde_json::Value::as_str),
+                    "requested_args_sha256":payload_sha256(&echo_agent::utils::canonical_json::canonical_json_bytes(&invocation.requested_args).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?),
+                    "args_sha256":payload_sha256(&echo_agent::utils::canonical_json::canonical_json_bytes(&invocation.args).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?)})
+                }
+                AgentEvent::ToolResult {
+                    call_id,
+                    name,
+                    result,
+                } => {
+                    serde_json::json!({"kind":"tool_result","call_id":call_id,"name":name,"success":result.success,"failure":result.failure.as_ref().map(|failure|safe(&format!("{failure:?}"))),"error":result.error.as_deref().map(safe),"output_bytes":result.output.len(),"output_sha256":payload_sha256(result.output.as_bytes())})
+                }
+                AgentEvent::LlmUsage {
+                    model,
+                    prompt_tokens,
+                    completion_tokens,
+                    usage_reported,
+                    observation,
+                    ..
+                } => {
+                    serde_json::json!({"kind":"llm_usage","model":model,"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,"usage_reported":usage_reported,"observation":observation.as_ref().map(|value|safe(&format!("{value:?}")))})
+                }
+                AgentEvent::Error {
+                    source,
+                    message,
+                    failure,
+                } => {
+                    serde_json::json!({"kind":"error","source":source,"message":safe(message),"failure":safe(&format!("{failure:?}"))})
+                }
+                other => {
+                    serde_json::json!({"kind":"other","discriminant":format!("{:?}",std::mem::discriminant(other))})
+                }
+            };
+            self.observed.lock().unwrap_or_else(|error|error.into_inner()).events.push(serde_json::json!({"sequence":event.sequence.to_string(),"envelope_execution_id":event.execution_id,"conversation_id":event.conversation_id,"message_id":event.message_id,"turn_id":event.turn_id,"payload":payload}));
+            let projected = self.projector.project_agent_event(
+                &self.workspace,
+                &event.payload,
+                Some("owner-conversation"),
+                "owner-root",
+                "owner-turn",
+            );
+            match &projected {
+                Ok(updates) => self
+                    .observed
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .updates
+                    .extend(updates.iter().map(|update| update.summary.clone())),
+                Err(error) => self
+                    .observed
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .errors
+                    .push(safe(&error.to_string())),
+            }
+            projected.map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            Ok(echo_agent::runtime::SinkControl::Continue)
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_agent_tool_and_trace_are_readable_from_only_its_consistent_backup()
+    -> anyhow::Result<()> {
+        use echo_agent::trace::{RunStore, SqliteRunStore};
+        let temp = tempfile::tempdir()?;
+        let global_database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+            temp.path().join("global.sqlite"),
+            "global-generation",
+            "global",
+        )?;
+        let global_tools =
+            crate::tool_execution::ToolExecutionRepository::from_database(global_database.clone())?;
+        let primary = echo_agent::agent::ReactAgentBuilder::new()
+            .llm_client(Arc::new(MockLlmClient::new()))
+            .with_run_store(Arc::new(SqliteRunStore::for_database(
+                global_database.clone(),
+            )?))
+            .system_prompt("workspace tool ownership seed")
+            .build()?;
+        let seed_io = crate::product_data_io::ProductDataIoService::new();
+        let seed_cells = crate::tasks::task_runtime::command_cells::CommandCellRuntimeService::new(
+            Arc::new(echo_agent::sandbox::SandboxManager::local_sandbox()),
+            Arc::new(crate::chat_event_log::ChatEventLog::from_database(
+                global_database.clone(),
+            )?),
+            seed_io.clone(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let seed = Arc::new(
+            AgentPool::new_for_test(AgentHandle::new(primary), None, None, 4, false)
+                .await
+                .with_workspace_fork_services_for_test(seed_cells.clone(), seed_io.clone())?,
+        );
+        let root_a = temp.path().join("a");
+        let root_b = temp.path().join("b");
+        std::fs::create_dir_all(&root_a)?;
+        std::fs::create_dir_all(&root_b)?;
+        let input = root_a.join("owned.txt");
+        std::fs::write(&input, "原工作区工具正文🙂")?;
+        let mock = Arc::new(
+            MockLlmClient::new()
+                // Pooled Echo Agents classify through this same transport
+                // before ReAct. The owned Critic also consumes its JSON reply
+                // from this transport after the final answer candidate.
+                .with_response(r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#)
+                .then_tool_call(
+                    "original-call",
+                    "read_file",
+                    serde_json::json!({"path":input}).to_string(),
+                )
+                .with_response("done")
+                .with_response(
+                    r#"{"score":9.0,"passed":true,"feedback":"The requested local file was read.","suggestions":[]}"#,
+                ),
+        );
+        seed.set_llm_client_override_for_test(mock.clone()).await;
+        let registry = WorkspaceRuntimeRegistry::new();
+        let host_a = registry.get_or_open(workspace("a", root_a)).await?;
+        let host_b = registry.get_or_open(workspace("b", root_b)).await?;
+        let execution = host_a.get_or_open_execution(&seed).await?;
+        let model_after_host =
+            serde_json::json!({"calls":mock.call_count(),"remaining":mock.remaining()});
+        let lease = execution.pool().acquire("owner-conversation").await?;
+        let agent = lease.agent();
+        let model_after_acquire =
+            serde_json::json!({"calls":mock.call_count(),"remaining":mock.remaining()});
+        let expected_client: Arc<dyn echo_agent::llm::LlmClient> = mock.clone();
+        let agent_configuration=agent.read(|agent|serde_json::json!({"tool_names":agent.tool_names(),"working_dir":agent.working_dir(),"mock_client_is_exact":agent.llm_client().is_some_and(|client|Arc::ptr_eq(client,&expected_client)),"model":agent.llm_client().map(|client|client.model_name().to_owned())})).await;
+        let observed = Arc::new(std::sync::Mutex::new(
+            WorkspaceToolProjectionObservation::default(),
+        ));
+        let sink = WorkspaceToolProjectionSink {
+            projector: crate::tool_execution_projection::ToolExecutionProjector::new(
+                host_a.resources().tool_executions(),
+                None,
+            ),
+            workspace: "a".into(),
+            observed: observed.clone(),
+        };
+        let task_runtime = host_a.task_runtime().await?;
+        let _source_lifetime = task_runtime.test_resource_scope();
+        let resources = Arc::new(crate::chat_resources::ChatResources {
+            execution_scope: host_a.execution_scope(),
+            workspace_io_receipt: None,
+            pool: Some(execution.pool()),
+            store: Some(task_runtime),
+            sink: Arc::new(WorkspaceToolScopeSink),
+            webhook_emitter: None,
+            conv_id: Some("owner-conversation".into()),
+            root_message_id: "owner-root".into(),
+            attachments: Vec::new(),
+            cancel: echo_agent::agent::CancellationToken::new(),
+            review_integration: None,
+            memory_generation: None,
+            human_loop_provider: None,
+        });
+        let resource_guards = {
+            let control = registry.acquire_control_for_host(&host_a).await?;
+            let project = crate::state::ScopedProjectResources {
+                host: host_a.clone(),
+                workspace: host_a.workspace().await,
+                working_dir: host_a.execution_scope().root().to_path_buf(),
+                files: host_a.project_file_system(),
+                executor: host_a.project_executor(),
+                lifetime: control.io_lifetime(),
+            };
+            project.resource_guards()
+        };
+        let driven = agent
+            .read_async(move |agent| {
+                Box::pin(async move {
+                    let identity =
+                        echo_agent::agent::EventIdentity::new("owner-stream", "owner-turn")?
+                            .with_conversation_id("owner-conversation")?
+                            .with_message_id("owner-root")?
+                            .with_execution_id("owner-execution")?;
+                    let tool_execution_scope =
+                        crate::chat_resources::ChatToolExecutionScope::capture_root(
+                            resources,
+                            identity.clone(),
+                        )
+                        .map_err(echo_agent::error::ReactError::Other)?;
+                    let request =
+                        echo_agent::runtime::TurnRequest::new(identity, "read the local fixture")
+                            .mode(echo_agent::runtime::TurnMode::Execute)
+                            .invocation(echo_agent::agent::AgentInvocationContext {
+                                tool_execution_scope: Some(tool_execution_scope),
+                                resource_guards,
+                                runtime: Some(echo_agent::tools::ExternalRunContext {
+                                    conversation_id: Some("owner-conversation".into()),
+                                    turn_id: Some("owner-turn".into()),
+                                    message_id: Some("owner-root".into()),
+                                    execution_id: Some("owner-execution".into()),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            });
+                    echo_agent::runtime::AgentTurnDriver
+                        .drive(agent, request, &sink)
+                        .await
+                })
+            })
+            .await;
+        let tools = host_a.resources().tool_executions();
+        let small_summaries = tools.checked_summaries_for_conversation("a", "owner-conversation");
+        let request_shapes=mock.all_calls().iter().map(|messages|messages.iter().map(|message|serde_json::json!({"role":format!("{:?}",message.role),"content_bytes":message.content.as_text_ref().map(str::len)})).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let receipt = driven
+            .as_ref()
+            .map(|value| echo_agent::utils::retention::redact_secrets(&format!("{value:?}")))
+            .map_err(|error| echo_agent::utils::retention::redact_secrets(&format!("{error:?}")));
+        let diagnostic = serde_json::json!({"schema":"workspace-tool-projection-diagnostic-v1","after_host":model_after_host,"after_acquire":model_after_acquire,"agent":agent_configuration,
+            "model_calls":mock.call_count(),"model_remaining":mock.remaining(),"request_tool_counts":mock.all_tool_counts(),"request_shapes":request_shapes,"receipt":receipt,
+            "sink":&*observed.lock().unwrap_or_else(|error|error.into_inner()),"database_id":tools.database_id()?,"query":{"workspace_id":"a","conversation_id":"owner-conversation","owner_message_id":"owner-root","call_id":"original-call"},
+            "all_small_summaries":small_summaries.as_ref().map_err(|error|error.to_string())});
+        eprintln!(
+            "WORKSPACE_TOOL_PROJECTION_DIAGNOSTIC:{}",
+            serde_json::to_string(&diagnostic)?
+        );
+        let receipt = driven?;
+        anyhow::ensure!(
+            matches!(
+                &receipt.outcome,
+                echo_agent::runtime::TurnOutcome::Completed
+            ),
+            "normal Agent turn did not complete: {receipt:?}"
+        );
+        small_summaries?;
+
+        let summary = tools
+            .checked_summary_for(
+                "a",
+                &crate::tool_execution::ToolExecutionOwner::Chat {
+                    message_id: "owner-root".into(),
+                },
+                "original-call",
+            )?
+            .ok_or_else(|| {
+                anyhow::anyhow!("normal Agent tool did not reach its workspace projection")
+            })?;
+        assert_eq!(
+            summary.database_id,
+            host_a.resources().business_database().database_id()
+        );
+        assert!(summary.status != crate::tool_execution::ToolExecutionStatus::Running);
+        assert!(
+            global_tools
+                .checked_summaries_for_conversation("a", "owner-conversation")?
+                .is_empty()
+        );
+        assert!(
+            host_b
+                .resources()
+                .tool_executions()
+                .checked_summaries_for_conversation("a", "owner-conversation")?
+                .is_empty()
+        );
+        let canonical = tools.detail_manifest("a", &summary.detail_ref)?;
+        assert!(
+            canonical
+                .result
+                .as_ref()
+                .is_some_and(|result| result.success && result.output.contains("原工作区工具正文"))
+        );
+        let canonical_result = canonical
+            .result
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("normal tool result is absent"))?;
+        assert!(canonical_result.artifact.is_none());
+        let output_sha256 = payload_sha256(canonical_result.output.as_bytes());
+        let result_sha256 = payload_sha256(
+            &echo_agent::utils::canonical_json::canonical_json_bytes(canonical_result)?,
+        );
+        let traces = SqliteRunStore::for_database(host_a.resources().business_database())?
+            .list_all(10)
+            .await?;
+        assert!(
+            !traces.is_empty(),
+            "normal Agent trace missed its workspace owner"
+        );
+        assert!(
+            SqliteRunStore::for_database(global_database)?
+                .list_all(10)
+                .await?
+                .is_empty()
+        );
+        let path = temp.path().join("only-a-backup.sqlite");
+        let database = host_a.resources().business_database();
+        tokio::task::spawn_blocking(move || database.backup_to(path)).await??;
+        let backup = crate::state::sqlite::open_workspace_database(
+            &temp.path().join("only-a-backup.sqlite"),
+            host_a.workspace_io_identity().host_generation(),
+            "a",
+        )?;
+        let backup_tools =
+            crate::tool_execution::ToolExecutionRepository::from_database(backup.clone())?;
+        let restored = backup_tools.detail_manifest("a", &summary.detail_ref)?;
+        assert_eq!(
+            serde_json::to_value(canonical)?,
+            serde_json::to_value(restored)?
+        );
+        let trace_store = SqliteRunStore::for_database(backup)?;
+        let selected = trace_store
+            .load_trace_header(&traces[0].run_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("trace absent from workspace backup"))?;
+        assert!(
+            trace_store
+                .read_event_page(&selected.snapshot, None, 1, 1024)
+                .await?
+                .items
+                .len()
+                <= 1
+        );
+        assert!(trace_store.load(&traces[0].run_id).await?.is_some());
+        let manifest = WorkspaceBackupManifest {
+            source_database: host_a.resources().business_database().path().to_path_buf(),
+            source_state_dir: host_a.resources().state_dir().to_path_buf(),
+            backup: temp.path().join("only-a-backup.sqlite"),
+            product_generation: host_a.workspace_io_identity().host_generation().to_owned(),
+            database_id: summary.database_id,
+            detail_ref: summary.detail_ref,
+            output_sha256,
+            result_sha256,
+            trace_run_id: traces[0].run_id.clone(),
+            trace_event_count: selected.snapshot.event_count,
+        };
+        let manifest_path = temp.path().join("workspace-backup-manifest.json");
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+        workspace_backup_child("live-owner", &manifest_path).await?;
+        drop(agent);
+        drop(lease);
+        drop(tools);
+        drop(execution);
+        let workspace_id = host_a.id().clone();
+        assert!(registry.shutdown_and_evict_if_idle(&workspace_id).await?);
+        drop(host_a);
+        workspace_backup_child("released-owner", &manifest_path).await?;
+        let preserved = manifest
+            .source_state_dir
+            .with_file_name("state-source-preserved");
+        std::fs::rename(&manifest.source_state_dir, &preserved)?;
+        assert!(preserved.exists());
+        workspace_backup_child("backup-read", &manifest_path).await?;
+        seed_cells.shutdown().await.map_err(anyhow::Error::msg)?;
+        seed_io.join_shutdown().await.map_err(anyhow::Error::msg)?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1788,6 +2613,7 @@ mod tests {
             .system_prompt("workspace runtime seed")
             .build()
             .map_err(|error| error.to_string())?;
+        let (seed_cells, seed_io) = seed_fork_services(temp.path())?;
         let seed = Arc::new(
             crate::agent_pool::AgentPool::new_for_test(
                 AgentHandle::new(primary),
@@ -1796,7 +2622,9 @@ mod tests {
                 4,
                 false,
             )
-            .await,
+            .await
+            .with_workspace_fork_services_for_test(seed_cells.clone(), seed_io.clone())
+            .map_err(|error| error.to_string())?,
         );
         let registry = WorkspaceRuntimeRegistry::new();
         let host_a = registry
@@ -1858,9 +2686,41 @@ mod tests {
 
         let tools_a = agent_a.read(|agent| agent.tool_names()).await;
         let tools_b = agent_b.read(|agent| agent.tool_names()).await;
-        for expected in ["task_create", "task_update", "task_list", "task_execute"] {
-            assert!(tools_a.iter().any(|name| name == expected));
-            assert!(tools_b.iter().any(|name| name == expected));
+        // 两个真实host装配相同的普通工作/运行/目标能力；Framework默认
+        // 内存图工具也必须物理退役，不能只从当前可见列表隐藏。
+        for expected in [
+            "todo_update",
+            "todo_list",
+            "agent_tool",
+            "check_run_status",
+            "cancel_run",
+        ] {
+            assert!(
+                tools_a.iter().any(|name| name == expected),
+                "workspace A lost retained tool {expected}"
+            );
+            assert!(
+                tools_b.iter().any(|name| name == expected),
+                "workspace B lost retained tool {expected}"
+            );
+        }
+        for retired in [
+            "goal_check",
+            "goal_complete",
+            "task_create",
+            "task_update",
+            "task_list",
+            "task_execute",
+            "create_complex_task",
+        ] {
+            assert!(
+                !tools_a.iter().any(|name| name == retired),
+                "workspace A retained graph tool {retired}"
+            );
+            assert!(
+                !tools_b.iter().any(|name| name == retired),
+                "workspace B retained graph tool {retired}"
+            );
         }
         let tool_manager_a = agent_a.read(|agent| agent.tool_manager().clone()).await;
         let tool_manager_b = agent_b.read(|agent| agent.tool_manager().clone()).await;
@@ -1880,6 +2740,8 @@ mod tests {
             std::env::current_dir().map_err(|error| error.to_string())?,
             process_cwd
         );
+        seed_cells.shutdown().await?;
+        seed_io.join_shutdown().await?;
         Ok(())
     }
 
@@ -1905,6 +2767,7 @@ mod tests {
             .store(store.clone())
             .system_prompt("shared review seed")
             .build()?;
+        let (seed_cells, seed_io) = seed_fork_services(temp.path()).map_err(anyhow::Error::msg)?;
         let seed = Arc::new(
             AgentPool::new_for_test(
                 AgentHandle::new(primary),
@@ -1913,7 +2776,8 @@ mod tests {
                 2,
                 false,
             )
-            .await,
+            .await
+            .with_workspace_fork_services_for_test(seed_cells.clone(), seed_io.clone())?,
         );
         let registry = WorkspaceRuntimeRegistry::new();
         let host = registry.get_or_open(workspace.clone()).await?;
@@ -1961,6 +2825,8 @@ mod tests {
         );
         registry.shutdown().await?;
         seed.shutdown().await.map_err(anyhow::Error::msg)?;
+        seed_cells.shutdown().await.map_err(anyhow::Error::msg)?;
+        seed_io.join_shutdown().await.map_err(anyhow::Error::msg)?;
         Ok(())
     }
 
@@ -1974,6 +2840,7 @@ mod tests {
             .system_prompt("workspace eviction seed")
             .build()
             .map_err(|error| error.to_string())?;
+        let (seed_cells, seed_io) = seed_fork_services(temp.path())?;
         let seed = Arc::new(
             crate::agent_pool::AgentPool::new_for_test(
                 AgentHandle::new(primary),
@@ -1982,7 +2849,9 @@ mod tests {
                 2,
                 false,
             )
-            .await,
+            .await
+            .with_workspace_fork_services_for_test(seed_cells.clone(), seed_io.clone())
+            .map_err(|error| error.to_string())?,
         );
         let registry = WorkspaceRuntimeRegistry::new();
         let workspace = workspace("evict", root);
@@ -2016,6 +2885,8 @@ mod tests {
                 .map_err(|error| error.to_string())?
         );
         assert_eq!(registry.host_count().await, 0);
+        seed_cells.shutdown().await?;
+        seed_io.join_shutdown().await?;
         Ok(())
     }
 
@@ -2130,6 +3001,7 @@ mod tests {
             .system_prompt("workspace generation seed")
             .build()
             .map_err(|error| error.to_string())?;
+        let (seed_cells, seed_io) = seed_fork_services(temp.path())?;
         let seed = Arc::new(
             crate::agent_pool::AgentPool::new_for_test(
                 AgentHandle::new(primary),
@@ -2138,7 +3010,9 @@ mod tests {
                 4,
                 false,
             )
-            .await,
+            .await
+            .with_workspace_fork_services_for_test(seed_cells.clone(), seed_io.clone())
+            .map_err(|error| error.to_string())?,
         );
         let registry = WorkspaceRuntimeRegistry::new();
         let mut runtimes = Vec::new();
@@ -2254,6 +3128,8 @@ mod tests {
             process_cwd
         );
         mcp.shutdown().await;
+        seed_cells.shutdown().await?;
+        seed_io.join_shutdown().await?;
         Ok(())
     }
 
@@ -2497,6 +3373,59 @@ mod tests {
 
         assert!(error.to_string().contains("refusing root change"));
         assert_eq!(registry.host_count().await, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preparing_a_workspace_publishes_no_file_business_persistence() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path().join("no-file-workspace");
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        let workspace = workspace("no-file-workspace", root.clone());
+        let resources = WorkspaceRuntimeResources::prepare(
+            workspace,
+            crate::product_data_io::ProductDataIoService::new(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+        // The business database is the only durable product authority created by
+        // preparing a workspace: memory KV, runtime state and conversation state
+        // share it. A reopened data root must not contain a JSONL/journal file.
+        let database_path = resources.state_dir().join("state.sqlite");
+        assert!(
+            database_path.is_file(),
+            "workspace business database was not created at {}",
+            database_path.display()
+        );
+        let mut offenders = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(directory) = stack.pop() {
+            let entries = std::fs::read_dir(&directory).map_err(|error| error.to_string())?;
+            for entry in entries {
+                let path = entry.map_err(|error| error.to_string())?.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                if name.ends_with(".jsonl")
+                    || name == "store.json"
+                    || name == "plan.json"
+                    || name == "run-state.json"
+                    || name == "history-cursor.json"
+                {
+                    offenders.push(path);
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "workspace preparation created file business persistence: {offenders:?}"
+        );
         Ok(())
     }
 }

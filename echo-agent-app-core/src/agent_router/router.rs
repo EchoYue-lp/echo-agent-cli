@@ -1,114 +1,78 @@
 impl AgentRouter {
+    /// Router whose delivery authority is its own current-format database under
+    /// `root`.
+    ///
+    /// Standalone hosts and tests use this; production wiring injects the
+    /// application database with [`Self::with_database`] instead of creating a
+    /// second database.
+    pub fn new(root: PathBuf) -> Self {
+        let authority = Arc::new(LocalDeliveryAuthority::new(root.clone()));
+        Self::with_delivery_authority(root, authority)
+    }
+
+    /// Router that writes delivery rows into an injected application database.
+    ///
+    /// The business scope is derived from the database identity, so workspace
+    /// and user databases never share delivery rows, and the delivery tables are
+    /// created idempotently in that owner before the first inbox opens.
+    pub fn with_database(
+        root: PathBuf,
+        database: echo_agent::sqlite::SqliteDatabase,
+    ) -> anyhow::Result<Self> {
+        let scope_id = crate::state::business_schema::business_scope_id(&database);
+        let authority = Arc::new(SqliteDeliveryAuthority::new(database, scope_id));
+        authority.ensure_schema()?;
+        Ok(Self::with_delivery_authority(root, authority))
+    }
+
+    /// Router that uses a caller-provided delivery authority.
+    pub(crate) fn with_delivery_authority(
+        root: PathBuf,
+        delivery: Arc<dyn AgentDeliveryAuthority>,
+    ) -> Self {
+        Self {
+            root,
+            inboxes: Arc::new(AgentInboxRegistry::default()),
+            delivery,
+        }
+    }
+
     pub fn at_default_root() -> Arc<Self> {
         Arc::new(Self::new(crate::data_root::user_data_path("agent-router")))
     }
 
-    pub fn new(root: PathBuf) -> Self {
-        Self {
-            root,
-            inboxes: Arc::new(AgentInboxRegistry::default()),
-        }
+    /// Production constructor: the application hands in its current-format user
+    /// database; the router root is only diagnostic context.
+    pub fn at_default_root_with_database(
+        database: echo_agent::sqlite::SqliteDatabase,
+    ) -> anyhow::Result<Arc<Self>> {
+        Ok(Arc::new(Self::with_database(
+            crate::data_root::user_data_path("agent-router"),
+            database,
+        )?))
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Discover inbox targets from the router-owned target manifests.
-    ///
-    /// This is metadata discovery only: delivery phases and message history
-    /// remain in each target journal. The manifest lets a cold process expose
-    /// `agent_list` without creating a second address or status store.
+    /// Discover current inbox addresses from the injected database, including
+    /// empty addresses retained independently of terminal delivery history.
     pub async fn list_targets(&self) -> Result<Vec<AgentAddress>, AgentRouterError> {
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || {
-            let inbox_root = root.join("inboxes");
-            let workspaces = match std::fs::read_dir(&inbox_root) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(source) => {
-                    return Err(AgentRouterError::Io {
-                        path: inbox_root,
-                        source,
-                    });
-                }
-            };
-            let mut targets = Vec::new();
-            for workspace_entry in workspaces {
-                let workspace_entry = workspace_entry.map_err(|source| AgentRouterError::Io {
-                    path: inbox_root.clone(),
-                    source,
-                })?;
-                let workspace_path = workspace_entry.path();
-                if !workspace_path.is_dir() {
-                    continue;
-                }
-                let conversations =
-                    std::fs::read_dir(&workspace_path).map_err(|source| AgentRouterError::Io {
-                        path: workspace_path.clone(),
-                        source,
-                    })?;
-                for conversation_entry in conversations {
-                    let conversation_entry =
-                        conversation_entry.map_err(|source| AgentRouterError::Io {
-                            path: workspace_path.clone(),
-                            source,
-                        })?;
-                    let manifest = conversation_entry.path().join("target.json");
-                    let bytes = match std::fs::read(&manifest) {
-                        Ok(bytes) => bytes,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(source) => {
-                            return Err(AgentRouterError::Io {
-                                path: manifest,
-                                source,
-                            });
-                        }
-                    };
-                    let target =
-                        serde_json::from_slice::<AgentAddress>(&bytes).map_err(|error| {
-                            AgentRouterError::Corrupt {
-                                path: manifest,
-                                message: error.to_string(),
-                            }
-                        })?;
-                    target.validate()?;
-                    targets.push(target);
-                }
-            }
-            targets.sort_by(|left, right| {
-                left.workspace_id
-                    .as_str()
-                    .cmp(right.workspace_id.as_str())
-                    .then_with(|| left.conversation_id.cmp(&right.conversation_id))
-            });
-            targets.dedup();
-            Ok(targets)
-        })
-        .await
-        .map_err(|error| AgentRouterError::Task(error.to_string()))?
+        let delivery = Arc::clone(&self.delivery);
+        tokio::task::spawn_blocking(move || delivery.metadata()?.list_targets())
+            .await
+            .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
 
-    /// Check whether an inbox target has a persisted manifest without opening
-    /// its journal. Read-only inspect/wait adapters use this to reject unknown
-    /// addresses instead of creating phantom inboxes as a side effect.
+    /// Inspect an address without opening or creating its inbox.
     pub async fn target_exists(&self, target: &AgentAddress) -> Result<bool, AgentRouterError> {
         target.validate()?;
-        let root = self.root.clone();
+        let delivery = Arc::clone(&self.delivery);
         let target = target.clone();
-        tokio::task::spawn_blocking(move || {
-            let manifest = inbox_dir(&root, &target).join("target.json");
-            match std::fs::metadata(&manifest) {
-                Ok(metadata) => Ok(metadata.is_file()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(source) => Err(AgentRouterError::Io {
-                    path: manifest,
-                    source,
-                }),
-            }
-        })
-        .await
-        .map_err(|error| AgentRouterError::Task(error.to_string()))?
+        tokio::task::spawn_blocking(move || delivery.metadata()?.target_exists(&target))
+            .await
+            .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
 
     pub fn begin_target_retirement(
@@ -147,6 +111,7 @@ impl AgentRouter {
             _marker: marker,
             root: self.root.clone(),
             inboxes: Arc::clone(&self.inboxes),
+            delivery: Arc::clone(&self.delivery),
             scope: AgentRouterRetirementScope::Target(target),
         };
         Ok(guard)
@@ -196,6 +161,7 @@ impl AgentRouter {
             _marker: marker,
             root: self.root.clone(),
             inboxes: Arc::clone(&self.inboxes),
+            delivery: Arc::clone(&self.delivery),
             scope: AgentRouterRetirementScope::Workspace(workspace_id),
         };
         Ok(guard)
@@ -219,8 +185,8 @@ impl AgentRouter {
     }
 
     pub(crate) async fn list_group_records(&self) -> Result<Vec<AgentGroup>, AgentRouterError> {
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || list_groups_sync(&root))
+        let delivery = Arc::clone(&self.delivery);
+        tokio::task::spawn_blocking(move || delivery.metadata()?.list_groups())
             .await
             .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
@@ -242,8 +208,8 @@ impl AgentRouter {
             updated_at: now,
         };
         group.validate()?;
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || create_group_sync(&root, group))
+        let delivery = Arc::clone(&self.delivery);
+        tokio::task::spawn_blocking(move || delivery.metadata()?.create_group(group))
             .await
             .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
@@ -253,8 +219,8 @@ impl AgentRouter {
         group: AgentGroup,
     ) -> Result<AgentGroup, AgentRouterError> {
         group.validate()?;
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || create_group_sync(&root, group))
+        let delivery = Arc::clone(&self.delivery);
+        tokio::task::spawn_blocking(move || delivery.metadata()?.create_group(group))
             .await
             .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
@@ -268,8 +234,8 @@ impl AgentRouter {
         F: FnOnce(&mut AgentGroup) -> Result<(), AgentRouterError> + Send + 'static,
     {
         let group_id = group_id.into();
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || mutate_group_sync(&root, &group_id, mutate))
+        let delivery = Arc::clone(&self.delivery);
+        tokio::task::spawn_blocking(move || delivery.metadata()?.mutate_group(&group_id, mutate))
             .await
             .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
@@ -283,9 +249,20 @@ impl AgentRouter {
     ) -> Result<AgentGroup, AgentRouterError> {
         let group_id = group_id.into();
         let name = name.into();
-        let root = self.root.clone();
+        let delivery = Arc::clone(&self.delivery);
         tokio::task::spawn_blocking(move || {
-            update_group_sync(&root, &group_id, name, leader, members)
+            delivery.metadata()?.mutate_group(&group_id, |group| {
+                if group.side_conversation.is_some() {
+                    return Err(AgentRouterError::Validation(
+                        "Side Conversation groups are managed by the Side Conversation service"
+                            .into(),
+                    ));
+                }
+                group.name = name;
+                group.leader = leader;
+                group.members = members;
+                Ok(())
+            })
         })
         .await
         .map_err(|error| AgentRouterError::Task(error.to_string()))?
@@ -297,9 +274,9 @@ impl AgentRouter {
                 "Agent group id must not be empty".to_string(),
             ));
         }
-        let root = self.root.clone();
+        let delivery = Arc::clone(&self.delivery);
         let group_id = group_id.to_string();
-        tokio::task::spawn_blocking(move || delete_group_sync(&root, &group_id, false))
+        tokio::task::spawn_blocking(move || delivery.metadata()?.delete_group(&group_id, false))
             .await
             .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
@@ -313,25 +290,24 @@ impl AgentRouter {
                 "Agent group id must not be empty".to_string(),
             ));
         }
-        let root = self.root.clone();
+        let delivery = Arc::clone(&self.delivery);
         let group_id = group_id.to_string();
-        tokio::task::spawn_blocking(move || delete_group_sync(&root, &group_id, true))
+        tokio::task::spawn_blocking(move || delivery.metadata()?.delete_group(&group_id, true))
             .await
             .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
 
     /// Persist a message once within the retained target inbox window.
     /// Repeating a retained `message_id` returns the original acceptance;
-    /// identities evicted by either terminal retention bound may be admitted
-    /// again immediately after eviction.
+    /// identities evicted by the terminal retention bound may be admitted again
+    /// immediately after eviction.
     pub async fn enqueue(
         &self,
         message: AgentMessage,
     ) -> Result<AgentDeliveryReceipt, AgentRouterError> {
         message.validate()?;
-        let root = self.root.clone();
-        let inboxes = Arc::clone(&self.inboxes);
-        tokio::task::spawn_blocking(move || enqueue_sync(&root, &inboxes, message))
+        let router = self.clone_handle();
+        tokio::task::spawn_blocking(move || enqueue_sync(&router, message))
             .await
             .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
@@ -341,10 +317,9 @@ impl AgentRouter {
         target: &AgentAddress,
     ) -> Result<Vec<AgentMessage>, AgentRouterError> {
         target.validate()?;
-        let root = self.root.clone();
-        let inboxes = Arc::clone(&self.inboxes);
+        let router = self.clone_handle();
         let target = target.clone();
-        tokio::task::spawn_blocking(move || pending_sync(&root, &inboxes, &target))
+        tokio::task::spawn_blocking(move || pending_sync(&router, &target))
             .await
             .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
@@ -354,10 +329,9 @@ impl AgentRouter {
         target: &AgentAddress,
     ) -> Result<Option<AgentDeliveryClaim>, AgentRouterError> {
         target.validate()?;
-        let root = self.root.clone();
-        let inboxes = Arc::clone(&self.inboxes);
+        let router = self.clone_handle();
         let target = target.clone();
-        tokio::task::spawn_blocking(move || claim_next_sync(&root, &inboxes, &target))
+        tokio::task::spawn_blocking(move || claim_next_sync(&router, &target))
             .await
             .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
@@ -367,10 +341,9 @@ impl AgentRouter {
         target: &AgentAddress,
     ) -> Result<Option<DateTime<Utc>>, AgentRouterError> {
         target.validate()?;
-        let root = self.root.clone();
-        let inboxes = Arc::clone(&self.inboxes);
+        let router = self.clone_handle();
         let target = target.clone();
-        tokio::task::spawn_blocking(move || next_attempt_at_sync(&root, &inboxes, &target))
+        tokio::task::spawn_blocking(move || next_attempt_at_sync(&router, &target))
             .await
             .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
@@ -383,10 +356,9 @@ impl AgentRouter {
         target: &AgentAddress,
     ) -> Result<Option<AgentDeliveryInFlight>, AgentRouterError> {
         target.validate()?;
-        let root = self.root.clone();
-        let inboxes = Arc::clone(&self.inboxes);
+        let router = self.clone_handle();
         let target = target.clone();
-        tokio::task::spawn_blocking(move || in_flight_claim_sync(&root, &inboxes, &target))
+        tokio::task::spawn_blocking(move || in_flight_claim_sync(&router, &target))
             .await
             .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
@@ -397,11 +369,8 @@ impl AgentRouter {
         reason: impl Into<String>,
     ) -> Result<AgentDeliveryReceipt, AgentRouterError> {
         let next_attempt_at = retry_deadline(claim.attempt);
-        self.settle_claim(
-            claim,
-            DeliveryTransition::deferred(reason, next_attempt_at),
-        )
-        .await
+        self.settle_claim(claim, DeliveryTransition::deferred(reason, next_attempt_at))
+            .await
     }
 
     pub async fn begin_injection(
@@ -409,11 +378,8 @@ impl AgentRouter {
         claim: &AgentDeliveryClaim,
         turn_id: impl Into<String>,
     ) -> Result<AgentDeliveryReceipt, AgentRouterError> {
-        self.settle_claim(
-            claim,
-            DeliveryTransition::effect_started(turn_id),
-        )
-        .await
+        self.settle_claim(claim, DeliveryTransition::effect_started(turn_id))
+            .await
     }
 
     pub(crate) async fn mailbox_accepted(
@@ -421,11 +387,8 @@ impl AgentRouter {
         claim: &AgentDeliveryClaim,
         turn_id: impl Into<String>,
     ) -> Result<AgentDeliveryReceipt, AgentRouterError> {
-        self.settle_claim(
-            claim,
-            DeliveryTransition::mailbox_accepted(turn_id),
-        )
-        .await
+        self.settle_claim(claim, DeliveryTransition::mailbox_accepted(turn_id))
+            .await
     }
 
     pub(crate) async fn drained(
@@ -433,11 +396,8 @@ impl AgentRouter {
         claim: &AgentDeliveryClaim,
         turn_id: impl Into<String>,
     ) -> Result<AgentDeliveryReceipt, AgentRouterError> {
-        self.settle_claim(
-            claim,
-            DeliveryTransition::drained(turn_id),
-        )
-        .await
+        self.settle_claim(claim, DeliveryTransition::drained(turn_id))
+            .await
     }
 
     // These fields are the terminal fact itself; keeping them explicit avoids
@@ -469,113 +429,68 @@ impl AgentRouter {
         .await
     }
 
-    /// Return the retained terminal window followed by the complete frontier.
+    /// Return the retained delivery window of one target.
     pub async fn records(
         &self,
         target: &AgentAddress,
     ) -> Result<Vec<AgentDeliveryRecord>, AgentRouterError> {
         target.validate()?;
-        let root = self.root.clone();
-        let inboxes = Arc::clone(&self.inboxes);
+        let router = self.clone_handle();
         let target = target.clone();
-        tokio::task::spawn_blocking(move || records_sync(&root, &inboxes, &target))
+        tokio::task::spawn_blocking(move || records_sync(&router, &target))
             .await
             .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
 
-    /// Return the authoritative event cursor for one exact inbox target.
+    /// Return the authoritative commit cursor for one exact inbox target.
     ///
-    /// The cursor is the journal sequence, not a derived delivery phase. It is
-    /// intentionally exposed as a read-only primitive so application adapters
-    /// can implement bounded wait without owning a second inbox or status
-    /// reducer.
+    /// The cursor advances with every committed delivery fact for that target;
+    /// it is intentionally a read-only primitive so application adapters can
+    /// implement bounded wait without owning a second inbox or status reducer.
     pub async fn event_cursor(&self, target: &AgentAddress) -> Result<u64, AgentRouterError> {
         target.validate()?;
-        let root = self.root.clone();
-        let inboxes = Arc::clone(&self.inboxes);
+        let router = self.clone_handle();
         let target = target.clone();
         tokio::task::spawn_blocking(move || {
-            let authority = authority_for(&root, &inboxes, &target)?;
-            let guard = authority
-                .state
-                .lock()
-                .map_err(|_| AgentRouterError::StateUnavailable)?;
-            let state = guard.as_ref().ok_or_else(|| AgentRouterError::Corrupt {
-                path: authority.directory.clone(),
-                message: "Agent inbox authority is closed".to_string(),
-            })?;
-            Ok(state.framework.journal.last_sequence())
+            let authority = authority_for(&router, &target)?;
+            authority.with_store(|store| {
+                store
+                    .cursor()
+                    .map_err(|error| store_failure(&authority.directory, error))
+            })
         })
         .await
         .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
 
+    /// Rebuild the lifecycle phases of the retained attempt.
+    ///
+    /// A current-state authority cannot replay history, so this reports the
+    /// phase path the retained record proves (each phase is ordered and
+    /// monotonic, so the furthest phase implies the ones before it).
     #[cfg(test)]
     pub(crate) async fn event_phases_for_test(
         &self,
         target: &AgentAddress,
         message_id: &str,
     ) -> Result<Vec<&'static str>, AgentRouterError> {
-        target.validate()?;
-        let root = self.root.clone();
-        let inboxes = Arc::clone(&self.inboxes);
-        let target = target.clone();
-        let message_id = message_id.to_string();
-        tokio::task::spawn_blocking(move || {
-            let authority = authority_for(&root, &inboxes, &target)?;
-            let guard = authority
-                .state
-                .lock()
-                .map_err(|_| AgentRouterError::StateUnavailable)?;
-            let state = guard.as_ref().ok_or_else(|| AgentRouterError::Corrupt {
-                path: authority.directory.clone(),
-                message: "Agent inbox authority is closed".to_string(),
+        let records = self.records(target).await?;
+        let record = records
+            .iter()
+            .find(|record| record.message_id == message_id)
+            .ok_or_else(|| AgentRouterError::Corrupt {
+                path: inbox_dir(&self.root, target),
+                message: format!("delivery {message_id} is not retained"),
             })?;
-            let mut after = 0;
-            let mut phases = Vec::new();
-            loop {
-                let records = state
-                    .framework
-                    .journal
-                    .replay_after(after, 256)
-                    .map_err(|error| journal_error(&authority.directory, error))?;
-                if records.is_empty() {
-                    break;
-                }
-                for record in records {
-                    after = record.sequence;
-                    let (event_message_id, phase) = match record.event.as_ref() {
-                        DeliveryEvent::Persisted { envelope, .. } => {
-                            (envelope.message_id.as_str(), "persisted")
-                        }
-                        DeliveryEvent::Claimed { message_id, .. } => {
-                            (message_id.as_str(), "claimed")
-                        }
-                        DeliveryEvent::EffectStarted { message_id, .. } => {
-                            (message_id.as_str(), "effect_started")
-                        }
-                        DeliveryEvent::MailboxAccepted { message_id, .. } => {
-                            (message_id.as_str(), "mailbox_accepted")
-                        }
-                        DeliveryEvent::Drained { message_id, .. } => {
-                            (message_id.as_str(), "drained")
-                        }
-                        DeliveryEvent::Deferred { message_id, .. } => {
-                            (message_id.as_str(), "deferred")
-                        }
-                        DeliveryEvent::TurnSettled { message_id, .. } => {
-                            (message_id.as_str(), "turn_settled")
-                        }
-                    };
-                    if event_message_id == message_id {
-                        phases.push(phase);
-                    }
-                }
-            }
-            Ok(phases)
-        })
-        .await
-        .map_err(|error| AgentRouterError::Task(error.to_string()))?
+        Ok(delivery_phases(record))
+    }
+
+    fn clone_handle(&self) -> AgentRouter {
+        AgentRouter {
+            root: self.root.clone(),
+            inboxes: Arc::clone(&self.inboxes),
+            delivery: Arc::clone(&self.delivery),
+        }
     }
 
     async fn settle_claim(
@@ -583,11 +498,35 @@ impl AgentRouter {
         claim: &AgentDeliveryClaim,
         transition: DeliveryTransition,
     ) -> Result<AgentDeliveryReceipt, AgentRouterError> {
-        let root = self.root.clone();
-        let inboxes = Arc::clone(&self.inboxes);
+        let router = self.clone_handle();
         let claim = claim.clone();
-        tokio::task::spawn_blocking(move || settle_claim_sync(&root, &inboxes, &claim, transition))
+        tokio::task::spawn_blocking(move || settle_claim_sync(&router, &claim, transition))
             .await
             .map_err(|error| AgentRouterError::Task(error.to_string()))?
     }
+}
+
+/// Phase path proven by a retained record.
+#[cfg(test)]
+fn delivery_phases(record: &AgentDeliveryRecord) -> Vec<&'static str> {
+    let mut phases = vec![AgentDeliveryPhase::Persisted.as_str()];
+    if record.attempt == 0 {
+        return phases;
+    }
+    phases.push(AgentDeliveryPhase::Claimed.as_str());
+    if record.effect_started_at.is_some() {
+        phases.push(AgentDeliveryPhase::EffectStarted.as_str());
+    }
+    if record.mailbox_accepted_at.is_some() {
+        phases.push(AgentDeliveryPhase::MailboxAccepted.as_str());
+    }
+    if record.drained_at.is_some() {
+        phases.push(AgentDeliveryPhase::Drained.as_str());
+    }
+    match record.phase {
+        AgentDeliveryPhase::Deferred => phases.push(AgentDeliveryPhase::Deferred.as_str()),
+        AgentDeliveryPhase::TurnSettled => phases.push(AgentDeliveryPhase::TurnSettled.as_str()),
+        _ => {}
+    }
+    phases
 }

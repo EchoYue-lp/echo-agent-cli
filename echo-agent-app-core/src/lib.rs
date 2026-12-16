@@ -4,11 +4,13 @@ pub(crate) mod agent_pool;
 pub(crate) mod agent_router;
 pub(crate) mod analysis;
 pub(crate) mod analysis_runtime;
+pub(crate) mod application_backup;
 pub(crate) mod attachments;
 pub(crate) mod auto_memory;
-pub(crate) mod browser;
+pub(crate) mod channel_delivery;
 pub(crate) mod chat_driver;
 pub(crate) mod chat_event_log;
+pub(crate) mod chat_preview;
 pub(crate) mod chat_resources;
 pub(crate) mod config;
 pub(crate) mod config_discovery;
@@ -19,6 +21,7 @@ pub(crate) mod conversation_deletion;
 pub(crate) mod conversation_input;
 pub(crate) mod conversation_projection;
 pub(crate) mod data_root;
+pub(crate) mod delegation_scope;
 pub(crate) mod developer_commands;
 pub(crate) mod diff;
 pub(crate) mod domain_plugin;
@@ -35,6 +38,7 @@ pub(crate) mod hook_config_loader;
 pub(crate) mod infra;
 pub(crate) mod instruction_provider;
 pub(crate) mod managed_conversation;
+pub(crate) mod managed_runtime_identity;
 pub(crate) mod manual_compression;
 pub(crate) mod mcp_config_runtime;
 pub(crate) mod model_config;
@@ -75,7 +79,6 @@ pub(crate) mod utils;
 pub(crate) mod webhook;
 #[cfg(feature = "channels")]
 mod weixin_cron;
-pub(crate) mod workflow_service;
 pub(crate) mod workspace;
 pub(crate) mod workspace_routing;
 
@@ -96,6 +99,30 @@ pub(crate) mod text_commands;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod test_utils {
+    /// Get the current persisted workspace owner through normal application opening.
+    pub fn open_workspace_database(
+        workspace: &crate::workspace::Workspace,
+    ) -> anyhow::Result<echo_agent::sqlite::SqliteDatabase> {
+        let identity = crate::workspace::WorkspaceIoIdentity::workspace(workspace);
+        crate::state::sqlite::open_workspace_database_in(
+            &crate::workspace::layout::WorkspaceLayout::state_dir(&workspace.root),
+            &identity,
+        )
+    }
+
+    /// Compose the compact transcript with the same application business schema as a host.
+    pub fn compact_global_stores(
+        root: &std::path::Path,
+    ) -> anyhow::Result<(
+        std::sync::Arc<dyn echo_agent::memory::ConversationStore>,
+        std::sync::Arc<dyn echo_agent::state::RuntimeStateStore>,
+    )> {
+        Ok((
+            crate::infra::create_conversation_store_in(root)?,
+            crate::infra::create_runtime_state_store_in(root)?,
+        ))
+    }
+
     /// root 由测试 wrapper 创建并保有至原用例完成。
     pub fn native_presentation_retention(root: &std::path::Path) -> Result<(), String> {
         crate::chat_event_log::run_native_presentation_retention_case(root)

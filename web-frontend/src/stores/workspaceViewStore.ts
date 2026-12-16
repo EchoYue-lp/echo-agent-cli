@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 
-export type PrimaryWorkspaceView = 'chat' | 'analysis' | 'research' | 'workflow' | 'extract';
+export type PrimaryWorkspaceView = 'chat' | 'analysis' | 'research' | 'extract';
 
 interface WorkspaceViewState {
   activeView: PrimaryWorkspaceView;

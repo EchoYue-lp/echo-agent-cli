@@ -2,14 +2,13 @@
 //!
 //! Per the plan (§984-1017): all long-term memory writes must go through the
 //! single chokepoint `MemoryLayerManager::write_memory`. This module turns
-//! run/task lifecycle events into memory candidates and writes them through
+//! run lifecycle events into memory candidates and writes them through
 //! that API. The retained `ReviewGenerationLease` returns the generation's
 //! shared manager and settles its hot-memory projection after each successful
 //! mutation batch, so no caller can pair a manager with the wrong generation.
 //!
 //! What gets written:
-//! - run completed (success) → a verified-fix / decision memory
-//! - task failed review repeatedly → a repeated-bug-pattern memory
+//! - 完成的Run及原结果来源 → 待审的完成记忆候选
 //! - run cancelled by user → a preference memory (what the user rejected)
 //!
 //! Writes are best-effort: a memory failure must never break a run. Every
@@ -22,15 +21,8 @@ use echo_agent::prelude::{MemoryMeta, MemorySource, MemoryType};
 use super::executor::TaskRuntimeOperation;
 use super::store::TaskRuntimeStore;
 
-/// How a run's terminal memory write should be performed (B5.1).
-///
-/// `execute_run` takes one of these so each caller can pick the delivery
-/// guarantee that matches its UX:
-/// - `None` — never write (cron / DAG / task_execute tool: no recall closure
-///   needed today; their results surface via other channels).
-/// - `BestEffortSettled` — await the write inside the owned TaskRun driver.
-///   Write errors are logged and never replace the business terminal outcome,
-///   but no detached memory task can outlive driver settlement.
+/// 运行终态候选的写入策略；内存失败不改业务终态，也不创建游离后台写任务。
+/// `None`由入口明确禁用；`BestEffortSettled`在原generation lease下等候写入结算。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MemoryPolicy {
     /// Never write a memory candidate for this run.
@@ -54,22 +46,8 @@ impl MemoryPolicy {
 pub enum MemoryEvent {
     /// A run finished successfully — record what was accomplished.
     RunCompleted { run_id: String, goal: String },
-    /// A task failed review with the same fingerprint repeatedly — record
-    /// the bug pattern so future runs can avoid it.
-    RepeatedTaskFailure {
-        run_id: String,
-        task_title: String,
-        fingerprint: String,
-    },
     /// The user cancelled a run — record their rejection as a preference.
     RunCancelledByUser { run_id: String, goal: String },
-    /// A review found an issue — record the issue class for future avoidance (plan §991).
-    ReviewFoundIssue {
-        run_id: String,
-        task_title: String,
-        issue_category: String,
-        issue_message: String,
-    },
 }
 
 /// Await a memory candidate through the canonical `MemoryLayerManager` while
@@ -96,7 +74,7 @@ pub async fn write_memory_candidate_settled(
 }
 
 /// Dispatch a memory candidate write according to [`MemoryPolicy`] (B5.1).
-/// Used by `execute_run`'s terminal branches so each caller's delivery
+/// Used by the original run driver's terminal branches so each caller's delivery
 /// guarantee is honored from one place:
 /// - `None` → no write (return immediately).
 /// - `BestEffortSettled` → await IO, while swallowing/logging memory errors.
@@ -186,178 +164,154 @@ struct MemoryCandidate {
 }
 
 /// Build one or more memory candidates from an event. Pulls extra context
-/// (artifacts, todos) from the store so the memory is grounded in what
-/// actually happened, not just the event payload.
+/// 从原SQL当前Run和直接结果构建候选，不从Todo或事件文字推导运行成功。
 async fn build_candidates(
     store: &Arc<TaskRuntimeStore>,
     event: &MemoryEvent,
 ) -> Result<Vec<MemoryCandidate>, String> {
-    match event {
-        MemoryEvent::RunCompleted { run_id, goal } => {
-            // Summarize canonical completed tasks into a decision/fix memory.
-            let load_run_id = run_id.clone();
-            let completed = TaskRuntimeOperation::new(store.clone())
-                .run("load memory candidate tasks", move |store| {
-                    let tasks = store
-                        .get_plan(&load_run_id)?
-                        .map(|plan| plan.tasks)
-                        .unwrap_or_default();
-                    let fallback_summaries = store
-                        .list_todos(&load_run_id)?
-                        .into_iter()
-                        .filter_map(|todo| todo.summary.map(|summary| (todo.task_id, summary)))
-                        .collect::<std::collections::HashMap<_, _>>();
-                    tasks
-                        .into_iter()
-                        .filter(|task| task.status == echo_agent::tasks::TaskStatus::Completed)
-                        .map(|task| {
-                            let summary = store
-                                .get_summary(&load_run_id, &task.id)?
-                                .map(|summary| summary.outcome.summary)
-                                .filter(|summary| !summary.trim().is_empty())
-                                .or_else(|| fallback_summaries.get(&task.id).cloned())
-                                .unwrap_or_else(|| "(no summary)".to_string());
-                            Ok((task.title, summary))
-                        })
-                        .collect::<Result<Vec<_>, super::store::StoreError>>()
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-            if completed.is_empty() {
-                return Ok(Vec::new());
+    let (run_id, expected_goal, completed) = match event {
+        MemoryEvent::RunCompleted { run_id, goal } => (run_id.clone(), goal.clone(), true),
+        MemoryEvent::RunCancelledByUser { run_id, goal } => (run_id.clone(), goal.clone(), false),
+    };
+    let snapshot = TaskRuntimeOperation::new(store.clone())
+        .run_store("load actual run memory provenance", move |store| {
+            let run = store.get_run(&run_id)?.ok_or_else(|| super::store::StoreError::RunNotFound(run_id.clone()))?;
+            if run.goal != expected_goal || run.goal_sha256 != super::types::task_goal_sha256(&run.goal) {
+                return Err(super::store::StoreError::InvalidPlan("memory candidate belongs to another current Goal revision".into()));
             }
-            let body = completed
-                .iter()
-                .map(|(title, summary)| format!("- {title}: {summary}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let content = format!("Completed complex task.\nGoal: {goal}\nAccomplished:\n{body}");
-            Ok(vec![MemoryCandidate {
-                key: format!("taskrun:completed:{run_id}"),
-                content,
-                memory_type: MemoryType::ArchitectureDecision, // verified fix / decision
-                source: MemorySource::AutoExtracted,
-                category: "task_completion".to_string(),
-                confidence: 0.8,
-            }])
+            let expected = if completed {super::types::TaskRunStatus::Completed} else {super::types::TaskRunStatus::Cancelled};
+            if run.status != expected {
+                return Err(super::store::StoreError::InvalidPlan("memory candidate event does not match the actual Run terminal".into()));
+            }
+            let database = store.sqlite_database().ok_or_else(|| super::store::StoreError::InvalidPlan("memory source lost its original SQL owner".into()))?;
+            let source = serde_json::json!({"database_id":database.database_id(),
+                "scope_id":run.workspace_id,"product_data_generation":database.product_data_generation(),
+                "run_id":run.run_id,"goal_revision":run.goal_revision,"goal_sha256":run.goal_sha256});
+            let result = if completed {
+                let result = store.direct_run_result(&run_id)?.ok_or_else(|| super::store::StoreError::InvalidPlan("completed run memory has no original result source".into()))?;
+                if result.run_id != run_id || result.status != super::types::RunTurnStatus::Ended {
+                    return Err(super::store::StoreError::InvalidPlan("completed run memory has an unsuccessful result source".into()));
+                }
+                Some(result)
+            } else {None};
+            Ok((run,source,result))
+        }).await.map_err(|error|error.to_string())?;
+    let (run, source, result) = snapshot;
+    let (category, memory_type, source_type, body, confidence) = match result {
+        Some(result) => {
+            let Some(answer) = result
+                .final_answer
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+            else {
+                return Ok(Vec::new());
+            };
+            let excerpt = answer.chars().take(2_600).collect::<String>();
+            (
+                "task_completion",
+                MemoryType::ArchitectureDecision,
+                MemorySource::AutoExtracted,
+                format!(
+                    "Run由主Agent判定完成。\nGoal: {}\nSource: {}\nRole: coordinator\nTurn: {}\nMessage: {:?}\nAgent result excerpt{}:\n{}",
+                    run.goal,
+                    source,
+                    result.turn_id,
+                    result.final_message_id,
+                    if answer.chars().count() > 2_600 {
+                        " (bounded; original result remains authoritative)"
+                    } else {
+                        ""
+                    },
+                    excerpt
+                ),
+                0.8,
+            )
         }
-        MemoryEvent::RepeatedTaskFailure {
-            run_id,
-            task_title,
-            fingerprint,
-        } => {
-            let content = format!(
-                "Repeated task failure pattern.\nTask: {task_title}\nRun: {run_id}\n\
-                 Failure fingerprint: {fingerprint}\n\
-                 This bug pattern recurred across review retries — consider it a \
-                 known pitfall for similar future work."
-            );
-            Ok(vec![MemoryCandidate {
-                key: format!("taskrun:failure:{fingerprint}"),
-                content,
-                memory_type: MemoryType::DebuggingLesson,
-                source: MemorySource::ErrorResolution,
-                category: "repeated_failure".to_string(),
-                confidence: 0.7,
-            }])
-        }
-        MemoryEvent::RunCancelledByUser { run_id, goal } => {
-            let content = format!(
-                "User cancelled a task run.\nGoal: {goal}\nRun: {run_id}\n\
-                 The user chose not to proceed with this goal — treat as a \
-                 preference signal for similar requests."
-            );
-            Ok(vec![MemoryCandidate {
-                key: format!("taskrun:cancelled:{run_id}"),
-                content,
-                memory_type: MemoryType::UserPreference,
-                source: MemorySource::UserCorrection,
-                category: "user_rejection".to_string(),
-                confidence: 0.6,
-            }])
-        }
-        MemoryEvent::ReviewFoundIssue {
-            run_id,
-            task_title,
-            issue_category,
-            issue_message,
-        } => Ok(vec![MemoryCandidate {
-            key: format!("taskrun:review_issue:{issue_category}"),
-            content: format!(
-                "Review found issue.\nTask: {task_title}\nRun: {run_id}\n\
-                     Category: {issue_category}\nIssue: {issue_message}\n\
-                     This issue class appeared in review — watch for it in similar future work."
+        None => (
+            "user_rejection",
+            MemoryType::UserPreference,
+            MemorySource::UserCorrection,
+            format!(
+                "Run已取消。\nGoal: {}\nSource: {}\nRole: coordinator\n取消事实仅供候选审核，不单独证明长期用户偏好，也不表示Goal完成。",
+                run.goal, source
             ),
-            memory_type: MemoryType::DebuggingLesson,
-            source: MemorySource::AutoExtracted,
-            category: format!("review_issue:{issue_category}"),
-            confidence: 0.7,
-        }]),
-    }
+            0.6,
+        ),
+    };
+    Ok(vec![MemoryCandidate {
+        key: format!(
+            "taskrun:{}:{}:g{}",
+            if completed { "completed" } else { "cancelled" },
+            run.run_id,
+            run.goal_revision
+        ),
+        content: body,
+        memory_type,
+        source: source_type,
+        category: category.into(),
+        confidence,
+    }])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tasks::task_runtime::types::{
-        AttendedMode, DomainProfile, ExecutionMode, PlanTask, PlanTaskKind, TaskPlan, TaskRunStatus,
+        AttendedMode, DomainProfile, RunTurnOrigin, TaskRunExecutionProfile, TaskRunStatus,
+        TurnVisibility,
     };
 
-    fn seeded_store() -> Result<Arc<TaskRuntimeStore>, String> {
+    async fn seeded_store() -> Result<Arc<TaskRuntimeStore>, String> {
         let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
         store
-            .create_run(
+            .create_run_with_profile(
                 "r1",
-                "ws",
+                &store.active_workspace_id(),
                 "c1",
                 "m1",
-                DomainProfile::AiCoding,
+                DomainProfile::General,
                 "Review runtime",
-                "",
+                "agent_run",
                 AttendedMode::Attended,
+                TaskRunExecutionProfile::conversation_turn(),
             )
             .map_err(|error| error.to_string())?;
-        let plan = TaskPlan {
-            domain_binding: None,
-
-            plan_id: "p1".into(),
-            run_id: "r1".into(),
-            revision: 1,
-            domain_profile: DomainProfile::AiCoding,
-            goal_revision: 1,
-            goal_sha256: crate::tasks::task_runtime::task_goal_sha256("Review runtime"),
-            assumptions: vec![],
-            risks: vec![],
-            execution_mode: ExecutionMode::Parallel,
-            tasks: vec![PlanTask {
-                id: "t1".into(),
-                title: "Review chat.rs".into(),
-                kind: PlanTaskKind::ReadOnlyReview,
-                agent_role: "code_reviewer".into(),
-                ..Default::default()
-            }],
-        };
         store
-            .attach_plan_for_test(&plan)
+            .configure_run_continuation("r1", true, false, None, None)
             .map_err(|error| error.to_string())?;
         store
             .transition_run("r1", TaskRunStatus::Running)
             .map_err(|error| error.to_string())?;
-        store
-            .set_task_status(
+        let claim = store
+            .claim_run_turn(
                 "r1",
-                "t1",
-                echo_agent::tasks::TaskStatus::Completed,
-                Some("code_reviewer"),
-                Some("found gap"),
+                "original-turn",
+                RunTurnOrigin::User,
+                TurnVisibility::Visible,
             )
             .map_err(|error| error.to_string())?;
+        assert!(matches!(
+            claim,
+            super::super::store::RunTurnClaimOutcome::Started(_)
+        ));
+        let mut receipt = echo_agent::runtime::TurnReceipt::cancelled("original-turn")
+            .map_err(|error| error.to_string())?;
+        receipt.outcome = echo_agent::runtime::TurnOutcome::Completed;
+        receipt.final_answer =
+            Some("Review chat.rs: found gap and verified the actual retained runtime".into());
+        super::super::turn_lifecycle::persist_run_turn_terminal(
+            &TaskRuntimeOperation::new(store.clone()),
+            "r1",
+            &receipt,
+        )
+        .await?;
         Ok(store)
     }
 
     #[tokio::test]
-    async fn build_candidates_for_completed_run_summarizes_todos() -> Result<(), String> {
-        let store = seeded_store()?;
+    async fn build_candidates_for_completed_run_uses_verified_result_and_goal_source()
+    -> Result<(), String> {
+        let store = seeded_store().await?;
         let cands = build_candidates(
             &store,
             &MemoryEvent::RunCompleted {
@@ -378,30 +332,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_candidates_for_repeated_failure_carries_fingerprint() -> Result<(), String> {
-        let store = seeded_store()?;
-        let cands = build_candidates(
-            &store,
-            &MemoryEvent::RepeatedTaskFailure {
-                run_id: "r1".into(),
-                task_title: "Apply fix".into(),
-                fingerprint: "missing-test".into(),
-            },
-        )
-        .await?;
-        assert_eq!(cands.len(), 1);
-        let candidate = cands
-            .first()
-            .ok_or_else(|| "failure memory candidate missing".to_string())?;
-        assert!(candidate.content.contains("missing-test"));
-        assert_eq!(candidate.memory_type, MemoryType::DebuggingLesson);
-        assert_eq!(candidate.source, MemorySource::ErrorResolution);
+    async fn candidate_rejects_a_forged_goal_or_unsettled_run_terminal() -> Result<(), String> {
+        let store = seeded_store().await?;
+        assert!(
+            build_candidates(
+                &store,
+                &MemoryEvent::RunCompleted {
+                    run_id: "r1".into(),
+                    goal: "another Goal".into()
+                }
+            )
+            .await
+            .is_err()
+        );
+        let pending =
+            Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
+        pending
+            .create_run(
+                "pending",
+                &pending.active_workspace_id(),
+                "conversation",
+                "root",
+                DomainProfile::General,
+                "unsettled Goal",
+                "agent_run",
+                AttendedMode::Attended,
+            )
+            .map_err(|error| error.to_string())?;
+        assert!(
+            build_candidates(
+                &pending,
+                &MemoryEvent::RunCompleted {
+                    run_id: "pending".into(),
+                    goal: "unsettled Goal".into()
+                }
+            )
+            .await
+            .is_err()
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn build_candidates_for_cancelled_run_is_a_preference() -> Result<(), String> {
-        let store = seeded_store()?;
+        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
+        store
+            .create_run(
+                "r1",
+                &store.active_workspace_id(),
+                "c1",
+                "m1",
+                DomainProfile::General,
+                "Refactor everything",
+                "agent_run",
+                AttendedMode::Attended,
+            )
+            .map_err(|error| error.to_string())?;
+        store
+            .transition_run("r1", TaskRunStatus::Cancelled)
+            .map_err(|error| error.to_string())?;
         let cands = build_candidates(
             &store,
             &MemoryEvent::RunCancelledByUser {
@@ -421,7 +410,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_memory_candidate_is_a_noop_without_generation() -> Result<(), String> {
-        let store = seeded_store()?;
+        let store = seeded_store().await?;
         write_memory_candidate_settled(
             None,
             &store,
@@ -445,7 +434,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_none_policy_is_a_noop_even_with_no_generation() -> Result<(), String> {
         // B5.1: MemoryPolicy::None short-circuits before touching the lease.
-        let store = seeded_store()?;
+        let store = seeded_store().await?;
         write_memory_candidate_dispatch(
             MemoryPolicy::None,
             None,
@@ -461,7 +450,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_settled_with_no_generation_returns_without_panic() -> Result<(), String> {
-        let store = seeded_store()?;
+        let store = seeded_store().await?;
         write_memory_candidate_dispatch(
             MemoryPolicy::BestEffortSettled,
             None,
@@ -482,8 +471,8 @@ mod tests {
     /// This is the closure that `MemoryPolicy::BestEffortSettled` guarantees. It
     /// exercises the real MemoryLayerManager + InMemoryStore (no LLM, no
     /// Postgres, no embeddings — the write path only serializes+stores, and
-    /// recall falls back to keyword search). The precondition: the run must
-    /// have ≥1 Completed todo (else build_candidates returns nothing).
+    /// recall falls back to keyword search). The source is an accepted Run
+    /// result with its exact Goal revision, never a checked Todo.
     #[tokio::test]
     async fn completed_run_memory_remains_draft_until_approved() -> Result<(), String> {
         use echo_agent::evolution::{MemoryRecaller, ReviewConfig};
@@ -504,8 +493,8 @@ mod tests {
             .map_err(|error| error.to_string())?;
 
         // Seeded TaskRuntimeStore: run "r1", goal "Review runtime", one
-        // Completed todo ("Review chat.rs" / "found gap").
-        let rt_store = seeded_store()?;
+        // 已由真实RunTurn receipt结算的原模型结果。
+        let rt_store = seeded_store().await?;
 
         // The write the settled policy performs on Completion (the path
         // drive_run_async → execute_run → write_memory_candidate_dispatch uses).
@@ -522,7 +511,7 @@ mod tests {
         // (1) Exact-key lookup — strongest, no ranking luck. The key the write
         // path uses is `taskrun:completed:{run_id}`.
         let located = lm
-            .locate("taskrun:completed:r1")
+            .locate("taskrun:completed:r1:g1")
             .await
             .map_err(|error| error.to_string())?;
         assert!(
@@ -538,7 +527,7 @@ mod tests {
         );
         assert!(
             entry.content.contains("Review chat.rs"),
-            "memory content must summarize the completed todo title; got: {}",
+            "memory content must retain the actual result source excerpt; got: {}",
             entry.content
         );
 
@@ -547,14 +536,14 @@ mod tests {
             .search_layered("Review", 10)
             .await
             .map_err(|error| error.to_string())?;
-        assert!(!hits.iter().any(|(_, e)| e.key == "taskrun:completed:r1"));
+        assert!(!hits.iter().any(|(_, e)| e.key == "taskrun:completed:r1:g1"));
 
         // (3) The Agent recaller must respect the same activation boundary.
         let recalled = MemoryRecaller::new(store.clone())
             .recall("Review", 5)
             .await
             .map_err(|error| error.to_string())?;
-        assert!(!recalled.iter().any(|i| i.key == "taskrun:completed:r1"));
+        assert!(!recalled.iter().any(|i| i.key == "taskrun:completed:r1:g1"));
         Ok(())
     }
 }

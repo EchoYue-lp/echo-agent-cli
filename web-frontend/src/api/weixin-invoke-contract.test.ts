@@ -58,12 +58,17 @@ describe('real Weixin endpoints through the native invoke boundary', () => {
   it('keeps every channel command explicitly bound to the snake_case frontend contract', () => {
     expect([...commands.keys()].sort()).toEqual([
       'abandon_channel_recovery_input',
+      'begin_wecom_login',
       'begin_weixin_login',
+      'cancel_wecom_login',
       'cancel_weixin_login',
+      'configure_wecom_notification',
       'configure_weixin_notification',
       'control_channel',
       'forget_weixin_login',
       'get_channel_configuration',
+      'get_wecom_background_notification',
+      'get_wecom_login_status',
       'get_weixin_login_status',
       'get_weixin_notification_configuration',
       'get_weixin_notification_result',
@@ -214,4 +219,33 @@ describe('real Weixin endpoints through the native invoke boundary', () => {
       ['save_channel_configuration', { patch }],
     ]);
   });
+});
+
+it('binds WeCom scheduled and background targets through the native IPC signature', async () => {
+  const { wecomNotificationApi } = await import('./endpoints');
+  await wecomNotificationApi.background();
+  await wecomNotificationApi.configure('a', { id: 't', definition_id: 'd' }, 'g', true);
+  await wecomNotificationApi.configure('b', undefined, null, false);
+  expect(native.invoke).toHaveBeenCalledWith('configure_wecom_notification', {
+    expected_revision: 'a',
+    task_id: 't',
+    definition_id: 'd',
+    peer: 'g',
+    group: true,
+    background: false,
+  });
+});
+
+it('uses the native WeCom scan commands without passing credentials through the webview', async () => {
+  const { wecomQrApi } = await import('./endpoints');
+  await wecomQrApi.begin('original-revision');
+  await wecomQrApi.status();
+  await wecomQrApi.status('scan');
+  await wecomQrApi.cancel('scan');
+  expect(native.invoke.mock.calls).toEqual([
+    ['begin_wecom_login', { expected_revision: 'original-revision' }],
+    ['get_wecom_login_status', { challenge_id: undefined }],
+    ['get_wecom_login_status', { challenge_id: 'scan' }],
+    ['cancel_wecom_login', { challenge_id: 'scan' }],
+  ]);
 });

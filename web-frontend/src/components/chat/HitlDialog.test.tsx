@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { PendingHitlRequest } from '../../stores/chatStore';
+import { useChatStore, type PendingHitlRequest } from '../../stores/chatStore';
 import type { HitlRequestIdentity } from '../../types/api';
 import { HitlDialog } from './HitlDialog';
 
@@ -64,6 +64,139 @@ function callbacks() {
 }
 
 describe('HitlDialog', () => {
+  it('keeps the composer clear when a continuation cursor has no confirmed request', () => {
+    const current = {
+      binding: 'scope',
+      reading: false,
+      error: null,
+      items: [],
+      nextCursor: 'next-phase',
+      hasMore: true,
+      loadingIdentity: null,
+      detailError: null,
+    };
+    const more = vi.fn().mockResolvedValue(undefined);
+    const props = { ...callbacks(), onMoreRequests: more };
+    const view = render(<HitlDialog requests={[]} current={current} {...props} />);
+    expect(view.container.textContent).toBe('');
+    view.rerender(
+      <HitlDialog
+        requests={[]}
+        current={{
+          ...current,
+          items: [
+            {
+              identity: input.identity,
+              status: 'pending',
+              outcome: null,
+              revision: 'current-request',
+              gui_eligible: true,
+            },
+          ],
+        }}
+        {...props}
+      />
+    );
+    expect(screen.getByRole('button', { name: '载入原请求' })).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: '更多请求' }));
+    expect(more).toHaveBeenCalledOnce();
+  });
+
+  it('requires an explicit original-source load and offers no reply button for a current locator', async () => {
+    const props = callbacks();
+    const load = vi.fn().mockResolvedValue(true);
+    render(
+      <HitlDialog
+        requests={[]}
+        {...props}
+        current={{
+          binding: 'scope',
+          reading: false,
+          error: null,
+          items: [
+            {
+              identity: input.identity,
+              status: 'pending',
+              outcome: null,
+              revision: 'precise-revision',
+              gui_eligible: true,
+            },
+          ],
+          nextCursor: null,
+          hasMore: false,
+          loadingIdentity: null,
+          detailError: null,
+        }}
+        onLoadRequest={load}
+      />
+    );
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('button', { name: '提交回答' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '载入原请求' }));
+    await waitFor(() => expect(load).toHaveBeenCalledWith(input.identity));
+    expect(props.onInput).not.toHaveBeenCalled();
+  });
+
+  it('disables the original draft during current refresh and never renders rounded approval arguments', () => {
+    const props = callbacks();
+    const exact = '{"identifier":9007199254740993}';
+    render(
+      <HitlDialog
+        requests={[{ ...approval, currentRevision: 'revision', canonicalArgsJson: exact }]}
+        {...props}
+        current={{
+          binding: 'scope',
+          reading: true,
+          error: null,
+          items: [],
+          nextCursor: null,
+          hasMore: false,
+          loadingIdentity: null,
+          detailError: null,
+        }}
+      />
+    );
+    const allow = screen.getByRole('button', { name: '允许这次' }) as HTMLButtonElement;
+    expect(allow.disabled).toBe(true);
+    expect(screen.getByText(exact)).toBeTruthy();
+    fireEvent.click(allow);
+    expect(props.onApproval).not.toHaveBeenCalled();
+  });
+
+  it.each(['unknown', 'pending'] as const)(
+    'keeps %s without an eligible GUI sender read-only',
+    (status) => {
+      const props = callbacks();
+      render(
+        <HitlDialog
+          requests={[]}
+          {...props}
+          current={{
+            binding: 'scope',
+            reading: false,
+            error: null,
+            items: [
+              {
+                identity: input.identity,
+                status,
+                outcome: null,
+                revision: 'revision',
+                gui_eligible: false,
+              },
+            ],
+            nextCursor: null,
+            hasMore: false,
+            loadingIdentity: null,
+            detailError: null,
+          }}
+        />
+      );
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(screen.queryByRole('button', { name: '载入原请求' })).toBeNull();
+      expect(screen.getByRole('status').textContent).toMatch(/不能回复|没有可用的回复入口/);
+    }
+  );
+
   it('keeps reverse Tab on enabled details while a selection reply disables its fieldset', async () => {
     const props = callbacks();
     let finish: ((accepted: boolean) => void) | undefined;
@@ -106,7 +239,7 @@ describe('HitlDialog', () => {
     expect(props.onApproval).not.toHaveBeenCalled();
     expect(props.onInput).not.toHaveBeenCalled();
     expect(props.onSelection).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: /Eclip 正在等你回复/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Echo 正在等你回复/ }));
     expect(screen.getByRole('dialog', { name: '操作确认' })).toBeTruthy();
   });
 
@@ -117,7 +250,7 @@ describe('HitlDialog', () => {
     expect(document.activeElement).toBe(answer);
     fireEvent.change(answer, { target: { value: '保留中文🙂\n还有第二行 ' } });
     fireEvent.click(screen.getByRole('button', { name: '关闭对话框' }));
-    fireEvent.click(screen.getByRole('button', { name: /Eclip 正在等你回复/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Echo 正在等你回复/ }));
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe(
       '保留中文🙂\n还有第二行 '
     );
@@ -288,4 +421,63 @@ describe('HitlDialog', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.queryByRole('button')).toBeNull();
   });
+});
+
+describe('HitlDialog focus', () => {
+  it('shows the focused original request without reordering the queue', () => {
+    const props = callbacks();
+    render(
+      <HitlDialog
+        requests={[approval, input, selection]}
+        focus={input.identity}
+        onApproval={props.onApproval}
+        onInput={props.onInput}
+        onSelection={props.onSelection}
+      />
+    );
+    expect(screen.getAllByText('请补充你的偏好').length).toBeGreaterThan(0);
+    expect(screen.queryAllByText('查看本次改动，可以吗？')).toHaveLength(0);
+    // 其余队列仅作为计数提示保留，顺序未改变。
+    expect(document.body.textContent).toContain('2');
+  });
+
+  it('falls back to the queue front when the focused request no longer exists', () => {
+    const props = callbacks();
+    render(
+      <HitlDialog
+        requests={[approval]}
+        focus={requestIdentity('input', 'gone')}
+        onApproval={props.onApproval}
+        onInput={props.onInput}
+        onSelection={props.onSelection}
+      />
+    );
+    expect(screen.getAllByText('查看本次改动，可以吗？').length).toBeGreaterThan(0);
+  });
+});
+
+it('reopens the same original question repeatedly from its activity without losing its draft', () => {
+  useChatStore.setState({ pendingHitlRequests: [input], focusedHitlIdentity: null });
+  const props = callbacks();
+  function Harness() {
+    const focus = useChatStore((state) => state.focusedHitlIdentity);
+    const version = useChatStore((state) => state.hitlFocusVersion);
+    return (
+      <>
+        <button onClick={() => useChatStore.getState().focusHitlRequest(input.identity)}>
+          定位原提问
+        </button>
+        <HitlDialog requests={[input]} focus={focus} focusVersion={version} {...props} />
+      </>
+    );
+  }
+  render(<Harness />);
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '保留中文草稿🙂' } });
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    fireEvent.click(screen.getAllByRole('button', { name: '稍后处理' })[0]);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '定位原提问' }));
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('保留中文草稿🙂');
+  }
 });

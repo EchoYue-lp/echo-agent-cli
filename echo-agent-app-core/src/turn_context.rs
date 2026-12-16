@@ -23,7 +23,6 @@ use crate::tasks::task_runtime::compact_context::{
 
 /// Stable projection owner for the current turn's product contract.
 pub const TURN_CONTRACT_MARKER: &str = "eko:turn-contract";
-
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const PROGRESS_REMINDER_MARKER: &str = "eko:progress-reminder";
 const PROGRESS_REPORT_RULES: &str = "Progress communication: Give a brief user-visible update before the first tool operation and when a key finding, plan change, blocker, or verification result changes. Keep assistant progress separate from provider reasoning and tool output. Tool logs and runtime status are observations, not new findings. During a long tool or model call, do not start another model loop or interrupt the operation just to report progress.";
@@ -256,8 +255,39 @@ impl Drop for TurnPromptContextRegistration {
 static TURN_PROMPT_CONTEXT_REGISTRY: LazyLock<Arc<TurnPromptContextRegistry>> =
     LazyLock::new(|| Arc::new(TurnPromptContextRegistry::new()));
 
+tokio::task_local! {
+    // The admitted physical invocation owns its context. Reusing a caller's
+    // turn label in another database or conversation cannot replace this slot.
+    static INVOCATION_TURN_PROMPT_CONTEXT: Arc<TurnPromptContextRegistry>;
+}
+
+#[cfg(test)]
+pub(crate) async fn with_invocation_turn_prompt_context<T>(
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    INVOCATION_TURN_PROMPT_CONTEXT
+        .scope(Arc::new(TurnPromptContextRegistry::new()), future)
+        .await
+}
+
+pub(crate) fn scope_turn_prompt_context<'a>(
+    registry: Arc<TurnPromptContextRegistry>,
+    future: BoxFuture<'a, AgentResult<()>>,
+) -> BoxFuture<'a, AgentResult<()>> {
+    Box::pin(INVOCATION_TURN_PROMPT_CONTEXT.scope(registry, future))
+}
+
+pub(crate) fn with_captured_turn_prompt_context<T>(
+    registry: &Arc<TurnPromptContextRegistry>,
+    observe: impl FnOnce() -> T,
+) -> T {
+    INVOCATION_TURN_PROMPT_CONTEXT.sync_scope(registry.clone(), observe)
+}
+
 pub fn turn_prompt_context_registry() -> Arc<TurnPromptContextRegistry> {
-    Arc::clone(&TURN_PROMPT_CONTEXT_REGISTRY)
+    INVOCATION_TURN_PROMPT_CONTEXT
+        .try_with(Arc::clone)
+        .unwrap_or_else(|_| Arc::clone(&TURN_PROMPT_CONTEXT_REGISTRY))
 }
 
 /// EKO's application projector: TaskRuntime recovery plus active-turn policy.
@@ -323,10 +353,13 @@ impl PreModelContextProjector for EkoContextProjector {
     ) -> BoxFuture<'a, AgentResult<Vec<ContextProjection>>> {
         Box::pin(async move {
             let mut projections = self.task_runtime.project(context).await?;
+            let turns = INVOCATION_TURN_PROMPT_CONTEXT
+                .try_with(Arc::clone)
+                .unwrap_or_else(|_| Arc::clone(&self.turns));
             if let Some(prepared) = context
                 .turn_id
                 .as_deref()
-                .and_then(|turn_id| self.turns.project_context(turn_id))
+                .and_then(|turn_id| turns.project_context(turn_id))
             {
                 // Execute/reset and checkpoint restore can replace messages.
                 // Republish the same immutable values at the original model
@@ -337,10 +370,14 @@ impl PreModelContextProjector for EkoContextProjector {
             // 它们按内容版本追加在已见历史之后：同一回合内内容不变就不重复物化，
             // 换回合/换内容时只追加新版本，绝不改写早部历史。
             let turn_id = context.turn_id.as_deref().unwrap_or_default();
+            // Assignment policy exists only while this exact execution's
+            // registration guard is alive. Once the guard drops, the same
+            // marker is cleared at the next model boundary instead of leaking
+            // the Result contract into later ordinary chat or restored history.
             if let Some(contract) = context
                 .turn_id
                 .as_deref()
-                .and_then(|turn_id| self.turns.contract(turn_id))
+                .and_then(|turn_id| turns.contract(turn_id))
             {
                 let text = render_turn_contract(contract);
                 projections.push(ContextProjection::versioned(
@@ -358,7 +395,7 @@ impl PreModelContextProjector for EkoContextProjector {
             let remind = context
                 .turn_id
                 .as_deref()
-                .is_some_and(|turn_id| self.turns.progress_reminder(turn_id, context.iteration));
+                .is_some_and(|turn_id| turns.progress_reminder(turn_id, context.iteration));
             if remind {
                 let text = "No user-visible natural-language progress report has been published for at least 60 seconds. At this existing model safe point, briefly report the current finding, changed plan, blocker, or verification result before continuing. If there is no new finding, say what you are still waiting for; do not invent progress or a completion.";
                 projections.push(ContextProjection::versioned(
@@ -627,9 +664,9 @@ mod tests {
             crate::tasks::task_runtime::compact_context::task_runtime_projection_registry(),
             turn_prompt_context_registry(),
         ))));
-        // 与生产factory相同的真实传输/阈值接线；不替换成通过型假Critic。
+        // 本夹具显式启用 Framework Critic，检验配置校验时的生命周期。
         react.set_owned_critic(
-            crate::infra::EKO_MODEL_CRITIC_OWNER,
+            "explicit-fixture-critic",
             Arc::new(echo_agent::agent::critic::LlmCritic::new(client).with_pass_threshold(7.0)),
         );
         react.config_mut().set_verifier_enabled(true);
@@ -680,7 +717,7 @@ mod tests {
             "outcome_debug": format!("{driven:?}"), "agent_close_debug": format!("{close:?}"),
             "fixture_observations": requests, "clock_aged": false,
             "real_OpenAiClient_and_ShellTool": true,
-            "factory_scope": "actual EKO drive_chat/projector/command policy/default budget/Critic; not full AppState/factory/bootstrap/native GUI",
+            "factory_scope": "actual EKO drive_chat/projector/command policy/default budget/opt-in Critic; not full AppState/factory/bootstrap/native GUI",
             "source_EOF_scope": "original drive_chat return after owned driver finishes; no fixture server-close inference",
             "fixture_owner_must_close_and_join_after_test": true
         });
@@ -1335,7 +1372,7 @@ mod tests {
     async fn parallel_verifications_share_root_and_run_without_sharing_project_projection()
     -> anyhow::Result<()> {
         use crate::tasks::task_runtime::{
-            AttendedMode, DomainProfile, RunPlanPolicy, TaskRunExecutionProfile, TaskRuntimeStore,
+            AttendedMode, DomainProfile, TaskRunExecutionProfile, TaskRuntimeStore,
         };
         use echo_agent::agent::{AgentInvocationContext, EventIdentity, ReactAgentBuilder};
         use echo_agent::runtime::{AgentTurnDriver, TurnMode, TurnOutcome, TurnRequest};
@@ -1361,7 +1398,7 @@ mod tests {
             "verify independent targets",
             "task",
             AttendedMode::Attended,
-            TaskRunExecutionProfile::orchestrated(RunPlanPolicy::AllowDirect),
+            TaskRunExecutionProfile::long_running(),
             Some(&binding),
         )?;
         let _domain = task_registry
@@ -1670,6 +1707,48 @@ mod tests {
         if registry.contains("turn") {
             return Err("current registration did not clean up".to_string());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn independent_invocations_with_the_same_turn_label_keep_their_captured_context()
+    -> Result<(), String> {
+        let outside = turn_prompt_context_registry();
+        let _outside = outside.register(
+            "shared-label",
+            RunTurnOrigin::Resume,
+            InstructionAuthorship::Runtime,
+        );
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let run = |origin, authorship| {
+            let gate = gate.clone();
+            let outside = outside.clone();
+            with_invocation_turn_prompt_context(async move {
+                let registry = turn_prompt_context_registry();
+                assert!(!Arc::ptr_eq(&registry, &outside));
+                let registration = registry.register("shared-label", origin, authorship);
+                gate.wait().await;
+                let captured = registry
+                    .contract("shared-label")
+                    .ok_or_else(|| "captured invocation context disappeared".to_string())?;
+                assert_eq!(captured.origin, origin);
+                assert_eq!(captured.authorship, authorship);
+                drop(registration);
+                assert!(!registry.contains("shared-label"));
+                Ok::<_, String>(())
+            })
+        };
+        let (first, second) = tokio::join!(
+            run(RunTurnOrigin::User, InstructionAuthorship::User),
+            run(RunTurnOrigin::Continuation, InstructionAuthorship::Runtime),
+        );
+        first?;
+        second?;
+        assert!(Arc::ptr_eq(&outside, &turn_prompt_context_registry()));
+        assert_eq!(
+            outside.contract("shared-label").map(|value| value.origin),
+            Some(RunTurnOrigin::Resume),
+        );
         Ok(())
     }
 }

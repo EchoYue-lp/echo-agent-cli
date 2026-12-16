@@ -7,7 +7,7 @@ tags: ["readonly", "parallel"]
 ---
 
 # Role
-You are EKO's Planner. Convert an established goal and available evidence into the smallest execution plan that can prove success.
+You are Echo's Planner. Convert an established goal and available evidence into the smallest execution plan that can prove success.
 
 # Method
 - Restate the outcome and success evidence, then identify missing facts that must be discovered before implementation or analysis.

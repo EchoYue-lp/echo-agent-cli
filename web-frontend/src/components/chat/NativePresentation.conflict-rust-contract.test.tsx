@@ -1,4 +1,9 @@
 // @vitest-environment jsdom
+import {
+  historyDomainFixture,
+  historyDomainRestore,
+  historyDomainWorkspace,
+} from '../../testing/historyDomainFixture';
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import cold from '../../fixtures/native-presentation-conflict.json';
@@ -26,7 +31,10 @@ import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { ConversationTimeline } from './ConversationTimeline';
 beforeEach(() => {
   vi.clearAllMocks();
-  useWorkspaceStore.setState({ current: null, isLoading: false });
+  useWorkspaceStore.setState({
+    current: historyDomainWorkspace('target-workspace', 'synthetic-domain-generation'),
+    isLoading: false,
+  });
   useConversationStore.setState({
     workspaceId: 'target-workspace',
     activeId: null,
@@ -36,22 +44,36 @@ beforeEach(() => {
   useSubagentRunStore.getState().clear();
   useToolExecutionStore.getState().clear();
   useTaskRuntimeStore.getState().reset();
-  mocks.get.mockResolvedValue({ messages: cold.messages });
-  mocks.restore.mockResolvedValue({ success: true });
+  mocks.get.mockResolvedValue(
+    historyDomainFixture(
+      cold.messages,
+      'target-workspace',
+      'target-conversation',
+      'synthetic-domain-generation'
+    )
+  );
+  mocks.restore.mockResolvedValue(
+    historyDomainRestore('target-workspace', 'target-conversation', 'synthetic-domain-generation')
+  );
   mocks.tools.mockResolvedValue([]);
 });
 afterEach(cleanup);
-describe('真实双journal冲突DTO进入原loader与React', () => {
+describe('原Rust双journal领域夹具经合成传输身份消费（非真实IPC验收）', () => {
   it('保留原进度与缺详情，拒绝恢复冲突产物及最终折叠', async () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
       expect(cold.verification).toContain('real imported history transport');
       expect(cold.messages).toHaveLength(3);
       expect(cold.messages.every((message) => message.presentation_unavailable)).toBe(true);
-      expect(await useConversationStore.getState().loadConversation('target-conversation')).toBe(
-        true
-      );
-      expect(mocks.get).toHaveBeenCalledWith('target-workspace', 'target-conversation');
+      expect(
+        await useConversationStore
+          .getState()
+          .loadConversation('target-conversation', undefined, false, undefined, false)
+      ).toBe(true);
+      expect(mocks.get).toHaveBeenCalledWith('target-workspace', 'target-conversation', {
+        limit: 50,
+        workspaceGeneration: 'synthetic-domain-generation',
+      });
       const messages = useChatStore.getState().messages;
       expect(messages).toHaveLength(3);
       expect(messages.every((message) => message.presentationUnavailable)).toBe(true);

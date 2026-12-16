@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -8,21 +8,20 @@ import {
   PanelRightClose,
   SendHorizontal,
 } from 'lucide-react';
-import { taskRuntimeApi } from '../../api/endpoints';
-import type { SubagentControlIdentity } from '../../generated';
+import { ordinaryInvocationApi } from '../../api/endpoints';
+import type { OrdinaryInvocationTarget } from '../../generated';
 import { nativeSubagentEnvelope } from '../../stores/subagentRunStore';
 import type { AgentEventEnvelope } from '../../types/api';
 import { SubagentNativeEvent } from '../subagent/SubagentNativeEvent';
 import type { SubagentRunState } from '../../stores/subagentRunStore';
 import { useToastStore } from '../../stores/toastStore';
-import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import {
   toolExecutionIdsForOwner,
   toolExecutionOwnerKey,
   useToolExecutionStore,
 } from '../../stores/toolExecutionStore';
 import { statusLabel } from '../../utils/subagentProgress';
-import { subagentOutcomePresentation } from '../../utils/subagentOutcome';
+import { stageStreamingResultTail, subagentOutcomePresentation } from '../../utils/subagentOutcome';
 import { AgentComposerFrame } from '../chat/AgentComposerFrame';
 import { AgentPane } from '../chat/AgentPane';
 import { ExecutionProcessGroup } from '../chat/ExecutionProcessGroup';
@@ -49,6 +48,7 @@ function statusIcon(run: SubagentRunState) {
 }
 
 function formatTime(epochMs: number): string {
+  if (!Number.isFinite(epochMs) || epochMs <= 0) return '未记录';
   const date = new Date(epochMs);
   if (Number.isNaN(date.getTime())) return '未知时间';
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -169,17 +169,37 @@ export function visibleSubagentTimelineEntries(
     normalizedOutput.length > 0 &&
     normalizedStream.length > 0 &&
     normalizedOutput.includes(normalizedStream);
-  return entries.filter((entry) => {
-    if (terminal && terminalCoversStream && entry.kind === 'text') return false;
-    if (
-      terminal &&
-      entry.kind === 'native' &&
-      entry.envelope.payload.type === 'final_answer' &&
-      entry.envelope.payload.data === finalOutput
-    )
-      return false;
-    return true;
-  });
+  return entries
+    .map((entry) => {
+      if (terminal) return entry;
+      // While the run is still streaming, keep a Result-contract candidate tail
+      // out of the projection. The original events and final output are intact.
+      if (entry.kind === 'text') {
+        return { ...entry, content: stageStreamingResultTail(entry.content) };
+      }
+      if (entry.kind === 'native') {
+        const event = entry.envelope.payload;
+        const text =
+          event.type === 'final_answer'
+            ? event.data
+            : event.type === 'assistant_message' && event.data.block.phase !== 'reasoning'
+              ? (entry.content ?? event.data.block.delta)
+              : undefined;
+        if (text !== undefined) return { ...entry, content: stageStreamingResultTail(text) };
+      }
+      return entry;
+    })
+    .filter((entry) => {
+      if (terminal && terminalCoversStream && entry.kind === 'text') return false;
+      if (
+        terminal &&
+        entry.kind === 'native' &&
+        entry.envelope.payload.type === 'final_answer' &&
+        entry.envelope.payload.data === finalOutput
+      )
+        return false;
+      return true;
+    });
 }
 
 export function SubagentDetailView({ run, onBack }: SubagentDetailViewProps) {
@@ -187,8 +207,16 @@ export function SubagentDetailView({ run, onBack }: SubagentDetailViewProps) {
   const addToast = useToastStore((state) => state.addToast);
   const [instruction, setInstruction] = useState('');
   const [controlPending, setControlPending] = useState<'submit' | 'interrupt' | null>(null);
-  const focusedWorkspaceId = useTaskRuntimeStore((state) => state.activeRun?.workspace_id ?? null);
-  const workspaceId = run.workspaceId ?? focusedWorkspaceId;
+  const controlOwner = useRef<symbol | null>(null);
+  useEffect(() => {
+    controlOwner.current = null;
+    setControlPending(null);
+    setInstruction('');
+    return () => {
+      controlOwner.current = null;
+    };
+  }, [run.runId, run.subagentRunId, run.controlScope?.workspaceGeneration]);
+  const workspaceId = run.workspaceId;
   const ownerKey = toolExecutionOwnerKey(
     {
       kind: 'subagent',
@@ -204,70 +232,98 @@ export function SubagentDetailView({ run, onBack }: SubagentDetailViewProps) {
     () => subagentTimelineEntries(run, toolIds, tools),
     [run, toolIds, tools]
   );
-  const terminal = run.status !== 'running';
+  const terminal = !['accepted', 'running', 'paused'].includes(run.status);
   const visibleTimeline = useMemo(
     () => visibleSubagentTimelineEntries(terminal, run.finalOutput ?? '', timeline),
     [run.finalOutput, terminal, timeline]
   );
   const thinkingCount = visibleTimeline.filter((entry) => entry.kind === 'thinking').length;
-  const canControl = Boolean(run.taskId && run.planRevision != null && run.attempt != null);
+  const canControl = Boolean(
+    !terminal &&
+    run.invocation &&
+    run.agentSessionId &&
+    run.workspaceId &&
+    run.controlScope?.workspaceId === run.workspaceId &&
+    run.controlScope.workspaceGeneration
+  );
+  const capturedScope = run.controlScope;
 
-  const controlIdentity = (
-    action: 'message' | 'followup' | 'interrupt'
-  ): SubagentControlIdentity | null => {
-    if (!run.taskId || run.planRevision == null || run.attempt == null) return null;
-    const attempt = action === 'followup' ? run.attempt + 1 : run.attempt;
-    const executionId =
-      action === 'followup'
-        ? `pending:${run.runId}:${run.taskId}:${run.planRevision}:${attempt}`
-        : run.subagentRunId;
+  const controlIdentity = (): OrdinaryInvocationTarget | null => {
+    const call = run.invocation;
+    if (
+      !call ||
+      !run.workspaceId ||
+      !capturedScope ||
+      capturedScope.workspaceId !== run.workspaceId
+    )
+      return null;
     return {
-      run_id: run.runId,
-      task_id: run.taskId,
-      execution_id: executionId,
-      plan_revision: run.planRevision,
-      attempt,
-      command_id: commandId(action),
+      workspace_id: run.workspaceId,
+      parent_run_id: call.parent_run_id,
+      session_id: call.session_id,
+      execution_id: call.execution_id,
+      scope_generation: call.owner.scope_generation,
     };
   };
 
   const submitInstruction = async () => {
     const text = instruction.trim();
-    const action = terminal ? 'followup' : 'message';
-    const identity = controlIdentity(action);
-    if (!text || !identity || !workspaceId) return;
+    const identity = controlIdentity();
+    if (!text || !identity || !workspaceId || !capturedScope) return;
+    const owner = Symbol('ordinary-message');
+    controlOwner.current = owner;
     setControlPending('submit');
     try {
-      const receipt = terminal
-        ? await taskRuntimeApi.queueSubagentGuidance(workspaceId, identity, text)
-        : await taskRuntimeApi.sendSubagentMessage(workspaceId, identity, text);
+      if (terminal) throw new Error('本次调用已结算；新工作由主Agent明确发起后续调用。');
+      const receipt = await ordinaryInvocationApi.message(
+        capturedScope,
+        identity,
+        text,
+        commandId('message')
+      );
+      if (controlOwner.current !== owner) return;
       const rejected = receipt.status === 'rejected';
       addToast(rejected ? 'warning' : 'success', `Subagent command ${receipt.status}`);
       if (!rejected) setInstruction('');
     } catch (error) {
-      addToast('error', error instanceof Error ? error.message : String(error));
+      if (controlOwner.current === owner)
+        addToast('error', error instanceof Error ? error.message : String(error));
     } finally {
-      setControlPending(null);
+      if (controlOwner.current === owner) {
+        controlOwner.current = null;
+        setControlPending(null);
+      }
     }
   };
 
   const interrupt = async () => {
-    const identity = controlIdentity('interrupt');
-    if (!identity || !workspaceId) {
+    const identity = controlIdentity();
+    if (!identity || !workspaceId || !capturedScope) {
       addToast('error', 'Subagent identity is not available yet');
       return;
     }
+    const owner = Symbol('ordinary-cancel');
+    controlOwner.current = owner;
     setControlPending('interrupt');
     try {
-      const receipt = await taskRuntimeApi.interruptSubagent(workspaceId, identity);
+      const receipt = await ordinaryInvocationApi.cancel(
+        capturedScope,
+        identity,
+        commandId('cancel')
+      );
+      if (controlOwner.current !== owner) return;
       addToast(
         receipt.status === 'rejected' ? 'warning' : 'success',
         `Subagent command ${receipt.status}`
       );
     } catch (error) {
-      addToast('error', error instanceof Error ? error.message : String(error));
+      if (controlOwner.current === owner)
+        addToast('error', error instanceof Error ? error.message : String(error));
     } finally {
-      setControlPending(null);
+      if (controlOwner.current === owner) {
+        controlOwner.current = null;
+        setControlPending(null);
+      }
     }
   };
 
@@ -282,11 +338,6 @@ export function SubagentDetailView({ run, onBack }: SubagentDetailViewProps) {
               <h2 className="truncate text-sm font-medium text-[var(--text-primary)]">
                 {run.agent || 'Subagent'}
               </h2>
-              {run.attempt != null && (
-                <span className="shrink-0 text-[10px] text-[var(--text-tertiary)]">
-                  attempt {run.attempt}
-                </span>
-              )}
             </div>
             <div className="flex min-w-0 items-center gap-2 text-[10px] text-[var(--text-tertiary)]">
               <span>{statusLabel(run.status)}</span>
@@ -452,6 +503,8 @@ export function SubagentDetailView({ run, onBack }: SubagentDetailViewProps) {
             outcome={run.outcome}
             content={presentation.text}
             error={run.error}
+            envelope={presentation.envelope}
+            unrecognizedEnvelope={presentation.unrecognizedEnvelope}
           />
         ) : run.status === 'running' ? (
           <div className="flex items-center gap-2 py-2 text-xs text-[var(--text-tertiary)]">

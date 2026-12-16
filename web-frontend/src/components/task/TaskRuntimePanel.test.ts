@@ -1,15 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { TodoStatus } from '../../generated';
-import type { SubagentRunState } from '../../stores/subagentRunStore';
 import {
+  progressWithoutSteps,
+  parseContinuationBudgetInput,
   continuationBudgetLabels,
   formatDurationSeconds,
-  parseContinuationBudgetInput,
-  todoShouldSpin,
-  todoStatusDescription,
-  traceRunsForTaskRun,
 } from './TaskRuntimePanel';
-
 describe('continuation budget presentation', () => {
   it('parses positive budgets and treats blank input as unbounded', () => {
     expect(parseContinuationBudgetInput(' 120000 ', 'Token 预算')).toBe(120_000);
@@ -66,62 +61,17 @@ describe('continuation budget presentation', () => {
   });
 });
 
-function run(status: SubagentRunState['status']): SubagentRunState {
-  return {
-    subagentRunId: 'subagent-1',
-    runId: 'run-1',
-    taskId: 'task-1',
-    agent: 'explorer',
-    status,
-    startedAt: 1,
-    events: [],
-  };
-}
-
-describe('Todo projection rendering', () => {
-  it('does not animate a stale running row after the TaskRun is terminal', () => {
-    expect(todoShouldSpin('running', 'running', 'completed')).toBe(false);
-    expect(todoShouldSpin('running', 'running', 'paused')).toBe(false);
-    expect(todoShouldSpin('running', 'running', 'pending')).toBe(false);
-    expect(todoShouldSpin('running', 'running', 'running')).toBe(true);
-  });
-
-  it('scopes todo execution state to the active TaskRun', () => {
-    const oldRun = { ...run('completed'), runId: 'run-old', startedAt: 20 };
-    const activeRun = { ...run('running'), runId: 'run-active', startedAt: 10 };
-
-    expect(traceRunsForTaskRun('run-active', [oldRun, activeRun])).toEqual([activeRun]);
-  });
-
-  it('describes a completed execution with a running task as review or integration', () => {
-    expect(
-      todoStatusDescription({ task_id: 'task-1', status: 'running' as TodoStatus }, [
-        run('completed'),
-      ])
-    ).toBe('执行已完成 · 评审/收尾中');
-  });
-
-  it('distinguishes completed Subagent execution from a blocked review', () => {
-    expect(
-      todoStatusDescription({ task_id: 'task-1', status: 'blocked' as TodoStatus }, [
-        run('completed'),
-      ])
-    ).toBe('执行已完成 · 评审未通过');
-  });
-
-  it('distinguishes completed Subagent execution from a later plan skip', () => {
-    expect(
-      todoStatusDescription({ task_id: 'task-1', status: 'skipped' as TodoStatus }, [
-        run('completed'),
-      ])
-    ).toBe('执行已完成 · 任务已跳过');
-  });
-
-  it('does not count a completed Subagent execution as task acceptance', () => {
-    expect(
-      todoStatusDescription({ task_id: 'task-1', status: 'pending' as TodoStatus }, [
-        run('completed'),
-      ])
-    ).toBe('执行已完成 · 任务待处理');
+describe('轻量运行完成表达', () => {
+  it.each([
+    ['completed', '本次运行已结束，可在对应对话中查看结果。'],
+    ['failed', '任务执行失败，可查看对应对话或运行记录。'],
+    ['cancelled', '任务已取消，本次运行已结束。'],
+    ['paused', '任务已暂停，原运行记录保留。'],
+    ['interrupted', '上次运行已中断；接续消息会进入原会话，旧运行保持中断。'],
+    ['running', '任务执行中，完成情况以运行记录为准。'],
+    ['pending', '等待任务开始执行。'],
+  ])('按原%s状态表达结果且不要求计划', (status, text) => {
+    expect(progressWithoutSteps(status, false)).toBe(text);
+    expect(progressWithoutSteps(status, true)).toBe('正在读取任务记录。');
   });
 });

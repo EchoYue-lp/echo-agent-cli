@@ -17,7 +17,9 @@ projections, review/worktree behavior, and product presentation.
   protected TaskRuntime goal/recovery projections share the same product policy.
 - Framework `FileConversationStore` is the conversation authority; EKO adds
   workspace binding and UI projection.
-- Completed GUI replies provide Copy, Regenerate, and Fork conversation actions.
+- The default model summarizes the first input of a new conversation in a title of up to ten characters. Double-click a sidebar title or choose Rename from its context menu to edit it.
+- Confirmed final results appear below the collapsible execution process with
+  Copy final result, Regenerate, and Fork conversation actions.
   Fork copies history through the selected reply's complete user turn, including
   canonical tool calls/results, and opens an idle ordinary conversation in the
   current workspace list with a `(branch)` title. The source stays in the list;
@@ -104,7 +106,7 @@ Remaining project status and release residuals are recorded in
 
 EKO no longer bundles Skills or owns a default active set, methodology
 baseline, or built-in catalog. SkillsHub manages independently installed
-Skills under `~/.eko/skills/`; the current project's `<project>/.eko/skills/`
+Skills under `~/.echo/skills/`; the current project's `<project>/.echo/skills/`
 is discovered by its project runtime; plugin Skills come from plugin
 generations. `enabled-skills.json` records only user Skill enablement, and disabled
 entries do not register progressive activation or IntentRouter candidates.

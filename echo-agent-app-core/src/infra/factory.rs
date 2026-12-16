@@ -17,13 +17,15 @@ use futures::future::BoxFuture;
 use crate::agent_handle::AgentHandle;
 use crate::config::EkoConfig;
 use crate::model_config;
+use crate::project::agent_adapter::{
+    DefaultSubagentPermissions, boxed_project_agent_with_default_permissions,
+};
 use crate::project::prompt::PromptAssembler;
 
 type Result<T, E = echo_agent::error::ReactError> = std::result::Result<T, E>;
 
 /// Default context window size in tokens (396K).
 const DEFAULT_CONTEXT_WINDOW: usize = 396_000;
-pub(crate) const EKO_MODEL_CRITIC_OWNER: &str = "eko:model-generation";
 
 /// Default max output tokens when not configured (sensible for 128K context models).
 const DEFAULT_MAX_TOKENS: u32 = 8192;
@@ -37,7 +39,6 @@ const EKO_MIN_TOOL_TRACE_TOKENS: usize = 4_000;
 const EKO_MAX_TOOL_TRACE_TOKENS: usize = 40_000;
 const EKO_MAX_COMPACTION_SAVINGS_THRESHOLD: usize = 20_000;
 const TOOL_OUTPUT_ARTIFACT_THRESHOLD_BYTES: usize = 32 * 1024;
-const TOOL_OUTPUT_ARTIFACT_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 
 fn eko_visibility_horizon(
     token_limit: usize,
@@ -233,19 +234,45 @@ type ForkMemoryStoreObservations =
 /// Explicit frontmatter values are resolved once and remain fixed.
 #[derive(Clone)]
 pub struct AgentModelConsumers {
-    subagent_catalog: Arc<crate::subagent_loader::SubagentCatalogSnapshot>,
     inherited_generation: Arc<tokio::sync::RwLock<SubagentRuntimeGeneration>>,
     registry: Arc<echo_agent::subagent::SubagentRegistry>,
     inherited_factories: Arc<Vec<InheritedSubagentFactory>>,
     prompt_publications: Arc<Vec<SubagentPromptPublication>>,
     prompt_compiler: Arc<dyn SubagentPromptCompiler>,
     disabled_tools_projection: Arc<tokio::sync::RwLock<Option<std::collections::HashSet<String>>>>,
+    default_subagent_permissions: DefaultSubagentPermissions,
     // 只弱观察实际 Fork 构建结果，不延长 Agent/Store owner 生命周期。
     #[cfg(test)]
     fork_memory_stores: ForkMemoryStoreObservations,
 }
 
 impl AgentModelConsumers {
+    pub(crate) fn bind_default_subagent_permissions(
+        &self,
+        permissions: Arc<echo_agent::human_loop::service::PermissionService>,
+    ) -> Result<()> {
+        if let Err(permissions) = self.default_subagent_permissions.set(permissions)
+            && !self
+                .default_subagent_permissions
+                .get()
+                .is_some_and(|original| Arc::ptr_eq(original, &permissions))
+        {
+            return Err(echo_agent::error::ReactError::Other(
+                "default subagent permission service is already bound".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Release this generation's registry-owned factories and cached agents.
+    /// The application lifecycle calls this only after accepted pool work has
+    /// joined, so running invocations retain their real resource ownership.
+    pub(crate) async fn retire_registry_entries(&self) {
+        for definition in self.registry.list_available().await {
+            self.registry.remove(&definition.name).await;
+        }
+    }
+
     /// Return the framework event transport owned by this Agent generation.
     ///
     /// EKO clones this handle into every pooled and workspace Agent so one
@@ -253,10 +280,6 @@ impl AgentModelConsumers {
     /// a parallel event bus.
     pub(crate) fn subagent_event_bus(&self) -> echo_agent::subagent::SubagentEventBus {
         self.registry.event_bus().clone()
-    }
-
-    pub(crate) fn subagent_catalog(&self) -> Arc<crate::subagent_loader::SubagentCatalogSnapshot> {
-        self.subagent_catalog.clone()
     }
 
     pub(crate) async fn apply_disabled_tools(
@@ -400,6 +423,76 @@ impl AgentModelConsumers {
     }
 
     #[cfg(test)]
+    pub(crate) async fn apply_inherited_client_for_test(
+        &self,
+        client: Arc<dyn LlmClient>,
+    ) -> std::result::Result<(), String> {
+        let model = client.model_name().to_owned();
+        if model.trim().is_empty() {
+            return Err("controlled inherited client has no model identity".into());
+        }
+        let mut current = self.inherited_generation.write().await;
+        let mut next = current.clone();
+        next.model = model.clone();
+        next.llm_client = Some(client.clone());
+        next.llm_config
+            .as_mut()
+            .ok_or_else(|| {
+                "controlled inherited generation lost its original model config".to_string()
+            })?
+            .model = model.clone();
+        let mut publications = Vec::with_capacity(self.inherited_factories.len());
+        for inherited in self.inherited_factories.iter() {
+            let (config, temperature, max_tokens, thinking, token_limit) = inherited
+                .handle
+                .read(|agent| {
+                    (
+                        agent.llm_config().cloned(),
+                        agent.config().get_temperature(),
+                        agent.config().get_max_tokens(),
+                        agent.thinking().cloned(),
+                        agent.config().get_token_limit(),
+                    )
+                })
+                .await;
+            let mut config = config.ok_or_else(|| {
+                format!(
+                    "controlled inherited handle '{}' lost its original model config",
+                    inherited.definition.name,
+                )
+            })?;
+            config.model = model.clone();
+            publications.push(
+                inherited
+                    .handle
+                    .prepare_model_generation(
+                        config,
+                        client.clone(),
+                        temperature,
+                        max_tokens,
+                        thinking,
+                        token_limit,
+                        echo_agent::agent::PreparedCriticUpdate::Preserve,
+                    )
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "controlled inherited handle '{}' model preparation failed: {error}",
+                            inherited.definition.name,
+                        )
+                    })?,
+            );
+        }
+        // Every live target passed the same strict configured-client contract
+        // before either it or a future fork observes the new generation.
+        for publication in publications {
+            publication.commit();
+        }
+        *current = next;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) async fn fork_memory_store_for_test(
         &self,
         name: &str,
@@ -439,37 +532,35 @@ pub fn tool_output_artifact_config(
     let root_dir = working_dir
         .map(crate::workspace::layout::WorkspaceLayout::artifacts)
         .unwrap_or_else(|| crate::data_root::user_data_path("artifacts"));
-    echo_agent::tools::artifact::ToolOutputArtifactConfig::new(root_dir, "conversation_or_30d")
-        .threshold_bytes(TOOL_OUTPUT_ARTIFACT_THRESHOLD_BYTES)
-        .max_age_secs(Some(TOOL_OUTPUT_ARTIFACT_MAX_AGE_SECS))
+    tool_output_artifact_config_at(root_dir)
 }
 
-/// Guide appended to the system prompt when task management tools are
-/// available. Instructs the agent to actively manage its task graph and
-/// proactively dispatch readonly subagents for investigation-heavy work
-/// (对齐 Claude Code 的 subagent:轻量派发是工具,正式并行是 runtime).
+/// Use the already captured product artifact root without interpreting it as cwd.
+pub(crate) fn tool_output_artifact_config_at(
+    root_dir: std::path::PathBuf,
+) -> echo_agent::tools::artifact::ToolOutputArtifactConfig {
+    echo_agent::tools::artifact::ToolOutputArtifactConfig::new(root_dir, "conversation_or_30d")
+        .threshold_bytes(TOOL_OUTPUT_ARTIFACT_THRESHOLD_BYTES)
+}
+
+/// 产品运行规则：主模型维护安排，原运行时负责真实调用和目标验收。
 pub(crate) const TASK_MANAGEMENT_GUIDE: &str = r#"
 
-## Task And Delegation Tools
+## Work And Delegation
 
-Use the lightest available mechanism:
-- Direct work for simple questions, narrow edits, or short tool sequences.
-- `agent_tool` for one bounded subtask: fresh context by default, `mode=fork` for filtered parent history. Supply boundaries and expected evidence.
-- `task_create/task_update/task_list` + `task_execute({revision: N})` for visible tasks or a dependency DAG.
-- `create_complex_task` for a separate long-lived Run when needed.
+Understand the goal, maintain optional Todo, work directly or delegate, read results and adjust progress. Echo has no application task graph or workflow mode.
+- `todo_update/todo_list` record progress without executors, dependencies or claims. One item may use several calls; Agent completion never auto-completes Todo.
+- `agent_tool` delegates bounded input to an independent child context. A role is a definition, `session_id` a stable child session, and `execution_id` one call. Continue only a session returned by a real call. Sessions share original workspace/database owners, not history; they do not automatically create worktrees.
+- Foreground waits for actual results; background returns accepted. Use original session/execution targets for messages, waiting and cancellation. Accepted means queued, not read or complete; messages are consumed at safe boundaries and do not immediately interrupt tools.
+- Wait for needed results before dependent calls. Runtime admission protects mutable sessions and deduplicates necessary entries; it neither schedules Todo dependencies nor guarantees exactly-once external effects.
 
-### Task Graph Contract
-- Use the user's language for briefs; declare outcome, role, targets, dependencies, artifacts, and verification. Parallel writers must own distinct files or artifacts.
-- Submit executable nodes with stable IDs in one atomic `task_create` `tasks` array, even for one task. Do not add a wrapper task for the Run's existing goal.
-- Updates require the latest `base_revision`; execute only the returned revision. Do not claim dispatch before acceptance. Use `task_update` when follow-up input changes planned work; recent-steer previews are not full history.
-- `execution_checks` need observed command passes; `acceptance_criteria` need reviewer judgment. Subagent completion is not Task completion; only runtime marks completion. Acceptance failure needs explicit retry.
-- Background `agent_tool` returns `execution_id` and completes through events. It is not a command `cell_id`; do not poll it with task-status tools. Verify and synthesize its result.
-- Discover coordination tools as needed: `agent_message` delivers information, `agent_followup` requests a Conversation follow-up, `agent_wait` observes exact targets with cursors. Acceptance is not execution success.
+### Scope And Results
+- Preserve captured owner, scope, model/tools/depth, permissions and HITL. Parallel writers own distinct files or artifacts. GUI focus changes never select another workspace or database.
+- Judge completion from the user objective and real tool/Agent results. Run needed verification or review through ordinary tools or child calls. Report unrun checks, failures, interruption and unknown effects honestly. Todo progress, tool success, Agent outcome, Turn end and delivery are separate facts; never invent success or delivery.
 
-### Complex Run Contract
-- Explain a separate Run in `reason`; prefer background. Ordinary Q&A or one lookup needs no complex Run.
-- Use `check_run_status` when requested; `cancel_run` requests cancellation, not confirmed settlement. Do not busy-poll.
-- On admitted continuation, use the existing Goal, source references, budget, and blockers. Compaction is not permission to replace the Run or resume paused work. Existing Goal changes require the user's explicit update path; ordinary Steer does not rewrite it.
+### Supervision And Control
+- `check_run_status` observes a real Run; `cancel_run` requests cancellation, not confirmed settlement. Keep session/execution IDs separate from command cell IDs. Discover message/wait/control tools as needed; do not busy-poll.
+- Retain the objective, saved results, budget and blockers. Compaction does not resume paused work. After process interruption, use a new Run with saved conversation/results; never blindly replay unknown writes.
 "#;
 
 /// Agent creation parameters (extracted from CLI args or config).
@@ -504,6 +595,8 @@ pub struct AgentCreateParams {
     /// Shared runtime state store. When supplied, the agent
     /// will save `AgentCheckpoint`s + TaskNode DAG entries every iteration.
     pub state_store: Option<Arc<dyn RuntimeStateStore>>,
+    /// Captured transcript owner; cwd never selects a different business store.
+    pub conversation_store: Option<Arc<dyn echo_agent::memory::ConversationStore>>,
     /// Optional caller-supplied stable context to inject into the root system
     /// prompt. EKO's workspace instructions and hot memory use replaceable
     /// projections instead so they can refresh without rebuilding the agent.
@@ -514,19 +607,20 @@ pub struct AgentCreateParams {
     /// isolated checkout. None = use process cwd (backward compatible).
     pub working_dir: Option<std::path::PathBuf>,
     /// TaskRuntime store handle. When supplied, `create_agent` registers the
-    /// task-management tools (task_create/task_update/task_list) so the
-    /// main agent can autonomously manage its plan during execution.
+    /// 普通Todo和运行控制工具的原TaskRuntime owner。
     pub task_runtime_store: Option<Arc<crate::tasks::task_runtime::TaskRuntimeStore>>,
+    /// 显式 Trace 持久化 owner，注入后保留调用方的原实例。
+    ///
+    /// 未注入时按 workspace_data_root、working_dir、用户数据根的顺序，
+    /// 通过共享解析函数选择与记忆及 Review 相同的 SQLite owner；打开失败
+    /// 直接返回错误，不创建 JSONL 或静默关闭 Trace。
+    pub run_store: Option<Arc<dyn echo_agent::trace::RunStore>>,
     pub command_cell_runtime:
         Option<Arc<crate::tasks::task_runtime::command_cells::CommandCellRuntimeService>>,
     /// Application-generation owner for every blocking product-data phase
     /// reachable from this Agent and its tools.
     pub product_data_io: Option<crate::product_data_io::ProductDataIoService>,
     pub execution_scope: Option<crate::workspace::WorkspaceExecutionScope>,
-    /// Shared application-owned managed browser runtime. The same instance is
-    /// installed on the primary agent and all built-in subagents so one
-    /// Playwright MCP sidecar owns the managed browser profile.
-    pub browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
 }
 
 /// Generate a fresh conversation id for the primary (non-pooled) agent.
@@ -568,6 +662,48 @@ pub struct CreatedAgent {
     pub runtime_model: Option<model_config::ModelRuntimeConfig>,
     pub command_cell_runtime:
         Arc<crate::tasks::task_runtime::command_cells::CommandCellRuntimeService>,
+}
+
+/// Prefer the already injected conversation owner. Immutable construction
+/// parameters are only the fallback for explicit standalone embeddings.
+pub(crate) fn agent_business_database(
+    params: &AgentCreateParams,
+) -> std::result::Result<echo_agent::sqlite::SqliteDatabase, String> {
+    let conversation = params
+        .conversation_store
+        .as_deref()
+        .and_then(echo_agent::memory::SqliteConversationTransaction::for_store)
+        .map(|participant| participant.database().clone());
+    let task = params
+        .task_runtime_store
+        .as_ref()
+        .and_then(|store| store.sqlite_database());
+    match (conversation, task) {
+        (Some(conversation), Some(task)) => {
+            if !conversation.same_owner(&task) {
+                return Err(
+                    "Agent conversation and task stores have different original SQLite owners"
+                        .into(),
+                );
+            }
+            Ok(conversation)
+        }
+        (Some(database), None) | (None, Some(database)) => Ok(database),
+        (None, None) => resolve_memory_database(params.workspace_data_root.as_deref())
+            .map(|(_, database, _)| database)
+            .map_err(|error| format!("Agent business database unavailable: {error}")),
+    }
+}
+
+/// SQL adapter selection used by production and explicit-root factory tests.
+fn default_trace_store(
+    params: &AgentCreateParams,
+) -> std::result::Result<Arc<dyn echo_agent::trace::RunStore>, String> {
+    let database = agent_business_database(params)
+        .map_err(|error| format!("trace business database unavailable: {error}"))?;
+    echo_agent::trace::SqliteRunStore::for_database(database)
+        .map(|store| Arc::new(store) as Arc<dyn echo_agent::trace::RunStore>)
+        .map_err(|e| format!("trace business store unavailable: {e}"))
 }
 
 /// Create an Agent instance without retaining build diagnostics.
@@ -742,9 +878,11 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
     let subagent_catalog_snapshot = Arc::new(
         crate::subagent_loader::SubagentCatalogSnapshot::from_definitions(&discovered_subagents),
     );
-    crate::tasks::task_runtime::profiles::validate_default_subagent_routes(
-        &subagent_catalog_snapshot,
-    )?;
+    for role in ["explorer", "reviewer", "summarizer", "implementer"] {
+        if !subagent_catalog_snapshot.contains(role) {
+            return Err(format!("Echo work role '{role}' is not registered"));
+        }
+    }
     let subagent_catalog = subagent_catalog_snapshot.prompt();
     assembler.add_subagent_catalog(&subagent_catalog);
     let prompt_assembly = assembler.assemble_with_report();
@@ -807,11 +945,20 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
     );
     let command_cell_runtime = match params.command_cell_runtime.clone() {
         Some(runtime) => runtime,
-        None => crate::tasks::task_runtime::command_cells::CommandCellRuntimeService::new(
-            sandbox_manager.clone(),
-            Arc::new(crate::chat_event_log::ChatEventLog::at_default_root()),
-            product_data_io,
-        )?,
+        None => {
+            // The command-cell ledger is chat business state; bind it to the
+            // shared business database owner, never to a file journal.
+            let database = agent_business_database(params)?;
+            let chat_events = Arc::new(
+                crate::chat_event_log::ChatEventLog::from_database(database)
+                    .map_err(|error| format!("open command-cell chat store: {error}"))?,
+            );
+            crate::tasks::task_runtime::command_cells::CommandCellRuntimeService::new(
+                sandbox_manager.clone(),
+                chat_events,
+                product_data_io,
+            )?
+        }
     };
     let execution_scope = params.execution_scope.clone().unwrap_or_else(|| {
         crate::workspace::WorkspaceExecutionScope::global(
@@ -821,7 +968,7 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
                 .unwrap_or_else(|| std::path::PathBuf::from(".")),
         )
     });
-    let command_cells = command_cell_runtime.scoped_with_executor(
+    let command_cells = command_cell_runtime.scoped_for_agent(
         execution_scope.clone(),
         params.task_runtime_store.clone(),
         sandbox_manager.clone(),
@@ -832,9 +979,18 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
         subagent_event_bus,
     ));
     if !run_code_available {
-        tracing::warn!("OS sandbox unavailable; run_code will be disabled for this Eclip runtime");
+        tracing::warn!("OS sandbox unavailable; run_code will be disabled for this Echo runtime");
     }
 
+    let artifact_config = params
+        .conversation_store
+        .as_deref()
+        .and_then(echo_agent::memory::SqliteConversationTransaction::for_store)
+        .as_ref()
+        .and_then(|participant| participant.database().path().parent())
+        .filter(|root| root.is_absolute())
+        .map(|root| tool_output_artifact_config_at(root.join("artifacts")))
+        .unwrap_or_else(|| tool_output_artifact_config(params.workspace_data_root.as_deref()));
     // Use ReactAgentBuilder — mode is resolved at the CLI layer,
     // framework only receives model + system_prompt + tools.
     let mut builder = ReactAgentBuilder::new()
@@ -849,26 +1005,19 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
         .auto_project_rules(false)
         .enable_memory()
         .command_cells(command_cells.clone())
-        // EKO owns planning through TaskRuntime. Background command cells
-        // (shell background=true + wait/stop_cell/list_cells) are shared
-        // execution primitives with the same safety classifier — not a second
-        // task API — so they coexist with task_create/task_execute.
+        // 主模型负责工作安排。命令cell仍是原执行/取消原语，
+        // 不承担图调度或Todo依赖。
         .enable_subagent()
         .subagent_registry(subagent_registry.clone())
         .subagent_prompt_compiler(subagent_prompt_compiler.clone())
-        .register_agent_dispatch_tool() // Phase 0: ad-hoc agent_tool alongside task_execute
+        .register_agent_dispatch_tool()
         .enable_human_in_loop()
         // EKO 主 Agent 持续工作到完成或取消，不设置产品层固定轮数预算。
         .max_iterations(usize::MAX)
         .token_limit(token_limit)
         .visibility_horizon(eko_visibility_horizon(token_limit))
         .max_tool_output_tokens(max_tool_output_tokens)
-        .tool_output_artifacts(tool_output_artifact_config(
-            params
-                .workspace_data_root
-                .as_deref()
-                .or(params.working_dir.as_deref()),
-        ))
+        .tool_output_artifacts(artifact_config)
         .max_tokens(Some(max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)))
         // 产品不请求temperature，显式None防止框架builder默认重新注入。
         .temperature(None)
@@ -928,47 +1077,17 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
         builder = builder.working_dir(wd.clone());
     }
 
-    // Inject a workspace/project-scoped memory Store (FileStore). This OVERRIDES
-    // the framework's default global `~/.eko/store.json` — dynamic
-    // memories (remember / accepted evidence / L3 promotion / TaskRuntime bridge) are
-    // physically isolated per project so they don't leak across projects,
-    // mirroring how hot-layer `MEMORY.md` already follows the project root.
-    // `params.working_dir` (workspace root) takes priority; otherwise we walk
-    // up from cwd to find a project root; falling back to the global store.
-    //
-    // On success, `.store()` makes the builder flip `enable_memory(false)` and
-    // inject our store instead of the auto-FileStore (see ReactAgentBuilder::build).
-    // On failure we leave `.enable_memory()` in effect so the framework still
-    // wires its default store — memory stays usable, just not project-scoped.
-    // The same store handle is threaded into every default Subagent below:
-    // Subagents must share the workspace memory instead of each opening the
-    // framework default at an empty `memory_path` (which always fails its
-    // authority lease and logs "authority path has no parent" per Subagent).
-    let memory_workspace_root = params
-        .workspace_data_root
-        .as_deref()
-        .or(params.working_dir.as_deref());
-    // 池已选定的 generation Store 必须在注册工具、继承实例和 Fork 闭包前进入
-    // 原 builder；不能先捕获临时 Store，再在池里替换父 Agent 的注入通道。
+    // Agent, Subagents and Review resolve the same explicit immutable data
+    // root. SQL open failures abort creation before Framework default memory
+    // can create a hidden file store.
     let subagent_memory_store = match memory_store {
         Some(store) => Some(store),
         None => {
-            #[cfg(not(test))]
-            {
-                let (memory_store_path, _) = resolve_memory_store_paths(memory_workspace_root);
-                create_memory_store_at(&memory_store_path)
-            }
-            #[cfg(test)]
-            {
-                match memory_workspace_root {
-                    Some(root) => {
-                        let (memory_store_path, _) = resolve_memory_store_paths(Some(root));
-                        create_memory_store_at(&memory_store_path)
-                    }
-                    None => Some(Arc::new(echo_agent::memory::InMemoryStore::new())
-                        as Arc<dyn echo_agent::memory::Store>),
-                }
-            }
+            let database = agent_business_database(params)?;
+            let scope = crate::state::business_schema::business_scope_id(&database);
+            let store = echo_agent::memory::SqliteMemoryKv::new(database, scope)
+                .map_err(|e| format!("memory business store unavailable: {e}"))?;
+            Some(Arc::new(store) as Arc<dyn echo_agent::memory::Store>)
         }
     };
     if let Some(store) = subagent_memory_store.clone() {
@@ -983,21 +1102,26 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
         builder = builder.react_checkpoint_interval(interval);
     }
 
-    // Initialize JSONL run store for production trace persistence. Unit tests
-    // that need a RunStore inject one explicitly; ordinary Agent-construction
-    // tests must not create durable files outside their fixture.
-    #[cfg(not(test))]
-    {
-        let run_dir = crate::data_root::user_data_path("runs");
-        match JsonlRunStore::new(&run_dir) {
-            Ok(store) => {
-                builder = builder.with_run_store(Arc::new(store));
+    // Trace 默认复用准确数据根的共享 SQL owner，与记忆及 Review 一致；
+    // 显式 RunStore 保持调用方实例，SQL 初始化失败直接终止装配。
+    let run_store: Arc<dyn echo_agent::trace::RunStore> = match params.run_store.clone() {
+        Some(store) => store,
+        None => {
+            #[cfg(not(test))]
+            {
+                default_trace_store(params)?
             }
-            Err(e) => {
-                tracing::warn!("Failed to initialize run store: {e}");
+            #[cfg(test)]
+            {
+                if params.workspace_data_root.is_some() || params.working_dir.is_some() {
+                    default_trace_store(params)?
+                } else {
+                    Arc::new(echo_agent::trace::InMemoryRunStore::new())
+                }
             }
         }
-    }
+    };
+    builder = builder.with_run_store(run_store);
 
     // Resolve the subagent .md scopes: project root (params.project → working_dir
     // → auto-discover) and user home. Already resolved above for the prompt
@@ -1026,15 +1150,18 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
     let builder = builder.subagent_isolation_provider(isolation_provider);
 
     // Reuse one canonical checkpoint store for ReAct and compiled team task
-    // graphs. A caller-provided store is authoritative; otherwise EKO installs
-    // its durable file-backed default. Without a conversation id the framework
+    // graphs. A caller-provided store is authoritative; otherwise Echo installs
+    // its durable SQLite default. Without a conversation id the framework
     // has no checkpoint key, so the default store remains inert. Tests only
     // use a caller-provided state store and otherwise stay in memory.
     #[cfg(not(test))]
-    let state_store = params
-        .state_store
-        .clone()
-        .or_else(create_runtime_state_store);
+    let state_store = match params.state_store.clone() {
+        Some(store) => Some(store),
+        None => Some(
+            crate::state::sqlite::runtime_state_store(agent_business_database(params)?)
+                .map_err(|error| format!("initialize runtime SQLite store: {error}"))?,
+        ),
+    };
     #[cfg(test)]
     let state_store = params.state_store.clone();
     let builder = if let Some(state_store) = state_store {
@@ -1043,13 +1170,19 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
         builder
     };
 
+    let builder = if let Some(store) = params.conversation_store.clone() {
+        builder.conversation_store(store)
+    } else {
+        builder
+    };
+
     let mut agent = builder.build().map_err(|e| {
         tracing::error!("Failed to build agent: {e}");
         format!("Failed to initialize agent: {e}. Please check your configuration and try again.")
     })?;
-    // The built parent is the memory authority. This also preserves memory in
-    // the fallback path where the workspace FileStore could not be opened and
-    // the framework installed its configured default store instead.
+    remove_application_graph_tools(&mut agent);
+    // 父 Agent 持有刚才选定的记忆权威；默认 Subagent 复用其同一 Store 实例。
+    // SQL owner 初始化失败已在装配阶段返回，不会改用 Framework 文件后端。
     let subagent_memory_store = agent.store().cloned();
     agent.set_sandbox_executor(sandbox_manager.clone());
     agent.set_default_skill_source(
@@ -1086,41 +1219,6 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
     let cache_user_id = load_or_create_cache_user_id();
     agent.config_mut().set_cache_user_id(&cache_user_id);
 
-    if let Some(browser_runtime) = &params.browser_runtime {
-        browser_runtime
-            .register_workspace_root(
-                execution_scope.workspace_id().to_string(),
-                params
-                    .workspace_data_root
-                    .clone()
-                    .unwrap_or_else(|| execution_scope.root().to_path_buf()),
-            )
-            .await;
-        browser_runtime.install_tools(&mut agent);
-    }
-
-    // Inject LlmCritic for self-verification. The critic scores the agent's
-    // 原生最终回答候选；低于阈值（7.0）时注入反馈并继续原循环。
-    // agent retries (up to verifier_max_retries=2).
-    // The critic consumes the exact prepared transport used by the parent;
-    // it never re-resolves global config or assumes Chat Completions.
-    // Fail-open on errors (verify.rs:91-93) ensures the main flow is never
-    // blocked if the critic LLM call fails.
-    if let Some(prepared) = prepared_llm.as_ref() {
-        agent.set_owned_critic(
-            EKO_MODEL_CRITIC_OWNER,
-            std::sync::Arc::new(
-                echo_agent::agent::critic::LlmCritic::new(prepared.client.clone())
-                    .with_pass_threshold(7.0)
-                    .with_cache_user_id(cache_user_id.clone()),
-            ),
-        );
-        agent.config_mut().set_verifier_enabled(true);
-        tracing::info!(
-            "main agent: Critic self-verification enabled (threshold=7.0, max_retries=2)"
-        );
-    }
-
     tracing::info!(
         has_llm_config = injected_llm_config.is_some(),
         model = %model,
@@ -1148,7 +1246,6 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
         &discovered_subagents,
         subagent_prompt_compiler.clone(),
         subagent_registry,
-        params.browser_runtime.clone(),
         sandbox_manager,
         command_cells.clone(),
         script_execution_profile_resolver,
@@ -1161,13 +1258,10 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
     .await;
     crate::tasks::task_runtime::command_cells::install_watch_cell_tool(
         &mut agent,
-        command_cells,
         command_cell_runtime.clone(),
         execution_scope,
     );
-    // Bind EKO's process-wide Subagent ceiling while the Agent is still
-    // exclusively owned. Mutating it from inside task_execute would re-enter
-    // the outer ReAct turn's AgentHandle write lock.
+    // 在发布Agent之前绑定原进程级Subagent配额，原执行owner持续保活。
     agent
         .set_subagent_admission(crate::tasks::task_runtime::executor::process_subagent_admission())
         .await;
@@ -1175,24 +1269,20 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
     // Register default hooks
     register_default_hooks(&mut agent);
 
-    // Register task-management tools when a TaskRuntimeStore is available.
-    // These let the main Agent atomically create, revise, and inspect one
-    // task graph shared by the todo and DAG projections.
-    // The store handle is threaded from AppState → SharedResources → params.
+    // 普通Todo与运行控制使用原业务owner，不安装Framework默认内存图工具。
     if let Some(store) = &params.task_runtime_store {
-        use crate::tasks::task_runtime::task_tools::TaskCapabilityCatalog;
-        let store = Arc::clone(store);
-        let tool_names = agent.tool_names();
-        let capabilities = Arc::new(
-            TaskCapabilityCatalog::new(subagent_catalog_snapshot.clone(), tool_names)
-                .with_registry(agent.subagent_registry().clone()),
-        );
-        let revision_service =
-            crate::tasks::task_runtime::build_task_revision_service(store, capabilities);
-        echo_agent::tasks::register_task_tools(&mut agent, revision_service);
-        tracing::info!(
-            "Registered revisioned task-management tools (task_create/task_update/task_list)"
-        );
+        agent.add_tool(Box::new(
+            crate::tasks::task_runtime::work_arrangement::WorkTodoUpdateTool::new(store.clone()),
+        ));
+        agent.add_tool(Box::new(
+            crate::tasks::task_runtime::work_arrangement::WorkTodoListTool::new(store.clone()),
+        ));
+        agent.add_tool(Box::new(
+            crate::tasks::task_runtime::task_tools::CheckRunStatusTool,
+        ));
+        agent.add_tool(Box::new(
+            crate::tasks::task_runtime::task_tools::CancelRunTool,
+        ));
     }
 
     Ok(CreatedAgent {
@@ -1392,6 +1482,39 @@ pub(crate) async fn prepare_project_context_at_location(
     })
 }
 
+/// Echo在所有真实构造点移除框架的可选内存图默认值；不会改Framework公开能力。
+pub(crate) fn remove_application_graph_tools(agent: &mut ReactAgent) {
+    for name in [
+        "task_create",
+        "task_update",
+        "task_list",
+        "task_execute",
+        "create_complex_task",
+    ] {
+        agent.remove_tool(name);
+    }
+}
+
+/// 子角色保原能力上界，owner只从已校验的本次调用范围消费。
+pub(crate) fn configure_subagent_work_tools(agent: &mut ReactAgent, readonly: bool) {
+    remove_application_graph_tools(agent);
+    // 仅替换原角色已具备的消息能力，不给root或不可通信角色增加入口。
+    // Echo只有真实execution地址，Framework独立DAG的task_id定址不进入产品schema。
+    if agent.tool_manager().get_tool("subagent_message").is_some() {
+        agent.replace_tool(Box::new(
+            echo_agent::subagent::SubagentMessageTool::invocations_only(),
+        ));
+    }
+    agent.add_tool(Box::new(
+        crate::tasks::task_runtime::work_arrangement::WorkTodoListTool::from_invocation(),
+    ));
+    if !readonly {
+        agent.add_tool(Box::new(
+            crate::tasks::task_runtime::work_arrangement::WorkTodoUpdateTool::from_invocation(),
+        ));
+    }
+}
+
 fn configure_run_code_capability(agent: &mut ReactAgent, available: bool) {
     if available {
         return;
@@ -1407,8 +1530,8 @@ fn configure_run_code_capability(agent: &mut ReactAgent, available: bool) {
 /// Register readonly subagents on the given agent.
 ///
 /// Subagent definitions are **hot-loaded from `.md` files** (Sprint 6): project
-/// scope `<root>/.eko/subagents/**/*.md` overrides user scope
-/// `~/.eko/subagents/**/*.md`, which overrides the builtin defaults
+/// scope `<root>/.echo/subagents/**/*.md` overrides user scope
+/// `~/.echo/subagents/**/*.md`, which overrides the builtin defaults
 /// compiled into the binary (`src/subagents/coding/*.md`). Editing a `.md`
 /// prompt therefore takes effect on next agent build without recompiling.
 ///
@@ -1427,7 +1550,6 @@ async fn register_default_subagents(
     subagents: &[crate::subagent_loader::SubagentDefinition],
     prompt_compiler: Arc<dyn SubagentPromptCompiler>,
     subagent_registry: Arc<echo_agent::subagent::SubagentRegistry>,
-    browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
     sandbox_manager: Arc<dyn echo_agent::sandbox::SandboxExecutor>,
     command_cells: Arc<dyn echo_agent::tools::cell::CommandCellRegistry>,
     script_execution_profile_resolver: Arc<dyn echo_agent::tools::ScriptExecutionProfileResolver>,
@@ -1441,6 +1563,10 @@ async fn register_default_subagents(
     let fork_memory_stores = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let tool_output_artifacts = agent.tool_output_artifacts();
     let local_skill_source = agent.default_skill_source();
+    // Child sessions retain the original physical owners. Their invocation
+    // supplies a separate session/window identity; factories never open a DB.
+    let conversation_store = agent.conversation_store().clone();
+    let state_store = agent.state_store().clone();
     tracing::info!(
         count = subagents.len(),
         names = ?subagents.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(),
@@ -1463,6 +1589,7 @@ async fn register_default_subagents(
 
     let inherited_generation = Arc::new(tokio::sync::RwLock::new(parent_generation.clone()));
     let disabled_tools_projection = Arc::new(tokio::sync::RwLock::new(None));
+    let default_subagent_permissions = DefaultSubagentPermissions::default();
     let mut built_subagents: Vec<BuiltSubagent> = Vec::with_capacity(subagents.len());
     for subagent_def in subagents {
         // Sprint 9: register BOTH readonly and writer subagents. Readonly subagents
@@ -1502,7 +1629,6 @@ async fn register_default_subagents(
                 subagent_def.can_delegate,
                 prompt_compiler.clone(),
                 subagent_registry.clone(),
-                browser_runtime.clone(),
                 sandbox_manager.clone(),
                 command_cells.clone(),
                 memory_store.clone(),
@@ -1525,7 +1651,6 @@ async fn register_default_subagents(
                 subagent_def.can_delegate,
                 prompt_compiler.clone(),
                 subagent_registry.clone(),
-                browser_runtime.clone(),
                 sandbox_manager.clone(),
                 command_cells.clone(),
                 script_execution_profile_resolver.clone(),
@@ -1536,6 +1661,12 @@ async fn register_default_subagents(
         };
         match build_result {
             Ok(mut subagent) => {
+                if let Some(store) = conversation_store.as_ref() {
+                    subagent.set_conversation_store(store.clone());
+                }
+                if let Some(store) = state_store.as_ref() {
+                    subagent.set_state_store(store.clone());
+                }
                 // Readonly is a capability projection, not a local target.
                 subagent.set_sandbox_executor(sandbox_manager.clone());
                 subagent.tool_manager().set_native_execution_admission(Some(
@@ -1573,10 +1704,6 @@ async fn register_default_subagents(
                 });
                 subagent.replace_system_prompt(compiled_system.system_prompt);
                 subagent.set_tool_output_artifacts(tool_output_artifacts.clone());
-                crate::tasks::task_runtime::compact_context::install_task_context_protection(
-                    &subagent,
-                )
-                .await;
                 let subagent_handle = crate::agent_handle::AgentHandle::new(subagent);
 
                 let mut builder = SubagentBuilder::new(&subagent_def.name)
@@ -1616,9 +1743,10 @@ async fn register_default_subagents(
                 if let Some(ref m) = subagent_def.model {
                     builder = builder.model(m);
                 }
-                if let Some(max_turns) = subagent_def.max_turns {
-                    builder = builder.max_iterations(max_turns);
-                }
+                // 目录定义同样表达"未声明 = 不限"：显式写入 `usize::MAX`，
+                // 避免注册信息（以及任何按定义构建的消费者）回落到框架 builder 的
+                // 有限默认值上。
+                builder = builder.max_iterations(subagent_def.max_turns.unwrap_or(usize::MAX));
                 // Optional per-Subagent execution timeout. None keeps the
                 // framework default.
                 if let Some(timeout_secs) = subagent_def.timeout_secs {
@@ -1650,28 +1778,29 @@ async fn register_default_subagents(
                 let factory_def = subagent_def.clone();
                 let factory_model_binding = model_binding.clone();
                 let factory_cache_user_id = cache_user_id.to_string();
-                let factory_browser_runtime = browser_runtime.clone();
                 let factory_sandbox_manager = sandbox_manager.clone();
                 let factory_command_cells = command_cells.clone();
                 let factory_script_execution_profile_resolver =
                     script_execution_profile_resolver.clone();
                 let factory_tool_output_artifacts = tool_output_artifacts.clone();
                 let factory_prompt_compiler = prompt_compiler.clone();
-                let factory_subagent_registry = subagent_registry.clone();
+                let factory_subagent_registry = Arc::new(subagent_registry.for_cached_agent());
                 #[cfg(test)]
                 let factory_fork_memory_stores = fork_memory_stores.clone();
                 let factory_memory_store = memory_store.clone();
                 let factory_file_system = file_system.clone();
                 let factory_local_skill_source = local_skill_source.clone();
                 let factory_state_dir = local_state_dir.clone();
+                let factory_conversation_store = conversation_store.clone();
+                let factory_state_store = state_store.clone();
                 let factory_default_cwd = default_cwd.clone();
                 let factory_disabled_tools = Arc::clone(&disabled_tools_projection);
+                let factory_permissions = default_subagent_permissions.clone();
                 let fork_factory = Arc::new(FnAgentFactory::new(
                     move || -> BoxFuture<'static, echo_agent::error::Result<Box<dyn Agent>>> {
                         let subagent_def = factory_def.clone();
                         let model_binding = factory_model_binding.clone();
                         let cache_user_id = factory_cache_user_id.clone();
-                        let browser_runtime = factory_browser_runtime.clone();
                         let sandbox_manager = factory_sandbox_manager.clone();
                         let command_cells = factory_command_cells.clone();
                         let script_execution_profile_resolver =
@@ -1685,8 +1814,11 @@ async fn register_default_subagents(
                         let file_system = factory_file_system.clone();
                         let local_skill_source = factory_local_skill_source.clone();
                         let local_state_dir = factory_state_dir.clone();
+                        let conversation_store = factory_conversation_store.clone();
+                        let state_store = factory_state_store.clone();
                         let default_cwd = factory_default_cwd.clone();
                         let disabled_tools = Arc::clone(&factory_disabled_tools);
+                        let permissions = factory_permissions.clone();
                         Box::pin(async move {
                             let model_generation = model_binding.snapshot().await;
                             let max_iterations = subagent_def.max_turns.unwrap_or(0);
@@ -1715,7 +1847,6 @@ async fn register_default_subagents(
                                     subagent_def.can_delegate,
                                     prompt_compiler.clone(),
                                     subagent_registry,
-                                    browser_runtime,
                                     sandbox_manager.clone(),
                                     command_cells,
                                     memory_store,
@@ -1738,7 +1869,6 @@ async fn register_default_subagents(
                                     subagent_def.can_delegate,
                                     prompt_compiler.clone(),
                                     subagent_registry,
-                                    browser_runtime,
                                     sandbox_manager.clone(),
                                     command_cells,
                                     script_execution_profile_resolver,
@@ -1747,6 +1877,12 @@ async fn register_default_subagents(
                                     file_system.clone(),
                                 )?
                             };
+                            if let Some(store) = conversation_store {
+                                subagent.set_conversation_store(store);
+                            }
+                            if let Some(store) = state_store {
+                                subagent.set_state_store(store);
+                            }
                             subagent.set_sandbox_executor(sandbox_manager.clone());
                             subagent.tool_manager().set_native_execution_admission(Some(
                                 crate::tasks::task_runtime::executor::process_execution_governor()
@@ -1787,10 +1923,6 @@ async fn register_default_subagents(
                                 let definitions = catalog_registry.list_available().await;
                                 subagent.sync_subagent_dispatch_catalog(&definitions);
                             }
-                            crate::tasks::task_runtime::compact_context::install_task_context_protection(
-                                &subagent,
-                            )
-                            .await;
                             #[cfg(test)]
                             if let Some(store) = subagent.store() {
                                 fork_memory_stores
@@ -1798,12 +1930,13 @@ async fn register_default_subagents(
                                     .await
                                     .push((subagent_def.name.clone(), Arc::downgrade(store)));
                             }
-                            Ok(crate::project::agent_adapter::boxed_project_agent(
+                            Ok(boxed_project_agent_with_default_permissions(
                                 crate::agent_handle::AgentHandle::new(subagent),
                                 file_system,
                                 sandbox_manager,
                                 local_state_dir,
                                 default_cwd,
+                                Some(permissions),
                             )
                             .await)
                         })
@@ -1836,12 +1969,13 @@ async fn register_default_subagents(
     for built in &built_subagents {
         agent.register_subagent_with_definition(
             built.definition.clone(),
-            crate::project::agent_adapter::boxed_project_agent(
+            boxed_project_agent_with_default_permissions(
                 built.handle.clone(),
                 file_system.clone(),
                 sandbox_manager.clone(),
                 local_state_dir.clone(),
                 default_cwd.clone(),
+                Some(default_subagent_permissions.clone()),
             )
             .await,
         );
@@ -1885,15 +2019,13 @@ async fn register_default_subagents(
         })
         .collect();
     AgentModelConsumers {
-        subagent_catalog: Arc::new(
-            crate::subagent_loader::SubagentCatalogSnapshot::from_definitions(subagents),
-        ),
         inherited_generation,
         registry: subagent_registry,
         inherited_factories: Arc::new(inherited_factories),
         prompt_publications: Arc::new(prompt_publications),
         prompt_compiler,
         disabled_tools_projection,
+        default_subagent_permissions,
         #[cfg(test)]
         fork_memory_stores,
     }
@@ -1921,7 +2053,6 @@ fn build_writer_subagent_agent(
     can_delegate: bool,
     prompt_compiler: Arc<dyn SubagentPromptCompiler>,
     subagent_registry: Arc<echo_agent::subagent::SubagentRegistry>,
-    browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
     sandbox_manager: Arc<dyn echo_agent::sandbox::SandboxExecutor>,
     command_cells: Arc<dyn echo_agent::tools::cell::CommandCellRegistry>,
     script_execution_profile_resolver: Arc<dyn echo_agent::tools::ScriptExecutionProfileResolver>,
@@ -1968,9 +2099,15 @@ fn build_writer_subagent_agent(
         builder = builder.store(store);
     }
 
-    if max_iterations > 0 {
-        builder = builder.max_iterations(max_iterations);
-    }
+    // `0` = 不限轮数。必须显式写成 `usize::MAX`：若在这里跳过设置，
+    // `ReactAgentBuilder` 的默认 10 轮会让未声明 `max_turns` 的角色在第 10 次
+    // 迭代后以 `MaxIterationsExceeded` 终止（Subagent 与主 Agent 一样应当持续
+    // 工作到完成或被取消）。
+    builder = builder.max_iterations(if max_iterations == 0 {
+        usize::MAX
+    } else {
+        max_iterations
+    });
 
     if can_delegate {
         // Role capability is static. The original invocation's bound policy
@@ -2006,6 +2143,7 @@ fn build_writer_subagent_agent(
     }
 
     let mut subagent = builder.build()?;
+    configure_subagent_work_tools(&mut subagent, false);
     crate::tasks::task_runtime::compact_context::install_domain_context_projection(&mut subagent);
     subagent.set_sandbox_executor(sandbox_manager.clone());
     install_eko_shell_policy(&mut subagent, sandbox_manager, command_cells);
@@ -2019,9 +2157,6 @@ fn build_writer_subagent_agent(
     // thinking, applied to every chat request this subagent issues.
     subagent.set_thinking(thinking);
     configure_run_code_capability(&mut subagent, run_code_available);
-    if let Some(browser_runtime) = browser_runtime {
-        browser_runtime.install_subagent_tools(&mut subagent);
-    }
     let has_client = subagent.llm_client().is_some();
     tracing::info!(
         subagent_name = name,
@@ -2092,7 +2227,6 @@ fn build_readonly_subagent_agent(
     can_delegate: bool,
     prompt_compiler: Arc<dyn SubagentPromptCompiler>,
     subagent_registry: Arc<echo_agent::subagent::SubagentRegistry>,
-    browser_runtime: Option<Arc<crate::browser::BrowserRuntime>>,
     sandbox_manager: Arc<dyn echo_agent::sandbox::SandboxExecutor>,
     command_cells: Arc<dyn echo_agent::tools::cell::CommandCellRegistry>,
     memory_store: Option<Arc<dyn echo_agent::memory::Store>>,
@@ -2134,9 +2268,13 @@ fn build_readonly_subagent_agent(
         builder = builder.store(store);
     }
 
-    if max_iterations > 0 {
-        builder = builder.max_iterations(max_iterations);
-    }
+    // 见 `build_writer_subagent_agent`：`0` = 不限轮数，显式落成 `usize::MAX`，
+    // 不回落到框架默认的 10 轮。
+    builder = builder.max_iterations(if max_iterations == 0 {
+        usize::MAX
+    } else {
+        max_iterations
+    });
 
     if can_delegate {
         // Keep the role menu reusable across bound limits 1/2/3. Runtime
@@ -2170,6 +2308,7 @@ fn build_readonly_subagent_agent(
     }
 
     let mut subagent = builder.build()?;
+    configure_subagent_work_tools(&mut subagent, true);
     crate::tasks::task_runtime::compact_context::install_domain_context_projection(&mut subagent);
     if let Some(client) = llm_client {
         subagent.set_llm_client(client);
@@ -2177,9 +2316,6 @@ fn build_readonly_subagent_agent(
     // Per-subagent reasoning depth: role spec or inherited parent generation
     // thinking, applied to every chat request this subagent issues.
     subagent.set_thinking(thinking);
-    if let Some(browser_runtime) = browser_runtime {
-        browser_runtime.install_subagent_tools(&mut subagent);
-    }
     let has_client = subagent.llm_client().is_some();
     tracing::info!(
         subagent_name = name,
@@ -2197,6 +2333,209 @@ mod current_source_factory_tests {
     use super::*;
     use echo_agent::agent::{Agent, AgentEvent};
     use futures::StreamExt;
+
+    #[tokio::test]
+    async fn explicit_data_root_trace_uses_its_sql_owner_and_preserves_injection()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let data_root = root.path().join("data");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&data_root)?;
+        std::fs::create_dir_all(&project)?;
+        let params = AgentCreateParams {
+            workspace_data_root: Some(data_root.clone()),
+            working_dir: Some(project.clone()),
+            ..Default::default()
+        };
+        let created = create_agent_with_diagnostics(&params, &EkoConfig::default())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let trace = created
+            .agent
+            .run_store()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("trace store missing"))?;
+        trace
+            .save(echo_agent::trace::Run {
+                run_id: "owner-probe".into(),
+                parent_run_id: None,
+                agent_name: "trace-owner".into(),
+                model: "fixture".into(),
+                provider: None,
+                turn_id: None,
+                execution_id: None,
+                session_id: "trace-owner".into(),
+                status: echo_agent::trace::RunStatus::Running,
+                input: "isolated trace".into(),
+                events: Vec::new(),
+                final_output: None,
+                error: None,
+                token_usage: Default::default(),
+                timings: Default::default(),
+                started_at: chrono::Utc::now(),
+                finished_at: None,
+            })
+            .await?;
+        let (state_root, database, _) = resolve_memory_database(Some(&data_root))?;
+        let scope = echo_agent::trace::SqliteRunStore::scope_for(&database);
+        let stored = database.read_blocking(None, |connection| {
+            connection
+                .query_row(
+                    "SELECT scope_id FROM echo_agent_trace_run WHERE trace_run_id='owner-probe'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|e| echo_agent::error::ReactError::Other(e.to_string()))
+        })?;
+        assert_eq!(stored, scope);
+        assert_eq!(
+            state_root,
+            crate::workspace::layout::WorkspaceLayout::state_dir(&data_root)
+        );
+        assert!(
+            !crate::workspace::layout::WorkspaceLayout::state_dir(&project)
+                .join("state.sqlite")
+                .exists(),
+            "working project overrode explicit product data root"
+        );
+        created.model_consumers.retire_registry_entries().await;
+        let custom = Arc::new(echo_agent::trace::InMemoryRunStore::new())
+            as Arc<dyn echo_agent::trace::RunStore>;
+        let mut explicit = params;
+        explicit.run_store = Some(custom.clone());
+        let injected = create_agent_with_diagnostics(&explicit, &EkoConfig::default())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert!(
+            injected
+                .agent
+                .run_store()
+                .is_some_and(|store| Arc::ptr_eq(store, &custom))
+        );
+        injected.model_consumers.retire_registry_entries().await;
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_explicit_root_trace_database_fails_closed() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let state_root = crate::workspace::layout::WorkspaceLayout::state_dir(root.path());
+        std::fs::create_dir_all(&state_root)?;
+        let database = state_root.join("state.sqlite");
+        std::fs::write(&database, b"invalid SQL trace authority")?;
+        let error = match default_trace_store(&AgentCreateParams {
+            workspace_data_root: Some(root.path().to_path_buf()),
+            ..Default::default()
+        }) {
+            Ok(_) => return Err(anyhow::anyhow!("corrupt trace authority silently accepted")),
+            Err(error) => error,
+        };
+        assert!(error.contains("trace business database unavailable"));
+        assert_eq!(std::fs::read(database)?, b"invalid SQL trace authority");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn factory_registry_retires_after_started_invocation_releases_resources()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let created = create_agent_with_diagnostics(
+            &AgentCreateParams {
+                working_dir: Some(root.path().to_path_buf()),
+                conversation_id: Some("registry-retirement".into()),
+                ..Default::default()
+            },
+            &EkoConfig::default(),
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        let primary_tools = Arc::downgrade(created.agent.tool_manager());
+        let primary_hooks = Arc::downgrade(created.agent.hook_registry());
+        let primary_context = Arc::downgrade(created.agent.context());
+        let primary_executor = Arc::downgrade(created.agent.subagent_executor());
+        let inherited_factories = Arc::downgrade(&created.model_consumers.inherited_factories);
+        let prompt_publications = Arc::downgrade(&created.model_consumers.prompt_publications);
+        let mut child_owners = Vec::new();
+        for publication in created.model_consumers.prompt_publications.iter() {
+            let name = publication.definition.name.clone();
+            let owners = publication
+                .handle
+                .read(|agent| {
+                    (
+                        Arc::downgrade(agent.tool_manager()),
+                        Arc::downgrade(agent.hook_registry()),
+                        Arc::downgrade(agent.subagent_registry()),
+                        Arc::downgrade(agent.context()),
+                        Arc::downgrade(agent.subagent_executor()),
+                    )
+                })
+                .await;
+            child_owners.push((name, Arc::downgrade(publication.handle.inner()), owners));
+        }
+        let registry = created.agent.subagent_registry().clone();
+        let weak_registry = Arc::downgrade(&registry);
+        let selected = created
+            .agent
+            .store()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("selected memory missing"))?;
+        let weak_memory = Arc::downgrade(&selected);
+        let name = registry
+            .list_available()
+            .await
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("default factory missing"))?
+            .name;
+        let running = registry
+            .get_agent(&name)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("factory invocation did not start"))?;
+        drop(selected);
+        // This call models the original lifecycle after its accepted work
+        // drains; the test retains one returned instance as an actual reader.
+        created.model_consumers.retire_registry_entries().await;
+        drop(registry);
+        drop(created);
+        assert!(
+            weak_memory.upgrade().is_some(),
+            "started invocation lost its resource owner"
+        );
+        assert_eq!(running.name(), name);
+        drop(running);
+        eprintln!(
+            "factory owner counts after retirement: registry={} selected_memory={} primary_tools={} primary_hooks={} primary_context={} primary_executor={} inherited_factories={} prompt_publications={}",
+            weak_registry.strong_count(),
+            weak_memory.strong_count(),
+            primary_tools.strong_count(),
+            primary_hooks.strong_count(),
+            primary_context.strong_count(),
+            primary_executor.strong_count(),
+            inherited_factories.strong_count(),
+            prompt_publications.strong_count()
+        );
+        for (name, handle, (tools, hooks, registry, context, executor)) in child_owners {
+            eprintln!(
+                "default child {name} owner counts: handle={} tools={} hooks={} registry={} context={} executor={}",
+                handle.strong_count(),
+                tools.strong_count(),
+                hooks.strong_count(),
+                registry.strong_count(),
+                context.strong_count(),
+                executor.strong_count()
+            );
+        }
+
+        assert!(
+            weak_registry.upgrade().is_none(),
+            "retired registry retained a factory/agent cycle"
+        );
+        assert!(
+            weak_memory.upgrade().is_none(),
+            "retired factory retained the selected SQL owner"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn actual_eko_factory_current_custom_tool_executes_once() -> anyhow::Result<()> {

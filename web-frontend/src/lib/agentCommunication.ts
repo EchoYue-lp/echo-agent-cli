@@ -98,12 +98,24 @@ export function withAgentInputs(
 
 /** Only the tool's typed result.data can link a target; output/preview text cannot. */
 export function sentAgentReceipt(
-  manifest: ToolExecutionDetailManifest | null
+  manifest: ToolExecutionDetailManifest | null,
+  expectedName?: string,
+  loadedDataJson?: string
 ): AgentControlReceipt | null {
-  if (!manifest || !['agent_message', 'agent_followup'].includes(manifest.invocation.name))
+  if (
+    !manifest ||
+    !['agent_message', 'agent_followup'].includes(manifest.invocation?.name ?? expectedName ?? '')
+  )
     return null;
   if (manifest.status !== 'succeeded' || !manifest.result?.success) return null;
-  const value = manifest.result.data;
+  const json = loadedDataJson ?? manifest.result.data_json;
+  if (!json || !manifest.result.data_present) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    return null;
+  }
   if (!value || typeof value !== 'object') return null;
   const receipt = value as Partial<AgentControlReceipt>;
   if (

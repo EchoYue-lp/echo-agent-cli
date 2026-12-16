@@ -21,7 +21,9 @@ export type SubagentEventMetadata = {
   agent_name: string;
   parent_execution_id: string | null;
   agent_path: string | null;
-  task_id: string | null;
-  attempt: number | null;
-  plan_revision: number | null;
+  /** 原子会话与本次子调用身份；缺席不能从父会话或execution格式猜测。 */
+  agent_session_id?: string | null;
+  child_conversation_id?: string | null;
+  child_turn_id?: string | null;
+  child_message_id?: string | null;
 };

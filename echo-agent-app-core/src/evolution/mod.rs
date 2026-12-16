@@ -8,8 +8,10 @@ pub mod background_review_owner;
 pub mod dashboard;
 pub mod evidence;
 pub mod hook_fire;
+mod managed_memory;
 pub mod review_integration;
 pub mod rule_promoter;
+pub mod sqlite_ops;
 
 pub use background_review_owner::{BackgroundReviewReceipt, ReviewTerminal};
 pub use dashboard::{ActivityEntry, Dashboard, DashboardMetrics, MemoryStats, ToolDiagnostics};
@@ -20,6 +22,10 @@ pub use evidence::{
     EvidenceSource, EvidenceStore, EvidenceTarget, capture_memory_conflict, capture_review_outcome,
 };
 pub use hook_fire::{evolution_hook_observer, fire_evolution_hook};
+pub use managed_memory::{
+    ManagedMemoryAction, ManagedMemoryMutation, ManagedMemoryMutationStatus, ManagedMemoryPage,
+    ManagedMemoryRow, ManagedRuleConflict,
+};
 pub use review_integration::{
     BackgroundReviewPass, BackgroundReviewSettlement, MemoryProjectionSettlementReceipt,
     MemoryProjectionSettlementStatus, ReviewGenerationError, ReviewGenerationLease,
@@ -29,4 +35,8 @@ pub use review_integration::{
 pub use rule_promoter::{
     PromotionCriteria, RulePromoter, RulePromotionError, RulePromotionPhase, RulePromotionReceipt,
     RuleProposal,
+};
+pub use sqlite_ops::{
+    EVIDENCE_CANDIDATE_DDL, EvolutionStore, REVIEW_OPERATION_DDL, REVIEW_STATUS_PREPARED,
+    REVIEW_STATUS_SETTLED, ensure_evolution_schema,
 };

@@ -24,6 +24,8 @@ import type {
 } from '../../generated';
 import { errorMessage } from '../../lib/tauri-bridge';
 import { Modal } from '../common/Modal';
+import { glmCodingBase, presetFor, providerPresets } from './providerPresets';
+import { thinkingSummary } from '../chat/thinkingLevels';
 
 const MODELS_CHANGED_EVENT = 'eko:models-changed';
 const PROTOCOLS: ReadonlyArray<[LlmApiProtocol, string]> = [
@@ -177,6 +179,8 @@ export function ProviderPanel() {
   const modelNameInput = useRef<HTMLInputElement>(null);
   const [providers, setProviders] = useState<ModelProviderView[]>([]);
   const [models, setModels] = useState<ConfiguredModel[]>([]);
+  const [presetId, setPresetId] = useState('');
+  const preset = providerPresets.find((item) => item.id === presetId);
   const [providerForm, setProviderForm] = useState<ProviderDraft>(emptyProvider);
   const [modelForm, setModelForm] = useState<ModelDraft>(emptyModel);
   const [providerEditor, setProviderEditor] = useState<ProviderEditorState | null>(null);
@@ -195,6 +199,7 @@ export function ProviderPanel() {
     ]);
     setProviders(providerResult.providers);
     setModels(modelResult.models);
+    return providerResult.providers;
   }, []);
 
   useEffect(() => {
@@ -211,13 +216,22 @@ export function ProviderPanel() {
   }, [models, providers]);
 
   const openProviderEditor = (provider: ModelProviderView | null) => {
+    setPresetId(provider ? (presetFor(provider)?.id ?? '') : '');
     setProviderForm(provider ? providerDraft(provider) : emptyProvider());
     setDialogNotice(null);
     setProviderEditor({ provider });
   };
 
   const openModelEditor = (provider: ModelProviderView, model: ConfiguredModel | null) => {
-    setModelForm(model ? modelDraft(model) : emptyModel(provider.default_api_protocol));
+    const draft = model ? modelDraft(model) : emptyModel(provider.default_api_protocol);
+    if (!model) {
+      const suggestions = presetFor(provider)?.models ?? [];
+      draft.model =
+        suggestions.find(
+          (id) => !models.some((item) => item.provider === provider.id && item.model === id)
+        ) ?? '';
+    }
+    setModelForm(draft);
     setAdvancedOpen(false);
     setDialogNotice(null);
     setModelEditor({ provider, model });
@@ -232,22 +246,33 @@ export function ProviderPanel() {
 
   const saveProvider = async () => {
     const current = providerEditor?.provider ?? null;
+    if (preset && !current && providers.some((item) => item.id === preset.id)) {
+      setDialogNotice({
+        success: false,
+        message: '此 Provider 已存在，请编辑已有配置或使用自定义。',
+      });
+      return;
+    }
     setBusy('save-provider');
     setDialogNotice(null);
     try {
       await providerApi.upsertProvider({
-        id: current?.id ?? `provider-${crypto.randomUUID()}`,
+        id: current?.id ?? preset?.id ?? `provider-${crypto.randomUUID()}`,
         name: providerForm.name.trim(),
         base_url: providerForm.baseUrl.trim(),
         api_key: providerForm.apiKey.trim() || undefined,
-        api_key_env: current?.api_key_env ?? undefined,
+        api_key_env: current ? (current.api_key_env ?? undefined) : preset?.keyEnv,
         // Preserve the stored auth contract: editing a provider that requires
         // an API key must not silently drop its missing-key preflight check.
-        requires_api_key: current?.requires_api_key ?? false,
+        requires_api_key: current?.requires_api_key ?? !!preset,
         default_api_protocol: current?.default_api_protocol ?? 'chat_completions',
       });
-      await reload();
+      const saved = await reload();
       setProviderEditor(null);
+      if (!current && preset) {
+        const added = saved.find((item) => item.id === preset.id);
+        if (added) openModelEditor(added, null);
+      }
       setNotice({ success: true, message: `${providerForm.name.trim()} 已保存` });
     } catch (error: unknown) {
       setDialogNotice({ success: false, message: `保存失败: ${errorMessage(error)}` });
@@ -258,6 +283,15 @@ export function ProviderPanel() {
 
   const saveModel = async () => {
     if (!modelEditor) return;
+    if (
+      !modelEditor.model &&
+      models.some(
+        (item) => item.provider === modelEditor.provider.id && item.model === modelForm.model.trim()
+      )
+    ) {
+      setDialogNotice({ success: false, message: '该模型已添加，请编辑已有模型。' });
+      return;
+    }
     setBusy('save-model');
     setDialogNotice(null);
     try {
@@ -460,9 +494,7 @@ export function ProviderPanel() {
                               )}
                               <span className="flex items-center gap-1">
                                 <Brain size={11} />
-                                {model.thinking_levels.length > 0
-                                  ? `思考 ${model.thinking_levels.length} 档`
-                                  : '思考自动'}
+                                {thinkingSummary(model.thinking_levels, model.model)}
                               </span>
                             </div>
                           </div>
@@ -513,6 +545,40 @@ export function ProviderPanel() {
           />
           <div className="space-y-5 p-5">
             <InlineNotice notice={dialogNotice} />
+            {!providerEditor.provider && (
+              <div
+                role="group"
+                aria-label="选择 Provider"
+                className="grid grid-cols-2 gap-1 rounded-lg bg-[var(--action-soft)] p-1 sm:grid-cols-4"
+              >
+                {[...providerPresets, { id: '', name: '自定义', baseUrl: '' }].map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-pressed={presetId === item.id}
+                    disabled={!!busy || (!!item.id && providers.some((p) => p.id === item.id))}
+                    title={
+                      item.id && providers.some((p) => p.id === item.id)
+                        ? '已添加，请编辑已有 Provider'
+                        : undefined
+                    }
+                    className="rounded-md px-2 py-2 text-xs font-medium text-[var(--text-secondary)] aria-pressed:bg-[var(--bg-primary)] aria-pressed:text-[var(--accent)] aria-pressed:shadow-sm disabled:opacity-50"
+                    onClick={() => {
+                      if (item.id === presetId) return;
+                      setPresetId(item.id);
+                      setProviderForm({
+                        name: item.id ? item.name : '',
+                        baseUrl: item.baseUrl,
+                        apiKey: '',
+                      });
+                      setDialogNotice(null);
+                    }}
+                  >
+                    {item.name}
+                  </button>
+                ))}
+              </div>
+            )}
             <label className="block text-sm font-medium text-[var(--text-primary)]">
               Provider 名称
               <input
@@ -527,17 +593,29 @@ export function ProviderPanel() {
             </label>
             <label className="block text-sm font-medium text-[var(--text-primary)]">
               API 根地址
-              <input
-                value={providerForm.baseUrl}
-                onChange={(event) =>
-                  setProviderForm((value) => ({ ...value, baseUrl: event.target.value }))
-                }
-                placeholder="https://gateway.example.com/v1"
-                className={fieldClass}
-              />
+              {preset?.id === 'zhipu' ? (
+                <select
+                  value={providerForm.baseUrl}
+                  className={fieldClass}
+                  onChange={(e) => setProviderForm({ ...providerForm, baseUrl: e.target.value })}
+                >
+                  <option value={preset.baseUrl}>标准 API · {preset.baseUrl}</option>
+                  <option value={glmCodingBase}>Coding Plan · {glmCodingBase}</option>
+                </select>
+              ) : (
+                <input
+                  readOnly={!!preset}
+                  value={providerForm.baseUrl}
+                  onChange={(event) =>
+                    setProviderForm((value) => ({ ...value, baseUrl: event.target.value }))
+                  }
+                  placeholder="https://gateway.example.com/v1"
+                  className={fieldClass}
+                />
+              )}
             </label>
             <label className="block text-sm font-medium text-[var(--text-primary)]">
-              API Key（可选）
+              {preset ? 'API Key' : 'API Key（可选）'}
               <input
                 type="password"
                 value={providerForm.apiKey}
@@ -547,7 +625,9 @@ export function ProviderPanel() {
                 placeholder={
                   providerEditor.provider?.has_auth_token
                     ? '已配置；留空将继续使用原 Key'
-                    : '本地或免认证服务可留空'
+                    : preset
+                      ? `可使用环境变量 ${providerEditor.provider?.api_key_env ?? preset.keyEnv}`
+                      : '本地或免认证服务可留空'
                 }
                 className={fieldClass}
               />
@@ -591,6 +671,33 @@ export function ProviderPanel() {
           <div className="min-h-0 space-y-5 overflow-y-auto p-5">
             <p className="text-xs text-[var(--text-tertiary)]">{modelEditor.provider.name}</p>
             <InlineNotice notice={dialogNotice} />
+            {presetFor(modelEditor.provider) && (
+              <div className="flex flex-wrap gap-1.5" role="group" aria-label="推荐模型">
+                {presetFor(modelEditor.provider)?.models.map((id) => (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-pressed={modelForm.model === id}
+                    disabled={
+                      !!busy ||
+                      models.some(
+                        (item) =>
+                          item.id !== modelForm.id &&
+                          item.provider === modelEditor.provider.id &&
+                          item.model === id
+                      )
+                    }
+                    onClick={() => {
+                      setDialogNotice(null);
+                      setModelForm((value) => ({ ...value, model: id }));
+                    }}
+                    className="rounded-md border border-[var(--border-primary)] px-2 py-1.5 text-xs text-[var(--text-secondary)] aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--accent-bg)] aria-pressed:text-[var(--accent)] disabled:opacity-40"
+                  >
+                    {id}
+                  </button>
+                ))}
+              </div>
+            )}
             <label className="block text-sm font-medium text-[var(--text-primary)]">
               API 模型名称
               <input
@@ -605,10 +712,16 @@ export function ProviderPanel() {
             </label>
             <div>
               <div className="mb-1 text-xs text-[var(--text-secondary)]">API 协议</div>
-              <ProtocolControl
-                value={modelForm.protocol}
-                onChange={(protocol) => setModelForm((value) => ({ ...value, protocol }))}
-              />
+              {presetFor(modelEditor.provider) &&
+              modelEditor.provider.id !== 'deepseek' &&
+              modelForm.protocol === 'chat_completions' ? (
+                <p className="text-sm">Chat Completions</p>
+              ) : (
+                <ProtocolControl
+                  value={modelForm.protocol}
+                  onChange={(protocol) => setModelForm((value) => ({ ...value, protocol }))}
+                />
+              )}
             </div>
             <div>
               <div className="mb-1 text-xs text-[var(--text-secondary)]">输入能力</div>

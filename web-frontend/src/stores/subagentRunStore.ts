@@ -1,36 +1,48 @@
+import { nativeSequence, compareNativeSequence, type NativeSequence } from '../lib/nativeSequence';
 /**
  * Canonical SubagentRun execution-flow store.
  *
- * Consumes the unified `execution://event` channel (kind="subagent"). The
+ * Consumes lifecycle events from the canonical journaled `chat://event`
+ * ingress and persisted replay. `execution://event` carries secondary tool summaries. The
  * legacy `subagent://trace` / `subagent://event` channels and their stores
  * (`subagentTraceStore`, `subagentStore`) were deleted in Phase 4c; this is now
  * the single source of truth for subagent execution-flow events.
  *
- * Aggregation key is the concrete execution id in `subagent_run_id` (normally
- * `{run_id}:{task_id}:{plan_revision}:{attempt}`). `task_id` remains the stable PlanTask join key. This
- * separation keeps retries independent while still allowing task-oriented UI
- * to select the latest attempt.
+ * 以原run与真实execution聚合普通调用；独立session与每次调用分别标识。
+ * UI技术字段subagent_run_id不是正式图尝试，也不解析ID格式推断节点或重试。
  */
 
 import { create } from 'zustand';
 import type { AgentEventEnvelope } from '../types/api';
 import { isCanonicalUsageEvent } from '../components/compress/subagentUsage';
+import {
+  readScopeKey,
+  type RuntimeReadStatus,
+  type RuntimePresentationScope,
+} from '../lib/conversationRuntimePresentation';
 import type {
   ExecEvent as GeneratedExecEvent,
   RuntimeTaskEvent,
   RuntimeEventKind,
   SubagentArtifact,
   SubagentEvidence,
-  SubagentStatus,
+  SubagentStatus as FrameworkSubagentStatus,
   SubagentOutcome,
   SubagentTouchedFiles,
   SubagentVerification,
-  PlanRevision,
   TaskRun,
   SubagentEventMetadata,
 } from '../generated';
 
-export type { SubagentStatus } from '../generated';
+export type SubagentStatus =
+  | FrameworkSubagentStatus
+  | 'accepted'
+  | 'paused'
+  | 'unknown'
+  | 'interrupted'
+  | 'rejected';
+import type { AgentInvocation } from '../types/ordinaryWork';
+import type { ProductDataScope } from '../api/endpoints';
 
 /** Event variants carried on execution://event with kind="subagent". */
 export type SubagentRunEventKind = Extract<
@@ -73,9 +85,6 @@ export type ExecutionEvent = GeneratedExecutionAddress & {
   subagent_run_id: string;
   agent: string;
   event: SubagentRunEventKind;
-  task_id?: string;
-  plan_revision?: number;
-  attempt?: number;
   // event-specific fields (any of the below may be absent depending on `event`)
   parent?: string;
   task?: string;
@@ -118,13 +127,14 @@ export type ExecutionEvent = GeneratedExecutionAddress & {
   native_decode_error?: string;
   runtime_sequence?: string;
   journal_stream_id?: string;
-  journal_sequence?: number;
+  journal_sequence?: NativeSequence;
+  history_preview_only?: boolean;
   runtime_replay?: boolean;
   live_observed?: boolean;
   framework_event?: SubagentEventMetadata | null;
   event_id?: string;
   stream_id?: string;
-  sequence?: number;
+  sequence?: NativeSequence;
   timestamp?: string;
   parent_event_id?: string;
   requested_after?: number;
@@ -139,9 +149,12 @@ export interface SubagentRunState {
   /** Workspace captured from the lifecycle event; controls must target this
    * run's immutable workspace instead of the currently focused TaskRun. */
   workspaceId?: string;
-  taskId?: string;
-  planRevision?: number;
-  attempt?: number;
+  /** 原Framework metadata中的独立子会话，不改变父事件的观察地址。 */
+  agentSessionId?: string;
+  childConversationId?: string;
+  childTurnId?: string;
+  childMessageId?: string;
+  childTargetConflict?: boolean;
   agent: string;
   parent?: string;
   task?: string;
@@ -152,6 +165,8 @@ export interface SubagentRunState {
    * inline subagent now has its own run_id). */
   conversationId?: string;
   status: SubagentStatus;
+  invocation?: AgentInvocation;
+  controlScope?: ProductDataScope;
   startedAt: number;
   durationMs?: number;
   tokensUsed?: number;
@@ -176,13 +191,47 @@ export interface SubagentRunState {
   usageEvents?: ExecutionEvent[];
   /** Bounded lifecycle and usage event log. Tool details live in toolExecutionStore. */
   events: ExecutionEvent[];
+  /** 当前读取批次内已确认的缺口，独立于有界的事件明细。 */
+  hasStreamGap?: boolean;
 }
 
 interface SubagentRunStore {
   runs: Record<string, SubagentRunState>;
-  /** Ingest one `execution://event` payload (kind must be "subagent"). */
+  /**
+   * 最近一次冷恢复的读取范围与完整性。实时事件不会清除或改写它：一次后续
+   * 事件覆盖不了旧缺口，只有覆盖该缺口的下一批读取才能恢复精确口径。
+   */
+  readBinding: SubagentReadBinding | null;
+  /** Ingest one normalized lifecycle event (kind must be "subagent"). */
   ingest: (ev: ExecutionEvent) => void;
+  /** 与 reducer 同一准入批次提交读取范围，避免旧集合配新完整性。 */
+  setReadBinding: (binding: SubagentReadBinding | null) => void;
   clear: () => void;
+}
+
+/**
+ * 会话读取范围绑定的非持久化元信息。
+ *
+ * 只描述"这份集合是怎么读出来的"，不承载运行状态，也不进入 localStorage；
+ * 组件据此在读取不完整时显示"状态不完整"而不是精确计数。
+ */
+export interface SubagentReadBinding {
+  workspaceId: string;
+  workspaceGeneration: string;
+  conversationId: string | null;
+  status: RuntimeReadStatus;
+  reasons: string[];
+}
+
+/** 范围不一致的绑定不得套用到新会话；未读到任何绑定视为仍在加载。 */
+export function readInputForScope(
+  binding: SubagentReadBinding | null,
+  scope: RuntimePresentationScope
+): { status: RuntimeReadStatus; reasons: string[] } {
+  if (!binding || readScopeKey(binding) !== readScopeKey(scope)) {
+    return { status: 'loading', reasons: [] };
+  }
+  return { status: binding.status, reasons: binding.reasons };
 }
 
 const MAX_EVENTS_PER_RUN = 300;
@@ -209,7 +258,7 @@ export function subagentRunStoreKey(runId: string, subagentRunId: string): strin
   return `${runId}\u0000${subagentRunId}`;
 }
 
-function statusFromEvent(event: SubagentRunEventKind): SubagentStatus | null {
+function statusFromEvent(event: SubagentRunEventKind): FrameworkSubagentStatus | null {
   switch (event) {
     case 'started':
       return 'running';
@@ -255,9 +304,9 @@ function normalizeArtifact(artifact: WireSubagentArtifact): SubagentArtifact {
 
 function terminalOutcome(
   ev: ExecutionEvent,
-  status: SubagentStatus | null
+  status: FrameworkSubagentStatus | null
 ): SubagentOutcome | undefined {
-  if (!status || status === 'running') return undefined;
+  if (!status || status === 'running' || ev.history_preview_only) return undefined;
   const summary =
     (typeof ev.summary === 'string' && ev.summary.trim()) ||
     (typeof ev.error === 'string' && ev.error.trim()) ||
@@ -369,43 +418,49 @@ function runtimeTouchedFiles(value: unknown): SubagentTouchedFiles | undefined {
   };
 }
 
+function nativeEnvelopeMatchesParentEvent(
+  native: AgentEventEnvelope,
+  event: GeneratedExecEvent,
+  metadata: SubagentEventMetadata | null
+): boolean {
+  if (native.run_id !== event.run_id || native.execution_id !== event.execution_id) return false;
+  if (native.conversation_id === event.conversation_id)
+    return native.turn_id === event.execution_id;
+  return Boolean(
+    metadata?.execution_id === event.execution_id &&
+    metadata.child_conversation_id === native.conversation_id &&
+    typeof metadata.child_conversation_id === 'string' &&
+    metadata.child_conversation_id.trim() &&
+    (metadata.child_turn_id == null || metadata.child_turn_id === native.turn_id) &&
+    (metadata.child_message_id == null || metadata.child_message_id === native.message_id)
+  );
+}
+
 /** Convert the generated Rust wire contract into the view-only event shape. */
 export function subagentExecutionEventFromWire(
   event: GeneratedExecEvent,
-  journal?: { event_id: string; stream_id: string; sequence: number; timestamp: string }
+  journal?: { event_id: string; stream_id: string; sequence: NativeSequence; timestamp: string }
 ): ExecutionEvent | null {
   if (
     event.scope !== 'subagent' ||
-    !event.subagent_run_id ||
+    !event.execution_id ||
     !STORED_SUBAGENT_EVENTS.has(event.event)
   ) {
     return null;
   }
   const payload = jsonRecord(event.payload) ?? {};
   if (event.event === 'note' && payload.kind !== 'native_agent_event') return null;
-  const original = jsonRecord(payload.agent_envelope);
-  if (
-    event.event === 'note' &&
-    original &&
-    (original.run_id !== event.run_id ||
-      original.conversation_id !== event.conversation_id ||
-      original.execution_id !== event.subagent_run_id ||
-      original.turn_id !== event.subagent_run_id)
-  )
-    return null;
-  const native = nativeSubagentEnvelope(payload.agent_envelope);
-  const decodeError =
-    event.event === 'note' && !native ? '原生事件不可读，原始记录仍保留' : undefined;
-  const outcome = jsonRecord(payload.outcome);
   const metadata = event.framework_event;
-  const terminalStatus = runtimeTerminalEvent(payload.terminal_status ?? outcome?.status);
-  if (
-    native &&
-    (native.run_id !== event.run_id ||
-      native.conversation_id !== event.conversation_id ||
-      native.execution_id !== event.subagent_run_id)
-  )
+  const original = jsonRecord(payload.agent_envelope);
+  const originalNative = nativeSubagentEnvelope(payload.agent_envelope);
+  if (originalNative && !nativeEnvelopeMatchesParentEvent(originalNative, event, metadata))
     return null;
+  const native = originalNative;
+  const decodeError =
+    event.event === 'note' && (!original || !native) ? '原生事件不可读，原始记录仍保留' : undefined;
+  const outcome = jsonRecord(payload.outcome);
+  const terminalStatus = runtimeTerminalEvent(payload.terminal_status ?? outcome?.status);
+  if (native && !nativeEnvelopeMatchesParentEvent(native, event, metadata)) return null;
   const timestamp = native?.timestamp ?? metadata?.timestamp ?? journal?.timestamp;
   const startedAt = timestamp ? runtimeEventTimestamp(timestamp) : undefined;
   const artifacts = runtimeArtifacts(outcome?.artifacts ?? payload.artifacts);
@@ -421,13 +476,10 @@ export function subagentExecutionEventFromWire(
     workspace_id: event.workspace_id,
     conversation_id: event.conversation_id,
     run_id: event.run_id,
-    subagent_run_id: event.subagent_run_id,
-    task_id: event.task_id ?? metadata?.task_id ?? undefined,
+    subagent_run_id: event.execution_id,
     agent: event.agent ?? metadata?.agent_name ?? 'subagent',
     event: event.event as SubagentRunEventKind,
     parent: metadata?.parent_execution_id ?? undefined,
-    plan_revision: metadata?.plan_revision ?? jsonNumber(payload.plan_revision),
-    attempt: metadata?.attempt ?? jsonNumber(payload.attempt),
     message_id: metadata?.message_id ?? jsonString(payload.message_id),
     started_at: startedAt,
     task: jsonString(payload.task),
@@ -482,29 +534,13 @@ function runtimeEventTimestamp(timestamp: string): number | undefined {
  */
 export function taskRuntimeSubagentExecutionEvents(
   run: TaskRun,
-  plan: PlanRevision | null,
   events: readonly RuntimeTaskEvent[]
 ): ExecutionEvent[] {
   const projected: ExecutionEvent[] = [];
-  const agentsByExecution = new Map<string, string>();
-
-  for (const runtimeEvent of events) {
-    if (
-      runtimeEvent.run_id !== run.run_id ||
-      (runtimeEvent.event_type !== 'subagent_assigned' &&
-        runtimeEvent.event_type !== 'subagent_released' &&
-        runtimeEvent.event_type !== 'note' &&
-        runtimeEvent.event_type !== 'tool_started' &&
-        runtimeEvent.event_type !== 'tool_completed')
-    ) {
-      continue;
-    }
-
-    const payload = jsonRecord(runtimeEvent.payload);
-    if (
-      runtimeEvent.event_type === 'tool_started' ||
-      runtimeEvent.event_type === 'tool_completed'
-    ) {
+  for (const event of events) {
+    if (event.run_id !== run.run_id) continue;
+    const payload = jsonRecord(event.payload);
+    if (event.event_type === 'tool_started' || event.event_type === 'tool_completed') {
       const execution = jsonString(payload?.execution_id);
       if (!execution) continue;
       const tool = subagentExecutionEventFromWire({
@@ -512,150 +548,125 @@ export function taskRuntimeSubagentExecutionEvents(
         conversation_id: run.conversation_id,
         run_id: run.run_id,
         scope: 'subagent',
-        task_id: runtimeEvent.task_id,
-        subagent_run_id: execution,
+        execution_id: execution,
         agent: null,
-        event: runtimeEvent.event_type,
+        event: event.event_type,
         payload,
         framework_event: null,
       });
       if (tool)
         projected.push({
           ...tool,
-          event_id: `runtime:${runtimeEvent.seq}`,
-          timestamp: runtimeEvent.timestamp,
-          runtime_sequence: runtimeEvent.seq,
+          event_id: `runtime:${event.seq}`,
+          timestamp: event.timestamp,
+          runtime_sequence: event.seq,
           runtime_replay: true,
         });
       continue;
     }
-    if (runtimeEvent.event_type === 'note') {
-      const execution = jsonString(payload?.execution_id) ?? runtimeEvent.step_id;
-      if (payload?.kind !== 'native_agent_event' || !execution) continue;
-      const native = subagentExecutionEventFromWire({
-        workspace_id: run.workspace_id,
-        conversation_id: run.conversation_id,
-        run_id: run.run_id,
-        scope: 'subagent',
-        task_id: runtimeEvent.task_id,
-        subagent_run_id: execution,
-        agent: jsonString(payload.agent) ?? null,
-        event: 'note',
-        payload,
-        framework_event: null,
-      });
-      if (native)
-        projected.push({
-          ...native,
-          runtime_sequence: runtimeEvent.seq,
-          runtime_replay: true,
-        });
-      continue;
-    }
-    const executionId = jsonString(payload?.execution_id) ?? runtimeEvent.step_id ?? undefined;
-    if (!executionId) continue;
-
-    const taskId = runtimeEvent.task_id ?? undefined;
-    const planTask = taskId ? plan?.tasks.find((task) => task.id === taskId) : undefined;
-    const task = planTask
-      ? planTask.description.trim() || planTask.title.trim() || undefined
-      : undefined;
-    const startedAt = runtimeEventTimestamp(runtimeEvent.timestamp);
-
-    if (runtimeEvent.event_type === 'subagent_assigned') {
-      const agent = jsonString(payload?.agent_name) ?? planTask?.agent_role ?? 'subagent';
-      agentsByExecution.set(executionId, agent);
-      projected.push({
-        kind: 'subagent',
-        workspace_id: run.workspace_id,
-        subagent_run_id: executionId,
-        run_id: run.run_id,
-        task_id: taskId,
-        agent,
-        event: 'started',
-        task,
-        message_id: run.root_message_id,
-        conversation_id: run.conversation_id,
-        started_at: startedAt,
-        plan_revision: jsonNumber(payload?.plan_revision),
-        attempt: jsonNumber(payload?.attempt),
-      });
-      continue;
-    }
-
-    const outcome = jsonRecord(payload?.outcome);
-    const terminalEvent = runtimeTerminalEvent(payload?.status ?? outcome?.status);
-    if (!terminalEvent) continue;
-    const summary = jsonString(outcome?.summary) ?? jsonString(payload?.summary);
-    const output = jsonString(payload?.full_output);
-    projected.push({
-      kind: 'subagent',
+    if (event.event_type !== 'note') continue;
+    const execution = jsonString(payload?.execution_id) ?? event.step_id;
+    if (payload?.kind !== 'native_agent_event' || !execution) continue;
+    const value = subagentExecutionEventFromWire({
       workspace_id: run.workspace_id,
-      subagent_run_id: executionId,
-      run_id: run.run_id,
-      task_id: taskId,
-      agent: agentsByExecution.get(executionId) ?? planTask?.agent_role ?? 'subagent',
-      event: terminalEvent,
-      task,
-      message_id: run.root_message_id,
       conversation_id: run.conversation_id,
-      started_at: startedAt,
-      plan_revision: jsonNumber(payload?.plan_revision),
-      attempt: jsonNumber(payload?.attempt),
-      output,
-      error: terminalEvent === 'failed' ? (summary ?? output) : undefined,
-      summary,
-      contract_version: jsonNumber(outcome?.contract_version),
-      terminal_status: terminalEvent,
-      artifacts: runtimeArtifacts(outcome?.artifacts),
-      verification: runtimeVerification(outcome?.verification),
-      remaining_work: jsonStringArray(outcome?.remaining_work),
-      touched_files: runtimeTouchedFiles(outcome?.touched_files),
+      run_id: run.run_id,
+      scope: 'subagent',
+      execution_id: execution,
+      agent: jsonString(payload.agent) ?? null,
+      event: 'note',
+      payload,
+      framework_event: null,
     });
+    if (value) projected.push({ ...value, runtime_sequence: event.seq, runtime_replay: true });
   }
-
   return projected;
 }
 
-function executionAttempt(run: SubagentRunState): number | null {
-  if (run.attempt != null && Number.isSafeInteger(run.attempt)) return run.attempt;
-  const segments = run.subagentRunId.split(':');
-  const last = segments.at(-1) ?? '';
-  const candidate = /^\d+$/.test(last) ? last : (segments.at(-2) ?? '');
-  if (!/^\d+$/.test(candidate)) return null;
-  const attempt = Number(candidate);
-  return Number.isSafeInteger(attempt) ? attempt : null;
+/** 普通调用逐execution呈现，不能按已退役的节点attempt合并或隐藏旧调用。 */
+export function latestSubagentRunsByTask(runs: readonly SubagentRunState[]): SubagentRunState[] {
+  return [...runs];
 }
 
-/** Keep complete history in the store but select one current attempt per task. */
-export function latestSubagentRunsByTask(runs: readonly SubagentRunState[]): SubagentRunState[] {
-  const latest = new Map<string, SubagentRunState>();
-  const ungrouped: SubagentRunState[] = [];
+/** 本次父运行与稳定存储 owner 各有来源；已捕获数据库见证不借用 GUI 代际。 */
+export function ordinaryInvocationMatchesParent(
+  call: AgentInvocation,
+  parent: Pick<TaskRun, 'run_id' | 'workspace_id'>,
+  database: { database_id: string; product_data_generation: string }
+): boolean {
+  return (
+    call.parent_run_id === parent.run_id &&
+    call.owner.scope_id === parent.workspace_id &&
+    Boolean(call.owner.owner_run_id.trim() && call.owner.owner_conversation_id.trim()) &&
+    Boolean(database.database_id.trim() && database.product_data_generation.trim()) &&
+    call.owner.database_id === database.database_id &&
+    call.owner.product_data_generation === database.product_data_generation &&
+    call.owner.scope_generation === database.product_data_generation
+  );
+}
 
-  for (const run of runs) {
-    if (!run.taskId) {
-      ungrouped.push(run);
-      continue;
+export function ingestOrdinaryInvocations(
+  calls: readonly AgentInvocation[],
+  scope: ProductDataScope,
+  parent?: Pick<TaskRun, 'run_id' | 'workspace_id' | 'conversation_id'>
+) {
+  useSubagentRunStore.setState((state) => {
+    const runs = { ...state.runs };
+    for (const call of calls) {
+      if (
+        parent &&
+        (call.parent_run_id !== parent.run_id || call.owner.scope_id !== parent.workspace_id)
+      )
+        continue;
+      const key = subagentRunStoreKey(call.parent_run_id, call.execution_id);
+      const old = runs[key];
+      if (old?.invocation && BigInt(old.invocation.revision) > BigInt(call.revision)) continue;
+      const status: SubagentStatus =
+        call.status === 'settled' ? (call.outcome ?? 'unknown') : call.status;
+      runs[key] = {
+        ...old,
+        subagentRunId: call.execution_id,
+        runId: call.parent_run_id,
+        workspaceId: call.owner.scope_id,
+        conversationId: parent?.conversation_id ?? call.owner.owner_conversation_id,
+        agent: call.agent_role,
+        status,
+        invocation: call,
+        controlScope: { ...scope },
+        startedAt: old?.startedAt ?? 0,
+        agentSessionId: call.session_id,
+        childConversationId: call.conversation_id,
+        childTurnId: call.turn_id,
+        childMessageId: old?.childMessageId,
+        events: old?.events ?? [],
+        usageEvents: old?.usageEvents ?? [],
+      };
     }
-    const key = `${run.runId}\u0000${run.taskId}`;
-    const current = latest.get(key);
-    if (!current) {
-      latest.set(key, run);
-      continue;
-    }
-    const currentAttempt = executionAttempt(current);
-    const nextAttempt = executionAttempt(run);
-    const newerAttempt =
-      nextAttempt !== null && (currentAttempt === null || nextAttempt > currentAttempt);
-    const sameAttemptIsNewer = nextAttempt === currentAttempt && run.startedAt >= current.startedAt;
-    if (newerAttempt || sameAttemptIsNewer) latest.set(key, run);
-  }
+    return { runs };
+  });
+}
 
-  return [...ungrouped, ...latest.values()];
+function childInvocationTarget(ev: ExecutionEvent) {
+  const metadata = ev.framework_event;
+  if (!metadata || metadata.execution_id !== ev.subagent_run_id) return {};
+  const target = {
+    agentSessionId: metadata.agent_session_id,
+    childConversationId: metadata.child_conversation_id,
+    childTurnId: metadata.child_turn_id,
+    childMessageId: metadata.child_message_id,
+  };
+  if (!Object.values(target).every((value) => typeof value === 'string' && value.trim())) return {};
+  return target as {
+    agentSessionId: string;
+    childConversationId: string;
+    childTurnId: string;
+    childMessageId: string;
+  };
 }
 
 export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
   runs: {},
+  readBinding: null,
 
   ingest: (ev) => {
     set((s) => {
@@ -675,13 +686,17 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
             candidate.event === ev.event &&
             candidate.call_id === ev.call_id)
       );
-      if (prev && duplicate != null && duplicate >= 0) {
+      const previousEvent =
+        duplicate != null && duplicate >= 0 ? prev?.events[duplicate] : undefined;
+      const upgradesPreview = previousEvent?.history_preview_only && !ev.history_preview_only;
+      if (prev && duplicate != null && duplicate >= 0 && !upgradesPreview) {
         if (ev.runtime_sequence == null && ev.journal_sequence == null) return s;
         const events = prev.events.map((candidate, index) =>
           index === duplicate
             ? {
                 ...ev,
                 ...candidate,
+                history_preview_only: candidate.history_preview_only,
                 runtime_sequence: ev.runtime_sequence ?? candidate.runtime_sequence,
                 runtime_replay: ev.runtime_replay ?? candidate.runtime_replay,
                 journal_stream_id: ev.journal_stream_id ?? candidate.journal_stream_id,
@@ -700,9 +715,10 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
         ev.sequence != null &&
         prev.events.some(
           (candidate) =>
+            candidate !== previousEvent &&
             candidate.stream_id === ev.stream_id &&
             candidate.sequence != null &&
-            candidate.sequence >= ev.sequence!
+            (compareNativeSequence(candidate.sequence, ev.sequence) ?? -1) >= 0
         )
       )
         return s;
@@ -710,11 +726,14 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
       // replay arrives. It cannot be overwritten by another synthetic event,
       // but framework-sequenced history may still fill the timeline and enrich
       // the same terminal outcome.
-      const previousTerminal = Boolean(prev && prev.status !== 'running');
+      const previousTerminal = Boolean(
+        prev && !['accepted', 'running', 'paused'].includes(prev.status)
+      );
       const frameworkSequenced = Boolean(
         ev.framework_event || ev.agent_envelope || ev.runtime_replay || ev.native_decode_error
       );
-      if (previousTerminal && !frameworkSequenced) {
+      // gap 由应用投影而没有 framework_event；它补充读取完整性，不改写既有终态。
+      if (previousTerminal && !frameworkSequenced && ev.event !== 'subagent_stream_gap') {
         return s;
       }
       const compatibleTerminal =
@@ -729,9 +748,6 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
         subagentRunId: id,
         runId: ev.run_id,
         workspaceId: ev.workspace_id,
-        taskId: ev.task_id,
-        planRevision: ev.plan_revision,
-        attempt: ev.attempt,
         agent: ev.agent,
         parent: ev.parent,
         task: ev.task,
@@ -752,10 +768,12 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
           (candidate) =>
             candidate.stream_id === ev.stream_id &&
             candidate.sequence != null &&
-            candidate.sequence > ev.sequence!
+            compareNativeSequence(candidate.sequence, ev.sequence) === 1
         );
       const incoming = {
         ...ev,
+        journal_stream_id: ev.journal_stream_id ?? previousEvent?.journal_stream_id,
+        journal_sequence: ev.journal_sequence ?? previousEvent?.journal_sequence,
         live_observed:
           ev.live_observed ??
           (!ev.runtime_replay &&
@@ -767,7 +785,10 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
               ['tool_started', 'tool_completed'].includes(ev.event)
             )),
       };
-      const events = orderNativeHistory([...run.events, incoming]);
+      const events = orderNativeHistory([
+        ...run.events.filter((candidate) => candidate !== previousEvent),
+        incoming,
+      ]);
       if (events.length > MAX_EVENTS_PER_RUN) events.splice(0, events.length - MAX_EVENTS_PER_RUN);
       // Accumulate LLM usage events separately (uncapped, but bounded by the
       // number of model calls — typically small) for cache-diagnostics panels.
@@ -776,13 +797,18 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
         : run.usageEvents;
       const outcome =
         (compatibleTerminal ? terminalOutcome(ev, newStatus) : undefined) ?? run.outcome;
+      const childTarget = childInvocationTarget(ev);
+      const childTargetConflict =
+        run.childTargetConflict ||
+        (Object.keys(childTarget) as Array<keyof typeof childTarget>).some(
+          (key) => run[key] !== undefined && run[key] !== childTarget[key]
+        );
       const next: SubagentRunState = {
         ...run,
+        ...(!childTargetConflict ? childTarget : {}),
+        ...(childTargetConflict ? { childTargetConflict: true } : {}),
         workspaceId: ev.workspace_id || run.workspaceId,
         // Preserve any field present on the event (overwrites prev).
-        taskId: ev.task_id ?? run.taskId,
-        planRevision: ev.plan_revision ?? run.planRevision,
-        attempt: ev.attempt ?? run.attempt,
         parent: ev.parent ?? run.parent,
         task: ev.task ?? run.task,
         mode: ev.mode ?? run.mode,
@@ -802,30 +828,41 @@ export const useSubagentRunStore = create<SubagentRunStore>((set) => ({
         background: typeof ev.background === 'boolean' ? ev.background : run.background,
         outcome,
         usageEvents,
+        hasStreamGap: run.hasStreamGap || ev.event === 'subagent_stream_gap',
         events,
       };
       return { runs: { ...s.runs, [storeKey]: next } };
     });
   },
 
-  clear: () => set({ runs: {} }),
+  setReadBinding: (binding) => set({ readBinding: binding }),
+
+  clear: () => set({ runs: {}, readBinding: null }),
 }));
 
 /** Shared live/replay ingress for the generated Rust execution contract. */
 export function ingestSubagentExecEvent(
   event: GeneratedExecEvent,
-  journal?: { event_id: string; stream_id: string; sequence: number; timestamp: string }
+  journal?: {
+    event_id: string;
+    stream_id: string;
+    sequence: NativeSequence;
+    timestamp: string;
+    preview_only?: boolean;
+  }
 ): void {
   const projected = subagentExecutionEventFromWire(event, journal);
-  if (projected) useSubagentRunStore.getState().ingest(projected);
+  if (projected) {
+    if (journal?.preview_only) projected.history_preview_only = true;
+    useSubagentRunStore.getState().ingest(projected);
+  }
 }
 
 export function ingestTaskRuntimeSubagentEvents(
   run: TaskRun,
-  plan: PlanRevision | null,
   events: readonly RuntimeTaskEvent[]
 ): void {
-  for (const event of taskRuntimeSubagentExecutionEvents(run, plan, events)) {
+  for (const event of taskRuntimeSubagentExecutionEvents(run, events)) {
     useSubagentRunStore.getState().ingest(event);
   }
 }
@@ -847,8 +884,7 @@ export function nativeSubagentEnvelope(value: unknown): AgentEventEnvelope | und
     typeof envelope.run_id !== 'string' ||
     typeof envelope.conversation_id !== 'string' ||
     typeof envelope.execution_id !== 'string' ||
-    typeof envelope.sequence !== 'number' ||
-    !Number.isSafeInteger(envelope.sequence)
+    nativeSequence(envelope.sequence) === undefined
   )
     return undefined;
   const data = jsonRecord(payload.data);
@@ -924,7 +960,11 @@ function orderNativeHistory(events: ExecutionEvent[]): ExecutionEvent[] {
     }
   });
   journalStreams.forEach((indices) =>
-    join(indices.sort((a, b) => events[a].journal_sequence! - events[b].journal_sequence!))
+    join(
+      indices.sort(
+        (a, b) => compareNativeSequence(events[a].journal_sequence, events[b].journal_sequence) ?? 0
+      )
+    )
   );
   const streams = new Map<string, number[]>();
   events.forEach((event, index) => {
@@ -937,8 +977,10 @@ function orderNativeHistory(events: ExecutionEvent[]): ExecutionEvent[] {
     join(
       indices.sort(
         (a, b) =>
-          (events[a].agent_envelope ?? events[a].framework_event)!.sequence -
-          (events[b].agent_envelope ?? events[b].framework_event)!.sequence
+          compareNativeSequence(
+            (events[a].agent_envelope ?? events[a].framework_event)!.sequence,
+            (events[b].agent_envelope ?? events[b].framework_event)!.sequence
+          ) ?? 0
       )
     )
   );

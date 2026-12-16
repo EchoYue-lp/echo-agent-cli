@@ -16,40 +16,40 @@ pub struct WorkspaceLayout;
 impl WorkspaceLayout {
     // ── 基础目录 ──
 
-    /// 工作区基础目录：`~/.eko/workspaces/`
+    /// 工作区基础目录：`~/.echo/workspaces/`
     ///
     pub fn base_dir() -> PathBuf {
         crate::data_root::user_data_path("workspaces")
     }
 
-    /// 工作区根目录：`~/.eko/workspaces/{id}/`
+    /// 工作区根目录：`~/.echo/workspaces/{id}/`
     pub fn root(id: &WorkspaceId) -> PathBuf {
         Self::base_dir().join(id.as_path_segment())
     }
 
     // ── 子目录 ──
 
-    /// 工作区系统数据目录：`{root}/.eko/`
+    /// 工作区系统数据目录：`{root}/.echo/`
     pub fn state_dir(root: &Path) -> PathBuf {
-        root.join(".eko")
+        root.join(".echo")
     }
 
-    /// 会话历史目录：`{root}/.eko/sessions/`
+    /// 会话历史目录：`{root}/.echo/sessions/`
     pub fn sessions(root: &Path) -> PathBuf {
         Self::state_dir(root).join("sessions")
     }
 
-    /// 对话记录目录（前端持久化）：`{root}/.eko/conversations/`
+    /// 对话记录目录（前端持久化）：`{root}/.echo/conversations/`
     pub fn conversations(root: &Path) -> PathBuf {
         Self::state_dir(root).join("conversations")
     }
 
-    /// 记忆存储目录：`{root}/.eko/memory/`
+    /// 记忆存储目录：`{root}/.echo/memory/`
     pub fn memory(root: &Path) -> PathBuf {
         Self::state_dir(root).join("memory")
     }
 
-    /// 动态记忆 store 文件：`{root}/.eko/memory/store.json`
+    /// 测试/旧路径定位锚；动态记忆当前值由同根 SQLite KV 保存，不读取该文件。
     ///
     /// Warm-layer KV store for agent-learned dynamic memories (remember /
     /// accepted evidence / L3 promotion / TaskRuntime memory_bridge writes).
@@ -60,37 +60,27 @@ impl WorkspaceLayout {
         Self::memory(root).join("store.json")
     }
 
-    /// 自进化状态目录：`{root}/.eko/evolution/`
+    /// 自进化状态目录：`{root}/.echo/evolution/`
     pub fn evolution(root: &Path) -> PathBuf {
         Self::state_dir(root).join("evolution")
     }
 
-    /// 统一证据候选日志：`{root}/.eko/evolution/evidence-candidates.jsonl`
-    pub fn evidence_candidates(root: &Path) -> PathBuf {
-        Self::evolution(root).join("evidence-candidates.jsonl")
-    }
-
-    /// 工作区 Curator 状态：`{root}/.eko/evolution/curator-state.json`
-    pub fn curator_state(root: &Path) -> PathBuf {
-        Self::evolution(root).join("curator-state.json")
-    }
-
-    /// 数据集目录（数据分析工作区）：`{root}/.eko/data/`
+    /// 数据集目录（数据分析工作区）：`{root}/.echo/data/`
     pub fn data(root: &Path) -> PathBuf {
         Self::state_dir(root).join("data")
     }
 
-    /// 论文目录（学术研究工作区）：`{root}/.eko/papers/`
+    /// 论文目录（学术研究工作区）：`{root}/.echo/papers/`
     pub fn papers(root: &Path) -> PathBuf {
         Self::state_dir(root).join("papers")
     }
 
-    /// 生成物目录（报告、论文、图表）：`{root}/.eko/artifacts/`
+    /// 生成物目录（报告、论文、图表）：`{root}/.echo/artifacts/`
     pub fn artifacts(root: &Path) -> PathBuf {
         Self::state_dir(root).join("artifacts")
     }
 
-    /// 用户输入长文本落盘目录：`{root}/.eko/artifacts/user-input/`
+    /// 用户输入长文本落盘目录：`{root}/.echo/artifacts/user-input/`
     ///
     /// 长粘贴和超过输入预算的文本写入此目录（按
     /// `{conversation}/{turn}/` 分层），模型只收到引用 + 预览，通过
@@ -100,29 +90,29 @@ impl WorkspaceLayout {
         Self::artifacts(root).join("user-input")
     }
 
-    /// 任务状态目录：`{root}/.eko/tasks/`
+    /// 任务状态目录：`{root}/.echo/tasks/`
     pub fn tasks(root: &Path) -> PathBuf {
         Self::state_dir(root).join("tasks")
     }
 
-    /// 执行轨迹目录（JSONL）：`{root}/.eko/traces/`
+    /// 执行轨迹目录（JSONL）：`{root}/.echo/traces/`
     pub fn traces(root: &Path) -> PathBuf {
         Self::state_dir(root).join("traces")
     }
 
-    /// 日志目录：`{root}/.eko/logs/`
+    /// 日志目录：`{root}/.echo/logs/`
     pub fn logs(root: &Path) -> PathBuf {
         Self::state_dir(root).join("logs")
     }
 
     // ── 特殊文件 ──
 
-    /// 工作区清单文件：`{root}/.eko/workspace.json`
+    /// 工作区清单文件：`{root}/.echo/workspace.json`
     pub fn manifest(root: &Path) -> PathBuf {
         Self::state_dir(root).join("workspace.json")
     }
 
-    /// 上传文件临时目录：`{root}/.eko/uploads/`
+    /// 上传文件临时目录：`{root}/.echo/uploads/`
     pub fn uploads(root: &Path) -> PathBuf {
         Self::state_dir(root).join("uploads")
     }
@@ -170,15 +160,15 @@ mod tests {
 
         assert_eq!(
             WorkspaceLayout::sessions(root),
-            PathBuf::from("/tmp/test-workspace/.eko/sessions")
+            PathBuf::from("/tmp/test-workspace/.echo/sessions")
         );
         assert_eq!(
             WorkspaceLayout::papers(root),
-            PathBuf::from("/tmp/test-workspace/.eko/papers")
+            PathBuf::from("/tmp/test-workspace/.echo/papers")
         );
         assert_eq!(
             WorkspaceLayout::manifest(root),
-            PathBuf::from("/tmp/test-workspace/.eko/workspace.json")
+            PathBuf::from("/tmp/test-workspace/.echo/workspace.json")
         );
     }
 

@@ -13,9 +13,9 @@
 //! delivery creates the run, every later delivery of the same slot returns the
 //! existing run without touching its status and without triggering a resume.
 //!
-//! Existing `create_run*`, `transition_run`, `boot_auto_resume_decision`, and
-//! `resume_task_run_after_boot` keep their current semantics; this module is a
-//! pure addition on top of them.
+//! An interrupted occurrence retains its original Run and is never fired or
+//! resumed by this admission helper. A user continues separate work in a new
+//! Run; explicit quiet user pauses retain the ordinary manual-resume path.
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -198,7 +198,7 @@ impl TaskRuntimeStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::types::{RunPlanPolicy, TaskRunStatus};
+    use super::super::types::TaskRunStatus;
     use super::*;
     use chrono::TimeZone;
 
@@ -280,14 +280,15 @@ mod tests {
             goal: "summarize the inbox".to_string(),
             route: "scheduled".to_string(),
             attended_mode: AttendedMode::Unattended,
-            execution_profile: TaskRunExecutionProfile::orchestrated(RunPlanPolicy::AllowDirect),
+            execution_profile: TaskRunExecutionProfile::long_running(),
         }
     }
 
     #[test]
     fn duplicate_delivery_admits_exactly_one_run() -> Result<(), Box<dyn std::error::Error>> {
         let store = TaskRuntimeStore::new_in_memory()?;
-        let request = request();
+        let mut request = request();
+        request.identity.workspace_id = store.active_workspace_id();
         let (first, created) = store.get_or_create_occurrence_run(&request)?;
         assert!(created, "first delivery must create the run");
         assert_eq!(first.run_id, request.run_id());
@@ -306,7 +307,8 @@ mod tests {
     #[test]
     fn re_delivery_does_not_mutate_status_or_resume() -> Result<(), Box<dyn std::error::Error>> {
         let store = TaskRuntimeStore::new_in_memory()?;
-        let request = request();
+        let mut request = request();
+        request.identity.workspace_id = store.active_workspace_id();
         store.get_or_create_occurrence_run(&request)?;
         let run_id = request.run_id();
         store.transition_run(&run_id, TaskRunStatus::Running)?;
@@ -339,7 +341,8 @@ mod tests {
     #[test]
     fn immutable_identity_mismatch_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
         let store = TaskRuntimeStore::new_in_memory()?;
-        let request = request();
+        let mut request = request();
+        request.identity.workspace_id = store.active_workspace_id();
         store.get_or_create_occurrence_run(&request)?;
         let conflicting = OccurrenceRunRequest {
             conversation_id: "cron:other".to_string(),

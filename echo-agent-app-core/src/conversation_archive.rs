@@ -1,31 +1,16 @@
-//! EKO-owned visibility projection for persisted conversations.
+//! Echo conversation visibility and retained Handoff receipts.
 //!
-//! Archive and internal-turn provenance are product-level visibility facts,
-//! not transcript state. Keeping them in the same existing file avoids EKO
-//! fields in the reusable framework ConversationStore.
+//! Policy adapters use the original runtime's SQLite owner. Transcript and
+//! model state remain owned by their existing stores.
 
 use chrono::{DateTime, Utc};
 use echo_agent::memory::StoredMessage;
-use echo_agent::utils::fs::atomic_write;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
-use std::sync::Mutex;
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct ArchiveFile {
-    #[serde(default)]
-    workspaces: HashMap<String, BTreeSet<String>>,
-    #[serde(default)]
-    internal_turns: HashMap<String, HashMap<String, InternalTurnProjection>>,
-    #[serde(default)]
-    handoffs: BTreeMap<String, ConversationHandoffIntent>,
-    #[serde(default)]
-    completed_handoffs: BTreeMap<String, CompletedConversationHandoff>,
-}
+mod sqlite;
+pub use sqlite::ConversationArchiveStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,6 +27,8 @@ pub(crate) struct ConversationHandoffIntent {
     pub destination_workspace_id: String,
     pub conversation_id: String,
     pub source_epoch: u64,
+    pub source_database_id: String,
+    pub destination_database_id: String,
     pub target_base_epoch: u64,
     pub source_fingerprint: String,
     pub follow_up: Option<String>,
@@ -52,21 +39,11 @@ pub(crate) struct ConversationHandoffIntent {
 pub(crate) struct CompletedConversationHandoff {
     pub operation_id: String,
     pub source_epoch: u64,
+    pub source_database_id: String,
+    pub destination_database_id: String,
     pub follow_up: Option<String>,
     pub message_count: usize,
     pub follow_up_delivered: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct InternalTurnProjection {
-    #[serde(default)]
-    epoch: Option<u64>,
-    #[serde(default)]
-    transfer: Option<VisibilityTransfer>,
-    #[serde(default)]
-    pending: BTreeMap<String, InternalTurnIntent>,
-    #[serde(default)]
-    settled: BTreeMap<String, BTreeSet<i64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,648 +116,464 @@ pub(crate) fn committed_internal_turn_ids(
     Ok(Some(ids))
 }
 
-/// Durable workspace-scoped conversation archive projection.
-pub struct ConversationArchiveStore {
-    path: PathBuf,
-    state: Mutex<ArchiveFile>,
-    #[cfg(test)]
-    fail_next_persist: AtomicBool,
-}
-
-impl ConversationArchiveStore {
-    pub(crate) fn handoff_operation_id(
-        source_workspace_id: &str,
-        destination_workspace_id: &str,
-        conversation_id: &str,
-    ) -> Result<String, String> {
-        if source_workspace_id.trim().is_empty()
-            || destination_workspace_id.trim().is_empty()
-            || conversation_id.trim().is_empty()
-            || source_workspace_id == destination_workspace_id
-        {
-            return Err("handoff addresses must be distinct and non-empty".to_string());
-        }
-        let bytes = serde_json::to_vec(&(
-            source_workspace_id,
-            destination_workspace_id,
-            conversation_id,
-        ))
-        .map_err(|error| error.to_string())?;
-        Ok(format!("handoff-{:x}", Sha256::digest(bytes)))
-    }
-
-    pub(crate) fn handoff(
-        &self,
-        operation_id: &str,
-    ) -> Result<Option<ConversationHandoffIntent>, String> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "conversation visibility lock poisoned".to_string())?;
-        Ok(state.handoffs.get(operation_id).cloned())
-    }
-
-    pub(crate) fn pending_handoffs(&self) -> Result<Vec<ConversationHandoffIntent>, String> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "conversation visibility lock poisoned".to_string())?;
-        Ok(state.handoffs.values().cloned().collect())
-    }
-
-    pub(crate) fn has_pending_handoff_for(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-    ) -> Result<bool, String> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "conversation visibility lock poisoned".to_string())?;
-        Ok(state.handoffs.values().any(|intent| {
-            intent.conversation_id == conversation_id
-                && (intent.source_workspace_id == workspace_id
-                    || intent.destination_workspace_id == workspace_id)
-        }))
-    }
-
-    pub(crate) fn completed_handoff(
-        &self,
-        operation_id: &str,
-    ) -> Result<Option<CompletedConversationHandoff>, String> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "conversation visibility lock poisoned".to_string())?;
-        Ok(state.completed_handoffs.get(operation_id).cloned())
-    }
-
-    pub(crate) fn prepare_handoff(&self, intent: ConversationHandoffIntent) -> Result<(), String> {
-        let expected = Self::handoff_operation_id(
-            &intent.source_workspace_id,
-            &intent.destination_workspace_id,
-            &intent.conversation_id,
-        )?;
-        if intent.operation_id != expected
-            || intent.source_fingerprint.len() != 64
-            || intent.source_epoch == 0
-            || intent.target_base_epoch == 0
-            || intent.phase != ConversationHandoffPhase::Prepared
-        {
-            return Err("handoff intent identity is invalid".to_string());
-        }
-        self.update(|next| match next.handoffs.get(&intent.operation_id) {
-            Some(existing) if existing == &intent => Ok(()),
-            Some(_) => Err("handoff identity conflicts with a durable operation".to_string()),
-            None => {
-                if next.completed_handoffs.contains_key(&intent.operation_id) {
-                    return Err("handoff identity already completed".to_string());
-                }
-                next.handoffs.insert(intent.operation_id.clone(), intent);
-                Ok(())
-            }
-        })
-    }
-
-    pub(crate) fn advance_handoff(
-        &self,
-        operation_id: &str,
-        phase: ConversationHandoffPhase,
-    ) -> Result<(), String> {
-        self.update(|next| {
-            let intent = next
-                .handoffs
-                .get_mut(operation_id)
-                .ok_or_else(|| "handoff intent is missing".to_string())?;
-            let valid = matches!(
-                (intent.phase, phase),
-                (
-                    ConversationHandoffPhase::Prepared,
-                    ConversationHandoffPhase::TargetImported
-                ) | (
-                    ConversationHandoffPhase::TargetImported,
-                    ConversationHandoffPhase::SourceRetired
-                )
-            ) || intent.phase == phase;
-            if !valid {
-                return Err("handoff phase transition is invalid".to_string());
-            }
-            intent.phase = phase;
-            Ok(())
-        })
-    }
-
-    pub(crate) fn finish_handoff(
-        &self,
-        completed: CompletedConversationHandoff,
-    ) -> Result<(), String> {
-        self.update(|next| {
-            let intent = next
-                .handoffs
-                .get(&completed.operation_id)
-                .ok_or_else(|| "handoff intent is missing".to_string())?;
-            if intent.phase != ConversationHandoffPhase::SourceRetired {
-                return Err("handoff source has not retired".to_string());
-            }
-            if intent.follow_up != completed.follow_up
-                || intent.source_epoch != completed.source_epoch
-                || completed.follow_up_delivered != completed.follow_up.is_some()
-            {
-                return Err("handoff completion differs from its durable intent".to_string());
-            }
-            next.handoffs.remove(&completed.operation_id);
-            next.completed_handoffs
-                .insert(completed.operation_id.clone(), completed);
-            Ok(())
-        })
-    }
-
-    pub(crate) fn abandon_handoff(&self, operation_id: &str) -> Result<(), String> {
-        self.update(|next| {
-            next.handoffs.remove(operation_id);
-            Ok(())
-        })
-    }
-
-    pub fn at_default_path() -> Result<Self, String> {
-        Self::open(crate::data_root::user_data_path(
-            "conversation-archives.json",
-        ))
-    }
-
-    pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
-        let path = path.into();
-        let state = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<ArchiveFile>(&bytes)
-                .map_err(|error| format!("invalid conversation visibility projection: {error}"))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ArchiveFile::default(),
-            Err(error) => return Err(format!("conversation visibility projection I/O: {error}")),
-        };
-        Ok(Self {
-            path,
-            state: Mutex::new(state),
-            #[cfg(test)]
-            fail_next_persist: AtomicBool::new(false),
-        })
-    }
-
-    pub fn archived_ids(&self, workspace_id: &str) -> Result<Vec<String>, String> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "conversation archive store lock poisoned".to_string())?;
-        Ok(state
-            .workspaces
-            .get(workspace_id)
-            .map(|ids| ids.iter().cloned().collect())
-            .unwrap_or_default())
-    }
-
-    pub fn set_archived(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-        archived: bool,
-    ) -> Result<(), String> {
-        if workspace_id.trim().is_empty() || conversation_id.trim().is_empty() {
-            return Err("workspace_id and conversation_id must not be empty".to_string());
-        }
-        self.update(|next| {
-            if archived {
-                next.workspaces
-                    .entry(workspace_id.to_string())
-                    .or_default()
-                    .insert(conversation_id.to_string());
-            } else if let Some(ids) = next.workspaces.get_mut(workspace_id) {
-                ids.remove(conversation_id);
-                if ids.is_empty() {
-                    next.workspaces.remove(workspace_id);
-                }
-            }
-            Ok(())
-        })
-    }
-
-    pub fn remove(&self, workspace_id: &str, conversation_id: &str) -> Result<(), String> {
-        self.update(|next| {
-            if let Some(ids) = next.workspaces.get_mut(workspace_id) {
-                ids.remove(conversation_id);
-                if ids.is_empty() {
-                    next.workspaces.remove(workspace_id);
-                }
-            }
-            if let Some(conversations) = next.internal_turns.get_mut(workspace_id) {
-                conversations.remove(conversation_id);
-                if conversations.is_empty() {
-                    next.internal_turns.remove(workspace_id);
-                }
-            }
-            Ok(())
-        })
-    }
-
-    pub fn prepare_internal_turn(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-        conversation_epoch: u64,
-        delivery_id: &str,
-        start_index: usize,
-        instruction: &str,
-    ) -> Result<(), String> {
-        if workspace_id.trim().is_empty()
-            || conversation_id.trim().is_empty()
-            || conversation_epoch == 0
-            || delivery_id.trim().is_empty()
-        {
-            return Err("internal turn identity must not be empty".to_string());
-        }
-        let intent = InternalTurnIntent {
-            start_index,
-            instruction_digest: format!("{:x}", Sha256::digest(instruction.as_bytes())),
-        };
-        self.update(|next| {
-            let projection = next
-                .internal_turns
-                .entry(workspace_id.to_string())
-                .or_default()
-                .entry(conversation_id.to_string())
-                .or_default();
-            if projection.epoch != Some(conversation_epoch) {
-                *projection = InternalTurnProjection {
-                    epoch: Some(conversation_epoch),
-                    ..InternalTurnProjection::default()
-                };
-            }
-            if projection.settled.contains_key(delivery_id) {
-                return Ok(());
-            }
-            match projection.pending.get(delivery_id) {
-                Some(existing) if existing != &intent => {
-                    Err("internal turn identity was reused with another intent".to_string())
-                }
-                Some(_) => Ok(()),
-                None => {
-                    projection.pending.insert(delivery_id.to_string(), intent);
-                    Ok(())
-                }
-            }
-        })
-    }
-
-    pub fn settle_internal_turn(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-        delivery_id: &str,
-        message_ids: BTreeSet<i64>,
-    ) -> Result<(), String> {
-        if message_ids.iter().any(|id| *id <= 0) {
-            return Err("internal turn message IDs must be positive".to_string());
-        }
-        self.update(|next| {
-            let projection = next
-                .internal_turns
-                .get_mut(workspace_id)
-                .and_then(|conversations| conversations.get_mut(conversation_id))
-                .ok_or_else(|| "internal turn has no durable intent".to_string())?;
-            if let Some(existing) = projection.settled.get(delivery_id) {
-                return if existing == &message_ids {
-                    Ok(())
-                } else {
-                    Err("internal turn settlement conflicts with its receipt".to_string())
-                };
-            }
-            if projection.pending.remove(delivery_id).is_none() {
-                return Err("internal turn has no pending intent".to_string());
-            }
-            projection
-                .settled
-                .insert(delivery_id.to_string(), message_ids);
-            Ok(())
-        })
-    }
-
-    pub(crate) fn prepare_visibility_transfer(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-        transfer: VisibilityTransfer,
-    ) -> Result<(), String> {
-        if workspace_id.trim().is_empty()
-            || conversation_id.trim().is_empty()
-            || transfer.expected_epoch == 0
-            || transfer
-                .hidden_rows
-                .iter()
-                .any(|(_, digest)| digest.len() != 64)
-        {
-            return Err("visibility transfer identity is invalid".to_string());
-        }
-        self.update(|next| {
-            let projection = next
-                .internal_turns
-                .entry(workspace_id.to_string())
-                .or_default()
-                .entry(conversation_id.to_string())
-                .or_default();
-            if projection
-                .epoch
-                .is_some_and(|epoch| epoch != transfer.expected_epoch)
-                || !projection.pending.is_empty()
-                || !projection.settled.is_empty()
-            {
-                return Err("visibility transfer target is not empty".to_string());
-            }
-            match projection.transfer.as_ref() {
-                Some(existing) if existing != &transfer => {
-                    Err("visibility transfer conflicts with an existing intent".to_string())
-                }
-                Some(_) => Ok(()),
-                None => {
-                    projection.epoch = Some(transfer.expected_epoch);
-                    projection.transfer = Some(transfer);
-                    Ok(())
-                }
-            }
-        })
-    }
-
-    pub(crate) fn pending_visibility_transfer(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-    ) -> Result<Option<VisibilityTransfer>, String> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "visibility projection lock poisoned".to_string())?;
-        Ok(state
-            .internal_turns
-            .get(workspace_id)
-            .and_then(|conversations| conversations.get(conversation_id))
-            .and_then(|projection| projection.transfer.clone()))
-    }
-
-    pub fn settle_visibility_transfer(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-        epoch: u64,
-        messages: &[StoredMessage],
-    ) -> Result<(), String> {
-        self.update(|next| {
-            let projection = next
-                .internal_turns
-                .get_mut(workspace_id)
-                .and_then(|conversations| conversations.get_mut(conversation_id))
-                .ok_or_else(|| "visibility transfer has no target intent".to_string())?;
-            let transfer = projection
-                .transfer
-                .as_ref()
-                .ok_or_else(|| "visibility transfer was already settled".to_string())?;
-            if transfer.expected_epoch != epoch || projection.epoch != Some(epoch) {
-                return Err("visibility transfer target epoch is not committed".to_string());
-            }
-            let mut ids = BTreeSet::new();
-            for (index, expected_digest) in &transfer.hidden_rows {
-                let row = messages
-                    .get(*index)
-                    .ok_or_else(|| "visibility transfer target row is missing".to_string())?;
-                let digest = echo_agent::memory::transcript_projection_message_digest(row)
-                    .map_err(|error| error.to_string())?;
-                if &digest != expected_digest {
-                    return Err("visibility transfer target row changed".to_string());
-                }
-                let id = row
-                    .id
-                    .filter(|id| *id > 0)
-                    .ok_or_else(|| "visibility transfer target row has no stable ID".to_string())?;
-                ids.insert(id);
-            }
-            projection.settled.insert("handoff".to_string(), ids);
-            projection.transfer = None;
-            Ok(())
-        })
-    }
-
-    pub(crate) fn pending_internal_turns(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-    ) -> Result<BTreeMap<String, InternalTurnIntent>, String> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "visibility projection lock poisoned".to_string())?;
-        Ok(state
-            .internal_turns
-            .get(workspace_id)
-            .and_then(|conversations| conversations.get(conversation_id))
-            .map(|projection| projection.pending.clone())
-            .unwrap_or_default())
-    }
-
-    pub fn ensure_internal_epoch(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-        epoch: Option<u64>,
-    ) -> Result<(), String> {
-        let stale = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| "visibility projection lock poisoned".to_string())?;
-            let projection = state
-                .internal_turns
-                .get(workspace_id)
-                .and_then(|conversations| conversations.get(conversation_id));
-            if let Some(transfer) = projection.and_then(|projection| projection.transfer.as_ref())
-                && epoch != Some(transfer.expected_epoch)
-            {
-                return Err("visibility transfer target is not yet committed".to_string());
-            }
-            projection.is_some_and(|projection| projection.epoch != epoch)
-        };
-        if !stale {
-            return Ok(());
-        }
-        self.update(|next| {
-            if let Some(conversations) = next.internal_turns.get_mut(workspace_id) {
-                if conversations
-                    .get(conversation_id)
-                    .is_some_and(|projection| projection.epoch != epoch)
-                {
-                    conversations.remove(conversation_id);
-                }
-                if conversations.is_empty() {
-                    next.internal_turns.remove(workspace_id);
-                }
-            }
-            Ok(())
-        })
-    }
-
-    pub fn internal_message_ids(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-    ) -> Result<BTreeSet<i64>, String> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "visibility projection lock poisoned".to_string())?;
-        Ok(state
-            .internal_turns
-            .get(workspace_id)
-            .and_then(|conversations| conversations.get(conversation_id))
-            .map(|projection| {
-                projection
-                    .settled
-                    .values()
-                    .flat_map(|ids| ids.iter().copied())
-                    .collect()
-            })
-            .unwrap_or_default())
-    }
-
-    pub fn internal_turn_is_settled(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-        delivery_id: &str,
-    ) -> Result<bool, String> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "visibility projection lock poisoned".to_string())?;
-        Ok(state
-            .internal_turns
-            .get(workspace_id)
-            .and_then(|conversations| conversations.get(conversation_id))
-            .is_some_and(|projection| projection.settled.contains_key(delivery_id)))
-    }
-
-    fn update(
-        &self,
-        mutate: impl FnOnce(&mut ArchiveFile) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "visibility projection lock poisoned".to_string())?;
-        let mut next = state.clone();
-        mutate(&mut next)?;
-        self.persist(&next)?;
-        *state = next;
-        Ok(())
-    }
-
-    fn persist(&self, state: &ArchiveFile) -> Result<(), String> {
-        #[cfg(test)]
-        if self.fail_next_persist.swap(false, Ordering::SeqCst) {
-            return Err("injected visibility persistence failure".to_string());
-        }
-        let bytes = serde_json::to_vec_pretty(state)
-            .map_err(|error| format!("failed to encode conversation archive: {error}"))?;
-        atomic_write(&self.path, &bytes)
-            .map_err(|error| format!("failed to persist {}: {error}", self.path.display()))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_next_persist_for_test(&self) {
-        self.fail_next_persist.store(true, Ordering::SeqCst);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn archive_updates_are_workspace_scoped_and_durable() -> Result<(), String> {
-        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let path = root.path().join("archives.json");
-        let store = ConversationArchiveStore::open(&path)?;
-        store.set_archived("workspace-a", "conversation-1", true)?;
-        store.set_archived("workspace-b", "conversation-1", true)?;
-        assert_eq!(
-            store.archived_ids("workspace-a")?,
-            vec!["conversation-1".to_string()]
-        );
-        assert_eq!(
-            store.archived_ids("workspace-b")?,
-            vec!["conversation-1".to_string()]
-        );
+    #[tokio::test]
+    async fn sqlite_visibility_archive_and_empty_settlement_reopen_in_original_owner()
+    -> Result<(), String> {
+        use echo_agent::memory::{EnsureConversationProjectionRequest, NewConversation};
 
-        let reopened = ConversationArchiveStore::open(&path)?;
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let database = crate::state::sqlite::open_global_database_in(root.path())
+            .map_err(|error| error.to_string())?;
+        let conversations = crate::state::sqlite::conversation_store(database.clone())
+            .map_err(|error| error.to_string())?;
+        let authority = conversations
+            .ensure_projection_epoch(EnsureConversationProjectionRequest {
+                conversation: NewConversation {
+                    conversation_id: "visible-conversation".into(),
+                    user_id: "test".into(),
+                    agent_type: None,
+                    title: None,
+                },
+                expected_tombstone_epoch: None,
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .authority;
+        assert_eq!(authority.epoch, 1);
         assert_eq!(
-            reopened.archived_ids("workspace-a")?,
-            vec!["conversation-1".to_string()]
+            std::fs::read(database.path()).map_err(|error| error.to_string())?[..16],
+            *b"SQLite format 3\0",
+            "fixture must already be a valid current SQLite database"
         );
-        reopened.remove("workspace-a", "conversation-1")?;
-        assert!(reopened.archived_ids("workspace-a")?.is_empty());
+        let database_path = database.path().to_path_buf();
+        let archive = ConversationArchiveStore::open(database_path.clone())?;
+        archive
+            .set_archived("global", "visible-conversation", true)
+            .await?;
+        archive
+            .prepare_internal_turn(
+                "global",
+                "visible-conversation",
+                authority.epoch,
+                "empty-delivery",
+                0,
+                "internal instruction",
+            )
+            .await?;
+        archive
+            .settle_internal_turn(
+                "global",
+                "visible-conversation",
+                "empty-delivery",
+                BTreeSet::new(),
+            )
+            .await?;
+        assert!(
+            archive
+                .internal_turn_is_settled("global", "visible-conversation", "empty-delivery")
+                .await?
+        );
+        let archived = database
+            .read_blocking(None, |connection| {
+                connection
+                    .query_row(
+                        "SELECT archived FROM echo_agent_conversation_visibility WHERE conversation_id=?1",
+                        ["visible-conversation"],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+            })
+            .map_err(|error| error.to_string())?;
+        assert_eq!(archived, 1);
+        drop(archive);
+        drop(conversations);
+        drop(database);
+        let reopened = ConversationArchiveStore::open(database_path)?;
+        assert_eq!(
+            reopened.archived_ids("global").await?,
+            vec!["visible-conversation"]
+        );
+        assert!(
+            reopened
+                .internal_turn_is_settled("global", "visible-conversation", "empty-delivery")
+                .await?
+        );
+        assert!(!root.path().join("conversation-archives.json").exists());
         Ok(())
     }
 
-    #[test]
-    fn internal_turn_intent_recovers_exact_rows_and_survives_child_removal() -> Result<(), String> {
-        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let path = root.path().join("visibility.json");
-        let instruction = "[eko_agent_message] private delivery";
-        let store = ConversationArchiveStore::open(&path)?;
-        store.prepare_internal_turn("workspace", "primary", 1, "delivery-1", 0, instruction)?;
-        drop(store);
-        let reopened = ConversationArchiveStore::open(&path)?;
-        let intent = reopened
-            .pending_internal_turns("workspace", "primary")?
-            .remove("delivery-1")
-            .ok_or_else(|| "durable internal turn intent missing".to_string())?;
-        let rows = [
-            (1, "user", instruction, "2026-01-01T00:00:00Z"),
-            (2, "assistant", "internal reply", "2026-01-01T00:00:01Z"),
-            (3, "user", instruction, "2026-01-01T00:02:00Z"),
-        ]
-        .into_iter()
-        .map(|(id, role, content, created_at)| {
-            let message = if role == "user" {
-                echo_agent::llm::types::Message::user(content.to_string())
-            } else {
-                echo_agent::llm::types::Message::assistant(content.to_string())
-            };
-            let mut row = echo_agent::memory::project_message("primary", &message)
-                .map_err(|error| error.to_string())?;
-            row.id = Some(id);
-            row.created_at = created_at.to_string();
-            Ok(row)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-        let cutoff = DateTime::parse_from_rfc3339("2026-01-01T00:01:00Z")
-            .map_err(|error| error.to_string())?
-            .with_timezone(&Utc);
-        let ids = committed_internal_turn_ids(&rows, &intent, instruction, cutoff)?
-            .ok_or_else(|| "committed turn rows missing".to_string())?;
-        assert_eq!(ids, BTreeSet::from([1, 2]));
-        reopened.settle_internal_turn("workspace", "primary", "delivery-1", ids.clone())?;
-        reopened.settle_internal_turn("workspace", "primary", "delivery-1", ids)?;
-        reopened.prepare_internal_turn("workspace", "side", 1, "delivery-2", 0, instruction)?;
-        reopened.settle_internal_turn("workspace", "side", "delivery-2", BTreeSet::from([4]))?;
-        reopened.remove("workspace", "side")?;
-        let restarted = ConversationArchiveStore::open(&path)?;
+    use echo_agent::memory::{
+        ConversationStore, EnsureConversationProjectionRequest, ManagedConversationDelete,
+        NewConversation, SqliteConversationStore, TranscriptProjectionBatch,
+    };
+    use echo_agent::sqlite::SqliteDatabase;
+    use std::collections::BTreeMap;
+
+    fn row(
+        conversation: &str,
+        role: &str,
+        content: &str,
+        created_at: &str,
+    ) -> Result<StoredMessage, String> {
+        let message = if role == "user" {
+            echo_agent::llm::types::Message::user(content.to_string())
+        } else {
+            echo_agent::llm::types::Message::assistant(content.to_string())
+        };
+        let mut result = echo_agent::memory::project_message(conversation, &message)
+            .map_err(|e| e.to_string())?;
+        result.created_at = created_at.to_string();
+        Ok(result)
+    }
+
+    async fn scope_fixture(
+        path: &std::path::Path,
+        workspace: &str,
+        conversations: Vec<(&str, Vec<StoredMessage>)>,
+    ) -> Result<
+        (
+            ConversationArchiveStore,
+            BTreeMap<String, Vec<StoredMessage>>,
+        ),
+        String,
+    > {
+        let database = SqliteDatabase::open_workspace(path, "visibility-tests", workspace)
+            .map_err(|e| e.to_string())?;
+        crate::state::sqlite::ensure_workspace_schema(&database).map_err(|e| e.to_string())?;
+        let canonical =
+            SqliteConversationStore::from_database(database.clone()).map_err(|e| e.to_string())?;
+        let mut saved = BTreeMap::new();
+        for (id, rows) in conversations {
+            let acquired = canonical
+                .ensure_projection_epoch(EnsureConversationProjectionRequest {
+                    conversation: NewConversation {
+                        conversation_id: id.into(),
+                        user_id: "test".into(),
+                        agent_type: None,
+                        title: None,
+                    },
+                    expected_tombstone_epoch: None,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            if !rows.is_empty() {
+                let batch = TranscriptProjectionBatch::prepare(
+                    id,
+                    acquired.authority.epoch,
+                    format!("fixture:{id}"),
+                    0,
+                    rows,
+                )
+                .map_err(|e| e.to_string())?;
+                let applied = canonical
+                    .apply_transcript_projection(batch)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                assert!(matches!(
+                    applied.status,
+                    echo_agent::memory::TranscriptProjectionApplyStatus::Applied
+                ));
+            }
+            saved.insert(
+                id.to_string(),
+                canonical
+                    .get_messages(id)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        Ok((ConversationArchiveStore::from_database(database)?, saved))
+    }
+
+    fn reopen(path: &std::path::Path, workspace: &str) -> Result<ConversationArchiveStore, String> {
+        ConversationArchiveStore::from_database(
+            SqliteDatabase::open_workspace(path, "visibility-tests", workspace)
+                .map_err(|e| e.to_string())?,
+        )
+    }
+
+    async fn advance_epoch(
+        store: &ConversationArchiveStore,
+        conversation: &str,
+    ) -> Result<(), String> {
+        let canonical = SqliteConversationStore::from_database(store.database().clone())
+            .map_err(|e| e.to_string())?;
+        canonical
+            .delete_managed_conversation(
+                ManagedConversationDelete::prepare(conversation, 1).map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let acquired = canonical
+            .ensure_projection_epoch(EnsureConversationProjectionRequest {
+                conversation: NewConversation {
+                    conversation_id: conversation.into(),
+                    user_id: "test".into(),
+                    agent_type: None,
+                    title: None,
+                },
+                expected_tombstone_epoch: Some(1),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(acquired.authority.epoch, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_page_visibility_is_scoped_read_only_and_pending_is_not_guessed()
+    -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let rows = (0..9)
+            .map(|_| row("conversation", "user", "visible", "2026-01-01T00:00:00Z"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (store, _) = scope_fixture(
+            &root.path().join("workspace.sqlite"),
+            "workspace",
+            vec![("conversation", rows)],
+        )
+        .await?;
+        store
+            .prepare_internal_turn("workspace", "conversation", 1, "delivery", 0, "instruction")
+            .await?;
+        store
+            .settle_internal_turn(
+                "workspace",
+                "conversation",
+                "delivery",
+                BTreeSet::from([1, 2, 9]),
+            )
+            .await?;
+        // Distinct receipts can retain the same canonical message.
+        store
+            .prepare_internal_turn(
+                "workspace",
+                "conversation",
+                1,
+                "second",
+                0,
+                "second instruction",
+            )
+            .await?;
+        store
+            .settle_internal_turn("workspace", "conversation", "second", BTreeSet::from([2]))
+            .await?;
+        let before = store
+            .database()
+            .read(None, |c| Ok(c.total_changes()))
+            .await
+            .map_err(|e| e.to_string())?;
         assert_eq!(
-            restarted.internal_message_ids("workspace", "primary")?,
+            store
+                .internal_message_ids_for_page("workspace", "conversation", Some(1), &[2, 3])
+                .await?,
+            BTreeSet::from([2])
+        );
+        let (other, _) = scope_fixture(
+            &root.path().join("other.sqlite"),
+            "other",
+            vec![("conversation", vec![])],
+        )
+        .await?;
+        assert!(
+            other
+                .internal_message_ids_for_page("other", "conversation", Some(1), &[2])
+                .await?
+                .is_empty()
+        );
+        assert!(
+            store
+                .internal_message_ids_for_page("other", "conversation", Some(1), &[2])
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .internal_message_ids_for_page("workspace", "conversation", Some(2), &[2])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            before,
+            store
+                .database()
+                .read(None, |c| Ok(c.total_changes()))
+                .await
+                .map_err(|e| e.to_string())?
+        );
+        store
+            .prepare_internal_turn(
+                "workspace",
+                "conversation",
+                1,
+                "pending",
+                3,
+                "pending instruction",
+            )
+            .await?;
+        let before = store
+            .database()
+            .read(None, |c| Ok(c.total_changes()))
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(
+            store
+                .internal_message_ids_for_page("workspace", "conversation", Some(1), &[2])
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .pending_internal_turns("workspace", "conversation")
+                .await?
+                .contains_key("pending")
+        );
+        assert_eq!(
+            before,
+            store
+                .database()
+                .read(None, |c| Ok(c.total_changes()))
+                .await
+                .map_err(|e| e.to_string())?
+        );
+        assert!(!root.path().join("archive.json").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_updates_are_workspace_scoped_and_durable() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let a = root.path().join("a.sqlite");
+        let b = root.path().join("b.sqlite");
+        let (store_a, _) =
+            scope_fixture(&a, "workspace-a", vec![("conversation-1", vec![])]).await?;
+        let (store_b, _) =
+            scope_fixture(&b, "workspace-b", vec![("conversation-1", vec![])]).await?;
+        store_a
+            .set_archived("workspace-a", "conversation-1", true)
+            .await?;
+        store_b
+            .set_archived("workspace-b", "conversation-1", true)
+            .await?;
+        assert_eq!(
+            store_a.archived_ids("workspace-a").await?,
+            vec!["conversation-1"]
+        );
+        assert_eq!(
+            store_b.archived_ids("workspace-b").await?,
+            vec!["conversation-1"]
+        );
+        let database_id = store_a.database().database_id().to_string();
+        drop(store_a);
+        let reopened = reopen(&a, "workspace-a")?;
+        assert_eq!(reopened.database().database_id(), database_id);
+        assert_eq!(
+            reopened.archived_ids("workspace-a").await?,
+            vec!["conversation-1"]
+        );
+        reopened.remove("workspace-a", "conversation-1").await?;
+        assert!(reopened.archived_ids("workspace-a").await?.is_empty());
+        assert_eq!(
+            store_b.archived_ids("workspace-b").await?,
+            vec!["conversation-1"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn internal_turn_intent_recovers_exact_rows_and_survives_child_removal()
+    -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = root.path().join("visibility.sqlite");
+        let instruction = "[eko_agent_message] private delivery";
+        let (store, rows) = scope_fixture(
+            &path,
+            "workspace",
+            vec![
+                (
+                    "primary",
+                    vec![
+                        row("primary", "user", instruction, "2026-01-01T00:00:00Z")?,
+                        row(
+                            "primary",
+                            "assistant",
+                            "internal reply",
+                            "2026-01-01T00:00:01Z",
+                        )?,
+                        row("primary", "user", instruction, "2026-01-01T00:02:00Z")?,
+                    ],
+                ),
+                (
+                    "side",
+                    vec![row("side", "user", "side", "2026-01-01T00:00:00Z")?],
+                ),
+            ],
+        )
+        .await?;
+        store
+            .prepare_internal_turn("workspace", "primary", 1, "delivery-1", 0, instruction)
+            .await?;
+        drop(store);
+        let reopened = reopen(&path, "workspace")?;
+        let intent = reopened
+            .pending_internal_turns("workspace", "primary")
+            .await?
+            .remove("delivery-1")
+            .ok_or_else(|| "durable intent missing".to_string())?;
+        let cutoff = DateTime::parse_from_rfc3339("2026-01-01T00:01:00Z")
+            .map_err(|e| e.to_string())?
+            .with_timezone(&Utc);
+        let primary = rows
+            .get("primary")
+            .ok_or_else(|| "primary rows missing".to_string())?;
+        let ids = committed_internal_turn_ids(primary, &intent, instruction, cutoff)?
+            .ok_or_else(|| "committed rows missing".to_string())?;
+        assert_eq!(ids, BTreeSet::from([1, 2]));
+        reopened
+            .settle_internal_turn("workspace", "primary", "delivery-1", ids.clone())
+            .await?;
+        reopened
+            .settle_internal_turn("workspace", "primary", "delivery-1", ids)
+            .await?;
+        assert!(
+            reopened
+                .settle_internal_turn("workspace", "primary", "delivery-1", BTreeSet::from([1]))
+                .await
+                .is_err()
+        );
+        reopened
+            .prepare_internal_turn("workspace", "side", 1, "delivery-2", 0, instruction)
+            .await?;
+        reopened
+            .settle_internal_turn("workspace", "side", "delivery-2", BTreeSet::from([4]))
+            .await?;
+        reopened.remove("workspace", "side").await?;
+        drop(reopened);
+        let restarted = reopen(&path, "workspace")?;
+        assert_eq!(
+            restarted
+                .internal_message_ids("workspace", "primary")
+                .await?,
             BTreeSet::from([1, 2])
         );
         assert!(
             restarted
-                .internal_message_ids("workspace", "side")?
+                .internal_message_ids("workspace", "side")
+                .await?
                 .is_empty()
         );
-        restarted.ensure_internal_epoch("workspace", "primary", Some(2))?;
+        advance_epoch(&restarted, "primary").await?;
+        restarted
+            .ensure_internal_epoch("workspace", "primary", Some(2))
+            .await?;
         assert!(
             restarted
-                .internal_message_ids("workspace", "primary")?
+                .internal_message_ids("workspace", "primary")
+                .await?
                 .is_empty()
         );
         Ok(())
@@ -788,95 +581,174 @@ mod tests {
 
     #[test]
     fn corrupt_visibility_file_fails_closed() -> Result<(), String> {
-        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let path = root.path().join("visibility.json");
-        std::fs::write(&path, b"not json").map_err(|error| error.to_string())?;
-        assert!(ConversationArchiveStore::open(path).is_err());
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = root.path().join("visibility.sqlite");
+        std::fs::write(&path, b"not json").map_err(|e| e.to_string())?;
+        assert!(ConversationArchiveStore::open(&path).is_err());
+        assert_eq!(std::fs::read(path).map_err(|e| e.to_string())?, b"not json");
         Ok(())
     }
 
-    #[test]
-    fn settlement_write_failure_reopens_with_pending_intent() -> Result<(), String> {
-        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let path = root.path().join("visibility.json");
-        let store = ConversationArchiveStore::open(&path)?;
-        store.prepare_internal_turn("workspace", "primary", 1, "delivery-1", 0, "instruction")?;
+    #[tokio::test]
+    async fn settlement_write_failure_reopens_with_pending_intent() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = root.path().join("visibility.sqlite");
+        let (store, _) = scope_fixture(
+            &path,
+            "workspace",
+            vec![(
+                "primary",
+                vec![
+                    row("primary", "user", "one", "2026-01-01T00:00:00Z")?,
+                    row("primary", "assistant", "two", "2026-01-01T00:00:01Z")?,
+                ],
+            )],
+        )
+        .await?;
+        store
+            .prepare_internal_turn("workspace", "primary", 1, "delivery-1", 0, "instruction")
+            .await?;
         store.fail_next_persist_for_test();
         assert!(
             store
-                .settle_internal_turn("workspace", "primary", "delivery-1", BTreeSet::from([1, 2]),)
+                .settle_internal_turn("workspace", "primary", "delivery-1", BTreeSet::from([1, 2]))
+                .await
                 .is_err()
         );
         assert!(
             store
-                .internal_message_ids("workspace", "primary")?
+                .internal_message_ids("workspace", "primary")
+                .await?
                 .is_empty()
         );
         drop(store);
-        let reopened = ConversationArchiveStore::open(&path)?;
+        let reopened = reopen(&path, "workspace")?;
         assert!(
             reopened
-                .pending_internal_turns("workspace", "primary")?
+                .pending_internal_turns("workspace", "primary")
+                .await?
                 .contains_key("delivery-1")
         );
-        reopened.settle_internal_turn(
-            "workspace",
-            "primary",
-            "delivery-1",
-            BTreeSet::from([1, 2]),
-        )?;
+        reopened
+            .settle_internal_turn("workspace", "primary", "delivery-1", BTreeSet::from([1, 2]))
+            .await?;
         assert_eq!(
-            reopened.internal_message_ids("workspace", "primary")?,
+            reopened
+                .internal_message_ids("workspace", "primary")
+                .await?,
             BTreeSet::from([1, 2])
         );
         Ok(())
     }
 
-    #[test]
-    fn handoff_transfer_recovers_new_ids_only_after_exact_import_epoch() -> Result<(), String> {
-        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let path = root.path().join("visibility.json");
-        let source = StoredMessage {
-            id: Some(3),
-            conversation_id: "source".to_string(),
-            role: "user".to_string(),
-            content: Some("internal turn".to_string()),
-            attachments_json: None,
-            tool_calls_json: None,
-            tool_result_json: None,
-            created_at: "2026-01-01T00:00:00Z".to_string(),
-        };
-        let expected_digest = echo_agent::memory::transcript_projection_message_digest(&source)
-            .map_err(|error| error.to_string())?;
-        let store = ConversationArchiveStore::open(&path)?;
-        store.prepare_visibility_transfer(
+    #[tokio::test]
+    async fn handoff_transfer_recovers_new_ids_only_after_exact_import_epoch() -> Result<(), String>
+    {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = root.path().join("visibility.sqlite");
+        let noise = (0..9)
+            .map(|_| row("noise", "user", "other", "2026-01-01T00:00:00Z"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (store, _) = scope_fixture(
+            &path,
             "target-workspace",
-            "conversation",
-            VisibilityTransfer {
-                expected_epoch: 2,
-                hidden_rows: vec![(0, expected_digest)],
-            },
-        )?;
+            vec![("noise", noise), ("conversation", vec![])],
+        )
+        .await?;
+        let source = row("source", "user", "internal turn", "2026-01-01T00:00:00Z")?;
+        let digest = echo_agent::memory::transcript_projection_message_digest(&source)
+            .map_err(|e| e.to_string())?;
+        store
+            .prepare_visibility_transfer(
+                "target-workspace",
+                "conversation",
+                VisibilityTransfer {
+                    expected_epoch: 2,
+                    hidden_rows: vec![(0, digest)],
+                },
+            )
+            .await?;
         drop(store);
-        let reopened = ConversationArchiveStore::open(&path)?;
+        let reopened = reopen(&path, "target-workspace")?;
         assert!(
             reopened
                 .ensure_internal_epoch("target-workspace", "conversation", Some(1))
+                .await
                 .is_err()
         );
-        reopened.ensure_internal_epoch("target-workspace", "conversation", Some(2))?;
-        let mut target = source;
-        target.id = Some(10);
-        target.conversation_id = "conversation".to_string();
-        reopened.settle_visibility_transfer("target-workspace", "conversation", 2, &[target])?;
+        advance_epoch(&reopened, "conversation").await?;
+        let canonical = SqliteConversationStore::from_database(reopened.database().clone())
+            .map_err(|e| e.to_string())?;
+        let target = row(
+            "conversation",
+            "user",
+            "internal turn",
+            "2026-01-01T00:00:00Z",
+        )?;
+        canonical
+            .apply_transcript_projection(
+                TranscriptProjectionBatch::prepare(
+                    "conversation",
+                    2,
+                    "target-import",
+                    0,
+                    vec![target],
+                )
+                .map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let rows = canonical
+            .get_messages("conversation")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(rows[0].id, Some(10));
+        reopened
+            .ensure_internal_epoch("target-workspace", "conversation", Some(2))
+            .await?;
+        reopened
+            .settle_visibility_transfer("target-workspace", "conversation", 2, &rows)
+            .await?;
         assert_eq!(
-            reopened.internal_message_ids("target-workspace", "conversation")?,
+            reopened
+                .internal_message_ids("target-workspace", "conversation")
+                .await?,
             BTreeSet::from([10])
         );
         assert!(
             reopened
-                .pending_visibility_transfer("target-workspace", "conversation")?
+                .pending_visibility_transfer("target-workspace", "conversation")
+                .await?
                 .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn visibility_content_corruption_is_rejected() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (store, _) = scope_fixture(
+            &root.path().join("visibility.sqlite"),
+            "workspace",
+            vec![("conversation", vec![])],
+        )
+        .await?;
+        store
+            .prepare_visibility_transfer(
+                "workspace",
+                "conversation",
+                VisibilityTransfer {
+                    expected_epoch: 1,
+                    hidden_rows: vec![],
+                },
+            )
+            .await?;
+        store.database().transaction(None,|connection| {connection.execute("UPDATE echo_agent_content_blob SET payload=CAST(REPLACE(CAST(payload AS TEXT),'1','2') AS BLOB) WHERE content_id=(SELECT transfer_content_id FROM echo_agent_conversation_visibility WHERE conversation_id='conversation')",[]).map_err(|e|echo_agent::error::ReactError::Other(e.to_string()))?;Ok(())}).await.map_err(|e|e.to_string())?;
+        assert!(
+            store
+                .pending_visibility_transfer("workspace", "conversation")
+                .await
+                .is_err()
         );
         Ok(())
     }

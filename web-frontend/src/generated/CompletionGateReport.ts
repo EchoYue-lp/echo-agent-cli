@@ -5,7 +5,6 @@ import type { RunCompletionBlocker } from './RunCompletionBlocker';
 export type CompletionGateReport = {
   run_id: string;
   goal_revision: number;
-  plan_revision: number;
   ready: boolean;
   requirements: Array<RequirementAssessment>;
   blockers: Array<RunCompletionBlocker>;

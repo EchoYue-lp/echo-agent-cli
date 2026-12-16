@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import {
   ArrowRight,
   Check,
@@ -12,13 +12,21 @@ import {
   X,
 } from 'lucide-react';
 import { Modal } from '../common/Modal';
-import type { PendingHitlRequest } from '../../stores/chatStore';
+import type { CurrentGuiHitlProjection, PendingHitlRequest } from '../../stores/chatStore';
+import { sameHitlIdentity, type HitlRequestIdentity } from '../../types/api';
 import './HitlDialog.css';
 
 type Reply = void | boolean;
 
 interface HitlDialogProps {
   requests: readonly PendingHitlRequest[];
+  current?: CurrentGuiHitlProjection | null;
+  onLoadRequest?: (identity: HitlRequestIdentity) => Promise<boolean>;
+  onRefreshRequests?: () => Promise<void>;
+  onMoreRequests?: () => Promise<void>;
+  /** 活动行请求查看的原请求；只移动弹窗显示项，不改变队列顺序。 */
+  focus?: HitlRequestIdentity | null;
+  focusVersion?: number;
   conversationLabel?: string;
   onApproval: (
     request: PendingHitlRequest,
@@ -42,21 +50,98 @@ const requestLabels = {
 
 /** Presentation only: the original queue and reply callbacks retain request ownership. */
 export function HitlDialog(props: HitlDialogProps) {
-  const request = props.requests.at(0);
-  if (!request) return null;
-
-  return <HitlRequestDialog key={JSON.stringify(request.identity)} {...props} request={request} />;
+  const focused = props.focus
+    ? props.requests.find((item) => sameHitlIdentity(item.identity, props.focus!))
+    : undefined;
+  const request = focused ?? props.requests.at(0);
+  const current = props.current;
+  const unloaded = current?.items.find(
+    (item) =>
+      item.status === 'pending' &&
+      item.gui_eligible &&
+      !props.requests.some(
+        (body) =>
+          sameHitlIdentity(body.identity, item.identity) && body.currentRevision === item.revision
+      )
+  );
+  const readOnly = current?.items.find(
+    (item) => item.status === 'unknown' || (item.status === 'pending' && !item.gui_eligible)
+  );
+  const hasRequest = Boolean(request || unloaded || readOnly);
+  return (
+    <>
+      {request && (
+        <HitlRequestDialog key={JSON.stringify(request.identity)} {...props} request={request} />
+      )}
+      {hasRequest && current?.reading && <p role="status">正在确认待处理请求…</p>}
+      {current?.error && (
+        <p role="alert">
+          当前请求暂未确认，回复已暂停。{current.error}
+          <button type="button" onClick={() => void props.onRefreshRequests?.()}>
+            重新确认请求
+          </button>
+        </p>
+      )}
+      {unloaded && !current?.reading && !current?.error && (
+        <div className="hitl-pending">
+          <span>有待回复的{requestLabels[unloaded.identity.kind]}，请先载入原请求。</span>
+          <button
+            type="button"
+            disabled={!!current?.loadingIdentity}
+            onClick={() => void props.onLoadRequest?.(unloaded.identity)}
+          >
+            {current?.loadingIdentity ? '正在载入原请求…' : '载入原请求'}
+          </button>
+        </div>
+      )}
+      {current?.detailError && (
+        <p role="alert">
+          原请求尚未载入，暂不能回复。{current.detailError.message}
+          <button
+            type="button"
+            disabled={current.reading}
+            onClick={() => void props.onRefreshRequests?.()}
+          >
+            重新确认请求
+          </button>
+        </p>
+      )}
+      {readOnly && !current?.reading && (
+        <p role="status">
+          {readOnly.status === 'unknown'
+            ? '原请求状态待确认，当前不能回复。'
+            : '请求仍在等待，当前界面没有可用的回复入口。'}
+        </p>
+      )}
+      {hasRequest && current?.hasMore && (
+        <button
+          type="button"
+          disabled={current.reading}
+          onClick={() => void props.onMoreRequests?.()}
+        >
+          更多请求
+        </button>
+      )}
+    </>
+  );
 }
 
 function HitlRequestDialog({
   request,
   requests,
   conversationLabel,
+  current,
+  focusVersion = 0,
   onApproval,
   onInput,
   onSelection,
 }: HitlDialogProps & { request: PendingHitlRequest }) {
-  const [open, setOpen] = useState(true);
+  // 关闭只记住当前打开意图；再次定位同一请求即可重开，并保留原表单草稿。
+  const formId = useId();
+  const answerId = `${formId}-answer`;
+  const selectionName = `${formId}-selection`;
+  const [closedAt, setClosedAt] = useState<number | null>(null);
+  const open = closedAt !== focusVersion;
   const [answer, setAnswer] = useState('');
   const [selection, setSelection] = useState('');
   const [feedbackMode, setFeedbackMode] = useState<'reject' | 'modify' | null>(null);
@@ -69,6 +154,19 @@ function HitlRequestDialog({
   const closeRef = useRef<HTMLButtonElement>(null);
   const isComposing = useRef(false);
   const label = requestLabels[request.kind];
+  const eligible =
+    current === undefined ||
+    (!!current &&
+      !current.reading &&
+      !current.error &&
+      current.items.some(
+        (item) =>
+          item.status === 'pending' &&
+          item.gui_eligible &&
+          item.revision === request.currentRevision &&
+          sameHitlIdentity(item.identity, request.identity)
+      ));
+  const disabled = busy || submitted || !eligible;
   const Icon =
     request.kind === 'approval'
       ? ShieldCheck
@@ -77,7 +175,7 @@ function HitlRequestDialog({
         : ListChecks;
 
   const submit = async (send: () => Promise<Reply>) => {
-    if (submitting.current || submitted) return;
+    if (submitting.current || submitted || !eligible) return;
     submitting.current = true;
     setBusy(true);
     setError(null);
@@ -109,12 +207,12 @@ function HitlRequestDialog({
 
   return (
     <>
-      <button type="button" className="hitl-pending" onClick={() => setOpen(true)}>
+      <button type="button" className="hitl-pending" onClick={() => setClosedAt(null)}>
         <span className="hitl-pending-icon">
           <Icon size={17} />
         </span>
         <span className="hitl-pending-copy">
-          <strong>{submitted ? '回复已提交，等待确认' : 'Eclip 正在等你回复'}</strong>
+          <strong>{submitted ? '回复已提交，等待确认' : 'Echo 正在等你回复'}</strong>
           <span>{request.prompt || label}</span>
         </span>
         <span className="hitl-count">{requests.length} 项待处理</span>
@@ -124,7 +222,7 @@ function HitlRequestDialog({
       {open && (
         <Modal
           ariaLabel={label}
-          onClose={() => setOpen(false)}
+          onClose={() => setClosedAt(focusVersion)}
           className="hitl-dialog"
           overlayClassName="hitl-overlay"
           initialFocusRef={request.kind === 'input' ? answerRef : closeRef}
@@ -134,7 +232,7 @@ function HitlRequestDialog({
               <Icon size={23} aria-hidden="true" />
             </div>
             <div className="hitl-heading-copy">
-              <p className="hitl-eyebrow">Eclip · 需要你的参与</p>
+              <p className="hitl-eyebrow">Echo · 需要你的参与</p>
               <h2>{label}</h2>
             </div>
             <button
@@ -142,7 +240,7 @@ function HitlRequestDialog({
               type="button"
               className="hitl-icon-button"
               aria-label="稍后处理"
-              onClick={() => setOpen(false)}
+              onClick={() => setClosedAt(focusVersion)}
             >
               <X size={19} />
             </button>
@@ -167,7 +265,7 @@ function HitlRequestDialog({
               <p className="hitl-question">
                 {request.prompt ||
                   (request.kind === 'approval'
-                    ? '请确认是否允许 Eclip 执行以下操作。'
+                    ? '请确认是否允许 Echo 执行以下操作。'
                     : '继续之前，还需要你补充一些信息。')}
               </p>
 
@@ -177,18 +275,18 @@ function HitlRequestDialog({
                     <span>操作内容</span>
                     <code>{request.toolName}</code>
                   </div>
-                  <pre>{JSON.stringify(request.args, null, 2)}</pre>
+                  <pre>{request.canonicalArgsJson ?? JSON.stringify(request.args, null, 2)}</pre>
                 </div>
               )}
 
               {request.kind === 'selection' && request.options.length > 0 && (
-                <fieldset className="hitl-options" disabled={busy || submitted}>
+                <fieldset className="hitl-options" disabled={disabled}>
                   <legend className="hitl-field-label">选择一个选项</legend>
                   {request.options.map((option, index) => (
                     <label className="hitl-option" key={`${index}:${option}`}>
                       <input
                         type="radio"
-                        name="hitl-selection"
+                        name={selectionName}
                         value={option}
                         checked={selection === option}
                         onChange={() => setSelection(option)}
@@ -205,7 +303,7 @@ function HitlRequestDialog({
 
               {(request.kind !== 'approval' || feedbackMode) && (
                 <div className="hitl-answer">
-                  <label htmlFor="hitl-answer" className="hitl-field-label">
+                  <label htmlFor={answerId} className="hitl-field-label">
                     {request.kind === 'input'
                       ? '你的回答'
                       : request.kind === 'selection'
@@ -215,7 +313,7 @@ function HitlRequestDialog({
                           : '希望如何调整？'}
                   </label>
                   <textarea
-                    id="hitl-answer"
+                    id={answerId}
                     ref={answerRef}
                     value={answer}
                     onChange={(event) => setAnswer(event.target.value)}
@@ -238,11 +336,11 @@ function HitlRequestDialog({
                     }}
                     placeholder={
                       request.kind === 'selection'
-                        ? '给 Eclip 一点额外说明…'
+                        ? '给 Echo 一点额外说明…'
                         : '在这里输入，中文和多行内容均可…'
                     }
                     rows={request.kind === 'input' ? 4 : 3}
-                    disabled={busy || submitted}
+                    disabled={disabled}
                   />
                   <span className="hitl-input-hint">换行使用 Enter，提交使用 ⌘ / Ctrl + Enter</span>
                 </div>
@@ -263,7 +361,9 @@ function HitlRequestDialog({
                   )}
                 </dl>
                 {request.kind === 'selection' && request.context !== undefined && (
-                  <pre>{JSON.stringify(request.context, null, 2)}</pre>
+                  <pre>
+                    {request.canonicalContextJson ?? JSON.stringify(request.context, null, 2)}
+                  </pre>
                 )}
               </details>
 
@@ -320,7 +420,7 @@ function HitlRequestDialog({
                     <button
                       type="button"
                       className="hitl-button hitl-button-quiet"
-                      disabled={busy || submitted}
+                      disabled={disabled}
                       onClick={() => {
                         setFeedbackMode('reject');
                         setTimeout(() => answerRef.current?.focus(), 0);
@@ -331,7 +431,7 @@ function HitlRequestDialog({
                     <button
                       type="button"
                       className="hitl-button hitl-button-secondary"
-                      disabled={busy || submitted}
+                      disabled={disabled}
                       onClick={() => {
                         setFeedbackMode('modify');
                         setTimeout(() => answerRef.current?.focus(), 0);
@@ -343,7 +443,7 @@ function HitlRequestDialog({
                     <button
                       type="button"
                       className="hitl-button hitl-button-primary"
-                      disabled={busy || submitted}
+                      disabled={disabled}
                       onClick={() => void submit(() => onApproval(request, true))}
                     >
                       <Check size={15} />
@@ -352,7 +452,7 @@ function HitlRequestDialog({
                     <button
                       type="button"
                       className="hitl-session-allow"
-                      disabled={busy || submitted}
+                      disabled={disabled}
                       onClick={() =>
                         void submit(() => onApproval(request, true, undefined, 'session_tool'))
                       }
@@ -365,8 +465,10 @@ function HitlRequestDialog({
                     <button
                       type="button"
                       className="hitl-button hitl-button-secondary"
-                      disabled={busy || submitted}
-                      onClick={() => (feedbackMode ? setFeedbackMode(null) : setOpen(false))}
+                      disabled={disabled}
+                      onClick={() =>
+                        feedbackMode ? setFeedbackMode(null) : setClosedAt(focusVersion)
+                      }
                     >
                       {feedbackMode ? '返回' : '稍后处理'}
                     </button>
@@ -374,8 +476,7 @@ function HitlRequestDialog({
                       type="submit"
                       className="hitl-button hitl-button-primary"
                       disabled={
-                        busy ||
-                        submitted ||
+                        disabled ||
                         (request.kind === 'input' && !answer.trim()) ||
                         (feedbackMode === 'modify' && !answer.trim()) ||
                         (request.kind === 'selection' && request.options.length > 0 && !selection)

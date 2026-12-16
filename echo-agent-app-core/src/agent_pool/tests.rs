@@ -51,19 +51,8 @@ mod tests {
                 lease
                     .agent()
                     .write(|agent| {
-                        let original_owned_critic =
-                            agent.critic_owner() == Some(crate::infra::EKO_MODEL_CRITIC_OWNER);
+                        assert!(agent.critic_owner().is_none());
                         agent.set_llm_client(case.client.clone());
-                        // 缓存实例保有上一轮 Critic：沿既有 owned API 同步它的 Mock transport，真实 verifier/阈值不变。
-                        if original_owned_critic {
-                            agent.set_owned_critic(
-                                crate::infra::EKO_MODEL_CRITIC_OWNER,
-                                Arc::new(
-                                    echo_agent::agent::critic::LlmCritic::new(case.client.clone())
-                                        .with_pass_threshold(7.0),
-                                ),
-                            );
-                        }
                     })
                     .await;
                 let target: Arc<dyn echo_agent::agent::Agent> =
@@ -560,32 +549,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_execute_resolves_the_current_conversation_agent() -> TestResult {
+    async fn ordinary_invocation_control_uses_only_its_existing_conversation_executor() -> TestResult
+    {
         let pool = Arc::new(create_test_pool(5, false).await?);
         let pooled = pool
             .acquire("conv-1")
             .await
             .map_err(|error| error.to_string())?;
-        let fallback = create_test_agent_handle()?;
-        let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
+        let other = pool
+            .acquire("conv-2")
+            .await
+            .map_err(|error| error.to_string())?;
+        let actual = pooled
+            .agent()
+            .read(|agent| Arc::clone(agent.subagent_executor()))
+            .await;
+        let other_executor = other
+            .agent()
+            .read(|agent| Arc::clone(agent.subagent_executor()))
+            .await;
+        let primary = pool
+            .primary_agent()
+            .await
+            .map_err(|error| error.to_string())?;
+        let primary_executor = primary
+            .read(|agent| Arc::clone(agent.subagent_executor()))
+            .await;
+        // 使用IPC普通调用控制的原能力入口；它既不发起模型，也不创建替代Agent。
+        let resolved = pool
+            .existing_invocation_executor("conv-1")
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                "the original conversation invocation executor is missing".to_string()
+            })?;
+        assert!(Arc::ptr_eq(&resolved, &actual));
+        assert!(!Arc::ptr_eq(&resolved, &other_executor));
+        assert!(!Arc::ptr_eq(&resolved, &primary_executor));
+        let before_size = pool.pool_size().await;
+        let before_active = pool.active_execution_count();
+        assert!(
+            pool.existing_invocation_executor("missing")
+                .await
+                .map_err(|error| error.to_string())?
+                .is_none(),
+            "an absent source must not resolve to a primary or other conversation fallback"
         );
-        let tool = crate::tasks::task_runtime::ExecuteTaskTool::new(store, fallback.clone())
-            .with_agent_pool(Arc::downgrade(&pool));
-
-        let resolved = tool
-            .execution_agent_for_test(Some("conv-1".to_string()))
-            .await
-            .map_err(|error| error.to_string())?;
-        let pooled_agent = pooled.agent();
-        assert!(Arc::ptr_eq(resolved.inner(), pooled_agent.inner()));
-
-        let unresolved = tool
-            .execution_agent_for_test(Some("missing".to_string()))
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(Arc::ptr_eq(unresolved.inner(), fallback.inner()));
+        assert_eq!(
+            pool.pool_size().await,
+            before_size,
+            "inspection must not create a replacement Agent"
+        );
+        assert_eq!(
+            pool.active_execution_count(),
+            before_active,
+            "inspection must not acquire another model execution receipt"
+        );
         Ok(())
     }
 
@@ -788,6 +807,26 @@ mod tests {
         Ok(AgentPool::new_for_test(handle, Some(review_integration), Some(store), 3, false).await)
     }
 
+    fn bind_workspace_seed_services(
+        pool: AgentPool,
+        events: Arc<crate::chat_event_log::ChatEventLog>,
+    ) -> TestResult<(
+        AgentPool,
+        Arc<crate::tasks::task_runtime::command_cells::CommandCellRuntimeService>,
+        crate::product_data_io::ProductDataIoService,
+    )> {
+        let io = crate::product_data_io::ProductDataIoService::new();
+        let cells = crate::tasks::task_runtime::command_cells::CommandCellRuntimeService::new(
+            Arc::new(echo_agent::sandbox::SandboxManager::local_sandbox()),
+            events,
+            io.clone(),
+        )?;
+        let pool = pool
+            .with_workspace_fork_services_for_test(cells.clone(), io.clone())
+            .map_err(|error| error.to_string())?;
+        Ok((pool, cells, io))
+    }
+
     async fn expect_subagent_bus_probe(
         receiver: &mut tokio::sync::broadcast::Receiver<Arc<echo_agent::subagent::SubagentEvent>>,
         expected: &str,
@@ -841,7 +880,17 @@ mod tests {
     #[tokio::test]
     async fn workspace_primary_and_conversation_agent_share_seed_subagent_event_bus() -> TestResult
     {
-        let seed = Arc::new(create_test_pool(3, false).await?);
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let events = Arc::new(
+            crate::chat_event_log::ChatEventLog::open(
+                temp.path().join("seed-chat-events"),
+                Default::default(),
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let (seed, seed_cells, seed_io) =
+            bind_workspace_seed_services(create_test_pool(3, false).await?, events)?;
+        let seed = Arc::new(seed);
         let seed_primary = seed
             .primary_agent()
             .await
@@ -849,7 +898,6 @@ mod tests {
         let mut receiver = seed_primary
             .read(|agent| agent.subagent_registry().event_bus().subscribe())
             .await;
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = temp.path().join("shared-subagent-bus-workspace");
         std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
         let now = chrono::Utc::now();
@@ -899,19 +947,30 @@ mod tests {
         });
         expect_subagent_bus_probe(&mut receiver, "workspace-conversation").await?;
         drop(conversation);
+        seed_cells.shutdown().await?;
+        seed_io.join_shutdown().await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn linked_project_agents_and_skills_reach_workspace_agents() -> TestResult {
-        let seed = Arc::new(create_test_pool(3, false).await?);
-        seed.update_mcp_config_snapshot(Default::default()).await;
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let events = Arc::new(
+            crate::chat_event_log::ChatEventLog::open(
+                temp.path().join("seed-chat-events"),
+                Default::default(),
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let (seed, seed_cells, seed_io) =
+            bind_workspace_seed_services(create_test_pool(3, false).await?, events)?;
+        let seed = Arc::new(seed);
+        seed.update_mcp_config_snapshot(Default::default()).await;
         let workspace_root = temp.path().join("workspace-data");
         let project_root = temp.path().join("linked-project");
-        let skill_dir = project_root.join(".eko/skills/project-review");
+        let skill_dir = project_root.join(".echo/skills/project-review");
         let old_project_root = temp.path().join("old-project");
-        let old_skill_dir = old_project_root.join(".eko/skills/project-review");
+        let old_skill_dir = old_project_root.join(".echo/skills/project-review");
         std::fs::create_dir_all(&workspace_root).map_err(|error| error.to_string())?;
         std::fs::create_dir_all(&old_skill_dir).map_err(|error| error.to_string())?;
         {
@@ -1067,6 +1126,8 @@ mod tests {
                 .join("\n");
             assert!(messages.contains("LINKED_PROJECT_AGENT_RULE"));
         }
+        seed_cells.shutdown().await?;
+        seed_io.join_shutdown().await?;
         Ok(())
     }
 
@@ -1610,6 +1671,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_retires_dispatch_entries_only_after_original_execution_drains() -> TestResult
+    {
+        let pool = Arc::new(create_test_pool(3, false).await?);
+        let execution = pool
+            .acquire("shutdown-registry-owner")
+            .await
+            .map_err(|error| error.to_string())?;
+        let registry = execution
+            .agent()
+            .read(|agent| agent.subagent_registry().clone())
+            .await;
+        assert!(
+            !registry.list_available().await.is_empty(),
+            "the accepted execution must retain its original dispatch catalog"
+        );
+        let stopping = pool.clone();
+        let mut shutdown = tokio::spawn(async move { stopping.shutdown().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut shutdown)
+                .await
+                .is_err(),
+            "shutdown must wait for the original accepted execution"
+        );
+        assert!(
+            !registry.list_available().await.is_empty(),
+            "active dispatch entries cannot be withdrawn before the drain"
+        );
+        drop(execution);
+        shutdown.await.map_err(|error| error.to_string())??;
+        assert!(
+            registry.list_available().await.is_empty(),
+            "a drained generation must release cached dispatch agents and factories"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn global_pool_default_inherited_and_real_fork_keep_selected_store_owner() -> TestResult {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         {
@@ -1658,7 +1756,7 @@ mod tests {
             as Arc<dyn echo_agent::memory::Store>;
         let integration = Arc::new(crate::evolution::ReviewIntegration::new_scoped(
             echo_agent::evolution::ReviewConfig::default(),
-            temp.path().join(".eko"),
+            temp.path().join(".echo"),
             selected.clone(),
             "global".to_string(),
             "global".to_string(),
@@ -1692,9 +1790,23 @@ mod tests {
     #[tokio::test]
     async fn workspace_pool_default_inherited_and_real_forks_keep_scope_store_owner() -> TestResult
     {
-        let seed = Arc::new(create_test_pool(3, false).await?);
-        seed.update_mcp_config_snapshot(Default::default()).await;
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let global_database =
+            crate::state::sqlite::open_global_database_in(temp.path().join("global"))
+                .map_err(|error| error.to_string())?;
+        let global_trace: Arc<dyn echo_agent::trace::RunStore> = Arc::new(
+            echo_agent::trace::SqliteRunStore::for_database(global_database.clone())
+                .map_err(|error| error.to_string())?,
+        );
+        let mut seed = create_test_pool(3, false).await?;
+        seed.shared.run_store = Some(global_trace.clone());
+        let events = Arc::new(
+            crate::chat_event_log::ChatEventLog::from_database(global_database)
+                .map_err(|error| error.to_string())?,
+        );
+        let (seed, seed_cells, seed_io) = bind_workspace_seed_services(seed, events)?;
+        let seed = Arc::new(seed);
+        seed.update_mcp_config_snapshot(Default::default()).await;
         let registry = crate::workspace::runtime::WorkspaceRuntimeRegistry::new();
         let mut runtimes = Vec::new();
         for name in ["memory-owner-workspace-a", "memory-owner-workspace-b"] {
@@ -1786,6 +1898,68 @@ mod tests {
                 .layer_manager()
                 .map_err(|error| error.to_string())?
         ));
+        let mut traces = Vec::new();
+        for (runtime, run_id) in [(first, "workspace-a-trace"), (second, "workspace-b-trace")] {
+            let trace = runtime
+                .primary_agent()
+                .read(|agent| agent.run_store().cloned())
+                .await
+                .ok_or_else(|| "workspace primary Trace store missing".to_string())?;
+            let run = echo_agent::trace::Run {
+                run_id: run_id.into(),
+                parent_run_id: None,
+                agent_name: "workspace-owner-probe".into(),
+                model: "no-provider".into(),
+                provider: None,
+                turn_id: None,
+                execution_id: None,
+                session_id: "workspace-owner-probe".into(),
+                status: echo_agent::trace::RunStatus::Running,
+                input: "scope probe".into(),
+                events: Vec::new(),
+                final_output: None,
+                error: None,
+                token_usage: Default::default(),
+                timings: Default::default(),
+                started_at: chrono::Utc::now(),
+                finished_at: None,
+            };
+            trace.save(run).await.map_err(|error| error.to_string())?;
+            assert!(
+                global_trace
+                    .load(run_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_none(),
+                "workspace Trace was routed into the global seed store"
+            );
+            traces.push(trace);
+        }
+        for (index, trace) in traces.iter().enumerate() {
+            assert!(
+                trace
+                    .load(if index == 0 {
+                        "workspace-a-trace"
+                    } else {
+                        "workspace-b-trace"
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+            );
+            assert!(
+                trace
+                    .load(if index == 0 {
+                        "workspace-b-trace"
+                    } else {
+                        "workspace-a-trace"
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_none(),
+                "workspace Trace crossed a business database boundary"
+            );
+        }
         for (runtime, selected, other, conversation) in [
             (
                 first,
@@ -1811,6 +1985,8 @@ mod tests {
             result?;
         }
         seed.shutdown().await?;
+        seed_cells.shutdown().await?;
+        seed_io.join_shutdown().await?;
         Ok(())
     }
 
@@ -1840,7 +2016,7 @@ mod tests {
             as Arc<dyn echo_agent::memory::Store>;
         let integration_a = Arc::new(crate::evolution::ReviewIntegration::new_scoped(
             echo_agent::evolution::ReviewConfig::default(),
-            temp.path().join("workspace-a/.eko"),
+            temp.path().join("workspace-a/.echo"),
             store_a.clone(),
             "workspace-a".to_string(),
             "generation-a".to_string(),
@@ -1895,7 +2071,7 @@ mod tests {
 
         let integration_b = crate::evolution::ReviewIntegration::new_scoped(
             echo_agent::evolution::ReviewConfig::default(),
-            temp.path().join("workspace-b/.eko"),
+            temp.path().join("workspace-b/.echo"),
             Arc::new(echo_agent::memory::InMemoryStore::new()),
             "workspace-b".to_string(),
             "generation-b".to_string(),
@@ -2392,6 +2568,37 @@ mod tests {
         Ok(())
     }
 
+    fn set_original_sql_readonly(
+        database: &echo_agent::sqlite::SqliteDatabase,
+        readonly: bool,
+    ) -> TestResult {
+        database
+            .read_blocking(None, |connection| {
+                connection
+                    .execute_batch(if readonly {
+                        "PRAGMA query_only=ON"
+                    } else {
+                        "PRAGMA query_only=OFF"
+                    })
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    fn block_sql_after_physical_completion(
+        store: &crate::tasks::task_runtime::TaskRuntimeStore,
+        run_id: &str,
+    ) -> TestResult<crate::tasks::task_runtime::store::PhysicalCompletionFaultForTest> {
+        let database = store
+            .sqlite_database()
+            .ok_or("original SQL owner missing")?;
+        // 原durable物理EOF事件之后，才让同一owner连接的下一真实SQL写失败。
+        // 不回入store、不替换库、不提前让模型或物理owner结束。
+        store.inject_after_physical_completion_for_test(run_id, move || {
+            set_original_sql_readonly(&database, true).map_err(std::io::Error::other)
+        })
+    }
+
     #[tokio::test]
     async fn permanent_terminal_debt_retains_original_receipts_until_durable_retry() -> TestResult {
         use crate::tasks::task_runtime::store::RunDriverExecutionReceipt;
@@ -2421,7 +2628,6 @@ mod tests {
         }
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = temp.path().join("tasks");
-        let blocked_root = temp.path().join("tasks-blocked");
         let store = Arc::new(
             crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory_with_shadow_root(
                 root.clone(),
@@ -2429,15 +2635,17 @@ mod tests {
             .map_err(|error| error.to_string())?,
         );
         let _resource_scope = store.test_resource_scope();
-        let physical_fault = store.block_shadow_after_physical_completion_for_test(
-            "permanent-terminal-debt",
-            blocked_root.clone(),
-        )?;
+        let physical_fault =
+            block_sql_after_physical_completion(&store, "permanent-terminal-debt")?;
+        let original_root = store.active_shadow_root();
+        let database = store
+            .sqlite_database()
+            .ok_or("original SQL owner missing")?;
 
         store
             .create_run(
                 "permanent-terminal-debt",
-                "workspace-a",
+                &store.active_workspace_id(),
                 "conversation",
                 "message",
                 crate::tasks::task_runtime::DomainProfile::General,
@@ -2520,29 +2728,71 @@ mod tests {
         assert!(
             driver_error.contains("injected permanent driver failure")
                 && driver_error.contains("terminal settlement failed")
-                && driver_error.contains("run not found: permanent-terminal-debt"),
-            "actual error: {driver_error}"
+                && driver_error.to_ascii_lowercase().contains("readonly"),
+            "the real terminal SQL write must fail after physical completion: {driver_error}"
         );
-
-        let canonical_journal = blocked_root.join("permanent-terminal-debt/events.jsonl");
-        let journal_before_missing =
-            std::fs::read(&canonical_journal).map_err(|error| error.to_string())?;
-        let original_frame: serde_json::Value = serde_json::from_str(
-            std::str::from_utf8(&journal_before_missing)
-                .map_err(|error| error.to_string())?
-                .lines()
-                .next()
-                .ok_or_else(|| "original journal frame missing".to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-        let journal_identity = original_frame
-            .get("journal_identity")
+        let original = store
+            .get_run_state("permanent-terminal-debt")
+            .map_err(|error| error.to_string())?
+            .ok_or("original SQL current source missing")?;
+        assert_eq!(
+            original.run.status,
+            crate::tasks::task_runtime::TaskRunStatus::Running
+        );
+        assert_eq!(original.event_index.physical_owner_intents.len(), 1);
+        let original_snapshot =
+            serde_json::to_value(&original).map_err(|error| error.to_string())?;
+        let original_events = store
+            .list_events("permanent-terminal-debt", 0)
+            .map_err(|error| error.to_string())?;
+        let original_event_prefix =
+            serde_json::to_value(&original_events).map_err(|error| error.to_string())?;
+        assert_eq!(
+            original_events.last().map(|event| event.seq),
+            Some(physical_event.seq)
+        );
+        let owner_id = physical_event
+            .payload
+            .pointer("/physical_owner_intent/owner_id")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| "original journal identity missing".to_string())?;
-        // The debt already exists. Losing the root entirely must not be
-        // interpreted as evidence that the original owner never started.
-        std::fs::remove_file(&root).map_err(|error| error.to_string())?;
-        assert!(!root.exists());
+            .ok_or("original physical owner id missing")?
+            .to_string();
+        assert_eq!(
+            original
+                .event_index
+                .physical_owner_intents
+                .first()
+                .map(|intent| intent.owner_id.as_str()),
+            Some(owner_id.as_str())
+        );
+        assert!(
+            original
+                .event_index
+                .physical_owner_intents
+                .first()
+                .is_some_and(|intent| intent.physical_terminal_observed)
+        );
+        // 债务已存在后，使同一隔离库的原current引用不可用。引用目标本身
+        // 保合法SHA/FK，但它是Run正文而非authority，必须拒绝且不能丢owner。
+        // 随后只恢复本次保存的原引用，绝不重算/种入成功current行。
+        let raw = echo_agent::sqlite::rusqlite::Connection::open(database.path())
+            .map_err(|error| error.to_string())?;
+        raw.execute_batch("PRAGMA foreign_keys=ON")
+            .map_err(|error| error.to_string())?;
+        let authority_content:String=raw.query_row("SELECT payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='authority' AND record_id='current'",["permanent-terminal-debt"],|row|row.get(0)).map_err(|error|error.to_string())?;
+        let wrong_kind_content: String = raw
+            .query_row(
+                "SELECT payload_content_id FROM echo_agent_task_run WHERE run_id=?1",
+                ["permanent-terminal-debt"],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_ne!(authority_content, wrong_kind_content);
+        assert_eq!(raw.execute("UPDATE echo_agent_task_record SET payload_content_id=?1 WHERE run_id=?2 AND record_kind='authority' AND record_id='current' AND payload_content_id=?3",echo_agent::sqlite::rusqlite::params![wrong_kind_content,"permanent-terminal-debt",authority_content]).map_err(|error|error.to_string())?,1);
+        assert!(
+            store.get_run_state("permanent-terminal-debt").is_err(),
+            "wrong original authority must not be accepted as missing/settled state"
+        );
         let shutdown_error =
             tokio::time::timeout(Duration::from_secs(2), store.shutdown_run_drivers())
                 .await
@@ -2556,12 +2806,7 @@ mod tests {
             .ok_or_else(|| "original terminal debt diagnostic missing".to_string())?;
         assert_eq!(debt.run_id, "permanent-terminal-debt");
         assert!(debt.driver_token.is_some());
-        assert_eq!(
-            debt.root,
-            std::fs::canonicalize(temp.path())
-                .map_err(|error| error.to_string())?
-                .join("tasks")
-        );
+        assert_eq!(debt.root, original_root);
         assert_eq!(
             debt.target,
             crate::tasks::task_runtime::TaskRunStatus::Failed
@@ -2582,107 +2827,19 @@ mod tests {
         assert_eq!(store.active_run_driver_receipt_count()?, 2);
         assert!(!released_after_pool.load(Ordering::SeqCst));
         assert_eq!(memory_releases.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            std::fs::read(&canonical_journal).map_err(|error| error.to_string())?,
-            journal_before_missing
-        );
-        let owner_id = physical_event
-            .payload
-            .get("physical_owner_intent")
-            .and_then(|intent| intent.get("owner_id"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| "original physical owner id missing".to_string())?;
-        if root.exists() {
-            // Cached authority may rematerialize derived projections while the
-            // original journal is unavailable. Preserve those files separately
-            // before restoring the same original directory; never discard or
-            // substitute a canonical journal to make retry succeed.
-            assert!(root.is_dir() && !root.is_symlink());
-            let projected_run = root.join("permanent-terminal-debt");
-            for entry in std::fs::read_dir(&root).map_err(|error| error.to_string())? {
-                let entry = entry.map_err(|error| error.to_string())?;
-                assert_eq!(entry.path(), projected_run);
-                assert!(
-                    entry
-                        .file_type()
-                        .map_err(|error| error.to_string())?
-                        .is_dir()
-                );
-            }
-            for entry in std::fs::read_dir(&projected_run).map_err(|error| error.to_string())? {
-                let entry = entry.map_err(|error| error.to_string())?;
-                let name = entry.file_name();
-                assert!(name == "run-state.json" || name == "checkpoint.json");
-                assert!(
-                    entry
-                        .file_type()
-                        .map_err(|error| error.to_string())?
-                        .is_file()
-                );
-            }
-            assert!(!projected_run.join("events.jsonl").exists());
-            let projection: crate::tasks::task_runtime::RunStateSnapshot = serde_json::from_slice(
-                &std::fs::read(projected_run.join("run-state.json"))
-                    .map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| error.to_string())?;
-            let completed_sequence =
-                u64::try_from(physical_event.seq).map_err(|error| error.to_string())?;
-            assert_eq!(projection.journal_sequence, completed_sequence);
-            assert_eq!(
-                projection.run.status,
-                crate::tasks::task_runtime::TaskRunStatus::Running
-            );
-            assert_eq!(projection.event_index.physical_owner_intents.len(), 1);
-            let projected_owner = projection
-                .event_index
-                .physical_owner_intents
-                .first()
-                .ok_or_else(|| "rebuilt original owner projection missing".to_string())?;
-            assert_eq!(projected_owner.owner_id, owner_id);
-            assert!(projected_owner.physical_terminal_observed);
-            let checkpoint: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(projected_run.join("checkpoint.json"))
-                    .map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| error.to_string())?;
-            assert_eq!(
-                checkpoint
-                    .get("journal_identity")
-                    .and_then(serde_json::Value::as_str),
-                Some(journal_identity)
-            );
-            assert_eq!(
-                checkpoint
-                    .get("sequence")
-                    .and_then(serde_json::Value::as_u64),
-                Some(completed_sequence)
-            );
-
-            std::fs::rename(&root, temp.path().join("tasks-derived-projections"))
-                .map_err(|error| error.to_string())?;
-        }
-        std::fs::rename(temp.path().join("tasks-blocked"), temp.path().join("tasks"))
-            .map_err(|error| error.to_string())?;
-        let restored_journal = temp
-            .path()
-            .join("tasks/permanent-terminal-debt/events.jsonl");
-        assert_eq!(
-            std::fs::read(&restored_journal).map_err(|error| error.to_string())?,
-            journal_before_missing
-        );
+        assert_eq!(raw.execute("UPDATE echo_agent_task_record SET payload_content_id=?1 WHERE run_id=?2 AND record_kind='authority' AND record_id='current' AND payload_content_id=?3",echo_agent::sqlite::rusqlite::params![authority_content,"permanent-terminal-debt",wrong_kind_content]).map_err(|error|error.to_string())?,1);
+        drop(raw);
         let restored = store
             .get_run_state("permanent-terminal-debt")
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| "restored original source missing".to_string())?;
-        assert_eq!(restored.event_index.physical_owner_intents.len(), 1);
-        let original = restored
-            .event_index
-            .physical_owner_intents
-            .first()
-            .ok_or_else(|| "restored original intent missing".to_string())?;
-        assert_eq!(original.owner_id, owner_id);
-        assert!(original.physical_terminal_observed);
+            .ok_or("restored original SQL source missing")?;
+        assert_eq!(
+            serde_json::to_value(&restored).map_err(|error| error.to_string())?,
+            original_snapshot,
+            "restoring the exact original content reference must preserve its head, owner and source"
+        );
+        assert!(!root.join("permanent-terminal-debt/events.jsonl").exists());
+        set_original_sql_readonly(&database, false)?;
         store
             .retry_run_settlement_debts()
             .await
@@ -2690,8 +2847,17 @@ mod tests {
         assert_eq!(store.active_run_driver_receipt_count()?, 0);
         assert!(released_after_pool.load(Ordering::SeqCst));
         assert_eq!(memory_releases.load(Ordering::SeqCst), 1);
-        let after_retry = std::fs::read(&restored_journal).map_err(|error| error.to_string())?;
-        assert!(after_retry.starts_with(&journal_before_missing));
+        let after_retry = store
+            .list_events("permanent-terminal-debt", 0)
+            .map_err(|error| error.to_string())?;
+        let prefix = after_retry
+            .get(..original_events.len())
+            .ok_or("original durable event prefix missing after retry")?;
+        assert_eq!(
+            serde_json::to_value(prefix).map_err(|error| error.to_string())?,
+            original_event_prefix,
+            "releasing SQL terminal debt must retain the exact original event/source prefix"
+        );
         let events = store
             .list_events("permanent-terminal-debt", 0)
             .map_err(|error| error.to_string())?;
@@ -2706,7 +2872,7 @@ mod tests {
                             .get("physical_owner_intent")
                             .and_then(|intent| intent.get("owner_id"))
                             .and_then(serde_json::Value::as_str)
-                            == Some(owner_id)
+                            == Some(owner_id.as_str())
                 })
                 .count(),
             1
@@ -2725,8 +2891,13 @@ mod tests {
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(
-            std::fs::read(&restored_journal).map_err(|error| error.to_string())?,
-            after_retry
+            serde_json::to_value(
+                store
+                    .list_events("permanent-terminal-debt", 0)
+                    .map_err(|error| error.to_string())?
+            )
+            .map_err(|error| error.to_string())?,
+            serde_json::to_value(after_retry).map_err(|error| error.to_string())?
         );
         assert_eq!(memory_releases.load(Ordering::SeqCst), 1);
         let transition = store
@@ -2752,7 +2923,6 @@ mod tests {
     async fn aborted_reporter_and_waiter_do_not_abort_owned_driver_settlement() -> TestResult {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = temp.path().join("tasks");
-        let blocked_root = temp.path().join("tasks-blocked");
         let store = Arc::new(
             crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory_with_shadow_root(
                 root.clone(),
@@ -2760,14 +2930,16 @@ mod tests {
             .map_err(|error| error.to_string())?,
         );
         let _resource_scope = store.test_resource_scope();
-        let physical_fault = store.block_shadow_after_physical_completion_for_test(
-            "aborted-shutdown-waiter",
-            blocked_root.clone(),
-        )?;
+        let physical_fault =
+            block_sql_after_physical_completion(&store, "aborted-shutdown-waiter")?;
+        let original_root = store.active_shadow_root();
+        let database = store
+            .sqlite_database()
+            .ok_or("original SQL owner missing")?;
         store
             .create_run(
                 "aborted-shutdown-waiter",
-                "workspace-a",
+                &store.active_workspace_id(),
                 "conversation",
                 "message",
                 crate::tasks::task_runtime::DomainProfile::General,
@@ -2867,12 +3039,7 @@ mod tests {
             .ok_or_else(|| "original terminal debt diagnostic missing".to_string())?;
         assert_eq!(debt.run_id, "aborted-shutdown-waiter");
         assert!(debt.driver_token.is_some());
-        assert_eq!(
-            debt.root,
-            std::fs::canonicalize(temp.path())
-                .map_err(|error| error.to_string())?
-                .join("tasks")
-        );
+        assert_eq!(debt.root, original_root);
         assert_eq!(
             debt.target,
             crate::tasks::task_runtime::TaskRunStatus::Cancelled
@@ -2899,9 +3066,24 @@ mod tests {
                 .is_err()
         );
 
-        std::fs::remove_file(temp.path().join("tasks")).map_err(|error| error.to_string())?;
-        std::fs::rename(temp.path().join("tasks-blocked"), temp.path().join("tasks"))
-            .map_err(|error| error.to_string())?;
+        let original = store
+            .get_run_state("aborted-shutdown-waiter")
+            .map_err(|error| error.to_string())?
+            .ok_or("original paused settlement source missing")?;
+        assert_eq!(
+            original.run.status,
+            crate::tasks::task_runtime::TaskRunStatus::Running
+        );
+        assert_eq!(original.event_index.physical_owner_intents.len(), 1);
+        assert!(
+            original
+                .event_index
+                .physical_owner_intents
+                .first()
+                .is_some_and(|intent| intent.physical_terminal_observed)
+        );
+        assert!(!root.join("aborted-shutdown-waiter/events.jsonl").exists());
+        set_original_sql_readonly(&database, false)?;
         store
             .retry_run_settlement_debts()
             .await
@@ -3204,18 +3386,78 @@ mod tests {
         AgentPoolExecutionLease,
         crate::domain_plugin::DomainBinding,
         String,
+        Arc<crate::runtime::ApplicationLifecycleRetention>,
     )> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let primary = AgentHandle::new(
-            echo_agent::agent::ReactAgentBuilder::new()
-                .llm_client(Arc::new(echo_agent::testing::MockLlmClient::new()))
-                .enable_tools()
-                .enable_subagent()
-                .register_agent_dispatch_tool()
-                .build()
+        let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
+            dir.path().join("state.sqlite"),
+            "domain-dispatch-fixture",
+            "global",
+        )
+        .map_err(|error| error.to_string())?;
+        crate::state::sqlite::ensure_workspace_schema(&database)
+            .map_err(|error| error.to_string())?;
+        let store = Arc::new(
+            crate::tasks::task_runtime::store::TaskRuntimeStore::open_for_workspace_sqlite(
+                database.clone(),
+                "global",
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let resources = store.test_resource_scope();
+        let product_data_io = crate::product_data_io::ProductDataIoService::new();
+        product_data_io.bind_lifecycle_retention(&resources);
+        let execution_scope = crate::workspace::WorkspaceExecutionScope::global(dir.path());
+        let conversations = Arc::new(
+            echo_agent::memory::SqliteConversationStore::from_database(database.clone())
                 .map_err(|error| error.to_string())?,
         );
-        let pool = Arc::new(AgentPool::new_for_test(primary.clone(), None, None, 2, false).await);
+        echo_agent::memory::ConversationStore::ensure_conversation(
+            conversations.as_ref(),
+            echo_agent::memory::NewConversation {
+                conversation_id: "domain-conversation".into(),
+                user_id: "default".into(),
+                agent_type: None,
+                title: None,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let states = Arc::new(
+            echo_agent::state::SqliteRuntimeStateStore::from_database(database)
+                .map_err(|error| error.to_string())?,
+        );
+        let created = crate::infra::create_agent_with_diagnostics(
+            &crate::infra::AgentCreateParams {
+                context_prepared_by_invocation: true,
+                working_dir: Some(dir.path().to_path_buf()),
+                project: Some(dir.path().to_string_lossy().into_owned()),
+                workspace_data_root: Some(dir.path().to_path_buf()),
+                conversation_id: Some("domain-conversation".into()),
+                conversation_store: Some(conversations),
+                state_store: Some(states),
+                task_runtime_store: Some(store.clone()),
+                execution_scope: Some(execution_scope.clone()),
+                product_data_io: Some(product_data_io.clone()),
+                ..Default::default()
+            },
+            &crate::config::EkoConfig::default(),
+        )
+        .await?;
+        let primary = AgentHandle::new(created.agent);
+        let pool = Arc::new(
+            AgentPool::new_for_test(primary.clone(), None, None, 2, false)
+                .await
+                .with_business_runtime_for_test(
+                    store.clone(),
+                    created.command_cell_runtime,
+                    execution_scope,
+                    product_data_io,
+                )
+                .map_err(|error| error.to_string())?,
+        );
+        pool.bind_lifecycle_retention(&resources);
+        pool.apply_working_dir(Some(dir.path().to_path_buf())).await;
         let mut components = domain_components_for_test(dir.path(), "dispatch")?;
         let mut definition = echo_agent::subagent::SubagentDefinition::new(
             "domain-expert",
@@ -3234,10 +3476,6 @@ mod tests {
             .await
             .map_err(|error| error.to_string())?;
         let binding = pool.bind_domain(&lease, "evidence-domain").await?;
-        let store = Arc::new(
-            crate::tasks::task_runtime::store::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
         let run_id = uuid::Uuid::new_v4().to_string();
         store
             .create_run_for_active_workspace_with_domain(
@@ -3248,16 +3486,45 @@ mod tests {
                 "inspect",
                 "task",
                 crate::tasks::task_runtime::AttendedMode::Attended,
-                crate::tasks::task_runtime::TaskRunExecutionProfile::orchestrated(
-                    crate::tasks::task_runtime::RunPlanPolicy::AllowDirect,
-                ),
+                crate::tasks::task_runtime::TaskRunExecutionProfile::long_running(),
                 Some(&binding),
             )
             .map_err(|error| error.to_string())?;
-        Ok((dir, pool, primary, store, lease, binding, run_id))
+        Ok((dir, pool, primary, store, lease, binding, run_id, resources))
+    }
+
+    async fn finish_domain_dispatch_fixture(
+        pool: &AgentPool,
+        store: &Arc<crate::tasks::task_runtime::store::TaskRuntimeStore>,
+    ) -> TestResult {
+        // Join every captured owner even if an earlier close reports an error.
+        let drivers = store.shutdown_run_drivers().await;
+        let pooled = pool.shutdown().await;
+        let cells = pool
+            .shared
+            .command_cell_runtime
+            .as_ref()
+            .ok_or("domain fixture lost its original command runtime")?
+            .shutdown()
+            .await;
+        let operations = store.shutdown_operations().await;
+        let product_io = pool
+            .shared
+            .product_data_io
+            .as_ref()
+            .ok_or("domain fixture lost its original product-data owner")?
+            .join_shutdown()
+            .await;
+        drivers.map_err(|error| error.to_string())?;
+        pooled?;
+        cells?;
+        operations?;
+        product_io?;
+        Ok(())
     }
 
     fn domain_dispatch_context(
+        pool: &Arc<AgentPool>,
         lease: &AgentPoolExecutionLease,
         binding: &crate::domain_plugin::DomainBinding,
         store: Arc<crate::tasks::task_runtime::store::TaskRuntimeStore>,
@@ -3266,7 +3533,14 @@ mod tests {
     ) -> TestResult<echo_agent::tools::ToolContext> {
         let projection =
             crate::tasks::task_runtime::compact_context::task_runtime_projection_registry()
-                .retain_for_invocation(run_id, store)?;
+                .retain_for_invocation(run_id, store.clone())?;
+        let (delegation_scope, mut resource_guards) =
+            domain_fixture_delegation_scope(pool, store, "domain-conversation", cancel.clone())?;
+        resource_guards.push(lease.domain_resource_guard(
+            run_id,
+            binding,
+            Some(Arc::new(projection)),
+        )?);
         Ok(echo_agent::tools::ToolContext {
             run_id: Some(run_id.to_string()),
             conversation_id: Some("domain-conversation".to_string()),
@@ -3274,26 +3548,112 @@ mod tests {
             message_id: Some("root".to_string()),
             execution_id: Some("domain-parent".to_string()),
             call_id: Some("domain-call".to_string()),
+            delegation_scope: Some(delegation_scope),
             cancel: Some(Arc::new(cancel)),
             delegation_policy: Some(echo_agent::tasks::NestedDelegationPolicy {
                 can_spawn_subagents: true,
                 delegate_depth: 0,
                 max_delegate_depth: 1,
             }),
-            resource_guards: vec![lease.domain_resource_guard(
-                run_id,
-                binding,
-                Some(Arc::new(projection)),
-            )?],
+            resource_guards,
             ..Default::default()
         })
+    }
+
+    fn domain_fixture_delegation_scope(
+        pool: &Arc<AgentPool>,
+        store: Arc<crate::tasks::task_runtime::store::TaskRuntimeStore>,
+        conversation: &str,
+        cancel: echo_agent::agent::CancellationToken,
+    ) -> TestResult<(
+        Arc<dyn echo_agent::tools::DelegationScope>,
+        Vec<echo_agent::tools::InvocationResourceGuard>,
+    )> {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        // The fixture captures the same pool/runtime as its execution lease.
+        // The guard remains only a lifetime/identity capability.
+        let execution_scope = pool
+            .shared
+            .execution_scope
+            .clone()
+            .ok_or("domain fixture original execution scope unavailable")?;
+        let receipt =
+            crate::state::ScopedWorkspaceIoReceipt::global_for_test(execution_scope.root());
+        let guards = receipt.invocation().resource_guards();
+        let scope = crate::delegation_scope::AppDelegationScope::capture(Arc::new(
+            crate::chat_resources::ChatResources {
+                execution_scope,
+                workspace_io_receipt: Some(receipt),
+                pool: Some(pool.clone()),
+                store: Some(store),
+                sink: Arc::new(crate::chat_driver::ChannelChatSink::new(sender)),
+                webhook_emitter: None,
+                conv_id: Some(conversation.into()),
+                root_message_id: "root".into(),
+                attachments: Vec::new(),
+                cancel,
+                review_integration: None,
+                memory_generation: None,
+                human_loop_provider: None,
+            },
+        ))
+        .map_err(|error| error.to_string())?;
+        Ok((scope, guards))
+    }
+
+    fn drain_settled_domain_mock_observation(
+        producer: &echo_agent::testing::MockAgent,
+        store: &Arc<crate::tasks::task_runtime::store::TaskRuntimeStore>,
+        run_id: &str,
+        expected: crate::tasks::task_runtime::agent_invocation_store::AgentInvocationOutcome,
+    ) -> TestResult {
+        use crate::tasks::task_runtime::agent_invocation_store::{
+            AgentInvocationStatus, AgentInvocationStore,
+        };
+        let observations = producer.invocation_contexts();
+        assert_eq!(observations.len(), 1);
+        let runtime = observations
+            .first()
+            .and_then(|invocation| invocation.runtime.as_ref())
+            .ok_or("domain producer did not receive its original invocation")?;
+        assert_eq!(runtime.run_id.as_deref(), Some(run_id));
+        let page = AgentInvocationStore::read_page(store, run_id, None, 256)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(page.items.len(), 1);
+        assert!(page.next_after_id.is_none());
+        let current = &page
+            .items
+            .first()
+            .ok_or("original domain call absent")?
+            .invocation;
+        assert_eq!(current.status, AgentInvocationStatus::Settled);
+        assert_eq!(current.outcome, Some(expected));
+        assert_eq!(
+            Some(current.execution_id.as_str()),
+            runtime.execution_id.as_deref()
+        );
+        assert_eq!(
+            Some(current.session_id.as_str()),
+            runtime.agent_session_id.as_deref()
+        );
+        assert_eq!(
+            Some(current.conversation_id.as_str()),
+            runtime.conversation_id.as_deref()
+        );
+        assert_eq!(current.parent_run_id, run_id);
+        assert_eq!(Some(current.turn_id.as_str()), runtime.turn_id.as_deref());
+        // Only after the producer's durable terminal do diagnostic copies stop
+        // retaining its physical capability. The live invocation is untouched.
+        drop(observations);
+        assert_eq!(producer.take_invocation_contexts().len(), 1);
+        Ok(())
     }
 
     #[tokio::test]
     async fn actual_agent_tool_checks_same_registration_provider_and_definition_before_factory()
     -> TestResult {
         for change in ["valid", "foreign-provider", "same-name-new-definition"] {
-            let (_dir, pool, primary, store, lease, binding, run_id) =
+            let (_dir, pool, primary, store, lease, binding, run_id, _resources) =
                 domain_dispatch_fixture().await?;
             let registry = primary
                 .read(|agent| agent.subagent_registry().clone())
@@ -3316,17 +3676,17 @@ mod tests {
             }
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counted = calls.clone();
+            let producer = echo_agent::testing::MockAgent::new("domain-expert")
+                .with_response("evidence inspected");
+            let factory_producer = producer.clone();
             registry
                 .register_factory(
                     definition,
                     Arc::new(echo_agent::subagent::FnAgentFactory::new(move || {
                         counted.fetch_add(1, Ordering::SeqCst);
-                        Box::pin(async {
-                            Ok(Box::new(
-                                echo_agent::testing::MockAgent::new("domain-expert")
-                                    .with_response("evidence inspected"),
-                            )
-                                as Box<dyn echo_agent::agent::Agent>)
+                        let producer = factory_producer.clone();
+                        Box::pin(async move {
+                            Ok(Box::new(producer) as Box<dyn echo_agent::agent::Agent>)
                         })
                             as futures::future::BoxFuture<
                                 'static,
@@ -3340,9 +3700,10 @@ mod tests {
                 .await
                 .ok_or("agent_tool missing")?;
             let context = domain_dispatch_context(
+                &pool,
                 &lease,
                 &binding,
-                store,
+                store.clone(),
                 &run_id,
                 CancellationToken::new(),
             )?;
@@ -3355,9 +3716,11 @@ mod tests {
                 let result = result.map_err(|error| error.to_string())?;
                 assert!(
                     result.success,
-                    "the original bound registration should execute"
+                    "the original bound registration should execute: {result:?}"
                 );
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
+                drain_settled_domain_mock_observation(&producer, &store, &run_id,
+                    crate::tasks::task_runtime::agent_invocation_store::AgentInvocationOutcome::Completed)?;
             } else {
                 assert!(
                     result.as_ref().map_or(true, |result| !result.success),
@@ -3372,6 +3735,7 @@ mod tests {
             drop(context);
             drop(lease);
             assert_eq!(pool.active_execution_count(), 0);
+            finish_domain_dispatch_fixture(&pool, &store).await?;
         }
         Ok(())
     }
@@ -3379,7 +3743,7 @@ mod tests {
     #[tokio::test]
     async fn actual_background_agent_tool_retains_original_physical_lease_until_cancelled_child_settles()
     -> TestResult {
-        let (_dir, pool, primary, store, lease, binding, run_id) =
+        let (_dir, pool, primary, store, lease, binding, run_id, _resources) =
             domain_dispatch_fixture().await?;
         let registry = primary
             .read(|agent| agent.subagent_registry().clone())
@@ -3394,21 +3758,20 @@ mod tests {
         definition.access_mode = echo_agent::subagent::SubagentAccessMode::ReadOnly;
         let started = Arc::new(tokio::sync::Semaphore::new(0));
         let factory_started = started.clone();
+        let producer =
+            echo_agent::testing::MockAgent::new("domain-expert").with_event_script(vec![
+                echo_agent::testing::MockAgentStep::Delay(Duration::from_secs(3600)),
+            ]);
+        let factory_producer = producer.clone();
         registry
             .register_factory(
                 definition,
                 Arc::new(echo_agent::subagent::FnAgentFactory::new(move || {
                     factory_started.add_permits(1);
-                    Box::pin(async {
-                        Ok(Box::new(
-                            echo_agent::testing::MockAgent::new("domain-expert").with_event_script(
-                                vec![echo_agent::testing::MockAgentStep::Delay(
-                                    Duration::from_secs(3600),
-                                )],
-                            ),
-                        )
-                            as Box<dyn echo_agent::agent::Agent>)
-                    })
+                    let producer = factory_producer.clone();
+                    Box::pin(
+                        async move { Ok(Box::new(producer) as Box<dyn echo_agent::agent::Agent>) },
+                    )
                         as futures::future::BoxFuture<
                             'static,
                             echo_agent::error::Result<Box<dyn echo_agent::agent::Agent>>,
@@ -3417,7 +3780,14 @@ mod tests {
             )
             .await;
         let cancel = CancellationToken::new();
-        let context = domain_dispatch_context(&lease, &binding, store, &run_id, cancel.clone())?;
+        let context = domain_dispatch_context(
+            &pool,
+            &lease,
+            &binding,
+            store.clone(),
+            &run_id,
+            cancel.clone(),
+        )?;
         let tool = primary
             .read(|agent| agent.tool_manager().get_tool("agent_tool"))
             .await
@@ -3434,12 +3804,23 @@ mod tests {
             )
             .await
             .map_err(|error| error.to_string())?;
-        assert!(result.success, "valid background dispatch must be accepted");
-        tokio::time::timeout(Duration::from_secs(2), started.acquire())
-            .await
-            .map_err(|_| "factory did not start")?
-            .map_err(|_| "factory start gate closed")?
-            .forget();
+        assert!(
+            result.success,
+            "valid background dispatch must be accepted: {result:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            started
+                .acquire()
+                .await
+                .map_err(|_| "factory start gate closed")?
+                .forget();
+            while producer.invocation_contexts().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|_| "factory/producer did not start")??;
         let process_active = pool.process_agent_execution.snapshot().active;
         let key = lease
             .physical
@@ -3462,29 +3843,64 @@ mod tests {
         );
         assert!(!release.is_finished());
         cancel.cancel();
-        tokio::time::timeout(Duration::from_secs(3), release)
-            .await
-            .map_err(|_| "original supervised receipt did not settle after real child closure")?
-            .map_err(|error| error.to_string())?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            use crate::tasks::task_runtime::agent_invocation_store::{
+                AgentInvocationOutcome, AgentInvocationStatus, AgentInvocationStore,
+            };
+            loop {
+                let page = AgentInvocationStore::read_page(&store, &run_id, None, 256)
+                    .map_err(|error| error.to_string())?;
+                if page
+                    .items
+                    .first()
+                    .is_some_and(|call| call.invocation.status == AgentInvocationStatus::Settled)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            drain_settled_domain_mock_observation(
+                &producer,
+                &store,
+                &run_id,
+                AgentInvocationOutcome::Cancelled,
+            )?;
+            release.await.map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|_| "original supervised receipt did not settle after real child closure")??;
         assert_eq!(pool.active_execution_count(), 0);
         assert_eq!(pool.pool_size().await, 0);
+        finish_domain_dispatch_fixture(&pool, &store).await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn actual_agent_tool_uses_target_pool_retention_and_original_run_identity() -> TestResult
     {
-        let (_original_dir, original, _primary, store, original_lease, binding, run_id) =
-            domain_dispatch_fixture().await?;
+        let (
+            _original_dir,
+            original,
+            _primary,
+            store,
+            original_lease,
+            binding,
+            run_id,
+            _original_resources,
+        ) = domain_dispatch_fixture().await?;
         let (
             _target_dir,
             target,
             target_primary,
-            _target_store,
+            target_store,
             target_lease,
             target_binding,
-            _target_run,
+            target_run,
+            _target_resources,
         ) = domain_dispatch_fixture().await?;
+        let original_before = store
+            .get_run_state(&run_id)
+            .map_err(|error| error.to_string())?;
         assert_eq!(
             binding, target_binding,
             "the target control must have identical prepared domain inputs"
@@ -3503,18 +3919,18 @@ mod tests {
         definition.access_mode = echo_agent::subagent::SubagentAccessMode::ReadOnly;
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = calls.clone();
+        let producer = echo_agent::testing::MockAgent::new("domain-expert")
+            .with_response("target evidence inspected");
+        let factory_producer = producer.clone();
         registry
             .register_factory(
                 definition,
                 Arc::new(echo_agent::subagent::FnAgentFactory::new(move || {
                     counted.fetch_add(1, Ordering::SeqCst);
-                    Box::pin(async {
-                        Ok(Box::new(
-                            echo_agent::testing::MockAgent::new("domain-expert")
-                                .with_response("target evidence inspected"),
-                        )
-                            as Box<dyn echo_agent::agent::Agent>)
-                    })
+                    let producer = factory_producer.clone();
+                    Box::pin(
+                        async move { Ok(Box::new(producer) as Box<dyn echo_agent::agent::Agent>) },
+                    )
                         as futures::future::BoxFuture<
                             'static,
                             echo_agent::error::Result<Box<dyn echo_agent::agent::Agent>>,
@@ -3534,10 +3950,11 @@ mod tests {
             ),
         ]);
         let foreign = domain_dispatch_context(
+            &target,
             &original_lease,
             &binding,
-            store.clone(),
-            &run_id,
+            target_store.clone(),
+            &target_run,
             CancellationToken::new(),
         )?;
         let result = tool
@@ -3550,10 +3967,11 @@ mod tests {
             "a default-pool proof cannot admit another actual target"
         );
         let mut actual = domain_dispatch_context(
+            &target,
             &target_lease,
             &binding,
-            store,
-            &run_id,
+            target_store.clone(),
+            &target_run,
             CancellationToken::new(),
         )?;
         actual.run_id = Some(uuid::Uuid::new_v4().to_string());
@@ -3564,28 +3982,46 @@ mod tests {
             0,
             "wrong Run identity must not become General"
         );
-        actual.run_id = Some(run_id);
+        actual.run_id = Some(target_run.clone());
         let result = tool
             .execute_with_context(parameters, &actual)
             .await
             .map_err(|error| error.to_string())?;
         assert!(
             result.success,
-            "same binding on the real target lease must execute"
+            "same binding on the real target lease must execute: {result:?}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drain_settled_domain_mock_observation(
+            &producer,
+            &target_store,
+            &target_run,
+            crate::tasks::task_runtime::agent_invocation_store::AgentInvocationOutcome::Completed,
+        )?;
         drop(actual);
         drop(foreign);
         drop(target_lease);
         drop(original_lease);
         assert_eq!(target.active_execution_count(), 0);
         assert_eq!(original.active_execution_count(), 0);
+        assert_eq!(
+            serde_json::to_value(original_before).map_err(|error| error.to_string())?,
+            serde_json::to_value(
+                store
+                    .get_run_state(&run_id)
+                    .map_err(|error| error.to_string())?
+            )
+            .map_err(|error| error.to_string())?,
+            "target dispatch must not mutate the original pool's Run"
+        );
+        finish_domain_dispatch_fixture(&target, &target_store).await?;
+        finish_domain_dispatch_fixture(&original, &store).await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn actual_general_agent_tool_keeps_unbound_plugin_self_extension() -> TestResult {
-        let (_dir, pool, primary, store, lease, _binding, _run_id) =
+        let (_dir, pool, primary, store, lease, _binding, _run_id, _resources) =
             domain_dispatch_fixture().await?;
         let run_id = uuid::Uuid::new_v4().to_string();
         store
@@ -3597,14 +4033,19 @@ mod tests {
                 "ordinary chat",
                 "chat",
                 crate::tasks::task_runtime::AttendedMode::Attended,
-                crate::tasks::task_runtime::TaskRunExecutionProfile::orchestrated(
-                    crate::tasks::task_runtime::RunPlanPolicy::AllowDirect,
-                ),
+                crate::tasks::task_runtime::TaskRunExecutionProfile::long_running(),
             )
             .map_err(|error| error.to_string())?;
         let _projection =
             crate::tasks::task_runtime::compact_context::task_runtime_projection_registry()
-                .retain_for_invocation(&run_id, store)?;
+                .retain_for_invocation(&run_id, store.clone())?;
+        let cancel = CancellationToken::new();
+        let (delegation_scope, resource_guards) = domain_fixture_delegation_scope(
+            &pool,
+            store.clone(),
+            "general-conversation",
+            cancel.clone(),
+        )?;
         let registry = primary
             .read(|agent| agent.subagent_registry().clone())
             .await;
@@ -3615,14 +4056,10 @@ mod tests {
         definition.kind = echo_agent::subagent::SubagentKind::Plugin {
             source: "user-selected-unrelated-package".to_string(),
         };
+        let producer = echo_agent::testing::MockAgent::new("user-extension")
+            .with_response("General extension completed");
         registry
-            .register(
-                definition,
-                Box::new(
-                    echo_agent::testing::MockAgent::new("user-extension")
-                        .with_response("General extension completed"),
-                ),
-            )
+            .register(definition, Box::new(producer.clone()))
             .await;
         let tool = primary
             .read(|agent| agent.tool_manager().get_tool("agent_tool"))
@@ -3638,7 +4075,15 @@ mod tests {
                     ("task".to_string(), serde_json::json!("ordinary task")),
                 ]),
                 &echo_agent::tools::ToolContext {
-                    run_id: Some(run_id),
+                    run_id: Some(run_id.clone()),
+                    conversation_id: Some("general-conversation".into()),
+                    turn_id: Some("general-turn".into()),
+                    message_id: Some("root".into()),
+                    execution_id: Some("general-parent".into()),
+                    call_id: Some("general-call".into()),
+                    cancel: Some(Arc::new(cancel)),
+                    delegation_scope: Some(delegation_scope),
+                    resource_guards,
                     ..Default::default()
                 },
             )
@@ -3646,10 +4091,17 @@ mod tests {
             .map_err(|error| error.to_string())?;
         assert!(
             result.success,
-            "an unbound General run keeps the original self-extension boundary"
+            "an unbound General run keeps the original self-extension boundary: {result:?}"
         );
+        drain_settled_domain_mock_observation(
+            &producer,
+            &store,
+            &run_id,
+            crate::tasks::task_runtime::agent_invocation_store::AgentInvocationOutcome::Completed,
+        )?;
         drop(lease);
         assert_eq!(pool.active_execution_count(), 0);
+        finish_domain_dispatch_fixture(&pool, &store).await?;
         Ok(())
     }
 
@@ -3684,7 +4136,6 @@ mod tests {
         let client = Arc::new(echo_agent::testing::MockLlmClient::new().with_responses([
             r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
             "## Summary\nExact evidence inspected; no changes required.",
-            r#"{"score":9.0,"passed":true,"feedback":"Exact evidence inspected","suggestions":[]}"#,
         ]));
         pool.set_llm_client_override_for_test(client.clone()).await;
         publish_domain_for_test(&pool, domain_components_for_test(directory.path(), "gui")?)
@@ -3697,8 +4148,10 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let agent = execution.agent();
         let held_execution = Arc::new(std::sync::Mutex::new(Some(execution)));
+        let database = crate::state::sqlite::open_global_database_in(directory.path())
+            .map_err(|error| error.to_string())?;
         let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
+            crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace_sqlite(database, "global")
                 .map_err(|error| error.to_string())?,
         );
         let _original_resource_scope = store.test_resource_scope();
@@ -3778,8 +4231,8 @@ mod tests {
             });
             let run_id = crate::tasks::task_runtime::task_tools::formal_run_id_for_turn(&turn_id);
             // This fixture uses only its explicit Mock transport and static
-            // inputs. Read original facts after failure; never change a gate
-            // or retain another physical owner to produce a diagnostic.
+            // inputs. Read original facts after failure; never change state or
+            // retain another physical owner to produce a diagnostic.
             let diagnostic = serde_json::json!({
                 "run_id": run_id,
                 "turn_id": turn_id,
@@ -3791,16 +4244,15 @@ mod tests {
                     .map(|events| events.clone())
                     .map_err(|_| "fixture event trace unavailable"),
                 "run_state": store.get_run_state(&run_id).map_err(|error| error.to_string()),
-                "plan": store.get_plan(&run_id).map_err(|error| error.to_string()),
-                "completion_gate": store.completion_gate_report(&run_id)
-                    .map_err(|error| error.to_string()),
+                "direct_result": store.direct_run_result(&run_id).map_err(|error| error.to_string()),
                 "journal": store.list_events(&run_id, 0).map_err(|error| error.to_string()),
             });
             format!("GUI domain turn timed out: {diagnostic}")
         })?
         .map_err(|error| error.to_string())?;
         assert_eq!(outcome, crate::chat_driver::TurnOutcome::Completed);
-        assert_eq!(client.call_count(), 3);
+        assert_eq!(client.call_count(), 2);
+        assert_eq!(client.remaining(), 0);
         let run_id = crate::tasks::task_runtime::task_tools::formal_run_id_for_turn(&turn_id);
         let snapshot = store
             .get_run_state(&run_id)
@@ -3897,7 +4349,7 @@ mod tests {
     async fn gui_existing_lease_rejects_foreign_pool_and_resumed_generation_drift_before_model()
     -> TestResult {
         use crate::tasks::task_runtime::{
-            AttendedMode, DomainProfile, RunPlanPolicy, RunTurnBinding, TaskRunExecutionProfile,
+            AttendedMode, DomainProfile, RunTurnBinding, TaskRunExecutionProfile,
             TaskRunResumeIdentity, TaskRunStatus, TaskRuntimeStore,
         };
         for mismatched_pool in [true, false] {
@@ -3952,7 +4404,7 @@ mod tests {
                     "original goal",
                     "task",
                     AttendedMode::Attended,
-                    TaskRunExecutionProfile::orchestrated(RunPlanPolicy::AllowDirect),
+                    TaskRunExecutionProfile::long_running(),
                     Some(&original_binding),
                 )
                 .map_err(|error| error.to_string())?;
@@ -4032,7 +4484,7 @@ mod tests {
     #[tokio::test]
     async fn actual_agent_tool_keeps_required_method_when_projection_reads_close_after_admission()
     -> TestResult {
-        let (_dir, _pool, primary, store, lease, binding, run_id) =
+        let (_dir, pool, primary, store, lease, binding, run_id, _resources) =
             domain_dispatch_fixture().await?;
         let registry = primary
             .read(|agent| agent.subagent_registry().clone())
@@ -4070,6 +4522,7 @@ mod tests {
             }) as futures::future::BoxFuture<'static, echo_agent::error::Result<Box<dyn echo_agent::agent::Agent>>>
         }))).await;
         let context = domain_dispatch_context(
+            &pool,
             &lease,
             &binding,
             store.clone(),
@@ -4092,11 +4545,11 @@ mod tests {
             .map_err(|error| error.to_string())?;
         assert!(
             result.success,
-            "an already admitted invocation keeps its required immutable method"
+            "an already admitted invocation keeps its required immutable method: {result:?}"
         );
         assert_eq!(factories.load(Ordering::SeqCst), 1);
         let read_run = run_id.clone();
-        let closed_read = crate::tasks::task_runtime::TaskRuntimeOperation::new(store)
+        let closed_read = crate::tasks::task_runtime::TaskRuntimeOperation::new(store.clone())
             .run_store(
                 "negative control: original projector read after operation shutdown",
                 move |store| store.get_run_state(&read_run),
@@ -4120,6 +4573,7 @@ mod tests {
         );
         drop(context);
         drop(lease);
+        finish_domain_dispatch_fixture(&pool, &store).await?;
         Ok(())
     }
     #[tokio::test]

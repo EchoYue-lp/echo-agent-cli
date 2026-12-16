@@ -51,7 +51,7 @@ async fn texts(
 
 #[test]
 fn native_sink_keeps_reasoning_signature_and_original_envelope_order() -> anyhow::Result<()> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel(super::CHANNEL_EVENT_QUEUE_CAPACITY);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(super::TEST_EVENT_CAPTURE_CAPACITY);
     let sink = ChannelSurfaceSink::new(tx, CancellationToken::new());
     let mut reasoning = block(AssistantPhase::Reasoning, "", 1, false);
     if let AgentEvent::AssistantMessage { block } = &mut reasoning {
@@ -86,8 +86,7 @@ fn native_sink_keeps_reasoning_signature_and_original_envelope_order() -> anyhow
 }
 
 #[tokio::test]
-async fn native_public_blocks_keep_tool_order_and_only_confirmed_answer_is_sent_once()
--> anyhow::Result<()> {
+async fn native_public_blocks_preserve_order_and_hide_internal_tools() -> anyhow::Result<()> {
     let before = agent_event(
         1,
         block(AssistantPhase::Commentary, "先核对原文件。", 1, true),
@@ -123,15 +122,11 @@ async fn native_public_blocks_keep_tool_order_and_only_confirmed_answer_is_sent_
         Ok(ChannelRenderEvent::Terminal(TurnOutcome::Completed)),
     ];
     let output = texts(events).await?;
-    assert_eq!(output.first().map(String::as_str), Some("先核对原文件。"));
-    assert!(
-        output
-            .get(1)
-            .is_some_and(|value| value.contains("[tool:call-original] started read_file"))
+    assert_eq!(
+        output,
+        vec!["先核对原文件。", "已找到具体问题。", "最终确认回答🙂"]
     );
-    assert_eq!(output.get(2).map(String::as_str), Some("已找到具体问题。"));
-    assert_eq!(output.last().map(String::as_str), Some("最终确认回答🙂"));
-    assert_eq!(output.len(), 4);
+    assert!(!output.concat().contains("call-original"));
     assert!(!output.concat().contains("未校验候选"));
     Ok(())
 }
@@ -151,6 +146,280 @@ async fn native_unknown_text_is_released_only_when_same_block_is_classified_comm
     ])
     .await?;
     assert_eq!(output, vec!["明确工具前汇报。"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovered_journal_qualifies_the_same_block_before_rendering_its_prefix()
+-> anyhow::Result<()> {
+    use crate::chat_event_log::ChatEventLog;
+
+    for (phase, expected) in [
+        (AssistantPhase::Commentary, "未归类前缀🙂可公开正文"),
+        (AssistantPhase::PartialAnswer, "可公开正文"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let log = std::sync::Arc::new(ChatEventLog::open(temp.path(), Default::default())?);
+        for (sequence, mut payload) in [
+            (1, block(AssistantPhase::Unknown, "未归类前缀🙂", 0, false)),
+            (2, block(phase, "可公开正文", 1, false)),
+            (3, block(phase, "", 1, true)),
+        ] {
+            if let AgentEvent::AssistantMessage { block } = &mut payload {
+                block.block_id = "stable-body".into();
+            }
+            log.append(
+                "native-workspace",
+                Some("native-conversation"),
+                "native-im-turn",
+                agent_event(sequence, payload)?,
+            )?;
+        }
+        let source = super::journal_stream::recovered_source(
+            log,
+            "native-workspace".into(),
+            "native-conversation".into(),
+            "native-im-turn".into(),
+            0,
+            Some(TurnOutcome::Completed),
+            false,
+        );
+        let rendered = aggregate_by_sentence(
+            source,
+            "qqbot".into(),
+            "local-test".into(),
+            ChatType::Direct,
+        )
+        .await
+        .map_ok(|message| message.text)
+        .try_collect::<Vec<_>>()
+        .await?;
+        assert_eq!(rendered, vec![expected]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_im_recovers_public_output_and_retires_it_after_projection() -> anyhow::Result<()> {
+    use crate::channel_delivery::{ChannelDeliveryFact as Fact, ChannelDeliveryPhase};
+    use crate::chat_event_log::ChatEventLog;
+    use crate::state::transcript::TranscriptStore;
+    use std::sync::Arc;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("state.sqlite");
+    let workspace = "native-workspace";
+    let conversation = "native-conversation";
+    let turn = "native-im-turn";
+    let projection = format!("echo-projection:{turn}");
+    let store = TranscriptStore::open(&path, "product", workspace)?;
+    crate::state::sqlite::ensure_workspace_schema(store.database())?;
+    let log = ChatEventLog::from_database(store.database().clone())?;
+    log.record_channel_delivery(
+        workspace,
+        conversation,
+        turn,
+        Fact::ProjectionStarted {
+            delivery_id: projection.clone(),
+            source_after: 0,
+            input_identity: None,
+            source_epoch: None,
+        },
+    )?;
+    store.create_conversation(conversation, 1)?;
+    for (sequence, phase, body) in [
+        (1, AssistantPhase::Unknown, "前缀"),
+        (2, AssistantPhase::Commentary, "已公开"),
+        (3, AssistantPhase::Unknown, "私有尾部"),
+    ] {
+        let mut payload = block(phase, body, sequence, false);
+        if let AgentEvent::AssistantMessage { block } = &mut payload {
+            block.block_id = "stage".into();
+        }
+        log.append(
+            workspace,
+            Some(conversation),
+            turn,
+            agent_event(sequence, payload)?,
+        )?;
+    }
+    log.append(
+        workspace,
+        Some(conversation),
+        turn,
+        agent_event(4, AgentEvent::Cancelled)?,
+    )?;
+    log.record_channel_delivery(
+        workspace,
+        conversation,
+        turn,
+        Fact::Prepared {
+            delivery_id: "in-flight".into(),
+            text: "发送结果待确认".into(),
+            destination: "peer".into(),
+            is_hitl: false,
+        },
+    )?;
+    log.record_channel_delivery(
+        workspace,
+        conversation,
+        turn,
+        Fact::Started {
+            delivery_id: "in-flight".into(),
+        },
+    )?;
+    drop(log);
+    drop(store);
+
+    let store = TranscriptStore::open(&path, "product", workspace)?;
+    let log = Arc::new(ChatEventLog::from_existing_database(
+        store.database().clone(),
+    )?);
+    log.recover_channel_delivery_attempts(workspace, conversation, turn)?;
+    assert_eq!(
+        log.channel_delivery_phase(workspace, conversation, turn, "in-flight")?,
+        Some(ChannelDeliveryPhase::Unknown)
+    );
+    assert!(
+        log.next_channel_delivery(workspace, conversation, turn)?
+            .is_none()
+    );
+    let after = log
+        .channel_projection_after(workspace, conversation, turn)?
+        .ok_or_else(|| anyhow::anyhow!("missing original projection position"))?;
+    let source = super::journal_stream::recovered_source(
+        log.clone(),
+        workspace.into(),
+        conversation.into(),
+        turn.into(),
+        after,
+        Some(TurnOutcome::Cancelled),
+        true,
+    );
+    let output = aggregate_by_sentence(
+        source,
+        "qqbot".into(),
+        "local-test".into(),
+        ChatType::Direct,
+    )
+    .await
+    .map_ok(|message| message.text)
+    .try_collect::<Vec<_>>()
+    .await?;
+    assert_eq!(output, ["前缀已公开", "本次处理已取消。"]);
+
+    log.record_channel_delivery(
+        workspace,
+        conversation,
+        turn,
+        Fact::ProjectionSettled {
+            delivery_id: projection,
+        },
+    )?;
+    assert_eq!(
+        log.channel_projection_after(workspace, conversation, turn)?,
+        None
+    );
+    log.append(
+        workspace,
+        Some(conversation),
+        turn,
+        agent_event(5, AgentEvent::FinalAnswer("迟到的正文".into()))?,
+    )?;
+    let remaining = store.database().read_blocking(None, |connection| {
+        connection
+            .query_row("SELECT count(*) FROM echo_agent_im_output", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+    })?;
+    assert_eq!(remaining, 0);
+    Ok(())
+}
+
+#[test]
+fn compact_im_settlement_before_transcript_creation_retires_only_its_marker() -> anyhow::Result<()>
+{
+    use crate::channel_delivery::ChannelDeliveryFact as Fact;
+    use crate::chat_event_log::ChatEventLog;
+    use crate::state::transcript::TranscriptStore;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("state.sqlite");
+    let workspace = "native-workspace";
+    let conversation = "native-conversation";
+    let store = TranscriptStore::open(&path, "product", workspace)?;
+    crate::state::sqlite::ensure_workspace_schema(store.database())?;
+    let log = ChatEventLog::from_database(store.database().clone())?;
+    for turn in ["failed-before-transcript", "another-pending-turn"] {
+        log.record_channel_delivery(
+            workspace,
+            conversation,
+            turn,
+            Fact::ProjectionStarted {
+                delivery_id: format!("echo-projection:{turn}"),
+                source_after: 0,
+                input_identity: None,
+                source_epoch: None,
+            },
+        )?;
+    }
+    log.record_channel_delivery(
+        workspace,
+        conversation,
+        "failed-before-transcript",
+        Fact::ProjectionSettled {
+            delivery_id: "echo-projection:failed-before-transcript".into(),
+        },
+    )?;
+    drop(log);
+    drop(store);
+
+    let store = TranscriptStore::open(&path, "product", workspace)?;
+    let log = ChatEventLog::from_existing_database(store.database().clone())?;
+    assert_eq!(
+        log.channel_projection_after(workspace, conversation, "failed-before-transcript")?,
+        None
+    );
+    assert_eq!(
+        log.channel_projection_after(workspace, conversation, "another-pending-turn")?,
+        Some(0)
+    );
+    let remaining = || {
+        store.database().read_blocking(None, |connection| {
+            let (count, root): (i64, String) = connection
+                .query_row(
+                    "SELECT count(*), min(root_turn_id) FROM echo_agent_im_output",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            Ok((count, root))
+        })
+    };
+    assert_eq!(remaining()?, (1, "another-pending-turn".to_string()));
+    log.record_channel_delivery(
+        workspace,
+        "other-conversation",
+        "other-root",
+        Fact::ProjectionStarted {
+            delivery_id: "echo-projection:other-root".into(),
+            source_after: 0,
+            input_identity: None,
+            source_epoch: None,
+        },
+    )?;
+    log.remove_conversation(workspace, conversation)?;
+    assert_eq!(remaining()?, (1, "other-root".to_string()));
+    log.remove_workspace(workspace)?;
+    let count = store.database().read_blocking(None, |connection| {
+        connection
+            .query_row("SELECT count(*) FROM echo_agent_im_output", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+    })?;
+    assert_eq!(count, 0);
     Ok(())
 }
 
@@ -330,7 +599,15 @@ async fn native_real_journal_reopen_preserves_signature_block_coordinates_and_re
             serde_json::to_value(actual)?
         );
     }
-    let mut events = Vec::new();
+    let origin = reopened
+        .channel_reader_after(
+            "native-workspace",
+            Some("native-conversation"),
+            "native-im-turn",
+            0,
+        )?
+        .origin()?;
+    let mut events = vec![Ok(ChannelRenderEvent::Origin(origin))];
     for event in replay.events {
         events.push(Ok(ChannelRenderEvent::Journaled(Box::new(event.clone()))));
         events.push(Ok(ChannelRenderEvent::Journaled(Box::new(event))));
@@ -345,7 +622,7 @@ async fn native_real_journal_reopen_preserves_signature_block_coordinates_and_re
 
 #[test]
 fn native_more_than_512_deltas_preserve_coordinates_with_a_drained_reader() -> anyhow::Result<()> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel(super::CHANNEL_EVENT_QUEUE_CAPACITY);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(super::TEST_EVENT_CAPTURE_CAPACITY);
     let cancel = CancellationToken::new();
     let sink = ChannelSurfaceSink::new(tx, cancel.clone());
     for sequence in 1..=513 {
@@ -371,26 +648,6 @@ fn native_more_than_512_deltas_preserve_coordinates_with_a_drained_reader() -> a
     assert!(
         matches!(rx.try_recv()?, ChannelRenderEvent::Driver(ChatDriverEvent::Agent(envelope)) if matches!(&envelope.payload, AgentEvent::FinalAnswer(_)))
     );
-    Ok(())
-}
-
-#[test]
-fn native_actual_queue_backpressure_still_cancels_the_original_token() -> anyhow::Result<()> {
-    let (tx, _rx) = tokio::sync::mpsc::channel(super::CHANNEL_EVENT_QUEUE_CAPACITY);
-    let cancel = CancellationToken::new();
-    let sink = ChannelSurfaceSink::new(tx, cancel.clone());
-    for index in 0..super::CHANNEL_EVENT_QUEUE_CAPACITY {
-        let sequence = u64::try_from(index)?.saturating_add(1);
-        assert!(sink.on_event(agent_event(
-            sequence,
-            block(AssistantPhase::Commentary, "x", sequence, false)
-        )?));
-    }
-    assert!(!sink.on_event(agent_event(
-        65,
-        block(AssistantPhase::Commentary, "x", 65, false)
-    )?));
-    assert!(cancel.is_cancelled());
     Ok(())
 }
 
@@ -461,7 +718,7 @@ async fn native_confirmed_execution_a_stays_before_execution_b_progress_and_canc
 async fn native_confirmed_answer_and_cancellation_both_survive_exhausted_ordinary_output()
 -> anyhow::Result<()> {
     // 只构造旧版已有的render事件，最终沿原aggregate/transport生成OutboundMessage。
-    // 256条普通提示会耗尽原消息额度；使用飞书既有节流策略约需32秒，不改配额或时钟。
+    // 原展示总条数不再吞掉后继确认回答或取消通知。
     let mut events = (0..256)
         .map(|index| Ok(ChannelRenderEvent::Prompt(format!("message-{index}"))))
         .collect::<Vec<_>>();
@@ -489,7 +746,7 @@ async fn native_confirmed_answer_and_cancellation_both_survive_exhausted_ordinar
     .map_ok(|message| message.text)
     .try_collect::<Vec<_>>()
     .await?;
-    assert!(output.len() <= super::CHANNEL_OUTBOUND_TOTAL_MESSAGES);
+    assert_eq!(output.len(), 258);
     assert_eq!(
         output
             .iter()
@@ -532,7 +789,10 @@ async fn native_unknown_buffer_is_bounded_and_never_crosses_execution_identity()
         ),
     )?)])
     .await;
-    assert!(result.is_err());
+    assert!(
+        result?.is_empty(),
+        "unknown content has no public qualification or budget cancellation"
+    );
     Ok(())
 }
 
@@ -555,6 +815,26 @@ async fn native_incremental_same_block_is_joined_without_losing_or_repeating_del
     }
     events.push(Ok(ChannelRenderEvent::Terminal(TurnOutcome::Completed)));
     assert_eq!(texts(events).await?, vec!["先核对。"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_messages_accept_zero_first_sequence_and_keep_distinct_boundaries()
+-> anyhow::Result<()> {
+    for phase in [AssistantPhase::Commentary, AssistantPhase::PartialAnswer] {
+        let first = block(phase, "首片完整正文🙂", 0, true);
+        let mut second = block(phase, "下一条正文", 0, true);
+        if let AgentEvent::AssistantMessage { block } = &mut second {
+            block.block_id = "second-original-message".into();
+        }
+        let output = texts(vec![
+            render(agent_event(1, first)?),
+            render(agent_event(2, second)?),
+            Ok(ChannelRenderEvent::Terminal(TurnOutcome::Completed)),
+        ])
+        .await?;
+        assert_eq!(output, vec!["首片完整正文🙂", "下一条正文"]);
+    }
     Ok(())
 }
 
@@ -667,7 +947,7 @@ async fn native_empty_confirmation_does_not_consume_the_original_execution_slot(
 }
 
 #[tokio::test]
-async fn native_second_reserved_answer_is_an_explicit_projection_failure() -> anyhow::Result<()> {
+async fn native_multiple_confirmed_answers_survive_large_prior_output() -> anyhow::Result<()> {
     let mut events = (0..256)
         .map(|index| Ok(ChannelRenderEvent::Prompt(format!("message-{index}"))))
         .collect::<Vec<_>>();
@@ -708,7 +988,7 @@ async fn native_second_reserved_answer_is_an_explicit_projection_failure() -> an
             }
         }
     }
-    assert!(failed);
+    assert!(!failed);
     assert_eq!(
         messages
             .iter()
@@ -716,8 +996,14 @@ async fn native_second_reserved_answer_is_an_explicit_projection_failure() -> an
             .count(),
         1
     );
-    assert!(!messages.concat().contains("confirmed-second"));
-    assert!(messages.len() <= super::CHANNEL_OUTBOUND_TOTAL_MESSAGES);
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|text| text.contains("confirmed-second"))
+            .count(),
+        1
+    );
+    assert_eq!(messages.len(), 258);
     Ok(())
 }
 
@@ -903,7 +1189,7 @@ async fn original_tail_channel_execution(
     Vec<String>,
     Vec<echo_agent::agent::ExecutionStatus>,
 )> {
-    let (tx, rx) = tokio::sync::mpsc::channel(super::CHANNEL_EVENT_QUEUE_CAPACITY);
+    let (tx, rx) = tokio::sync::mpsc::channel(super::TEST_EVENT_CAPTURE_CAPACITY);
     let cancel = CancellationToken::new();
     let seen_final = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let reached_eof = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1096,7 +1382,7 @@ async fn native_hitl_response_target_and_settled_status_keep_original_foreground
 -> anyhow::Result<()> {
     use crate::hitl::{ChannelHumanLoopProvider, ChannelHumanLoopResolution};
     use echo_agent::human_loop::{HumanLoopProvider, HumanLoopRequest, HumanLoopResponse};
-    for channel in ["weixin", "qqbot", "feishu"] {
+    for channel in ["weixin", "qqbot", "feishu", "wecom"] {
         let hitl = ChannelHumanLoopProvider::new();
         let prompts = hitl.subscribe_prompts();
         let (driver_tx, driver_rx) = tokio::sync::mpsc::channel(4);
@@ -1215,7 +1501,7 @@ async fn native_hitl_response_target_and_settled_status_keep_original_foreground
 #[tokio::test]
 async fn native_runtime_final_notice_without_blocks_is_deduplicated_for_all_im_channels()
 -> anyhow::Result<()> {
-    for channel in ["weixin", "qqbot", "feishu"] {
+    for channel in ["weixin", "qqbot", "feishu", "wecom"] {
         let final_event = agent_event(
             1,
             AgentEvent::FinalAnswer("original-runtime-notice🙂".to_string()),
@@ -1246,7 +1532,7 @@ async fn native_hitl_timeout_and_reused_request_id_keep_original_foreground_owne
     use crate::foreground_turn::{ForegroundTurnControl, ForegroundTurnSurface};
     use crate::hitl::{ChannelHumanLoopProvider, ChannelHumanLoopResolution};
     use echo_agent::human_loop::{HumanLoopProvider, HumanLoopRequest, HumanLoopResponse};
-    for channel in ["weixin", "qqbot", "feishu"] {
+    for channel in ["weixin", "qqbot", "feishu", "wecom"] {
         let foreground = ForegroundTurnControl::default();
         let conversation = format!("native-timeout-{channel}");
         let lease = foreground.begin(
@@ -1605,4 +1891,59 @@ async fn native_im_diagnostics_remain_in_journal_while_failure_is_readable() -> 
         "两个root查询必须保同一conversation journal的原事实",
     );
     Ok(())
+}
+
+#[test]
+fn im_main_chat_history_has_input_and_confirmed_reply() -> anyhow::Result<()> {
+    crate::state::background_history_tests::run_test(|| async {
+        use crate::state::background_history_tests::{ANSWER, PROMPT, assert_dialogue, fixture};
+        use echo_agent::channels::{InboundMessage, MessageHandler, SessionConfig, SessionHandler};
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir()?;
+        let (state, owner) = fixture(root.path()).await?;
+        let coordinator = Arc::new(super::ChannelSessionCoordinator::new());
+        coordinator.bind_lifecycle_retention(Arc::downgrade(&owner));
+        let app = state.clone();
+        let observer = coordinator.clone();
+        let sessions = SessionHandler::new(
+            SessionConfig::default(),
+            move |instance: &echo_agent::channels::ChannelSessionInstance| {
+                Box::new(super::AppChannelMessageHandler::new(
+                    app.clone(),
+                    Arc::new(crate::webhook::WebhookEmitter::new()),
+                    app.session.foreground_turns.clone(),
+                    instance.clone(),
+                    coordinator.clone(),
+                )) as Box<dyn MessageHandler>
+            },
+        );
+        let message =
+            InboundMessage::new("qq", "sender", "chat", ChatType::Direct, PROMPT, "input");
+        let conversation = super::AppChannelMessageHandler::conversation_id(
+            &message.channel_id,
+            message.conversation_id(),
+            &message.sender_id,
+        );
+        let reply =
+            tokio::time::timeout(std::time::Duration::from_secs(15), sessions.handle(message))
+                .await??;
+        assert_eq!(reply.text.trim(), ANSWER);
+        // IM 可以在前台仍结算时收到正文。等待原输入泵和服务任务自然收尾，
+        // 再用独立分页读验证最终结果，不把第一条出站消息当成回合结束。
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while sessions.has_pending_work()
+                || observer
+                    .has_pending_service_work()
+                    .map_err(anyhow::Error::msg)?
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert_dialogue(&state, &conversation).await?;
+        sessions.close().await?;
+        Ok(())
+    })
 }

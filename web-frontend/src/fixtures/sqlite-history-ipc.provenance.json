@@ -1,0 +1,37 @@
+{
+  "schema": "echo-history-ipc-consumer-provenance-v2",
+  "capture": "r79",
+  "source": ".echo-semantic/local/sqlite-goal-20261113-r01/finalization-r01/history-ipc-wire-r79.json",
+  "bytes": 17216179,
+  "sha256": "5413f13e3bfeb1b964ede8be250c95287eff8c0b2b801d25ee758af3811e82ca",
+  "producer_sha256": {
+    "activity_projection": "c68cd9c49195b97196140faceaf8c0e63d64e39df6923abefdb2de056bb6fc6e",
+    "attachment_producer": "8224c0af900a050edae4b2a55f307797a537b0343d7fea2ff6559b555e5f56f2",
+    "content": "ea35e15bbf0702ff0266f7ebf45380d72689836557dbdc1d5823d80561761f09",
+    "conversations": "5108b19a98f9907136e2ef4cdc26b6792e3ca41d9e06698363c6503ea111f646",
+    "display": "42cd11bc1bba312115b32bf0e2c7acb605eee3b4c191d543bb0ba8f3cac5aa53",
+    "history": "64154a5b348519bdbdd17765fff7c2f0cb14ddee0cf94a27859a129149d16903",
+    "native_fields": "964975e40e1c178409326dbf2c637bbcd1109abf0952352f1969647ae945473f",
+    "prepared_turn_producer": "7a97408e598cf72cf5725e9354ee44eab00bdb71c6a659e38e4423d95e3b0b11",
+    "resource_projection": "3c94effa6bbf6d364e9b412d3145dac09bdfb117e3f1d7d1d89f789fe319cab8",
+    "synthetic_fixture": "ff5f86c28d6f58f7959e82a3c32e9b259be620984ec3cdd6b9c617d087d8f46c",
+    "tools": "1acbb4eb8339f2505b3d548e852e49c64f3d8c1e61fe1583922e978bd5da05cd"
+  },
+  "export_receipt": ".echo-semantic/local/sqlite-goal-20261113-r01/finalization-r01/gui-real-history-nine-wire-r79.receipt.json",
+  "export_receipt_sha256": "f854024de1f6f6dc40fa0e307fba9cc1e534f04d92cd7bc5d9eb5bb7e6c565c1",
+  "producer_executable_sha256": "f3f92737761ba628d846fcd2ba38fa0bee1100a80cba4df814a24607f0071d58",
+  "producer_binding": ".echo-semantic/local/sqlite-goal-20261113-r01/finalization-r01/validation-coordinator/gui-preview-r79-artifacts/supplemental-program-dep-source-binding.json",
+  "producer_binding_sha256": "c401452be07ff8a72facded6a991fe9f305f3fa778cf27217ed3225192e6356b",
+  "producer_source_freeze_sha256": "cd8ed91318b16d92531bad2e5bc0ec8ad44abb427d96a5e706e623004b981682",
+  "original_helper_failure_preserved": "gui-r79-post-no-run/binding.stderr",
+  "qualification": "actual Rust producer capture; frontend consumer replay not yet executed for this source",
+  "not_exercised": [
+    "actual_OS_GUI",
+    "model_send",
+    "provider",
+    "main_CI",
+    "release",
+    "branch_and_resend_command_execution",
+    "target_collision_tool_summary_response_not_exported"
+  ]
+}

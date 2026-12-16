@@ -67,7 +67,7 @@ pub fn discover_project_root(start: Option<&Path>) -> Option<PathBuf> {
 /// supplied working directory/current process directory.
 ///
 /// The returned path is the authority for repository `AGENTS.md` files and
-/// project-local `.eko/skills/`. EKO workspace data remains a separate root.
+/// project-local `.echo/skills/`. EKO workspace data remains a separate root.
 pub fn resolve_project_root(project: Option<&str>, working_dir: Option<&Path>) -> Option<PathBuf> {
     let candidate = project
         .filter(|value| !value.trim().is_empty())

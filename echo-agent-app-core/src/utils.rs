@@ -22,7 +22,7 @@ pub fn find_project_root_with_file_system(
 ) -> echo_agent::error::Result<Option<PathBuf>> {
     const VCS_MARKERS: &[&str] = &[".git", ".hg", ".svn"];
     const FALLBACK_MARKERS: &[&str] = &[
-        ".eko",
+        ".echo",
         "Cargo.toml",
         "package.json",
         "go.mod",

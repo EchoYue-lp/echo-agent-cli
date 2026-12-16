@@ -1,4 +1,4 @@
-# ADR 0057：原生消息消费与 Eclip 进度报告策略
+# ADR 0057：原生消息消费与 Echo 进度报告策略
 
 ## 状态
 
@@ -276,7 +276,7 @@ Root 对精候选四文件独审 pass C0/I0/M0 后，本切点只正式采用原
 
 新夹具明确是受控合成 Model（MockLlmClient／MockTool），经原 unattended／RunTurn／Driver／sink／共享 log／strict cold consumer；不是旧 Cron payload replay，也不是 App/native 通过。第二例保留缺 publication、缺 Settled、foreign owner、产品 failed 及真正 cold reopen 的验证目标。当前只做正式测试源码／Source 和命令 packet 准备，尚未 CLI NoRun／实际 list／Rust RED／GREEN；类型与 warning 资格未取得。只有实际新程序 list 各确1、在精基线上取得目标 RED，再在 F 真实 GREEN／冻结及 Root 精组合授权后取得同 selector GREEN，才可声明相应 producer／consumer 修复。
 
-F Source 正经历独立 test-only RED→fix 阶段，当前不运行 CLI Cargo、不计算或宣称最终 consumer、不改 policy／Cargo.lock／R03 已过源码；风险摘要绑定须由 Root 在最终精 source 组稳定后另行批准。源审、静态检查或旧 R03 library consumer 不能代替后台 App 已修。所有 Eclip GUI／AX／焦点／截图／消息触发／重开退出动作继续禁止；既有真实 Run 与 UserRoot／Auth／配置／MCP／通知状态不改。
+F Source 正经历独立 test-only RED→fix 阶段，当前不运行 CLI Cargo、不计算或宣称最终 consumer、不改 policy／Cargo.lock／R03 已过源码；风险摘要绑定须由 Root 在最终精 source 组稳定后另行批准。源审、静态检查或旧 R03 library consumer 不能代替后台 App 已修。所有 Echo GUI／AX／焦点／截图／消息触发／重开退出动作继续禁止；既有真实 Run 与 UserRoot／Auth／配置／MCP／通知状态不改。
 
 本次没有公共 API／协议／示例调用形状变化，仅新增现有 library consumer 的回归测试并记录约束与未验证状态，examples 不需新增调用；官网本切点不复制或更新，后续由 Root 在正式组合与真实验证后按其独立 owner 流程处理。三个生产源码 patch、原 publication 权威和 reader 均保持原基底，正式修复与必要资源仍待 Root 下一精 GO。
 
@@ -320,7 +320,7 @@ GUI 重开和最终 App 仍须按免安装 SSH 运维计划分别验收，不以
 
 本节是上文“每次safe-point或查询”调度表述的明确后继。原实现对尚未需要裁剪的小stream，
 也在每次确认的safe-point上推进并持久保存派生coverage，给输入准入与结算增加同步写。
-本次取舍只调整Eclip应用的派生投影何时调度，不改变Framework checkpoint、原journal、
+本次取舍只调整Echo应用的派生投影何时调度，不改变Framework checkpoint、原journal、
 输入身份、确认状态或持久化合同。
 
 本后继参考[Martin Fowler的Event Sourcing](https://martinfowler.com/eaaDev/EventSourcing.html)，
@@ -346,3 +346,20 @@ foreign反控只在注入前调用原reader物化各自合法generation；后续
 后续仍真实删除派生目录、执行原cold-first及默认prune。超限safe-point的完整durability、
 coverage和物理裁剪必须由被测调用完成，不能由后置oracle补完。既有from-1覆盖、旧缺coverage
 的typed Gap、固定head、原publications/usage/presentation、degraded及pin验收均继续适用。
+
+## 2026-11-11 后继：可信 Result 回执与可读正文分开展示
+
+Subagent 终态输出的展示适配改为按来源判定，而不是按尾部字符串猜测：
+
+- 只有尾部完整 `## Result` fenced JSON 的 `contract_version`、`status` 和 `summary`
+  与该 run 已解析的 `SubagentOutcome` 完全一致时，才把该区段视为可信内部回执；正文取
+  heading 之前的可读内容。
+- 可信回执不再进入默认正文，而是在摘要和右栏详情的“结构化回执（原始记录）”中保留原文
+  和复制能力；同一 `subagentOutcomePresentation` 同时供主时间线摘要、右栏详情和原生
+  最终内容使用。
+- 尾部不完整、解析失败、来源或字段不匹配时保留原始文本，并显示简短的未识别提示；
+  `JSON status=completed` 不能把实际 failed/cancelled 的运行显示为完成。
+- 用户主动请求的 JSON、普通代码块中的 `summary`/`contract_version` 和旧无来源回答均由
+  通用 `MarkdownContent` 原样渲染，不做全局过滤。
+- 流式阶段只在明确进入 Result 区段（完整/部分 heading 或 json fence 候选）时暂存尾部，
+  这是可重建的 UI 投影，不修改 run.events、canonical 历史或用户复制内容。

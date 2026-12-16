@@ -1,4 +1,4 @@
-# Eclip 配置指南
+# Echo 配置指南
 
 ## GUI 设置入口
 
@@ -24,7 +24,7 @@ QQ、飞书和个人微信统一从“设置 → 基础与扩展 → IM 渠道�
 
 ## 最大子智能体层数
 
-在 GUI“设置 → 基础配置”或 Eclip 独有的顶层 YAML 字段中设置。只接受整数 1、2、3，默认 1；主智能体为第 0 层。仅对新运行/turn 生效，已运行任务及同 Run 新任务、重试和恢复保持原绑定。非法配置文件明确失败，不静默加载默认配置。
+在 GUI“设置 → 基础配置”或 Echo 独有的顶层 YAML 字段中设置。只接受整数 1、2、3，默认 1；主智能体为第 0 层。仅对新运行/turn 生效，已运行任务及同 Run 新任务、重试和恢复保持原绑定。非法配置文件明确失败，不静默加载默认配置。
 
 ```yaml
 max_subagent_depth: 1
@@ -34,22 +34,22 @@ max_subagent_depth: 1
 
 ## 配置位置与优先级
 
-Eclip 在 app-core 中拥有 `EkoConfig` 与 `~/.eko` 数据根。runtime bootstrap 只选择
+Echo 在 app-core 中拥有 `EkoConfig` 与 `~/.echo` 数据根。runtime bootstrap 只选择
 framework `FrameworkConfig` 所需的 provider-neutral 字段、typed `PermissionMode` 和显式
-路径；framework 不发现 Eclip 配置文件。
-`EKO_DATA_DIR` 可以覆盖整个产品数据根，适合测试或隔离实例。
+路径；framework 不发现 Echo 配置文件。
+绝对 `EKO_DATA_DIR` 可以覆盖整个产品数据根，适合测试或隔离实例。GUI 启动只接受绝对路径，显式相对路径报错。默认用户根为 `~/.echo`，工作区与项目状态目录为 `.echo/`；旧 `.eko` 数据原样保留，不自动搬迁、合并、删除或回读。
 
 主配置查找顺序：
 
 1. `--config <path>`
 2. `EKO_CONFIG`
 3. `./eko.yaml`
-4. `~/.eko/config.yaml`
+4. `~/.echo/config.yaml`
 
 GUI、IM与cron读取同一份 `EkoConfig`；独立console产品不再是配置消费者。GUI 变更通过统一 AppState mutation
 原子保存；包含密钥的配置在 Unix 上写成 `0600`。
 
-Eclip channel 通过 `AgentPool` 复用与其它 surface 相同的 provider/model 解析和显式
+Echo channel 通过 `AgentPool` 复用与其它 surface 相同的 provider/model 解析和显式
 `LlmClient`，不调用 framework 的 `AgentChannelHandler` 便捷构造器。framework 独立复用方
 使用 `AgentChannelHandler::from_config` 时必须显式传入 `LlmConfig`，或使用
 `from_config_with_client` 传入已构造的共享 client；不存在默认 LLM 或环境变量回退。
@@ -59,7 +59,7 @@ Eclip channel 通过 `AgentPool` 复用与其它 surface 相同的 provider/mode
 GUI 用户优先在“设置 → 模型”中管理 Provider 和模型。手写 YAML 时可从
 `config/eko.example.yaml` 开始，核心结构如下：
 
-Eclip 已取消 `temperature` 配置与界面参数；连接测试、doctor、主 Agent、只读及写入 Subagent、
+Echo 已取消 `temperature` 配置与界面参数；连接测试、doctor、主 Agent、只读及写入 Subagent、
 IM/cron 的共用装配和模型热换均不发送该参数。推理深度（thinking/reasoning）、最大输出 tokens
 和上下文窗口仍按各自已有合同处理，取消 temperature 不代表模型支持所有推理参数。
 旧文件中的该字段不再进入模型配置或请求；本次程序修改不会重写用户的真实配置文件。
@@ -129,6 +129,16 @@ logging:
 
 ## Provider 与模型
 
+在 **设置 → 模型 → 添加 Provider** 选择 Kimi、GLM、DeepSeek 或自定义。预设会填入官方根地址。GLM 可选择标准 API 或 Coding Plan。填写对应的 API Key 或配置下表中的环境变量，保存后选择模型。每次切换预设都会清空未保存的密钥。自定义入口保留自选地址、模型 ID 和协议。
+
+| 预设 | 密钥环境变量 | 思考选项 |
+| --- | --- | --- |
+| Kimi | `MOONSHOT_API_KEY` | K3 系列为低、高、最高，默认最高。K2.7 Code 始终开启，K2.6 可以开关 |
+| GLM | `ZHIPU_API_KEY` | 5.4 和 5.3 系列为低、高、最高，默认最高。5.2 为关闭、高、最高。支持思考的 4.5 至 5.1 型号提供开关 |
+| DeepSeek | `DEEPSEEK_API_KEY` | Flash 和 V4 Pro 为关闭、低、高、最高，默认高 |
+
+“自动”使用服务端默认行为，切换默认模型后回到自动。使用中转时填写实际模型 ID，网关还需支持该协议的思考参数。若网关自行改名，Echo 可能无法判断可用档位。
+
 Provider 保存共享连接与认证；模型保存调用协议、输入能力和模型参数。运行时不根据
 品牌名猜协议。
 
@@ -152,7 +162,7 @@ GUI沿原配置保存接口管理Provider密钥；环境变量仍按`api_key_env
 顶层 `model` 只保存 `default_model_id`；connection、credential、protocol、sampling 与
 context 字段不会再镜像到这里；该 section 的未知字段会被拒绝。
 
-`agent` section 直接反序列化为 framework `AgentSettings`。Eclip 只提供产品默认值，不再
+`agent` section 直接反序列化为 framework `AgentSettings`。Echo 只提供产品默认值，不再
 维护平行的 Agent settings DTO。
 
 本地 OpenAI-compatible 服务示例：
@@ -183,10 +193,12 @@ GUI压缩面板及保留应用入口沿当前策略处理可选重点文本；�
 Goal、recovery capsule 和最近用户 steer 由 TaskRuntime projection 保留，完整历史仍由
 ConversationStore 保存。详见 [ADR 0048](./adr/0048-context-compression-product-policy.md)。
 
-Eclip 主 Agent 不设置固定的推理／工具迭代轮数上限，持续执行至完成或取消；基础配置不提供该参数。
+Echo 主 Agent 不设置固定的推理／工具迭代轮数上限，持续执行至完成或取消；基础配置不提供该参数。
 旧配置文件中的 `agent.max_iterations` 会被忽略，保存时不再写出。
+内置只读、可写 Subagent 及其 Fork 实例默认同样不设置固定迭代轮数上限；自定义角色可通过
+`max_turns` 显式指定有限上限，未声明时不会回落到框架默认的 10 轮。
 
-工具、workspace memory 与 human-loop 是 Eclip 固定启用的完整 Agent 能力；Eclip YAML 不接受
+工具、workspace memory 与 human-loop 是 Echo 固定启用的完整 Agent 能力；Echo YAML 不接受
 framework 通用的 `enable_tools`、`enable_memory`、`enable_human_in_loop` 开关。
 
 | 字段                     | 含义                                                         |
@@ -198,8 +210,8 @@ framework 通用的 `enable_tools`、`enable_memory`、`enable_human_in_loop` �
 | `compress_window`        | 默认 `0`：近期原文按窗口 25%、至多 20K token 选择完整 turn；正数显式使用旧消息条数上限 |
 | `subagent_timeout_secs`  | Subagent 派发默认超时；`0` 表示无超时                        |
 
-Eclip 的 workspace memory 由文件化 layered memory 管理。不要在应用配置里启用 SQLite
-store；framework 的其它复用方是否使用 SQLite 与 Eclip 无关。
+Echo 的 workspace memory 由文件化 layered memory 管理。不要在应用配置里启用 SQLite
+store；framework 的其它复用方是否使用 SQLite 与 Echo 无关。
 
 ## MCP
 
@@ -208,7 +220,7 @@ MCP 配置源优先级：
 1. `--mcp-config <path>`
 2. YAML `mcp.config_path`
 3. `MCP_CONFIG_PATH`
-4. `~/.eko/mcp.json`
+4. `~/.echo/mcp.json`
 
 ```json
 {
@@ -225,42 +237,21 @@ MCP 配置源优先级：
 }
 ```
 
-Eclip 对用户配置的 MCP 不做权限级拦截。stdio 命令只做明显输入校验；HTTP endpoint
+Echo 对用户配置的 MCP 不做权限级拦截。stdio 命令只做明显输入校验；HTTP endpoint
 允许本地/内网明文地址，远程地址要求 HTTPS。Plugin 与用户 MCP 同名时，用户配置优先。
 所有配置 mutation 进入 `ExtensionControlService` 并由 `McpConfigRuntime` durable commit +
 真实 reconcile；health 按 captured workspace authority scope 保存，不读取 bootstrap Agent 的
 全局 map。
 
-## Browser 与 Chrome
-
-Browser runtime 默认启动托管 `@playwright/mcp` sidecar。常用环境变量：
-
-```bash
-EKO_BROWSER_ENABLED=true
-EKO_BROWSER_HEADLESS=false
-EKO_BROWSER_NODE=node
-EKO_BROWSER_NPM=npm
-EKO_BROWSER_NPX=npx
-EKO_BROWSER_MCP_PACKAGE=@playwright/mcp@latest
-EKO_BROWSER_PROFILE_DIR=~/.eko/browser/profiles/managed
-EKO_BROWSER_OUTPUT_DIR=~/.eko/browser/output
-EKO_BROWSER_SESSION_DIR=~/.eko/browser/sessions
-EKO_BROWSER_STARTUP_TIMEOUT_SECS=60
-EKO_BROWSER_EXTENSION_ENABLED=true
-EKO_BROWSER_EXTENSION_TOKEN=replace-with-extension-token
-```
-
-`EKO_BROWSER_ALLOWED_DOMAINS` 和 `EKO_BROWSER_BLOCKED_DOMAINS` 接受逗号分隔列表。需要
-现有 Chrome 登录态时安装 Playwright Extension，并把扩展 token 配到
-`EKO_BROWSER_EXTENSION_TOKEN`。托管 Chromium 与 Chrome extension backend 可同时存在。
+浏览器自动化通过用户自行配置的 MCP 服务提供；应用不再内置或自动启动 Playwright MCP。
 
 ## Hooks 与 Webhooks
 
 Hook 合并顺序从低到高：
 
 1. `eko.yaml` 内嵌 `hooks`
-2. `~/.eko/hooks.yaml`
-3. `<project>/.eko/hooks.yaml`
+2. `~/.echo/hooks.yaml`
+3. `<project>/.echo/hooks.yaml`
 
 config watcher 监听 create/modify/remove 和原子保存；Hooks 通过 `ExtensionControlService` 热发布。修改 model/MCP/runtime topology 仍应通过
 对应统一 mutation 或重启，不依赖通用文件 watcher 猜测重建。Hook reload 使用 admission
@@ -280,12 +271,12 @@ secret 用于 HMAC-SHA256 签名，不会写入普通事件日志。
 
 ## Plugin 与 Skill
 
-- 用户 Plugin：`~/.eko/plugins/`
+- 用户 Plugin：`~/.echo/plugins/`
 - Project Plugin：`<project>/.echo-agent/plugins/`
 - Local Plugin：`<project>/.echo-agent/plugins.local/`
-- 用户 Skill：`~/.eko/skills/`
-- 项目 Skill：`<project>/.eko/skills/`
-- Skill 启用状态：`~/.eko/enabled-skills.json`
+- 用户 Skill：`~/.echo/skills/`
+- 项目 Skill：`<project>/.echo/skills/`
+- Skill 启用状态：`~/.echo/enabled-skills.json`
 
 Plugin 使用根 `plugin.json` 和固定组件位置。Skill 安装、启用和上游同步见
 [Skill 同步](./operations/skill-sync.md)。
@@ -296,30 +287,30 @@ Plugin 使用根 `plugin.json` 和固定组件位置。Skill 安装、启用和�
 flat Skill map，每项为 `{enabled}`，通过同目录 staging 与 `atomic_write` 原子替换。
 旧文件中的 `category`、`baseline`、generation、operation identity、content identity 与
 repair debt 字段会被忽略，但已有外部 Skill 的 `enabled` 选择会保留。损坏或不可读配置
-回退空集合并记录 warn；Eclip 不再生成默认启用集。项目 Skill 由当前项目的运行时直接发现，
+回退空集合并记录 warn；Echo 不再生成默认启用集。项目 Skill 由当前项目的运行时直接发现，
 不写入用户启用文件，也不受用户 Skill 的卸载操作影响。
 
 `ExtensionControlService` 在同一 mutation 锁内写文件，再向 global seed、已加载 workspace
 和 AgentPool 发布。`SkillSyncReceipt` 只返回本次操作的 `Settled` 或 `Degraded` 即时结果及
 逐 target 错误。文件已写但运行时同步失败时不回滚配置；下一次 Skill 操作、应用启动或
-workspace load 会重新读取 flat policy 并收敛，不保留精确重放状态。Eclip 不扫描源码树
+workspace load 会重新读取 flat policy 并收敛，不保留精确重放状态。Echo 不扫描源码树
 `skills/`，也不向 Agent 注入方法论 baseline；仓库 `.agents/skills/` 仅用于开发协作。
 
 ## 项目指令
 
-Eclip 使用当前项目标准 `AGENTS.md` / `AGENTS.override.md` 的 root-to-cwd chain，并组合 Eclip 自己的
-用户/项目/本地记忆投影。应用不会把 `.echo-agent/AGENT.md` 或 `CLAUDE.md` 当成 Eclip
+Echo 使用当前项目标准 `AGENTS.md` / `AGENTS.override.md` 的 root-to-cwd chain，并组合 Echo 自己的
+用户/项目/本地记忆投影。应用不会把 `.echo-agent/AGENT.md` 或 `CLAUDE.md` 当成 Echo
 项目指令来源。
 
-常用 Eclip 文件：
+常用 Echo 文件：
 
-- `~/.eko/user.md`：用户级长期偏好
-- `<project>/.eko/learned-rules.md`：无独立 workspace 时的已采纳项目规则；链接 workspace
-  使用 `<workspace>/.eko/learned-rules.md`
-- `<cwd>/.eko/local.md`：本机/目录级说明
+- `~/.echo/user.md`：用户级长期偏好
+- `<project>/.echo/learned-rules.md`：无独立 workspace 时的已采纳项目规则；链接 workspace
+  使用 `<workspace>/.echo/learned-rules.md`
+- `<cwd>/.echo/local.md`：本机/目录级说明
 
 项目根及其子目录中的 `AGENTS.md` 会进入同一个 instruction projection；链接 workspace 的
-项目根由 `Workspace.project_root` 指定。`.eko/AGENTS.md`
+项目根由 `Workspace.project_root` 指定。`.echo/AGENTS.md`
 不是产品指令源，也不会被重命名为 `learned-rules.md`。详见
 [ADR 0028](./adr/0028-current-product-schema-authority.md)。
 
@@ -335,7 +326,7 @@ FEISHU_APP_ID=...
 FEISHU_APP_SECRET=...
 ```
 
-飞书支持 `long_poll` 与 `webhook`。Channel 是完整 Agent surface，使用与GUI及原后台触发相同的chat driver、TaskRuntime、HITL 和 memory 权威。framework 与 Eclip 都按
+飞书支持 `long_poll` 与 `webhook`。Channel 是完整 Agent surface，使用与GUI及原后台触发相同的chat driver、TaskRuntime、HITL 和 memory 权威。framework 与 Echo 都按
 `channel_id + conversation_id + sender_id` 隔离会话；同一群聊的不同 sender 不共享 Agent
 上下文、TaskRun、cache 或 foreground control。timeout/reset 会轮换 Agent runtime/checkpoint/cache
 identity，但保留稳定产品 transcript 与 TaskRun；旧 incarnation 在 foreground/lease 与 pool
@@ -364,7 +355,7 @@ channels:
 群聊、媒体及混合媒体不执行残余文字。不安装 OpenClaw Gateway，也不接管桌面微信。
 
 定时任务页可为准确的 task definition 启用微信结果通知，目标为已连接账号的扫码本人；需先从手机发过单聊以取得原 context reference。
-`notifications` 属于 Eclip 配置，不向通用 CronTask 添加产品字段。原 occurrence 准入在同一 TaskRuntime journal 提交中冻结 account、credential generation、peer、context reference、workspace、channel conversation 和 definition。
+`notifications` 属于 Echo 配置，不向通用 CronTask 添加产品字段。原 occurrence 准入在同一 TaskRuntime journal 提交中冻结 account、credential generation、peer、context reference、workspace、channel conversation 和 definition。
 之后改配置、切项目或重新授权不重选已准入目标。真实完成结果与产物引用沿原 DeliveryLedger/TaskRuntime journal 投递；通知失败或 Unknown 不改任务结果、不重跑 prompt，潜在已发送的 Unknown 不自动重发。
 窗口、额度、无 context 或重启后主动发送是否被服务接受均须实际验证，不能承诺必达。
 
@@ -382,7 +373,7 @@ channels:
 
 | 变量                         | 用途                               |
 | ---------------------------- | ---------------------------------- |
-| `EKO_DATA_DIR`               | 覆盖 `~/.eko` 数据根               |
+| `EKO_DATA_DIR`               | 覆盖 `~/.echo` 数据根               |
 | `EKO_CONFIG`                 | 主配置文件                         |
 | `MODEL_NAME`                 | 桌面`--model`选择覆盖               |
 | `MCP_CONFIG_PATH`            | MCP 配置文件                       |
@@ -396,7 +387,7 @@ Provider API Key 使用各 Provider 的 `api_key_env`，无需维护固定厂商
 
 ## IM 人工请求的回复身份
 
-Eclip 渠道中的每个活动审批、输入或选择提示都会给出 response target。使用 `/reply <response-target> <answer>` 回复，使用 `/reply <response-target> /cancel` 拒绝。审批继续支持 `y`、`a`、`n [reason]`、`m [feedback]`；选择沿原选项数字或名称；自由输入保留 answer 后缀的中文、emoji 与换行。有 pending 时裸文本不回答请求。缺失、旧、非 front 或其它会话的 target 明确拒绝且不进入普通聊天；无 pending 的普通文本仍可聊天。
+Echo 渠道中的每个活动审批、输入或选择提示都会给出 response target。使用 `/reply <response-target> <answer>` 回复，使用 `/reply <response-target> /cancel` 拒绝。审批继续支持 `y`、`a`、`n [reason]`、`m [feedback]`；选择沿原选项数字或名称；自由输入保留 answer 后缀的中文、emoji 与换行。有 pending 时裸文本不回答请求。缺失、旧、非 front 或其它会话的 target 明确拒绝且不进入普通聊天；无 pending 的普通文本仍可聊天。
 
 submitted 不等于原 provider/dispatcher 已选定的 effective answer。GUI 回复携带原投递 scope/target，不因切页重绑，缺 target 的历史事件不重新激活。合同与待完成的 Rust/native、实际双端组合及 IM/cron 验收边界见 [ADR0053](adr/0053-im-cron-gui-control.md)。身份源码 checkpoint 不表示完整渠道管理页或原生平台投递已验证。
 
@@ -425,11 +416,11 @@ style provider 进入绑定，纯 theme 颜色不进入。来源缺失或变化�
 `--channels`参数退出。桌面仅保留model/project/config/MCP override四字段及原优先级。
 旧用户配置和数据文件不随源码删除清理；保存、迁移及错误仍走原配置owner。
 GUI PTY／SSH终端、Agent shell、IM、cron、Task/Subagent、附件、HITL和共享恢复继续保留。
-包仍名`echo-agent-cli`，identifier与`~/.eko`／workspace `.eko`路径不改。
+包仍名 `echo-agent-cli`，identifier 保持 `com.eko.desktop`；默认数据根为 `~/.echo`，workspace 状态目录为 `.echo/`。
 
 
-### Eclip 产品身份与 Provider 请求头
+### Echo 产品身份与 Provider 请求头
 
-GUI 产品名统一为 **Eclip**；窗口、启动/崩溃弹窗、默认助手身份和包描述均沿用此名称。历史 `EKO_*` 环境变量、`.eko` 数据目录和 `com.eko.desktop` 应用标识继续定位现有实例与用户数据。
+GUI 产品名统一为 **Echo**；窗口、启动/崩溃弹窗、默认助手身份和包描述均沿用此名称。历史 `EKO_*` 环境变量和 `com.eko.desktop` 应用标识继续保留。默认数据目录使用 `.echo`。旧 `.eko` 文件原样保留，不自动搬迁、合并、删除或回读；切换后如需使用原数据，可显式设置绝对 `EKO_DATA_DIR` 指向原用户根，其中工作区内部状态仍须采用 `.echo/` 布局。
 
-Eclip 在共享模型客户端组装路径统一设置 `User-Agent: Eclip/<应用核心包版本>`，当前为 `Eclip/1.0.0`。GUI 连接测试、真实对话、Subagent 与后台模型调用复用该路径，Chat Completions、Responses、Anthropic 的普通和流式请求均携带真实身份。无需改 Key、模型或添加 Provider 配置；对于本次 Ls-ds 的 `abuse_rule_rejected`，缺少该头是已通过真实请求对照确认的触发条件。
+Echo 在共享模型客户端组装路径统一设置 `User-Agent: Echo/<应用核心包版本>`，当前为 `Echo/1.0.0`。GUI 连接测试、真实对话、Subagent 与后台模型调用复用该路径，Chat Completions、Responses、Anthropic 的普通和流式请求均携带真实身份。无需改 Key、模型或添加 Provider 配置；对于本次 Ls-ds 的 `abuse_rule_rejected`，缺少该头是已通过真实请求对照确认的触发条件。

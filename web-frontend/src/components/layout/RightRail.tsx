@@ -5,7 +5,7 @@ import { useWorkspaceStore } from '../../stores/workspaceStore';
 import { useConversationStore } from '../../stores/conversationStore';
 import { productDataScope } from '../../lib/productDataScope';
 import { TaskRuntimePanel } from '../task/TaskRuntimePanel';
-import { taskTimestamp } from '../task/TaskRuntimeList';
+import { taskTimestamp } from '../task/TaskRuntimePanel';
 import type { TaskRun } from '../../generated';
 import { taskRunSourceLabel } from '../../lib/taskRunPresentation';
 
@@ -13,6 +13,7 @@ const STATUS: Record<TaskRun['status'], string> = {
   pending: '待执行',
   running: '执行中',
   paused: '已暂停',
+  interrupted: '已中断',
   cancelled: '已取消',
   failed: '失败',
   completed: '已完成',
@@ -50,11 +51,11 @@ export function RightRail() {
   return (
     // 让绝对定位的读屏标签也归属内部滚动区域，避免撑出整个三栏布局的滚动范围。
     <div className="relative h-full min-h-0 overflow-y-auto">
-      <section className="eko-task-history" aria-label="正式任务运行历史">
+      <section className="eko-task-history" aria-label="目标运行历史">
         <header>
           <div>
             <h2>运行历史</h2>
-            <p>当前工作空间的正式任务</p>
+            <p>当前工作空间的目标运行</p>
           </div>
           <button
             type="button"

@@ -1,7 +1,10 @@
 include!("limits.rs");
-include!("run.rs");
 include!("dispatch.rs");
-include!("review.rs");
-include!("unattended.rs");
 include!("events.rs");
-include!("tests.rs");
+include!("resume.rs");
+
+#[cfg(test)]
+#[path = "native_projection_tests.rs"]
+mod native_projection_tests;
+
+include!("run_contract_tests.rs");

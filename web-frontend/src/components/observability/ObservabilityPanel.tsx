@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useWorkspaceStore } from '../../stores/workspaceStore';
+import { productDataScope, productDataScopeKey } from '../../lib/productDataScope';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Braces,
@@ -15,8 +17,11 @@ import {
 import {
   runDiagnosticsApi,
   type DiagnosticRunSummary,
+  type DiagnosticReadScope,
   type LlmContextBreakdown,
   type RunDiagnostics,
+  type RunDiagnosticsPage,
+  type TraceEventContentRef,
 } from '../../api/endpoints';
 
 const CONTEXT_PARTS: Array<{
@@ -79,57 +84,241 @@ function Stat({ label, value }: { label: string; value: string }) {
 }
 
 export function ObservabilityPanel() {
-  const [runs, setRuns] = useState<DiagnosticRunSummary[]>([]);
+  const workspace = useWorkspaceStore((state) => state.current);
+  const requestedScope = productDataScope(workspace);
+  const scopeKey = productDataScopeKey(requestedScope);
+  const currentScopeKey = useRef(scopeKey);
+  currentScopeKey.current = scopeKey;
+  const [readScope, setReadScope] = useState<DiagnosticReadScope | null>(null);
+  const scopeActive = !!readScope && productDataScopeKey(readScope) === scopeKey;
+  const [loadedRuns, setRuns] = useState<DiagnosticRunSummary[]>([]);
+  const runs = scopeActive ? loadedRuns : [];
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [diagnostics, setDiagnostics] = useState<RunDiagnostics | null>(null);
+  const [loadedDiagnostics, setDiagnostics] = useState<RunDiagnostics | null>(null);
+  const diagnostics = scopeActive ? loadedDiagnostics : null;
+  const [page, setPage] = useState<RunDiagnosticsPage | null>(null);
+  const [fullDiagnostics, setFullDiagnostics] = useState(false);
+  const [eventRead, setEventRead] = useState<{
+    loading: boolean;
+    text: string | null;
+    error: string | null;
+  } | null>(null);
+  const listGeneration = useRef(0);
+  const detailGeneration = useRef(0);
+  const eventGeneration = useRef(0);
   const [loadingRuns, setLoadingRuns] = useState(false);
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadRuns = useCallback(async () => {
+    const generation = ++listGeneration.current;
+    const request = {
+      workspaceId: requestedScope.workspaceId,
+      workspaceGeneration: requestedScope.workspaceGeneration,
+    };
+    const requestKey = productDataScopeKey(request);
+    const owns = () =>
+      generation === listGeneration.current && currentScopeKey.current === requestKey;
     setLoadingRuns(true);
     setError(null);
     try {
-      const nextRuns = await runDiagnosticsApi.list();
-      setRuns(nextRuns);
-      setSelectedId((current) => {
-        if (current && nextRuns.some((run) => run.diagnostic_id === current)) return current;
-        return nextRuns[0]?.diagnostic_id ?? null;
-      });
+      const response = await runDiagnosticsApi.list(request);
+      if (!owns()) return;
+      if (
+        response.workspace_id !== request.workspaceId ||
+        response.workspace_generation !== request.workspaceGeneration ||
+        !response.database_id ||
+        !Array.isArray(response.runs)
+      )
+        throw new Error('诊断列表不属于原工作区代次或物理数据库');
+      setReadScope({ ...request, databaseId: response.database_id });
+      setRuns(response.runs);
+      setSelectedId((current) =>
+        current && response.runs.some((run) => run.diagnostic_id === current)
+          ? current
+          : (response.runs[0]?.diagnostic_id ?? null)
+      );
     } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
+      if (owns()) setError(loadError instanceof Error ? loadError.message : String(loadError));
     } finally {
-      setLoadingRuns(false);
+      if (owns()) setLoadingRuns(false);
     }
-  }, []);
+  }, [requestedScope.workspaceId, requestedScope.workspaceGeneration]);
 
   useEffect(() => {
+    setReadScope(null);
+    setRuns([]);
+    setSelectedId(null);
     void loadRuns();
+    return () => {
+      listGeneration.current += 1;
+      detailGeneration.current += 1;
+      eventGeneration.current += 1;
+    };
   }, [loadRuns]);
 
   useEffect(() => {
-    if (!selectedId) {
+    if (!selectedId || !readScope || !scopeActive) {
       setDiagnostics(null);
       return;
     }
     let active = true;
+    const generation = ++detailGeneration.current;
+    eventGeneration.current += 1;
+    setDiagnostics(null);
+    setPage(null);
+    setFullDiagnostics(false);
+    setEventRead(null);
     setLoadingDetails(true);
     setError(null);
     void runDiagnosticsApi
-      .get(selectedId)
+      .get(readScope, selectedId)
       .then((value) => {
-        if (active) setDiagnostics(value);
+        if (
+          active &&
+          generation === detailGeneration.current &&
+          currentScopeKey.current === productDataScopeKey(readScope)
+        ) {
+          if (
+            value.diagnostics.diagnostic_id !== selectedId ||
+            value.aggregation_scope !== 'event_page'
+          )
+            throw new Error('诊断页不属于所选运行');
+          setDiagnostics(value.diagnostics);
+          setPage(value);
+        }
       })
       .catch((loadError: unknown) => {
-        if (active) setError(loadError instanceof Error ? loadError.message : String(loadError));
+        if (
+          active &&
+          generation === detailGeneration.current &&
+          currentScopeKey.current === productDataScopeKey(readScope)
+        )
+          setError(loadError instanceof Error ? loadError.message : String(loadError));
       })
       .finally(() => {
-        if (active) setLoadingDetails(false);
+        if (
+          active &&
+          generation === detailGeneration.current &&
+          currentScopeKey.current === productDataScopeKey(readScope)
+        )
+          setLoadingDetails(false);
       });
     return () => {
       active = false;
+      detailGeneration.current += 1;
+      eventGeneration.current += 1;
     };
-  }, [selectedId]);
+  }, [selectedId, readScope, scopeActive]);
+
+  const loadDetails = async (full: boolean) => {
+    if (!selectedId || !readScope || !scopeActive || loadingDetails) return;
+    const generation = ++detailGeneration.current;
+    eventGeneration.current += 1;
+    setLoadingDetails(true);
+    setError(null);
+    setEventRead(null);
+    try {
+      if (full) {
+        const value = await runDiagnosticsApi.full(readScope, selectedId);
+        if (
+          generation !== detailGeneration.current ||
+          currentScopeKey.current !== productDataScopeKey(readScope)
+        )
+          return;
+        if (value.diagnostic_id !== selectedId) throw new Error('完整诊断不属于所选运行');
+        setDiagnostics(value);
+        setPage(null);
+        setFullDiagnostics(true);
+      } else {
+        const value = await runDiagnosticsApi.get(readScope, selectedId, page?.next_cursor);
+        if (
+          generation !== detailGeneration.current ||
+          currentScopeKey.current !== productDataScopeKey(readScope)
+        )
+          return;
+        if (
+          value.diagnostics.diagnostic_id !== selectedId ||
+          value.aggregation_scope !== 'event_page'
+        )
+          throw new Error('诊断页不属于所选运行');
+        setDiagnostics(value.diagnostics);
+        setPage(value);
+        setFullDiagnostics(false);
+      }
+    } catch (loadError) {
+      if (
+        generation === detailGeneration.current &&
+        currentScopeKey.current === productDataScopeKey(readScope)
+      )
+        setError(loadError instanceof Error ? loadError.message : String(loadError));
+    } finally {
+      if (
+        generation === detailGeneration.current &&
+        currentScopeKey.current === productDataScopeKey(readScope)
+      )
+        setLoadingDetails(false);
+    }
+  };
+
+  const readEvent = async (reference: TraceEventContentRef) => {
+    if (!readScope || !scopeActive) return;
+    const generation = ++eventGeneration.current,
+      details = detailGeneration.current;
+    const owns = () =>
+      generation === eventGeneration.current &&
+      details === detailGeneration.current &&
+      currentScopeKey.current === productDataScopeKey(readScope);
+    setEventRead({ loading: true, text: null, error: null });
+    try {
+      if (!/^(0|[1-9]\d*)$/.test(reference.byte_length)) throw new Error('事件原长度无效');
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+      let offset = '0';
+      const seen = new Set<string>();
+      let complete = false;
+      while (!complete) {
+        const result = await runDiagnosticsApi.readEvent(readScope, reference, offset);
+        if (!owns()) return;
+        if (result.bytes.some((byte) => !Number.isInteger(byte) || byte < 0 || byte > 255))
+          throw new Error('事件字节页无效');
+        const chunk = Uint8Array.from(result.bytes);
+        received += chunk.byteLength;
+        if (BigInt(received) > BigInt(reference.byte_length)) throw new Error('事件正文超过原长度');
+        chunks.push(chunk);
+        complete = result.complete;
+        if (!complete) {
+          if (!result.next_offset || seen.has(result.next_offset) || chunk.byteLength === 0)
+            throw new Error('事件正文读取没有前进');
+          offset = result.next_offset;
+          seen.add(offset);
+        }
+      }
+      if (BigInt(received) !== BigInt(reference.byte_length))
+        throw new Error('事件正文尚未闭合原长度');
+      const bytes = new Uint8Array(received);
+      let position = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, position);
+        position += chunk.byteLength;
+      }
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      if (
+        [...digest].map((byte) => byte.toString(16).padStart(2, '0')).join('') !== reference.sha256
+      )
+        throw new Error('事件正文摘要与原引用不一致');
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      JSON.parse(text);
+      if (owns()) setEventRead({ loading: false, text, error: null });
+    } catch (loadError) {
+      if (owns())
+        setEventRead({
+          loading: false,
+          text: null,
+          error: loadError instanceof Error ? loadError.message : String(loadError),
+        });
+    }
+  };
 
   const contextTotal = useMemo(() => {
     if (!diagnostics) return 0;
@@ -247,6 +436,64 @@ export function ObservabilityPanel() {
                 </div>
               </div>
 
+              <div className="mt-3 space-y-1 text-xs text-[var(--text-tertiary)]">
+                <p role="status">
+                  {fullDiagnostics
+                    ? '已显式读取完整运行诊断'
+                    : '本页统计 · 部分诊断；指标仅表示当前事件页'}
+                  {page && !page.diagnostics_complete ? ' · 本页仍有原事件未读取' : ''}
+                </p>
+                {page?.next_cursor && (
+                  <button
+                    type="button"
+                    disabled={loadingDetails}
+                    onClick={() => void loadDetails(false)}
+                  >
+                    下一页诊断
+                  </button>
+                )}
+                {!fullDiagnostics && (
+                  <button
+                    type="button"
+                    disabled={loadingDetails}
+                    className="ml-2"
+                    onClick={() => void loadDetails(true)}
+                  >
+                    显式读取完整运行诊断
+                  </button>
+                )}
+                {page?.deferred_events.map((reference) => (
+                  <div key={`${reference.snapshot.run_id}:${reference.position}`}>
+                    <span>
+                      原事件 {reference.position} · {reference.byte_length} B 尚未读取{' '}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={eventRead?.loading || loadingDetails}
+                      onClick={() => void readEvent(reference)}
+                    >
+                      读取原事件
+                    </button>
+                  </div>
+                ))}
+                {eventRead?.loading && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      eventGeneration.current += 1;
+                      setEventRead(null);
+                    }}
+                  >
+                    取消事件读取
+                  </button>
+                )}
+                {eventRead?.error && <p role="status">{eventRead.error}</p>}
+                {eventRead?.text && (
+                  <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-[11px]">
+                    {eventRead.text}
+                  </pre>
+                )}
+              </div>
               <div className="mt-4 grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6">
                 <Stat
                   label="Provider input"

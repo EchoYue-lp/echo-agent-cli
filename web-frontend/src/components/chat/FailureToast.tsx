@@ -9,7 +9,7 @@ interface FailureToastProps {
 
 /**
  * Appears as a toast bar above the chat input when the active run has failed
- * items (todos with failed status, or activeRun.status === 'failed').
+ * invocations (runtime failed/rejected outcome, or activeRun.status === 'failed').
  *
  * Auto-dismisses after 5 seconds. Shows count and a "查看" button that can
  * focus the right rail (external). No details — details are in the right rail.
@@ -18,11 +18,13 @@ interface FailureToastProps {
  */
 export function FailureToast({ onDismiss }: FailureToastProps) {
   const activeRun = useTaskRuntimeStore((s) => s.activeRun);
-  const todos = useTaskRuntimeStore((s) => s.todos);
+  const invocations = useTaskRuntimeStore((s) => s.invocations);
 
-  const failedTodos = todos.filter((t) => t.status === 'failed' || t.status === 'timed_out');
+  const failedCalls = invocations.filter(
+    (call) => call.status === 'settled' && ['failed', 'rejected'].includes(call.outcome ?? '')
+  );
   const runFailed = activeRun?.status === 'failed';
-  const count = failedTodos.length + (runFailed ? 1 : 0);
+  const count = failedCalls.length + (runFailed ? 1 : 0);
 
   // Auto-dismiss after 5s
   useEffect(() => {

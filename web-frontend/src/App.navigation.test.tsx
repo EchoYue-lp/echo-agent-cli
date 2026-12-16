@@ -36,7 +36,8 @@ vi.mock('./api/endpoints', async (original) => {
     },
     conversationApi: {
       ...actual.conversationApi,
-      list: mocks.list,
+      list: vi.fn(async (id: string) => [row(id)]),
+      listPage: mocks.list,
       update: mocks.update,
       get: mocks.get,
       restore: vi.fn().mockResolvedValue({ success: true }),
@@ -120,7 +121,6 @@ vi.mock('./components/analysis/AnalysisPanel', () => ({
   default: () => <div>分析工作台内容</div>,
 }));
 vi.mock('./components/papers/PaperPanel', () => ({ PaperPanel: () => null }));
-vi.mock('./components/workflow/WorkflowPanel', () => ({ WorkflowPanel: () => null }));
 vi.mock('./components/extract/ExtractPanel', () => ({ ExtractPanel: () => null }));
 vi.mock('./components/common/CommandPalette', () => ({
   default: ({
@@ -195,7 +195,11 @@ beforeEach(() => {
     callback(0);
     return 1;
   });
-  mocks.list.mockImplementation(async (id: string) => [row(id)]);
+  mocks.list.mockImplementation(async (id: string) => ({
+    items: [row(id)],
+    sideConversations: [],
+    nextOffset: null,
+  }));
   mocks.update.mockResolvedValue({ success: true });
   mocks.get.mockResolvedValue({ messages: [{ role: 'user', content: '已保存的任务内容' }] });
   mocks.exit.mockResolvedValue({ success: true, transition: { status: 'committed' } });
@@ -224,23 +228,32 @@ async function ready(view: ReturnType<typeof render>) {
 }
 
 describe('real task and workbench navigation callbacks', () => {
-  it('preserves the later App command workbench after new-task metadata save finishes', async () => {
+  it('preserves the later App command workbench after the new-task list refresh finishes', async () => {
     useConversationStore.setState({ activeId: 'a-task' });
     useChatStore.setState({
       messages: [{ id: 'user', role: 'user', content: '需要保存的原任务', timestamp: 1 }],
     });
-    const saved = deferred<{ success: boolean }>();
-    mocks.update.mockReturnValueOnce(saved.promise);
+    const refreshed = deferred<{
+      items: ReturnType<typeof row>[];
+      sideConversations: never[];
+      nextOffset: null;
+    }>();
     const view = render(<App />);
     await ready(view);
+    await view.findByRole('button', { name: '打开任务 任务 A，Workspace A' });
+    mocks.list.mockClear();
+    mocks.list.mockReturnValueOnce(refreshed.promise);
     fireEvent.click(view.getByRole('button', { name: '新建任务' }));
-    await waitFor(() => expect(mocks.update).toHaveBeenCalled());
+    await waitFor(() => expect(mocks.list).toHaveBeenCalledWith('a', 0, 50));
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     fireEvent.click(view.getByRole('button', { name: '命令：分析' }));
     expect(useWorkspaceViewStore.getState().activeView).toBe('analysis');
-    await act(async () => saved.resolve({ success: true }));
+    await act(async () =>
+      refreshed.resolve({ items: [row('a')], sideConversations: [], nextOffset: null })
+    );
     expect(useWorkspaceViewStore.getState().activeView).toBe('analysis');
     expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.update).not.toHaveBeenCalled();
   });
 
   it('preserves the later actual ChatPanel menu workbench after a recent-task load finishes', async () => {
@@ -251,6 +264,7 @@ describe('real task and workbench navigation callbacks', () => {
     fireEvent.click(await view.findByRole('button', { name: '打开任务 任务 A，Workspace A' }));
     await waitFor(() => expect(mocks.get).toHaveBeenCalled());
     fireEvent.click(view.getByRole('button', { name: '打开工作台菜单' }));
+    expect(view.queryByRole('menuitem', { name: '工作流' })).toBeNull();
     fireEvent.click(view.getByRole('menuitem', { name: '分析' }));
     expect(useWorkspaceViewStore.getState().activeView).toBe('analysis');
     await act(async () =>

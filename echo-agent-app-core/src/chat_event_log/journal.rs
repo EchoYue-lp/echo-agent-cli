@@ -79,49 +79,140 @@ impl ChatEventLog {
         crate::data_root::user_data_path("chat-events")
     }
 
+    /// Transitional default-root constructor.
+    ///
+    /// Production injects its workspace database through
+    /// [`ChatEventLog::from_database`]; this shim only keeps composition roots
+    /// that have not been switched over yet on a single SQLite authority at
+    /// `<default root>/state.sqlite`. It never opens a JSONL journal.
     pub fn at_default_root() -> Self {
+        match Self::open(Self::default_root(), ChatEventRetention::default()) {
+            Ok(log) => log,
+            Err(error) => {
+                tracing::error!(%error, "chat event default-root database is unavailable");
+                Self::unavailable(error)
+            }
+        }
+    }
+
+    /// A log that reports the storage failure on every operation.
+    ///
+    /// No durable owner could be opened, so there is nothing to serve; keeping
+    /// the process alive and failing explicitly is safer than panicking or
+    /// silently writing to another authority.
+    fn unavailable(error: ChatEventLogError) -> Self {
+        let mut log = Self::from_store_handle(
+            ChatStoreHandle::Unavailable(error.to_string()),
+            ChatEventRetention::default(),
+        );
+        log.retention = ChatEventRetention::default();
+        log
+    }
+
+    /// Build the chat log on an injected SQLite business database.
+    ///
+    /// This is the production constructor: callers pass the same database owner
+    /// used for conversations, tasks and deliveries, so chat rows commit in the
+    /// same transaction boundary as the rest of the product state.
+    pub fn from_database(
+        database: echo_agent::sqlite::SqliteDatabase,
+    ) -> Result<Self, ChatEventLogError> {
+        Self::from_database_with_retention(database, ChatEventRetention::default())
+    }
+
+    /// Bind a cold read to an already initialized Chat/Delivery authority.
+    /// Missing or incompatible domain tables are errors, never empty state that
+    /// this constructor can repair. The caller has checked Core format/owner.
+    #[cfg(any(feature = "channels", test, feature = "test-utils"))]
+    pub(crate) fn from_existing_database(
+        database: echo_agent::sqlite::SqliteDatabase,
+    ) -> Result<Self, ChatEventLogError> {
+        let store = ChatEventStore::new(database);
+        store.verify_existing_schema()?;
+        Ok(Self::from_store(store, ChatEventRetention::default()))
+    }
+
+    /// Injected-database constructor with an explicit retention policy.
+    pub fn from_database_with_retention(
+        database: echo_agent::sqlite::SqliteDatabase,
+        retention: ChatEventRetention,
+    ) -> Result<Self, ChatEventLogError> {
+        validate_retention(retention)?;
+        let store = ChatEventStore::new(database);
+        store.ensure_schema()?;
+        Ok(Self::from_store(store, retention))
+    }
+
+    fn from_store(store: ChatEventStore, retention: ChatEventRetention) -> Self {
+        Self::from_store_handle(ChatStoreHandle::Ready(store), retention)
+    }
+
+    fn from_store_handle(store: ChatStoreHandle, retention: ChatEventRetention) -> Self {
         Self {
-            root: Self::default_root(),
-            retention: ChatEventRetention::default(),
-            streams: DashMap::new(),
-            stream_access: Mutex::new(VecDeque::new()),
-            live_sinks: Mutex::new(HashMap::new()),
+            cache_store: store.clone(),
+            store,
+            retention,
+            streams: Arc::new(DashMap::new()),
+            stream_access: Arc::new(Mutex::new(VecDeque::new())),
+            live_sinks: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
-            native_history_read_test_barrier: Mutex::new(None),
-            #[cfg(test)]
-            deletion_pause: None,
+            native_history_read_test_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             orphan_recovery_pause: None,
         }
     }
 
+    /// Keep the exact caller's I/O lifetime through blocking work without
+    /// reopening the database or copying caches/live consumer registrations.
+    pub fn retaining<R: Send + Sync + 'static>(&self, retention: R) -> Self {
+        let store = match &self.store {
+            ChatStoreHandle::Ready(store) => ChatStoreHandle::Ready(ChatEventStore {
+                database: store.database.clone().retaining(retention),
+                signal: store.signal.clone(),
+            }),
+            ChatStoreHandle::Unavailable(error) => ChatStoreHandle::Unavailable(error.clone()),
+        };
+        Self {
+            store,
+            cache_store: self.cache_store.clone(),
+            retention: self.retention,
+            streams: self.streams.clone(),
+            stream_access: self.stream_access.clone(),
+            live_sinks: self.live_sinks.clone(),
+            #[cfg(test)]
+            native_history_read_test_barrier: self.native_history_read_test_barrier.clone(),
+            #[cfg(test)]
+            orphan_recovery_pause: self.orphan_recovery_pause.clone(),
+        }
+    }
+
+    /// Clone the already opened physical owner, including this call's resources.
+    pub(crate) fn sqlite_database(
+        &self,
+    ) -> Result<echo_agent::sqlite::SqliteDatabase, ChatEventLogError> {
+        Ok(self.store.get()?.database().clone())
+    }
+
+    /// Open (or create) the chat database below `root`.
+    ///
+    /// Kept for callers that own a directory instead of a database handle. The
+    /// file is the same SQLite owner used everywhere else (`<root>/state.sqlite`);
+    /// no second file authority is created.
     pub fn open(
         root: impl Into<PathBuf>,
         retention: ChatEventRetention,
     ) -> Result<Self, ChatEventLogError> {
-        if retention.segment_rollover_bytes == 0
-            || retention.max_segments == 0
-            || retention.max_replay_events == 0
-        {
-            return Err(ChatEventLogError::InvalidIdentity(
-                "retention limits must be positive".to_string(),
-            ));
-        }
+        validate_retention(retention)?;
         let root = root.into();
-        ensure_real_directory(&root, true)?;
-        Ok(Self {
-            root,
-            retention,
-            streams: DashMap::new(),
-            stream_access: Mutex::new(VecDeque::new()),
-            live_sinks: Mutex::new(HashMap::new()),
-            #[cfg(test)]
-            native_history_read_test_barrier: Mutex::new(None),
-            #[cfg(test)]
-            deletion_pause: None,
-            #[cfg(test)]
-            orphan_recovery_pause: None,
-        })
+        std::fs::create_dir_all(&root).map_err(|source| ChatEventLogError::Io {
+            path: root.clone(),
+            source,
+        })?;
+        let path = root.join("state.sqlite");
+        let database =
+            echo_agent::sqlite::SqliteDatabase::open_user_core(&path, CHAT_EVENT_GENERATION)
+                .map_err(|error| ChatEventLogError::Storage(error.to_string()))?;
+        Self::from_database_with_retention(database, retention)
     }
 
     pub fn append(
@@ -133,13 +224,15 @@ impl ChatEventLog {
     ) -> Result<ChatEventEnvelope, ChatEventLogError> {
         if matches!(
             &event,
-            ChatDriverEvent::InputLifecycle(_) | ChatDriverEvent::WeixinControlDelivery(_)
+            ChatDriverEvent::InputLifecycle(_)
+                | ChatDriverEvent::WeixinControlDelivery(_)
+                | ChatDriverEvent::ChannelDelivery(_)
         ) {
             return Err(ChatEventLogError::InvalidEvent(
                 "durable ingress/control writes must use their original owner".to_string(),
             ));
         }
-        self.append_internal(workspace_id, conversation_id, root_turn_id, event)
+        self.append_internal(workspace_id, conversation_id, root_turn_id, event, None)
     }
 
     fn append_internal(
@@ -148,6 +241,7 @@ impl ChatEventLog {
         conversation_id: Option<&str>,
         root_turn_id: &str,
         event: ChatDriverEvent,
+        expected_generation: Option<&JournalIdentity>,
     ) -> Result<ChatEventEnvelope, ChatEventLogError> {
         validate_event_stream_identity(workspace_id, conversation_id, root_turn_id, &event)?;
         validate_driver_event(&event)?;
@@ -165,33 +259,192 @@ impl ChatEventLog {
                 "event root message does not match the selected journal turn".to_string(),
             ));
         }
-        let path = self.stream_dir(&selected_stream_id);
+        let write_gate = self.conversation_write_gate(&selected_stream_id)?;
+        let _write = write_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(expected) = expected_generation
+            && self
+                .store
+                .get()?
+                .current_generation(
+                    workspace_id,
+                    conversation_address(conversation_id, root_turn_id),
+                )?
+                .as_ref()
+                != Some(expected)
+        {
+            // A captured recovery may only enter its original scope. Check before
+            // opening the authority, whose create path would materialize a deleted scope.
+            return Err(ChatEventLogError::NativeHistoryReadChanged);
+        }
         let cached = self
             .stream_journal(&selected_stream_id, true)?
-            .ok_or_else(|| corrupt(&path, "chat event stream authority was not created"))?;
+            .ok_or_else(|| {
+                corrupt(
+                    &conversation_label(
+                        workspace_id,
+                        conversation_address(conversation_id, root_turn_id),
+                    ),
+                    "chat conversation authority was not created",
+                )
+            })?;
+        let envelope = {
+            let mut guard = lock_cached_stream(&cached);
+            let authority = guard.as_mut().ok_or_else(|| {
+                corrupt(
+                    &conversation_label(
+                        workspace_id,
+                        conversation_address(conversation_id, root_turn_id),
+                    ),
+                    "chat conversation authority was removed",
+                )
+            })?;
+            if expected_generation
+                .is_some_and(|expected| authority.journal.journal_identity() != expected)
+            {
+                return Err(ChatEventLogError::NativeHistoryReadChanged);
+            }
+            self.append_locked(
+                authority,
+                &selected_stream_id,
+                workspace_id,
+                conversation_id,
+                root_turn_id,
+                turn_id,
+                message_id,
+                event,
+            )
+        };
+        self.evict_inactive_streams(None);
+        envelope
+    }
+
+    /// Pin a producer to the current conversation before accepting buffered data.
+    fn bind_stream_generation(
+        &self,
+        workspace_id: &str,
+        conversation_id: Option<&str>,
+        root_turn_id: &str,
+    ) -> Result<JournalIdentity, ChatEventLogError> {
+        let stream = stream_id(workspace_id, conversation_id, root_turn_id)?;
+        let gate = self.conversation_write_gate(&stream)?;
+        let _write = gate.lock().unwrap_or_else(|error| error.into_inner());
+        let cached = self.stream_journal(&stream, true)?.ok_or_else(|| {
+            ChatEventLogError::Storage("chat stream admission has no authority".into())
+        })?;
+        let guard = lock_cached_stream(&cached);
+        let authority = guard
+            .as_ref()
+            .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+        Ok(authority.journal.journal_identity().clone())
+    }
+
+    /// Commit a bounded group of unchanged ordinary stream observations atomically.
+    /// Semantic boundaries use their original single-event owner after flushing.
+    pub fn append_stream_batch(
+        &self,
+        workspace_id: &str,
+        conversation_id: Option<&str>,
+        root_turn_id: &str,
+        expected_generation: &JournalIdentity,
+        events: Vec<ChatDriverEvent>,
+    ) -> Result<Vec<ChatEventEnvelope>, ChatEventLogError> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let encoded_bytes = events.iter().try_fold(0usize, |total, event| {
+            let bytes = session::encoded_bytes(event)
+                .map_err(|error| ChatEventLogError::Serialization(error.to_string()))?;
+            total.checked_add(bytes).ok_or_else(|| {
+                ChatEventLogError::InvalidEvent("stream batch byte count overflow".into())
+            })
+        })?;
+        if events.len() > session::MAX_EVENTS
+            || (events.len() > 1 && encoded_bytes > session::MAX_BYTES)
+        {
+            return Err(ChatEventLogError::InvalidEvent(
+                "stream batch exceeds its count or byte bound".into(),
+            ));
+        }
+        let selected_stream_id = stream_id(workspace_id, conversation_id, root_turn_id)?;
+        let mut prepared = Vec::with_capacity(events.len());
+        for event in events {
+            validate_event_stream_identity(workspace_id, conversation_id, root_turn_id, &event)?;
+            validate_driver_event(&event)?;
+            if !is_batchable_stream_event(&event) {
+                return Err(ChatEventLogError::InvalidEvent(
+                    "stream batch contains a semantic flush boundary".into(),
+                ));
+            }
+            let (turn_id, message_id) = event_identity(&event, root_turn_id);
+            if message_id != root_turn_id {
+                return Err(ChatEventLogError::InvalidIdentity(
+                    "stream event root differs from its producer".into(),
+                ));
+            }
+            prepared.push((turn_id, message_id, Utc::now(), event));
+        }
+        let gate = self.conversation_write_gate(&selected_stream_id)?;
+        let _write = gate.lock().unwrap_or_else(|error| error.into_inner());
+        let store = self.store.get()?;
+        let address = conversation_address(conversation_id, root_turn_id);
+        if store.current_generation(workspace_id, address)?.as_ref() != Some(expected_generation) {
+            return Err(ChatEventLogError::NativeHistoryReadChanged);
+        }
+        let cached = self
+            .stream_journal(&selected_stream_id, false)?
+            .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
         let mut guard = lock_cached_stream(&cached);
         let authority = guard
             .as_mut()
-            .ok_or_else(|| corrupt(&path, "chat event stream authority was removed"))?;
-        if self.retry_pending_barrier(authority, &selected_stream_id) {
-            self.maintain_retention(authority, &selected_stream_id);
+            .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+        if authority.journal.journal_identity() != expected_generation {
+            return Err(ChatEventLogError::NativeHistoryReadChanged);
         }
-
-        let envelope = self.append_locked(
-            authority,
-            &selected_stream_id,
-            &path,
-            workspace_id,
-            conversation_id,
-            root_turn_id,
-            turn_id,
-            message_id,
-            event,
+        let head = authority.journal.last_sequence();
+        let changes = prepared
+            .iter()
+            .map(|(turn, message, timestamp, event)| ChatChangeWrite {
+                workspace_id,
+                conversation_id: address,
+                root_turn_id,
+                turn_id: turn,
+                message_id: message,
+                timestamp: *timestamp,
+                change_kind: chat_driver_event_kind(event),
+                payload: event.clone(),
+            })
+            .collect();
+        let envelopes = store.append_stream_changes(
+            &chat_event_scope(workspace_id, address),
+            expected_generation,
+            head,
+            changes,
         )?;
+        // Stream-only events change the fold cursor, not control state. Publish
+        // that cache update only after the entire SQL transaction has committed.
+        for envelope in &envelopes {
+            authority.pins.apply(
+                envelope.sequence,
+                &PersistedChatEvent {
+                    schema_version: envelope.schema_version,
+                    stream_id: envelope.stream_id.clone(),
+                    workspace_id: envelope.workspace_id.clone(),
+                    conversation_id: envelope.conversation_id.clone(),
+                    root_turn_id: envelope.root_turn_id.clone(),
+                    turn_id: envelope.turn_id.clone(),
+                    message_id: envelope.message_id.clone(),
+                    timestamp: envelope.timestamp,
+                    payload: envelope.payload.clone(),
+                },
+            );
+            authority.journal.set_head(envelope.sequence);
+        }
+        self.maintain_retention(authority, &selected_stream_id);
         drop(guard);
-        drop(cached);
         self.evict_inactive_streams(None);
-        Ok(envelope)
+        Ok(envelopes)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -199,7 +452,6 @@ impl ChatEventLog {
         &self,
         authority: &mut StreamAuthority,
         selected_stream_id: &str,
-        path: &Path,
         workspace_id: &str,
         conversation_id: Option<&str>,
         root_turn_id: &str,
@@ -207,72 +459,163 @@ impl ChatEventLog {
         message_id: String,
         event: ChatDriverEvent,
     ) -> Result<ChatEventEnvelope, ChatEventLogError> {
-        if let Some(fact_key) = command_cell_watch_fact_key(&event)
-            && let Some(sequence) = authority
-                .pins
-                .command_cell_watch_facts
-                .get(&fact_key)
-                .copied()
-        {
-            let record = authority
-                .journal
-                .replay_after(sequence.saturating_sub(1), 1)
-                .map_err(|error| journal_error(path, error))?
-                .into_iter()
-                .next()
-                .filter(|record| record.sequence == sequence)
-                .ok_or_else(|| {
-                    corrupt(
-                        path,
-                        format!("cached durable fact {fact_key} is missing at {sequence}"),
-                    )
-                })?;
-            let expected = echo_agent::utils::canonical_json::canonical_json_bytes(&event)
-                .map_err(|error| ChatEventLogError::Serialization(error.to_string()))?;
-            let actual =
-                echo_agent::utils::canonical_json::canonical_json_bytes(&record.event.payload)
+        let label = conversation_label(&authority.workspace_id, &authority.conversation_id);
+        if let Some(original) = hitl_current::existing_request(
+            self.store.get()?,
+            authority.journal.journal_identity(),
+            &event,
+        )? {
+            // Another paired surface observes the same original request. Return
+            // its proof before assigning a new cursor or touching any projection.
+            return Ok(original);
+        }
+        // A provider may replay a control fact after ACK loss. The stored fact is
+        // the current control row, so the same fact returns its committed
+        // envelope and a conflicting one is rejected before any write.
+        if let Some(fact_key) = command_cell_watch_fact_key(&event) {
+            let receipt_key = format!("fact:{fact_key}");
+            if let Some(current) = self.store.get()?.conversation_control(
+                workspace_id,
+                &authority.conversation_id,
+                &receipt_key,
+            )? {
+                if current.control_kind != CHAT_CONTROL_FACT_RECEIPT {
+                    return Err(corrupt(
+                        &label,
+                        "command fact receipt has another control kind",
+                    ));
+                }
+                let original: ChatEventEnvelope =
+                    serde_json::from_value(current.payload).map_err(|error| {
+                        corrupt(&label, format!("command fact receipt is invalid: {error}"))
+                    })?;
+                let expected = echo_agent::utils::canonical_json::canonical_json_bytes(&event)
                     .map_err(|error| ChatEventLogError::Serialization(error.to_string()))?;
-            return if expected == actual {
-                envelope_from_record(record, path, selected_stream_id)
-            } else {
-                Err(ChatEventLogError::InvalidEvent(format!(
-                    "conflicting durable fact for {fact_key}"
-                )))
-            };
+                let actual =
+                    echo_agent::utils::canonical_json::canonical_json_bytes(&original.payload)
+                        .map_err(|error| ChatEventLogError::Serialization(error.to_string()))?;
+                if expected != actual || original.stream_id != selected_stream_id {
+                    return Err(ChatEventLogError::InvalidEvent(format!(
+                        "conflicting durable fact for {fact_key}"
+                    )));
+                }
+                return Ok(original);
+            }
         }
 
+        let timestamp = Utc::now();
+        let expected_position = authority.journal.last_sequence().saturating_add(1);
         let persisted = PersistedChatEvent {
             schema_version: CHAT_EVENT_SCHEMA_VERSION,
             stream_id: selected_stream_id.to_string(),
             workspace_id: workspace_id.to_string(),
             conversation_id: conversation_id.map(ToString::to_string),
             root_turn_id: root_turn_id.to_string(),
-            turn_id,
-            message_id,
-            timestamp: Utc::now(),
+            turn_id: turn_id.clone(),
+            message_id: message_id.clone(),
+            timestamp,
+            payload: event.clone(),
+        };
+        // Fold first: the current control rows are derived from the frozen state
+        // this fact establishes. A failed commit rebuilds the fold from the rows.
+        authority.pins.apply(expected_position, &persisted);
+        let controls = authority
+            .pins
+            .control_writes(&event, root_turn_id, expected_position);
+        let control_writes = controls
+            .iter()
+            .map(|control| {
+                let mut write = control.as_write();
+                write.expected_revision = authority
+                    .pins
+                    .control_revisions
+                    .get(&control.control_id)
+                    .copied();
+                write
+            })
+            .collect();
+        let provisional = ChatEventEnvelope {
+            schema_version: CHAT_EVENT_SCHEMA_VERSION,
+            event_id: String::new(),
+            content_hash: String::new(),
+            sequence: expected_position,
+            stream_id: selected_stream_id.to_string(),
+            workspace_id: workspace_id.to_string(),
+            conversation_id: conversation_id.map(ToString::to_string),
+            root_turn_id: root_turn_id.to_string(),
+            turn_id: turn_id.clone(),
+            message_id: message_id.clone(),
+            timestamp,
+            payload: event.clone(),
+        };
+        let scope = chat_event_scope(workspace_id, &authority.conversation_id);
+        let turn_status = turn_status_label(&event).to_string();
+        let turn_status_advance = turn_status_write(&event).map(ToString::to_string);
+        let commit = ChatChangeCommit {
+            expected_head: Some(expected_position.saturating_sub(1)),
+            expected_generation: Some(authority.journal.journal_identity().as_str().to_string()),
+            turn_payload_from_change: true,
+            turn: Some(ChatTurnWrite {
+                turn_id: &turn_id,
+                root_turn_id,
+                status: &turn_status,
+                payload: serde_json::to_value(&event).unwrap_or(serde_json::Value::Null),
+                expected_revision: None,
+            }),
+            turn_status: turn_status_advance.as_deref(),
+            usage: usage_commit_for_event(&provisional),
+            controls: control_writes,
+            enqueue_controls: false,
+        };
+        let change_kind = chat_driver_event_kind(&event);
+        let change = ChatChangeWrite {
+            workspace_id,
+            conversation_id: &authority.conversation_id,
+            root_turn_id,
+            turn_id: &turn_id,
+            message_id: &message_id,
+            timestamp,
+            change_kind,
             payload: event,
         };
-        let durability = append_durability(&persisted.payload);
-        let receipt = authority
-            .journal
-            .append_with_durability(persisted, durability)
-            .map_err(|error| journal_error(path, error))?;
-        if let JournalDurabilityStatus::Degraded { error } = &receipt.durability {
-            tracing::warn!(stream_id = %selected_stream_id, sequence = receipt.record.sequence, %error, "chat event committed with degraded durability; append will not be retried");
+        match self.store.get()?.append_change(&scope, change, commit) {
+            Ok(envelope) => {
+                for control in &controls {
+                    let revision = authority
+                        .pins
+                        .control_revisions
+                        .get(&control.control_id)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    authority
+                        .pins
+                        .control_revisions
+                        .insert(control.control_id.clone(), revision);
+                }
+                authority.journal.set_head(envelope.sequence);
+                if envelope.sequence != expected_position {
+                    // Another writer interleaved: rebuild the fold from the
+                    // current rows instead of trusting the pre-commit position.
+                    self.recover_authority_pins(authority)?;
+                }
+                self.maintain_retention(authority, selected_stream_id);
+                Ok(envelope)
+            }
+            Err(error) => {
+                self.recover_authority_pins(authority)?;
+                Err(error)
+            }
         }
-        authority
-            .pins
-            .apply(receipt.record.sequence, receipt.record.event.as_ref());
-        let mut maintain_retention = should_maintain_retention(durability, &receipt.durability);
-        if should_mark_barrier_pending(durability, &receipt.durability) {
-            authority.barrier_pending = true;
-            maintain_retention = self.retry_pending_barrier(authority, selected_stream_id);
-        }
-        let envelope = envelope_from_record(receipt.record, path, selected_stream_id)?;
-        if maintain_retention {
-            self.maintain_retention(authority, selected_stream_id);
-        }
-        Ok(envelope)
+    }
+
+    fn recover_authority_pins(
+        &self,
+        authority: &mut StreamAuthority,
+    ) -> Result<(), ChatEventLogError> {
+        authority.journal.refresh()?;
+        authority.pins = RetentionPins::recover(&authority.journal)?;
+        Ok(())
     }
 
     pub fn replay(
@@ -282,47 +625,33 @@ impl ChatEventLog {
         turn_id: &str,
         after_cursor: u64,
     ) -> Result<ChatEventReplay, ChatEventLogError> {
-        let selected_stream_id = stream_id(workspace_id, conversation_id, turn_id)?;
-        let Some(cached) = self.stream_journal(&selected_stream_id, false)? else {
-            return Ok(empty_replay());
-        };
-        let mut guard = lock_cached_stream(&cached);
-        let Some(authority) = guard.as_mut() else {
-            return Ok(empty_replay());
-        };
-        if self.retry_pending_barrier(authority, &selected_stream_id) {
-            self.maintain_retention(authority, &selected_stream_id);
-        }
-        let journal = &authority.journal;
-        let latest_cursor = journal.last_sequence();
-        let retained_floor = journal.retention_metadata().retained_floor;
-        if latest_cursor == 0 || latest_cursor < retained_floor {
+        let address = conversation_address(conversation_id, turn_id);
+        let store = self.store.get()?;
+        let latest_cursor = store.latest_change_position(workspace_id, address)?;
+        if latest_cursor == 0 {
             return Ok(empty_replay());
         }
+        let retained_floor = store
+            .earliest_change_position(workspace_id, address)?
+            .unwrap_or_else(|| latest_cursor.saturating_add(1));
         let floor_cursor = retained_floor.saturating_sub(1);
         let requested_after = after_cursor.max(floor_cursor);
         let replay_limit = u64::try_from(self.retention.max_replay_events).unwrap_or(u64::MAX);
         let cap_after = latest_cursor.saturating_sub(replay_limit);
         let effective_after = requested_after.max(cap_after);
-        let path = self.stream_dir(&selected_stream_id);
-        let records = journal
-            .replay_after(effective_after, self.retention.max_replay_events)
-            .map_err(|error| journal_error(&path, error))?;
-        let events = records
-            .into_iter()
-            .map(|record| envelope_from_record(record, &path, &selected_stream_id))
-            .collect::<Result<Vec<_>, _>>()?;
-        let replay = ChatEventReplay {
+        let events = store.read_changes(
+            workspace_id,
+            address,
+            effective_after,
+            self.retention.max_replay_events,
+        )?;
+        Ok(ChatEventReplay {
             retained_earliest_cursor: Some(retained_floor),
             returned_earliest_cursor: events.first().map(|event| event.sequence),
             latest_cursor,
             truncated: after_cursor < floor_cursor || requested_after < cap_after,
             events,
-        };
-        drop(guard);
-        drop(cached);
-        self.evict_inactive_streams(None);
-        Ok(replay)
+        })
     }
 
     /// 按当前canonical消息的已批准块/原execution坐标查询原publication子集。
@@ -345,15 +674,21 @@ impl ChatEventLog {
         let Some(authority) = guard.as_mut() else {
             return Ok(Vec::new());
         };
-        let (through, head) = advance_native_publication_projection(authority)?;
+        let (through, head, coverage) = advance_native_publication_projection_with_coverage(
+            authority,
+            authority.journal.last_sequence(),
+        )?;
         if through < head {
             return Err(ChatEventLogError::NativeHistoryPending {
                 through_sequence: through,
                 latest_sequence: head,
             });
         }
-        self.prune_native_history_checkpointed(authority, &selected_stream_id);
-        let events = native_publications_for_message(authority, message, None)?;
+        let complete = coverage
+            .tool_requests
+            .as_ref()
+            .is_some_and(|coverage| coverage.first_observed_sequence == 1);
+        let events = native_publications_for_message(authority, message, None, complete)?;
         drop(guard);
         drop(cached);
         self.evict_inactive_streams(None);
@@ -369,15 +704,37 @@ impl ChatEventLog {
         message: &echo_agent::llm::types::Message,
         cancel: &echo_agent::agent::CancellationToken,
     ) -> Result<Vec<ChatEventEnvelope>, ChatEventLogError> {
+        self.native_history_publications_batch_async(
+            workspace_id,
+            conversation_id,
+            std::slice::from_ref(message),
+            cancel,
+        )
+        .await
+        .map(|rows| rows.into_iter().next().unwrap_or_default())
+    }
+
+    /// 同一历史读取共享原generation/冻结head与一次batch推进，避免每条消息重复fsync。
+    /// 只批量读取原publication见证；不缓存正文权威、不绕过身份/裁剪/取消验证。
+    pub async fn native_history_publications_batch_async(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        conversation_id: &str,
+        messages: &[echo_agent::llm::types::Message],
+        cancel: &echo_agent::agent::CancellationToken,
+    ) -> Result<Vec<Vec<ChatEventEnvelope>>, ChatEventLogError> {
         if cancel.is_cancelled() {
             return Err(ChatEventLogError::NativeHistoryReadCancelled);
         }
-        if !native_history_message_requires_publications(message) {
-            return Ok(Vec::new());
+        if !messages
+            .iter()
+            .any(native_history_message_requires_publications)
+        {
+            return Ok(vec![Vec::new(); messages.len()]);
         }
         let workspace_id = workspace_id.to_string();
         let conversation_id = conversation_id.to_string();
-        let message = Arc::new(message.clone());
+        let messages = Arc::new(messages.to_vec());
         let mut cursor = None;
         loop {
             if cancel.is_cancelled() {
@@ -392,8 +749,9 @@ impl ChatEventLog {
             let log = Arc::clone(self);
             let workspace = workspace_id.clone();
             let conversation = conversation_id.clone();
-            let canonical = Arc::clone(&message);
+            let canonical = Arc::clone(&messages);
             let previous = cursor.take();
+            let read_cancel = cancel.clone();
             // 不在Tokio线程持有std mutex/同步文件I/O；一个批真实结束后才看取消/下一批。
             let step = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -402,6 +760,7 @@ impl ChatEventLog {
                     &conversation,
                     canonical.as_ref(),
                     previous,
+                    &read_cancel,
                 )
             })
             .await
@@ -435,8 +794,9 @@ impl ChatEventLog {
         &self,
         workspace_id: &str,
         conversation_id: &str,
-        message: &echo_agent::llm::types::Message,
+        messages: &[echo_agent::llm::types::Message],
         cursor: Option<NativeHistoryReadCursor>,
+        cancel: &echo_agent::agent::CancellationToken,
     ) -> Result<NativeHistoryReadStep, ChatEventLogError> {
         let stream = stream_id(workspace_id, Some(conversation_id), conversation_id)?;
         let mut cursor = if let Some(cursor) = cursor {
@@ -446,7 +806,10 @@ impl ChatEventLog {
             cursor
         } else {
             let Some(cached) = self.stream_journal(&stream, false)? else {
-                return Ok(NativeHistoryReadStep::Ready(Vec::new()));
+                return Ok(NativeHistoryReadStep::Ready(vec![
+                    Vec::new();
+                    messages.len()
+                ]));
             };
             let (identity, head) = {
                 let guard = lock_cached_stream(&cached);
@@ -469,26 +832,50 @@ impl ChatEventLog {
         let Some(authority) = guard.as_mut() else {
             return Err(ChatEventLogError::NativeHistoryReadChanged);
         };
+        authority.journal.refresh()?;
         if authority.journal.journal_identity() != &cursor.journal_identity {
             return Err(ChatEventLogError::NativeHistoryReadChanged);
         }
-        let (through, _) = advance_native_publication_projection_through(authority, cursor.head)?;
+        let (through, _, coverage) =
+            match advance_native_publication_projection_with_coverage(authority, cursor.head) {
+                Ok(progress) => progress,
+                Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. }) => {
+                    // 其它读者/retention已推进原覆盖：整批重定同generation的读点。
+                    authority.journal.refresh()?;
+                    cursor.head = authority.journal.last_sequence();
+                    drop(guard);
+                    return Ok(NativeHistoryReadStep::Pending(cursor));
+                }
+                Err(error) => return Err(error),
+            };
         if through < cursor.head {
             drop(guard);
             return Ok(NativeHistoryReadStep::Pending(cursor));
         }
-        let events = match native_publications_for_message(authority, message, Some(cursor.head)) {
-            Ok(events) => events,
-            Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. }) => {
-                // 同原generation出现了新pub投影，自动重定一次有限head，不能混头/换owner。
-                cursor.head = authority.journal.last_sequence();
-                drop(guard);
-                return Ok(NativeHistoryReadStep::Pending(cursor));
+        let mut events = Vec::with_capacity(messages.len());
+        for message in messages {
+            if cancel.is_cancelled() {
+                return Err(ChatEventLogError::NativeHistoryReadCancelled);
             }
-            Err(error) => return Err(error),
-        };
-        if through == authority.journal.last_sequence() {
-            self.prune_native_history_checkpointed(authority, &stream);
+            if !native_history_message_requires_publications(message) {
+                events.push(Vec::new());
+                continue;
+            }
+            let complete = coverage
+                .tool_requests
+                .as_ref()
+                .is_some_and(|coverage| coverage.first_observed_sequence == 1);
+            match native_publications_for_message(authority, message, Some(cursor.head), complete) {
+                Ok(originals) => events.push(originals),
+                Err(ChatEventLogError::NativeHistorySnapshotAdvanced { .. }) => {
+                    // 任一消息越过原读点时整批重取同generation，不能混合前后head。
+                    authority.journal.refresh()?;
+                    cursor.head = authority.journal.last_sequence();
+                    drop(guard);
+                    return Ok(NativeHistoryReadStep::Pending(cursor));
+                }
+                Err(error) => return Err(error),
+            }
         }
         drop(guard);
         self.evict_inactive_streams(None);
@@ -497,54 +884,45 @@ impl ChatEventLog {
 
     /// Close ordinary-Chat command cells whose process owner disappeared.
     ///
-    /// TaskRun cells are recovered by `TaskRuntimeStore`; this scans only the
-    /// product chat journal so a Chat turn without a formal run still receives
-    /// one durable Interrupted terminal after an application restart.
+    /// TaskRun cells are recovered by `TaskRuntimeStore`. Ordinary Chat uses
+    /// active current controls plus exact original terminal receipts; optional
+    /// retained history never decides whether a cell is already settled.
     pub fn recover_orphan_command_cells(&self) -> Result<usize, ChatEventLogError> {
         struct Recovery {
             workspace_id: String,
-            conversation_id: Option<String>,
+            conversation_id: String,
             root_turn_id: String,
+            generation: JournalIdentity,
             cell: crate::tasks::task_runtime::types::BackgroundCellState,
         }
 
+        let store = self.store.get()?.clone();
         let mut recoveries = Vec::new();
-        for stream in self.enumerate_streams()? {
-            let Some(cached) = self.stream_journal(&stream.stream_id, false)? else {
+        for stream in self.enumerate_active_streams()? {
+            let Some(generation) =
+                store.current_generation(&stream.workspace_id, &stream.conversation_id)?
+            else {
                 continue;
             };
-            let mut guard = lock_cached_stream(&cached);
-            let Some(authority) = guard.as_mut() else {
-                continue;
+            let controls = match store.controls(
+                &stream.workspace_id,
+                &stream.conversation_id,
+                CHAT_CONTROL_COMMAND_CELL,
+                Some("active"),
+            ) {
+                Ok(controls) => controls,
+                Err(error) => {
+                    tracing::warn!(conversation_id = %stream.conversation_id, %error, "orphan command cell recovery isolated an unavailable conversation");
+                    continue;
+                }
             };
-            let active = authority
-                .pins
-                .active_cells
-                .values()
-                .copied()
-                .collect::<Vec<_>>();
-            for sequence in active {
-                let record = authority
-                    .journal
-                    .replay_after(sequence.saturating_sub(1), 1)
-                    .map_err(|error| journal_error(&stream.path, error))?
-                    .into_iter()
-                    .next()
-                    .filter(|record| record.sequence == sequence)
-                    .ok_or_else(|| {
-                        corrupt(
-                            &stream.path,
-                            format!("active command cell is missing at {sequence}"),
-                        )
-                    })?;
-                validate_persisted_record(&record, &stream.path, Some(&stream.stream_id))?;
-                let ChatDriverEvent::CommandCellStarted { cell } = &record.event.payload else {
-                    return Err(corrupt(
-                        &stream.path,
-                        format!("active command cell pin at {sequence} is not a Started fact"),
-                    ));
+            for control in controls {
+                let Ok(stored) = serde_json::from_value::<PersistedCommandCell>(control.payload)
+                else {
+                    tracing::warn!(cell_id = %control.control_id, "active command cell row is not a stored cell");
+                    continue;
                 };
-                let mut cell = cell.as_ref().clone();
+                let mut cell = stored.cell;
                 cell.phase = crate::tasks::task_runtime::types::BackgroundCellPhase::Failed;
                 cell.terminal_cause = Some(
                     crate::tasks::task_runtime::types::BackgroundCellTerminalCause::Interrupted,
@@ -563,9 +941,10 @@ impl ChatEventLog {
                 }
                 cell.finished_at = Some(Utc::now());
                 recoveries.push(Recovery {
-                    workspace_id: stream.first.workspace_id.clone(),
-                    conversation_id: stream.first.conversation_id.clone(),
-                    root_turn_id: stream.first.root_turn_id.clone(),
+                    workspace_id: stream.workspace_id.clone(),
+                    conversation_id: stream.conversation_id.clone(),
+                    root_turn_id: stored.root_turn_id,
+                    generation: generation.clone(),
                     cell,
                 });
             }
@@ -579,30 +958,26 @@ impl ChatEventLog {
         }
         for recovery in recoveries {
             let cell_id = recovery.cell.cell_id.clone();
-            let appended = self.append(
+            let expected_cell = recovery.cell.clone();
+            let appended = self.append_internal(
                 &recovery.workspace_id,
-                recovery.conversation_id.as_deref(),
+                Some(&recovery.conversation_id),
                 &recovery.root_turn_id,
                 ChatDriverEvent::CommandCellSettled {
                     cell: Box::new(recovery.cell),
                 },
+                Some(&recovery.generation),
             );
             match appended {
                 Ok(_) => recovered = recovered.saturating_add(1),
                 Err(ChatEventLogError::InvalidEvent(_)) => {
-                    let replay = self.replay(
+                    let terminal_exists = self.current_command_cell_terminal(
                         &recovery.workspace_id,
-                        recovery.conversation_id.as_deref(),
+                        &recovery.conversation_id,
                         &recovery.root_turn_id,
-                        0,
+                        &recovery.generation,
+                        &expected_cell,
                     )?;
-                    let terminal_exists = replay.events.iter().any(|event| {
-                        matches!(
-                            &event.payload,
-                            ChatDriverEvent::CommandCellSettled { cell }
-                                if cell.cell_id == cell_id && !cell.is_active()
-                        )
-                    });
                     if !terminal_exists {
                         return Err(ChatEventLogError::InvalidEvent(format!(
                             "orphan command cell {cell_id} conflicted without a terminal fact"
@@ -613,6 +988,87 @@ impl ChatEventLog {
             }
         }
         Ok(recovered)
+    }
+
+    fn current_command_cell_terminal(
+        &self,
+        workspace: &str,
+        conversation: &str,
+        root: &str,
+        generation: &JournalIdentity,
+        expected: &crate::tasks::task_runtime::types::BackgroundCellState,
+    ) -> Result<bool, ChatEventLogError> {
+        read_business(self.store.get()?.database(), |connection| {
+            let scope = chat_event_scope(workspace, conversation);
+            if read_chat_generation(connection, &scope)?.as_ref() != Some(generation) {
+                return Err(ChatEventLogError::NativeHistoryReadChanged);
+            }
+            let Some(current) = read_control(connection, &scope, &expected.cell_id)? else {
+                return Ok(false);
+            };
+            if current.control_kind != CHAT_CONTROL_COMMAND_CELL || current.status != "settled" {
+                return Ok(false);
+            }
+            let stored: PersistedCommandCell =
+                serde_json::from_value(current.payload).map_err(|error| {
+                    ChatEventLogError::Storage(format!(
+                        "terminal command cell current state is invalid: {error}"
+                    ))
+                })?;
+            if stored.root_turn_id != root
+                || stored.cell.cell_id != expected.cell_id
+                || stored.cell.is_active()
+                || stored.cell.command_hash != expected.command_hash
+                || stored.cell.started_at != expected.started_at
+                || stored.cell.turn_id != expected.turn_id
+                || stored.cell.execution_id != expected.execution_id
+                || stored.cell.call_id != expected.call_id
+            {
+                return Ok(false);
+            }
+            let Some(receipt) = read_control(
+                connection,
+                &scope,
+                &format!("fact:cell_settled:{}", expected.cell_id),
+            )?
+            else {
+                return Ok(false);
+            };
+            if receipt.control_kind != CHAT_CONTROL_FACT_RECEIPT || receipt.status != "committed" {
+                return Err(ChatEventLogError::Storage(
+                    "terminal command cell receipt has another kind or status".into(),
+                ));
+            }
+            let envelope: ChatEventEnvelope =
+                serde_json::from_value(receipt.payload).map_err(|error| {
+                    ChatEventLogError::Storage(format!(
+                        "terminal command cell original receipt is invalid: {error}"
+                    ))
+                })?;
+            validate_driver_event(&envelope.payload)?;
+            let persisted = persisted_event_from_envelope(&envelope);
+            let content_hash = change_content_hash(envelope.sequence, &persisted)?;
+            if envelope.workspace_id != workspace
+                || envelope.conversation_id.as_deref() != Some(conversation)
+                || envelope.root_turn_id != root
+                || envelope.turn_id != root
+                || envelope.message_id != root
+                || envelope.stream_id != stream_id(workspace, Some(conversation), root)?
+                || envelope.content_hash != content_hash
+                || envelope.event_id
+                    != stable_event_id(&envelope.stream_id, envelope.sequence, &content_hash)
+                || receipt.position != Some(envelope.sequence)
+                || current.position != receipt.position
+            {
+                return Err(ChatEventLogError::InvalidIdentity(
+                    "terminal command cell receipt does not match its original scope/position"
+                        .into(),
+                ));
+            }
+            Ok(
+                matches!(&envelope.payload,ChatDriverEvent::CommandCellSettled{cell}if cell.as_ref()==&stored.cell),
+            )
+        })
     }
 
     /// Full original stream discovery, not the 128-stream cache or a bounded
@@ -638,6 +1094,52 @@ impl ChatEventLog {
         .map_err(|error| ConversationInputError::Validation(error.to_string()))?
     }
 
+    /// Startup inventory reads active inputs and only terminal inputs that own
+    /// unfinished output. The explicit full inventory above remains available
+    /// for provider deduplication and operator history; it is not boot replay.
+    #[cfg(any(test, feature = "channels"))]
+    pub(crate) async fn channel_recovery_input_bindings(
+        self: &Arc<Self>,
+    ) -> Result<(Vec<ConversationInputProjection>, bool), ConversationInputError> {
+        let permit = PROCESS_CHAT_EVENT_IO
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|error| ConversationInputError::Validation(error.to_string()))?;
+        let log = Arc::clone(self);
+        tokio::task::spawn_blocking(move||{
+            let _permit=permit;let streams=log.enumerate_active_streams()?;let mut complete=true;
+            let store=log.store.get()?;let mut inputs=Vec::new();
+            for stream in streams{
+                let active=match store.recovery_controls(&stream.workspace_id,&stream.conversation_id){Ok(rows)=>rows,Err(error)=>{complete=false;tracing::warn!(%error,"channel recovery isolated unavailable current scope");continue;}};
+                let mut selected=BTreeMap::new();let mut roots=HashSet::new();let mut queue_revision=0;
+                for row in active{
+                    match row.control_kind.as_str(){
+                        CHAT_CONTROL_INPUT_QUEUE=>{match serde_json::from_value::<PersistedInputQueue>(row.payload){Ok(queue)=>queue_revision=queue.revision,Err(_)=>complete=false}},
+                        CHAT_CONTROL_QUEUED_INPUT=>{match serde_json::from_value::<PersistedInputPin>(row.payload){Ok(input)=>{validate_input_pin_scope(&stream.workspace_id,&stream.conversation_id,&row.control_id,&input)?;selected.insert(row.control_id,input);},Err(_)=>complete=false}},
+                        CHAT_CONTROL_CHANNEL_DELIVERY=>{match serde_json::from_value::<PersistedChannelDelivery>(row.payload){Ok(delivery)=>{roots.insert(delivery.root_turn_id);},Err(_)=>complete=false}},_=>{}
+                    }
+                }
+                for root in roots{
+                    let Some(projection)=store.conversation_control(&stream.workspace_id,&stream.conversation_id,&format!("echo-projection:{root}"))?else{continue;};
+                    let original:PersistedChannelDelivery=serde_json::from_value(projection.payload).map_err(|error|ChatEventLogError::Storage(format!("channel recovery projection is invalid: {error}")))?;
+                    if projection.control_kind!=CHAT_CONTROL_CHANNEL_DELIVERY||original.root_turn_id!=root||original.fact.id()!=format!("echo-projection:{root}")||original.original_fact.id()!=original.fact.id(){return Err(ChatEventLogError::InvalidIdentity("channel recovery projection source differs from indexed scope".into()));}
+                    if let crate::channel_delivery::ChannelDeliveryFact::ProjectionStarted{input_identity:Some(identity),..}=original.original_fact{
+                        if identity.address.workspace_id!=stream.workspace_id||identity.address.conversation_id!=stream.conversation_id{return Err(ChatEventLogError::InvalidIdentity("channel recovery input source is foreign".into()));}
+                        if !selected.contains_key(&identity.input_id)&&let Some(row)=store.conversation_control(&stream.workspace_id,&stream.conversation_id,&identity.input_id)?{
+                            let input:PersistedInputPin=serde_json::from_value(row.payload).map_err(|error|ChatEventLogError::Storage(format!("channel recovery selected terminal is invalid: {error}")))?;
+                            if row.control_kind!=CHAT_CONTROL_QUEUED_INPUT||input.projection.receipt.identity!=identity{return Err(ChatEventLogError::InvalidIdentity("channel output terminal input identity differs".into()));}
+                            selected.insert(identity.input_id,input);
+                        }
+                    }
+                }
+                inputs.extend(selected.into_values().map(PersistedInputPin::into_entry).filter(|input|input.projection.payload.channel_binding.is_some())
+                    .map(|input|normalized_conversation_input_projection(&input,queue_revision)));
+            }
+            Ok::<_,ChatEventLogError>((inputs,complete))
+        }).await.map_err(|error|ConversationInputError::Validation(error.to_string()))?.map_err(Into::into)
+    }
+
     #[cfg(any(test, feature = "channels"))]
     fn channel_input_bindings_from_streams(
         &self,
@@ -645,31 +1147,66 @@ impl ChatEventLog {
         mut complete: bool,
     ) -> (Vec<ConversationInputProjection>, bool) {
         let mut inputs = Vec::new();
+        let Ok(store) = self.store.get() else {
+            return (inputs, false);
+        };
         for stream in streams {
-            // Discovery is not an absence proof if an original stream vanishes
-            // or fails after enumeration. Preserve good streams independently.
-            let cached = match self.stream_journal(&stream.stream_id, false) {
-                Ok(Some(cached)) => cached,
-                Ok(None) => {
-                    complete = false;
-                    continue;
-                }
+            // Discovery is not an absence proof per conversation: keep the good
+            // conversations and mark the whole scan incomplete.
+            let controls = match store.controls(
+                &stream.workspace_id,
+                &stream.conversation_id,
+                CHAT_CONTROL_QUEUED_INPUT,
+                None,
+            ) {
+                Ok(controls) => controls,
                 Err(error) => {
                     complete = false;
-                    tracing::warn!(stream_id = %stream.stream_id, %error, "channel input discovery isolated an unavailable authority");
+                    tracing::warn!(conversation_id = %stream.conversation_id, %error, "channel input discovery isolated an unavailable conversation");
                     continue;
                 }
             };
-            let mut guard = lock_cached_stream(&cached);
-            let Some(authority) = guard.as_mut() else {
-                complete = false;
+            if controls.is_empty() {
+                // Discovery is a snapshot of current rows: a scope that no longer
+                // exists lost its source authority between the two reads, so the
+                // scan cannot claim the provider input is absent.
+                match store.scope_exists(&stream.workspace_id, &stream.conversation_id) {
+                    Ok(true) => {}
+                    Ok(false) => complete = false,
+                    Err(error) => {
+                        complete = false;
+                        tracing::warn!(
+                            conversation_id = %stream.conversation_id,
+                            %error,
+                            "channel input discovery could not re-check the scope"
+                        );
+                    }
+                }
                 continue;
-            };
-            for entry in authority.pins.conversation_inputs.values() {
+            }
+            let queue_revision = store
+                .conversation_control(
+                    &stream.workspace_id,
+                    &stream.conversation_id,
+                    INPUT_QUEUE_CONTROL_ID,
+                )
+                .ok()
+                .flatten()
+                .and_then(|control| {
+                    serde_json::from_value::<PersistedInputQueue>(control.payload).ok()
+                })
+                .map(|queue| queue.revision)
+                .unwrap_or(0);
+            for control in controls {
+                let Ok(pin) = serde_json::from_value::<PersistedInputPin>(control.payload) else {
+                    complete = false;
+                    continue;
+                };
+                let entry = pin.into_entry();
                 if entry.projection.payload.channel_binding.is_some() {
                     inputs.push(normalized_conversation_input_projection(
-                        entry,
-                        authority.pins.queue_revision,
+                        &entry,
+                        queue_revision,
                     ));
                 }
             }
@@ -690,24 +1227,29 @@ impl ChatEventLog {
         let log = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            log.with_conversation_input_authority(&identity.address, false, |authority, _, _| {
-                let current = authority
-                    .pins
-                    .conversation_inputs
-                    .get(&identity.input_id)
-                    .map(|entry| {
-                        normalized_conversation_input_projection(
-                            entry,
-                            authority.pins.queue_revision,
-                        )
-                    })
-                    .filter(|current| current.receipt.identity == identity)
-                    .ok_or_else(|| ConversationInputError::StaleRevision {
-                        input_id: identity.input_id.clone(),
-                    })?;
-                validate_unclaimed_channel_input(authority, &current)?;
-                Ok(current)
-            })
+            log.with_conversation_input_authority(
+                &identity.address,
+                false,
+                Some(&identity.input_id),
+                |authority, _| {
+                    let current = authority
+                        .pins
+                        .conversation_inputs
+                        .get(&identity.input_id)
+                        .map(|entry| {
+                            normalized_conversation_input_projection(
+                                entry,
+                                authority.pins.queue_revision,
+                            )
+                        })
+                        .filter(|current| current.receipt.identity == identity)
+                        .ok_or_else(|| ConversationInputError::StaleRevision {
+                            input_id: identity.input_id.clone(),
+                        })?;
+                    validate_unclaimed_channel_input(authority, &current)?;
+                    Ok(current)
+                },
+            )
         })
         .await
         .map_err(|error| ConversationInputError::Validation(error.to_string()))?
@@ -741,7 +1283,8 @@ impl ChatEventLog {
             log.with_conversation_input_authority(
                 &identity.address,
                 false,
-                |authority, stream_id, path| {
+                Some(&identity.input_id),
+                |authority, stream_id| {
                     if expected_queue_revision
                         .is_some_and(|expected| authority.pins.queue_revision != expected)
                     {
@@ -761,7 +1304,11 @@ impl ChatEventLog {
                             input_id: identity.input_id.clone(),
                         });
                     }
-                    if current.projection.receipt.phase == ConversationInputPhase::Cancelled {
+                    if current.projection.receipt.phase == ConversationInputPhase::Cancelled
+                        || (current.projection.receipt.phase == ConversationInputPhase::TurnSettled
+                            && current.projection.receipt.drained
+                            && current.projection.receipt.outcome.is_some())
+                    {
                         // A late recovery observation belongs to an older
                         // owner; it must never resurrect a user-abandoned
                         // input, even when it carries no expected revision.
@@ -770,7 +1317,6 @@ impl ChatEventLog {
                     log.append_conversation_input_event_locked(
                         authority,
                         stream_id,
-                        path,
                         &identity.address,
                         &identity.input_id,
                         ChatDriverEvent::InputLifecycle(Box::new(
@@ -790,30 +1336,41 @@ impl ChatEventLog {
 
     pub fn reconcile_conversation_inputs_at_boot(&self) -> Result<usize, ChatEventLogError> {
         let mut recovered = 0_usize;
-        for stream in self.enumerate_streams_isolated()? {
-            let Some(conversation_id) = stream.first.conversation_id.clone() else {
-                continue;
-            };
+        let store = self.store.get()?.clone();
+        for stream in self.enumerate_active_streams()? {
             let address = ConversationInputAddress {
-                workspace_id: stream.first.workspace_id.clone(),
-                conversation_id,
+                workspace_id: stream.workspace_id.clone(),
+                conversation_id: stream.conversation_id.clone(),
             };
-            let cached = match self.stream_journal(&stream.stream_id, false) {
-                Ok(Some(cached)) => cached,
-                Ok(None) => continue,
+            // The current control rows are the recovery source; the change log is
+            // never replayed to find an unfinished input.
+            let controls = match store
+                .recovery_controls(&stream.workspace_id, &stream.conversation_id)
+            {
+                Ok(controls) => controls,
                 Err(error) => {
-                    tracing::warn!(stream_id = %stream.stream_id, %error, "conversation input boot recovery skipped an unavailable stream");
+                    tracing::warn!(conversation_id = %stream.conversation_id, %error, "conversation input boot recovery skipped an unavailable conversation");
                     continue;
                 }
+            };
+            let Ok(cached) = self.stream_journal(&stream.stream_id, false) else {
+                continue;
+            };
+            let Some(cached) = cached else {
+                continue;
             };
             let mut guard = lock_cached_stream(&cached);
             let Some(authority) = guard.as_mut() else {
                 continue;
             };
-            let candidates = authority
-                .pins
-                .conversation_inputs
-                .values()
+            let candidates = controls
+                .into_iter()
+                .filter(|control| control.control_kind == CHAT_CONTROL_QUEUED_INPUT)
+                .filter_map(|control| {
+                    serde_json::from_value::<PersistedInputPin>(control.payload)
+                        .ok()
+                        .map(PersistedInputPin::into_entry)
+                })
                 .filter(|entry| {
                     matches!(
                         entry.projection.receipt.phase,
@@ -823,7 +1380,7 @@ impl ChatEventLog {
                             | ConversationInputPhase::RecoveryRequired
                     )
                 })
-                .map(|entry| entry.projection.clone())
+                .map(|entry| entry.projection)
                 .collect::<Vec<_>>();
             for projection in candidates {
                 let Some(attempt) = conversation_input_attempt_from_receipt(&projection.receipt)
@@ -856,15 +1413,15 @@ impl ChatEventLog {
                     }
                 };
                 let input_id = fact.identity().input_id.clone();
+                let stream_id = stream.stream_id.clone();
                 if let Err(error) = self.append_conversation_input_event_locked(
                     authority,
-                    &stream.stream_id,
-                    &stream.path,
+                    &stream_id,
                     &address,
                     &input_id,
                     ChatDriverEvent::InputLifecycle(Box::new(fact)),
                 ) {
-                    tracing::warn!(stream_id = %stream.stream_id, input_id = %input_id, %error, "conversation input boot recovery isolated a failed terminal append");
+                    tracing::warn!(stream_id = %stream_id, input_id = %input_id, %error, "conversation input boot recovery isolated a failed terminal append");
                     continue;
                 }
                 recovered = recovered.saturating_add(1);
@@ -882,57 +1439,39 @@ impl ChatEventLog {
         Vec<crate::tasks::task_runtime::command_cells::CommandCellWatchResult>,
         ChatEventLogError,
     > {
-        let selected_stream_id = stream_id(workspace_id, Some(conversation_id), root_turn_id)?;
-        let Some(cached) = self.stream_journal(&selected_stream_id, false)? else {
-            return Ok(Vec::new());
-        };
-        let mut guard = lock_cached_stream(&cached);
-        let Some(authority) = guard.as_mut() else {
-            return Ok(Vec::new());
-        };
-        if self.retry_pending_barrier(authority, &selected_stream_id) {
-            self.maintain_retention(authority, &selected_stream_id);
-        }
-        let path = self.stream_dir(&selected_stream_id);
-        let pending = authority
-            .pins
-            .pending_command_cell_watches
-            .iter()
-            .map(|(key, sequence)| (key.clone(), *sequence))
-            .collect::<BTreeMap<_, _>>();
-        let mut results = Vec::with_capacity(pending.len());
-        for (key, sequence) in pending {
-            let record = authority
-                .journal
-                .replay_after(sequence.saturating_sub(1), 1)
-                .map_err(|error| journal_error(&path, error))?
-                .into_iter()
-                .next()
-                .filter(|record| record.sequence == sequence)
-                .ok_or_else(|| {
-                    corrupt(
-                        &path,
-                        format!("pending CommandCellWatch {key} is missing at {sequence}"),
-                    )
+        let store = self.store.get()?;
+        let controls = store.controls(
+            workspace_id,
+            conversation_id,
+            CHAT_CONTROL_COMMAND_WATCH,
+            Some("ready"),
+        )?;
+        let mut results = Vec::with_capacity(controls.len());
+        for control in controls {
+            let persisted: PersistedCommandWatch = serde_json::from_value(control.payload)
+                .map_err(|error| {
+                    ChatEventLogError::Storage(format!(
+                        "pending CommandCellWatch {} is not a stored fact: {error}",
+                        control.control_id
+                    ))
                 })?;
-            let envelope = envelope_from_record(record, &path, &selected_stream_id)?;
-            let ChatDriverEvent::CommandCellWatchReady { result } = envelope.payload else {
-                return Err(corrupt(
-                    &path,
-                    format!("pending CommandCellWatch {key} does not point to a Ready fact"),
-                ));
+            let PersistedCommandWatch::Ready { result } = persisted else {
+                return Err(ChatEventLogError::Storage(format!(
+                    "pending CommandCellWatch {} does not point to a Ready fact",
+                    control.control_id
+                )));
             };
-            if command_cell_watch_receipt_key(&result.receipt) != key {
-                return Err(corrupt(
-                    &path,
-                    format!("pending CommandCellWatch {key} points to a different receipt"),
-                ));
+            if command_cell_watch_receipt_key(&result.receipt) != control.control_id {
+                return Err(ChatEventLogError::Storage(format!(
+                    "pending CommandCellWatch {} points to a different receipt",
+                    control.control_id
+                )));
+            }
+            if result.receipt.root_turn_id != root_turn_id {
+                continue;
             }
             results.push(*result);
         }
-        drop(guard);
-        drop(cached);
-        self.evict_inactive_streams(None);
         Ok(results)
     }
 
@@ -944,20 +1483,24 @@ impl ChatEventLog {
         Vec<crate::tasks::task_runtime::command_cells::CommandCellWatchResult>,
         ChatEventLogError,
     > {
-        let mut pending = Vec::new();
-        // Enumeration is only a workspace/conversation filter; a corrupt
-        // unrelated stream must not block this conversation's pending
-        // watches. Strictness for the target stream itself is enforced by
-        // pending_command_cell_watches when it replays that stream.
-        for stream in self.enumerate_streams_isolated()? {
-            if stream.first.workspace_id == workspace_id
-                && stream.first.conversation_id.as_deref() == Some(conversation_id)
-            {
-                pending.extend(self.pending_command_cell_watches(
-                    workspace_id,
-                    conversation_id,
-                    &stream.first.root_turn_id,
-                )?);
+        let store = self.store.get()?;
+        let controls = store.controls(
+            workspace_id,
+            conversation_id,
+            CHAT_CONTROL_COMMAND_WATCH,
+            Some("ready"),
+        )?;
+        let mut pending = Vec::with_capacity(controls.len());
+        for control in controls {
+            let persisted: PersistedCommandWatch = serde_json::from_value(control.payload)
+                .map_err(|error| {
+                    ChatEventLogError::Storage(format!(
+                        "pending CommandCellWatch {} is not a stored fact: {error}",
+                        control.control_id
+                    ))
+                })?;
+            if let PersistedCommandWatch::Ready { result } = persisted {
+                pending.push(*result);
             }
         }
         pending.sort_by(|left, right| {
@@ -972,28 +1515,36 @@ impl ChatEventLog {
     fn all_started_command_cell_watch_deliveries(
         &self,
     ) -> Result<Vec<StartedCommandCellWatchDelivery>, ChatEventLogError> {
+        let store = self.store.get()?.clone();
         let mut started = Vec::new();
-        // Boot recovery must stay per-stream isolated: one corrupt chat
-        // directory may not strand every other conversation's started
-        // CommandCellWatch in `unreconciled`.
-        for stream in self.enumerate_streams_isolated()? {
-            let Some(cached) = self.stream_journal(&stream.stream_id, false)? else {
-                continue;
+        // Boot recovery stays per conversation: one unavailable conversation may
+        // not strand every other conversation's started CommandCellWatch.
+        for stream in self.enumerate_active_streams()? {
+            let controls = match store.controls(
+                &stream.workspace_id,
+                &stream.conversation_id,
+                CHAT_CONTROL_COMMAND_WATCH,
+                Some("started"),
+            ) {
+                Ok(controls) => controls,
+                Err(error) => {
+                    tracing::warn!(conversation_id = %stream.conversation_id, %error, "started command watch recovery isolated an unavailable conversation");
+                    continue;
+                }
             };
-            let guard = lock_cached_stream(&cached);
-            let Some(authority) = guard.as_ref() else {
-                continue;
-            };
-            started.extend(authority.pins.started_command_cell_watches.values().map(
-                |(_, acknowledgement)| {
-                    (
-                        stream.first.workspace_id.clone(),
-                        stream.first.conversation_id.clone(),
-                        stream.first.root_turn_id.clone(),
-                        acknowledgement.clone(),
-                    )
-                },
-            ));
+            for control in controls {
+                let Ok(PersistedCommandWatch::Started { acknowledgement }) =
+                    serde_json::from_value::<PersistedCommandWatch>(control.payload)
+                else {
+                    continue;
+                };
+                started.push((
+                    stream.workspace_id.clone(),
+                    Some(stream.conversation_id.clone()),
+                    acknowledgement.root_turn_id.clone(),
+                    acknowledgement,
+                ));
+            }
         }
         Ok(started)
     }
@@ -1002,27 +1553,33 @@ impl ChatEventLog {
         &self,
         address: &ConversationInputAddress,
         create: bool,
-        operation: impl FnOnce(&mut StreamAuthority, &str, &Path) -> Result<T, ConversationInputError>,
+        selected_input: Option<&str>,
+        operation: impl FnOnce(&mut StreamAuthority, &str) -> Result<T, ConversationInputError>,
     ) -> Result<T, ConversationInputError> {
         let selected_stream_id = stream_id(
             &address.workspace_id,
             Some(&address.conversation_id),
             &address.conversation_id,
         )?;
-        let path = self.stream_dir(&selected_stream_id);
+        let write_gate = self.conversation_write_gate(&selected_stream_id)?;
+        let _write = write_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(cached) = self.stream_journal(&selected_stream_id, create)? else {
             return Err(ConversationInputError::Validation(
                 "conversation input authority is unavailable".to_string(),
             ));
         };
         let mut guard = lock_cached_stream(&cached);
+        let label = conversation_label(&address.workspace_id, &address.conversation_id);
         let authority = guard
             .as_mut()
-            .ok_or_else(|| corrupt(&path, "conversation input authority was removed"))?;
-        if self.retry_pending_barrier(authority, &selected_stream_id) {
-            self.maintain_retention(authority, &selected_stream_id);
+            .ok_or_else(|| corrupt(&label, "conversation input authority was removed"))?;
+        if let Some(id) = selected_input {
+            authority.pins.load_input_current(&authority.journal, id)?;
         }
-        let result = operation(authority, &selected_stream_id, &path);
+        let result = operation(authority, &selected_stream_id);
+        authority.pins.discard_terminal_inputs();
         drop(guard);
         drop(cached);
         self.evict_inactive_streams(None);
@@ -1033,11 +1590,11 @@ impl ChatEventLog {
         &self,
         authority: &mut StreamAuthority,
         selected_stream_id: &str,
-        path: &Path,
         address: &ConversationInputAddress,
-        root_turn_id: &str,
+        input_id: &str,
         event: ChatDriverEvent,
     ) -> Result<(), ConversationInputError> {
+        let root_turn_id = input_id;
         validate_event_stream_identity(
             &address.workspace_id,
             Some(&address.conversation_id),
@@ -1049,7 +1606,6 @@ impl ChatEventLog {
         self.append_locked(
             authority,
             selected_stream_id,
-            path,
             &address.workspace_id,
             Some(&address.conversation_id),
             root_turn_id,
@@ -1057,11 +1613,6 @@ impl ChatEventLog {
             root_turn_id.to_string(),
             event,
         )?;
-        if authority.barrier_pending {
-            return Err(ConversationInputError::Validation(
-                "conversation input durability is unconfirmed".to_string(),
-            ));
-        }
         Ok(())
     }
 
@@ -1081,64 +1632,68 @@ impl ChatEventLog {
         let log = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            log.with_conversation_input_authority(&address, true, |authority, stream_id, path| {
-                payload.validate_channel_digest(&address)?;
-                if authority.barrier_pending {
-                    return Err(ConversationInputError::Validation(
-                        "conversation input durability is unconfirmed".to_string(),
-                    ));
-                }
-                if let Some(existing) =
+            log.with_conversation_input_authority(
+                &address,
+                true,
+                Some(&input_id),
+                |authority, stream_id| {
+                    payload.validate_channel_digest(&address)?;
+                    if let Some(existing) =
+                        authority
+                            .pins
+                            .conversation_inputs
+                            .get(&input_id)
+                            .map(|entry| {
+                                normalized_conversation_input_projection(
+                                    entry,
+                                    authority.pins.queue_revision,
+                                )
+                            })
+                    {
+                        if existing.payload.payload_sha256 == payload.payload_sha256 {
+                            let mut receipt = existing.receipt;
+                            receipt.duplicate = true;
+                            return Ok(receipt);
+                        }
+                        return Err(ConversationInputError::IdCollision {
+                            input_id: input_id.clone(),
+                        });
+                    }
+                    let identity = ConversationInputIdentity {
+                        address: address.clone(),
+                        input_id: input_id.clone(),
+                        revision: 1,
+                        payload_sha256: payload.payload_sha256.clone(),
+                    };
+                    log.append_conversation_input_event_locked(
+                        authority,
+                        stream_id,
+                        &address,
+                        &input_id,
+                        ChatDriverEvent::InputLifecycle(Box::new(
+                            ConversationInputFact::Persisted {
+                                identity,
+                                payload: Box::new(payload),
+                            },
+                        )),
+                    )?;
                     authority
                         .pins
                         .conversation_inputs
                         .get(&input_id)
                         .map(|entry| {
-                            normalized_conversation_input_projection(
+                            normalized_conversation_input_receipt(
                                 entry,
                                 authority.pins.queue_revision,
                             )
                         })
-                {
-                    if existing.payload.payload_sha256 == payload.payload_sha256 {
-                        let mut receipt = existing.receipt;
-                        receipt.duplicate = true;
-                        return Ok(receipt);
-                    }
-                    return Err(ConversationInputError::IdCollision {
-                        input_id: input_id.clone(),
-                    });
-                }
-                let identity = ConversationInputIdentity {
-                    address: address.clone(),
-                    input_id: input_id.clone(),
-                    revision: 1,
-                    payload_sha256: payload.payload_sha256.clone(),
-                };
-                log.append_conversation_input_event_locked(
-                    authority,
-                    stream_id,
-                    path,
-                    &address,
-                    &input_id,
-                    ChatDriverEvent::InputLifecycle(Box::new(ConversationInputFact::Persisted {
-                        identity,
-                        payload: Box::new(payload),
-                    })),
-                )?;
-                authority
-                    .pins
-                    .conversation_inputs
-                    .get(&input_id)
-                    .map(|entry| {
-                        normalized_conversation_input_receipt(entry, authority.pins.queue_revision)
-                    })
-                    .ok_or_else(|| {
-                        ConversationInputError::Validation(
-                            "persisted conversation input was not folded".to_string(),
-                        )
-                    })
-            })
+                        .ok_or_else(|| {
+                            ConversationInputError::Validation(
+                                "persisted conversation input was not folded".to_string(),
+                            )
+                        })
+                },
+            )
         })
         .await
         .map_err(|error| ConversationInputError::Validation(error.to_string()))?
@@ -1185,7 +1740,7 @@ impl ChatEventLog {
             if log.stream_journal(&selected_stream_id, false)?.is_none() {
                 return Ok(None);
             }
-            log.with_conversation_input_authority(&address, false, |authority, stream_id, path| {
+            log.with_conversation_input_authority(&address, false, None, |authority, stream_id| {
                 if authority.pins.conversation_inputs.values().any(|entry| {
                     conversation_input_is_frontier(&entry.projection.receipt)
                         && entry.projection.receipt.blocks_replay()
@@ -1238,7 +1793,6 @@ impl ChatEventLog {
                 log.append_conversation_input_event_locked(
                     authority,
                     stream_id,
-                    path,
                     &address,
                     &input_id,
                     ChatDriverEvent::InputLifecycle(Box::new(
@@ -1299,7 +1853,8 @@ impl ChatEventLog {
             log.with_conversation_input_authority(
                 &identity.address,
                 false,
-                |authority, stream_id, path| {
+                Some(&identity.input_id),
+                |authority, stream_id| {
                     if service_cancel
                         .as_ref()
                         .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
@@ -1378,7 +1933,6 @@ impl ChatEventLog {
                     log.append_conversation_input_event_locked(
                         authority,
                         stream_id,
-                        path,
                         &identity.address,
                         &identity.input_id,
                         ChatDriverEvent::InputLifecycle(Box::new(
@@ -1432,7 +1986,7 @@ impl ChatEventLog {
             if log.stream_journal(&selected_stream_id, false)?.is_none() {
                 return Ok(Vec::new());
             }
-            log.with_conversation_input_authority(&address, false, |authority, stream_id, path| {
+            log.with_conversation_input_authority(&address, false, None, |authority, stream_id| {
                 let mut candidates = authority
                     .pins
                     .conversation_inputs
@@ -1487,7 +2041,6 @@ impl ChatEventLog {
                     log.append_conversation_input_event_locked(
                         authority,
                         stream_id,
-                        path,
                         &address,
                         &input_id,
                         ChatDriverEvent::InputLifecycle(Box::new(fact)),
@@ -1531,7 +2084,8 @@ impl ChatEventLog {
             log.with_conversation_input_authority(
                 &attempt.identity.address,
                 false,
-                |authority, stream_id, path| {
+                Some(&attempt.identity.input_id),
+                |authority, stream_id| {
                     let current = authority
                         .pins
                         .conversation_inputs
@@ -1589,7 +2143,6 @@ impl ChatEventLog {
                     log.append_conversation_input_event_locked(
                         authority,
                         stream_id,
-                        path,
                         &attempt.identity.address,
                         &attempt.identity.input_id,
                         ChatDriverEvent::InputLifecycle(Box::new(fact)),
@@ -1647,7 +2200,8 @@ impl ChatEventLog {
             log.with_conversation_input_authority(
                 &identity.address,
                 false,
-                |authority, stream_id, path| {
+                Some(&identity.input_id),
+                |authority, stream_id| {
                     let current = authority
                         .pins
                         .conversation_inputs
@@ -1668,13 +2222,6 @@ impl ChatEventLog {
                             input_id: identity.input_id.clone(),
                         });
                     }
-                    if matches!(&fact, ConversationInputFact::TaskRunTargetBound { .. })
-                        && authority.barrier_pending
-                    {
-                        return Err(ConversationInputError::Validation(
-                            "原输入去向绑定尚未确认持久化，未准许投递".to_string(),
-                        ));
-                    }
                     if conversation_input_fact_is_duplicate(&current, &fact) {
                         let mut receipt = current.receipt;
                         receipt.duplicate = true;
@@ -1684,7 +2231,6 @@ impl ChatEventLog {
                     log.append_conversation_input_event_locked(
                         authority,
                         stream_id,
-                        path,
                         &identity.address,
                         &identity.input_id,
                         ChatDriverEvent::InputLifecycle(Box::new(fact)),
@@ -1752,7 +2298,8 @@ impl ChatEventLog {
             log.with_conversation_input_authority(
                 &identity.address,
                 false,
-                |authority, stream_id, path| {
+                Some(&identity.input_id),
+                |authority, stream_id| {
                     let current = authority
                         .pins
                         .conversation_inputs
@@ -1803,7 +2350,6 @@ impl ChatEventLog {
                     log.append_conversation_input_event_locked(
                         authority,
                         stream_id,
-                        path,
                         &identity.address,
                         &identity.input_id,
                         ChatDriverEvent::InputLifecycle(Box::new(
@@ -1851,7 +2397,7 @@ impl ChatEventLog {
         let address = address.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            log.with_conversation_input_authority(&address, false, |authority, stream_id, path| {
+            log.with_conversation_input_authority(&address, false, None, |authority, stream_id| {
                 let current_ids = conversation_input_order_from_authority(authority);
                 if authority.pins.queue_revision != expected_queue_revision {
                     return Err(ConversationInputError::StaleRevision {
@@ -1885,7 +2431,6 @@ impl ChatEventLog {
                 log.append_conversation_input_event_locked(
                     authority,
                     stream_id,
-                    path,
                     &address,
                     &root_turn_id,
                     ChatDriverEvent::InputLifecycle(Box::new(ConversationInputFact::Reordered {
@@ -2117,15 +2662,15 @@ impl ChatEventLog {
                 "workspace_id and conversation_id must not be empty".to_string(),
             ));
         }
-        if !ensure_real_directory(&self.root, false)? {
-            return Ok(());
-        }
         let selected_stream_id = stream_id(workspace_id, Some(conversation_id), conversation_id)?;
-        let path = self.stream_dir(&selected_stream_id);
-        if ensure_real_directory(&path, false)? {
-            let _validated = self.stream_journal(&selected_stream_id, false)?;
-            self.remove_stream(&selected_stream_id, &path)?;
-        }
+        let write_gate = self.conversation_write_gate(&selected_stream_id)?;
+        let _write = write_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.forget_stream(&selected_stream_id);
+        self.store
+            .get()?
+            .delete_conversation(workspace_id, conversation_id)?;
         Ok(())
     }
 
@@ -2135,100 +2680,91 @@ impl ChatEventLog {
                 "workspace_id must not be empty".to_string(),
             ));
         }
-        if !ensure_real_directory(&self.root, false)? {
-            return Ok(());
+        self.store.get()?.delete_workspace(workspace_id)?;
+        let mut access = self
+            .stream_access
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        access.clear();
+        drop(access);
+        let cached_streams = self
+            .streams
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect::<Vec<_>>();
+        for cached in cached_streams {
+            *lock_cached_stream(&cached) = None;
         }
-        for stream in self.enumerate_streams()? {
-            if stream.first.workspace_id == workspace_id {
-                self.remove_stream(&stream.stream_id, &stream.path)?;
-            }
-        }
+        self.streams.clear();
         Ok(())
     }
 
+    /// Table retention: bound the retained change and usage rows per conversation.
+    ///
+    /// The derived native-history anchors are materialised for the current head
+    /// *before* any change row is deleted. A conversation whose history was never
+    /// read therefore still has a current `chat_control` checkpoint when the
+    /// oldest rows go away, so a later cold read serves the bounded retained
+    /// prefix instead of reporting an unexplained `NativeHistoryGap`. If the
+    /// checkpoint cannot be written, nothing is pruned: rows may not be dropped
+    /// without the derived coverage that explains the gap.
     fn maintain_retention(&self, authority: &mut StreamAuthority, stream_id: &str) {
-        // 无裁剪或cleanup工作时保留原journal，派生投影由原读取入口追平；
-        // 原append/barrier确认不变，有retention工作时仍先确认coverage再prune。
-        let metadata = authority.journal.retention_metadata();
-        let segments = authority.journal.segments();
-        if segments.len() <= self.retention.max_segments && !metadata.cleanup_pending {
+        let Ok(store) = self.store.get() else {
+            return;
+        };
+        let head = authority.journal.last_sequence();
+        let floor = authority.journal.retained_floor();
+        let retained_rows = head.saturating_sub(floor).saturating_add(1);
+        let budget = u64::try_from(self.retention.retained_change_rows()).unwrap_or(u64::MAX);
+        if retained_rows <= budget {
             return;
         }
-        // 原journal prune合同要求先耐久保存将被裁前缀。投影失败/追平未完时保原事实，
-        // 不能重试已commit的append，也不能拿缺原pub的history冒成功。
-        match advance_native_publication_projection(authority) {
-            Ok((through, head)) if through == head => {}
-            Ok((through, head)) => {
-                tracing::debug!(%stream_id, through, head, "native publication projection continues in bounded batches; prune deferred");
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(%stream_id, %error, "native publication checkpoint unconfirmed; original journal retained");
+        // A live channel reader pins the prefix it has not consumed yet: pruning
+        // (and the derived checkpoint that explains the gap) waits until every
+        // reader is past the boundary that would be deleted.
+        #[cfg(any(feature = "channels", test))]
+        {
+            let next_floor = head.saturating_sub(budget).saturating_add(1);
+            let earliest_reader = authority
+                .channel_readers
+                .earliest()
+                .map(|after| after.saturating_add(1));
+            if earliest_reader.is_some_and(|pinned| pinned < next_floor) {
                 return;
             }
         }
-        self.prune_native_history_checkpointed(authority, stream_id);
-    }
-
-    // 只由已确认原coverage覆盖当前head的路径调用；不重复读日志，也不新增deadline。
-    fn prune_native_history_checkpointed(&self, authority: &mut StreamAuthority, stream_id: &str) {
-        let metadata = authority.journal.retention_metadata();
-        let segments = authority.journal.segments();
-        if segments.len() <= self.retention.max_segments && !metadata.cleanup_pending {
+        if let Err(error) = advance_native_publication_projection_with_coverage(authority, head) {
+            tracing::warn!(
+                %error,
+                %stream_id,
+                "chat native publication anchor could not be written; keeping change rows"
+            );
             return;
         }
-        let natural_keep = segments
-            .get(segments.len().saturating_sub(self.retention.max_segments))
-            .map(|segment| segment.start_sequence)
-            .unwrap_or(metadata.retained_floor);
-        let keep_from = authority
-            .pins
-            .earliest()
-            .map_or(natural_keep, |pin| natural_keep.min(pin));
-        #[cfg(feature = "test-utils")]
-        native_history_perf_io_event(authority, "retention_prune", "attempt");
-        match authority.journal.prune_closed_segments_before(keep_from) {
-            Ok(receipt) => {
-                #[cfg(feature = "test-utils")]
-                native_history_perf_io_event(
-                    authority,
-                    "retention_prune",
-                    if matches!(&receipt.commit, JournalPruneCommitStatus::Confirmed)
-                        && matches!(&receipt.cleanup, JournalPhysicalCleanupStatus::Confirmed)
-                    {
-                        "success"
-                    } else {
-                        "failure"
-                    },
-                );
-                authority.pins.discard_before(receipt.retained_floor);
-                if let JournalPruneCommitStatus::Degraded { error } = receipt.commit {
-                    tracing::warn!(%error, %stream_id, retained_floor = receipt.retained_floor, "chat event retention marker committed with a degraded barrier");
-                }
-                if let JournalPhysicalCleanupStatus::Degraded { error } = receipt.cleanup {
-                    tracing::warn!(%error, %stream_id, retained_floor = receipt.retained_floor, "chat event retention cleanup remains pending");
-                }
-            }
-            Err(error) => {
-                #[cfg(feature = "test-utils")]
-                native_history_perf_io_event(authority, "retention_prune", "failure");
-                tracing::warn!(error = %error, %stream_id, "chat event retention remains pending after a committed safe point")
-            }
+        if let Err(error) = store.retain_recent_changes(
+            &authority.workspace_id,
+            &authority.conversation_id,
+            self.retention.retained_change_rows(),
+        ) {
+            tracing::warn!(%error, %stream_id, "chat change retention failed");
+            return;
         }
-    }
-
-    fn retry_pending_barrier(&self, authority: &mut StreamAuthority, stream_id: &str) -> bool {
-        if !authority.barrier_pending {
-            return false;
+        if let Err(error) = store.retain_recent_usage(
+            &authority.workspace_id,
+            &authority.conversation_id,
+            self.retention.retained_usage_rows(),
+        ) {
+            tracing::warn!(%error, %stream_id, "chat usage retention failed");
+            return;
         }
-        match authority.journal.sync_data() {
-            Ok(()) => {
-                authority.barrier_pending = false;
-                true
+        match store.earliest_change_position(&authority.workspace_id, &authority.conversation_id) {
+            Ok(Some(floor)) => {
+                authority.journal.set_retained_floor(floor);
+                authority.pins.discard_before(floor);
             }
+            Ok(None) => {}
             Err(error) => {
-                tracing::warn!(error = %error, %stream_id, "chat event durability barrier remains pending; committed event will not be retried");
-                false
+                tracing::warn!(%error, %stream_id, "chat retention floor read failed");
             }
         }
     }
@@ -2260,11 +2796,7 @@ impl ChatEventLog {
             let Some(cached) = self.streams.get(&candidate) else {
                 continue;
             };
-            let can_evict = cached.value().try_lock().is_ok_and(|authority| {
-                authority
-                    .as_ref()
-                    .is_none_or(|authority| !authority.barrier_pending)
-            });
+            let can_evict = cached.value().try_lock().is_ok();
             drop(cached);
             if can_evict {
                 self.streams.remove(&candidate);
@@ -2275,16 +2807,16 @@ impl ChatEventLog {
     }
 
     fn forget_stream(&self, stream_id: &str) {
+        // Deletion must invalidate every holder of this conversation: an origin,
+        // reader or read cursor keeps the cell alive, and a stale authority would
+        // otherwise recreate rows that were just deleted.
+        if let Some((_, cached)) = self.streams.remove(stream_id) {
+            *lock_cached_stream(&cached) = None;
+        }
         self.stream_access
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .retain(|cached| cached != stream_id);
-    }
-
-    #[cfg(test)]
-    fn with_deletion_pause(mut self, pause: Arc<(std::sync::Barrier, std::sync::Barrier)>) -> Self {
-        self.deletion_pause = Some(pause);
-        self
     }
 
     #[cfg(test)]
@@ -2296,31 +2828,69 @@ impl ChatEventLog {
         self
     }
 
+    fn conversation_write_gate(&self, stream: &str) -> Result<Arc<Mutex<()>>, ChatEventLogError> {
+        type GateKey = (PathBuf, String, String);
+        type GateRegistry = Mutex<HashMap<GateKey, Weak<Mutex<()>>>>;
+        static GATES: OnceLock<GateRegistry> = OnceLock::new();
+        let database = self.store.get()?.database();
+        let key = (
+            database.path().to_path_buf(),
+            database.database_id().to_string(),
+            stream.to_string(),
+        );
+        let mut registry = GATES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = registry.get(&key).and_then(Weak::upgrade) {
+            return Ok(gate);
+        }
+        let gate = Arc::new(Mutex::new(()));
+        registry.insert(key, Arc::downgrade(&gate));
+        Ok(gate)
+    }
+
+    /// Open (or reuse) the cached authority of one conversation.
+    ///
+    /// `create` only decides whether an unknown conversation is materialised; a
+    /// read of an unknown conversation returns `None` instead of writing.
     fn stream_journal(
         &self,
         stream_id: &str,
         create: bool,
     ) -> Result<Option<CachedStreamJournal>, ChatEventLogError> {
-        if !ensure_real_directory(&self.root, create)? {
+        let (workspace_id, conversation_id) = address_from_stream_id(stream_id)?;
+        let Ok(store) = self.cache_store.get().cloned() else {
             return Ok(None);
-        }
-        let stream_dir = self.stream_dir(stream_id);
-        if !ensure_real_directory(&stream_dir, create)? {
-            return Ok(None);
-        }
+        };
         if let Some(existing) = self.streams.get(stream_id) {
             let cached = Arc::clone(existing.value());
             drop(existing);
             let mut guard = lock_cached_stream(&cached);
-            match guard.as_ref() {
+            if let Some(authority) = guard.as_ref()
+                && store
+                    .current_generation(&workspace_id, &conversation_id)?
+                    .as_ref()
+                    != Some(authority.journal.journal_identity())
+            {
+                *guard = None;
+            }
+            match guard.as_mut() {
                 Some(authority) => {
-                    validate_authority_config(authority, stream_id, self.retention, &stream_dir)?;
-                    validate_authority_storage(authority, &stream_dir)?;
+                    authority.journal.refresh()?;
+                    // Native read cursors can refresh metadata independently.
+                    // Compare the fold's own position, not the previous head.
+                    if authority.pins.cursor != authority.journal.last_sequence() {
+                        authority.pins = RetentionPins::recover(&authority.journal)?;
+                    }
                 }
                 None => {
                     *guard = Some(open_stream_authority(
-                        &stream_dir,
+                        &store,
                         stream_id,
+                        &workspace_id,
+                        &conversation_id,
                         self.retention,
                     )?);
                 }
@@ -2330,407 +2900,143 @@ impl ChatEventLog {
             self.evict_inactive_streams(Some(stream_id));
             return Ok(Some(cached));
         }
-        let canonical = fs::canonicalize(&stream_dir).map_err(|source| ChatEventLogError::Io {
-            path: stream_dir.clone(),
-            source,
-        })?;
-        let shared = {
-            let mut registry = stream_authority_registry().lock().map_err(|error| {
-                corrupt(&stream_dir, format!("stream registry poisoned: {error}"))
-            })?;
-            if registry.len() > MAX_REGISTRY_ENTRIES_BEFORE_PRUNE {
-                registry.retain(|_, authority| authority.strong_count() > 0);
-            }
-            if let Some(shared) = registry.get(&canonical).and_then(Weak::upgrade) {
-                shared
-            } else {
-                let shared = Arc::new(Mutex::new(None));
-                registry.insert(canonical, Arc::downgrade(&shared));
-                shared
-            }
-        };
-        {
-            let mut guard = lock_cached_stream(&shared);
-            match guard.as_ref() {
-                Some(authority) => {
-                    validate_authority_config(authority, stream_id, self.retention, &stream_dir)?;
-                    validate_authority_storage(authority, &stream_dir)?;
-                }
-                None => {
-                    *guard = Some(open_stream_authority(
-                        &stream_dir,
-                        stream_id,
-                        self.retention,
-                    )?);
-                }
-            }
+        if !create && !store.scope_exists(&workspace_id, &conversation_id)? {
+            return Ok(None);
         }
-        let entry = self
-            .streams
-            .entry(stream_id.to_string())
-            .or_insert_with(|| Arc::clone(&shared));
-        let cached = Arc::clone(entry.value());
-        drop(entry);
+        let cached = Arc::new(Mutex::new(Some(open_stream_authority(
+            &store,
+            stream_id,
+            &workspace_id,
+            &conversation_id,
+            self.retention,
+        )?)));
+        self.streams
+            .insert(stream_id.to_string(), Arc::clone(&cached));
         self.touch_stream(stream_id);
         self.evict_inactive_streams(Some(stream_id));
         Ok(Some(cached))
     }
 
-    fn enumerate_streams(&self) -> Result<Vec<EnumeratedStream>, ChatEventLogError> {
-        if !ensure_real_directory(&self.root, false)? {
-            return Ok(Vec::new());
-        }
-        let entries = fs::read_dir(&self.root).map_err(|source| ChatEventLogError::Io {
-            path: self.root.clone(),
-            source,
-        })?;
-        let mut streams = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|source| ChatEventLogError::Io {
-                path: self.root.clone(),
-                source,
-            })?;
-            let path = entry.path();
-            let metadata = fs::symlink_metadata(&path).map_err(|source| ChatEventLogError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            if metadata.file_type().is_symlink() {
-                return Err(corrupt(&path, "chat event stream must not be a symlink"));
-            }
-            if !metadata.is_dir() {
-                continue;
-            }
-            let journal = StreamJournal::open(
-                &path,
-                self.retention.segment_rollover_bytes,
-                FileDurability::Flush,
-            )
-            .map_err(|error| journal_error(&path, error))?;
-            let floor = journal.retention_metadata().retained_floor;
-            let first = journal
-                .replay_after(floor.saturating_sub(1), 1)
-                .map_err(|error| journal_error(&path, error))?
-                .into_iter()
-                .next()
-                .map(|record| envelope_from_record_for_enumeration(record, &path))
-                .transpose()?;
-            if let Some(first) = first {
-                let stream = EnumeratedStream {
-                    stream_id: first.stream_id.clone(),
-                    path,
-                    first,
-                };
-                streams.push(stream);
-            }
-        }
-        Ok(streams)
+    fn enumerate_active_streams(&self) -> Result<Vec<EnumeratedStream>, ChatEventLogError> {
+        self.store
+            .get()?
+            .active_control_scopes()?
+            .into_iter()
+            .map(|scope| {
+                Ok(EnumeratedStream {
+                    stream_id: stream_id(
+                        &scope.workspace_id,
+                        Some(&scope.conversation_id),
+                        &scope.conversation_id,
+                    )?,
+                    workspace_id: scope.workspace_id,
+                    conversation_id: scope.conversation_id,
+                })
+            })
+            .collect()
     }
 
-    fn enumerate_streams_isolated(&self) -> Result<Vec<EnumeratedStream>, ChatEventLogError> {
-        self.enumerate_streams_isolated_with_status()
-            .map(|(streams, _complete)| streams)
-    }
-
+    /// Enumerate every retained conversation address of this database.
+    ///
+    /// Discovery reads the current business rows (`chat_change`, `chat_control`,
+    /// `chat_turn`, `chat_publication`) instead of walking journal directories, so
+    /// an unreadable conversation is reported through its own row read and never
+    /// hides the others.
+    #[cfg(any(feature = "channels", test))]
     fn enumerate_streams_isolated_with_status(
         &self,
     ) -> Result<(Vec<EnumeratedStream>, bool), ChatEventLogError> {
-        if !ensure_real_directory(&self.root, false)? {
-            return Ok((Vec::new(), true));
-        }
-        let entries = fs::read_dir(&self.root).map_err(|source| ChatEventLogError::Io {
-            path: self.root.clone(),
-            source,
-        })?;
-        let mut streams = Vec::new();
-        let mut complete = true;
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    complete = false;
-                    tracing::warn!(%error, "chat input boot recovery skipped unreadable directory entry");
-                    continue;
-                }
-            };
-            let path = entry.path();
-            let inspected = (|| -> Result<Option<EnumeratedStream>, ChatEventLogError> {
-                let metadata =
-                    fs::symlink_metadata(&path).map_err(|source| ChatEventLogError::Io {
-                        path: path.clone(),
-                        source,
-                    })?;
-                if metadata.file_type().is_symlink() {
-                    return Err(corrupt(&path, "chat event stream must not be a symlink"));
-                }
-                if !metadata.is_dir() {
-                    return Ok(None);
-                }
-                let journal = StreamJournal::open(
-                    &path,
-                    self.retention.segment_rollover_bytes,
-                    FileDurability::Flush,
-                )
-                .map_err(|error| journal_error(&path, error))?;
-                let floor = journal.retention_metadata().retained_floor;
-                let first = journal
-                    .replay_after(floor.saturating_sub(1), 1)
-                    .map_err(|error| journal_error(&path, error))?
-                    .into_iter()
-                    .next()
-                    .map(|record| envelope_from_record_for_enumeration(record, &path))
-                    .transpose()?;
-                Ok(first.map(|first| EnumeratedStream {
-                    stream_id: first.stream_id.clone(),
-                    path: path.clone(),
-                    first,
-                }))
-            })();
-            match inspected {
-                Ok(Some(stream)) => streams.push(stream),
-                Ok(None) => {}
-                Err(error) => {
-                    complete = false;
-                    tracing::warn!(path = %path.display(), %error, "chat input boot recovery isolated a corrupt stream");
-                }
+        let store = self.store.get()?;
+        let scopes = match store.enumerate_scopes() {
+            Ok(scopes) => scopes,
+            Err(error) => {
+                tracing::warn!(%error, "chat conversation discovery failed");
+                return Ok((Vec::new(), false));
             }
-        }
-        Ok((streams, complete))
-    }
-
-    fn remove_stream(&self, stream_id: &str, path: &Path) -> Result<(), ChatEventLogError> {
-        self.forget_stream(stream_id);
-        let canonical = fs::canonicalize(path).map_err(|source| ChatEventLogError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let local = self.streams.remove(stream_id).map(|(_, cached)| cached);
-        let registered = stream_authority_registry()
-            .lock()
-            .map_err(|error| corrupt(path, format!("stream registry poisoned: {error}")))?
-            .get(&canonical)
-            .and_then(Weak::upgrade);
-        if let Some(cached) = local.or(registered) {
-            let mut guard = lock_cached_stream(&cached);
-            drop(guard.take());
-            #[cfg(test)]
-            if let Some(pause) = &self.deletion_pause {
-                pause.0.wait();
-                pause.1.wait();
-            }
-            let result = match fs::remove_dir_all(path) {
-                Ok(()) => Ok(()),
-                Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(source) => Err(ChatEventLogError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                }),
-            };
-            drop(guard);
-            if Arc::strong_count(&cached) == 1 {
-                stream_authority_registry()
-                    .lock()
-                    .map_err(|error| corrupt(path, format!("stream registry poisoned: {error}")))?
-                    .remove(&canonical);
-            }
-            return result;
-        }
-        fs::remove_dir_all(path).map_err(|source| ChatEventLogError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
-    }
-
-    fn stream_dir(&self, stream_id: &str) -> PathBuf {
-        self.root.join(digest(stream_id.as_bytes()))
-    }
-}
-
-// Typed view over the SAME ordinary-chat physical journal. The frame identity,
-// sequence, commit status and durability are mapped from the actual append;
-// in-memory checkpoints are only a disposable reducer cache.
-#[cfg(any(test, feature = "channels"))]
-type WeixinControlEvent = echo_agent::state::delivery::DeliveryEvent<String, String>;
-#[cfg(any(test, feature = "channels"))]
-type WeixinControlClaim = echo_agent::state::delivery::DeliveryClaim<String, String>;
-
-#[cfg(any(test, feature = "channels"))]
-struct WeixinControlJournal<'a> {
-    journal: &'a StreamJournal,
-    workspace: &'a str,
-    conversation: &'a str,
-    root: &'a str,
-    stream: &'a str,
-}
-
-#[cfg(any(test, feature = "channels"))]
-impl WeixinControlJournal<'_> {
-    fn physical_batch(
-        &self,
-        batch: &echo_agent::state::journal::PreparedJournalBatch<WeixinControlEvent>,
-    ) -> echo_agent::error::Result<
-        echo_agent::state::journal::PreparedJournalBatch<PersistedChatEvent>,
-    > {
-        use echo_agent::state::delivery::DeliveryEvent;
-        let events = batch
-            .events()
-            .iter()
-            .map(|event| {
-                let timestamp = match event.as_ref() {
-                    DeliveryEvent::Persisted { persisted_at, .. } => *persisted_at,
-                    DeliveryEvent::Claimed { claimed_at, .. } => *claimed_at,
-                    DeliveryEvent::EffectStarted { started_at, .. } => *started_at,
-                    DeliveryEvent::MailboxAccepted { accepted_at, .. } => *accepted_at,
-                    DeliveryEvent::Drained { drained_at, .. } => *drained_at,
-                    DeliveryEvent::Deferred { deferred_at, .. } => *deferred_at,
-                    DeliveryEvent::TurnSettled { settled_at, .. } => *settled_at,
-                };
-                PersistedChatEvent {
-                    schema_version: CHAT_EVENT_SCHEMA_VERSION,
-                    stream_id: self.stream.to_string(),
-                    workspace_id: self.workspace.to_string(),
-                    conversation_id: Some(self.conversation.to_string()),
-                    root_turn_id: self.root.to_string(),
-                    turn_id: self.root.to_string(),
-                    message_id: self.root.to_string(),
-                    timestamp,
-                    payload: ChatDriverEvent::WeixinControlDelivery(Box::new(
-                        event.as_ref().clone(),
-                    )),
-                }
-            })
-            .collect();
-        echo_agent::state::journal::PreparedJournalBatch::with_identity(batch.batch_id(), events)
-            .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
-    }
-
-    fn typed_record(
-        &self,
-        record: JournalRecord<PersistedChatEvent>,
-    ) -> echo_agent::error::Result<JournalRecord<WeixinControlEvent>> {
-        if record.event.workspace_id != self.workspace
-            || record.event.conversation_id.as_deref() != Some(self.conversation)
-            || record.event.root_turn_id != self.root
-            || record.event.stream_id != self.stream
-        {
-            return Err(echo_agent::error::ReactError::Other(
-                "control journal scope mismatch".to_string(),
-            ));
-        }
-        let ChatDriverEvent::WeixinControlDelivery(event) = &record.event.payload else {
-            return Err(echo_agent::error::ReactError::Other(
-                "control journal contains another event kind".to_string(),
-            ));
         };
-        Ok(JournalRecord::from_parts(
-            record.batch_id(),
-            record.sequence,
-            event.as_ref().clone(),
+        let mut streams = Vec::with_capacity(scopes.len());
+        for scope in scopes {
+            let Ok(stream_id) = stream_id(
+                &scope.workspace_id,
+                Some(&scope.conversation_id),
+                &scope.conversation_id,
+            ) else {
+                continue;
+            };
+            streams.push(EnumeratedStream {
+                stream_id,
+                workspace_id: scope.workspace_id,
+                conversation_id: scope.conversation_id,
+            });
+        }
+        Ok((streams, true))
+    }
+}
+
+/// Decode the workspace/conversation address a stream id was built from.
+/// Materialise the authority of one conversation from the business tables.
+///
+/// This is the SQLite replacement for the removed file-journal constructor:
+/// the change rows come from `chat_change`, the retained pins are recovered
+/// from `chat_control` current rows, and no directory is created or read.
+fn open_stream_authority(
+    store: &ChatEventStore,
+    stream_id: &str,
+    workspace_id: &str,
+    conversation_id: &str,
+    _retention: ChatEventRetention,
+) -> Result<StreamAuthority, ChatEventLogError> {
+    let journal = ChatChangeAuthority::open(store.clone(), workspace_id, conversation_id)?;
+    let pins = RetentionPins::recover(&journal)?;
+    #[cfg(any(test, feature = "channels"))]
+    let channel_readers = shared_channel_reader_pins(store, stream_id, journal.journal_identity());
+    Ok(StreamAuthority {
+        expected_stream_id: stream_id.to_string(),
+        workspace_id: workspace_id.to_string(),
+        conversation_id: conversation_id.to_string(),
+        journal,
+        pins,
+        #[cfg(any(test, feature = "channels"))]
+        channel_readers,
+        #[cfg(any(test, feature = "channels"))]
+        weixin_control_active: false,
+    })
+}
+
+/// Decode the workspace/conversation address a stream id was built from.
+fn address_from_stream_id(stream_id: &str) -> Result<(String, String), ChatEventLogError> {
+    serde_json::from_str::<(String, String)>(stream_id).map_err(|error| {
+        ChatEventLogError::InvalidIdentity(format!(
+            "chat stream id {stream_id} is not a conversation address: {error}"
         ))
-    }
-
-    fn typed_receipt(
-        &self,
-        receipt: echo_agent::state::journal::JournalBatchAppendReceipt<PersistedChatEvent>,
-    ) -> echo_agent::error::Result<
-        echo_agent::state::journal::JournalBatchAppendReceipt<WeixinControlEvent>,
-    > {
-        let records = receipt
-            .records()
-            .iter()
-            .cloned()
-            .map(|record| self.typed_record(record))
-            .collect::<echo_agent::error::Result<Vec<_>>>()?;
-        echo_agent::state::journal::JournalBatchAppendReceipt::from_parts(
-            receipt.journal_identity().clone(),
-            receipt.batch_id(),
-            records,
-            receipt.durability().clone(),
-            receipt.commit_status(),
-        )
-        .map_err(echo_agent::error::ReactError::Other)
-    }
+    })
 }
 
-#[cfg(any(test, feature = "channels"))]
-impl EventJournal<WeixinControlEvent> for WeixinControlJournal<'_> {
-    fn journal_identity(&self) -> &echo_agent::state::journal::JournalIdentity {
-        self.journal.journal_identity()
-    }
-    fn append_batch(
-        &self,
-        batch: echo_agent::state::journal::PreparedJournalBatch<WeixinControlEvent>,
-    ) -> echo_agent::state::journal::JournalBatchAppendResult<WeixinControlEvent> {
-        use echo_agent::state::journal::JournalBatchAppendError as Failure;
-        let physical = self
-            .physical_batch(&batch)
-            .map_err(|error| Failure::not_committed(batch.clone(), error.to_string()))?;
-        let receipt = self
-            .journal
-            .append_batch_with_durability(physical, FileDurability::SyncData)
-            .map_err(|error| match error {
-                Failure::NotCommitted { error, .. } => Failure::not_committed(batch.clone(), error),
-                Failure::OutcomeUnknown { error, .. } => {
-                    Failure::outcome_unknown(batch.clone(), error)
-                }
-                Failure::IdentityConflict {
-                    existing_first_sequence,
-                    existing_record_count,
-                    error,
-                    ..
-                } => Failure::identity_conflict(
-                    batch.clone(),
-                    existing_first_sequence,
-                    existing_record_count,
-                    error,
-                ),
-                Failure::PreparedMutation { error, .. } => {
-                    Failure::prepared_mutation(batch.clone(), error)
-                }
-                Failure::AuthorityPoisoned { error, .. } => {
-                    Failure::authority_poisoned(batch.clone(), error)
-                }
-            })?;
-        self.typed_receipt(receipt)
-            .map_err(|error| Failure::outcome_unknown(batch, error.to_string()))
-    }
-    fn lookup_batch(
-        &self,
-        batch: &echo_agent::state::journal::PreparedJournalBatch<WeixinControlEvent>,
-    ) -> echo_agent::error::Result<echo_agent::state::journal::JournalBatchLookup<WeixinControlEvent>>
+/// `conversation_id` when the turn belongs to a product conversation.
+///
+/// A turn without a conversation is addressed by its root turn id, which is the
+/// same key the former `(workspace, root_turn)` stream used.
+fn conversation_address<'a>(conversation_id: Option<&'a str>, root_turn_id: &'a str) -> &'a str {
+    conversation_id.unwrap_or(root_turn_id)
+}
+
+fn validate_retention(retention: ChatEventRetention) -> Result<(), ChatEventLogError> {
+    if retention.segment_rollover_bytes == 0
+        || retention.max_segments == 0
+        || retention.max_replay_events == 0
     {
-        use echo_agent::state::journal::JournalBatchLookup;
-        Ok(
-            match self.journal.lookup_batch(&self.physical_batch(batch)?)? {
-                JournalBatchLookup::Absent => JournalBatchLookup::Absent,
-                JournalBatchLookup::Conflict { error } => JournalBatchLookup::Conflict { error },
-                JournalBatchLookup::AlreadyCommitted(receipt) => {
-                    JournalBatchLookup::AlreadyCommitted(self.typed_receipt(receipt)?)
-                }
-            },
-        )
+        return Err(ChatEventLogError::InvalidIdentity(
+            "retention limits must be positive".to_string(),
+        ));
     }
-    fn next_sequence(&self) -> u64 {
-        self.journal.next_sequence()
-    }
-    fn last_sequence(&self) -> u64 {
-        self.journal.last_sequence()
-    }
-    fn retained_floor(&self) -> u64 {
-        self.journal.retained_floor()
-    }
-    fn replay_after(
-        &self,
-        after: u64,
-        limit: usize,
-    ) -> echo_agent::error::Result<Vec<JournalRecord<WeixinControlEvent>>> {
-        self.journal
-            .replay_after(after, limit)?
-            .into_iter()
-            .map(|record| self.typed_record(record))
-            .collect()
-    }
+    Ok(())
 }
+
+// Weixin control admissions are ordinary delivery rows: the business state is
+// the `echo_agent_delivery` row set, so a restart reconciles from those rows and
+// never replays a control journal.
+#[cfg(any(test, feature = "channels"))]
+type WeixinControlClaim = echo_agent::delivery::DeliveryClaim<String, String>;
 
 #[cfg(any(test, feature = "channels"))]
 pub(crate) enum WeixinControlAdmission {
@@ -2741,22 +3047,11 @@ pub(crate) enum WeixinControlAdmission {
     InFlight,
 }
 
-/// The live owner is kept until the original control response producer settles.
-/// Drop never claims success; the next replay persists OutcomeUnknown.
-#[cfg(any(test, feature = "channels"))]
-enum WeixinControlTerminal {
-    Handled,
-    Rejected,
-    RecoveryRequired,
-}
-
 #[cfg(any(test, feature = "channels"))]
 pub(crate) struct WeixinControlLease {
     cached: CachedStreamJournal,
-    workspace: String,
-    conversation: String,
+    store: Arc<echo_agent::delivery::SqliteDeliveryStore<String, String>>,
     root: String,
-    stream: String,
     claim: WeixinControlClaim,
 }
 
@@ -2771,113 +3066,34 @@ impl Drop for WeixinControlLease {
 
 #[cfg(any(test, feature = "channels"))]
 fn control_error(error: impl std::fmt::Display) -> ChatEventLogError {
-    ChatEventLogError::InvalidEvent(format!("Weixin control journal: {error}"))
-}
-
-#[cfg(any(test, feature = "channels"))]
-fn require_control_durability(
-    receipt: echo_agent::state::journal::ApplyReceipt,
-) -> Result<(), ChatEventLogError> {
-    match receipt.journal {
-        JournalDurabilityStatus::Confirmed => Ok(()),
-        JournalDurabilityStatus::Unconfirmed | JournalDurabilityStatus::Degraded { .. } => Err(
-            control_error("durability barrier incomplete; effect was not admitted"),
-        ),
-    }
-}
-
-#[cfg(any(test, feature = "channels"))]
-fn with_control_ledger<T>(
-    authority: &mut StreamAuthority,
-    workspace: &str,
-    conversation: &str,
-    root: &str,
-    stream: &str,
-    operation: impl FnOnce(
-        &echo_agent::state::delivery::DeliveryLedger<WeixinControlJournal<'_>, String, String>,
-    ) -> Result<T, ChatEventLogError>,
-) -> Result<T, ChatEventLogError> {
-    use echo_agent::state::delivery::{DeliveryLedger, DeliveryLedgerConfig};
-    use echo_agent::state::journal::MemoryCheckpointStore;
-    // Recovered or degraded facts are not an ACK until their original physical
-    // authority confirms a barrier. This does not append/retry any effect.
-    authority.journal.sync_data().map_err(control_error)?;
-    authority.barrier_pending = false;
-    let before = authority.journal.last_sequence();
-    let result = {
-        let journal = Arc::new(WeixinControlJournal {
-            journal: &authority.journal,
-            workspace,
-            conversation,
-            root,
-            stream,
-        });
-        // 同一会话物理 journal 混有 DATA、普通 turn 与其它控制 root。
-        // 复用 TaskRuntime 微信投影模式：只折叠准确 root 的控制事实，checkpoint
-        // 标记同一次锁内读取的物理 head，不能把过滤后的最后一条当作物理 head。
-        use echo_agent::state::delivery::DeliveryLedgerProjection;
-        use echo_agent::state::journal::{CheckpointStore, EventReducer};
-        if authority.journal.retained_floor() > 1 {
-            // 保留原 fresh ledger 对缺失历史前缀的拒绝，不凭当前可见后缀授权重放。
-            return Err(control_error("控制投影缺少原始前缀，不能由后缀重建"));
-        }
-        let physical_head = authority.journal.last_sequence();
-        let mut projection = DeliveryLedgerProjection::<String, String>::default();
-        let mut cursor = 0;
-        while cursor < physical_head {
-            let records = authority
-                .journal
-                .replay_after(cursor, REPLAY_BATCH_SIZE)
-                .map_err(control_error)?;
-            if records.is_empty() {
-                return Err(control_error("控制投影未读取到已冻结的原 journal head"));
-            }
-            for record in records {
-                if record.sequence <= cursor || record.sequence > physical_head {
-                    return Err(control_error("控制投影的物理游标不连续推进"));
-                }
-                cursor = record.sequence;
-                // 先复用原整条记录校验，不能把其它 root 的损坏事实当作无关数据过滤。
-                validate_persisted_record(&record, authority.journal.directory(), Some(stream))
-                    .map_err(control_error)?;
-                if record.event.workspace_id != workspace
-                    || record.event.conversation_id.as_deref() != Some(conversation)
-                    || record.event.stream_id != stream
-                {
-                    return Err(control_error("control journal scope mismatch"));
-                }
-                if record.event.root_turn_id == root {
-                    // 当前 root 继续使用原严格类型/身份校验；其它合法 root 不属于此投影。
-                    projection.apply_record(&journal.typed_record(record).map_err(control_error)?);
-                }
-            }
-        }
-        let config = DeliveryLedgerConfig::default();
-        projection.validate(config).map_err(control_error)?;
-        let checkpoints = Arc::new(MemoryCheckpointStore::new());
-        checkpoints
-            .save(journal.journal_identity(), &projection, physical_head)
-            .map_err(control_error)?;
-        let ledger = DeliveryLedger::new(journal, checkpoints, config, 16);
-        ledger.recover().map_err(control_error)?;
-        operation(&ledger)
-    };
-    // Fold actual committed records even if a later durability/checkpoint step
-    // failed. A failed caller must never erase a committed effect-start fact.
-    for record in authority
-        .journal
-        .replay_after(before, 16)
-        .map_err(control_error)?
-    {
-        authority.pins.apply(record.sequence, record.event.as_ref());
-    }
-    if result.is_err() && authority.journal.last_sequence() > before {
-        authority.barrier_pending = true;
-    }
-    result
+    ChatEventLogError::InvalidEvent(format!("Weixin control delivery: {error}"))
 }
 
 impl ChatEventLog {
+    #[cfg(any(test, feature = "channels"))]
+    fn weixin_control_store(
+        &self,
+        workspace: &str,
+        conversation: &str,
+    ) -> Result<Arc<echo_agent::delivery::SqliteDeliveryStore<String, String>>, ChatEventLogError>
+    {
+        let database = self.store.get()?.database().clone();
+        Ok(Arc::new(echo_agent::delivery::SqliteDeliveryStore::<
+            String,
+            String,
+        >::new(
+            database,
+            workspace,
+            conversation.to_string(),
+            conversation.to_string(),
+        )))
+    }
+
+    /// Admit one provider control message exactly once.
+    ///
+    /// The claim is a conditional update on the current delivery row: an attempt
+    /// whose effect already started is never re-executed, and a terminal outcome
+    /// is reported back instead of being retried.
     #[cfg(any(test, feature = "channels"))]
     pub(crate) fn claim_weixin_control(
         &self,
@@ -2886,194 +3102,172 @@ impl ChatEventLog {
         root: &str,
         payload_hash: &str,
     ) -> Result<WeixinControlAdmission, ChatEventLogError> {
-        use echo_agent::state::delivery::{
-            DeliveryClaim, DeliveryEnvelope, DeliveryOutcome, DeliverySettlement,
+        use echo_agent::delivery::{
+            DeliveryClaim, DeliveryEnvelope, DeliveryOutcome, DeliverySettlement, DeliveryStore,
+            DeliveryTransition,
         };
-        let stream = stream_id(workspace, Some(conversation), root)?;
-        let cached = self
-            .stream_journal(&stream, true)?
-            .ok_or_else(|| control_error("missing stream"))?;
-        let mut guard = lock_cached_stream(&cached);
-        let authority = guard
-            .as_mut()
-            .ok_or_else(|| control_error("removed stream"))?;
-        if authority.weixin_control_active {
-            return Ok(WeixinControlAdmission::InFlight);
+        let selected_stream_id = stream_id(workspace, Some(conversation), root)?;
+        let Some(cached) = self.stream_journal(&selected_stream_id, true)? else {
+            return Err(control_error("missing conversation authority"));
+        };
+        {
+            let mut guard = lock_cached_stream(&cached);
+            let authority = guard
+                .as_mut()
+                .ok_or_else(|| control_error("removed conversation authority"))?;
+            if authority.weixin_control_active {
+                return Ok(WeixinControlAdmission::InFlight);
+            }
+            authority.weixin_control_active = true;
         }
-        let admission = with_control_ledger(
-            authority,
-            workspace,
-            conversation,
-            root,
-            &stream,
-            |ledger| {
-                if let Some(record) =
-                    ledger.with_projection(|projection| projection.record(root).cloned())
-                {
-                    if record.payload != payload_hash || record.route != conversation {
-                        return Err(control_error(
-                            "provider message identity reused with a different control payload",
-                        ));
-                    }
-                    if record.outcome == Some(DeliveryOutcome::Completed) {
-                        return Ok(Err(WeixinControlTerminal::Handled));
-                    }
-                    if record.outcome == Some(DeliveryOutcome::Dropped) {
-                        return Ok(Err(WeixinControlTerminal::Rejected));
-                    }
-                    if record.outcome == Some(DeliveryOutcome::OutcomeUnknown) {
-                        return Ok(Err(WeixinControlTerminal::RecoveryRequired));
-                    }
-                    if record.effect_started_at.is_some() {
-                        let claim = DeliveryClaim {
-                            message_id: record.message_id,
-                            route: record.route,
-                            payload: record.payload,
-                            attempt_id: record
-                                .attempt_id
-                                .ok_or_else(|| control_error("effect has no attempt"))?,
-                            attempt: record.attempt,
-                            claimed_at: record
-                                .claimed_at
-                                .ok_or_else(|| control_error("effect has no claim time"))?,
-                        };
-                        require_control_durability(ledger.settle(&claim, DeliverySettlement::terminal(
-                        Some(root.to_string()), DeliveryOutcome::OutcomeUnknown, None,
-                        Some("Original control owner ended without a durable result; explicit recovery is required".to_string()), None,
-                    )).map_err(control_error)?)?;
-                        return Ok(Err(WeixinControlTerminal::RecoveryRequired));
-                    }
-                } else {
-                    require_control_durability(
-                        ledger
-                            .enqueue(DeliveryEnvelope::new(
-                                root,
-                                conversation.to_string(),
-                                payload_hash.to_string(),
-                            ))
-                            .map_err(control_error)?,
-                    )?;
+        let store = self.weixin_control_store(workspace, conversation)?;
+        let admission = (|| -> Result<WeixinControlAdmission, ChatEventLogError> {
+            let existing = store.record(root).map_err(control_error)?;
+            if let Some(record) = existing {
+                if record.route != conversation || record.payload != payload_hash {
+                    return Err(control_error(
+                        "provider message identity reused with a different control payload",
+                    ));
                 }
-                let claim = ledger
-                    .claim_next()
-                    .map_err(control_error)?
-                    .ok_or_else(|| control_error("control cannot be claimed"))?;
-                require_control_durability(
-                    ledger.begin_effect(&claim, root).map_err(control_error)?,
-                )?;
-                Ok(Ok(claim))
-            },
-        )?;
-        match admission {
-            Err(WeixinControlTerminal::Handled) => Ok(WeixinControlAdmission::Handled),
-            Err(WeixinControlTerminal::Rejected) => Ok(WeixinControlAdmission::TerminalRejected),
-            Err(WeixinControlTerminal::RecoveryRequired) => {
-                Ok(WeixinControlAdmission::RecoveryRequired)
+                match record.outcome {
+                    Some(DeliveryOutcome::Completed) => return Ok(WeixinControlAdmission::Handled),
+                    Some(DeliveryOutcome::Dropped) => {
+                        return Ok(WeixinControlAdmission::TerminalRejected);
+                    }
+                    Some(DeliveryOutcome::OutcomeUnknown) => {
+                        return Ok(WeixinControlAdmission::RecoveryRequired);
+                    }
+                    _ => {}
+                }
+                if let Some(started_at) = record.effect_started_at {
+                    let claim = DeliveryClaim {
+                        message_id: record.message_id,
+                        route: record.route,
+                        payload: record.payload,
+                        attempt_id: record
+                            .attempt_id
+                            .ok_or_else(|| control_error("effect has no attempt"))?,
+                        attempt: record.attempt,
+                        claimed_at: record.claimed_at.unwrap_or(started_at),
+                    };
+                    store
+                        .transition(
+                            &claim,
+                            DeliveryTransition::settled(DeliverySettlement::terminal(
+                                Some(root.to_string()),
+                                DeliveryOutcome::OutcomeUnknown,
+                                None,
+                                Some(
+                                    "Original control owner ended without a durable result; explicit recovery is required"
+                                        .to_string(),
+                                ),
+                                None,
+                            )),
+                            Utc::now(),
+                        )
+                        .map_err(control_error)?;
+                    return Ok(WeixinControlAdmission::RecoveryRequired);
+                }
+            } else {
+                store
+                    .enqueue(
+                        DeliveryEnvelope::new(
+                            root.to_string(),
+                            conversation.to_string(),
+                            payload_hash.to_string(),
+                        ),
+                        Utc::now(),
+                    )
+                    .map_err(control_error)?;
             }
-            Ok(claim) => {
-                authority.weixin_control_active = true;
-                drop(guard);
-                Ok(WeixinControlAdmission::Execute(Box::new(
-                    WeixinControlLease {
-                        cached,
-                        workspace: workspace.to_string(),
-                        conversation: conversation.to_string(),
-                        root: root.to_string(),
-                        stream,
-                        claim,
-                    },
-                )))
-            }
+            let claim = store
+                .claim_next(Utc::now())
+                .map_err(control_error)?
+                .ok_or_else(|| control_error("control cannot be claimed"))?;
+            store
+                .transition(
+                    &claim,
+                    DeliveryTransition::effect_started(root.to_string()),
+                    Utc::now(),
+                )
+                .map_err(control_error)?;
+            Ok(WeixinControlAdmission::Execute(Box::new(
+                WeixinControlLease {
+                    cached: Arc::clone(&cached),
+                    store: Arc::clone(&store),
+                    root: root.to_string(),
+                    claim,
+                },
+            )))
+        })();
+        if !matches!(admission, Ok(WeixinControlAdmission::Execute(_)))
+            && let Some(authority) = lock_cached_stream(&cached).as_mut()
+        {
+            authority.weixin_control_active = false;
         }
+        admission
     }
 }
 
 #[cfg(any(test, feature = "channels"))]
 impl WeixinControlLease {
     pub(crate) fn complete(&self) -> Result<(), ChatEventLogError> {
-        self.finish(
-            echo_agent::state::delivery::DeliveryOutcome::Completed,
-            None,
-        )
+        self.finish(echo_agent::delivery::DeliveryOutcome::Completed, None)
     }
 
     pub(crate) fn reject_with_reason(&self, reason: String) -> Result<(), ChatEventLogError> {
-        self.finish(
-            echo_agent::state::delivery::DeliveryOutcome::Dropped,
-            Some(reason),
-        )
+        self.finish(echo_agent::delivery::DeliveryOutcome::Dropped, Some(reason))
     }
 
     pub(crate) fn recovery_required(&self, reason: String) -> Result<(), ChatEventLogError> {
         self.finish(
-            echo_agent::state::delivery::DeliveryOutcome::OutcomeUnknown,
+            echo_agent::delivery::DeliveryOutcome::OutcomeUnknown,
             Some(reason),
         )
     }
 
-    /// Only the original effect owner may prove that no business operation
-    /// was admitted. The existing ledger's Deferred transition clears the
-    /// conservative effect marker and permits the SAME message/payload retry.
+    /// Only the original effect owner may prove that no business operation was
+    /// admitted. Deferring clears the conservative effect marker and permits the
+    /// SAME message/payload retry.
     pub(crate) fn defer(&self, reason: String) -> Result<(), ChatEventLogError> {
-        let mut guard = lock_cached_stream(&self.cached);
-        let authority = guard
-            .as_mut()
-            .ok_or_else(|| control_error("removed active control stream"))?;
-        with_control_ledger(
-            authority,
-            &self.workspace,
-            &self.conversation,
-            &self.root,
-            &self.stream,
-            |ledger| {
-                require_control_durability(
-                    ledger
-                        .defer(&self.claim, reason, chrono::Utc::now())
-                        .map_err(control_error)?,
-                )
-            },
-        )
+        use echo_agent::delivery::{DeliveryStore, DeliveryTransition};
+        self.store
+            .transition(
+                &self.claim,
+                DeliveryTransition::deferred(reason, Utc::now()),
+                Utc::now(),
+            )
+            .map_err(control_error)?;
+        Ok(())
     }
 
     fn finish(
         &self,
-        outcome: echo_agent::state::delivery::DeliveryOutcome,
+        outcome: echo_agent::delivery::DeliveryOutcome,
         reason: Option<String>,
     ) -> Result<(), ChatEventLogError> {
-        use echo_agent::state::delivery::DeliverySettlement;
-        let mut guard = lock_cached_stream(&self.cached);
-        let authority = guard
-            .as_mut()
-            .ok_or_else(|| control_error("removed active control stream"))?;
-        with_control_ledger(
-            authority,
-            &self.workspace,
-            &self.conversation,
-            &self.root,
-            &self.stream,
-            |ledger| {
-                require_control_durability(
-                    ledger
-                        .settle(
-                            &self.claim,
-                            DeliverySettlement::terminal(
-                                Some(self.root.clone()),
-                                outcome,
-                                None,
-                                reason,
-                                None,
-                            ),
-                        )
-                        .map_err(control_error)?,
-                )
-            },
-        )
+        use echo_agent::delivery::{DeliverySettlement, DeliveryStore, DeliveryTransition};
+        self.store
+            .transition(
+                &self.claim,
+                DeliveryTransition::settled(DeliverySettlement::terminal(
+                    Some(self.root.clone()),
+                    outcome,
+                    None,
+                    reason,
+                    None,
+                )),
+                Utc::now(),
+            )
+            .map_err(control_error)?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod weixin_control_tests {
     use super::*;
+    use echo_agent::state::delivery::DeliveryStore as _;
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
@@ -3186,12 +3380,29 @@ mod weixin_control_tests {
         lease.recovery_required(
             "Original cancellation owner could not confirm settlement".to_string(),
         )?;
+        // 表语义替代：控制事实的耐久权威是 `echo_agent_delivery` 当前行，
+        // 不再写进 chat change 日志。
+        let store = log.weixin_control_store("workspace", "account-peer")?;
+        let record = store
+            .record("control:unknown")?
+            .ok_or("delivery row missing")?;
+        assert_eq!(
+            record.outcome,
+            Some(echo_agent::state::delivery::DeliveryOutcome::OutcomeUnknown),
+            "an unknown original result must be durable as its own current row"
+        );
+        assert!(
+            record.terminal,
+            "an unknown outcome is a settled recovery point, not a retryable effect"
+        );
         let replay = log.replay("workspace", Some("account-peer"), "control:unknown", 0)?;
-        assert!(replay.events.iter().any(|event| matches!(&event.payload,
-        ChatDriverEvent::WeixinControlDelivery(fact)
-        if matches!(fact.as_ref(), echo_agent::state::delivery::DeliveryEvent::TurnSettled {
-            outcome: echo_agent::state::delivery::DeliveryOutcome::OutcomeUnknown, ..
-        }))));
+        assert!(
+            !replay
+                .events
+                .iter()
+                .any(|event| matches!(&event.payload, ChatDriverEvent::WeixinControlDelivery(_))),
+            "control facts must never be replayed as chat events"
+        );
         drop(lease);
         drop(log);
         let reopened = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
@@ -3258,12 +3469,21 @@ mod weixin_control_tests {
             )?,
             WeixinControlAdmission::RecoveryRequired
         ));
+        let store = reopened.weixin_control_store("workspace", "account-peer")?;
+        let record = store.record("control:2")?.ok_or("delivery row missing")?;
+        assert_eq!(
+            record.outcome,
+            Some(echo_agent::state::delivery::DeliveryOutcome::OutcomeUnknown),
+            "a dropped effect owner must leave its unknown result durable"
+        );
         let replay = reopened.replay("workspace", Some("account-peer"), "control:2", 0)?;
-        assert!(replay.events.iter().any(|event| matches!(&event.payload,
-        ChatDriverEvent::WeixinControlDelivery(fact)
-        if matches!(fact.as_ref(), echo_agent::state::delivery::DeliveryEvent::TurnSettled {
-            outcome: echo_agent::state::delivery::DeliveryOutcome::OutcomeUnknown, ..
-        }))));
+        assert!(
+            !replay
+                .events
+                .iter()
+                .any(|event| matches!(&event.payload, ChatDriverEvent::WeixinControlDelivery(_))),
+            "control facts are delivery rows, never replayed chat events"
+        );
         assert!(matches!(
             reopened.claim_weixin_control(
                 "workspace",
@@ -3388,8 +3608,12 @@ mod weixin_control_tests {
         Ok(())
     }
 
+    /// 表语义替代：原来要求“同一 control root 的其它事件种类必须让 claim 失败”，
+    /// 因为控制事实和 chat 事件曾共用一个 journal。现在控制事实只在
+    /// `echo_agent_delivery`，两者是不同命名空间：claim 不得读取/改写 chat 历史，
+    /// 控制事实也不得以 chat 事件身份出现。
     #[test]
-    fn same_control_root_with_another_event_kind_still_fails_before_effect() -> TestResult {
+    fn same_root_chat_event_never_becomes_or_blocks_a_control_fact() -> TestResult {
         let root = tempfile::tempdir()?;
         let log = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
         log.append(
@@ -3401,81 +3625,30 @@ mod weixin_control_tests {
             },
         )?;
         let before = log.replay("workspace", Some("account-peer"), "control:collision", 0)?;
-        let error = match log.claim_weixin_control(
-            "workspace",
-            "account-peer",
-            "control:collision",
-            "digest",
-        ) {
-            Err(error) => error,
-            Ok(_) => return Err("同 root 的非控制事件被错误当成控制历史".into()),
+        let WeixinControlAdmission::Execute(lease) =
+            log.claim_weixin_control("workspace", "account-peer", "control:collision", "digest")?
+        else {
+            return Err("a chat event at the same root must not be read as control history".into());
         };
-        assert!(
-            error
-                .to_string()
-                .contains("control journal contains another event kind")
-        );
+        lease.complete()?;
+        drop(lease);
         let after = log.replay("workspace", Some("account-peer"), "control:collision", 0)?;
-        assert_eq!(before.events.len(), after.events.len());
+        assert_eq!(
+            before.events.len(),
+            after.events.len(),
+            "claiming a control must not append chat changes"
+        );
         assert!(
             !after
                 .events
                 .iter()
                 .any(|event| matches!(&event.payload, ChatDriverEvent::WeixinControlDelivery(_)))
         );
-        Ok(())
-    }
-
-    #[test]
-    fn adapter_preserves_physical_batch_identity_and_scope() -> TestResult {
-        use echo_agent::state::delivery::{DeliveryEnvelope, DeliveryEvent};
-        use echo_agent::state::journal::{JournalBatchLookup, PreparedJournalBatch};
-        let root = tempfile::tempdir()?;
-        let log = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
-        let stream = stream_id("workspace", Some("account-peer"), "control:3")?;
-        let cached = log.stream_journal(&stream, true)?.ok_or("missing stream")?;
-        let guard = lock_cached_stream(&cached);
-        let authority = guard.as_ref().ok_or("missing authority")?;
-        let adapter = WeixinControlJournal {
-            journal: &authority.journal,
-            workspace: "workspace",
-            conversation: "account-peer",
-            root: "control:3",
-            stream: &stream,
-        };
-        let batch = PreparedJournalBatch::new(vec![DeliveryEvent::Persisted {
-            envelope: DeliveryEnvelope::new(
-                "control:3",
-                "account-peer".to_string(),
-                "digest-only".to_string(),
-            ),
-            persisted_at: Utc::now(),
-        }])?;
-        let expected_batch_id = batch.batch_id().to_string();
-        let receipt = adapter.append_batch(batch.clone())?;
-        assert_eq!(receipt.batch_id(), expected_batch_id.as_str());
-        assert_eq!(
-            receipt.journal_identity(),
-            authority.journal.journal_identity()
+        let store = log.weixin_control_store("workspace", "account-peer")?;
+        assert!(
+            store.record("control:collision")?.is_some(),
+            "the control fact lives in the delivery row"
         );
-        assert!(batch.matches_receipt(&receipt)?);
-        let physical = authority.journal.replay_after(0, 1)?;
-        assert_eq!(
-            physical.first().ok_or("missing physical event")?.batch_id(),
-            expected_batch_id.as_str()
-        );
-        assert!(matches!(
-            adapter.lookup_batch(&batch)?,
-            JournalBatchLookup::AlreadyCommitted(_)
-        ));
-        let wrong_scope = WeixinControlJournal {
-            journal: &authority.journal,
-            workspace: "another-workspace",
-            conversation: "account-peer",
-            root: "control:3",
-            stream: &stream,
-        };
-        assert!(wrong_scope.replay_after(0, 1).is_err());
         Ok(())
     }
 }
@@ -3514,6 +3687,226 @@ mod channel_recovery_tests {
                 execution: ChannelExecutionIntent::Chat,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn native_cursor_metadata_refresh_does_not_hide_new_current_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let first = Arc::new(ChatEventLog::open(
+            root.path(),
+            ChatEventRetention::default(),
+        )?);
+        let second = Arc::new(ChatEventLog::from_database(
+            first.store.get()?.database().clone(),
+        )?);
+        let target = address("native-cursor-and-input-cache");
+        first
+            .submit_conversation_input(
+                target.clone(),
+                "input-a".into(),
+                payload(&target, "provider-a")?,
+            )
+            .await?;
+        let stream = stream_id(
+            &target.workspace_id,
+            Some(&target.conversation_id),
+            &target.conversation_id,
+        )?;
+        let cached = first
+            .stream_journal(&stream, false)?
+            .ok_or("cached authority missing")?;
+        let identity = {
+            let guard = lock_cached_stream(&cached);
+            guard
+                .as_ref()
+                .ok_or("authority missing")?
+                .journal
+                .journal_identity()
+                .clone()
+        };
+        let cursor = NativeHistoryReadCursor {
+            stream_id: stream,
+            cached,
+            journal_identity: identity,
+            head: 1,
+        };
+        second
+            .submit_conversation_input(
+                target.clone(),
+                "input-b".into(),
+                payload(&target, "provider-b")?,
+            )
+            .await?;
+        let cancel = echo_agent::agent::CancellationToken::new();
+        let NativeHistoryReadStep::Pending(cursor) = first.native_history_publication_read_step(
+            &target.workspace_id,
+            &target.conversation_id,
+            &[],
+            Some(cursor),
+            &cancel,
+        )?
+        else {
+            return Err("old current read did not rebase".into());
+        };
+        assert!(matches!(
+            first.native_history_publication_read_step(
+                &target.workspace_id,
+                &target.conversation_id,
+                &[],
+                Some(cursor),
+                &cancel
+            )?,
+            NativeHistoryReadStep::Ready(_)
+        ));
+        assert_eq!(
+            first
+                .conversation_input_frontier(&target)
+                .await?
+                .items
+                .len(),
+            2,
+            "a metadata-only native refresh must not make the older input fold appear current"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pruning_change_history_keeps_live_input_dispatchable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let log = Arc::new(ChatEventLog::open(
+            root.path(),
+            ChatEventRetention {
+                segment_rollover_bytes: 1,
+                max_segments: 1,
+                max_replay_events: 1,
+            },
+        )?);
+        let target = address("current-input-survives-retention");
+        log.submit_conversation_input(
+            target.clone(),
+            "original-input".into(),
+            payload(&target, "original-provider")?,
+        )
+        .await?;
+        for _ in 0..5 {
+            log.append(
+                &target.workspace_id,
+                Some(&target.conversation_id),
+                "another-turn",
+                ChatDriverEvent::TurnStatus {
+                    status: "running".into(),
+                },
+            )?;
+        }
+        assert!(
+            log.store
+                .get()?
+                .earliest_change_position(&target.workspace_id, &target.conversation_id)?
+                .is_some_and(|floor| floor > 1)
+        );
+        let started = log
+            .start_next_conversation_input(&target, "original-turn".into())
+            .await?
+            .ok_or("pending current input vanished after history pruning")?;
+        assert_eq!(started.receipt.identity.input_id, "original-input");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_owner_logs_refresh_input_queue_and_started_attempts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let first = Arc::new(ChatEventLog::open(
+            root.path(),
+            ChatEventRetention::default(),
+        )?);
+        let database = first.store.get()?.database().clone();
+        let second = Arc::new(ChatEventLog::from_database(database)?);
+        let target = address("shared-owner-conversation");
+        first
+            .submit_conversation_input(
+                target.clone(),
+                "input-a".into(),
+                payload(&target, "provider-a")?,
+            )
+            .await?;
+        assert_eq!(
+            second
+                .conversation_input_frontier(&target)
+                .await?
+                .items
+                .len(),
+            1
+        );
+        first
+            .submit_conversation_input(
+                target.clone(),
+                "input-b".into(),
+                payload(&target, "provider-b")?,
+            )
+            .await?;
+        assert_eq!(
+            second
+                .conversation_input_frontier(&target)
+                .await?
+                .items
+                .len(),
+            2,
+            "a cached log must reload current controls after another log commits"
+        );
+        second
+            .submit_conversation_input(
+                target.clone(),
+                "input-c".into(),
+                payload(&target, "provider-c")?,
+            )
+            .await?;
+        let frontier = first.conversation_input_frontier(&target).await?;
+        assert_eq!(
+            frontier
+                .items
+                .iter()
+                .map(|item| item.receipt.identity.input_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["input-a", "input-b", "input-c"]
+        );
+        let started = second
+            .start_next_conversation_input(&target, "turn-a".into())
+            .await?
+            .ok_or("the first input must start")?;
+        assert_eq!(started.receipt.identity.input_id, "input-a");
+        assert!(
+            first
+                .start_next_conversation_input(&target, "duplicate-turn".into())
+                .await?
+                .is_none(),
+            "another log's started attempt must fence the queue"
+        );
+        let attempt = conversation_input_attempt_from_receipt(&started.receipt)
+            .ok_or("started attempt identity missing")?;
+        first
+            .append_conversation_input_fact(ConversationInputFact::MailboxAccepted {
+                attempt: attempt.clone(),
+                accepted_at_ms: echo_agent::utils::time::now_millis(),
+            })
+            .await?;
+        first
+            .append_conversation_input_fact(ConversationInputFact::Drained {
+                attempt,
+                drained_at_ms: echo_agent::utils::time::now_millis(),
+            })
+            .await?;
+        first
+            .settle_conversation_input_turn(&target, "turn-a", ConversationInputOutcome::Dropped)
+            .await?;
+        let next = second
+            .start_next_conversation_input(&target, "turn-b".into())
+            .await?
+            .ok_or("settlement must release the next input")?;
+        assert_eq!(next.receipt.identity.input_id, "input-b");
+        Ok(())
     }
 
     #[tokio::test]
@@ -3785,185 +4178,6 @@ mod channel_recovery_tests {
                 .attempt,
             None
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn uncommitted_torn_suffix_keeps_verified_persisted_input_recoverable()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::io::Write;
-        let root = tempfile::tempdir()?;
-        let target = address("torn");
-        let (identity, active_path) = {
-            let log = Arc::new(ChatEventLog::open(
-                root.path(),
-                ChatEventRetention::default(),
-            )?);
-            let saved = log
-                .submit_conversation_input(
-                    target.clone(),
-                    "input".into(),
-                    payload(&target, "provider")?,
-                )
-                .await?;
-            let selected = stream_id("global", Some("torn"), "torn")?;
-            let cached = log
-                .stream_journal(&selected, false)?
-                .ok_or("stream missing")?;
-            let guard = lock_cached_stream(&cached);
-            let active = guard
-                .as_ref()
-                .ok_or("authority missing")?
-                .journal
-                .segments()
-                .into_iter()
-                .last()
-                .ok_or("active segment missing")?
-                .path;
-            (saved.identity, active)
-        };
-        let mut file = fs::OpenOptions::new().append(true).open(active_path)?;
-        file.write_all(b"{torn-original-tail")?;
-        file.sync_data()?;
-        drop(file);
-        {
-            let log = Arc::new(ChatEventLog::open(
-                root.path(),
-                ChatEventRetention::default(),
-            )?);
-            let _ = log.enumerate_streams_isolated()?;
-            let proven = log.prove_unclaimed_channel_input(identity.clone()).await?;
-            assert_eq!(proven.receipt.phase, ConversationInputPhase::Persisted);
-        }
-        let log = Arc::new(ChatEventLog::open(
-            root.path(),
-            ChatEventRetention::default(),
-        )?);
-        let proven = log.prove_unclaimed_channel_input(identity.clone()).await?;
-        let claimed = log
-            .start_selected_conversation_input_checked(
-                identity.clone(),
-                proven.receipt.queue_revision,
-                "one-recovered-driver".into(),
-                true,
-                None,
-            )
-            .await?;
-        assert_eq!(claimed.receipt.attempt, Some(1));
-        assert!(log.prove_unclaimed_channel_input(identity).await.is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn complete_corrupt_tail_is_isolated_without_hiding_independent_safe_data()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::io::Write;
-        let root = tempfile::tempdir()?;
-        let good = address("good-prefix");
-        let bad = address("bad-complete-tail");
-        let (good_identity, bad_identity, active_path) = {
-            let log = Arc::new(ChatEventLog::open(
-                root.path(),
-                ChatEventRetention::default(),
-            )?);
-            let good_saved = log
-                .submit_conversation_input(
-                    good.clone(),
-                    "good".into(),
-                    payload(&good, "provider-good")?,
-                )
-                .await?;
-            let bad_saved = log
-                .submit_conversation_input(
-                    bad.clone(),
-                    "bad".into(),
-                    payload(&bad, "provider-bad")?,
-                )
-                .await?;
-            let selected = stream_id("global", Some(&bad.conversation_id), &bad.conversation_id)?;
-            let cached = log
-                .stream_journal(&selected, false)?
-                .ok_or("bad stream missing")?;
-            let guard = lock_cached_stream(&cached);
-            let active_path = guard
-                .as_ref()
-                .ok_or("bad authority missing")?
-                .journal
-                .segments()
-                .into_iter()
-                .last()
-                .ok_or("bad active segment missing")?
-                .path;
-            (good_saved.identity, bad_saved.identity, active_path)
-        };
-        let mut file = fs::OpenOptions::new().append(true).open(active_path)?;
-        // A complete newline-terminated bad frame is NOT an incomplete append.
-        file.write_all(b"{complete-corrupt-frame}\n")?;
-        file.sync_data()?;
-        drop(file);
-        let log = Arc::new(ChatEventLog::open(
-            root.path(),
-            ChatEventRetention::default(),
-        )?);
-        let (inputs, complete) = log.channel_input_bindings().await?;
-        assert!(
-            !complete,
-            "corruption is not a clean provider-identity absence"
-        );
-        assert_eq!(inputs.len(), 1);
-        assert_eq!(
-            inputs.first().map(|input| &input.receipt.identity),
-            Some(&good_identity)
-        );
-        log.prove_unclaimed_channel_input(good_identity).await?;
-        assert!(
-            log.prove_unclaimed_channel_input(bad_identity)
-                .await
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn full_original_discovery_exceeds_stream_cache_and_replay_batch()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        {
-            let log = Arc::new(ChatEventLog::open(
-                root.path(),
-                ChatEventRetention::default(),
-            )?);
-            for ordinal in 0..140_u32 {
-                let target = address(&format!("conversation-{ordinal}"));
-                log.submit_conversation_input(
-                    target.clone(),
-                    format!("input-{ordinal}"),
-                    payload(&target, &format!("provider-{ordinal}"))?,
-                )
-                .await?;
-            }
-            for _ in 0..4200_u32 {
-                log.append(
-                    "global",
-                    Some("conversation-0"),
-                    "history",
-                    ChatDriverEvent::TurnStatus {
-                        status: "running".into(),
-                    },
-                )?;
-            }
-        }
-        let log = Arc::new(ChatEventLog::open(
-            root.path(),
-            ChatEventRetention::default(),
-        )?);
-        let (inputs, complete) = log.channel_input_bindings().await?;
-        assert!(complete);
-        assert_eq!(inputs.len(), 140);
-        for input in inputs {
-            log.prove_unclaimed_channel_input(input.receipt.identity)
-                .await?;
-        }
         Ok(())
     }
 }

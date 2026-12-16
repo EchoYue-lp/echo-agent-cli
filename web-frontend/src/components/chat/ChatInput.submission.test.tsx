@@ -32,7 +32,7 @@ vi.mock('../../api/endpoints', async (original) => {
 
 import { ChatInput } from './ChatInput';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
-import { useConversationStore } from '../../stores/conversationStore';
+import { initialHistoryReadState, useConversationStore } from '../../stores/conversationStore';
 import { useToastStore } from '../../stores/toastStore';
 
 function deferred<T>() {
@@ -109,6 +109,7 @@ beforeEach(() => {
     activeId: 'conversation-a',
     newConversationEpoch: 0,
     isLoading: false,
+    history: initialHistoryReadState,
   });
   useToastStore.setState({ toasts: [], addToast: mocks.addToast });
   mocks.models.mockResolvedValue({
@@ -189,6 +190,70 @@ async function acknowledge(submission: ChatSendSubmission, canProject = () => tr
 }
 
 describe('ChatInput original draft admission', () => {
+  it('keeps stop actionable outside the toolbar and waits for the original cancellation', async () => {
+    const pending = deferred<void>();
+    const onCancel = vi.fn(() => pending.promise);
+    const view = render(<ChatInput isStreaming onSend={vi.fn()} onCancel={onCancel} />);
+    const button = view.getByRole('button', { name: '停止生成' }) as HTMLButtonElement;
+    fireEvent.click(button);
+    expect(view.getByRole('button', { name: '正在停止' })).toBe(button);
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    await act(async () => pending.resolve());
+    expect(view.getByRole('button', { name: '停止生成' })).toBe(button);
+    expect(button.disabled).toBe(false);
+  });
+
+  it.each(['restoring', 'failed'] as const)(
+    'keeps both Enter and the Send button inactive for the current %s history, preserving the draft',
+    async (restore) => {
+      useConversationStore.setState({
+        history: {
+          ...initialHistoryReadState,
+          pages: 1,
+          workspaceId: workspace.id,
+          conversationId: 'conversation-a',
+          snapshotId: 'original-snapshot',
+          restore,
+        },
+      });
+      const view = await editor();
+      view.type('尚未就绪的原草稿');
+      expect((view.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled).toBe(true);
+      await act(async () => {
+        view.send();
+        fireEvent.click(view.getByRole('button', { name: '发送' }));
+      });
+      expect(view.onSend).not.toHaveBeenCalled();
+      expect(view.input.value).toBe('尚未就绪的原草稿');
+    }
+  );
+
+  it.each(['ready', 'new-conversation'] as const)(
+    'keeps %s available under the real restore boundary',
+    async (state) => {
+      useConversationStore.setState({
+        activeId: state === 'ready' ? 'conversation-a' : null,
+        history:
+          state === 'ready'
+            ? {
+                ...initialHistoryReadState,
+                pages: 1,
+                workspaceId: workspace.id,
+                conversationId: 'conversation-a',
+                snapshotId: 'original-snapshot',
+                restore: 'ready',
+              }
+            : initialHistoryReadState,
+      });
+      const view = await editor();
+      view.type('可接纳草稿');
+      view.send();
+      await waitFor(() => expect(view.onSend).toHaveBeenCalledTimes(1));
+    }
+  );
+
   it('admits one identity while repeated Enter/click races the held attachment encoder', async () => {
     const response = deferred<boolean>();
     const onSend = vi.fn<Send>().mockReturnValue(response.promise);

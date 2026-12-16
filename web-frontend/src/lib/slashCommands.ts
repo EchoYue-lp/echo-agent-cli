@@ -5,9 +5,7 @@ export type GuiSlashTarget =
   | 'tasks'
   | 'analysis'
   | 'research'
-  | 'browser'
   | 'files'
-  | 'workflows'
   | 'extract';
 
 export interface SlashCommand {
@@ -65,25 +63,11 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     target: 'research',
   },
   {
-    name: '/browser',
-    aliases: [],
-    description: 'Open browser workspace',
-    category: 'Workspace',
-    target: 'browser',
-  },
-  {
     name: '/files',
     aliases: [],
     description: 'Open workspace files',
     category: 'Workspace',
     target: 'files',
-  },
-  {
-    name: '/workflow',
-    aliases: [],
-    description: 'Open workflow management',
-    category: 'Workspace',
-    target: 'workflows',
   },
   {
     name: '/extract',
@@ -100,6 +84,13 @@ export const CATEGORY_META: Record<string, { order: number }> = {
 };
 
 export type GuiSlashHandlers = Record<GuiSlashTarget, (argument: string) => void | Promise<void>>;
+
+/** Retired graph commands must never become ordinary model input. */
+export function retiredGuiSlashCommandMessage(input: string): string | null {
+  return /^\/workflows?(?:\s|$)/i.test(input.trim())
+    ? 'Echo 已退役工作流图执行，请在主对话中说明目标。'
+    : null;
+}
 
 /** 仅命令 token 忽略大小写；参数保留原文，不把 /goalfoo 当作 /goal。 */
 export function parseGuiSlashCommand(input: string) {
@@ -118,6 +109,8 @@ export async function dispatchGuiSlashCommand(
   input: string,
   handlers: GuiSlashHandlers
 ): Promise<boolean> {
+  const retired = retiredGuiSlashCommandMessage(input);
+  if (retired) throw new Error(retired);
   const parsed = parseGuiSlashCommand(input);
   if (!parsed) return false;
   await handlers[parsed.command.target](parsed.argument);

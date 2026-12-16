@@ -169,6 +169,8 @@ struct ActiveForegroundTurn {
     terminal_debt_tx: watch::Sender<Option<ForegroundTerminalDebt>>,
     observation_tx: watch::Sender<Option<ChatTurnError>>,
     retained_resources: Mutex<Vec<ForegroundRetainedResource>>,
+    projection_owner: Mutex<Option<crate::tool_execution_projection::ToolProjectionOwner>>,
+    preview: Mutex<Option<Arc<crate::chat_preview::ChatPreviewHub>>>,
     driver_started: AtomicBool,
     physical_result_observed: AtomicBool,
     settlement_owner_started: AtomicBool,
@@ -428,10 +430,7 @@ impl ForegroundTurnProgress {
         }
         result.map(|outcome| match outcome {
             crate::chat_driver::RunTurnDriveOutcome::Driven(mut receipt) => {
-                receipt.outcome = TurnOutcome::Failed(echo_agent::error::AgentFailure::message(
-                    "downstream_disconnect",
-                    "chat event consumer closed before terminal delivery",
-                ));
+                receipt.outcome = TurnOutcome::Failed(delivery.failure());
                 crate::chat_driver::RunTurnDriveOutcome::Driven(receipt)
             }
             crate::chat_driver::RunTurnDriveOutcome::Deferred => {
@@ -805,6 +804,8 @@ impl ForegroundTurnControl {
             terminal_debt_tx,
             observation_tx,
             retained_resources: Mutex::new(Vec::new()),
+            projection_owner: Mutex::new(None),
+            preview: Mutex::new(None),
             driver_started: AtomicBool::new(false),
             physical_result_observed: AtomicBool::new(false),
             settlement_owner_started: AtomicBool::new(false),
@@ -842,6 +843,115 @@ impl ForegroundTurnControl {
                 conversation_id: conversation_id.to_string(),
             })
             .map(|entry| entry.snapshot())
+    }
+
+    /// The original GUI turn can supply a read-only snapshot of its current draft.
+    pub fn preview_snapshot(
+        &self,
+        workspace_id: &str,
+        workspace_generation: &str,
+        conversation_id: &str,
+        expected_root_turn_id: &str,
+        expected_active_turn_id: &str,
+    ) -> Option<crate::chat_preview::ChatPreviewSnapshot> {
+        let entry = self
+            .inner
+            .state
+            .lock()
+            .ok()?
+            .active
+            .get(&ForegroundTurnKey {
+                workspace_id: workspace_id.to_owned(),
+                surface: ForegroundTurnSurface::Gui,
+                conversation_id: conversation_id.to_owned(),
+            })?
+            .clone();
+        if entry.root_turn_id != expected_root_turn_id || entry.cancel.is_cancelled() {
+            return None;
+        }
+        if entry.active_agent_turn_id() != expected_active_turn_id {
+            return None;
+        }
+        let preview = entry.preview.lock().ok()?.clone()?;
+        let snapshot = preview.snapshot(
+            workspace_generation,
+            expected_root_turn_id,
+            expected_active_turn_id,
+        )?;
+        (!entry.cancel.is_cancelled() && entry.active_agent_turn_id() == expected_active_turn_id)
+            .then_some(snapshot)
+    }
+
+    /// Capture original coordinates and their producer/I/O receipt under the
+    /// same active-entry lock. A later settlement may release its own copy,
+    /// while this observer keeps the original workspace pinned through commit.
+    pub(crate) fn projection_sources(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        turn_id: &str,
+    ) -> Result<
+        Vec<(
+            ForegroundTurnSnapshot,
+            crate::tool_execution_projection::ToolProjectionOwner,
+        )>,
+        ForegroundTurnError,
+    > {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| ForegroundTurnError::StateUnavailable)?;
+        let mut sources = Vec::new();
+        for entry in state.active.values() {
+            let snapshot = entry.snapshot();
+            if snapshot.conversation_id != conversation_id
+                || (snapshot.root_turn_id != message_id && snapshot.active_turn_id != turn_id)
+            {
+                continue;
+            }
+            let owner = entry
+                .projection_owner
+                .lock()
+                .map_err(|_| ForegroundTurnError::StateUnavailable)?
+                .clone()
+                .ok_or_else(|| {
+                    ForegroundTurnError::DriverSettlement(
+                        "original foreground tool owner receipt is unavailable".into(),
+                    )
+                })?;
+            sources.push((snapshot, owner));
+        }
+        Ok(sources)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_projection_owner_for_test(
+        &self,
+        snapshot: &ForegroundTurnSnapshot,
+        owner: crate::tool_execution_projection::ToolProjectionOwner,
+    ) -> Result<(), ForegroundTurnError> {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| ForegroundTurnError::StateUnavailable)?;
+        let entry = state
+            .active
+            .get(&ForegroundTurnKey {
+                workspace_id: snapshot.workspace_id.clone(),
+                surface: snapshot.surface,
+                conversation_id: snapshot.conversation_id.clone(),
+            })
+            .ok_or(ForegroundTurnError::StateUnavailable)?;
+        if entry.root_turn_id != snapshot.root_turn_id {
+            return Err(ForegroundTurnError::LeaseOwnerMismatch);
+        }
+        *entry
+            .projection_owner
+            .lock()
+            .map_err(|_| ForegroundTurnError::StateUnavailable)? = Some(owner);
+        Ok(())
     }
 
     /// Snapshot every active turn for one surface in deterministic order.
@@ -1548,6 +1658,14 @@ impl ForegroundTurnControl {
         if entry.observation_tx.borrow().is_some() {
             return;
         }
+        let preview = entry
+            .preview
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(preview) = preview {
+            preview.close(echo_agent::agent::AssistantPreviewResetReason::Finished);
+        }
         let mut receipts = entry
             .retained_resources
             .lock()
@@ -1556,6 +1674,13 @@ impl ForegroundTurnControl {
             receipt.release();
         }
         drop(receipts);
+        // Drop only the entry's receipt. Captured projection observers retain
+        // their own original receipt until their actual SQL work has ended.
+        entry
+            .projection_owner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         let settlement = ForegroundTurnSettlement {
             workspace_id: entry.key.workspace_id.clone(),
             surface: entry.key.surface,
@@ -1663,6 +1788,44 @@ pub struct ForegroundTurnLease {
 }
 
 impl ForegroundTurnLease {
+    pub fn bind_preview(&self, preview: Arc<crate::chat_preview::ChatPreviewHub>) {
+        if self.entry.key.surface == ForegroundTurnSurface::Gui {
+            self.entry
+                .preview
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get_or_insert(preview);
+        }
+    }
+
+    pub(crate) fn bind_projection_owner(
+        &self,
+        owner: crate::tool_execution_projection::ToolProjectionOwner,
+    ) -> Result<(), ForegroundTurnError> {
+        let mut captured = self
+            .entry
+            .projection_owner
+            .lock()
+            .map_err(|_| ForegroundTurnError::StateUnavailable)?;
+        if self.entry.settlement_tx.borrow().is_some() {
+            return Err(ForegroundTurnError::LeaseOwnerMismatch);
+        }
+        if let Some(original) = captured.as_ref() {
+            if original
+                .database_id()
+                .map_err(|error| ForegroundTurnError::DriverSettlement(error.to_string()))?
+                != owner
+                    .database_id()
+                    .map_err(|error| ForegroundTurnError::DriverSettlement(error.to_string()))?
+            {
+                return Err(ForegroundTurnError::LeaseOwnerMismatch);
+            }
+            return Ok(());
+        }
+        *captured = Some(owner);
+        Ok(())
+    }
+
     /// Transfer a pre-existing product receipt to this exact entry. An
     /// observation cannot release it by dropping a surface's wait future.
     pub fn retain<Receipt: Send + 'static>(&self, receipt: Receipt) {
@@ -1807,11 +1970,24 @@ struct CancellationAwareChatSink {
 
 #[derive(Default)]
 struct DownstreamDeliveryState {
+    failure: std::sync::Mutex<Option<echo_agent::error::AgentFailure>>,
     rejected: AtomicBool,
     terminal_delivered: AtomicBool,
 }
 
 impl DownstreamDeliveryState {
+    fn failure(&self) -> echo_agent::error::AgentFailure {
+        self.failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .unwrap_or_else(|| {
+                echo_agent::error::AgentFailure::message(
+                    "downstream_disconnect",
+                    "chat event consumer closed before terminal delivery",
+                )
+            })
+    }
     fn terminal_was_delivered(&self) -> bool {
         self.terminal_delivered.load(Ordering::Acquire)
     }
@@ -1822,6 +1998,70 @@ impl DownstreamDeliveryState {
 }
 
 impl ChatSink for CancellationAwareChatSink {
+    fn preview_sink(
+        &self,
+        identity: &echo_agent::agent::EventIdentity,
+    ) -> Option<echo_agent::agent::AssistantPreviewSink> {
+        if self.cancel.is_cancelled() || self.delivery.rejected.load(Ordering::Acquire) {
+            return None;
+        }
+        let observer = self.inner.preview_sink(identity)?;
+        let cancel = self.cancel.clone();
+        let delivery = self.delivery.clone();
+        let retired = Arc::new(AtomicBool::new(false));
+        Some(Arc::new(move |event| {
+            if cancel.is_cancelled() || delivery.rejected.load(Ordering::Acquire) {
+                if !retired.swap(true, Ordering::AcqRel) {
+                    observer(echo_agent::agent::AssistantPreviewEvent::Reset {
+                        request: None,
+                        reason: echo_agent::agent::AssistantPreviewResetReason::Cancelled,
+                    });
+                }
+                return;
+            }
+            if matches!(
+                event,
+                echo_agent::agent::AssistantPreviewEvent::Reset { request: None, .. }
+            ) {
+                if !retired.swap(true, Ordering::AcqRel) {
+                    observer(event);
+                }
+            } else if !retired.load(Ordering::Acquire) {
+                observer(event);
+            }
+        }))
+    }
+
+    fn rejection_failure(&self) -> Option<echo_agent::error::AgentFailure> {
+        self.inner.rejection_failure()
+    }
+
+    fn on_events(&self, events: Vec<ChatDriverEvent>) -> bool {
+        if self.delivery.rejected.load(Ordering::Acquire) {
+            return false;
+        }
+        if !events.iter().all(|event| {
+            matches!(event, ChatDriverEvent::Agent(envelope)
+                if matches!(&envelope.payload, AgentEvent::AssistantMessage { block }
+                    if !block.complete))
+        }) {
+            return events.into_iter().all(|event| self.on_event(event));
+        }
+        let accepted = self.inner.on_events(events);
+        if !accepted {
+            if let Some(failure) = self.inner.rejection_failure() {
+                self.delivery
+                    .failure
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get_or_insert(failure);
+            }
+            self.delivery.rejected.store(true, Ordering::Release);
+            self.cancel.cancel();
+        }
+        accepted
+    }
+
     fn on_event(&self, event: ChatDriverEvent) -> bool {
         if self.delivery.rejected.load(Ordering::Acquire) {
             return false;
@@ -1840,6 +2080,13 @@ impl ChatSink for CancellationAwareChatSink {
                 .terminal_delivered
                 .store(true, Ordering::Release);
         } else if !accepted {
+            if let Some(failure) = self.inner.rejection_failure() {
+                self.delivery
+                    .failure
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get_or_insert(failure);
+            }
             self.delivery.rejected.store(true, Ordering::Release);
             self.cancel.cancel();
         }
@@ -1870,12 +2117,7 @@ fn normalize_downstream_outcome(
         // Events already accepted by the consumer remain delivered; only the
         // authoritative terminal result is replaced when that consumer closed
         // before accepting a terminal event.
-        return Ok(TurnOutcome::Failed(
-            echo_agent::error::AgentFailure::message(
-                "downstream_disconnect",
-                "chat event consumer closed before terminal delivery",
-            ),
-        ));
+        return Ok(TurnOutcome::Failed(delivery.failure()));
     }
     result
 }
@@ -3739,5 +3981,125 @@ mod tests {
                 .is_none()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod preview_cancellation_tests {
+    use super::*;
+    use echo_agent::agent::{
+        AssistantPreviewEvent, AssistantPreviewRequest, AssistantPreviewResetReason,
+        AssistantPreviewSink, EventIdentity,
+    };
+    use std::sync::{Mutex, atomic::AtomicUsize};
+
+    struct PreviewOnlySink {
+        events: Arc<Mutex<Vec<AssistantPreviewEvent>>>,
+        identities: Arc<Mutex<Vec<EventIdentity>>>,
+        canonical: Arc<AtomicUsize>,
+    }
+
+    impl ChatSink for PreviewOnlySink {
+        fn on_event(&self, _: ChatDriverEvent) -> bool {
+            self.canonical.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn preview_sink(&self, identity: &EventIdentity) -> Option<AssistantPreviewSink> {
+            self.identities.lock().unwrap().push(identity.clone());
+            let events = self.events.clone();
+            Some(Arc::new(move |event| events.lock().unwrap().push(event)))
+        }
+    }
+
+    fn request() -> AssistantPreviewRequest {
+        AssistantPreviewRequest {
+            request_id: "original-model-request".into(),
+            request_index: 1,
+        }
+    }
+
+    fn text() -> AssistantPreviewEvent {
+        AssistantPreviewEvent::Text {
+            request: request(),
+            source_request_id: "original-source".into(),
+            block_id: "original-block".into(),
+            piece_index: 0,
+            delta: "临时🙂".into(),
+        }
+    }
+
+    #[test]
+    fn actual_foreground_wrapper_forwards_identity_and_retires_cancelled_preview() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let identities = Arc::new(Mutex::new(Vec::new()));
+        let canonical = Arc::new(AtomicUsize::new(0));
+        let inner: Arc<dyn ChatSink> = Arc::new(PreviewOnlySink {
+            events: events.clone(),
+            identities: identities.clone(),
+            canonical: canonical.clone(),
+        });
+        let weak = Arc::downgrade(&inner);
+        let cancel = CancellationToken::new();
+        let delivery = Arc::new(DownstreamDeliveryState::default());
+        let wrapper = CancellationAwareChatSink {
+            inner,
+            cancel: cancel.clone(),
+            delivery: delivery.clone(),
+        };
+        let identity = EventIdentity::new("original-stream", "original-turn").unwrap();
+        let preview = wrapper.preview_sink(&identity).unwrap();
+        preview(AssistantPreviewEvent::Begin { request: request() });
+        cancel.cancel();
+        preview(text());
+        preview(text());
+        assert_eq!(*identities.lock().unwrap(), vec![identity]);
+        assert!(matches!(
+            events.lock().unwrap().as_slice(),
+            [
+                AssistantPreviewEvent::Begin { .. },
+                AssistantPreviewEvent::Reset {
+                    request: None,
+                    reason: AssistantPreviewResetReason::Cancelled
+                }
+            ]
+        ));
+        assert_eq!(canonical.load(Ordering::SeqCst), 0);
+        assert!(!delivery.rejected.load(Ordering::Acquire));
+        assert!(!delivery.terminal_was_delivered());
+        drop(wrapper);
+        assert!(
+            weak.upgrade().is_none(),
+            "preview retained the durable sink"
+        );
+        preview(text());
+        assert_eq!(events.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn preview_close_cannot_reopen_or_close_canonical_delivery() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let canonical = Arc::new(AtomicUsize::new(0));
+        let wrapper = CancellationAwareChatSink {
+            inner: Arc::new(PreviewOnlySink {
+                events: events.clone(),
+                identities: Arc::new(Mutex::new(Vec::new())),
+                canonical: canonical.clone(),
+            }),
+            cancel: CancellationToken::new(),
+            delivery: Arc::new(DownstreamDeliveryState::default()),
+        };
+        let identity = EventIdentity::new("stream", "turn").unwrap();
+        let preview = wrapper.preview_sink(&identity).unwrap();
+        preview(AssistantPreviewEvent::Reset {
+            request: None,
+            reason: AssistantPreviewResetReason::Finished,
+        });
+        preview(text());
+        assert_eq!(events.lock().unwrap().len(), 1);
+        assert!(wrapper.on_event(ChatDriverEvent::TurnStatus {
+            status: "running".into()
+        }));
+        assert_eq!(canonical.load(Ordering::SeqCst), 1);
+        assert!(!wrapper.cancel.is_cancelled());
     }
 }

@@ -1,16 +1,15 @@
-//! TaskRuntime store — the GUI's view of complex-task runs.
+import type { WorkTodo, AgentInvocation } from '../types/ordinaryWork';
+//! TaskRuntime store — the GUI's view of lightweight persisted runs.
 //!
-//! Holds the active run, its plan, todos, artifacts, and event feed, keyed by
+//! Holds the active run, conversation Todo page, results, and event feed, keyed by
 //! run_id. Loading an active conversation owns the polling lifecycle so every
 //! surface observes the persisted terminal snapshot.
 //!
 //! This is deliberately separate from `chatStore` (which is a per-message
 //! streaming store) — a TaskRuntime run outlives any single chat turn and
-//! survives page refresh via the canonical file-backed store on the backend.
+//! survives page refresh via the original SQLite owner on the backend.
 
-/// Maximum number of events retained in-memory. Events are not rendered
-/// (only plan/todos/artifacts are), so this cap prevents unbounded growth
-/// on long-running complex tasks without impacting the user-facing UI.
+/// 普通执行明细仅保留有界尾窗；目标活动另保留只读事实，不能被工具/token噪声挤掉。
 const MAX_EVENTS = 500;
 
 /// P1-7: 防止 polling 的 refresh 重叠。模块级而非 state 字段, 避免触发渲染。
@@ -25,72 +24,259 @@ let pollingTickInFlight = false;
 
 import { create } from 'zustand';
 import {
+  mergeGoalActivityProjection,
+  type GoalActivityProjection,
+} from '../lib/runActivityPresentation';
+import {
   taskRuntimeApi,
   toolExecutionApi,
   type ProductDataScope,
   type TaskEventPage,
 } from '../api/endpoints';
-import { sameProductDataScope } from '../lib/productDataScope';
+import { productDataScope, sameProductDataScope } from '../lib/productDataScope';
+import { captureConversationView, useConversationStore } from './conversationStore';
+import { useWorkspaceStore } from './workspaceStore';
+import { useChatPreviewStore } from './chatPreviewStore';
 import { viewAddress, type ViewAddress } from '../lib/viewAddress';
-import { ingestTaskRuntimeSubagentEvents } from './subagentRunStore';
+import type { ToolExecution } from '../types/api';
 import {
-  ingestTaskRuntimeToolExecutions,
-  mergeTaskRuntimeToolExecutions,
-  taskRuntimeToolExecutions,
-  useToolExecutionStore,
-} from './toolExecutionStore';
+  ingestTaskRuntimeSubagentEvents,
+  ingestOrdinaryInvocations,
+  ordinaryInvocationMatchesParent,
+} from './subagentRunStore';
+import { ingestTaskRuntimeToolExecutions, taskRuntimeToolExecutions } from './toolExecutionStore';
 import type {
   TaskRun,
-  PlanRevision,
-  TodoItem,
   RuntimeTaskEvent,
   RuntimeArtifact,
   RecoveryBlocker,
-  TaskSpec,
-  TaskPatch,
-  TaskUpdateOperation,
   RunContinuationState,
   BackgroundCellState,
-  CompletionGateReport,
   TaskRunControlReceipt,
-  TaskRunResumeReceipt,
-  TaskRetryReceipt,
 } from '../generated';
+import type { TaskRunResumeResult } from '../api/endpoints';
 
 type RunSnapshot = {
-  plan: PlanRevision | null;
-  todos: TodoItem[];
+  todos: WorkTodo[];
+  nextTodoAfterId: string | null;
+  invocations: AgentInvocation[];
+  nextInvocationAfterId: string | null;
   artifacts: RuntimeArtifact[];
   recoveryBlockers: RecoveryBlocker[];
   continuation: RunContinuationState | null;
   backgroundCells: BackgroundCellState[];
-  completionGate: CompletionGateReport;
 };
+
+type ToolDatabaseOwner = {
+  run_id: string;
+  workspace_id: string;
+  workspace_generation: string;
+  database_id: string;
+  product_data_generation: string;
+};
+
+type ToolSummaryBatch = {
+  persistedTools: ToolExecution[];
+  pendingToolDetailKeys: string[];
+};
+
+type ToolSummaryObservation = ToolSummaryBatch & {
+  childConversations: Map<string, string>;
+  toolReadError: string | null;
+};
+
+const DELIVERY_PHASES = new Set([
+  'persisted',
+  'claimed',
+  'effect_started',
+  'mailbox_accepted',
+  'drained',
+  'deferred',
+  'turn_settled',
+]);
+
+function validateResumeReceipt(
+  receipt: TaskRunResumeResult,
+  address: RunAddress,
+  conversationId: string | undefined
+): void {
+  if (!receipt || typeof receipt !== 'object') throw new Error('恢复接口未返回有效回执');
+  if ('previous_run_id' in receipt) {
+    const delivery = receipt.delivery;
+    if (
+      receipt.kind !== 'followup_queued' ||
+      receipt.previous_run_id !== address.run_id ||
+      !delivery ||
+      typeof delivery !== 'object' ||
+      typeof delivery.message_id !== 'string' ||
+      !delivery.message_id.trim() ||
+      delivery.target?.workspace_id !== address.workspace_id ||
+      delivery.target?.conversation_id !== conversationId ||
+      !DELIVERY_PHASES.has(delivery.phase) ||
+      typeof delivery.duplicate !== 'boolean' ||
+      typeof delivery.drained !== 'boolean' ||
+      typeof delivery.persisted_at !== 'string' ||
+      (delivery.reason !== null && typeof delivery.reason !== 'string') ||
+      (delivery.outcome !== null &&
+        !['completed', 'failed', 'cancelled', 'dropped', 'outcome_unknown'].includes(
+          delivery.outcome
+        )) ||
+      !delivery.durability ||
+      !['unconfirmed', 'confirmed', 'degraded'].includes(delivery.durability.status) ||
+      (delivery.durability.status === 'degraded' && typeof delivery.durability.error !== 'string')
+    )
+      throw new Error('接续消息回执不属于原工作空间、会话或运行');
+    return;
+  }
+  if (
+    !['resumed', 'continuation_resumed'].includes(receipt.kind) ||
+    receipt.run_id !== address.run_id ||
+    (receipt.turn_id !== null && typeof receipt.turn_id !== 'string')
+  )
+    throw new Error('恢复回执不属于原运行');
+}
+
+function toolDetailKey(runId: string, executionId: string, callId: string): string {
+  return JSON.stringify([runId, executionId, callId]);
+}
+
+function pendingToolIdentities(
+  runId: string,
+  keys: readonly string[]
+): Array<{ executionId: string; callId: string }> {
+  return keys.map((key) => {
+    let identity: unknown;
+    try {
+      identity = JSON.parse(key);
+    } catch {
+      throw new Error('工具详情待补身份格式无效');
+    }
+    if (
+      !Array.isArray(identity) ||
+      identity.length !== 3 ||
+      identity[0] !== runId ||
+      typeof identity[1] !== 'string' ||
+      typeof identity[2] !== 'string'
+    )
+      throw new Error('工具详情待补身份不属于原运行');
+    return { executionId: identity[1], callId: identity[2] };
+  });
+}
+
+function applyToolSummaryBatch(
+  previous: readonly string[],
+  batch: ToolSummaryBatch,
+  run: TaskRun
+): string[] {
+  const pending = new Set(previous);
+  for (const tool of batch.persistedTools) {
+    if (tool.owner.kind === 'subagent')
+      pending.delete(toolDetailKey(run.run_id, tool.owner.subagent_run_id, tool.call_id));
+  }
+  for (const key of batch.pendingToolDetailKeys) pending.add(key);
+  return [...pending];
+}
+
+function pendingToolDetailKeysForPage(
+  run: TaskRun,
+  events: readonly RuntimeTaskEvent[],
+  previous: readonly string[]
+): string[] {
+  const pending = new Set(previous);
+  for (const tool of taskRuntimeToolExecutions(run, events))
+    if (tool.owner.kind === 'subagent')
+      pending.add(toolDetailKey(run.run_id, tool.owner.subagent_run_id, tool.call_id));
+  return [...pending];
+}
+
+function bindToolDatabaseOwner(
+  current: ToolDatabaseOwner | null,
+  run: TaskRun,
+  page: TaskEventPage,
+  generation: string
+): ToolDatabaseOwner {
+  const database = recordDatabase(page);
+  if (!generation.trim()) throw new Error('工具摘要缺少原工作空间代际或数据库身份');
+  const next = {
+    run_id: run.run_id,
+    workspace_id: run.workspace_id,
+    workspace_generation: generation,
+    ...database,
+  };
+  if (
+    current?.run_id === run.run_id &&
+    (current.workspace_id !== next.workspace_id ||
+      current.workspace_generation !== next.workspace_generation ||
+      current.database_id !== next.database_id ||
+      current.product_data_generation !== next.product_data_generation)
+  )
+    throw new Error('同一运行的工具数据库或原工作空间代际发生变化');
+  return next;
+}
 
 async function loadRunSnapshot(
   workspaceId: string,
   run: TaskRun,
   generation?: string
 ): Promise<RunSnapshot> {
-  const [plan, todos, artifacts, recoveryBlockers, continuation, backgroundCells, completionGate] =
+  if (!generation) throw new Error('运行读取缺少原工作空间代际');
+  const scope = { workspaceId, workspaceGeneration: generation };
+  const [todoPage, callPage, artifacts, recoveryBlockers, continuation, backgroundCells] =
     await Promise.all([
-      taskRuntimeApi.getPlan(workspaceId, run.run_id, generation),
-      taskRuntimeApi.listTodos(workspaceId, run.run_id, generation),
+      taskRuntimeApi.listWorkTodos(scope, run.run_id),
+      taskRuntimeApi.listAgentInvocations(scope, run.run_id),
       taskRuntimeApi.listArtifacts(workspaceId, run.run_id, generation),
       taskRuntimeApi.listRecoveryBlockers(workspaceId, run.run_id, generation),
       taskRuntimeApi.getContinuation(workspaceId, run.run_id, generation),
       taskRuntimeApi.listBackgroundCells(workspaceId, run.run_id, generation),
-      taskRuntimeApi.getCompletionGate(workspaceId, run.run_id, generation),
     ]);
+  if (todoPage.items.length > 100 || callPage.items.length > 100)
+    throw new Error('普通工作/调用当前页超出读取上限');
   return {
-    plan,
-    todos,
+    todos: todoPage.items,
+    nextTodoAfterId: todoPage.next_after_id,
+    invocations: callPage.items,
+    nextInvocationAfterId: callPage.next_after_id,
     artifacts,
     recoveryBlockers,
     continuation,
     backgroundCells,
-    completionGate,
   };
+}
+
+function recordDatabase(page: TaskEventPage) {
+  if (
+    typeof page.tool_database_id !== 'string' ||
+    !page.tool_database_id.trim() ||
+    typeof page.tool_product_data_generation !== 'string' ||
+    !page.tool_product_data_generation.trim()
+  )
+    throw new Error('普通工作/调用读取缺少原数据库或产品代际');
+  return {
+    database_id: page.tool_database_id,
+    product_data_generation: page.tool_product_data_generation,
+  };
+}
+
+function validateRunRecords(
+  run: TaskRun,
+  todos: readonly WorkTodo[],
+  invocations: readonly AgentInvocation[],
+  database: { database_id: string; product_data_generation: string }
+): void {
+  if (
+    todos.some(
+      (todo) =>
+        todo.owner.owner_run_id !== run.run_id ||
+        todo.owner.owner_conversation_id !== run.conversation_id ||
+        todo.owner.scope_id !== run.workspace_id ||
+        todo.owner.database_id !== database.database_id ||
+        todo.owner.scope_generation !== database.product_data_generation ||
+        todo.owner.product_data_generation !== database.product_data_generation
+    ) ||
+    invocations.some((call) => !ordinaryInvocationMatchesParent(call, run, database))
+  )
+    throw new Error('普通工作/调用当前页不属于原父运行、数据库或产品代际');
 }
 
 function checkEventPage(page: TaskEventPage, runId: string, after: string): TaskEventPage {
@@ -112,52 +298,254 @@ function checkEventPage(page: TaskEventPage, runId: string, after: string): Task
   return page;
 }
 
+function childConversationsForRun(
+  run: TaskRun,
+  invocations: readonly AgentInvocation[],
+  database: { database_id: string; product_data_generation: string }
+): Map<string, string> {
+  const children = new Map<string, string>();
+  for (const call of invocations) {
+    if (!ordinaryInvocationMatchesParent(call, run, database) || !call.conversation_id.trim())
+      throw new Error('子调用不属于原父运行或缺少子会话身份');
+    const previous = children.get(call.execution_id);
+    if (previous && previous !== call.conversation_id) throw new Error('同一子调用对应多个子会话');
+    children.set(call.execution_id, call.conversation_id);
+  }
+  return children;
+}
+
+async function childConversationsForToolPage(
+  scope: ProductDataScope,
+  run: TaskRun,
+  events: readonly RuntimeTaskEvent[],
+  firstPage: readonly AgentInvocation[],
+  nextAfterId: string | null,
+  database: { database_id: string; product_data_generation: string },
+  additionalExecutionIds: readonly string[] = []
+): Promise<Map<string, string>> {
+  const needed = new Set([
+    ...additionalExecutionIds,
+    ...taskRuntimeToolExecutions(run, events).map((tool) => {
+      if (tool.owner.kind !== 'subagent') throw new Error('TaskRun工具边界缺少子调用身份');
+      return tool.owner.subagent_run_id;
+    }),
+  ]);
+  const invocations = [...firstPage];
+  let children = childConversationsForRun(run, invocations, database);
+  let after = nextAfterId;
+  const cursors = new Set<string>();
+  while ([...needed].some((executionId) => !children.has(executionId)) && after) {
+    if (cursors.has(after)) throw new Error('子调用分页游标未推进');
+    cursors.add(after);
+    const page = await taskRuntimeApi.listAgentInvocations(
+      scope,
+      run.run_id,
+      undefined,
+      after,
+      100
+    );
+    if (page.items.length > 100 || (page.items.length === 0 && page.next_after_id))
+      throw new Error('子调用分页返回了无效记录或进度');
+    invocations.push(...page.items);
+    children = childConversationsForRun(run, invocations, database);
+    if (page.next_after_id === after) throw new Error('子调用分页游标未推进');
+    after = page.next_after_id;
+  }
+  for (const executionId of needed)
+    if (!children.has(executionId)) throw new Error('子工具事件缺少已保存的原子调用');
+  return children;
+}
+
+async function loadToolSummariesForPage(
+  workspaceId: string,
+  generation: string,
+  run: TaskRun,
+  page: TaskEventPage,
+  childConversations: ReadonlyMap<string, string>,
+  priorPendingKeys: readonly string[] = []
+): Promise<ToolSummaryBatch> {
+  const lookupByKey = new Map<
+    string,
+    {
+      childConversationId: string;
+      owner: Extract<ToolExecution['owner'], { kind: 'subagent' }>;
+      call_id: string;
+    }
+  >();
+  for (const tool of taskRuntimeToolExecutions(run, page.events)) {
+    if (tool.owner.kind !== 'subagent') throw new Error('TaskRun工具边界缺少子调用身份');
+    const childConversationId = childConversations.get(tool.owner.subagent_run_id);
+    if (!childConversationId) throw new Error('子工具事件缺少原子调用与子会话的绑定');
+    lookupByKey.set(JSON.stringify([tool.owner.subagent_run_id, tool.call_id]), {
+      childConversationId,
+      owner: tool.owner,
+      call_id: tool.call_id,
+    });
+  }
+  for (const pendingKey of priorPendingKeys) {
+    const identity = pendingToolIdentities(run.run_id, [pendingKey])[0];
+    if (!identity) throw new Error('工具详情待补身份缺少字段');
+    const { executionId, callId } = identity;
+    const childConversationId = childConversations.get(executionId);
+    if (!childConversationId) throw new Error('待补工具详情缺少原子调用与子会话绑定');
+    lookupByKey.set(JSON.stringify([executionId, callId]), {
+      childConversationId,
+      owner: { kind: 'subagent', subagent_run_id: executionId },
+      call_id: callId,
+    });
+  }
+  const lookups = [...lookupByKey.values()];
+  if (lookups.length === 0) return { persistedTools: [], pendingToolDetailKeys: [] };
+  if (!generation.trim() || !page.tool_database_id.trim())
+    throw new Error('子工具读取缺少原工作空间或数据库');
+
+  const groups = new Map<string, typeof lookups>();
+  for (const lookup of lookups) {
+    const group = groups.get(lookup.childConversationId) ?? [];
+    group.push(lookup);
+    groups.set(lookup.childConversationId, group);
+  }
+  const responses = await Promise.all(
+    [...groups].map(async ([conversationId, group]) => ({
+      conversationId,
+      group,
+      result: await toolExecutionApi.list(
+        {
+          workspaceId,
+          workspaceGeneration: generation,
+          conversationId,
+          databaseId: page.tool_database_id,
+        },
+        group.map(({ owner, call_id }) => ({ owner, call_id }))
+      ),
+    }))
+  );
+
+  const persistedTools: ToolExecution[] = [];
+  const pendingToolDetailKeys: string[] = [];
+  for (const { conversationId, group, result } of responses) {
+    if (result.summaries.length + result.pending_detail_count !== group.length)
+      throw new Error('子工具摘要读取数量与原调用不匹配');
+    const expected = new Map(
+      group.map((lookup) => [
+        JSON.stringify([lookup.owner.subagent_run_id, lookup.call_id]),
+        lookup.childConversationId,
+      ])
+    );
+    const seen = new Set<string>();
+    for (const tool of result.summaries) {
+      const executionId = tool.owner.kind === 'subagent' ? tool.owner.subagent_run_id : '';
+      const key = JSON.stringify([executionId, tool.call_id]);
+      if (
+        tool.owner.kind !== 'subagent' ||
+        expected.get(key) !== conversationId ||
+        seen.has(key) ||
+        tool.workspace_id !== workspaceId ||
+        tool.conversation_id !== conversationId ||
+        tool.run_id !== run.run_id ||
+        tool.database_id !== page.tool_database_id
+      )
+        throw new Error('子工具摘要不属于原运行、调用、子会话或物理数据库');
+      seen.add(key);
+      persistedTools.push({ ...tool, workspace_generation: generation });
+    }
+    if (seen.size + result.pending_detail_count !== group.length)
+      throw new Error('子工具摘要缺少原调用或存在重复身份');
+    for (const lookup of group) {
+      if (!seen.has(JSON.stringify([lookup.owner.subagent_run_id, lookup.call_id])))
+        pendingToolDetailKeys.push(
+          toolDetailKey(run.run_id, lookup.owner.subagent_run_id, lookup.call_id)
+        );
+    }
+  }
+  return { persistedTools, pendingToolDetailKeys };
+}
+
+async function observeToolSummariesForPage(
+  scope: ProductDataScope,
+  run: TaskRun,
+  page: TaskEventPage,
+  invocations: readonly AgentInvocation[],
+  nextInvocationAfterId: string | null,
+  previousPendingKeys: readonly string[] = []
+): Promise<ToolSummaryObservation> {
+  const pendingToolDetailKeys = pendingToolDetailKeysForPage(run, page.events, previousPendingKeys);
+  let childConversations = new Map<string, string>();
+  try {
+    childConversations = await childConversationsForToolPage(
+      scope,
+      run,
+      page.events,
+      [...invocations],
+      nextInvocationAfterId,
+      recordDatabase(page),
+      pendingToolIdentities(run.run_id, pendingToolDetailKeys).map(
+        (identity) => identity.executionId
+      )
+    );
+    const batch = await loadToolSummariesForPage(
+      scope.workspaceId,
+      scope.workspaceGeneration,
+      run,
+      page,
+      childConversations,
+      previousPendingKeys
+    );
+    return { ...batch, childConversations, toolReadError: null };
+  } catch (error) {
+    return {
+      persistedTools: [],
+      pendingToolDetailKeys,
+      childConversations,
+      toolReadError: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 async function initialRunData(
   workspaceId: string,
   run: TaskRun,
-  generation?: string,
-  restoreChatTools = true
+  generation: string,
+  previousOwner: ToolDatabaseOwner | null
 ) {
-  const [snapshot, page, persistedTools] = await Promise.all([
+  const [snapshot, response] = await Promise.all([
     loadRunSnapshot(workspaceId, run, generation),
     taskRuntimeApi.listEvents(workspaceId, run.run_id, '0', generation),
-    restoreChatTools
-      ? toolExecutionApi.list(workspaceId, run.conversation_id).catch((error) => {
-          console.warn('[TaskRuntime] Failed to restore persisted tool executions:', error);
-          return [];
-        })
-      : Promise.resolve([]),
   ]);
-  return { snapshot, page: checkEventPage(page, run.run_id, '0'), persistedTools };
-}
-
-function completeTaskPatch(patch: Partial<TaskPatch>): TaskPatch {
+  const page = checkEventPage(response, run.run_id, '0');
+  validateRunRecords(run, snapshot.todos, snapshot.invocations, recordDatabase(page));
+  const toolDatabaseOwner = bindToolDatabaseOwner(previousOwner, run, page, generation);
+  const toolObservation = await observeToolSummariesForPage(
+    { workspaceId, workspaceGeneration: generation },
+    run,
+    page,
+    snapshot.invocations,
+    snapshot.nextInvocationAfterId
+  );
   return {
-    title: patch.title ?? null,
-    description: patch.description ?? null,
-    kind: patch.kind ?? null,
-    agent_role: patch.agent_role ?? null,
-    depends_on: patch.depends_on ?? null,
-    files: patch.files ?? null,
-    allowed_tools: patch.allowed_tools ?? null,
-    required_artifacts: patch.required_artifacts ?? null,
-    execution_checks: patch.execution_checks ?? null,
-    acceptance_criteria: patch.acceptance_criteria ?? null,
-    max_retries: patch.max_retries ?? null,
+    snapshot,
+    page,
+    toolDatabaseOwner,
+    ...toolObservation,
   };
 }
 
 export type TaskRuntimeView = Pick<
   TaskRuntimeState,
   | 'activeRun'
-  | 'plan'
   | 'todos'
+  | 'nextTodoAfterId'
+  | 'invocations'
+  | 'nextInvocationAfterId'
   | 'events'
+  | 'goalActivityProjection'
   | 'artifacts'
   | 'recoveryBlockers'
   | 'continuation'
   | 'backgroundCells'
-  | 'completionGate'
+  | 'pendingToolDetailKeys'
+  | 'toolDatabaseOwner'
+  | 'toolReadError'
   | 'lastSeq'
   | 'hasMoreEvents'
   | 'error'
@@ -181,13 +569,12 @@ function viewForRun(state: TaskRuntimeState, runId?: string): TaskRuntimeView | 
 }
 
 /** 同一作用域/run的两份现有投影以後端版本拒绝回退，不用时间戳推断新旧。 */
-function hasNewerRunProjection(state: TaskRuntimeState, run: TaskRun, plan: PlanRevision | null) {
+function hasNewerRunProjection(state: TaskRuntimeState, run: TaskRun) {
   return [state, state.historySnapshot].some(
     (view) =>
       view?.activeRun?.run_id === run.run_id &&
       view.activeRun.workspace_id === run.workspace_id &&
-      (view.activeRun.goal_revision > run.goal_revision ||
-        (view.plan?.run_id === run.run_id && view.plan.revision > (plan?.revision ?? 0)))
+      view.activeRun.goal_revision > run.goal_revision
   );
 }
 
@@ -200,7 +587,8 @@ async function runAction<T>(
   refreshOnError = false,
   apply?: (result: T, current: TaskRuntimeView) => Partial<TaskRuntimeView>,
   throwOnError = false,
-  canonicalGoalReceipt = false
+  canonicalGoalReceipt = false,
+  refreshOnSuccess: (result: T) => boolean = () => true
 ): Promise<T | undefined> {
   const before = get();
   const view = viewForRun(before, typeof target === 'string' ? target : target?.run_id);
@@ -260,12 +648,13 @@ async function runAction<T>(
     if (
       result &&
       typeof result === 'object' &&
-      'run_id' in result &&
-      result.run_id !== address.run_id
+      ('run_id' in result
+        ? result.run_id !== address.run_id
+        : 'previous_run_id' in result && result.previous_run_id !== address.run_id)
     ) {
       throw new Error('后端回执不属于原运行');
     }
-    // 浏览切换退役旧操作的呈现owner；只有已成功提交的Goal回执仍需更新同run规范目标。
+    // 浏览切换退役旧操作的呈现owner。
     if (stillOwned(canonicalGoalReceipt)) {
       if (apply) {
         const state = get();
@@ -284,14 +673,19 @@ async function runAction<T>(
               : isChat && state.selectedRunId === address.run_id
                 ? {
                     activeRun: state.activeRun,
-                    plan: state.plan,
                     todos: state.todos,
+                    nextTodoAfterId: state.nextTodoAfterId,
+                    invocations: state.invocations,
+                    nextInvocationAfterId: state.nextInvocationAfterId,
                     events: state.events,
+                    goalActivityProjection: state.goalActivityProjection,
                     artifacts: state.artifacts,
                     recoveryBlockers: state.recoveryBlockers,
                     continuation: state.continuation,
                     backgroundCells: state.backgroundCells,
-                    completionGate: state.completionGate,
+                    pendingToolDetailKeys: state.pendingToolDetailKeys,
+                    toolDatabaseOwner: state.toolDatabaseOwner,
+                    toolReadError: state.toolReadError,
                     lastSeq: state.lastSeq,
                     hasMoreEvents: state.hasMoreEvents,
                     error: state.error,
@@ -310,9 +704,11 @@ async function runAction<T>(
         else if (state.historySnapshot)
           set({ historySnapshot: { ...state.historySnapshot, ...patch } });
       }
-      await get().refresh(address.workspace_id, address.run_id);
-      const refreshed = viewForRun(get(), address.run_id);
-      if (appliedGoalReceipt && refreshed?.error) errorForTarget(refreshed.error);
+      if (refreshOnSuccess(result)) {
+        await get().refresh(address.workspace_id, address.run_id);
+        const refreshed = viewForRun(get(), address.run_id);
+        if (appliedGoalReceipt && refreshed?.error) errorForTarget(refreshed.error);
+      }
     }
     return result;
   } catch (error) {
@@ -347,26 +743,31 @@ export interface TaskRuntimeState {
   ) => Promise<void>;
   loadByRun: (scope: ProductDataScope, runId: string) => Promise<void>;
   loadMoreEvents: () => Promise<void>;
+  loadMoreWorkTodos: () => Promise<void>;
+  loadMoreAgentInvocations: () => Promise<void>;
   followConversation: (workspaceId: string, conversationId: string) => Promise<void>;
   focusedAddress: ViewAddress | null;
   /// The run the right rail is currently focused on (latest for the active
-  /// conversation). Null when no complex task is in flight.
+  /// conversation). Null when the conversation has no persisted run.
   activeRun: TaskRun | null;
-  plan: PlanRevision | null;
-  todos: TodoItem[];
+  todos: WorkTodo[];
+  nextTodoAfterId: string | null;
+  invocations: AgentInvocation[];
+  nextInvocationAfterId: string | null;
   events: RuntimeTaskEvent[];
+  goalActivityProjection: GoalActivityProjection;
   artifacts: RuntimeArtifact[];
   recoveryBlockers: RecoveryBlocker[];
   continuation: RunContinuationState | null;
   backgroundCells: BackgroundCellState[];
-  completionGate: CompletionGateReport | null;
+  pendingToolDetailKeys: string[];
+  toolDatabaseOwner: ToolDatabaseOwner | null;
+  toolReadError: string | null;
   /// Highest event seq we've already ingested (string per the seq-as-string
   /// transport contract). Used for incremental polling.
   lastSeq: string;
   ///Transient error surfaced as a toast/banner.
   error: string | null;
-  /// Loading flag for plan generation (the LLM call can take a few seconds).
-  generatingPlan: boolean;
   /// Interrupt prompt: set when a new message arrives while a run is
   /// in-progress. The GUI shows a dialog letting the user choose:
   /// resume / edit-and-resume / abandon.
@@ -405,38 +806,13 @@ export interface TaskRuntimeState {
     resolve: (action: 'continue' | 'edit' | 'cancel_and_start') => Promise<void>;
   }) => void;
   dismissInterruptPrompt: () => void;
-  updateTasks: (
-    reason: string,
-    operations: TaskUpdateOperation[],
-    targetRunId?: string | RunAddress
-  ) => Promise<void>;
-  insertTask: (
-    afterTaskId: string | null,
-    task: TaskSpec,
-    targetRunId?: string | RunAddress
-  ) => Promise<void>;
-  skipTask: (taskId: string, targetRunId?: string | RunAddress) => Promise<void>;
-  updateTask: (
-    taskId: string,
-    patch: Partial<TaskPatch>,
-    targetRunId?: string | RunAddress
-  ) => Promise<void>;
-  reorderTasks: (newOrder: string[], targetRunId?: string | RunAddress) => Promise<void>;
-  resumeTaskRun: (target?: RunAddress) => Promise<TaskRunResumeReceipt | undefined>;
-  retryBlockedTask: (
-    taskId: string,
-    targetRunId?: string | RunAddress
-  ) => Promise<TaskRetryReceipt | undefined>;
-  resolveRecoveryTask: (
-    taskId: string,
-    decision: 'skip',
-    targetRunId?: string | RunAddress
-  ) => Promise<void>;
-  skipGoalRequirement: (
-    requirementId: string,
+  resumeTaskRun: (target?: RunAddress) => Promise<TaskRunResumeResult | undefined>;
+  resolveRecoveryExecution: (
+    executionId: string | null,
+    callId: string | null,
     reason: string,
     targetRunId?: string | RunAddress
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   reset: () => void;
 }
 
@@ -455,17 +831,22 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
   loadingEvents: false,
   focusedAddress: null,
   activeRun: null,
-  plan: null,
+
   todos: [],
+  nextTodoAfterId: null,
+  invocations: [],
+  nextInvocationAfterId: null,
   events: [],
+  goalActivityProjection: mergeGoalActivityProjection(undefined, [], null),
   artifacts: [],
   recoveryBlockers: [],
   continuation: null,
   backgroundCells: [],
-  completionGate: null,
+  pendingToolDetailKeys: [],
+  toolDatabaseOwner: null,
+  toolReadError: null,
   lastSeq: '0',
   error: null,
-  generatingPlan: false,
   interruptPrompt: null,
   pollingInterval: null,
 
@@ -571,8 +952,6 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
         sameProductDataScope(state.taskScope, scope) &&
         (current?.activeRun?.run_id !== runId ||
           (current?.activeRun === previousView?.activeRun &&
-            current?.plan === previousView?.plan &&
-            current?.completionGate === previousView?.completionGate &&
             current?.events === previousView?.events))
       );
     };
@@ -584,20 +963,41 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
       if (!ownsInitialData()) return;
       if (!run || run.run_id !== runId || run.workspace_id !== scope.workspaceId)
         throw new Error('所选运行已不可用或不属于此工作空间');
-      const { snapshot, page } = await initialRunData(
+      const {
+        snapshot,
+        page,
+        childConversations,
+        persistedTools,
+        pendingToolDetailKeys,
+        toolReadError,
+        toolDatabaseOwner,
+      } = await initialRunData(
         scope.workspaceId,
         run,
         scope.workspaceGeneration,
-        false
+        previousView?.toolDatabaseOwner ??
+          (get().activeRun?.run_id === run.run_id ? get().toolDatabaseOwner : null)
       );
-      if (!ownsInitialData() || hasNewerRunProjection(get(), run, snapshot.plan)) return;
-      ingestTaskRuntimeSubagentEvents(run, snapshot.plan, page.events);
-      ingestTaskRuntimeToolExecutions(run, page.events);
+      if (!ownsInitialData() || hasNewerRunProjection(get(), run)) return;
+      ingestTaskRuntimeSubagentEvents(run, page.events);
+      ingestOrdinaryInvocations(
+        snapshot.invocations,
+        {
+          workspaceId: run.workspace_id,
+          workspaceGeneration: scope?.workspaceGeneration ?? '',
+        },
+        run
+      );
+      ingestTaskRuntimeToolExecutions(run, page.events, childConversations, persistedTools);
       set({
         historySnapshot: {
           ...snapshot,
           activeRun: run,
+          pendingToolDetailKeys,
+          toolDatabaseOwner,
+          toolReadError,
           events: page.events,
+          goalActivityProjection: mergeGoalActivityProjection(undefined, page.events, run.run_id),
           lastSeq: page.next_after_sequence,
           hasMoreEvents: page.has_more,
           error: null,
@@ -643,6 +1043,7 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
         throw new Error('历史运行已不可用或目标不匹配');
       const page = checkEventPage(rawPage, run.run_id, after);
       const snapshot = await loadRunSnapshot(scope.workspaceId, updated, scope.workspaceGeneration);
+      validateRunRecords(updated, snapshot.todos, snapshot.invocations, recordDatabase(page));
       if (
         generation !== historyRequestGeneration ||
         requestGeneration !== historyRefreshRequestGeneration ||
@@ -650,23 +1051,83 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
         get().historySnapshot?.lastSeq !== after
       )
         return;
-      if (hasNewerRunProjection(get(), updated, snapshot.plan)) return;
-      ingestTaskRuntimeSubagentEvents(updated, snapshot.plan, page.events);
-      ingestTaskRuntimeToolExecutions(updated, page.events);
+      if (hasNewerRunProjection(get(), updated)) return;
+      const historyToolDatabaseOwner = bindToolDatabaseOwner(
+        view.toolDatabaseOwner,
+        updated,
+        page,
+        scope.workspaceGeneration
+      );
+      const isCurrentChatRun =
+        chatGeneration === loadGeneration &&
+        get().activeRun?.run_id === updated.run_id &&
+        get().activeRun?.workspace_id === updated.workspace_id;
+      const toolDatabaseOwner = isCurrentChatRun
+        ? bindToolDatabaseOwner(get().toolDatabaseOwner, updated, page, scope.workspaceGeneration)
+        : get().toolDatabaseOwner;
+      const toolObservation = await observeToolSummariesForPage(
+        scope,
+        updated,
+        page,
+        snapshot.invocations,
+        snapshot.nextInvocationAfterId,
+        get().historySnapshot?.pendingToolDetailKeys ?? []
+      );
+      if (
+        generation !== historyRequestGeneration ||
+        requestGeneration !== historyRefreshRequestGeneration ||
+        get().historySnapshot?.activeRun?.run_id !== run.run_id ||
+        get().historySnapshot?.lastSeq !== after
+      )
+        return;
+      ingestTaskRuntimeSubagentEvents(updated, page.events);
+      ingestOrdinaryInvocations(
+        snapshot.invocations,
+        {
+          workspaceId: run.workspace_id,
+          workspaceGeneration: scope?.workspaceGeneration ?? '',
+        },
+        updated
+      );
+      const pendingToolDetailKeys = applyToolSummaryBatch(
+        get().historySnapshot?.pendingToolDetailKeys ?? [],
+        toolObservation,
+        updated
+      );
+      ingestTaskRuntimeToolExecutions(
+        updated,
+        page.events,
+        toolObservation.childConversations,
+        toolObservation.persistedTools
+      );
+      const toolReadError = toolObservation.toolReadError;
       set({
         historySnapshot: {
           ...snapshot,
           activeRun: updated,
+          pendingToolDetailKeys,
+          toolDatabaseOwner: historyToolDatabaseOwner,
+          toolReadError,
           events: [...(get().historySnapshot?.events ?? []), ...page.events].slice(-MAX_EVENTS),
+          goalActivityProjection: mergeGoalActivityProjection(
+            get().historySnapshot?.goalActivityProjection,
+            page.events,
+            run.run_id
+          ),
           lastSeq: page.next_after_sequence,
           hasMoreEvents: page.has_more,
           error: null,
         },
         loadingRun: false,
-        ...(chatGeneration === loadGeneration &&
-        get().activeRun?.run_id === updated.run_id &&
-        get().activeRun?.workspace_id === updated.workspace_id
-          ? { ...snapshot, activeRun: updated, error: null }
+        ...(isCurrentChatRun
+          ? {
+              ...snapshot,
+              activeRun: updated,
+              pendingToolDetailKeys,
+              toolDatabaseOwner,
+              toolReadError,
+              error: null,
+            }
           : {}),
       });
       if (['pending', 'running', 'paused'].includes(updated.status))
@@ -725,19 +1186,67 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
         throw new Error(`TaskRuntime run ${runId} 暂时不可用或目标不匹配`);
       const page = checkEventPage(rawPage, runId, after);
       const snapshot = await loadRunSnapshot(workspaceId, run, scope?.workspaceGeneration);
+      validateRunRecords(run, snapshot.todos, snapshot.invocations, recordDatabase(page));
       if (
         generation !== loadGeneration ||
         requestGeneration !== refreshRequestGeneration ||
         get().lastSeq !== after
       )
         return;
-      if (hasNewerRunProjection(get(), run, snapshot.plan)) return;
-      ingestTaskRuntimeSubagentEvents(run, snapshot.plan, page.events);
-      ingestTaskRuntimeToolExecutions(run, page.events);
+      if (hasNewerRunProjection(get(), run)) return;
+      if (!scope?.workspaceGeneration) throw new Error('工具运行刷新缺少原工作空间代际');
+      const toolDatabaseOwner = bindToolDatabaseOwner(
+        get().toolDatabaseOwner,
+        run,
+        page,
+        scope.workspaceGeneration
+      );
+      const toolObservation = await observeToolSummariesForPage(
+        scope,
+        run,
+        page,
+        snapshot.invocations,
+        snapshot.nextInvocationAfterId,
+        get().pendingToolDetailKeys
+      );
+      if (
+        generation !== loadGeneration ||
+        requestGeneration !== refreshRequestGeneration ||
+        get().lastSeq !== after
+      )
+        return;
+      ingestTaskRuntimeSubagentEvents(run, page.events);
+      ingestOrdinaryInvocations(
+        snapshot.invocations,
+        {
+          workspaceId: run.workspace_id,
+          workspaceGeneration: scope?.workspaceGeneration ?? '',
+        },
+        run
+      );
+      const pendingToolDetailKeys = applyToolSummaryBatch(
+        get().pendingToolDetailKeys,
+        toolObservation,
+        run
+      );
+      ingestTaskRuntimeToolExecutions(
+        run,
+        page.events,
+        toolObservation.childConversations,
+        toolObservation.persistedTools
+      );
       const current: TaskRuntimeView = {
         ...snapshot,
         activeRun: run,
+        pendingToolDetailKeys,
+        toolDatabaseOwner,
+        toolReadError: toolObservation.toolReadError,
         events: [...get().events, ...page.events].slice(-MAX_EVENTS),
+        goalActivityProjection: mergeGoalActivityProjection(
+          get().goalActivityProjection,
+          page.events,
+          run.run_id
+        ),
         lastSeq: page.next_after_sequence,
         hasMoreEvents: page.has_more,
         error: null,
@@ -750,7 +1259,15 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
               historySnapshot:
                 history?.activeRun?.run_id === runId &&
                 history.activeRun.workspace_id === workspaceId
-                  ? { ...history, ...snapshot, activeRun: run, error: null }
+                  ? {
+                      ...history,
+                      ...snapshot,
+                      activeRun: run,
+                      pendingToolDetailKeys,
+                      toolDatabaseOwner,
+                      toolReadError: toolObservation.toolReadError,
+                      error: null,
+                    }
                   : current,
               loadingRun: false,
             }
@@ -764,6 +1281,62 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
     } finally {
       if (requestGeneration === refreshRequestGeneration) refreshInFlight = false;
     }
+  },
+
+  loadMoreWorkTodos: async () => {
+    const before = taskRuntimePresentation(get());
+    const run = before.activeRun;
+    const scope = get().taskScope;
+    const cursor = before.nextTodoAfterId;
+    const generation = historyRequestGeneration;
+    const chatGeneration = loadGeneration;
+    if (!run || !scope || !cursor) return;
+    const page = await taskRuntimeApi.listWorkTodos(scope, run.run_id, cursor);
+    if (
+      generation !== historyRequestGeneration ||
+      chatGeneration !== loadGeneration ||
+      !sameProductDataScope(
+        get().taskScope ?? { workspaceId: '', workspaceGeneration: '' },
+        scope
+      ) ||
+      taskRuntimePresentation(get()) !== before
+    )
+      return;
+    if (page.next_after_id === cursor || page.items.length > 100 || !before.toolDatabaseOwner)
+      throw new Error('工作安排后续页不属于原运行或未前进');
+    validateRunRecords(run, page.items, [], before.toolDatabaseOwner);
+    const patch = { todos: page.items, nextTodoAfterId: page.next_after_id };
+    if (get().selectedRunId && get().historySnapshot)
+      set({ historySnapshot: { ...get().historySnapshot!, ...patch } });
+    else set(patch);
+  },
+  loadMoreAgentInvocations: async () => {
+    const before = taskRuntimePresentation(get());
+    const run = before.activeRun;
+    const scope = get().taskScope;
+    const cursor = before.nextInvocationAfterId;
+    const generation = historyRequestGeneration;
+    const chatGeneration = loadGeneration;
+    if (!run || !scope || !cursor) return;
+    const page = await taskRuntimeApi.listAgentInvocations(scope, run.run_id, undefined, cursor);
+    if (
+      generation !== historyRequestGeneration ||
+      chatGeneration !== loadGeneration ||
+      !sameProductDataScope(
+        get().taskScope ?? { workspaceId: '', workspaceGeneration: '' },
+        scope
+      ) ||
+      taskRuntimePresentation(get()) !== before
+    )
+      return;
+    if (page.next_after_id === cursor || page.items.length > 100 || !before.toolDatabaseOwner)
+      throw new Error('调用后续页不属于原运行或未前进');
+    validateRunRecords(run, [], page.items, before.toolDatabaseOwner);
+    ingestOrdinaryInvocations(page.items, scope, run);
+    const patch = { invocations: page.items, nextInvocationAfterId: page.next_after_id };
+    if (get().selectedRunId && get().historySnapshot)
+      set({ historySnapshot: { ...get().historySnapshot!, ...patch } });
+    else set(patch);
   },
 
   loadMoreEvents: async () => {
@@ -800,14 +1373,11 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
           ? !!current.taskScope && sameProductDataScope(current.taskScope, scope)
           : !current.taskScope) &&
         ((targetRunId !== undefined && current.activeRun?.run_id !== targetRunId) ||
-          (current.activeRun === previousView.activeRun &&
-            current.plan === previousView.plan &&
-            current.completionGate === previousView.completionGate &&
-            current.events === previousView.events))
+          (current.activeRun === previousView.activeRun && current.events === previousView.events))
       );
     };
     const token = scope?.workspaceId === workspaceId ? scope.workspaceGeneration : undefined;
-    set({ focusedAddress: viewAddress(workspaceId, conversationId) });
+    set({ focusedAddress: viewAddress(workspaceId, conversationId), toolReadError: null });
     try {
       const run = await taskRuntimeApi.latestRunForConversation(workspaceId, conversationId, token);
       targetRunId = run?.run_id;
@@ -815,23 +1385,35 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
       if (run) {
         if (run.workspace_id !== workspaceId || run.conversation_id !== conversationId)
           throw new Error('TaskRuntime 返回了不属于当前会话的运行');
-        const { snapshot, page, persistedTools } = await initialRunData(workspaceId, run, token);
-        if (!ownsInitialData() || hasNewerRunProjection(get(), run, snapshot.plan)) return;
-        ingestTaskRuntimeSubagentEvents(run, snapshot.plan, page.events);
-        useToolExecutionStore
-          .getState()
-          .hydrateConversation(
-            workspaceId,
-            run.conversation_id,
-            mergeTaskRuntimeToolExecutions(
-              persistedTools,
-              taskRuntimeToolExecutions(run, page.events)
-            )
-          );
+        if (!token) throw new Error('运行读取缺少原工作空间代际');
+        const {
+          snapshot,
+          page,
+          childConversations,
+          persistedTools,
+          pendingToolDetailKeys,
+          toolReadError,
+          toolDatabaseOwner,
+        } = await initialRunData(workspaceId, run, token, get().toolDatabaseOwner);
+        if (!ownsInitialData() || hasNewerRunProjection(get(), run)) return;
+        ingestTaskRuntimeSubagentEvents(run, page.events);
+        ingestOrdinaryInvocations(
+          snapshot.invocations,
+          {
+            workspaceId: run.workspace_id,
+            workspaceGeneration: scope?.workspaceGeneration ?? '',
+          },
+          run
+        );
+        ingestTaskRuntimeToolExecutions(run, page.events, childConversations, persistedTools);
         set({
           ...snapshot,
           activeRun: run,
+          pendingToolDetailKeys,
+          toolDatabaseOwner,
+          toolReadError,
           events: page.events,
+          goalActivityProjection: mergeGoalActivityProjection(undefined, page.events, run.run_id),
           lastSeq: page.next_after_sequence,
           hasMoreEvents: page.has_more,
           error: null,
@@ -841,14 +1423,20 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
       } else {
         set({
           activeRun: null,
-          plan: null,
+          toolDatabaseOwner: null,
+          toolReadError: null,
+
           todos: [],
+          nextTodoAfterId: null,
+          invocations: [],
+          nextInvocationAfterId: null,
           events: [],
+          goalActivityProjection: mergeGoalActivityProjection(undefined, [], null),
           artifacts: [],
           recoveryBlockers: [],
           continuation: null,
           backgroundCells: [],
-          completionGate: null,
+          pendingToolDetailKeys: [],
           lastSeq: '0',
           hasMoreEvents: false,
           error: null,
@@ -873,12 +1461,21 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
       get,
       set,
       runId,
-      (address) =>
-        taskRuntimeApi.cancelRun(
+      (address, view) => {
+        const scope = productDataScope(useWorkspaceStore.getState().current);
+        if (
+          get().activeRun?.run_id === address.run_id &&
+          view?.activeRun?.conversation_id === useConversationStore.getState().activeId &&
+          scope.workspaceId === address.workspace_id &&
+          scope.workspaceGeneration === address.workspace_generation
+        )
+          useChatPreviewStore.getState().close();
+        return taskRuntimeApi.cancelRun(
           address.workspace_id,
           address.run_id,
           address.workspace_generation
-        ),
+        );
+      },
       false,
       undefined,
       true
@@ -944,118 +1541,92 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
   openInterruptPrompt: (data) => set({ interruptPrompt: data }),
   dismissInterruptPrompt: () => set({ interruptPrompt: null }),
 
-  updateTasks: async (reason, operations, targetRunId) => {
-    await runAction(
+  resumeTaskRun: (target) => {
+    const prompt = get().interruptPrompt;
+    const ownsView = captureConversationView();
+    const previewEpoch = useChatPreviewStore.getState().activation;
+    return runAction(
+      get,
+      set,
+      target,
+      async (address, view) => {
+        const receipt = await taskRuntimeApi.resumeRun(
+          address.workspace_id,
+          address.run_id,
+          address.workspace_generation
+        );
+        validateResumeReceipt(receipt, address, view?.activeRun?.conversation_id);
+        const conversationId = view?.activeRun?.conversation_id;
+        const scope = productDataScope(useWorkspaceStore.getState().current);
+        if (
+          receipt.kind === 'continuation_resumed' &&
+          receipt.turn_id &&
+          conversationId &&
+          ownsView() &&
+          useChatPreviewStore.getState().activation === previewEpoch &&
+          !useWorkspaceStore.getState().isLoading &&
+          !useConversationStore.getState().isLoading &&
+          scope.workspaceId === address.workspace_id &&
+          scope.workspaceGeneration === address.workspace_generation &&
+          useConversationStore.getState().activeId === conversationId &&
+          get().activeRun?.run_id === address.run_id &&
+          get().taskScope?.workspaceId === address.workspace_id &&
+          get().taskScope?.workspaceGeneration === address.workspace_generation
+        )
+          useChatPreviewStore.getState().arm({
+            workspace_id: address.workspace_id,
+            workspace_generation: address.workspace_generation,
+            conversation_id: conversationId,
+            turn_id: receipt.turn_id,
+            message_id: receipt.turn_id,
+          });
+        if (
+          !('previous_run_id' in receipt) &&
+          prompt?.runId === address.run_id &&
+          get().interruptPrompt === prompt &&
+          get().taskScope?.workspaceGeneration === address.workspace_generation &&
+          get().taskScope?.workspaceId === address.workspace_id
+        )
+          set({ interruptPrompt: null });
+        return receipt;
+      },
+      false,
+      undefined,
+      false,
+      false,
+      (receipt) => !('previous_run_id' in receipt)
+    );
+  },
+  resolveRecoveryExecution: async (executionId, callId, reason, targetRunId) => {
+    const checkedReason = reason.trim();
+    if (!checkedReason) throw new Error('解除阻塞前必须填写人工检查说明');
+    const result = await runAction(
       get,
       set,
       targetRunId,
       async (address, view) => {
-        if (view?.plan?.revision === undefined) throw new Error('当前任务图尚未就绪，无法修改');
-        return taskRuntimeApi.updateTasks(
-          address.workspace_id,
-          address.run_id,
-          {
-            base_revision: view.plan.revision,
-            reason,
-            operations,
-          },
-          address.workspace_generation
+        const original = view?.recoveryBlockers.some(
+          (blocker) =>
+            blocker.run_id === address.run_id &&
+            (blocker.execution_id ?? null) === executionId &&
+            (blocker.call_id ?? null) === callId
         );
-      },
-      true,
-      (plan) => ({ plan, error: null })
-    );
-  },
-  insertTask: async (afterTaskId, task, targetRunId) => {
-    await get().updateTasks(
-      `新增任务：${task.title}`,
-      [{ op: 'insert', after_task_id: afterTaskId, task }],
-      targetRunId
-    );
-  },
-  skipTask: async (taskId, targetRunId) => {
-    await get().updateTasks(`跳过任务：${taskId}`, [{ op: 'skip', task_id: taskId }], targetRunId);
-  },
-  updateTask: async (taskId, patch, targetRunId) => {
-    await get().updateTasks(
-      `更新任务：${taskId}`,
-      [{ op: 'update', task_id: taskId, patch: completeTaskPatch(patch) }],
-      targetRunId
-    );
-  },
-  reorderTasks: async (newOrder, targetRunId) => {
-    await get().updateTasks('调整任务顺序', [{ op: 'reorder', task_ids: newOrder }], targetRunId);
-  },
-  resumeTaskRun: (target) => {
-    const prompt = get().interruptPrompt;
-    return runAction(get, set, target, async (address) => {
-      const receipt = await taskRuntimeApi.resumeRun(
-        address.workspace_id,
-        address.run_id,
-        address.workspace_generation
-      );
-      if (receipt.run_id !== address.run_id) throw new Error('恢复回执不属于原运行');
-      if (
-        prompt?.runId === address.run_id &&
-        get().interruptPrompt === prompt &&
-        get().taskScope?.workspaceGeneration === address.workspace_generation &&
-        get().taskScope?.workspaceId === address.workspace_id
-      )
-        set({ interruptPrompt: null });
-      return receipt;
-    });
-  },
-  retryBlockedTask: (taskId, targetRunId) => {
-    const prompt = get().interruptPrompt;
-    return runAction(get, set, targetRunId, async (address) => {
-      const receipt = await taskRuntimeApi.retryBlockedTask(
-        address.workspace_id,
-        address.run_id,
-        taskId,
-        address.workspace_generation
-      );
-      if (receipt.run_id !== address.run_id || receipt.task_id !== taskId)
-        throw new Error('重试回执不属于原任务');
-      if (
-        prompt?.runId === address.run_id &&
-        get().interruptPrompt === prompt &&
-        get().taskScope?.workspaceGeneration === address.workspace_generation &&
-        get().taskScope?.workspaceId === address.workspace_id
-      )
-        set({ interruptPrompt: null });
-      return receipt;
-    });
-  },
-  resolveRecoveryTask: async (taskId, decision, targetRunId) => {
-    await runAction(get, set, targetRunId, (address) =>
-      taskRuntimeApi.resolveRecoveryTask(
-        address.workspace_id,
-        address.run_id,
-        taskId,
-        decision,
-        address.workspace_generation
-      )
-    );
-  },
-  skipGoalRequirement: async (requirementId, reason, targetRunId) => {
-    await runAction(
-      get,
-      set,
-      targetRunId,
-      (address, view) => {
-        if (!view?.activeRun) throw new Error('目标运行尚未载入');
-        return taskRuntimeApi.skipGoalRequirement(
+        if (!original) throw new Error('原执行恢复阻塞已变化，请重新读取');
+        await taskRuntimeApi.resolveRecoveryExecution(
           address.workspace_id,
+          address.workspace_generation,
           address.run_id,
-          view.activeRun.goal_revision,
-          requirementId,
-          reason,
-          address.workspace_generation
+          executionId,
+          callId,
+          checkedReason
         );
+        return true;
       },
-      true,
-      (completionGate) => ({ completionGate, error: null })
+      false,
+      undefined,
+      true
     );
+    return result === true;
   },
 
   reset: () => {
@@ -1081,17 +1652,22 @@ export const useTaskRuntimeStore = create<TaskRuntimeState>((set, get) => ({
       loadingEvents: false,
       focusedAddress: null,
       activeRun: null,
-      plan: null,
+
       todos: [],
+      nextTodoAfterId: null,
+      invocations: [],
+      nextInvocationAfterId: null,
       events: [],
+      goalActivityProjection: mergeGoalActivityProjection(undefined, [], null),
       artifacts: [],
       recoveryBlockers: [],
       continuation: null,
       backgroundCells: [],
-      completionGate: null,
+      pendingToolDetailKeys: [],
+      toolDatabaseOwner: null,
+      toolReadError: null,
       lastSeq: '0',
       error: null,
-      generatingPlan: false,
       interruptPrompt: null,
     });
   },

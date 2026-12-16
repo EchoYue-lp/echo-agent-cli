@@ -126,7 +126,6 @@ pub enum ExtensionKind {
     Plugins,
     Mcp,
     Hooks,
-    Browser,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
@@ -162,7 +161,6 @@ pub enum ExtensionCommand {
     Plugins(PluginCommand),
     Mcp(McpCommand),
     Hooks(HookCommand),
-    Browser(BrowserCommand),
 }
 
 impl ExtensionCommand {
@@ -172,7 +170,6 @@ impl ExtensionCommand {
             Self::Plugins(_) => ExtensionKind::Plugins,
             Self::Mcp(_) => ExtensionKind::Mcp,
             Self::Hooks(_) => ExtensionKind::Hooks,
-            Self::Browser(_) => ExtensionKind::Browser,
         }
     }
 }
@@ -277,7 +274,7 @@ pub enum McpCommand {
     Upsert {
         name: String,
         #[ts(type = "McpServerConfig")]
-        server: McpServerConfig,
+        server: Box<McpServerConfig>,
     },
     Remove {
         name: String,
@@ -324,110 +321,6 @@ pub enum HookCommand {
     Test { event: String, matcher: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
-#[serde(tag = "action", rename_all = "snake_case")]
-#[ts(export)]
-pub enum BrowserCommand {
-    Status,
-    Managed,
-    Chrome,
-    Navigate {
-        url: String,
-    },
-    Snapshot {
-        filename: Option<String>,
-    },
-    ClickTarget {
-        target: String,
-        element: Option<String>,
-        button: Option<String>,
-        double_click: bool,
-        effect: String,
-    },
-    Fill {
-        target: String,
-        text: String,
-        element: Option<String>,
-        submit: bool,
-        slowly: bool,
-        effect: String,
-    },
-    Back,
-    Reload,
-    Screenshot,
-    Click {
-        x: f64,
-        y: f64,
-    },
-    TypeAt {
-        x: f64,
-        y: f64,
-        text: String,
-        submit: bool,
-        slowly: bool,
-        effect: String,
-    },
-    Scroll {
-        delta_x: f64,
-        delta_y: f64,
-    },
-    Tabs {
-        tab_action: String,
-        #[ts(type = "number | null")]
-        index: Option<u64>,
-        url: Option<String>,
-    },
-    Console {
-        level: Option<String>,
-        contains: Option<String>,
-    },
-    Network {
-        method: Option<String>,
-        status: Option<u16>,
-        contains: Option<String>,
-    },
-    DomInspect {
-        target: Option<String>,
-        text: Option<String>,
-        max_depth: Option<u16>,
-    },
-    PerformanceTrace {
-        trace_action: String,
-        path: Option<String>,
-    },
-    DeveloperMode {
-        enabled: bool,
-    },
-    Stop,
-}
-
-impl BrowserCommand {
-    fn action_name(&self) -> &'static str {
-        match self {
-            Self::Status => "status",
-            Self::Managed => "managed",
-            Self::Chrome => "chrome",
-            Self::Navigate { .. } => "navigate",
-            Self::Snapshot { .. } => "snapshot",
-            Self::ClickTarget { .. } => "click_target",
-            Self::Fill { .. } => "fill",
-            Self::Back => "back",
-            Self::Reload => "reload",
-            Self::Screenshot => "screenshot",
-            Self::Click { .. } => "click",
-            Self::TypeAt { .. } => "type_at",
-            Self::Scroll { .. } => "scroll",
-            Self::Tabs { .. } => "tabs",
-            Self::Console { .. } => "console",
-            Self::Network { .. } => "network",
-            Self::DomInspect { .. } => "dom_inspect",
-            Self::PerformanceTrace { .. } => "performance_trace",
-            Self::DeveloperMode { .. } => "developer_mode",
-            Self::Stop => "stop",
-        }
-    }
-}
-
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 #[error("{message}")]
 pub struct ExtensionCommandParseError {
@@ -472,7 +365,6 @@ pub fn parse_extension_command(
                 "LSP has been retired from EKO; language-server commands are unsupported",
             ));
         }
-        "/browser" => parse_browser_command(arguments).map(ExtensionCommand::Browser),
         _ => return Ok(None),
     }?;
     Ok(Some(ExtensionCommandRequest {
@@ -754,147 +646,6 @@ fn parse_hook_command(input: &str) -> Result<HookCommand, ExtensionCommandParseE
     }
 }
 
-fn parse_browser_command(input: &str) -> Result<BrowserCommand, ExtensionCommandParseError> {
-    let (action, rest) = split_head(input).unwrap_or(("status", ""));
-    let error = |usage: &str| ExtensionCommandParseError::new(Some(ExtensionKind::Browser), usage);
-    match action {
-        "" | "status" => Ok(BrowserCommand::Status),
-        "managed" => Ok(BrowserCommand::Managed),
-        "chrome" => Ok(BrowserCommand::Chrome),
-        "navigate" => Ok(BrowserCommand::Navigate {
-            url: required_argument(ExtensionKind::Browser, rest, "/browser navigate <url>")?
-                .to_string(),
-        }),
-        "snapshot" => Ok(BrowserCommand::Snapshot {
-            filename: (!rest.is_empty()).then(|| rest.to_string()),
-        }),
-        "click-target" => {
-            parse_browser_json_action("click_target", rest, "/browser click-target <json>")
-        }
-        "fill" => parse_browser_json_action("fill", rest, "/browser fill <json>"),
-        "back" => Ok(BrowserCommand::Back),
-        "reload" => Ok(BrowserCommand::Reload),
-        "screenshot" => Ok(BrowserCommand::Screenshot),
-        "click" => {
-            let (x, y) = parse_browser_pair(rest, "/browser click <x> <y>")?;
-            Ok(BrowserCommand::Click { x, y })
-        }
-        "scroll" => {
-            let (delta_x, delta_y) =
-                parse_browser_pair(rest, "/browser scroll <delta-x> <delta-y>")?;
-            Ok(BrowserCommand::Scroll { delta_x, delta_y })
-        }
-        "type-at" => parse_browser_json_action("type_at", rest, "/browser type-at <json>"),
-        "tabs" => parse_browser_tabs(rest),
-        "console" => parse_browser_json_action("console", rest, "/browser console <json>"),
-        "network" => parse_browser_json_action("network", rest, "/browser network <json>"),
-        "dom-inspect" => {
-            parse_browser_json_action("dom_inspect", rest, "/browser dom-inspect <json>")
-        }
-        "performance-trace" => parse_browser_json_action(
-            "performance_trace",
-            rest,
-            "/browser performance-trace <json>",
-        ),
-        "developer-mode" => {
-            parse_browser_json_action("developer_mode", rest, "/browser developer-mode <json>")
-        }
-        "stop" => Ok(BrowserCommand::Stop),
-        _ => Err(error(
-            "/browser [status|managed|chrome|navigate|snapshot|click-target|fill|back|reload|screenshot|click|type-at|scroll|tabs|console|network|dom-inspect|performance-trace|developer-mode|stop]",
-        )),
-    }
-}
-
-fn parse_browser_json_action(
-    action: &str,
-    input: &str,
-    usage: &str,
-) -> Result<BrowserCommand, ExtensionCommandParseError> {
-    let mut value = serde_json::from_str::<serde_json::Value>(required_argument(
-        ExtensionKind::Browser,
-        input,
-        usage,
-    )?)
-    .map_err(|error| {
-        ExtensionCommandParseError::new(
-            Some(ExtensionKind::Browser),
-            format!("{usage}: invalid JSON: {error}"),
-        )
-    })?;
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| ExtensionCommandParseError::new(Some(ExtensionKind::Browser), usage))?;
-    object.insert(
-        "action".to_string(),
-        serde_json::Value::String(action.to_string()),
-    );
-    serde_json::from_value(value).map_err(|error| {
-        ExtensionCommandParseError::new(Some(ExtensionKind::Browser), format!("{usage}: {error}"))
-    })
-}
-
-fn parse_browser_pair(input: &str, usage: &str) -> Result<(f64, f64), ExtensionCommandParseError> {
-    let mut values = input.split_whitespace();
-    let first = values
-        .next()
-        .ok_or_else(|| ExtensionCommandParseError::new(Some(ExtensionKind::Browser), usage))?;
-    let second = values
-        .next()
-        .ok_or_else(|| ExtensionCommandParseError::new(Some(ExtensionKind::Browser), usage))?;
-    if values.next().is_some() {
-        return Err(ExtensionCommandParseError::new(
-            Some(ExtensionKind::Browser),
-            usage,
-        ));
-    }
-    let first = first.parse::<f64>().map_err(|error| {
-        ExtensionCommandParseError::new(
-            Some(ExtensionKind::Browser),
-            format!("{usage}: invalid first coordinate: {error}"),
-        )
-    })?;
-    let second = second.parse::<f64>().map_err(|error| {
-        ExtensionCommandParseError::new(
-            Some(ExtensionKind::Browser),
-            format!("{usage}: invalid second coordinate: {error}"),
-        )
-    })?;
-    Ok((first, second))
-}
-
-fn parse_browser_tabs(input: &str) -> Result<BrowserCommand, ExtensionCommandParseError> {
-    let (action, value) = split_head(input).unwrap_or(("list", ""));
-    let usage = "/browser tabs <list|select|new|close> [index|url]";
-    let error = || ExtensionCommandParseError::new(Some(ExtensionKind::Browser), usage);
-    match action {
-        "list" => {
-            if !value.is_empty() {
-                return Err(error());
-            }
-            Ok(BrowserCommand::Tabs {
-                tab_action: action.to_string(),
-                index: None,
-                url: None,
-            })
-        }
-        "select" | "close" => {
-            let index = value.parse::<u64>().map_err(|_| error())?;
-            Ok(BrowserCommand::Tabs {
-                tab_action: action.to_string(),
-                index: Some(index),
-                url: None,
-            })
-        }
-        "new" => Ok(BrowserCommand::Tabs {
-            tab_action: action.to_string(),
-            index: None,
-            url: (!value.is_empty()).then(|| value.to_string()),
-        }),
-        _ => Err(error()),
-    }
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -939,10 +690,6 @@ pub enum ExtensionCommandReceipt {
         meta: ExtensionReceiptMeta,
         receipt: Option<HookCommandReceipt>,
     },
-    Browser {
-        meta: ExtensionReceiptMeta,
-        receipt: Option<ExtensionMessageReceipt>,
-    },
 }
 
 impl ExtensionCommandReceipt {
@@ -955,8 +702,7 @@ impl ExtensionCommandReceipt {
             Self::Skills { meta, .. }
             | Self::Plugins { meta, .. }
             | Self::Mcp { meta, .. }
-            | Self::Hooks { meta, .. }
-            | Self::Browser { meta, .. } => meta,
+            | Self::Hooks { meta, .. } => meta,
         }
     }
 
@@ -1017,10 +763,6 @@ impl ExtensionCommandReceipt {
                 meta,
                 receipt: None,
             },
-            ExtensionKind::Browser => Self::Browser {
-                meta,
-                receipt: None,
-            },
         }
     }
 
@@ -1045,9 +787,6 @@ impl ExtensionCommandReceipt {
             Self::Plugins { receipt, .. } => render_plugin_command(receipt.as_ref(), &mut lines),
             Self::Mcp { receipt, .. } => render_mcp_command(receipt.as_ref(), &mut lines),
             Self::Hooks { receipt, .. } => render_hook_command(receipt.as_ref(), &mut lines),
-            Self::Browser { receipt, .. } => {
-                render_message_command("Browser", receipt.as_ref(), &mut lines);
-            }
         }
         lines.join("\n")
     }
@@ -1436,19 +1175,6 @@ fn render_hook_command(receipt: Option<&HookCommandReceipt>, lines: &mut Vec<Str
     }
 }
 
-fn render_message_command(
-    label: &str,
-    receipt: Option<&ExtensionMessageReceipt>,
-    lines: &mut Vec<String>,
-) {
-    if let Some(receipt) = receipt {
-        lines.push(format!(
-            "{label} action={}: {}",
-            receipt.action, receipt.message
-        ));
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[serde(tag = "action", rename_all = "snake_case")]
 #[ts(export)]
@@ -1788,14 +1514,6 @@ pub enum HookCommandReceipt {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
-#[serde(deny_unknown_fields)]
-#[ts(export)]
-pub struct ExtensionMessageReceipt {
-    pub action: String,
-    pub message: String,
-}
-
 #[derive(Clone)]
 pub struct ExtensionCommandDispatcher {
     state: Arc<AppState>,
@@ -1949,17 +1667,6 @@ async fn dispatch_owned(
         }
         ExtensionCommand::Hooks(command) => {
             dispatch_hook(&state, Some(&runtime), identity, scope, command).await
-        }
-        ExtensionCommand::Browser(command) => {
-            dispatch_browser(
-                &state,
-                Some(&runtime),
-                identity,
-                scope,
-                conversation_id,
-                command,
-            )
-            .await
         }
     }
 }
@@ -2358,7 +2065,7 @@ async fn dispatch_mcp(
             }),
         McpCommand::Upsert { name, server } => state
             .extension_control
-            .upsert_mcp_server(state, name.clone(), server)
+            .upsert_mcp_server(state, name.clone(), *server)
             .await
             .map_err(anyhow::Error::new)
             .map(|generation| McpCommandReceipt::Configured {
@@ -2496,260 +2203,6 @@ async fn dispatch_hook(
             scope,
             error.to_string(),
         ),
-    }
-}
-
-async fn dispatch_browser(
-    state: &Arc<AppState>,
-    runtime: Option<&ScopedChatRuntime>,
-    identity: ExtensionCommandIdentity,
-    scope: ExtensionRequestScope,
-    conversation_id: &str,
-    command: BrowserCommand,
-) -> ExtensionCommandReceipt {
-    let action = command.action_name();
-    let result = match command {
-        BrowserCommand::Status => state
-            .extension_control
-            .browser_status_scoped(state, runtime)
-            .await
-            .map(|status| {
-                format!(
-                    "Browser extension: {}; token: {}",
-                    if status.connected {
-                        "connected"
-                    } else {
-                        "disconnected"
-                    },
-                    if status.token_configured {
-                        "configured"
-                    } else {
-                        "missing"
-                    },
-                )
-            }),
-        BrowserCommand::Stop => state
-            .extension_control
-            .browser_stop_scoped(state, runtime)
-            .await
-            .map(|()| "Browser stop completed.".to_string()),
-        command => {
-            let Some((browser_action, parameters)) = browser_command_action(command) else {
-                return ExtensionCommandReceipt::failed_scoped(
-                    ExtensionKind::Browser,
-                    identity,
-                    scope,
-                    "Browser command has no specialist action",
-                );
-            };
-            state
-                .extension_control
-                .execute_browser_action_scoped(
-                    state,
-                    runtime,
-                    conversation_id,
-                    browser_action,
-                    parameters,
-                )
-                .await
-                .map(|()| format!("Browser {action} completed."))
-        }
-    };
-    match result {
-        Ok(message) => ExtensionCommandReceipt::Browser {
-            meta: success_meta(identity, scope, ExtensionCommandStatus::Settled),
-            receipt: Some(ExtensionMessageReceipt {
-                action: action.to_string(),
-                message: bounded_text(message),
-            }),
-        },
-        Err(error) => ExtensionCommandReceipt::failed_scoped(
-            ExtensionKind::Browser,
-            identity,
-            scope,
-            error.to_string(),
-        ),
-    }
-}
-
-fn browser_command_action(
-    command: BrowserCommand,
-) -> Option<(
-    crate::browser::BrowserAction,
-    echo_agent::prelude::ToolParameters,
-)> {
-    match command {
-        BrowserCommand::Managed => Some((
-            crate::browser::BrowserAction::Backend,
-            HashMap::from([(
-                "backend".to_string(),
-                serde_json::Value::String("managed".to_string()),
-            )]),
-        )),
-        BrowserCommand::Chrome => Some((
-            crate::browser::BrowserAction::Backend,
-            HashMap::from([(
-                "backend".to_string(),
-                serde_json::Value::String("chrome".to_string()),
-            )]),
-        )),
-        BrowserCommand::Navigate { url } => Some((
-            crate::browser::BrowserAction::Navigate,
-            HashMap::from([("url".to_string(), serde_json::Value::String(url))]),
-        )),
-        BrowserCommand::Snapshot { filename } => {
-            let mut parameters = HashMap::new();
-            insert_optional_string(&mut parameters, "filename", filename);
-            Some((crate::browser::BrowserAction::Snapshot, parameters))
-        }
-        BrowserCommand::ClickTarget {
-            target,
-            element,
-            button,
-            double_click,
-            effect,
-        } => {
-            let mut parameters = HashMap::from([
-                ("target".to_string(), serde_json::Value::String(target)),
-                (
-                    "doubleClick".to_string(),
-                    serde_json::Value::Bool(double_click),
-                ),
-                ("effect".to_string(), serde_json::Value::String(effect)),
-            ]);
-            insert_optional_string(&mut parameters, "element", element);
-            insert_optional_string(&mut parameters, "button", button);
-            Some((crate::browser::BrowserAction::Click, parameters))
-        }
-        BrowserCommand::Fill {
-            target,
-            text,
-            element,
-            submit,
-            slowly,
-            effect,
-        } => {
-            let mut parameters = HashMap::from([
-                ("target".to_string(), serde_json::Value::String(target)),
-                ("text".to_string(), serde_json::Value::String(text)),
-                ("submit".to_string(), serde_json::Value::Bool(submit)),
-                ("slowly".to_string(), serde_json::Value::Bool(slowly)),
-                ("effect".to_string(), serde_json::Value::String(effect)),
-            ]);
-            insert_optional_string(&mut parameters, "element", element);
-            Some((crate::browser::BrowserAction::Fill, parameters))
-        }
-        BrowserCommand::Back => Some((crate::browser::BrowserAction::Back, HashMap::new())),
-        BrowserCommand::Reload => Some((crate::browser::BrowserAction::Reload, HashMap::new())),
-        BrowserCommand::Screenshot => {
-            Some((crate::browser::BrowserAction::Screenshot, HashMap::new()))
-        }
-        BrowserCommand::Click { x, y } => Some((
-            crate::browser::BrowserAction::ClickAt,
-            HashMap::from([
-                ("x".to_string(), serde_json::json!(x)),
-                ("y".to_string(), serde_json::json!(y)),
-                (
-                    "effect".to_string(),
-                    serde_json::Value::String("none".to_string()),
-                ),
-            ]),
-        )),
-        BrowserCommand::TypeAt {
-            x,
-            y,
-            text,
-            submit,
-            slowly,
-            effect,
-        } => Some((
-            crate::browser::BrowserAction::TypeAt,
-            HashMap::from([
-                ("x".to_string(), serde_json::json!(x)),
-                ("y".to_string(), serde_json::json!(y)),
-                ("text".to_string(), serde_json::Value::String(text)),
-                ("submit".to_string(), serde_json::Value::Bool(submit)),
-                ("slowly".to_string(), serde_json::Value::Bool(slowly)),
-                ("effect".to_string(), serde_json::Value::String(effect)),
-            ]),
-        )),
-        BrowserCommand::Scroll { delta_x, delta_y } => Some((
-            crate::browser::BrowserAction::Scroll,
-            HashMap::from([
-                ("deltaX".to_string(), serde_json::json!(delta_x)),
-                ("deltaY".to_string(), serde_json::json!(delta_y)),
-            ]),
-        )),
-        BrowserCommand::Tabs {
-            tab_action,
-            index,
-            url,
-        } => {
-            let mut parameters =
-                HashMap::from([("action".to_string(), serde_json::Value::String(tab_action))]);
-            if let Some(index) = index {
-                parameters.insert("index".to_string(), serde_json::Value::Number(index.into()));
-            }
-            if let Some(url) = url {
-                parameters.insert("url".to_string(), serde_json::Value::String(url));
-            }
-            Some((crate::browser::BrowserAction::Tabs, parameters))
-        }
-        BrowserCommand::Console { level, contains } => {
-            let mut parameters = HashMap::new();
-            insert_optional_string(&mut parameters, "level", level);
-            insert_optional_string(&mut parameters, "contains", contains);
-            Some((crate::browser::BrowserAction::Console, parameters))
-        }
-        BrowserCommand::Network {
-            method,
-            status,
-            contains,
-        } => {
-            let mut parameters = HashMap::new();
-            insert_optional_string(&mut parameters, "method", method);
-            insert_optional_string(&mut parameters, "contains", contains);
-            if let Some(status) = status {
-                parameters.insert("status".to_string(), serde_json::json!(status));
-            }
-            Some((crate::browser::BrowserAction::Network, parameters))
-        }
-        BrowserCommand::DomInspect {
-            target,
-            text,
-            max_depth,
-        } => {
-            let mut parameters = HashMap::new();
-            insert_optional_string(&mut parameters, "target", target);
-            insert_optional_string(&mut parameters, "text", text);
-            if let Some(max_depth) = max_depth {
-                parameters.insert("maxDepth".to_string(), serde_json::json!(max_depth));
-            }
-            Some((crate::browser::BrowserAction::DomInspect, parameters))
-        }
-        BrowserCommand::PerformanceTrace { trace_action, path } => {
-            let mut parameters = HashMap::from([(
-                "action".to_string(),
-                serde_json::Value::String(trace_action),
-            )]);
-            insert_optional_string(&mut parameters, "path", path);
-            Some((crate::browser::BrowserAction::PerformanceTrace, parameters))
-        }
-        BrowserCommand::DeveloperMode { enabled } => Some((
-            crate::browser::BrowserAction::DeveloperMode,
-            HashMap::from([("enabled".to_string(), serde_json::Value::Bool(enabled))]),
-        )),
-        BrowserCommand::Status | BrowserCommand::Stop => None,
-    }
-}
-
-fn insert_optional_string(
-    parameters: &mut echo_agent::prelude::ToolParameters,
-    key: &str,
-    value: Option<String>,
-) {
-    if let Some(value) = value {
-        parameters.insert(key.to_string(), serde_json::Value::String(value));
     }
 }
 
@@ -3047,6 +2500,26 @@ mod tests {
     }
 
     #[test]
+    fn startup_warnings_builtin_browser_is_not_an_extension_or_developer_command()
+    -> anyhow::Result<()> {
+        assert!(
+            parse_extension_command("/browser status", ExtensionCommandIdentity::random())?
+                .is_none()
+        );
+        let request = serde_json::json!({
+            "request_id": "old", "operation_id": "old", "extension": "browser",
+            "command": {"action": "status"},
+        });
+        assert!(serde_json::from_value::<ExtensionCommandRequest>(request).is_err());
+        assert!(
+            !crate::developer_commands::DeveloperCommandRegistry::commands()
+                .iter()
+                .any(|command| command.name == "browser")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn skill_receipt_status_preserves_settled_and_degraded() {
         let settled = SkillCommandReceipt::Enabled {
             settlement: skill_sync_receipt(SkillSettlementStatus::Settled),
@@ -3072,10 +2545,6 @@ mod tests {
             ("/plugins reload", ExtensionKind::Plugins),
             ("/mcp connect github", ExtensionKind::Mcp),
             ("/hooks reload", ExtensionKind::Hooks),
-            (
-                "/browser navigate https://example.com",
-                ExtensionKind::Browser,
-            ),
         ];
         for (input, expected) in cases {
             let parsed = parse_extension_command(input, identity())
@@ -3120,44 +2589,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_complete_browser_control_surface() -> Result<(), String> {
-        let commands = [
-            "/browser status",
-            "/browser managed",
-            "/browser chrome",
-            "/browser navigate https://example.com",
-            "/browser back",
-            "/browser reload",
-            "/browser screenshot",
-            "/browser click 12.5 24",
-            "/browser scroll 0 -320",
-            "/browser tabs list",
-            "/browser tabs select 2",
-            "/browser tabs new https://example.com/new",
-            "/browser tabs close 2",
-            "/browser stop",
-        ];
-        for input in commands {
-            let parsed = parse_extension_command(input, identity())
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| format!("{input} was not recognized"))?;
-            assert!(matches!(parsed.command, ExtensionCommand::Browser(_)));
-        }
-        let tabs = parse_extension_command("/browser tabs select 7", identity())
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "browser tabs command was not recognized".to_string())?;
-        assert!(matches!(
-            tabs.command,
-            ExtensionCommand::Browser(BrowserCommand::Tabs {
-                tab_action,
-                index: Some(7),
-                url: None,
-            }) if tab_action == "select"
-        ));
-        Ok(())
-    }
-
-    #[test]
     fn invalid_supported_command_is_not_forwarded_as_model_input() {
         let error = parse_extension_command("/mcp connect", identity())
             .err()
@@ -3169,7 +2600,7 @@ mod tests {
     #[test]
     fn failed_receipt_roundtrip_is_typed_and_bounded() -> Result<(), String> {
         let receipt = ExtensionCommandReceipt::failed(
-            ExtensionKind::Browser,
+            ExtensionKind::Hooks,
             identity(),
             "workspace-a",
             "failure".repeat(MAX_EXTENSION_TEXT_CHARS),

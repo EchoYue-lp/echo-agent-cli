@@ -1,11 +1,12 @@
-import { memo, useState } from 'react';
-import { Brain, ChevronDown, ChevronRight } from 'lucide-react';
+import { memo, useId, useState } from 'react';
+import { reasoningPreview } from '../../lib/activityPresentation';
 import MarkdownContent from '../common/MarkdownContent';
+import { ActivityRow } from './ActivityRow';
 
 interface ThinkingSegmentProps {
   /** 1-based index among thinking segments in this message */
   index: number;
-  /** Total thinking segments in this message (for "思考 1/3" labeling) */
+  /** Total thinking segments in this message (shown as 1/3 when > 1) */
   total: number;
   content: string;
   kind?: 'reasoning' | 'historical_execution';
@@ -14,9 +15,10 @@ interface ThinkingSegmentProps {
 }
 
 /**
- * One "thinking" segment in the inline one-stream layout.
- * Expanded while the task is live. Completed history is collapsed, while each
- * segment remains individually expandable inside the execution-process group.
+ * One "thinking" activity row.
+ *
+ * 行内只显示公开原文的首个文本片段（96 字符以内），完整 Markdown 默认收起。
+ * 运行中同样收起，但预览随同一块流式更新，不会为每个 token 新建一行。
  */
 export const ThinkingSegment = memo(function ThinkingSegment({
   index,
@@ -25,40 +27,33 @@ export const ThinkingSegment = memo(function ThinkingSegment({
   kind,
   isStreaming,
 }: ThinkingSegmentProps) {
-  const [expanded, setExpanded] = useState(Boolean(isStreaming));
-
-  const title = kind === 'reasoning' ? '思考' : '历史执行说明';
-  const label = total > 1 ? `${title} ${index}/${total}` : title;
+  const [expanded, setExpanded] = useState(false);
+  const detailId = useId();
+  const preview = reasoningPreview(content);
+  const label = kind === 'historical_execution' ? '历史执行' : '思考';
+  const summary = preview || (isStreaming ? '思考中' : '内容未公开');
 
   return (
-    <div className="my-1 border-l border-[var(--border-primary)] pl-3">
-      <button
-        type="button"
-        onClick={() => setExpanded((e) => !e)}
-        className="flex w-full items-center gap-1.5 py-0.5 text-left"
-        aria-expanded={expanded}
-        aria-label={expanded ? `折叠${label}` : `展开${label}`}
-      >
-        {expanded ? (
-          <ChevronDown size={11} className="text-[var(--text-tertiary)]" />
-        ) : (
-          <ChevronRight size={11} className="text-[var(--text-tertiary)]" />
-        )}
-        <Brain
-          size={11}
-          className={
-            isStreaming
-              ? 'animate-pulse text-[var(--text-tertiary)]'
-              : 'text-[var(--text-tertiary)]'
-          }
-        />
-        <span className="text-[12px] text-[var(--text-tertiary)]">{label}</span>
-      </button>
-      {expanded && (
-        <div className="mt-1 leading-relaxed text-[var(--text-secondary)]">
-          <MarkdownContent content={content} className="text-sm" />
-        </div>
-      )}
-    </div>
+    <ActivityRow
+      kind="reasoning"
+      label={label}
+      summary={summary}
+      status={isStreaming ? { text: '进行中', tone: 'running' } : undefined}
+      trailing={
+        total > 1 ? (
+          <span className="shrink-0 tabular-nums text-[11px] text-[var(--text-tertiary)]">
+            {index}/{total}
+          </span>
+        ) : null
+      }
+      expanded={expanded}
+      onToggle={() => setExpanded((value) => !value)}
+      detailId={detailId}
+      toggleLabel={`${expanded ? '折叠' : '展开'}${label}${total > 1 ? ` ${index}/${total}` : ''}`}
+    >
+      <div className="min-w-0 leading-relaxed text-[var(--text-secondary)]">
+        <MarkdownContent content={content} className="text-sm" />
+      </div>
+    </ActivityRow>
   );
 });

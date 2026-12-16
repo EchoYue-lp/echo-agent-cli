@@ -179,15 +179,27 @@ mod model_mutation_tests {
             crate::config::save_config_file(&path, &config)?;
             path
         };
+        let global_root = temp.path().join("global-state");
+        let conversations = crate::infra::create_conversation_store_in(&global_root)
+            .map_err(|error| error.to_string())?;
+        let runtime_state = crate::infra::create_runtime_state_store_in(&global_root)
+            .map_err(|error| error.to_string())?;
+        let product_data_io = crate::product_data_io::ProductDataIoService::new();
         let created = crate::infra::create_agent_with_diagnostics(
             &crate::infra::AgentCreateParams {
                 model: Some(active_model_id.to_string()),
                 system_prompt: Some("model mutation test".to_string()),
+                working_dir: Some(temp.path().to_path_buf()),
+                workspace_data_root: Some(global_root),
+                conversation_store: Some(conversations.clone()),
+                state_store: Some(runtime_state.clone()),
+                product_data_io: Some(product_data_io.clone()),
                 ..Default::default()
             },
             &config,
         )
         .await?;
+        let command_cells = created.command_cell_runtime.clone();
         let active_runtime = created
             .runtime_model
             .ok_or_else(|| "model mutation fixture did not resolve its active model".to_string())?;
@@ -195,9 +207,33 @@ mod model_mutation_tests {
         let primary = AgentHandle::new(created.agent);
         let session_config =
             crate::model_config::session_config_for_runtime(&config, &active_runtime)?;
+        let mcp_runtime = Arc::new(crate::mcp_config_runtime::McpConfigRuntime::new(
+            temp.path().join("mcp.json"),
+            Default::default(),
+        ));
         let pool = Arc::new(
-            crate::agent_pool::AgentPool::for_model_mutation_test(&primary, session_config).await,
+            crate::agent_pool::AgentPool::for_model_mutation_test(&primary, session_config)
+                .await
+                .with_workspace_fork_services_for_test(
+                    command_cells.clone(),
+                    product_data_io.clone(),
+                )
+                .map_err(|error| error.to_string())?,
         );
+        let plugin_runtime = crate::plugin_runtime::PluginRuntimeService::new_for_test(
+            primary.clone(),
+            temp.path().to_path_buf(),
+            temp.path().join("plugins.json"),
+            temp.path().join("plugin-data"),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        pool.update_mcp_config_snapshot(mcp_runtime.snapshot().await)
+            .await;
+        plugin_runtime
+            .bind_agent_pool(Arc::downgrade(&pool))
+            .await
+            .map_err(|error| error.to_string())?;
         pool.set_primary_model_consumers_for_test(primary_consumers.clone())
             .await;
         let existing_lease = pool
@@ -206,23 +242,30 @@ mod model_mutation_tests {
             .map_err(|error| error.to_string())?;
         let existing = existing_lease.agent();
         drop(existing_lease);
-        let mcp_runtime = Arc::new(crate::mcp_config_runtime::McpConfigRuntime::new(
-            temp.path().join("mcp.json"),
-            Default::default(),
-        ));
         let mut state = AppState::from_shared(
             primary,
             Some(primary_consumers),
             Arc::new(crate::hitl::HitlDispatcher::new()),
-            None,
-            None,
+            Some(conversations),
+            Some(runtime_state),
             config,
             mcp_runtime,
-            crate::product_data_io::ProductDataIoService::new(),
+            product_data_io,
         )
         .map_err(|error| error.to_string())?
+        .with_command_cell_runtime(command_cells)
+        .map_err(|error| error.to_string())?
+        .with_plugin_runtime(Some(plugin_runtime))
         .with_active_model_id(active_runtime.id)
         .with_config_path(config_path.clone());
+        state.skills_hub = Arc::new(tokio::sync::RwLock::new(
+            crate::skills_hub::SkillsHub::with_root(temp.path().join("skills")),
+        ));
+        state.extension_control = Arc::new(
+            crate::extension_control::ExtensionControlService::with_enabled_config_path(
+                temp.path().join("enabled-skills.json"),
+            ),
+        );
         state.set_pool(pool.clone());
         Ok(ModelMutationFixture {
             _temp: temp,
@@ -439,6 +482,66 @@ mod model_mutation_tests {
     }
 
     #[tokio::test]
+    async fn model_switch_retries_after_foreground_turn_settles() -> Result<(), String> {
+        let fixture = fixture(valid_config()?, false).await?;
+        let turn = fixture
+            .state
+            .session
+            .foreground_turns
+            .begin(
+                crate::foreground_turn::ForegroundTurnSurface::Gui,
+                "chat",
+                "turn",
+            )
+            .map_err(|error| error.to_string())?;
+        let rejected = fixture.state.set_default_model_owned(MODEL_B).await;
+        assert!(matches!(rejected, Err(ModelMutationError::Publication(_))));
+        turn.settle(crate::chat_driver::TurnOutcome::Completed);
+        assert_full_generation(&fixture, MODEL_A, "runtime-a", ENDPOINT_A, WINDOW_A).await?;
+        fixture
+            .state
+            .set_default_model_owned(MODEL_B)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_full_generation(&fixture, MODEL_B, "runtime-b", ENDPOINT_B, WINDOW_B).await
+    }
+
+    #[cfg(feature = "channels")]
+    #[tokio::test]
+    async fn rejected_channel_update_does_not_block_next_model_switch() -> Result<(), String> {
+        let fixture = fixture(valid_config()?, false).await?;
+        let rejected = fixture
+            .state
+            .update_channels_config_owned("stale".into(), |_| Ok(()))
+            .await;
+        assert!(matches!(rejected, Err(ModelMutationError::Validation(_))));
+        assert_full_generation(&fixture, MODEL_A, "runtime-a", ENDPOINT_A, WINDOW_A).await?;
+        fixture
+            .state
+            .set_default_model_owned(MODEL_B)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_full_generation(&fixture, MODEL_B, "runtime-b", ENDPOINT_B, WINDOW_B).await
+    }
+
+    #[tokio::test]
+    async fn invalid_selector_does_not_break_a_clean_shutdown() -> Result<(), String> {
+        let fixture = fixture(valid_config()?, false).await?;
+        let result = fixture.state.set_default_model_owned("absent").await;
+        assert!(matches!(result, Err(ModelMutationError::Validation(_))));
+        fixture
+            .state
+            .shutdown_model_mutations()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(matches!(
+            fixture.state.set_default_model_owned(MODEL_B).await,
+            Err(ModelMutationError::ShuttingDown)
+        ));
+        assert_full_generation(&fixture, MODEL_A, "runtime-a", ENDPOINT_A, WINDOW_A).await
+    }
+
+    #[tokio::test]
     async fn production_pool_does_not_reenter_primary_model_lock() -> Result<(), String> {
         let fixture = fixture(valid_config()?, false).await?;
         let receipt = tokio::time::timeout(
@@ -543,7 +646,9 @@ mod model_mutation_tests {
                 .map_err(|error| error.to_string())?;
             assert_eq!(agent_projection(&lease.agent()).await?, expected);
         }
-        assert_full_generation(&fixture, MODEL_B, "runtime-b", ENDPOINT_B, WINDOW_B).await
+        assert_full_generation(&fixture, MODEL_B, "runtime-b", ENDPOINT_B, WINDOW_B).await?;
+        fixture.state.shutdown_command_cells().await?;
+        fixture.state.session.product_data_io.join_shutdown().await
     }
 
     #[tokio::test]
@@ -658,13 +763,11 @@ mod model_mutation_tests {
     -> Result<(), String> {
         let fixture = fixture(valid_config()?, false).await?;
         let primary = fixture.state.connection.primary_agent();
-        primary
-            .write(|agent| {
-                if !agent.tool_names().iter().any(|name| name == "task_create") {
-                    agent.add_tool(Box::new(echo_agent::testing::MockTool::new("task_create")));
-                }
-            })
-            .await;
+        assert!(
+            primary
+                .read(|agent| agent.tool_names().iter().any(|name| name == "tool_search"))
+                .await
+        );
         let before = fixture
             .state
             .tool_control
@@ -672,10 +775,10 @@ mod model_mutation_tests {
             .map_err(|error| error.to_string())?;
         let rejected = fixture
             .state
-            .set_tool_enabled(&primary, "task_create", false)
+            .set_tool_enabled(&primary, "tool_search", false)
             .await;
         assert!(
-            matches!(rejected, Err(crate::tool_control::ToolControlError::Required { name, .. }) if name == "task_create")
+            matches!(rejected, Err(crate::tool_control::ToolControlError::Required { name, .. }) if name == "tool_search")
         );
         let after = fixture
             .state
@@ -821,6 +924,13 @@ mod model_mutation_tests {
                         if name == "missing-tool"
                 ))
         );
+        fixture.state.shutdown_command_cells().await?;
+        fixture
+            .state
+            .session
+            .product_data_io
+            .join_shutdown()
+            .await?;
         Ok(())
     }
 
@@ -1481,7 +1591,7 @@ mod model_mutation_tests {
 mod side_conversation_lifecycle_tests {
     use super::*;
     use echo_agent::agent::ReactAgentBuilder;
-    use echo_agent::memory::{ConversationStore, FileConversationStore, NewConversation};
+    use echo_agent::memory::{ConversationStore, NewConversation};
     use echo_agent::testing::MockLlmClient;
 
     const WORKSPACE_ID: &str = "global";
@@ -1495,14 +1605,11 @@ mod side_conversation_lifecycle_tests {
 
     async fn fixture() -> Result<Fixture, String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store: Arc<dyn ConversationStore> = Arc::new(
-            FileConversationStore::new(temp.path().join("conversations"))
-                .map_err(|error| error.to_string())?,
-        );
-        let runtime_state: Arc<dyn echo_agent::state::RuntimeStateStore> = Arc::new(
-            echo_agent::state::FileRuntimeStateStore::new(temp.path().join("runtime-state"))
-                .map_err(|error| error.to_string())?,
-        );
+        let global_root = temp.path().join("global");
+        let store = crate::infra::create_conversation_store_in(&global_root)
+            .map_err(|error| error.to_string())?;
+        let runtime_state = crate::infra::create_runtime_state_store_in(&global_root)
+            .map_err(|error| error.to_string())?;
         let primary = ReactAgentBuilder::new()
             .llm_client(Arc::new(
                 MockLlmClient::new().with_responses(["side answer"]),
@@ -1544,12 +1651,6 @@ mod side_conversation_lifecycle_tests {
             binding.deletions = Arc::clone(&deletions);
         }
         state.workspace.global_conversation.deletions = Arc::clone(&deletions);
-        state.storage.conversation_archive = Arc::new(
-            crate::conversation_archive::ConversationArchiveStore::open(
-                temp.path().join("conversation-archive.json"),
-            )
-            .map_err(|error| error.to_string())?,
-        );
         state.storage.tool_executions = Arc::new(
             crate::tool_execution::ToolExecutionRepository::open(temp.path().join("tools"))
                 .map_err(|error| error.to_string())?,
@@ -1634,7 +1735,8 @@ mod side_conversation_lifecycle_tests {
                 "pending-side-delivery",
                 0,
                 "internal turn",
-            )?;
+            )
+            .await?;
         let result = fixture
             .state
             .create_side_conversation_owned(side_request("main", "unsettled-parent"))
@@ -1690,7 +1792,8 @@ mod side_conversation_lifecycle_tests {
                 "racing-internal",
                 0,
                 "internal turn",
-            )?;
+            )
+            .await?;
         fixture
             .store
             .apply_transcript_projection(
@@ -1724,7 +1827,8 @@ mod side_conversation_lifecycle_tests {
             .state
             .storage
             .conversation_archive
-            .settle_internal_turn(WORKSPACE_ID, "main", "racing-internal", hidden)?;
+            .settle_internal_turn(WORKSPACE_ID, "main", "racing-internal", hidden)
+            .await?;
         release_tx
             .send(())
             .map_err(|_| "snapshot barrier closed".to_string())?;
@@ -1985,12 +2089,183 @@ mod side_conversation_lifecycle_tests {
 }
 
 #[cfg(test)]
-mod workspace_transition_tests {
+pub(crate) mod workspace_transition_tests {
     use super::*;
     use echo_agent::agent::ReactAgentBuilder;
     use echo_agent::llm::{ChatChunk, ChatRequest, ChatResponse, LlmClient};
     use echo_agent::memory::{ConversationStore, FileConversationStore};
     use echo_agent::testing::MockLlmClient;
+
+    async fn bind_seed_fixture(
+        mut state: AppState,
+        pool: crate::agent_pool::AgentPool,
+        root: &std::path::Path,
+    ) -> Result<(AppState, Arc<crate::agent_pool::AgentPool>), String> {
+        let primary = state.connection.primary_agent();
+        let cells = crate::tasks::task_runtime::command_cells::CommandCellRuntimeService::new(
+            Arc::new(echo_agent::sandbox::SandboxManager::local_sandbox()),
+            state.storage.chat_events.clone(),
+            state.session.product_data_io.clone(),
+        )?;
+        state = state
+            .with_command_cell_runtime(cells.clone())
+            .map_err(|error| error.to_string())?;
+        let pool = Arc::new(
+            pool.with_workspace_fork_services_for_test(
+                cells,
+                state.session.product_data_io.clone(),
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let plugins = crate::plugin_runtime::PluginRuntimeService::new_for_test(
+            primary,
+            root.to_path_buf(),
+            root.join("plugins.json"),
+            root.join("plugin-data"),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        pool.update_mcp_config_snapshot(state.plugins.mcp_config.snapshot().await)
+            .await;
+        plugins
+            .bind_agent_pool(Arc::downgrade(&pool))
+            .await
+            .map_err(|error| error.to_string())?;
+        state = state.with_plugin_runtime(Some(plugins));
+        state.skills_hub = Arc::new(tokio::sync::RwLock::new(
+            crate::skills_hub::SkillsHub::with_root(root.join("skills")),
+        ));
+        state.extension_control = Arc::new(
+            crate::extension_control::ExtensionControlService::with_enabled_config_path(
+                root.join("enabled-skills.json"),
+            ),
+        );
+        state.set_pool(pool.clone());
+        Ok((state, pool))
+    }
+
+    #[tokio::test]
+    async fn sqlite_workspace_owned_delete_then_recreate_same_root() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path().join("workspace");
+        let primary = ReactAgentBuilder::new()
+            .llm_client(Arc::new(MockLlmClient::new()))
+            .system_prompt("SQLite workspace deletion test")
+            .build()
+            .map(AgentHandle::new)
+            .map_err(|error| error.to_string())?;
+        let mcp = Arc::new(crate::mcp_config_runtime::McpConfigRuntime::new(
+            temp.path().join("mcp.json"),
+            Default::default(),
+        ));
+        let mut state = AppState::from_shared(
+            primary,
+            None,
+            Arc::new(crate::hitl::HitlDispatcher::new()),
+            None,
+            None,
+            Default::default(),
+            mcp,
+            crate::product_data_io::ProductDataIoService::new(),
+        )
+        .map_err(|error| error.to_string())?;
+        state.workspace.registry = Arc::new(
+            WorkspaceRegistry::with_base_dir(temp.path().join("registry"))
+                .map_err(|error| error.to_string())?,
+        );
+        state.storage.chat_events = Arc::new(
+            crate::chat_event_log::ChatEventLog::open(
+                temp.path().join("chat-events"),
+                Default::default(),
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        state.storage.tool_executions = Arc::new(
+            crate::tool_execution::ToolExecutionRepository::open(temp.path().join("tools"))
+                .map_err(|error| error.to_string())?,
+        );
+        let state = Arc::new(state);
+        let (original, created) = state
+            .create_workspace_owned(
+                "sqlite-owned",
+                crate::workspace::WorkspaceKind::General,
+                Some(root.clone()),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        assert!(created);
+        state
+            .switch_workspace_registered(original.id.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let old_identity = {
+            let store = state
+                .conversation_store()
+                .await
+                .ok_or_else(|| "SQLite workspace store missing".to_string())?;
+            store
+                .create_conversation(echo_agent::memory::NewConversation {
+                    conversation_id: "deleted-conversation".into(),
+                    user_id: "eko".into(),
+                    agent_type: None,
+                    title: None,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            let sqlite = echo_agent::memory::SqliteConversationTransaction::for_store(store.as_ref())
+                .ok_or_else(|| "workspace did not bind a SQLite store".to_string())?;
+            sqlite.database().database_id().to_string()
+        };
+        let state_root = crate::workspace::layout::WorkspaceLayout::state_dir(&root);
+        let database_path = state_root.join("state.sqlite");
+        std::fs::write(root.join("README.md"), "user project")
+            .map_err(|error| error.to_string())?;
+        std::fs::write(state_root.join("local.md"), "user rules")
+            .map_err(|error| error.to_string())?;
+        state
+            .delete_workspace_owned(&original.id)
+            .await
+            .map_err(|error| error.to_string())?;
+        assert!(!database_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("README.md")).map_err(|error| error.to_string())?,
+            "user project"
+        );
+        assert_eq!(
+            std::fs::read_to_string(state_root.join("local.md"))
+                .map_err(|error| error.to_string())?,
+            "user rules"
+        );
+        let (recreated, created) = state
+            .create_workspace_owned(
+                "sqlite-owned",
+                crate::workspace::WorkspaceKind::General,
+                Some(root),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        assert!(created);
+        assert_eq!(recreated.id, original.id);
+        state
+            .switch_workspace_registered(recreated.id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let store = state
+            .conversation_store()
+            .await
+            .ok_or_else(|| "recreated SQLite workspace store missing".to_string())?;
+        assert!(
+            store
+                .get_conversation("deleted-conversation")
+                .await
+                .map_err(|error| error.to_string())?
+                .is_none()
+        );
+        let sqlite = echo_agent::memory::SqliteConversationTransaction::for_store(store.as_ref())
+            .ok_or_else(|| "recreated workspace did not bind a SQLite store".to_string())?;
+        assert_ne!(sqlite.database().database_id(), old_identity);
+        Ok(())
+    }
 
     /// Keep the real streaming turn open until the live delivery owns a mailbox receipt.
     /// A fixed provider delay can expire before injection under full-suite load.
@@ -2030,16 +2305,13 @@ mod workspace_transition_tests {
     }
 
     struct ParkedWorkspaceDeleteHook {
-        browser: Arc<crate::browser::BrowserRuntime>,
         entered: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
         release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         calls: tokio::sync::Mutex<Vec<String>>,
     }
 
     impl ParkedWorkspaceDeleteHook {
-        fn new(
-            browser: Arc<crate::browser::BrowserRuntime>,
-        ) -> (
+        fn new() -> (
             Arc<Self>,
             tokio::sync::oneshot::Receiver<()>,
             tokio::sync::oneshot::Sender<()>,
@@ -2048,7 +2320,6 @@ mod workspace_transition_tests {
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             (
                 Arc::new(Self {
-                    browser,
                     entered: tokio::sync::Mutex::new(Some(entered_tx)),
                     release: tokio::sync::Mutex::new(Some(release_rx)),
                     calls: tokio::sync::Mutex::new(Vec::new()),
@@ -2062,7 +2333,6 @@ mod workspace_transition_tests {
     #[async_trait::async_trait]
     impl WorkspaceDeleteHook for ParkedWorkspaceDeleteHook {
         async fn remove_workspace(&self, workspace_id: &str) -> anyhow::Result<()> {
-            self.browser.remove_workspace(workspace_id).await;
             self.calls.lock().await.push(workspace_id.to_string());
             if let Some(entered) = self.entered.lock().await.take() {
                 let _ = entered.send(());
@@ -2098,14 +2368,7 @@ mod workspace_transition_tests {
             WorkspaceRegistry::with_base_dir(temp.path().join("registry"))
                 .map_err(|error| error.to_string())?,
         );
-        let browser = crate::browser::BrowserRuntime::start(crate::browser::BrowserConfig {
-            enabled: false,
-            extension_enabled: false,
-            session_dir: temp.path().join("browser-sessions"),
-            ..Default::default()
-        })
-        .await;
-        let (hook, hook_entered, hook_release) = ParkedWorkspaceDeleteHook::new(browser.clone());
+        let (hook, hook_entered, hook_release) = ParkedWorkspaceDeleteHook::new();
         let mut state = AppState::from_shared(
             primary,
             None,
@@ -2142,30 +2405,6 @@ mod workspace_transition_tests {
             .await
             .map_err(|error| error.to_string())?;
         assert!(created);
-        let old_address = crate::browser::BrowserApprovalAddress::new(
-            old_workspace.id.as_str(),
-            "old-conversation",
-        );
-        let provider: Arc<dyn echo_agent::human_loop::HumanLoopProvider> =
-            Arc::new(crate::hitl::HitlDispatcher::new());
-        let _old_registration = browser
-            .register_approval_provider(
-                old_address.clone(),
-                old_workspace.root.clone(),
-                provider.clone(),
-            )
-            .await;
-        let _old_lease = browser
-            .session_manager()
-            .lease_tab(&old_address, crate::browser::MAIN_TAB_OWNER, None)
-            .await;
-        assert_eq!(
-            browser
-                .workspace_projection_counts_for_test(old_workspace.id.as_str())
-                .await,
-            (1, 1, 1)
-        );
-
         let delete_state = Arc::clone(&state);
         let workspace_id = old_workspace.id.clone();
         let delete =
@@ -2174,12 +2413,6 @@ mod workspace_transition_tests {
             .await
             .map_err(|_| "workspace delete hook was not reached".to_string())?;
         assert!(registry.open(&old_workspace.id).is_ok());
-        assert_eq!(
-            browser
-                .workspace_projection_counts_for_test(old_workspace.id.as_str())
-                .await,
-            (0, 0, 0)
-        );
 
         let create_state = Arc::clone(&state);
         let recreate = tokio::spawn(async move {
@@ -2217,21 +2450,6 @@ mod workspace_transition_tests {
             .switch_workspace_registered(recreated.id.clone())
             .await
             .map_err(|error| error.to_string())?;
-        let new_address =
-            crate::browser::BrowserApprovalAddress::new(recreated.id.as_str(), "new-conversation");
-        let _new_registration = browser
-            .register_approval_provider(new_address.clone(), recreated.root.clone(), provider)
-            .await;
-        let _new_lease = browser
-            .session_manager()
-            .lease_tab(&new_address, crate::browser::MAIN_TAB_OWNER, None)
-            .await;
-        assert_eq!(
-            browser
-                .workspace_projection_counts_for_test(recreated.id.as_str())
-                .await,
-            (1, 1, 1)
-        );
         let current_root = state
             .current_workspace()
             .await
@@ -2341,135 +2559,6 @@ mod workspace_transition_tests {
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
         assert!(registry.open(&workspace.id).is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn agent_group_target_resolver_acquires_remote_host_and_rejects_drift()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let registry = Arc::new(
-            WorkspaceRegistry::with_base_dir(temp.path().join("workspaces"))
-                .map_err(|error| error.to_string())?,
-        );
-        let source_workspace = registry
-            .create_at(
-                "source",
-                crate::workspace::WorkspaceKind::General,
-                temp.path().join("source"),
-            )
-            .map_err(|error| error.to_string())?;
-        let target_workspace = registry
-            .create_at(
-                "target",
-                crate::workspace::WorkspaceKind::General,
-                temp.path().join("target"),
-            )
-            .map_err(|error| error.to_string())?;
-        let primary = ReactAgentBuilder::new()
-            .llm_client(Arc::new(MockLlmClient::new()))
-            .system_prompt("Agent group target resolver test")
-            .build()
-            .map(AgentHandle::new)
-            .map_err(|error| error.to_string())?;
-        let seed_pool = Arc::new(
-            crate::agent_pool::AgentPool::new_for_test(primary, None, None, 4, false).await,
-        );
-        let runtimes = Arc::new(crate::workspace::runtime::WorkspaceRuntimeRegistry::new());
-        let target_host = runtimes
-            .get_or_open(target_workspace.clone())
-            .await
-            .map_err(|error| error.to_string())?;
-        target_host
-            .resources()
-            .conversation_store()
-            .ensure_conversation(NewConversation {
-                conversation_id: "target-conversation".to_string(),
-                user_id: "default".to_string(),
-                agent_type: None,
-                title: Some("Target".to_string()),
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-
-        let router = Arc::new(crate::agent_router::AgentRouter::new(
-            temp.path().join("router"),
-        ));
-        let leader = crate::agent_router::AgentAddress::new(
-            source_workspace.id.clone(),
-            "source-conversation",
-        );
-        let member_address = crate::agent_router::AgentAddress::new(
-            target_workspace.id.clone(),
-            "target-conversation",
-        );
-        let group = router
-            .create_group(
-                "Research group",
-                leader.clone(),
-                vec![crate::agent_router::AgentGroupMember {
-                    address: member_address.clone(),
-                    subagent_role: "explorer".to_string(),
-                    label: None,
-                }],
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        let resolver = WorkspaceTaskExecutionTargetResolver {
-            workspace_registry: registry,
-            runtimes: Arc::downgrade(&runtimes),
-            seed_pool: Arc::downgrade(&seed_pool),
-            agent_router: router,
-        };
-        let mut target = crate::tasks::task_runtime::TaskExecutionTarget {
-            group_id: group.group_id,
-            subagent_role: "explorer".to_string(),
-            address: member_address,
-            project_binding: None,
-        };
-        target.project_binding =
-            crate::tasks::task_runtime::TaskExecutionTargetResolver::bind_project(
-                &resolver, &target,
-            )
-            .await?;
-        let lease = crate::tasks::task_runtime::TaskExecutionTargetResolver::acquire(
-            &resolver, &leader, &target,
-        )
-        .await?;
-        let working_dir = lease.agent().read(|agent| agent.working_dir()).await;
-        let canonical_target_root = target_workspace
-            .root
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
-        assert_eq!(
-            working_dir.as_deref(),
-            Some(canonical_target_root.as_path())
-        );
-        drop(lease);
-
-        let wrong_leader =
-            crate::agent_router::AgentAddress::new(source_workspace.id, "another-conversation");
-        let leader_error = crate::tasks::task_runtime::TaskExecutionTargetResolver::acquire(
-            &resolver,
-            &wrong_leader,
-            &target,
-        )
-        .await
-        .err()
-        .ok_or_else(|| "wrong leader unexpectedly acquired Agent group".to_string())?;
-        assert!(leader_error.contains("does not own Agent group"));
-
-        let mut stale_target = target;
-        stale_target.address.conversation_id = "stale-conversation".to_string();
-        let stale_error = crate::tasks::task_runtime::TaskExecutionTargetResolver::acquire(
-            &resolver,
-            &leader,
-            &stale_target,
-        )
-        .await
-        .err()
-        .ok_or_else(|| "stale target unexpectedly acquired Agent group".to_string())?;
-        assert!(stale_error.contains("no longer matches frozen target"));
         Ok(())
     }
 
@@ -2770,9 +2859,8 @@ mod workspace_transition_tests {
             .build()
             .map(AgentHandle::new)
             .map_err(|error| error.to_string())?;
-        let seed_pool = Arc::new(
-            crate::agent_pool::AgentPool::new_for_test(primary.clone(), None, None, 4, false).await,
-        );
+        let seed_pool =
+            crate::agent_pool::AgentPool::new_for_test(primary.clone(), None, None, 4, false).await;
         seed_pool
             .set_llm_client_override_for_test(Arc::new(MockLlmClient::new().with_responses([
                 r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
@@ -2788,7 +2876,7 @@ mod workspace_transition_tests {
             Default::default(),
         ));
         let mut state = AppState::from_shared(
-            primary,
+            primary.clone(),
             None,
             Arc::new(crate::hitl::HitlDispatcher::new()),
             None,
@@ -2802,7 +2890,7 @@ mod workspace_transition_tests {
             temp.path().join("router"),
         )));
         state.workspace.registry = Arc::clone(&registry);
-        state.set_pool(seed_pool.clone());
+        let (state, seed_pool) = bind_seed_fixture(state, seed_pool, temp.path()).await?;
         let state = Arc::new(state);
         let mut lifecycle = crate::runtime::ApplicationLifecycleOwner::new(
             tokio_util::sync::CancellationToken::new(),
@@ -3082,26 +3170,14 @@ mod workspace_transition_tests {
                 .with_responses([
                     r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
                     "active turn draft", "active turn after steer",
-                    r#"{"score":9.0,"passed":true,"feedback":"Original live reply verified","suggestions":[]}"#,
                 ]),
             entered: tokio::sync::Notify::new(),
             release: CancellationToken::new(),
         });
         active_agent
             .write(|agent| {
-                assert_eq!(
-                    agent.critic_owner(),
-                    Some(crate::infra::EKO_MODEL_CRITIC_OWNER)
-                );
+                assert!(agent.critic_owner().is_none());
                 agent.set_llm_client(active_model.clone());
-                // This fixture replaces the original transport while retaining the actual owned verifier.
-                agent.set_owned_critic(
-                    crate::infra::EKO_MODEL_CRITIC_OWNER,
-                    Arc::new(
-                        echo_agent::agent::critic::LlmCritic::new(active_model.clone())
-                            .with_pass_threshold(7.0),
-                    ),
-                );
                 crate::runtime::configure_intent_router(agent);
             })
             .await;
@@ -3221,7 +3297,7 @@ mod workspace_transition_tests {
             "AGENT_DELIVERY_ORIGINAL_LIVE_REQUESTS:{}",
             serde_json::json!({"calls":active_calls.len(),"formats":active_model.inner.all_response_formats(),"tool_counts":active_model.inner.all_tool_counts(),"remaining":active_model.inner.remaining()})
         );
-        assert_eq!(active_calls.len(), 4);
+        assert_eq!(active_calls.len(), 3);
         assert_eq!(active_model.inner.remaining(), 0);
         assert!(
             active_calls
@@ -3243,8 +3319,7 @@ mod workspace_transition_tests {
                 })),
             "the next original model request must consume the live mailbox payload"
         );
-        assert!(matches!(active_model.inner.all_response_formats().last(),
-            Some(Some(echo_agent::llm::ResponseFormat::JsonSchema { json_schema })) if json_schema.name == "critique_output"));
+        assert!(active_model.inner.all_response_formats().iter().all(Option::is_none));
 
         let busy_execution = runtime
             .agent_for(&target.conversation_id)
@@ -3253,23 +3328,12 @@ mod workspace_transition_tests {
         let busy_model = Arc::new(MockLlmClient::new().with_responses([
             r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
             "processed after busy turn",
-            r#"{"score":9.0,"passed":true,"feedback":"Original FIFO reply verified","suggestions":[]}"#,
         ]));
         busy_execution
             .agent()
             .write(|agent| {
-                assert_eq!(
-                    agent.critic_owner(),
-                    Some(crate::infra::EKO_MODEL_CRITIC_OWNER)
-                );
+                assert!(agent.critic_owner().is_none());
                 agent.set_llm_client(busy_model.clone());
-                agent.set_owned_critic(
-                    crate::infra::EKO_MODEL_CRITIC_OWNER,
-                    Arc::new(
-                        echo_agent::agent::critic::LlmCritic::new(busy_model.clone())
-                            .with_pass_threshold(7.0),
-                    ),
-                );
                 crate::runtime::configure_intent_router(agent);
             })
             .await;
@@ -3353,10 +3417,9 @@ mod workspace_transition_tests {
             "AGENT_DELIVERY_ORIGINAL_FIFO_REQUESTS:{}",
             serde_json::json!({"calls":busy_model.call_count(),"formats":busy_model.all_response_formats(),"tool_counts":busy_model.all_tool_counts(),"remaining":busy_model.remaining()})
         );
-        assert_eq!(busy_model.call_count(), 3);
+        assert_eq!(busy_model.call_count(), 2);
         assert_eq!(busy_model.remaining(), 0);
-        assert!(matches!(busy_model.all_response_formats().last(),
-            Some(Some(echo_agent::llm::ResponseFormat::JsonSchema { json_schema })) if json_schema.name == "critique_output"));
+        assert!(busy_model.all_response_formats().iter().all(Option::is_none));
 
         state
             .shutdown_agent_deliveries()
@@ -3368,6 +3431,8 @@ mod workspace_transition_tests {
             .shutdown()
             .await
             .map_err(|error| error.to_string())?;
+        state.shutdown_command_cells().await?;
+        state.session.product_data_io.join_shutdown().await?;
         Ok(())
     }
 
@@ -3387,6 +3452,642 @@ mod workspace_transition_tests {
         }
     }
 
+    fn registered_workspace_fixture(
+        state: &AppState,
+        name: &str,
+        root: std::path::PathBuf,
+    ) -> Result<Workspace, String> {
+        let id = crate::workspace::WorkspaceId::from_name(name);
+        let workspace = if crate::workspace::layout::WorkspaceLayout::manifest(&root).exists() {
+            state
+                .workspace
+                .registry
+                .inspect(&id)
+                .map_err(|error| error.to_string())?
+        } else {
+            state
+                .workspace
+                .registry
+                .create_at(name, crate::workspace::WorkspaceKind::General, root.clone())
+                .map_err(|error| error.to_string())?
+        };
+        if workspace
+            .root
+            .canonicalize()
+            .map_err(|error| error.to_string())?
+            != root.canonicalize().map_err(|error| error.to_string())?
+        {
+            return Err("registered fixture workspace root differs".into());
+        }
+        Ok(workspace)
+    }
+
+    const EXTENSION_SCENARIO_CHILD: &str = "ECHO_STATE_PRODUCTION_SCENARIO_CHILD";
+    const EXTENSION_SCENARIO_PROGRAM: &str = "ECHO_STATE_PRODUCTION_SCENARIO_PROGRAM_SHA256";
+    const EXTENSION_SCENARIO_RECORD: &str = "ECHO_STATE_PRODUCTION_SCENARIO_RECORD";
+
+    #[derive(Default)]
+    struct ScenarioModelProbe {
+        critique_calls: std::sync::atomic::AtomicUsize,
+        unexpected_main_streams: std::sync::atomic::AtomicUsize,
+        classifier_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    struct ScenarioPrimaryClient {
+        model: String,
+        probe: Arc<ScenarioModelProbe>,
+    }
+    impl echo_agent::llm::LlmClient for ScenarioPrimaryClient {
+        fn chat(
+            &self,
+            request: echo_agent::llm::ChatRequest,
+        ) -> futures::future::BoxFuture<'_, echo_agent::error::Result<echo_agent::llm::ChatResponse>>
+        {
+            let critique = matches!(request.response_format.as_ref(),
+                Some(echo_agent::llm::ResponseFormat::JsonSchema {json_schema}) if json_schema.name=="critique_output");
+            if critique {
+                self.probe.critique_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Box::pin(async {
+                    Err(echo_agent::error::ReactError::Other("ordinary Echo turn attempted an automatic critique".into()))
+                });
+            }
+            self.probe.classifier_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let response = r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#;
+            let model = self.model.clone();
+            Box::pin(async move {
+                MockLlmClient::new()
+                    .with_model_name(model)
+                    .with_response(response)
+                    .chat(request)
+                    .await
+            })
+        }
+
+        fn chat_stream(
+            &self,
+            _request: echo_agent::llm::ChatRequest,
+        ) -> futures::future::BoxFuture<
+            '_,
+            echo_agent::error::Result<
+                futures::stream::BoxStream<
+                    'static,
+                    echo_agent::error::Result<echo_agent::llm::ChatChunk>,
+                >,
+            >,
+        > {
+            self.probe
+                .unexpected_main_streams
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // A restore or unplanned execution must not appear successful via
+            // a fixture default response. Actual scenarios install their model.
+            Box::pin(async {
+                Err(echo_agent::error::ReactError::Other("production scenario main model was not explicitly scripted; do not mask a possible replay".into()))
+            })
+        }
+
+        fn model_name(&self) -> &str {
+            &self.model
+        }
+    }
+
+    async fn bind_scenario_primary_model(
+        handle: &AgentHandle,
+    ) -> Result<Arc<ScenarioModelProbe>, String> {
+        let (config, temperature, max_tokens, thinking, token_limit) =
+            handle
+                .read(|agent| {
+                    (
+                        agent.llm_config().cloned(),
+                        agent.config().get_temperature(),
+                        agent.config().get_max_tokens(),
+                        agent.thinking().cloned(),
+                        agent.config().get_token_limit(),
+                    )
+                })
+                .await;
+        let config = config.ok_or_else(|| {
+            "production scenario primary lost its original configured model".to_string()
+        })?;
+        let probe = Arc::new(ScenarioModelProbe::default());
+        let client: Arc<dyn echo_agent::llm::LlmClient> = Arc::new(ScenarioPrimaryClient {
+            model: config.model.clone(),
+            probe: probe.clone(),
+        });
+        handle
+            .prepare_model_generation(
+                config,
+                client,
+                temperature,
+                max_tokens,
+                thinking,
+                token_limit,
+                echo_agent::agent::PreparedCriticUpdate::Preserve,
+            )
+            .await
+            .map_err(|error| format!("prepare production scenario primary model: {error}"))?
+            .commit();
+        Ok(probe)
+    }
+
+    struct ExtensionScenarioOwner {
+        services: crate::runtime::ApplicationServices,
+        _runtime: crate::runtime::AgentRuntime,
+        // Metrics only. Runtime execution and owner resolution never read it.
+        model_probe: Option<Arc<ScenarioModelProbe>>,
+    }
+
+    tokio::task_local! {
+        static EXTENSION_SCENARIO_OWNERS: std::cell::RefCell<Vec<ExtensionScenarioOwner>>;
+    }
+
+    // Preserve the fixture files until the real application owner has joined.
+    // These are new, per-process evidence roots; no user's existing data is adopted.
+    pub(crate) struct ExtensionScenarioDirectory(std::path::PathBuf);
+    impl ExtensionScenarioDirectory {
+        pub(crate) fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    pub(crate) fn extension_scenario_directory() -> std::io::Result<ExtensionScenarioDirectory> {
+        let root = std::env::var_os("EKO_DATA_DIR").ok_or_else(|| {
+            std::io::Error::other("isolated scenario is missing its owned EKO_DATA_DIR")
+        })?;
+        let root = std::path::PathBuf::from(root).join("scenario-data");
+        std::fs::create_dir_all(&root)?;
+        Ok(ExtensionScenarioDirectory(
+            tempfile::Builder::new()
+                .prefix("scope-")
+                .tempdir_in(root)?
+                .keep(),
+        ))
+    }
+
+    async fn settle_extension_scenario_owners() -> Result<(), String> {
+        let mut owners = EXTENSION_SCENARIO_OWNERS
+            .try_with(|owners| std::mem::take(&mut *owners.borrow_mut()))
+            .map_err(|error| format!("scenario owner ledger unavailable: {error}"))?;
+        let mut failures = Vec::new();
+        while let Some(owner) = owners.pop() {
+            let receipt = owner
+                .services
+                .settle(crate::runtime::ApplicationLifecycleReason::Shutdown, None)
+                .await
+                .wait_final()
+                .await;
+            if !receipt.is_clean() {
+                failures.push(receipt.to_string());
+            }
+            // The bootstrap's exact owners outlive the final application receipt.
+            drop(owner._runtime);
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        }
+    }
+
+    async fn settle_expected_source_retirement_failure(
+        state: &Arc<AppState>,
+    ) -> Result<(), String> {
+        let owner = EXTENSION_SCENARIO_OWNERS
+            .try_with(|owners| {
+                let mut owners = owners.borrow_mut();
+                let index = owners
+                    .iter()
+                    .position(|owner| Arc::ptr_eq(&owner.services.app_state, state))
+                    .ok_or_else(|| {
+                        "fault scenario lost its original lifecycle owner".to_string()
+                    })?;
+                Ok::<_, String>(owners.remove(index))
+            })
+            .map_err(|error| error.to_string())??;
+        let pool = owner.services.pool.clone();
+        let receipt = owner
+            .services
+            .settle(crate::runtime::ApplicationLifecycleReason::Shutdown, None)
+            .await
+            .wait_final()
+            .await;
+        let expected = "delete conversation aggregate: conversation deletion database failed: injected deletion transaction admission failure";
+        let failures = receipt
+            .failures
+            .iter()
+            .map(|failure| serde_json::json!({"owner":failure.owner,"error":failure.error}))
+            .collect::<Vec<_>>();
+        let original = serde_json::json!({"wait_final_returned":true,"clean":receipt.is_clean(),"primary_error":receipt.primary_error,"failures":failures,"original_receipt":receipt.to_string()});
+        eprintln!("D2_EXPECTED_SOURCE_RETIREMENT_LIFECYCLE:{original}");
+        let io_unsettled = state.session.product_data_io.has_unsettled_flows();
+        let pool_executions = pool.active_execution_count();
+        let drivers = state
+            .tasks
+            .runtime
+            .as_ref()
+            .map(|store| store.active_run_driver_count())
+            .transpose()?;
+        let activities = state
+            .workspace
+            .runtimes
+            .activity_snapshot()
+            .await
+            .map_err(|error| error.to_string())?;
+        let activity_observations = activities
+            .iter()
+            .map(|activity| {
+                serde_json::json!({
+                    "workspace_id":activity.workspace_id.as_str(),
+                    "pool_executions":activity.active_pool_executions,
+                    "run_drivers":activity.active_run_drivers,
+                    "driver_receipts":activity.active_run_driver_receipts,
+                    "task_runtime_operations":activity.active_task_runtime_operations,
+                    "controls":activity.active_controls,
+                })
+            })
+            .collect::<Vec<_>>();
+        let workspace_unsettled = state.workspace.runtimes.has_unsettled_owners().await;
+        let directory = std::env::var_os(EXTENSION_SCENARIO_RECORD)
+            .ok_or_else(|| "fault lifecycle evidence directory is missing".to_string())?;
+        std::fs::write(std::path::PathBuf::from(directory).join("expected-source-retirement.lifecycle.receipt.json"),
+            serde_json::json!({"original":original,"expected_product_data_error":expected,"io_unsettled":io_unsettled,"pool_executions":pool_executions,"global_drivers":drivers,"workspace_unsettled":workspace_unsettled,"workspace_activity":activity_observations}).to_string())
+            .map_err(|error| error.to_string())?;
+        assert!(
+            !receipt.is_clean(),
+            "原故障诊断必须保留，不能改记为干净退出"
+        );
+        assert!(receipt.primary_error.is_none());
+        assert_eq!(receipt.failures.len(), 1);
+        assert_eq!(
+            receipt
+                .failures
+                .first()
+                .map(|failure| (failure.owner.as_str(), failure.error.as_str())),
+            Some(("product-data I/O", expected))
+        );
+        assert!(!io_unsettled);
+        assert_eq!(pool_executions, 0);
+        assert_eq!(drivers, Some(0));
+        assert!(!workspace_unsettled);
+        for activity in activities {
+            assert_eq!(activity.active_pool_executions, 0);
+            assert_eq!(activity.active_run_drivers, 0);
+            assert_eq!(activity.active_run_driver_receipts, 0);
+            assert_eq!(activity.active_task_runtime_operations, 0);
+            assert_eq!(activity.active_controls, 0);
+        }
+        drop(owner._runtime);
+        Ok(())
+    }
+
+    async fn settle_extension_scenario_state(state: &Arc<AppState>) -> Result<(), String> {
+        let owner = EXTENSION_SCENARIO_OWNERS
+            .try_with(|owners| {
+                let mut owners = owners.borrow_mut();
+                let selected = owners
+                    .iter()
+                    .position(|owner| Arc::ptr_eq(&owner.services.app_state, state))
+                    .ok_or_else(|| "cold reopen lost its original application owner".to_string())?;
+                Ok::<_, String>(owners.remove(selected))
+            })
+            .map_err(|error| error.to_string())??;
+        let receipt = owner
+            .services
+            .settle(crate::runtime::ApplicationLifecycleReason::Shutdown, None)
+            .await
+            .wait_final()
+            .await;
+        let clean = receipt.is_clean();
+        let detail = receipt.to_string();
+        let directory = std::env::var_os(EXTENSION_SCENARIO_RECORD)
+            .ok_or_else(|| "cold lifecycle evidence directory is missing".to_string())?;
+        std::fs::write(
+            std::path::PathBuf::from(directory).join("cold-before-reopen.lifecycle.receipt.json"),
+            serde_json::json!({"clean":clean,"original_receipt":detail}).to_string(),
+        )
+        .map_err(|error| error.to_string())?;
+        drop(owner._runtime);
+        if clean {
+            Ok(())
+        } else {
+            Err(format!("cold reopen lifecycle was not clean: {detail}"))
+        }
+    }
+
+    fn retained_handoff_cut(path: &std::path::Path) -> Result<(i64, bool), String> {
+        use echo_agent::sqlite::rusqlite::{Connection, OpenFlags};
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| error.to_string())?;
+        let epoch = connection.query_row(
+            "SELECT epoch FROM echo_agent_conversation WHERE conversation_id='imported-cut'",
+            [], |row| row.get::<_, i64>(0)).map_err(|error| error.to_string())?;
+        // Match TranscriptStore::get_conversation: a retained deleted
+        // row is not visible, while its original tombstone remains available.
+        let visible = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM echo_agent_conversation WHERE conversation_id='imported-cut' AND deleted=0)",
+            [], |row| row.get::<_, bool>(0)).map_err(|error| error.to_string())?;
+        Ok((epoch, visible))
+    }
+
+    fn retained_handoff_tombstone(
+        path: &std::path::Path,
+    ) -> Result<
+        (
+            String,
+            i64,
+            echo_agent::memory::ConversationProjectionLifecycle,
+        ),
+        String,
+    > {
+        use echo_agent::sqlite::rusqlite::{Connection, OpenFlags};
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| error.to_string())?;
+        let (conversation, epoch, lifecycle): (String, i64, String) = connection.query_row(
+            "SELECT conversation_id,epoch,CASE deleted WHEN 1 THEN 'deleted' WHEN 0 THEN 'live' END FROM echo_agent_conversation WHERE conversation_id='imported-cut'",
+            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).map_err(|error| error.to_string())?;
+        let lifecycle = serde_json::from_value(serde_json::Value::String(lifecycle))
+            .map_err(|error| error.to_string())?;
+        Ok((conversation, epoch, lifecycle))
+    }
+
+    pub(crate) async fn isolated_extension_scenario<E>(
+        selector: &'static str,
+        scenario: futures::future::LocalBoxFuture<'_, Result<(), E>>,
+    ) -> Result<(), E>
+    where
+        E: From<String> + std::fmt::Display,
+    {
+        isolated_extension_scenario_with_env(selector, &[], scenario).await
+    }
+
+    pub(crate) async fn isolated_extension_scenario_with_env<E>(
+        selector: &'static str,
+        child_environment: &'static [(&'static str, &'static str)],
+        scenario: futures::future::LocalBoxFuture<'_, Result<(), E>>,
+    ) -> Result<(), E>
+    where
+        E: From<String> + std::fmt::Display,
+    {
+        use futures::FutureExt;
+        use sha2::{Digest, Sha256};
+        let executable = std::env::current_exe().map_err(|error| E::from(error.to_string()))?;
+        let program_sha256 = format!(
+            "{:x}",
+            Sha256::digest(std::fs::read(&executable).map_err(|error| E::from(error.to_string()))?)
+        );
+        let child = std::env::var(EXTENSION_SCENARIO_CHILD).ok();
+        if child.as_deref() != Some(selector) {
+            if child.is_some() {
+                return Err(E::from(format!(
+                    "isolated selector mismatch: {child:?} != {selector}"
+                )));
+            }
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.echo-semantic/local/sqlite-goal-20261113-r01/finalization-r01/command-data/state-production-scenarios-r122")
+                .join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&root).map_err(|error| E::from(error.to_string()))?;
+            let root = root
+                .canonicalize()
+                .map_err(|error| E::from(error.to_string()))?;
+            let user_root = root.join("user-data");
+            std::fs::create_dir(&user_root).map_err(|error| E::from(error.to_string()))?;
+            let expected_program = program_sha256.clone();
+            let record = root.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                std::process::Command::new(&executable)
+                    .args(["--exact", selector, "--nocapture"])
+                    .envs(child_environment.iter().copied())
+                    .env(EXTENSION_SCENARIO_CHILD, selector)
+                    .env(EXTENSION_SCENARIO_RECORD, &record)
+                    .env(EXTENSION_SCENARIO_PROGRAM, expected_program)
+                    .env("EKO_DATA_DIR", &user_root)
+                    .output()
+                    .map(|output| (executable, user_root, output))
+            })
+            .await
+            .map_err(|error| E::from(error.to_string()))?
+            .map_err(|error| E::from(error.to_string()))?;
+            let (executable, user_root, output) = output;
+            std::fs::write(root.join("child.stdout"), &output.stdout)
+                .map_err(|error| E::from(error.to_string()))?;
+            std::fs::write(root.join("child.stderr"), &output.stderr)
+                .map_err(|error| E::from(error.to_string()))?;
+            let receipt = serde_json::json!({
+                "selector": selector, "executable": executable, "EKO_DATA_DIR": user_root,
+                "exit_code": output.status.code(), "status": output.status.to_string(),
+                "program_sha256":program_sha256,
+                "stdout_sha256":format!("{:x}",Sha256::digest(&output.stdout)),
+                "stderr_sha256":format!("{:x}",Sha256::digest(&output.stderr)),
+                "success": output.status.success(), "stdout_bytes": output.stdout.len(),
+                "stderr_bytes": output.stderr.len(),
+                "source": "current libtest program; production bootstrap/compose; no skip or ignored probe"
+            });
+            std::fs::write(root.join("child.receipt.json"), receipt.to_string())
+                .map_err(|error| E::from(error.to_string()))?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let completed = format!("D2_STATE_SCENARIO_COMPLETED:{selector}:{program_sha256}");
+            if !output.status.success()
+                || !stdout.lines().any(|line| line == completed)
+                || !stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;")
+            {
+                return Err(E::from(format!(
+                    "isolated production scenario failed or did not run: {selector}; raw evidence={}; status={}",
+                    root.display(),
+                    output.status,
+                )));
+            }
+            println!("D2_STATE_SCENARIO_RECEIPT:{}", root.display());
+            return Ok(());
+        }
+        if std::env::var(EXTENSION_SCENARIO_PROGRAM).ok().as_deref()
+            != Some(program_sha256.as_str())
+        {
+            return Err(E::from(
+                "isolated scenario program differs from original parent program".into(),
+            ));
+        }
+        EXTENSION_SCENARIO_OWNERS.scope(std::cell::RefCell::new(Vec::new()), async {
+            let result = std::panic::AssertUnwindSafe(scenario).catch_unwind().await;
+            let settlement = settle_extension_scenario_owners().await;
+            if let Ok(directory) = std::env::var(EXTENSION_SCENARIO_RECORD) {
+                let report = serde_json::json!({"selector":selector,"settlement":settlement,
+                    "scenario_returned":result.is_ok(),"phase":"real application lifecycle awaited","program_sha256":program_sha256});
+                std::fs::write(std::path::Path::new(&directory).join("lifecycle.receipt.json"), report.to_string())
+                    .map_err(|error| E::from(error.to_string()))?;
+            }
+            match (result, settlement) {
+                (Ok(Ok(())), Ok(())) => {
+                    println!("D2_STATE_SCENARIO_COMPLETED:{selector}:{program_sha256}");
+                    Ok(())
+                }
+                (Ok(Err(error)), Ok(())) => Err(error),
+                (Ok(Err(error)), Err(settlement)) => Err(E::from(format!("{error}; lifecycle={settlement}"))),
+                (Ok(Ok(())), Err(settlement)) => Err(E::from(settlement)),
+                (Err(panic), settlement) => {
+                    let detail = panic.downcast_ref::<String>().map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or("non-text panic payload");
+                    Err(E::from(format!("original scenario panicked: {detail}; lifecycle={settlement:?}")))
+                }
+            }
+        }).await
+    }
+
+    pub(crate) async fn settle_production_scenario(state: &Arc<AppState>) -> Result<(), String> {
+        settle_extension_scenario_state(state).await
+    }
+
+    /// Register only the actual bootstrap/compose owners in the existing test
+    /// scenario ledger. The final wrapper joins them even after an early error.
+    pub(crate) fn retain_production_scenario(
+        runtime: crate::runtime::AgentRuntime,
+        services: crate::runtime::ApplicationServices,
+    ) -> Result<Arc<AppState>, String> {
+        let state = services.app_state.clone();
+        EXTENSION_SCENARIO_OWNERS
+            .try_with(|owners| {
+                owners.borrow_mut().push(ExtensionScenarioOwner {
+                    services,
+                    _runtime: runtime,
+                    model_probe: None,
+                });
+            })
+            .map_err(|error| format!("production scenario owner unavailable: {error}"))?;
+        Ok(state)
+    }
+
+    pub(crate) fn production_scenario_critic_calls(
+        state: &Arc<AppState>,
+    ) -> Result<usize, String> {
+        let probe = EXTENSION_SCENARIO_OWNERS
+            .try_with(|owners| {
+                owners
+                    .borrow()
+                    .iter()
+                    .find(|owner| Arc::ptr_eq(&owner.services.app_state, state))
+                    .and_then(|owner| owner.model_probe.clone())
+                    .ok_or_else(|| {
+                        "original production scenario critique metrics are unavailable".to_string()
+                    })
+            })
+            .map_err(|error| error.to_string())??;
+        Ok(probe.critique_calls.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    pub(crate) fn production_scenario_unscripted_main_calls(
+        state: &Arc<AppState>,
+    ) -> Result<usize, String> {
+        EXTENSION_SCENARIO_OWNERS
+            .try_with(|owners| {
+                let probe = owners
+                    .borrow()
+                    .iter()
+                    .find(|owner| Arc::ptr_eq(&owner.services.app_state, state))
+                    .and_then(|owner| owner.model_probe.clone())
+                    .ok_or_else(|| {
+                        "original production scenario model metrics are unavailable".to_string()
+                    })?;
+                Ok(probe
+                    .unexpected_main_streams
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    + probe
+                        .classifier_calls
+                        .load(std::sync::atomic::Ordering::SeqCst))
+            })
+            .map_err(|error| error.to_string())?
+    }
+
+    pub(crate) async fn production_scenario_state(
+        params: crate::infra::AgentCreateParams,
+        inherited: Option<Arc<dyn echo_agent::llm::LlmClient>>,
+    ) -> Result<Arc<AppState>, String> {
+        if EXTENSION_SCENARIO_OWNERS.try_with(|_| ()).is_err() {
+            return Err("production fixture requires its original isolated scenario".into());
+        }
+        let root = crate::data_root::user_data_dir();
+        let mut config = crate::config::EkoConfig::default();
+        config.model.default_model_id = Some("fixture:managed-scope-model".into());
+        config.model_providers.insert(
+            "fixture".into(),
+            crate::config::ModelProviderConfig {
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                requires_api_key: false,
+                ..Default::default()
+            },
+        );
+        config
+            .configured_models
+            .push(crate::config::ConfiguredModel {
+                id: "fixture:managed-scope-model".into(),
+                provider: "fixture".into(),
+                model: "managed-scope-model".into(),
+                ..Default::default()
+            });
+        let config_path = root.join("managed-scope-config.yaml");
+        std::fs::write(
+            &config_path,
+            serde_yaml::to_string(&config).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let runtime =
+            crate::runtime::AgentRuntime::bootstrap(&config, params, root.join("mcp.json"))
+                .await
+                .map_err(|e| e.to_string())?;
+        // Main execution, its named Critic, and inherited child factories are
+        // three explicit consumers. Replacing one client cannot replace another.
+        let model_probe = bind_scenario_primary_model(&runtime.agent_handle).await?;
+        if let Some(client) = inherited.as_ref() {
+            runtime
+                .model_consumers
+                .apply_inherited_client_for_test(client.clone())
+                .await?;
+        }
+        let services = crate::runtime::ApplicationServices::compose(
+            &runtime,
+            config_path.to_str(),
+            None,
+            echo_agent::tools::permission::PermissionMode::Default,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(client) = inherited {
+            services.pool.set_llm_client_override_for_test(client).await;
+        }
+        let state = retain_production_scenario(runtime, services)?;
+        EXTENSION_SCENARIO_OWNERS
+            .try_with(|owners| {
+                let mut owners = owners.borrow_mut();
+                let owner = owners
+                    .iter_mut()
+                    .find(|owner| Arc::ptr_eq(&owner.services.app_state, &state))
+                    .ok_or_else(|| {
+                        "production scenario metrics lost its original lifecycle owner".to_string()
+                    })?;
+                owner.model_probe = Some(model_probe);
+                Ok::<_, String>(())
+            })
+            .map_err(|error| error.to_string())??;
+        Ok(state)
+    }
+
+    fn handoff_fixture_phase(phase: &str, future_bytes: Option<usize>) {
+        let selector = std::env::var(EXTENSION_SCENARIO_CHILD).unwrap_or_default();
+        if selector.ends_with("::handoff_recovers_imported_target_without_second_epoch")
+            || selector.ends_with("::handoff_source_retirement_failure_rolls_back_new_destination")
+        {
+            eprintln!(
+                "D2_HANDOFF_FIXTURE_PHASE:{}",
+                serde_json::json!({"phase":phase,"future_bytes":future_bytes,"pid":std::process::id()})
+            );
+        }
+    }
+
     async fn extension_control_state(
         root: &std::path::Path,
     ) -> Result<
@@ -3397,339 +4098,677 @@ mod workspace_transition_tests {
         ),
         String,
     > {
+        if EXTENSION_SCENARIO_OWNERS.try_with(|_| ()).is_err() {
+            return Err("production state fixture requires its isolated scenario owner".into());
+        }
+        handoff_fixture_phase("state.enter", None);
         let global_root = root.join("global");
         std::fs::create_dir_all(&global_root).map_err(|error| error.to_string())?;
         let global_root = global_root
             .canonicalize()
             .map_err(|error| error.to_string())?;
-        let agent = AgentHandle::new(
-            ReactAgentBuilder::new()
-                .llm_client(Arc::new(MockLlmClient::new()))
-                .system_prompt("extension control runtime identity test")
-                .working_dir(global_root.clone())
-                .build()
-                .map_err(|error| error.to_string())?,
+        let user_root = crate::data_root::user_data_dir();
+        let mut config = crate::config::EkoConfig::default();
+        config.model.default_model_id = Some("fixture:state-scope-model".into());
+        config.model_providers.insert(
+            "fixture".into(),
+            crate::config::ModelProviderConfig {
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                requires_api_key: false,
+                ..Default::default()
+            },
         );
-        let seed_pool = Arc::new(
-            crate::agent_pool::AgentPool::new_for_test(agent.clone(), None, None, 4, false).await,
+        config
+            .configured_models
+            .push(crate::config::ConfiguredModel {
+                id: "fixture:state-scope-model".into(),
+                provider: "fixture".into(),
+                model: "state-scope-model".into(),
+                ..Default::default()
+            });
+        let config_path = user_root.join("state-scope-config.yaml");
+        std::fs::write(
+            &config_path,
+            serde_yaml::to_string(&config).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        handoff_fixture_phase("bootstrap.construct", None);
+        let bootstrap = crate::runtime::AgentRuntime::bootstrap(
+            &config,
+            crate::infra::AgentCreateParams {
+                context_prepared_by_invocation: true,
+                working_dir: Some(global_root),
+                workspace_data_root: Some(user_root.clone()),
+                ..Default::default()
+            },
+            user_root.join("mcp.json"),
         );
-        seed_pool
-            .update_mcp_config_snapshot(Default::default())
+        handoff_fixture_phase("bootstrap.future", Some(std::mem::size_of_val(&bootstrap)));
+        let runtime = bootstrap.await.map_err(|error| error.to_string())?;
+        handoff_fixture_phase("bootstrap.return", None);
+        runtime
+            .agent_handle
+            .write(|agent| {
+                agent.set_llm_client(Arc::new(MockLlmClient::new()));
+            })
             .await;
-        let plugin_runtime = crate::plugin_runtime::PluginRuntimeService::new_for_test(
-            agent.clone(),
-            global_root.clone(),
-            root.join("global-plugins.json"),
-            root.join("global-plugin-data"),
+        handoff_fixture_phase("compose.construct", None);
+        let compose = crate::runtime::ApplicationServices::compose(
+            &runtime,
+            config_path.to_str(),
+            None,
+            echo_agent::tools::permission::PermissionMode::Default,
+        );
+        handoff_fixture_phase("compose.future", Some(std::mem::size_of_val(&compose)));
+        let services = compose.await.map_err(|error| error.to_string())?;
+        handoff_fixture_phase("compose.return", None);
+        services
+            .pool
+            .set_llm_client_override_for_test(Arc::new(MockLlmClient::new()))
+            .await;
+        let state = services.app_state.clone();
+        let pool = services.pool.clone();
+        let plugins = runtime.plugin_runtime.clone();
+        EXTENSION_SCENARIO_OWNERS.with(|owners| {
+            owners.borrow_mut().push(ExtensionScenarioOwner {
+                services,
+                _runtime: runtime,
+                model_probe: None,
+            });
+        });
+        Ok((state, pool, plugins))
+    }
+
+    #[tokio::test]
+    async fn captured_workspace_preview_uses_original_surface_generation_across_project_relink()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(
+                captured_workspace_preview_uses_original_surface_generation_across_project_relink
+            )
+        );
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temporary = extension_scenario_directory()?;
+                let (state, _pool, _plugins) = extension_control_state(temporary.path()).await?;
+                let workspace = state.workspace.registry.create_at(
+                    "preview-owner",
+                    crate::workspace::WorkspaceKind::General,
+                    temporary.path().join("workspace"),
+                )?;
+                let runtime = state.chat_runtime_for_scope(workspace.id.as_str()).await?;
+                let original = crate::chat_preview::ChatPreviewScope::capture(
+                    &runtime,
+                    "preview-conversation".into(),
+                )?;
+                let database = runtime.sqlite_database()?;
+                let database_id = database.database_id().to_owned();
+                let database_generation = database.product_data_generation().to_owned();
+                assert_eq!(
+                    original.workspace_generation,
+                    workspace.opaque_product_data_generation()
+                );
+                assert_eq!(
+                    original.workspace_generation,
+                    runtime.workspace_generation()
+                );
+                assert_ne!(original.workspace_generation, database_generation);
+                assert_eq!(original.database_id, database_id);
+                drop(database);
+                drop(runtime);
+
+                let project = temporary.path().join("relinked-project");
+                std::fs::create_dir_all(&project)?;
+                let linked = state
+                    .link_workspace_project_owned(&workspace.id, project)
+                    .await?;
+                assert_ne!(
+                    linked.opaque_product_data_generation(),
+                    original.workspace_generation
+                );
+                let current_runtime = state.chat_runtime_for_scope(workspace.id.as_str()).await?;
+                let current = crate::chat_preview::ChatPreviewScope::capture(
+                    &current_runtime,
+                    "preview-conversation".into(),
+                )?;
+                assert_eq!(
+                    current.workspace_generation,
+                    linked.opaque_product_data_generation()
+                );
+                assert_eq!(
+                    original.workspace_generation,
+                    workspace.opaque_product_data_generation()
+                );
+                assert_ne!(current.workspace_generation, original.workspace_generation);
+                assert_eq!(current.database_id, database_id);
+                assert_eq!(
+                    current_runtime.sqlite_database()?.product_data_generation(),
+                    database_generation
+                );
+                let global = crate::chat_preview::ChatPreviewScope::capture(
+                    &state.global_chat_runtime(),
+                    "global-preview".into(),
+                )?;
+                assert_eq!(global.workspace_id, "global");
+                assert_eq!(global.workspace_generation, "global");
+                Ok(())
+            }),
         )
         .await
-        .map_err(|error| error.to_string())?;
-        let mcp_runtime = Arc::new(crate::mcp_config_runtime::McpConfigRuntime::new(
-            root.join("mcp.json"),
-            Default::default(),
-        ));
-        let skill_root = root.join("skills");
-        std::fs::create_dir_all(&skill_root).map_err(|error| error.to_string())?;
-        let mut state = AppState::from_shared(
-            agent,
-            None,
-            Arc::new(crate::hitl::HitlDispatcher::new()),
-            None,
-            None,
-            Default::default(),
-            mcp_runtime,
-            crate::product_data_io::ProductDataIoService::new(),
-        )
-        .map_err(|error| error.to_string())?
-        .with_plugin_runtime(Some(Arc::clone(&plugin_runtime)));
-        state.skills_hub = Arc::new(tokio::sync::RwLock::new(
-            crate::skills_hub::SkillsHub::with_root(skill_root),
-        ));
-        state.extension_control = Arc::new(
-            crate::extension_control::ExtensionControlService::with_enabled_config_path(
-                root.join("enabled-skills.json"),
-            ),
-        );
-        state.workspace.global_execution_root = global_root;
-        state.workspace.registry = Arc::new(
-            WorkspaceRegistry::with_base_dir(root.join("workspace-registry"))
-                .map_err(|error| error.to_string())?,
-        );
-        state.tasks.runtime = Some(Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        ));
-        state.storage.chat_events = Arc::new(
-            crate::chat_event_log::ChatEventLog::open(
-                root.join("chat-events"),
-                crate::chat_event_log::ChatEventRetention::default(),
+    }
+
+    #[tokio::test]
+    async fn captured_runtime_keeps_chat_input_artifacts_tools_and_trace_on_original_database()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(
+                captured_runtime_keeps_chat_input_artifacts_tools_and_trace_on_original_database
             )
-            .map_err(|error| error.to_string())?,
         );
-        state.storage.tool_executions = Arc::new(
-            crate::tool_execution::ToolExecutionRepository::open(root.join("tool-executions"))
-                .map_err(|error| error.to_string())?,
+        isolated_extension_scenario(SELECTOR, Box::pin(async {
+        let temporary = extension_scenario_directory()?;
+        let (state, _pool, _plugins) = extension_control_state(temporary.path()).await?;
+        let first = state.workspace.registry.create_at(
+            "capture-a",
+            crate::workspace::WorkspaceKind::General,
+            temporary.path().join("workspace-a"),
+        )?;
+        let second = state.workspace.registry.create_at(
+            "capture-b",
+            crate::workspace::WorkspaceKind::General,
+            temporary.path().join("workspace-b"),
+        )?;
+        let runtime = state.chat_runtime_for_scope(first.id.as_str()).await?;
+        let database = runtime.business_database();
+        assert_eq!(
+            runtime
+                .task_runtime()
+                .ok_or("task runtime missing")?
+                .sqlite_database_id(),
+            Some(database.database_id())
         );
-        state.storage.conversation_archive =
-            Arc::new(crate::conversation_archive::ConversationArchiveStore::open(
-                root.join("conversation-visibility.json"),
-            )?);
-        state.agent_router = Arc::new(crate::agent_router::AgentRouter::new(root.join("router")));
-        state.set_pool(Arc::clone(&seed_pool));
-        Ok((Arc::new(state), seed_pool, plugin_runtime))
+        assert_eq!(
+            runtime.tool_executions().database_id()?,
+            database.database_id()
+        );
+        let expected_root = crate::workspace::layout::WorkspaceLayout::state_dir(&first.root);
+        assert_eq!(runtime.product_data_root(), expected_root);
+        assert_eq!(runtime.uploads_dir(), expected_root.join("uploads"));
+        assert_eq!(
+            runtime.artifact_config().root_dir,
+            expected_root.join("artifacts")
+        );
+        assert_eq!(
+            runtime.user_input_spill_dir(),
+            expected_root.join("artifacts/user-input")
+        );
+        let actual_trace = runtime
+            .primary_agent()
+            .read(|agent| agent.run_store().cloned())
+            .await
+            .ok_or("primary trace store missing")?;
+        assert!(Arc::ptr_eq(&actual_trace, &runtime.trace_store()));
+        assert_eq!(
+            runtime
+                .primary_agent()
+                .read(|agent| agent.tool_output_artifacts())
+                .await,
+            Some(runtime.artifact_config())
+        );
+        let address = crate::conversation_input::ConversationInputAddress {
+            workspace_id: first.id.to_string(),
+            conversation_id: "captured-conversation".into(),
+        };
+        let service = runtime.conversation_inputs();
+        let original = service
+            .submit(
+                address.clone(),
+                "original-input".into(),
+                "原工作区输入🙂".into(),
+                Vec::new(),
+            )
+            .await?;
+        let later = service
+            .submit(
+                address.clone(),
+                "later-input".into(),
+                "原工作区后续输入".into(),
+                Vec::new(),
+            )
+            .await?;
+        // Explicit global embedding access is the conflicting physical-owner decoy.
+        let global = state.conversation_inputs();
+        global
+            .submit(
+                address.clone(),
+                "original-input".into(),
+                "全局反控原输入".into(),
+                Vec::new(),
+            )
+            .await?;
+        global
+            .submit(
+                address.clone(),
+                "later-input".into(),
+                "全局反控后续输入".into(),
+                Vec::new(),
+            )
+            .await?;
+        let global_before = global.list(&address).await?;
+        let before = service.list(&address).await?;
+        service
+            .reorder(
+                &address,
+                before.queue_revision,
+                vec![
+                    later.identity.input_id.clone(),
+                    original.identity.input_id.clone(),
+                ],
+            )
+            .await?;
+        let global_after = global.list(&address).await?;
+        assert_eq!(global_after.queue_revision, global_before.queue_revision);
+        assert_eq!(
+            global_after
+                .items
+                .iter()
+                .map(|item| &item.receipt.identity)
+                .collect::<Vec<_>>(),
+            global_before
+                .items
+                .iter()
+                .map(|item| &item.receipt.identity)
+                .collect::<Vec<_>>()
+        );
+        state.switch_workspace_registered(second.id.clone()).await?;
+        let current = state.current_chat_runtime().await?;
+        assert_ne!(
+            current.business_database().database_id(),
+            database.database_id()
+        );
+        let retained = service.list(&address).await?;
+        assert_eq!(retained.items.len(), 2);
+        assert_eq!(
+            retained.items.first().map(|item| &item.receipt.identity),
+            Some(&later.identity)
+        );
+        assert!(current.conversation_inputs().list(&address).await.is_err());
+        let a_rows = database.read_blocking(None, |connection| {
+            connection.query_row("SELECT count(*) FROM echo_agent_chat_control WHERE control_kind='queued_input'", [],
+                |row| row.get::<_, i64>(0)).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+        })?;
+        assert_eq!(a_rows, 2);
+        drop(retained);
+        drop(service);
+        drop(runtime);
+        drop(current);
+        drop(database);
+        drop(actual_trace);
+        state.shutdown_workspace_runtimes().await?;
+        Ok(())
+
+        })
+        ).await
     }
 
     #[tokio::test]
     async fn reply_fork_native_switch_rejects_recreated_target_before_source_projection_changes()
     -> Result<(), String> {
-        let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let (state, _pool, _plugins) = extension_control_state(temporary.path()).await?;
-        let source = state
-            .workspace
-            .registry
-            .create_at(
-                "source",
-                crate::workspace::WorkspaceKind::General,
-                temporary.path().join("source"),
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(
+                reply_fork_native_switch_rejects_recreated_target_before_source_projection_changes
             )
-            .map_err(|error| error.to_string())?;
-        state
-            .switch_workspace_registered(source.id.clone())
-            .await
-            .map_err(|error| error.to_string())?;
-        let old = state
-            .workspace
-            .registry
-            .create_at(
-                "target",
-                crate::workspace::WorkspaceKind::General,
-                temporary.path().join("old-target"),
-            )
-            .map_err(|error| error.to_string())?;
-        let expected = old.opaque_product_data_generation();
-        let transition = state.workspace.transition.write().await;
-        let pending_state = state.clone();
-        let target_id = old.id.clone();
-        let pending = tokio::spawn(async move {
-            pending_state
-                .switch_workspace_registered_with_connection(target_id, None, Some(expected))
-                .await
-        });
-        tokio::task::yield_now().await;
-        assert!(!pending.is_finished());
-        state
-            .workspace
-            .registry
-            .delete(&old.id)
-            .map_err(|error| error.to_string())?;
-        let current = state
-            .workspace
-            .registry
-            .create_at(
-                "target",
-                crate::workspace::WorkspaceKind::General,
-                temporary.path().join("new-target"),
-            )
-            .map_err(|error| error.to_string())?;
-        assert_ne!(
-            current.opaque_product_data_generation(),
-            old.opaque_product_data_generation()
         );
-        drop(transition);
-        assert!(pending.await.map_err(|error| error.to_string())?.is_err());
-        assert_eq!(
-            state
-                .current_workspace()
-                .await
-                .map(|workspace| workspace.id),
-            Some(source.id)
-        );
-        state
-            .switch_workspace_registered_with_connection(
-                current.id.clone(),
-                None,
-                Some(current.opaque_product_data_generation()),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(
-            state
-                .current_workspace()
-                .await
-                .map(|workspace| workspace.id),
-            Some(current.id)
-        );
-        Ok(())
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temporary =
+                    extension_scenario_directory().map_err(|error| error.to_string())?;
+                let (state, _pool, _plugins) = extension_control_state(temporary.path()).await?;
+                let source = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "source",
+                        crate::workspace::WorkspaceKind::General,
+                        temporary.path().join("source"),
+                    )
+                    .map_err(|error| error.to_string())?;
+                state
+                    .switch_workspace_registered(source.id.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let old = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "target",
+                        crate::workspace::WorkspaceKind::General,
+                        temporary.path().join("old-target"),
+                    )
+                    .map_err(|error| error.to_string())?;
+                let expected = old.opaque_product_data_generation();
+                let transition = state.workspace.transition.write().await;
+                let pending_state = state.clone();
+                let target_id = old.id.clone();
+                let pending = tokio::spawn(async move {
+                    pending_state
+                        .switch_workspace_registered_with_connection(
+                            target_id,
+                            None,
+                            Some(expected),
+                        )
+                        .await
+                });
+                tokio::task::yield_now().await;
+                assert!(!pending.is_finished());
+                state
+                    .workspace
+                    .registry
+                    .delete(&old.id)
+                    .map_err(|error| error.to_string())?;
+                let current = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "target",
+                        crate::workspace::WorkspaceKind::General,
+                        temporary.path().join("new-target"),
+                    )
+                    .map_err(|error| error.to_string())?;
+                assert_ne!(
+                    current.opaque_product_data_generation(),
+                    old.opaque_product_data_generation()
+                );
+                drop(transition);
+                assert!(pending.await.map_err(|error| error.to_string())?.is_err());
+                assert_eq!(
+                    state
+                        .current_workspace()
+                        .await
+                        .map(|workspace| workspace.id),
+                    Some(source.id)
+                );
+                state
+                    .switch_workspace_registered_with_connection(
+                        current.id.clone(),
+                        None,
+                        Some(current.opaque_product_data_generation()),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                assert_eq!(
+                    state
+                        .current_workspace()
+                        .await
+                        .map(|workspace| workspace.id),
+                    Some(current.id)
+                );
+                Ok(())
+            }),
+        )
+        .await
     }
 
     #[tokio::test]
     async fn handoff_collision_preserves_both_workspace_conversations() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root_a = temp.path().join("workspace-a");
-        let root_b = temp.path().join("workspace-b");
-        std::fs::create_dir_all(&root_a).map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(&root_b).map_err(|error| error.to_string())?;
-        let (state, _, _) = extension_control_state(temp.path()).await?;
-        let workspace_a = state
-            .workspace
-            .registry
-            .create_at(
-                "workspace-a",
-                crate::workspace::WorkspaceKind::General,
-                root_a,
-            )
-            .map_err(|error| error.to_string())?;
-        let workspace_b = state
-            .workspace
-            .registry
-            .create_at(
-                "workspace-b",
-                crate::workspace::WorkspaceKind::General,
-                root_b,
-            )
-            .map_err(|error| error.to_string())?;
-        state
-            .switch_workspace(workspace_a)
-            .await
-            .map_err(|error| error.to_string())?;
-        state
-            .switch_workspace(workspace_b)
-            .await
-            .map_err(|error| error.to_string())?;
-        let destination = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        let source = state
-            .chat_runtime_for_scope("workspace-b")
-            .await
-            .map_err(|error| error.to_string())?;
-        for (runtime, title) in [(&destination, "Keep"), (&source, "Move")] {
-            runtime
-                .ensure_conversation(echo_agent::memory::NewConversation {
-                    conversation_id: "same-id".to_string(),
-                    user_id: "test".to_string(),
-                    agent_type: None,
-                    title: Some(title.to_string()),
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        let operation = AppStateAgentControlOps::new(&state);
-        let result = crate::agent_control::AgentControlAppOps::handoff_conversation(
-            &operation,
-            crate::agent_control::AgentHandoffRequest {
-                workspace_id: "workspace-b".to_string(),
-                conversation_id: "same-id".to_string(),
-                destination_workspace_id: "workspace-a".to_string(),
-                follow_up: None,
-            },
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(handoff_collision_preserves_both_workspace_conversations)
+        );
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let root_a = temp.path().join("workspace-a");
+                let root_b = temp.path().join("workspace-b");
+                std::fs::create_dir_all(&root_a).map_err(|error| error.to_string())?;
+                std::fs::create_dir_all(&root_b).map_err(|error| error.to_string())?;
+                let (state, _, _) = extension_control_state(temp.path()).await?;
+                let workspace_a = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "workspace-a",
+                        crate::workspace::WorkspaceKind::General,
+                        root_a,
+                    )
+                    .map_err(|error| error.to_string())?;
+                let workspace_b = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "workspace-b",
+                        crate::workspace::WorkspaceKind::General,
+                        root_b,
+                    )
+                    .map_err(|error| error.to_string())?;
+                state
+                    .switch_workspace(workspace_a)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                state
+                    .switch_workspace(workspace_b)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let destination = state
+                    .chat_runtime_for_scope("workspace-a")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let source = state
+                    .chat_runtime_for_scope("workspace-b")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                for (runtime, title) in [(&destination, "Keep"), (&source, "Move")] {
+                    runtime
+                        .ensure_conversation(echo_agent::memory::NewConversation {
+                            conversation_id: "same-id".to_string(),
+                            user_id: "test".to_string(),
+                            agent_type: None,
+                            title: Some(title.to_string()),
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                let operation = AppStateAgentControlOps::new(&state);
+                let result = crate::agent_control::AgentControlAppOps::handoff_conversation(
+                    &operation,
+                    crate::agent_control::AgentHandoffRequest {
+                        workspace_id: "workspace-b".to_string(),
+                        conversation_id: "same-id".to_string(),
+                        destination_workspace_id: "workspace-a".to_string(),
+                        follow_up: None,
+                    },
+                )
+                .await;
+                assert!(result.is_err());
+                for (runtime, title) in [(&destination, "Keep"), (&source, "Move")] {
+                    let stored = runtime
+                        .conversation_store()
+                        .ok_or_else(|| "conversation store missing".to_string())?
+                        .get_conversation("same-id")
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .ok_or_else(|| "conversation was deleted by collision".to_string())?;
+                    assert_eq!(stored.title.as_deref(), Some(title));
+                }
+                Ok(())
+            }),
         )
-        .await;
-        assert!(result.is_err());
-        for (runtime, title) in [(&destination, "Keep"), (&source, "Move")] {
-            let stored = runtime
-                .conversation_store()
-                .ok_or_else(|| "conversation store missing".to_string())?
-                .get_conversation("same-id")
-                .await
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| "conversation was deleted by collision".to_string())?;
-            assert_eq!(stored.title.as_deref(), Some(title));
-        }
-        Ok(())
+        .await
     }
 
     #[tokio::test]
     async fn handoff_retired_destination_and_reappeared_source_fail_closed() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let state = handoff_recovery_fixture(temp.path()).await?;
-        let source = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        source
-            .ensure_conversation(echo_agent::memory::NewConversation {
-                conversation_id: "round-trip".to_string(),
-                user_id: "test".to_string(),
-                agent_type: None,
-                title: Some("Move".to_string()),
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        let operation = AppStateAgentControlOps::new(&state);
-        let forward = crate::agent_control::AgentHandoffRequest {
-            workspace_id: "workspace-a".to_string(),
-            conversation_id: "round-trip".to_string(),
-            destination_workspace_id: "workspace-b".to_string(),
-            follow_up: None,
-        };
-        crate::agent_control::AgentControlAppOps::handoff_conversation(&operation, forward.clone())
-            .await
-            .map_err(|error| error.to_string())?;
-        let reverse = crate::agent_control::AgentHandoffRequest {
-            workspace_id: "workspace-b".to_string(),
-            conversation_id: "round-trip".to_string(),
-            destination_workspace_id: "workspace-a".to_string(),
-            follow_up: None,
-        };
-        assert!(
-            crate::agent_control::AgentControlAppOps::handoff_conversation(&operation, reverse)
-                .await
-                .is_err()
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(handoff_retired_destination_and_reappeared_source_fail_closed)
         );
-        assert!(
-            state
-                .storage
-                .conversation_archive
-                .pending_handoffs()?
-                .is_empty()
-        );
-        let source_store = source
-            .conversation_store()
-            .ok_or_else(|| "source store missing".to_string())?;
-        let tombstone = source_store
-            .get_projection_authority("round-trip")
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "source tombstone missing".to_string())?;
-        source_store
-            .ensure_projection_epoch(echo_agent::memory::EnsureConversationProjectionRequest {
-                conversation: echo_agent::memory::NewConversation {
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let state = handoff_recovery_fixture(temp.path()).await?;
+                let source = state
+                    .chat_runtime_for_scope("workspace-a")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                source
+                    .ensure_conversation(echo_agent::memory::NewConversation {
+                        conversation_id: "round-trip".to_string(),
+                        user_id: "test".to_string(),
+                        agent_type: None,
+                        title: Some("Move".to_string()),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let operation = AppStateAgentControlOps::new(&state);
+                let forward = crate::agent_control::AgentHandoffRequest {
+                    workspace_id: "workspace-a".to_string(),
                     conversation_id: "round-trip".to_string(),
-                    user_id: "test".to_string(),
-                    agent_type: None,
-                    title: Some("Move".to_string()),
-                },
-                expected_tombstone_epoch: Some(tombstone.epoch),
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(
-            crate::agent_control::AgentControlAppOps::handoff_conversation(&operation, forward)
+                    destination_workspace_id: "workspace-b".to_string(),
+                    follow_up: None,
+                };
+                crate::agent_control::AgentControlAppOps::handoff_conversation(
+                    &operation,
+                    forward.clone(),
+                )
                 .await
-                .is_err()
+                .map_err(|error| error.to_string())?;
+                let reverse = crate::agent_control::AgentHandoffRequest {
+                    workspace_id: "workspace-b".to_string(),
+                    conversation_id: "round-trip".to_string(),
+                    destination_workspace_id: "workspace-a".to_string(),
+                    follow_up: None,
+                };
+                assert!(
+                    crate::agent_control::AgentControlAppOps::handoff_conversation(
+                        &operation, reverse
+                    )
+                    .await
+                    .is_err()
+                );
+                assert!(
+                    state
+                        .storage
+                        .conversation_archive
+                        .pending_handoffs()
+                        .await?
+                        .is_empty()
+                );
+                let source_store = source
+                    .conversation_store()
+                    .ok_or_else(|| "source store missing".to_string())?;
+                let tombstone = source_store
+                    .get_projection_authority("round-trip")
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "source tombstone missing".to_string())?;
+                source_store
+                    .ensure_projection_epoch(
+                        echo_agent::memory::EnsureConversationProjectionRequest {
+                            conversation: echo_agent::memory::NewConversation {
+                                conversation_id: "round-trip".to_string(),
+                                user_id: "test".to_string(),
+                                agent_type: None,
+                                title: Some("Move".to_string()),
+                            },
+                            expected_tombstone_epoch: Some(tombstone.epoch),
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                assert!(
+                    crate::agent_control::AgentControlAppOps::handoff_conversation(
+                        &operation, forward
+                    )
+                    .await
+                    .is_err()
+                );
+                let destination = state
+                    .chat_runtime_for_scope("workspace-b")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let authority = destination
+                    .conversation_store()
+                    .ok_or_else(|| "destination store missing".to_string())?
+                    .get_projection_authority("round-trip")
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "destination authority missing".to_string())?;
+                assert_eq!(authority.epoch, 2);
+                assert!(
+                    source_store
+                        .get_conversation("round-trip")
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .is_some()
+                );
+                Ok(())
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn handoff_rejects_reserved_checkpoint_id_before_creating_destination()
+    -> Result<(), String> {
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(handoff_rejects_reserved_checkpoint_id_before_creating_destination)
         );
-        let destination = state
-            .chat_runtime_for_scope("workspace-b")
-            .await
-            .map_err(|error| error.to_string())?;
-        let authority = destination
-            .conversation_store()
-            .ok_or_else(|| "destination store missing".to_string())?
-            .get_projection_authority("round-trip")
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "destination authority missing".to_string())?;
-        assert_eq!(authority.epoch, 2);
-        assert!(
-            source_store
-                .get_conversation("round-trip")
-                .await
-                .map_err(|error| error.to_string())?
-                .is_some()
-        );
-        Ok(())
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let state = handoff_recovery_fixture(temp.path()).await?;
+                let id = r#"["echo-ordinary-runtime-v1","original","c35034f9-8f3d-4ecd-b023-a5a2ca609df2"]"#;
+                let source = state.chat_runtime_for_scope("workspace-b").await
+                    .map_err(|error| error.to_string())?;
+                let source_store = source.conversation_store()
+                    .ok_or_else(|| "source store missing".to_string())?;
+                // Seed an existing row directly through the underlying store.
+                source_store.ensure_projection_epoch(echo_agent::memory::EnsureConversationProjectionRequest {
+                    conversation: echo_agent::memory::NewConversation {
+                        conversation_id: id.into(),
+                        user_id: "test".into(),
+                        agent_type: None,
+                        title: Some("Keep".into()),
+                    },
+                    expected_tombstone_epoch: None,
+                }).await.map_err(|error| error.to_string())?;
+                let result = crate::agent_control::AgentControlAppOps::handoff_conversation(
+                    &AppStateAgentControlOps::new(&state),
+                    crate::agent_control::AgentHandoffRequest {
+                        workspace_id: "workspace-b".into(),
+                        conversation_id: id.into(),
+                        destination_workspace_id: "workspace-a".into(),
+                        follow_up: None,
+                    },
+                ).await;
+                let error = result.err().ok_or_else(|| "handoff accepted a reserved checkpoint ID".to_string())?;
+                assert!(error.to_string().contains("reserved for internal checkpoints"), "{error}");
+                let catalog = &state.storage.conversation_archive;
+                let operation_id = crate::conversation_archive::ConversationArchiveStore::handoff_operation_id(
+                    "workspace-b", "workspace-a", id,
+                )?;
+                assert!(catalog.handoff(&operation_id).await?.is_none());
+                assert!(catalog.completed_handoff(&operation_id).await?.is_none());
+                let destination = state.chat_runtime_for_scope("workspace-a").await
+                    .map_err(|error| error.to_string())?;
+                let destination_store = destination.conversation_store()
+                    .ok_or_else(|| "destination store missing".to_string())?;
+                assert!(destination_store.get_projection_authority(id).await
+                    .map_err(|error| error.to_string())?.is_none());
+                assert!(source_store.get_conversation(id).await
+                    .map_err(|error| error.to_string())?.is_some());
+                Ok(())
+            }),
+        ).await
     }
 
     async fn handoff_recovery_fixture(root: &std::path::Path) -> Result<Arc<AppState>, String> {
@@ -3811,13 +4850,17 @@ mod workspace_transition_tests {
                 "workspace-a",
                 conversation_id,
             )?;
-        state.storage.conversation_archive.prepare_handoff(
-            crate::conversation_archive::ConversationHandoffIntent {
+        state
+            .storage
+            .conversation_archive
+            .prepare_handoff(crate::conversation_archive::ConversationHandoffIntent {
                 operation_id: operation_id.clone(),
                 source_workspace_id: "workspace-b".to_string(),
                 destination_workspace_id: "workspace-a".to_string(),
                 conversation_id: conversation_id.to_string(),
                 source_epoch,
+                source_database_id: source.sqlite_database()?.database_id().to_string(),
+                destination_database_id: destination.sqlite_database()?.database_id().to_string(),
                 target_base_epoch,
                 source_fingerprint: AppStateAgentControlOps::handoff_source_fingerprint(
                     &conversation,
@@ -3826,112 +4869,354 @@ mod workspace_transition_tests {
                 .map_err(|error| error.to_string())?,
                 follow_up: None,
                 phase: crate::conversation_archive::ConversationHandoffPhase::Prepared,
-            },
-        )?;
+            })
+            .await?;
         Ok(operation_id)
     }
 
     #[tokio::test]
     async fn handoff_recovers_prepared_target_before_import() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let state = handoff_recovery_fixture(temp.path()).await?;
-        let source = state
-            .chat_runtime_for_scope("workspace-b")
-            .await
-            .map_err(|error| error.to_string())?;
-        let destination = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        for runtime in [&source, &destination] {
-            runtime
-                .ensure_conversation(echo_agent::memory::NewConversation {
-                    conversation_id: "prepared-cut".to_string(),
-                    user_id: "test".to_string(),
-                    agent_type: None,
-                    title: Some("Moved".to_string()),
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        let operation_id = prepare_handoff_recovery_intent(&state, "prepared-cut").await?;
-        assert!(
-            crate::conversation_archive::ConversationArchiveStore::open(
-                temp.path().join("conversation-visibility.json")
-            )?
-            .handoff(&operation_id)?
-            .is_some()
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(handoff_recovers_prepared_target_before_import)
         );
-        tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            state.recover_pending_conversation_handoffs(),
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let state = handoff_recovery_fixture(temp.path()).await?;
+                let source = state
+                    .chat_runtime_for_scope("workspace-b")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let destination = state
+                    .chat_runtime_for_scope("workspace-a")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                for runtime in [&source, &destination] {
+                    runtime
+                        .ensure_conversation(echo_agent::memory::NewConversation {
+                            conversation_id: "prepared-cut".to_string(),
+                            user_id: "test".to_string(),
+                            agent_type: None,
+                            title: Some("Moved".to_string()),
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                let operation_id = prepare_handoff_recovery_intent(&state, "prepared-cut").await?;
+                assert!(
+                    crate::conversation_archive::ConversationArchiveStore::open(
+                        state.storage.business_database.path().to_path_buf()
+                    )?
+                    .handoff(&operation_id)
+                    .await?
+                    .is_some()
+                );
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    state.recover_pending_conversation_handoffs(),
+                )
+                .await
+                .map_err(|_| "prepared handoff recovery did not settle".to_string())??;
+                let authority = destination
+                    .conversation_store()
+                    .ok_or_else(|| "destination store missing".to_string())?
+                    .get_projection_authority("prepared-cut")
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "destination authority missing".to_string())?;
+                assert_eq!(authority.epoch, 2);
+                assert!(
+                    source
+                        .conversation_store()
+                        .ok_or_else(|| "source store missing".to_string())?
+                        .get_conversation("prepared-cut")
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .is_none()
+                );
+                assert!(
+                    state
+                        .storage
+                        .conversation_archive
+                        .handoff(&operation_id)
+                        .await?
+                        .is_none()
+                );
+                assert!(
+                    state
+                        .storage
+                        .conversation_archive
+                        .completed_handoff(&operation_id)
+                        .await?
+                        .is_some()
+                );
+                Ok(())
+            }),
         )
         .await
-        .map_err(|_| "prepared handoff recovery did not settle".to_string())??;
-        let authority = destination
-            .conversation_store()
-            .ok_or_else(|| "destination store missing".to_string())?
-            .get_projection_authority("prepared-cut")
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "destination authority missing".to_string())?;
-        assert_eq!(authority.epoch, 2);
-        assert!(
-            source
-                .conversation_store()
-                .ok_or_else(|| "source store missing".to_string())?
-                .get_conversation("prepared-cut")
-                .await
-                .map_err(|error| error.to_string())?
-                .is_none()
-        );
-        assert!(
-            state
-                .storage
-                .conversation_archive
-                .handoff(&operation_id)?
-                .is_none()
-        );
-        assert!(
-            state
-                .storage
-                .conversation_archive
-                .completed_handoff(&operation_id)?
-                .is_some()
-        );
-        Ok(())
     }
 
     #[tokio::test]
     async fn pending_handoff_fences_both_turn_admissions_after_persist_failure()
     -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let state = handoff_recovery_fixture(temp.path()).await?;
-        let source = state
-            .chat_runtime_for_scope("workspace-b")
-            .await
-            .map_err(|error| error.to_string())?;
-        let destination = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        for runtime in [&source, &destination] {
-            runtime
-                .ensure_conversation(echo_agent::memory::NewConversation {
-                    conversation_id: "fenced-cut".to_string(),
-                    user_id: "test".to_string(),
-                    agent_type: None,
-                    title: Some("Move".to_string()),
-                })
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(pending_handoff_fences_both_turn_admissions_after_persist_failure)
+        );
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let state = handoff_recovery_fixture(temp.path()).await?;
+                let source = state
+                    .chat_runtime_for_scope("workspace-b")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let destination = state
+                    .chat_runtime_for_scope("workspace-a")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                for runtime in [&source, &destination] {
+                    runtime
+                        .ensure_conversation(echo_agent::memory::NewConversation {
+                            conversation_id: "fenced-cut".to_string(),
+                            user_id: "test".to_string(),
+                            agent_type: None,
+                            title: Some("Move".to_string()),
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                let operation_id = prepare_handoff_recovery_intent(&state, "fenced-cut").await?;
+                state
+                    .storage
+                    .conversation_archive
+                    .fail_next_persist_for_test();
+                assert!(
+                    state
+                        .storage
+                        .conversation_archive
+                        .advance_handoff(
+                            &operation_id,
+                            crate::conversation_archive::ConversationHandoffPhase::TargetImported,
+                        )
+                        .await
+                        .is_err()
+                );
+                for runtime in [&source, &destination] {
+                    let turn = runtime
+                        .begin_turn(
+                            &state.session.foreground_turns,
+                            crate::foreground_turn::ForegroundTurnSurface::Gui,
+                            "fenced-cut",
+                            "forbidden-turn",
+                        )
+                        .await;
+                    assert!(matches!(
+                        turn,
+                        Err(
+                            crate::conversation_deletion::ConversationDeletionError::HandoffPending(
+                                _
+                            )
+                        )
+                    ));
+                    assert!(matches!(
+                        runtime
+                            .begin_managed_replacement(
+                                &state.session.foreground_turns,
+                                "fenced-cut",
+                            )
+                            .await,
+                        Err(
+                            crate::conversation_deletion::ConversationDeletionError::HandoffPending(
+                                _
+                            )
+                        )
+                    ));
+                    assert!(matches!(
+                        runtime
+                            .ensure_conversation(echo_agent::memory::NewConversation {
+                                conversation_id: "fenced-cut".to_string(),
+                                user_id: "test".to_string(),
+                                agent_type: None,
+                                title: Some("Move".to_string()),
+                            },)
+                            .await,
+                        Err(
+                            crate::conversation_deletion::ConversationDeletionError::HandoffPending(
+                                _
+                            )
+                        )
+                    ));
+                    assert!(matches!(
+                        runtime
+                            .create_conversation(echo_agent::memory::NewConversation {
+                                conversation_id: "fenced-cut".to_string(),
+                                user_id: "test".to_string(),
+                                agent_type: None,
+                                title: Some("Move".to_string()),
+                            },)
+                            .await,
+                        Err(
+                            crate::conversation_deletion::ConversationDeletionError::HandoffPending(
+                                _
+                            )
+                        )
+                    ));
+                }
+                state.recover_pending_conversation_handoffs().await?;
+                assert!(
+                    state
+                        .storage
+                        .conversation_archive
+                        .completed_handoff(&operation_id)
+                        .await?
+                        .is_some()
+                );
+                Ok(())
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn handoff_boot_retires_abandoned_intent_after_target_rollback() -> Result<(), String> {
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(handoff_boot_retires_abandoned_intent_after_target_rollback)
+        );
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let state = handoff_recovery_fixture(temp.path()).await?;
+                let source = state
+                    .chat_runtime_for_scope("workspace-b")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let destination = state
+                    .chat_runtime_for_scope("workspace-a")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                for runtime in [&source, &destination] {
+                    runtime
+                        .ensure_conversation(echo_agent::memory::NewConversation {
+                            conversation_id: "rolled-back-cut".to_string(),
+                            user_id: "test".to_string(),
+                            agent_type: None,
+                            title: Some("Move".to_string()),
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                let operation_id =
+                    prepare_handoff_recovery_intent(&state, "rolled-back-cut").await?;
+                let admission = destination
+                    .begin_handoff_recovery(&state.session.foreground_turns, "rolled-back-cut")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                state
+                    .delete_conversation_tree_with_runtime(
+                        &destination,
+                        "rolled-back-cut",
+                        Some(admission),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                state.recover_pending_conversation_handoffs().await?;
+                assert!(
+                    state
+                        .storage
+                        .conversation_archive
+                        .handoff(&operation_id)
+                        .await?
+                        .is_none()
+                );
+                assert!(
+                    source
+                        .conversation_store()
+                        .ok_or_else(|| "source store missing".to_string())?
+                        .get_conversation("rolled-back-cut")
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .is_some()
+                );
+                Ok(())
+            }),
+        )
+        .await
+    }
+
+    struct ImportedTargetHandoffSnapshot {
+        operation_id: String,
+        source_path: std::path::PathBuf,
+        destination_path: std::path::PathBuf,
+        source_cut: (i64, bool),
+        destination_cut: (i64, bool),
+    }
+
+    // 完成原准备与真实关闭后，只向冷阶段传路径和不可变切点。
+    fn prepare_imported_target_handoff<'a>(
+        root: &'a std::path::Path,
+    ) -> futures::future::LocalBoxFuture<'a, Result<ImportedTargetHandoffSnapshot, String>> {
+        Box::pin(async move {
+            let state = handoff_recovery_fixture(root).await?;
+            let source = state
+                .chat_runtime_for_scope("workspace-b")
                 .await
                 .map_err(|error| error.to_string())?;
-        }
-        let operation_id = prepare_handoff_recovery_intent(&state, "fenced-cut").await?;
-        state
-            .storage
-            .conversation_archive
-            .fail_next_persist_for_test();
-        assert!(
+            let destination = state
+                .chat_runtime_for_scope("workspace-a")
+                .await
+                .map_err(|error| error.to_string())?;
+            for runtime in [&source, &destination] {
+                runtime
+                    .ensure_conversation(echo_agent::memory::NewConversation {
+                        conversation_id: "imported-cut".to_string(),
+                        user_id: "test".to_string(),
+                        agent_type: None,
+                        title: Some("Moved".to_string()),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            let operation_id = prepare_handoff_recovery_intent(&state, "imported-cut").await?;
+            destination
+                .conversation_visibility()?
+                .prepare_visibility_transfer(
+                    "workspace-a",
+                    "imported-cut",
+                    crate::conversation_archive::VisibilityTransfer {
+                        expected_epoch: 2,
+                        hidden_rows: Vec::new(),
+                    },
+                )
+                .await?;
+            let execution = destination
+                .agent_for_handoff("imported-cut")
+                .await
+                .map_err(|error| error.to_string())?;
+            crate::managed_conversation::replace_and_resume(
+                destination
+                    .conversation_store()
+                    .ok_or_else(|| "destination store missing".to_string())?
+                    .as_ref(),
+                destination
+                    .runtime_state_store()
+                    .ok_or_else(|| "destination runtime state missing".to_string())?
+                    .as_ref(),
+                &execution.agent(),
+                "imported-cut",
+                &[],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            drop(execution);
+            state
+                .internal_message_ids_scoped("workspace-a", "imported-cut")
+                .await?;
             state
                 .storage
                 .conversation_archive
@@ -3939,362 +5224,328 @@ mod workspace_transition_tests {
                     &operation_id,
                     crate::conversation_archive::ConversationHandoffPhase::TargetImported,
                 )
-                .is_err()
-        );
-        for runtime in [&source, &destination] {
-            let turn = runtime
+                .await?;
+            let phase_before = state
+                .storage
+                .conversation_archive
+                .handoff(&operation_id)
+                .await?
+                .ok_or_else(|| "prepared cold handoff disappeared before shutdown".to_string())?;
+            assert_eq!(
+                phase_before.phase,
+                crate::conversation_archive::ConversationHandoffPhase::TargetImported
+            );
+            let source_path = source.sqlite_database()?.path().to_path_buf();
+            let destination_path = destination.sqlite_database()?.path().to_path_buf();
+            let source_cut = retained_handoff_cut(&source_path)?;
+            let destination_cut = retained_handoff_cut(&destination_path)?;
+            assert!(source_cut.1);
+            assert_eq!(destination_cut, (2, true));
+            drop(source);
+            drop(destination);
+            handoff_fixture_phase("cold.settle.begin", None);
+            settle_extension_scenario_state(&state).await?;
+            handoff_fixture_phase("cold.settle.return", None);
+            let phase_after = state
+                .storage
+                .conversation_archive
+                .handoff(&operation_id)
+                .await?
+                .ok_or_else(|| "shutdown consumed the original pending handoff".to_string())?;
+            assert_eq!(phase_after.phase, phase_before.phase);
+            assert_eq!(retained_handoff_cut(&source_path)?, source_cut);
+            assert_eq!(retained_handoff_cut(&destination_path)?, destination_cut);
+            drop(state);
+            Ok(ImportedTargetHandoffSnapshot {
+                operation_id,
+                source_path,
+                destination_path,
+                source_cut,
+                destination_cut,
+            })
+        })
+    }
+
+    fn verify_imported_target_handoff_after_cold_reopen<'a>(
+        root: &'a std::path::Path,
+        snapshot: ImportedTargetHandoffSnapshot,
+    ) -> futures::future::LocalBoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let ImportedTargetHandoffSnapshot {
+                operation_id,
+                source_path,
+                destination_path,
+                source_cut,
+                destination_cut,
+            } = snapshot;
+            // Production compose owns cold recovery; observe it before the original
+            // explicit recover call below proves the same operation is idempotent.
+            handoff_fixture_phase("cold.reopen.construct", None);
+            let reopen = extension_control_state(root);
+            handoff_fixture_phase("cold.reopen.future", Some(std::mem::size_of_val(&reopen)));
+            let (state, _, _) = reopen.await?;
+            handoff_fixture_phase("cold.reopen.return", None);
+            assert!(
+                state
+                    .storage
+                    .conversation_archive
+                    .handoff(&operation_id)
+                    .await?
+                    .is_none()
+            );
+            assert!(
+                state
+                    .storage
+                    .conversation_archive
+                    .completed_handoff(&operation_id)
+                    .await?
+                    .is_some()
+            );
+            assert_eq!(retained_handoff_cut(&destination_path)?, destination_cut);
+            assert!(!retained_handoff_cut(&source_path)?.1);
+            let original_tombstone = retained_handoff_tombstone(&source_path)?;
+            assert_eq!(original_tombstone.0, "imported-cut");
+            assert_eq!(original_tombstone.1, source_cut.0);
+            assert_eq!(
+                original_tombstone.2,
+                echo_agent::memory::ConversationProjectionLifecycle::Deleted
+            );
+            for workspace in state
+                .workspace
+                .registry
+                .list()
+                .map_err(|error| error.to_string())?
+            {
+                state
+                    .switch_workspace(workspace)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            let source = state
+                .chat_runtime_for_scope("workspace-b")
+                .await
+                .map_err(|error| error.to_string())?;
+            let destination = state
+                .chat_runtime_for_scope("workspace-a")
+                .await
+                .map_err(|error| error.to_string())?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                state.recover_pending_conversation_handoffs(),
+            )
+            .await
+            .map_err(|_| "imported handoff recovery did not settle".to_string())??;
+            let authority = destination
+                .conversation_store()
+                .ok_or_else(|| "destination store missing".to_string())?
+                .get_projection_authority("imported-cut")
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "destination authority missing".to_string())?;
+            assert_eq!(authority.epoch, 2);
+            assert_eq!(
+                retained_handoff_tombstone(&source_path)?,
+                original_tombstone
+            );
+            assert!(
+                source
+                    .conversation_store()
+                    .ok_or_else(|| "source store missing".to_string())?
+                    .get_conversation("imported-cut")
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_none()
+            );
+            assert!(
+                state
+                    .storage
+                    .conversation_archive
+                    .handoff(&operation_id)
+                    .await?
+                    .is_none()
+            );
+            let request = crate::agent_control::AgentHandoffRequest {
+                workspace_id: "workspace-b".to_string(),
+                conversation_id: "imported-cut".to_string(),
+                destination_workspace_id: "workspace-a".to_string(),
+                follow_up: None,
+            };
+            let operation = AppStateAgentControlOps::new(&state);
+            let active_destination = destination
                 .begin_turn(
                     &state.session.foreground_turns,
                     crate::foreground_turn::ForegroundTurnSurface::Gui,
-                    "fenced-cut",
-                    "forbidden-turn",
+                    "imported-cut",
+                    "active-after-handoff",
                 )
-                .await;
-            assert!(matches!(
-                turn,
-                Err(crate::conversation_deletion::ConversationDeletionError::HandoffPending(_))
-            ));
-            assert!(matches!(
-                runtime
-                    .begin_managed_replacement(&state.session.foreground_turns, "fenced-cut",)
-                    .await,
-                Err(crate::conversation_deletion::ConversationDeletionError::HandoffPending(_))
-            ));
-            assert!(matches!(
-                runtime
-                    .ensure_conversation(echo_agent::memory::NewConversation {
-                        conversation_id: "fenced-cut".to_string(),
-                        user_id: "test".to_string(),
-                        agent_type: None,
-                        title: Some("Move".to_string()),
-                    },)
-                    .await,
-                Err(crate::conversation_deletion::ConversationDeletionError::HandoffPending(_))
-            ));
-            assert!(matches!(
-                runtime
-                    .create_conversation(echo_agent::memory::NewConversation {
-                        conversation_id: "fenced-cut".to_string(),
-                        user_id: "test".to_string(),
-                        agent_type: None,
-                        title: Some("Move".to_string()),
-                    },)
-                    .await,
-                Err(crate::conversation_deletion::ConversationDeletionError::HandoffPending(_))
-            ));
-        }
-        state.recover_pending_conversation_handoffs().await?;
-        assert!(
-            state
-                .storage
-                .conversation_archive
-                .completed_handoff(&operation_id)?
-                .is_some()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn handoff_boot_retires_abandoned_intent_after_target_rollback() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let state = handoff_recovery_fixture(temp.path()).await?;
-        let source = state
-            .chat_runtime_for_scope("workspace-b")
-            .await
-            .map_err(|error| error.to_string())?;
-        let destination = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        for runtime in [&source, &destination] {
-            runtime
-                .ensure_conversation(echo_agent::memory::NewConversation {
-                    conversation_id: "rolled-back-cut".to_string(),
-                    user_id: "test".to_string(),
-                    agent_type: None,
-                    title: Some("Move".to_string()),
-                })
                 .await
                 .map_err(|error| error.to_string())?;
-        }
-        let operation_id = prepare_handoff_recovery_intent(&state, "rolled-back-cut").await?;
-        let admission = destination
-            .begin_handoff_recovery(&state.session.foreground_turns, "rolled-back-cut")
+            let repeated = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                crate::agent_control::AgentControlAppOps::handoff_conversation(&operation, request),
+            )
             .await
+            .map_err(|_| "completed handoff retry waited for destination turn".to_string())?
             .map_err(|error| error.to_string())?;
-        state
-            .delete_conversation_tree_with_runtime(&destination, "rolled-back-cut", Some(admission))
-            .await
-            .map_err(|error| error.to_string())?;
-        state.recover_pending_conversation_handoffs().await?;
-        assert!(
-            state
-                .storage
-                .conversation_archive
-                .handoff(&operation_id)?
-                .is_none()
-        );
-        assert!(
-            source
-                .conversation_store()
-                .ok_or_else(|| "source store missing".to_string())?
-                .get_conversation("rolled-back-cut")
+            active_destination
+                .settle_after_observers(crate::chat_driver::TurnOutcome::Completed)
                 .await
-                .map_err(|error| error.to_string())?
-                .is_some()
-        );
-        Ok(())
+                .map_err(|error| error.to_string())?;
+            assert_eq!(repeated["messages_migrated"], 0);
+            assert_eq!(repeated["follow_up_delivered"], false);
+            assert!(
+                state
+                    .storage
+                    .conversation_archive
+                    .completed_handoff(&operation_id)
+                    .await?
+                    .is_some()
+            );
+            Ok(())
+        })
     }
 
     #[tokio::test]
     async fn handoff_recovers_imported_target_without_second_epoch() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let state = handoff_recovery_fixture(temp.path()).await?;
-        let source = state
-            .chat_runtime_for_scope("workspace-b")
-            .await
-            .map_err(|error| error.to_string())?;
-        let destination = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        for runtime in [&source, &destination] {
-            runtime
-                .ensure_conversation(echo_agent::memory::NewConversation {
-                    conversation_id: "imported-cut".to_string(),
-                    user_id: "test".to_string(),
-                    agent_type: None,
-                    title: Some("Moved".to_string()),
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        let operation_id = prepare_handoff_recovery_intent(&state, "imported-cut").await?;
-        state
-            .storage
-            .conversation_archive
-            .prepare_visibility_transfer(
-                "workspace-a",
-                "imported-cut",
-                crate::conversation_archive::VisibilityTransfer {
-                    expected_epoch: 2,
-                    hidden_rows: Vec::new(),
-                },
-            )?;
-        let execution = destination
-            .agent_for_handoff("imported-cut")
-            .await
-            .map_err(|error| error.to_string())?;
-        crate::managed_conversation::replace_and_resume(
-            destination
-                .conversation_store()
-                .ok_or_else(|| "destination store missing".to_string())?
-                .as_ref(),
-            destination
-                .runtime_state_store()
-                .ok_or_else(|| "destination runtime state missing".to_string())?
-                .as_ref(),
-            &execution.agent(),
-            "imported-cut",
-            &[],
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(handoff_recovers_imported_target_without_second_epoch)
+        );
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let snapshot = prepare_imported_target_handoff(temp.path()).await?;
+                verify_imported_target_handoff_after_cold_reopen(temp.path(), snapshot).await
+            }),
         )
         .await
-        .map_err(|error| error.to_string())?;
-        drop(execution);
-        state
-            .internal_message_ids_scoped("workspace-a", "imported-cut")
-            .await?;
-        state.storage.conversation_archive.advance_handoff(
-            &operation_id,
-            crate::conversation_archive::ConversationHandoffPhase::TargetImported,
-        )?;
-        drop(source);
-        drop(destination);
-        drop(state);
-        let (state, _, _) = extension_control_state(temp.path()).await?;
-        for workspace in state
-            .workspace
-            .registry
-            .list()
-            .map_err(|error| error.to_string())?
-        {
-            state
-                .switch_workspace(workspace)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        let source = state
-            .chat_runtime_for_scope("workspace-b")
-            .await
-            .map_err(|error| error.to_string())?;
-        let destination = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            state.recover_pending_conversation_handoffs(),
-        )
-        .await
-        .map_err(|_| "imported handoff recovery did not settle".to_string())??;
-        let authority = destination
-            .conversation_store()
-            .ok_or_else(|| "destination store missing".to_string())?
-            .get_projection_authority("imported-cut")
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "destination authority missing".to_string())?;
-        assert_eq!(authority.epoch, 2);
-        assert!(
-            source
-                .conversation_store()
-                .ok_or_else(|| "source store missing".to_string())?
-                .get_conversation("imported-cut")
-                .await
-                .map_err(|error| error.to_string())?
-                .is_none()
-        );
-        assert!(
-            state
-                .storage
-                .conversation_archive
-                .handoff(&operation_id)?
-                .is_none()
-        );
-        let request = crate::agent_control::AgentHandoffRequest {
-            workspace_id: "workspace-b".to_string(),
-            conversation_id: "imported-cut".to_string(),
-            destination_workspace_id: "workspace-a".to_string(),
-            follow_up: None,
-        };
-        let operation = AppStateAgentControlOps::new(&state);
-        let active_destination = destination
-            .begin_turn(
-                &state.session.foreground_turns,
-                crate::foreground_turn::ForegroundTurnSurface::Gui,
-                "imported-cut",
-                "active-after-handoff",
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        let repeated = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            crate::agent_control::AgentControlAppOps::handoff_conversation(&operation, request),
-        )
-        .await
-        .map_err(|_| "completed handoff retry waited for destination turn".to_string())?
-        .map_err(|error| error.to_string())?;
-        active_destination
-            .settle_after_observers(crate::chat_driver::TurnOutcome::Completed)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(repeated["messages_migrated"], 0);
-        assert_eq!(repeated["follow_up_delivered"], false);
-        assert!(
-            state
-                .storage
-                .conversation_archive
-                .completed_handoff(&operation_id)?
-                .is_some()
-        );
-        Ok(())
     }
 
     #[tokio::test]
     async fn handoff_recovers_after_source_retirement_before_completion() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let state = handoff_recovery_fixture(temp.path()).await?;
-        let source = state
-            .chat_runtime_for_scope("workspace-b")
-            .await
-            .map_err(|error| error.to_string())?;
-        let destination = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        for runtime in [&source, &destination] {
-            runtime
-                .ensure_conversation(echo_agent::memory::NewConversation {
-                    conversation_id: "retired-cut".to_string(),
-                    user_id: "test".to_string(),
-                    agent_type: None,
-                    title: Some("Moved".to_string()),
-                })
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(handoff_recovers_after_source_retirement_before_completion)
+        );
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let state = handoff_recovery_fixture(temp.path()).await?;
+                let source = state
+                    .chat_runtime_for_scope("workspace-b")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let destination = state
+                    .chat_runtime_for_scope("workspace-a")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                for runtime in [&source, &destination] {
+                    runtime
+                        .ensure_conversation(echo_agent::memory::NewConversation {
+                            conversation_id: "retired-cut".to_string(),
+                            user_id: "test".to_string(),
+                            agent_type: None,
+                            title: Some("Moved".to_string()),
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                let operation_id = prepare_handoff_recovery_intent(&state, "retired-cut").await?;
+                destination
+                    .conversation_visibility()?
+                    .prepare_visibility_transfer(
+                        "workspace-a",
+                        "retired-cut",
+                        crate::conversation_archive::VisibilityTransfer {
+                            expected_epoch: 2,
+                            hidden_rows: Vec::new(),
+                        },
+                    )
+                    .await?;
+                let execution = destination
+                    .agent_for_handoff("retired-cut")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                crate::managed_conversation::replace_and_resume(
+                    destination
+                        .conversation_store()
+                        .ok_or_else(|| "destination store missing".to_string())?
+                        .as_ref(),
+                    destination
+                        .runtime_state_store()
+                        .ok_or_else(|| "destination runtime state missing".to_string())?
+                        .as_ref(),
+                    &execution.agent(),
+                    "retired-cut",
+                    &[],
+                )
                 .await
                 .map_err(|error| error.to_string())?;
-        }
-        let operation_id = prepare_handoff_recovery_intent(&state, "retired-cut").await?;
-        state
-            .storage
-            .conversation_archive
-            .prepare_visibility_transfer(
-                "workspace-a",
-                "retired-cut",
-                crate::conversation_archive::VisibilityTransfer {
-                    expected_epoch: 2,
-                    hidden_rows: Vec::new(),
-                },
-            )?;
-        let execution = destination
-            .agent_for_handoff("retired-cut")
-            .await
-            .map_err(|error| error.to_string())?;
-        crate::managed_conversation::replace_and_resume(
-            destination
-                .conversation_store()
-                .ok_or_else(|| "destination store missing".to_string())?
-                .as_ref(),
-            destination
-                .runtime_state_store()
-                .ok_or_else(|| "destination runtime state missing".to_string())?
-                .as_ref(),
-            &execution.agent(),
-            "retired-cut",
-            &[],
+                drop(execution);
+                state
+                    .internal_message_ids_scoped("workspace-a", "retired-cut")
+                    .await?;
+                state
+                    .storage
+                    .conversation_archive
+                    .advance_handoff(
+                        &operation_id,
+                        crate::conversation_archive::ConversationHandoffPhase::TargetImported,
+                    )
+                    .await?;
+                let source_admission = source
+                    .begin_handoff_recovery(&state.session.foreground_turns, "retired-cut")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                state
+                    .delete_conversation_tree_with_runtime(
+                        &source,
+                        "retired-cut",
+                        Some(source_admission),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                state
+                    .storage
+                    .conversation_archive
+                    .advance_handoff(
+                        &operation_id,
+                        crate::conversation_archive::ConversationHandoffPhase::SourceRetired,
+                    )
+                    .await?;
+                state.recover_pending_conversation_handoffs().await?;
+                let receipt = state
+                    .storage
+                    .conversation_archive
+                    .completed_handoff(&operation_id)
+                    .await?
+                    .ok_or_else(|| "handoff completion receipt missing".to_string())?;
+                assert_eq!(receipt.message_count, 0);
+                assert!(
+                    state
+                        .storage
+                        .conversation_archive
+                        .handoff(&operation_id)
+                        .await?
+                        .is_none()
+                );
+                Ok(())
+            }),
         )
         .await
-        .map_err(|error| error.to_string())?;
-        drop(execution);
-        state
-            .internal_message_ids_scoped("workspace-a", "retired-cut")
-            .await?;
-        state.storage.conversation_archive.advance_handoff(
-            &operation_id,
-            crate::conversation_archive::ConversationHandoffPhase::TargetImported,
-        )?;
-        let source_admission = source
-            .begin_handoff_recovery(&state.session.foreground_turns, "retired-cut")
-            .await
-            .map_err(|error| error.to_string())?;
-        state
-            .delete_conversation_tree_with_runtime(&source, "retired-cut", Some(source_admission))
-            .await
-            .map_err(|error| error.to_string())?;
-        state.storage.conversation_archive.advance_handoff(
-            &operation_id,
-            crate::conversation_archive::ConversationHandoffPhase::SourceRetired,
-        )?;
-        state.recover_pending_conversation_handoffs().await?;
-        let receipt = state
-            .storage
-            .conversation_archive
-            .completed_handoff(&operation_id)?
-            .ok_or_else(|| "handoff completion receipt missing".to_string())?;
-        assert_eq!(receipt.message_count, 0);
-        assert!(
-            state
-                .storage
-                .conversation_archive
-                .handoff(&operation_id)?
-                .is_none()
-        );
-        Ok(())
     }
 
     #[tokio::test]
     async fn handoff_preserves_hidden_internal_rows_under_new_destination_ids() -> Result<(), String>
     {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(handoff_preserves_hidden_internal_rows_under_new_destination_ids)
+        );
+        isolated_extension_scenario(SELECTOR, Box::pin(async {
+        let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
         let root_a = temp.path().join("workspace-a");
         let root_b = temp.path().join("workspace-b");
         std::fs::create_dir_all(&root_a).map_err(|error| error.to_string())?;
@@ -4386,20 +5637,21 @@ mod workspace_transition_tests {
             .filter_map(|row| row.id)
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(hidden_ids.len(), 2);
-        state.storage.conversation_archive.prepare_internal_turn(
-            "workspace-b",
-            "move-hidden",
-            epoch,
-            "delivery-source",
-            1,
-            "internal instruction",
-        )?;
-        state.storage.conversation_archive.settle_internal_turn(
-            "workspace-b",
-            "move-hidden",
-            "delivery-source",
-            hidden_ids,
-        )?;
+        source
+            .conversation_visibility()?
+            .prepare_internal_turn(
+                "workspace-b",
+                "move-hidden",
+                epoch,
+                "delivery-source",
+                1,
+                "internal instruction",
+            )
+            .await?;
+        source
+            .conversation_visibility()?
+            .settle_internal_turn("workspace-b", "move-hidden", "delivery-source", hidden_ids)
+            .await?;
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         source
@@ -4480,514 +5732,585 @@ mod workspace_transition_tests {
                 .is_none()
         );
         Ok(())
+
+        })
+        ).await
     }
 
     #[tokio::test]
     async fn handoff_invalid_import_rolls_back_only_new_destination() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root_a = temp.path().join("workspace-a");
-        let root_b = temp.path().join("workspace-b");
-        std::fs::create_dir_all(&root_a).map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(&root_b).map_err(|error| error.to_string())?;
-        let (state, _, _) = extension_control_state(temp.path()).await?;
-        let workspace_a = state
-            .workspace
-            .registry
-            .create_at(
-                "workspace-a",
-                crate::workspace::WorkspaceKind::General,
-                root_a,
-            )
-            .map_err(|error| error.to_string())?;
-        let workspace_b = state
-            .workspace
-            .registry
-            .create_at(
-                "workspace-b",
-                crate::workspace::WorkspaceKind::General,
-                root_b,
-            )
-            .map_err(|error| error.to_string())?;
-        state
-            .switch_workspace(workspace_a)
-            .await
-            .map_err(|error| error.to_string())?;
-        state
-            .switch_workspace(workspace_b)
-            .await
-            .map_err(|error| error.to_string())?;
-        let source = state
-            .chat_runtime_for_scope("workspace-b")
-            .await
-            .map_err(|error| error.to_string())?;
-        let source_store = source
-            .conversation_store()
-            .ok_or_else(|| "source store missing".to_string())?;
-        source_store
-            .create_conversation(echo_agent::memory::NewConversation {
-                conversation_id: "busy-source".to_string(),
-                user_id: "test".to_string(),
-                agent_type: None,
-                title: Some("Source".to_string()),
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        source_store
-            .save_messages(
-                "busy-source",
-                &[echo_agent::memory::StoredMessage {
-                    id: None,
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(handoff_invalid_import_rolls_back_only_new_destination)
+        );
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let root_a = temp.path().join("workspace-a");
+                let root_b = temp.path().join("workspace-b");
+                std::fs::create_dir_all(&root_a).map_err(|error| error.to_string())?;
+                std::fs::create_dir_all(&root_b).map_err(|error| error.to_string())?;
+                let (state, _, _) = extension_control_state(temp.path()).await?;
+                let workspace_a = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "workspace-a",
+                        crate::workspace::WorkspaceKind::General,
+                        root_a,
+                    )
+                    .map_err(|error| error.to_string())?;
+                let workspace_b = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "workspace-b",
+                        crate::workspace::WorkspaceKind::General,
+                        root_b,
+                    )
+                    .map_err(|error| error.to_string())?;
+                state
+                    .switch_workspace(workspace_a)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                state
+                    .switch_workspace(workspace_b)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let source = state
+                    .chat_runtime_for_scope("workspace-b")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let source_store = source
+                    .conversation_store()
+                    .ok_or_else(|| "source store missing".to_string())?;
+                source_store
+                    .create_conversation(echo_agent::memory::NewConversation {
+                        conversation_id: "busy-source".to_string(),
+                        user_id: "test".to_string(),
+                        agent_type: None,
+                        title: Some("Source".to_string()),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                source_store
+                    .save_messages(
+                        "busy-source",
+                        &[echo_agent::memory::StoredMessage {
+                            id: None,
+                            conversation_id: "busy-source".to_string(),
+                            role: "invalid-role".to_string(),
+                            content: Some("cannot restore".to_string()),
+                            attachments_json: None,
+                            tool_calls_json: None,
+                            tool_result_json: None,
+                            created_at: Utc::now().to_rfc3339(),
+                        }],
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let operation = AppStateAgentControlOps::new(&state);
+                let request = crate::agent_control::AgentHandoffRequest {
+                    workspace_id: "workspace-b".to_string(),
                     conversation_id: "busy-source".to_string(),
-                    role: "invalid-role".to_string(),
-                    content: Some("cannot restore".to_string()),
-                    attachments_json: None,
-                    tool_calls_json: None,
-                    tool_result_json: None,
-                    created_at: Utc::now().to_rfc3339(),
-                }],
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        let operation = AppStateAgentControlOps::new(&state);
-        let request = crate::agent_control::AgentHandoffRequest {
-            workspace_id: "workspace-b".to_string(),
-            conversation_id: "busy-source".to_string(),
-            destination_workspace_id: "workspace-a".to_string(),
-            follow_up: None,
-        };
-        let active = state
-            .begin_conversation_turn_owned(
-                crate::foreground_turn::ForegroundTurnSurface::Gui,
-                "busy-source",
-                "active-turn",
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        let active_result = crate::agent_control::AgentControlAppOps::handoff_conversation(
-            &operation,
-            request.clone(),
-        )
-        .await;
-        assert!(active_result.is_err());
-        let destination = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(
-            destination
-                .conversation_store()
-                .ok_or_else(|| "destination store missing".to_string())?
-                .get_conversation("busy-source")
-                .await
-                .map_err(|error| error.to_string())?
-                .is_none()
-        );
-        drop(active);
-        let result =
-            crate::agent_control::AgentControlAppOps::handoff_conversation(&operation, request)
+                    destination_workspace_id: "workspace-a".to_string(),
+                    follow_up: None,
+                };
+                let active = state
+                    .begin_conversation_turn_owned(
+                        crate::foreground_turn::ForegroundTurnSurface::Gui,
+                        "busy-source",
+                        "active-turn",
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let active_result = crate::agent_control::AgentControlAppOps::handoff_conversation(
+                    &operation,
+                    request.clone(),
+                )
                 .await;
-        assert!(result.is_err());
-        let destination = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(
-            destination
-                .conversation_store()
-                .ok_or_else(|| "destination store missing".to_string())?
-                .get_conversation("busy-source")
-                .await
-                .map_err(|error| error.to_string())?
-                .is_none()
-        );
-        assert!(
-            source_store
-                .get_conversation("busy-source")
-                .await
-                .map_err(|error| error.to_string())?
-                .is_some()
-        );
-        Ok(())
+                assert!(active_result.is_err());
+                let destination = state
+                    .chat_runtime_for_scope("workspace-a")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                assert!(
+                    destination
+                        .conversation_store()
+                        .ok_or_else(|| "destination store missing".to_string())?
+                        .get_conversation("busy-source")
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .is_none()
+                );
+                drop(active);
+                let result = crate::agent_control::AgentControlAppOps::handoff_conversation(
+                    &operation, request,
+                )
+                .await;
+                assert!(result.is_err());
+                let destination = state
+                    .chat_runtime_for_scope("workspace-a")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                assert!(
+                    destination
+                        .conversation_store()
+                        .ok_or_else(|| "destination store missing".to_string())?
+                        .get_conversation("busy-source")
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .is_none()
+                );
+                assert!(
+                    source_store
+                        .get_conversation("busy-source")
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .is_some()
+                );
+                Ok(())
+            }),
+        )
+        .await
     }
 
     #[tokio::test]
     async fn handoff_source_retirement_failure_rolls_back_new_destination() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root_a = temp.path().join("workspace-a");
-        let root_b = temp.path().join("workspace-b");
-        std::fs::create_dir_all(&root_a).map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(&root_b).map_err(|error| error.to_string())?;
-        let (state, _, _) = extension_control_state(temp.path()).await?;
-        let workspace_a = state
-            .workspace
-            .registry
-            .create_at(
-                "workspace-a",
-                crate::workspace::WorkspaceKind::General,
-                root_a,
-            )
-            .map_err(|error| error.to_string())?;
-        let workspace_b = state
-            .workspace
-            .registry
-            .create_at(
-                "workspace-b",
-                crate::workspace::WorkspaceKind::General,
-                root_b,
-            )
-            .map_err(|error| error.to_string())?;
-        state
-            .switch_workspace(workspace_a)
-            .await
-            .map_err(|error| error.to_string())?;
-        state
-            .switch_workspace(workspace_b)
-            .await
-            .map_err(|error| error.to_string())?;
-        let source = state
-            .chat_runtime_for_scope("workspace-b")
-            .await
-            .map_err(|error| error.to_string())?;
-        source
-            .ensure_conversation(echo_agent::memory::NewConversation {
-                conversation_id: "source-fault".to_string(),
-                user_id: "test".to_string(),
-                agent_type: None,
-                title: Some("Source".to_string()),
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        source.deletions.fail_next_initial_tombstone_for_test();
-        let operation = AppStateAgentControlOps::new(&state);
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            crate::agent_control::AgentControlAppOps::handoff_conversation(
-                &operation,
-                crate::agent_control::AgentHandoffRequest {
-                    workspace_id: "workspace-b".to_string(),
-                    conversation_id: "source-fault".to_string(),
-                    destination_workspace_id: "workspace-a".to_string(),
-                    follow_up: None,
-                },
-            ),
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(handoff_source_retirement_failure_rolls_back_new_destination)
+        );
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let root_a = temp.path().join("workspace-a");
+                let root_b = temp.path().join("workspace-b");
+                std::fs::create_dir_all(&root_a).map_err(|error| error.to_string())?;
+                std::fs::create_dir_all(&root_b).map_err(|error| error.to_string())?;
+                let (state, _, _) = extension_control_state(temp.path()).await?;
+                let workspace_a = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "workspace-a",
+                        crate::workspace::WorkspaceKind::General,
+                        root_a,
+                    )
+                    .map_err(|error| error.to_string())?;
+                let workspace_b = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "workspace-b",
+                        crate::workspace::WorkspaceKind::General,
+                        root_b,
+                    )
+                    .map_err(|error| error.to_string())?;
+                state
+                    .switch_workspace(workspace_a)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                state
+                    .switch_workspace(workspace_b)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let source = state
+                    .chat_runtime_for_scope("workspace-b")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                source
+                    .ensure_conversation(echo_agent::memory::NewConversation {
+                        conversation_id: "source-fault".to_string(),
+                        user_id: "test".to_string(),
+                        agent_type: None,
+                        title: Some("Source".to_string()),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                source.deletions.fail_next_initial_tombstone_for_test();
+                let operation = AppStateAgentControlOps::new(&state);
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    crate::agent_control::AgentControlAppOps::handoff_conversation(
+                        &operation,
+                        crate::agent_control::AgentHandoffRequest {
+                            workspace_id: "workspace-b".to_string(),
+                            conversation_id: "source-fault".to_string(),
+                            destination_workspace_id: "workspace-a".to_string(),
+                            follow_up: None,
+                        },
+                    ),
+                )
+                .await
+                .map_err(|_| "faulted handoff did not settle".to_string())?;
+                assert!(result.is_err());
+                let destination = state
+                    .chat_runtime_for_scope("workspace-a")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                assert!(
+                    destination
+                        .conversation_store()
+                        .ok_or_else(|| "destination store missing".to_string())?
+                        .get_conversation("source-fault")
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .is_none()
+                );
+                assert!(
+                    source
+                        .conversation_store()
+                        .ok_or_else(|| "source store missing".to_string())?
+                        .get_conversation("source-fault")
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .is_some()
+                );
+                drop(source);
+                drop(destination);
+                drop(operation);
+                settle_expected_source_retirement_failure(&state).await?;
+                Ok(())
+            }),
         )
         .await
-        .map_err(|_| "faulted handoff did not settle".to_string())?;
-        assert!(result.is_err());
-        let destination = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(
-            destination
-                .conversation_store()
-                .ok_or_else(|| "destination store missing".to_string())?
-                .get_conversation("source-fault")
-                .await
-                .map_err(|error| error.to_string())?
-                .is_none()
-        );
-        assert!(
-            source
-                .conversation_store()
-                .ok_or_else(|| "source store missing".to_string())?
-                .get_conversation("source-fault")
-                .await
-                .map_err(|error| error.to_string())?
-                .is_some()
-        );
-        Ok(())
     }
 
     #[tokio::test]
     async fn managed_replacement_guard_blocks_new_turn_until_hydration_finishes()
     -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let workspace_root = temp.path().join("workspace-a");
-        std::fs::create_dir_all(&workspace_root).map_err(|error| error.to_string())?;
-        let (state, _, _) = extension_control_state(temp.path()).await?;
-        let registered = state
-            .workspace
-            .registry
-            .create_at(
-                "workspace-a",
-                crate::workspace::WorkspaceKind::General,
-                workspace_root,
-            )
-            .map_err(|error| error.to_string())?;
-        state
-            .switch_workspace(registered)
-            .await
-            .map_err(|error| error.to_string())?;
-        let runtime = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        runtime
-            .ensure_conversation(echo_agent::memory::NewConversation {
-                conversation_id: "replace-guard".to_string(),
-                user_id: "test".to_string(),
-                agent_type: None,
-                title: None,
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        let admission = runtime
-            .begin_managed_replacement(&state.session.foreground_turns, "replace-guard")
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(
-            state
-                .session
-                .foreground_turns
-                .begin_scoped(
-                    "workspace-a",
-                    crate::foreground_turn::ForegroundTurnSurface::Gui,
-                    "replace-guard",
-                    "blocked-turn",
-                )
-                .is_err()
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(managed_replacement_guard_blocks_new_turn_until_hydration_finishes)
         );
-        drop(admission);
-        let accepted = state
-            .begin_conversation_turn_owned(
-                crate::foreground_turn::ForegroundTurnSurface::Gui,
-                "replace-guard",
-                "accepted-turn",
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        drop(accepted);
-        Ok(())
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let workspace_root = temp.path().join("workspace-a");
+                std::fs::create_dir_all(&workspace_root).map_err(|error| error.to_string())?;
+                let (state, _, _) = extension_control_state(temp.path()).await?;
+                let registered = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "workspace-a",
+                        crate::workspace::WorkspaceKind::General,
+                        workspace_root,
+                    )
+                    .map_err(|error| error.to_string())?;
+                state
+                    .switch_workspace(registered)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let runtime = state
+                    .chat_runtime_for_scope("workspace-a")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                runtime
+                    .ensure_conversation(echo_agent::memory::NewConversation {
+                        conversation_id: "replace-guard".to_string(),
+                        user_id: "test".to_string(),
+                        agent_type: None,
+                        title: None,
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let admission = runtime
+                    .begin_managed_replacement(&state.session.foreground_turns, "replace-guard")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                assert!(
+                    state
+                        .session
+                        .foreground_turns
+                        .begin_scoped(
+                            "workspace-a",
+                            crate::foreground_turn::ForegroundTurnSurface::Gui,
+                            "replace-guard",
+                            "blocked-turn",
+                        )
+                        .is_err()
+                );
+                drop(admission);
+                let accepted = state
+                    .begin_conversation_turn_owned(
+                        crate::foreground_turn::ForegroundTurnSurface::Gui,
+                        "replace-guard",
+                        "accepted-turn",
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                drop(accepted);
+                Ok(())
+            }),
+        )
+        .await
     }
 
     #[tokio::test]
     async fn branch_import_failure_releases_owners_before_aggregate_rollback() -> Result<(), String>
     {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join("workspace-a");
-        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-        let (state, _, _) = extension_control_state(temp.path()).await?;
-        let workspace = state
-            .workspace
-            .registry
-            .create_at(
-                "workspace-a",
-                crate::workspace::WorkspaceKind::General,
-                root,
-            )
-            .map_err(|error| error.to_string())?;
-        state
-            .switch_workspace(workspace)
-            .await
-            .map_err(|error| error.to_string())?;
-        let runtime = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        runtime
-            .ensure_conversation(echo_agent::memory::NewConversation {
-                conversation_id: "failed-branch".to_string(),
-                user_id: "test".to_string(),
-                agent_type: None,
-                title: None,
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        let admission = runtime
-            .begin_managed_replacement(&state.session.foreground_turns, "failed-branch")
-            .await
-            .map_err(|error| error.to_string())?;
-        let execution = runtime
-            .agent_for("failed-branch")
-            .await
-            .map_err(|error| error.to_string())?;
-        let store = runtime
-            .conversation_store()
-            .ok_or_else(|| "conversation store missing".to_string())?;
-        let runtime_state = runtime
-            .runtime_state_store()
-            .ok_or_else(|| "runtime state store missing".to_string())?;
-        let failed = crate::managed_conversation::replace_and_resume(
-            store.as_ref(),
-            runtime_state.as_ref(),
-            &execution.agent(),
-            "failed-branch",
-            &[echo_agent::memory::StoredMessage {
-                id: None,
-                conversation_id: "failed-branch".to_string(),
-                role: "invalid-role".to_string(),
-                content: Some("invalid".to_string()),
-                attachments_json: None,
-                tool_calls_json: None,
-                tool_result_json: None,
-                created_at: Utc::now().to_rfc3339(),
-            }],
-        )
-        .await;
-        assert!(failed.is_err());
-        drop(execution);
-        drop(admission);
-        let receipt = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            state.delete_conversation_scoped("workspace-a", "failed-branch"),
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(branch_import_failure_releases_owners_before_aggregate_rollback)
+        );
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let root = temp.path().join("workspace-a");
+                std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+                let (state, _, _) = extension_control_state(temp.path()).await?;
+                let workspace = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "workspace-a",
+                        crate::workspace::WorkspaceKind::General,
+                        root,
+                    )
+                    .map_err(|error| error.to_string())?;
+                state
+                    .switch_workspace(workspace)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let runtime = state
+                    .chat_runtime_for_scope("workspace-a")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                runtime
+                    .ensure_conversation(echo_agent::memory::NewConversation {
+                        conversation_id: "failed-branch".to_string(),
+                        user_id: "test".to_string(),
+                        agent_type: None,
+                        title: None,
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let admission = runtime
+                    .begin_managed_replacement(&state.session.foreground_turns, "failed-branch")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let execution = runtime
+                    .agent_for("failed-branch")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let store = runtime
+                    .conversation_store()
+                    .ok_or_else(|| "conversation store missing".to_string())?;
+                let runtime_state = runtime
+                    .runtime_state_store()
+                    .ok_or_else(|| "runtime state store missing".to_string())?;
+                let failed = crate::managed_conversation::replace_and_resume(
+                    store.as_ref(),
+                    runtime_state.as_ref(),
+                    &execution.agent(),
+                    "failed-branch",
+                    &[echo_agent::memory::StoredMessage {
+                        id: None,
+                        conversation_id: "failed-branch".to_string(),
+                        role: "invalid-role".to_string(),
+                        content: Some("invalid".to_string()),
+                        attachments_json: None,
+                        tool_calls_json: None,
+                        tool_result_json: None,
+                        created_at: Utc::now().to_rfc3339(),
+                    }],
+                )
+                .await;
+                assert!(failed.is_err());
+                drop(execution);
+                drop(admission);
+                let receipt = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    state.delete_conversation_scoped("workspace-a", "failed-branch"),
+                )
+                .await
+                .map_err(|_| "branch rollback waited on its own admission".to_string())?
+                .map_err(|error| error.to_string())?;
+                assert_eq!(receipt.conversation_id, "failed-branch");
+                Ok(())
+            }),
         )
         .await
-        .map_err(|_| "branch rollback waited on its own admission".to_string())?
-        .map_err(|error| error.to_string())?;
-        assert_eq!(receipt.conversation_id, "failed-branch");
-        Ok(())
     }
 
     #[tokio::test]
     async fn owner_loss_before_first_transcript_row_settles_empty_visibility() -> Result<(), String>
     {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join("workspace-a");
-        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-        let (state, _, _) = extension_control_state(temp.path()).await?;
-        let workspace = state
-            .workspace
-            .registry
-            .create_at(
-                "workspace-a",
-                crate::workspace::WorkspaceKind::General,
-                root,
-            )
-            .map_err(|error| error.to_string())?;
-        state
-            .switch_workspace(workspace)
-            .await
-            .map_err(|error| error.to_string())?;
-        let runtime = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        let conversation = echo_agent::memory::NewConversation {
-            conversation_id: "empty-effect".to_string(),
-            user_id: "test".to_string(),
-            agent_type: None,
-            title: None,
-        };
-        let store = runtime
-            .conversation_store()
-            .ok_or_else(|| "store missing".to_string())?;
-        let authority = store
-            .ensure_projection_epoch(echo_agent::memory::EnsureConversationProjectionRequest {
-                conversation,
-                expected_tombstone_epoch: None,
-            })
-            .await
-            .map_err(|error| error.to_string())?
-            .authority;
-        let target = crate::agent_router::AgentAddress::new(
-            crate::workspace::WorkspaceId::from_raw("workspace-a".to_string()),
-            "empty-effect".to_string(),
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(owner_loss_before_first_transcript_row_settles_empty_visibility)
         );
-        let mut delivery =
-            crate::agent_router::AgentMessage::agent_text(None, target.clone(), "inspect");
-        delivery.message_id = "empty-effect-delivery".to_string();
-        state.storage.conversation_archive.prepare_internal_turn(
-            "workspace-a",
-            "empty-effect",
-            authority.epoch,
-            &delivery.message_id,
-            0,
-            &render_agent_delivery_instruction(&delivery),
-        )?;
-        state
-            .agent_router
-            .enqueue(delivery)
-            .await
-            .map_err(|error| error.to_string())?;
-        let claim = state
-            .agent_router
-            .claim_next(&target)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "claim missing".to_string())?;
-        state
-            .agent_router
-            .begin_injection(&claim, "lost-before-row")
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(
-            state
-                .reconcile_agent_delivery_in_flight(
-                    &target,
-                    &[],
-                    &tokio_util::sync::CancellationToken::new(),
-                )
-                .await
-                .map_err(|error| error.to_string())?
-        );
-        let records = state
-            .agent_router
-            .records(&target)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(
-            records
-                .iter()
-                .any(|record| record.message_id == "empty-effect-delivery"
-                    && record.terminal
-                    && record.outcome
-                        == Some(crate::agent_router::AgentDeliveryOutcome::OutcomeUnknown))
-        );
-        assert!(
-            state
-                .storage
-                .conversation_archive
-                .pending_internal_turns("workspace-a", "empty-effect")?
-                .is_empty()
-        );
-        assert!(
-            state
-                .internal_message_ids_scoped("workspace-a", "empty-effect")
-                .await?
-                .is_empty()
-        );
-        Ok(())
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let root = temp.path().join("workspace-a");
+                std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+                let (state, _, _) = extension_control_state(temp.path()).await?;
+                let workspace = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "workspace-a",
+                        crate::workspace::WorkspaceKind::General,
+                        root,
+                    )
+                    .map_err(|error| error.to_string())?;
+                state
+                    .switch_workspace(workspace)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let runtime = state
+                    .chat_runtime_for_scope("workspace-a")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let conversation = echo_agent::memory::NewConversation {
+                    conversation_id: "empty-effect".to_string(),
+                    user_id: "test".to_string(),
+                    agent_type: None,
+                    title: None,
+                };
+                let store = runtime
+                    .conversation_store()
+                    .ok_or_else(|| "store missing".to_string())?;
+                let authority = store
+                    .ensure_projection_epoch(
+                        echo_agent::memory::EnsureConversationProjectionRequest {
+                            conversation,
+                            expected_tombstone_epoch: None,
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .authority;
+                let target = crate::agent_router::AgentAddress::new(
+                    crate::workspace::WorkspaceId::from_raw("workspace-a".to_string()),
+                    "empty-effect".to_string(),
+                );
+                let mut delivery =
+                    crate::agent_router::AgentMessage::agent_text(None, target.clone(), "inspect");
+                delivery.message_id = "empty-effect-delivery".to_string();
+                runtime
+                    .conversation_visibility()?
+                    .prepare_internal_turn(
+                        "workspace-a",
+                        "empty-effect",
+                        authority.epoch,
+                        &delivery.message_id,
+                        0,
+                        &render_agent_delivery_instruction(&delivery),
+                    )
+                    .await?;
+                state
+                    .agent_router
+                    .enqueue(delivery)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let claim = state
+                    .agent_router
+                    .claim_next(&target)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "claim missing".to_string())?;
+                state
+                    .agent_router
+                    .begin_injection(&claim, "lost-before-row")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                assert!(
+                    state
+                        .reconcile_agent_delivery_in_flight(
+                            &target,
+                            &[],
+                            &tokio_util::sync::CancellationToken::new(),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?
+                );
+                let records = state
+                    .agent_router
+                    .records(&target)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                assert!(
+                    records
+                        .iter()
+                        .any(|record| record.message_id == "empty-effect-delivery"
+                            && record.terminal
+                            && record.outcome
+                                == Some(crate::agent_router::AgentDeliveryOutcome::OutcomeUnknown))
+                );
+                assert!(
+                    runtime
+                        .conversation_visibility()?
+                        .pending_internal_turns("workspace-a", "empty-effect")
+                        .await?
+                        .is_empty()
+                );
+                assert!(
+                    state
+                        .internal_message_ids_scoped("workspace-a", "empty-effect")
+                        .await?
+                        .is_empty()
+                );
+                Ok(())
+            }),
+        )
+        .await
     }
 
     #[tokio::test]
     async fn side_to_primary_visibility_recovers_after_terminal_before_projection()
     -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join("workspace-a");
-        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-        let (state, _, _) = extension_control_state(temp.path()).await?;
-        let workspace = state
-            .workspace
-            .registry
-            .create_at(
-                "workspace-a",
-                crate::workspace::WorkspaceKind::General,
-                root,
-            )
-            .map_err(|error| error.to_string())?;
-        state
-            .switch_workspace(workspace)
-            .await
-            .map_err(|error| error.to_string())?;
-        let runtime = state
-            .chat_runtime_for_scope("workspace-a")
-            .await
-            .map_err(|error| error.to_string())?;
-        let store = runtime
-            .conversation_store()
-            .ok_or_else(|| "conversation store missing".to_string())?;
-        store
-            .create_conversation(echo_agent::memory::NewConversation {
-                conversation_id: "primary".to_string(),
-                user_id: "test".to_string(),
-                agent_type: None,
-                title: Some("Primary".to_string()),
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        let side =
-            crate::side_conversation::SideConversationService::new(Arc::clone(&state.agent_router))
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(side_to_primary_visibility_recovers_after_terminal_before_projection)
+        );
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let root = temp.path().join("workspace-a");
+                std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+                let (state, _, _) = extension_control_state(temp.path()).await?;
+                let workspace = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "workspace-a",
+                        crate::workspace::WorkspaceKind::General,
+                        root,
+                    )
+                    .map_err(|error| error.to_string())?;
+                state
+                    .switch_workspace(workspace)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let runtime = state
+                    .chat_runtime_for_scope("workspace-a")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let store = runtime
+                    .conversation_store()
+                    .ok_or_else(|| "conversation store missing".to_string())?;
+                store
+                    .create_conversation(echo_agent::memory::NewConversation {
+                        conversation_id: "primary".to_string(),
+                        user_id: "test".to_string(),
+                        agent_type: None,
+                        title: Some("Primary".to_string()),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let side = crate::side_conversation::SideConversationService::new(Arc::clone(
+                    &state.agent_router,
+                ))
                 .create(
                     Arc::clone(&store),
                     crate::side_conversation::SideConversationCreateRequest {
@@ -5001,297 +6324,508 @@ mod workspace_transition_tests {
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-        let source = crate::agent_router::AgentAddress::new(
-            crate::workspace::WorkspaceId::from_raw("workspace-a".to_string()),
-            side.entry.conversation_id,
-        );
-        let target = crate::agent_router::AgentAddress::new(
-            crate::workspace::WorkspaceId::from_raw("workspace-a".to_string()),
-            "primary".to_string(),
-        );
-        let mut delivery = crate::agent_router::AgentMessage::agent_text(
-            Some(source),
-            target.clone(),
-            "side result",
-        );
-        delivery.message_id = "delivery-recovery".to_string();
-        assert!(
-            state
-                .agent_delivery_involves_side_conversation(&delivery)
-                .await
-                .map_err(|error| error.to_string())?
-        );
-        let instruction = render_agent_delivery_instruction(&delivery);
-        let epoch = store
-            .ensure_projection_epoch(echo_agent::memory::EnsureConversationProjectionRequest {
-                conversation: echo_agent::memory::NewConversation {
-                    conversation_id: "primary".to_string(),
-                    user_id: "test".to_string(),
-                    agent_type: None,
-                    title: Some("Primary".to_string()),
-                },
-                expected_tombstone_epoch: None,
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        state.storage.conversation_archive.prepare_internal_turn(
-            "workspace-a",
-            "primary",
-            epoch.authority.epoch,
-            &delivery.message_id,
-            0,
-            &instruction,
-        )?;
-        let mut prepared =
-            crate::prepared_turn::PreparedUserTurn::runtime_instruction(instruction.clone());
-        prepared
-            .bind_agent_input(
-                &delivery,
-                &temp.path().join("typed-recovery"),
-                "primary",
-                "turn-recovery",
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .apply_transcript_projection(
-                echo_agent::memory::TranscriptProjectionBatch::prepare(
-                    "primary",
-                    epoch.authority.epoch,
-                    "primary",
-                    0,
-                    vec![
-                        echo_agent::memory::project_message(
+                let source = crate::agent_router::AgentAddress::new(
+                    crate::workspace::WorkspaceId::from_raw("workspace-a".to_string()),
+                    side.entry.conversation_id,
+                );
+                let target = crate::agent_router::AgentAddress::new(
+                    crate::workspace::WorkspaceId::from_raw("workspace-a".to_string()),
+                    "primary".to_string(),
+                );
+                let mut delivery = crate::agent_router::AgentMessage::agent_text(
+                    Some(source),
+                    target.clone(),
+                    "side result",
+                );
+                delivery.message_id = "delivery-recovery".to_string();
+                assert!(
+                    state
+                        .agent_delivery_involves_side_conversation(&delivery)
+                        .await
+                        .map_err(|error| error.to_string())?
+                );
+                let instruction = render_agent_delivery_instruction(&delivery);
+                let epoch = store
+                    .ensure_projection_epoch(
+                        echo_agent::memory::EnsureConversationProjectionRequest {
+                            conversation: echo_agent::memory::NewConversation {
+                                conversation_id: "primary".to_string(),
+                                user_id: "test".to_string(),
+                                agent_type: None,
+                                title: Some("Primary".to_string()),
+                            },
+                            expected_tombstone_epoch: None,
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                runtime
+                    .conversation_visibility()?
+                    .prepare_internal_turn(
+                        "workspace-a",
+                        "primary",
+                        epoch.authority.epoch,
+                        &delivery.message_id,
+                        0,
+                        &instruction,
+                    )
+                    .await?;
+                let mut prepared = crate::prepared_turn::PreparedUserTurn::runtime_instruction(
+                    instruction.clone(),
+                );
+                prepared
+                    .bind_agent_input(
+                        &delivery,
+                        &temp.path().join("typed-recovery"),
+                        "primary",
+                        "turn-recovery",
+                    )
+                    .map_err(|error| error.to_string())?;
+                store
+                    .apply_transcript_projection(
+                        echo_agent::memory::TranscriptProjectionBatch::prepare(
                             "primary",
-                            &prepared.to_message().map_err(|error| error.to_string())?,
+                            epoch.authority.epoch,
+                            "primary",
+                            0,
+                            vec![
+                                echo_agent::memory::project_message(
+                                    "primary",
+                                    &prepared.to_message().map_err(|error| error.to_string())?,
+                                )
+                                .map_err(|error| error.to_string())?,
+                                echo_agent::memory::project_message(
+                                    "primary",
+                                    &echo_agent::llm::types::Message::assistant(
+                                        "acknowledged".to_string(),
+                                    ),
+                                )
+                                .map_err(|error| error.to_string())?,
+                            ],
                         )
                         .map_err(|error| error.to_string())?,
-                        echo_agent::memory::project_message(
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                state
+                    .agent_router
+                    .enqueue(delivery)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let claim = state
+                    .agent_router
+                    .claim_next(&target)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "delivery claim missing".to_string())?;
+                state
+                    .agent_router
+                    .begin_injection(&claim, "turn-recovery")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                state
+                    .agent_router
+                    .mailbox_accepted(&claim, "turn-recovery")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                state
+                    .agent_router
+                    .drained(&claim, "turn-recovery")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let committed = store
+                    .get_messages("primary")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let committed_ids = committed
+                    .iter()
+                    .filter_map(|row| row.id)
+                    .collect::<std::collections::BTreeSet<_>>();
+                let visibility = runtime.conversation_visibility()?;
+                visibility.fail_next_persist_for_test();
+                assert!(
+                    visibility
+                        .settle_internal_turn(
+                            "workspace-a",
                             "primary",
-                            &echo_agent::llm::types::Message::assistant("acknowledged".to_string()),
+                            "delivery-recovery",
+                            committed_ids.clone(),
                         )
-                        .map_err(|error| error.to_string())?,
-                    ],
-                )
-                .map_err(|error| error.to_string())?,
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    state
+                        .agent_router
+                        .records(&target)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .iter()
+                        .any(|record| record.message_id == "delivery-recovery" && !record.terminal)
+                );
+                assert!(
+                    state
+                        .reconcile_agent_delivery_in_flight(
+                            &target,
+                            &[],
+                            &tokio_util::sync::CancellationToken::new(),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?
+                );
+                assert!(
+                    state
+                        .agent_router
+                        .records(&target)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .iter()
+                        .any(|record| record.message_id == "delivery-recovery" && record.terminal)
+                );
+                let ids = state
+                    .internal_message_ids_scoped("workspace-a", "primary")
+                    .await?;
+                assert_eq!(ids, committed_ids);
+                assert!(
+                    runtime
+                        .conversation_visibility()?
+                        .pending_internal_turns("workspace-a", "primary")
+                        .await?
+                        .is_empty()
+                );
+                let reopened =
+                    crate::conversation_archive::ConversationArchiveStore::from_database(
+                        runtime.sqlite_database()?,
+                    )?;
+                assert_eq!(
+                    reopened
+                        .internal_message_ids("workspace-a", "primary")
+                        .await?,
+                    ids
+                );
+                for index in 0..4 {
+                    let mut later = crate::agent_router::AgentMessage::agent_text(
+                        None,
+                        target.clone(),
+                        "x".repeat(90_000),
+                    );
+                    later.message_id = format!("evict-terminal-{index}");
+                    state
+                        .agent_router
+                        .enqueue(later)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let claim = state
+                        .agent_router
+                        .claim_next(&target)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .ok_or_else(|| "later delivery claim missing".to_string())?;
+                    let turn_id = format!("eviction-turn-{index}");
+                    state
+                        .agent_router
+                        .begin_injection(&claim, turn_id.clone())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    state
+                        .agent_router
+                        .mailbox_accepted(&claim, turn_id.clone())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    state
+                        .agent_router
+                        .drained(&claim, turn_id.clone())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    state
+                        .agent_router
+                        .turn_settled(
+                            &claim,
+                            Some(turn_id),
+                            crate::agent_router::AgentDeliveryOutcome::Completed,
+                            true,
+                            None,
+                            false,
+                            None,
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                assert!(
+                    state
+                        .agent_router
+                        .records(&target)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .iter()
+                        .all(|record| record.message_id != "delivery-recovery")
+                );
+                assert_eq!(
+                    state
+                        .internal_message_ids_scoped("workspace-a", "primary")
+                        .await?,
+                    ids
+                );
+                Ok(())
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn tool_read_scope_survives_focus_change_and_cancelled_waiter_without_retargeting()
+    -> Result<(), String> {
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(
+                tool_read_scope_survives_focus_change_and_cancelled_waiter_without_retargeting
             )
-            .await
-            .map_err(|error| error.to_string())?;
-        state
-            .agent_router
-            .enqueue(delivery)
-            .await
-            .map_err(|error| error.to_string())?;
-        let claim = state
-            .agent_router
-            .claim_next(&target)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "delivery claim missing".to_string())?;
-        state
-            .agent_router
-            .begin_injection(&claim, "turn-recovery")
-            .await
-            .map_err(|error| error.to_string())?;
-        state
-            .agent_router
-            .mailbox_accepted(&claim, "turn-recovery")
-            .await
-            .map_err(|error| error.to_string())?;
-        state
-            .agent_router
-            .drained(&claim, "turn-recovery")
-            .await
-            .map_err(|error| error.to_string())?;
-        let committed = store
-            .get_messages("primary")
-            .await
-            .map_err(|error| error.to_string())?;
-        let committed_ids = committed
-            .iter()
-            .filter_map(|row| row.id)
-            .collect::<std::collections::BTreeSet<_>>();
-        state
-            .storage
-            .conversation_archive
-            .fail_next_persist_for_test();
-        assert!(
-            state
-                .storage
-                .conversation_archive
-                .settle_internal_turn(
-                    "workspace-a",
-                    "primary",
-                    "delivery-recovery",
-                    committed_ids.clone(),
-                )
-                .is_err()
         );
-        assert!(
-            state
-                .agent_router
-                .records(&target)
-                .await
-                .map_err(|error| error.to_string())?
-                .iter()
-                .any(|record| record.message_id == "delivery-recovery" && !record.terminal)
-        );
-        assert!(
-            state
-                .reconcile_agent_delivery_in_flight(
-                    &target,
-                    &[],
-                    &tokio_util::sync::CancellationToken::new(),
-                )
-                .await
-                .map_err(|error| error.to_string())?
-        );
-        assert!(
-            state
-                .agent_router
-                .records(&target)
-                .await
-                .map_err(|error| error.to_string())?
-                .iter()
-                .any(|record| record.message_id == "delivery-recovery" && record.terminal)
-        );
-        let ids = state
-            .internal_message_ids_scoped("workspace-a", "primary")
-            .await?;
-        assert_eq!(ids, committed_ids);
-        assert!(
-            state
-                .storage
-                .conversation_archive
-                .pending_internal_turns("workspace-a", "primary")?
-                .is_empty()
-        );
-        let reopened = crate::conversation_archive::ConversationArchiveStore::open(
-            temp.path().join("conversation-visibility.json"),
-        )?;
-        assert_eq!(
-            reopened.internal_message_ids("workspace-a", "primary")?,
-            ids
-        );
-        for index in 0..4 {
-            let mut later = crate::agent_router::AgentMessage::agent_text(
-                None,
-                target.clone(),
-                "x".repeat(90_000),
-            );
-            later.message_id = format!("evict-terminal-{index}");
-            state
-                .agent_router
-                .enqueue(later)
-                .await
-                .map_err(|error| error.to_string())?;
-            let claim = state
-                .agent_router
-                .claim_next(&target)
-                .await
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| "later delivery claim missing".to_string())?;
-            let turn_id = format!("eviction-turn-{index}");
-            state
-                .agent_router
-                .begin_injection(&claim, turn_id.clone())
-                .await
-                .map_err(|error| error.to_string())?;
-            state
-                .agent_router
-                .mailbox_accepted(&claim, turn_id.clone())
-                .await
-                .map_err(|error| error.to_string())?;
-            state
-                .agent_router
-                .drained(&claim, turn_id.clone())
-                .await
-                .map_err(|error| error.to_string())?;
-            state
-                .agent_router
-                .turn_settled(
-                    &claim,
-                    Some(turn_id),
-                    crate::agent_router::AgentDeliveryOutcome::Completed,
-                    true,
-                    None,
-                    false,
-                    None,
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        assert!(
-            state
-                .agent_router
-                .records(&target)
-                .await
-                .map_err(|error| error.to_string())?
-                .iter()
-                .all(|record| record.message_id != "delivery-recovery")
-        );
-        assert_eq!(
-            state
-                .internal_message_ids_scoped("workspace-a", "primary")
-                .await?,
-            ids
-        );
-        Ok(())
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|e| e.to_string())?;
+                let (state, _, _) = extension_control_state(temp.path()).await?;
+                let a = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "read-a",
+                        crate::workspace::WorkspaceKind::General,
+                        temp.path().join("read-a"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let b = state
+                    .workspace
+                    .registry
+                    .create_at(
+                        "read-b",
+                        crate::workspace::WorkspaceKind::General,
+                        temp.path().join("read-b"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                state
+                    .switch_workspace(a.clone())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let control = state
+                    .workspace_control_for_scope(a.id.as_str())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let generation = control.generation();
+                let repository = control.runtime().tool_executions();
+                let owner = crate::tool_execution::ToolExecutionOwner::Chat {
+                    message_id: "same-root".into(),
+                };
+                let call = echo_agent::agent::ToolInvocation {
+                    requested_name: "read_file".into(),
+                    requested_args: serde_json::json!({"path":"a"}),
+                    name: "read_file".into(),
+                    args: serde_json::json!({"path":"a"}),
+                    rewrites: Vec::new(),
+                };
+                let started = repository
+                    .project_start(
+                        a.id.as_str(),
+                        owner.clone(),
+                        Some("same-conversation"),
+                        None,
+                        "same-call",
+                        &call,
+                    )
+                    .map_err(|e| e.to_string())?;
+                repository
+                    .project_finish(
+                        a.id.as_str(),
+                        &owner,
+                        "same-call",
+                        &echo_agent::tools::ToolResult::success("original A body"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let original_database = started.summary.database_id.clone();
+                let workspace_id = a.id.to_string();
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                let outer = tokio::spawn(async move {
+                    tokio::task::spawn_blocking(move || {
+                        let _original_control = control;
+                        let _ = ready_tx.send(());
+                        release_rx
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .map_err(|e| e.to_string())?;
+                        let detail = repository
+                            .detail_manifest(&workspace_id, &started.summary.detail_ref)
+                            .map_err(|e| e.to_string())?;
+                        let _ = done_tx.send(detail.result.map(|result| result.output));
+                        Ok::<(), String>(())
+                    })
+                    .await
+                });
+                ready_rx.await.map_err(|e| e.to_string())?;
+                outer.abort();
+                let _ = outer.await;
+                state
+                    .switch_workspace(b.clone())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                assert!(
+                    state
+                        .workspace
+                        .runtimes
+                        .shutdown_and_evict_if_idle(&a.id)
+                        .await
+                        .is_err(),
+                    "cancelled waiter released its original blocking read lease"
+                );
+                let b_control = state
+                    .workspace_control_for_scope(b.id.as_str())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                assert_ne!(
+                    b_control
+                        .runtime()
+                        .tool_executions()
+                        .database_id()
+                        .map_err(|e| e.to_string())?,
+                    original_database
+                );
+                assert!(
+                    b_control
+                        .runtime()
+                        .tool_executions()
+                        .checked_summary_for(b.id.as_str(), &owner, "same-call")
+                        .map_err(|e| e.to_string())?
+                        .is_none()
+                );
+                assert!(
+                    state
+                        .workspace_control_for_generation(a.id.as_str(), "replaced-generation")
+                        .await
+                        .is_err()
+                );
+                let original = state
+                    .workspace_control_for_generation(a.id.as_str(), &generation)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(
+                    original
+                        .runtime()
+                        .tool_executions()
+                        .database_id()
+                        .map_err(|e| e.to_string())?,
+                    original_database
+                );
+                release_tx.send(()).map_err(|e| e.to_string())?;
+                assert_eq!(
+                    done_rx.await.map_err(|e| e.to_string())?.as_deref(),
+                    Some("original A body")
+                );
+                Ok(())
+            }),
+        )
+        .await
     }
 
     #[tokio::test]
     async fn extension_control_for_runtime_keeps_captured_workspace_after_focus_change()
     -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root_a = temp.path().join("workspace-a");
-        let root_b = temp.path().join("workspace-b");
-        std::fs::create_dir_all(&root_a).map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(&root_b).map_err(|error| error.to_string())?;
-        let canonical_a = root_a.canonicalize().map_err(|error| error.to_string())?;
-        let canonical_b = root_b.canonicalize().map_err(|error| error.to_string())?;
-        let (state, _, _) = extension_control_state(temp.path()).await?;
-
-        state
-            .switch_workspace(workspace("workspace-a", root_a))
-            .await
-            .map_err(|error| error.to_string())?;
-        let runtime_a = state
-            .current_control_runtime()
-            .await
-            .map_err(|error| error.to_string())?;
-        state
-            .switch_workspace(workspace("workspace-b", root_b))
-            .await
-            .map_err(|error| error.to_string())?;
-
-        let control_a = state
-            .extension_control_for_runtime(&runtime_a)
-            .await
-            .map_err(|error| error.to_string())?;
-        let control_b = state
-            .current_extension_control()
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(
-            control_a.runtime().execution_scope().workspace_id(),
-            "workspace-a"
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(extension_control_for_runtime_keeps_captured_workspace_after_focus_change)
         );
-        assert_eq!(control_a.project_root(), canonical_a.as_path());
-        assert_eq!(
-            control_b.runtime().execution_scope().workspace_id(),
-            "workspace-b"
-        );
-        assert_eq!(control_b.project_root(), canonical_b.as_path());
-        assert!(!Arc::ptr_eq(
-            &control_a.plugin_runtime(),
-            &control_b.plugin_runtime()
-        ));
-        let enabled = crate::skills_hub::enabled_skills::EnabledSkillsConfig::load(
-            &temp.path().join("enabled-skills.json"),
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let root_a = temp.path().join("workspace-a");
+                let root_b = temp.path().join("workspace-b");
+                std::fs::create_dir_all(&root_a).map_err(|error| error.to_string())?;
+                std::fs::create_dir_all(&root_b).map_err(|error| error.to_string())?;
+                let canonical_a = root_a.canonicalize().map_err(|error| error.to_string())?;
+                let canonical_b = root_b.canonicalize().map_err(|error| error.to_string())?;
+                let (state, _, _) = extension_control_state(temp.path()).await?;
+
+                state
+                    .switch_workspace(workspace("workspace-a", root_a))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let runtime_a = state
+                    .current_control_runtime()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                state
+                    .switch_workspace(workspace("workspace-b", root_b))
+                    .await
+                    .map_err(|error| error.to_string())?;
+
+                let control_a = state
+                    .extension_control_for_runtime(&runtime_a)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let control_b = state
+                    .current_extension_control()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                assert_eq!(
+                    control_a.runtime().execution_scope().workspace_id(),
+                    "workspace-a"
+                );
+                assert_eq!(
+                    runtime_a
+                        .tool_executions()
+                        .database_id()
+                        .map_err(|e| e.to_string())?,
+                    control_a
+                        .runtime()
+                        .tool_executions()
+                        .database_id()
+                        .map_err(|e| e.to_string())?
+                );
+                assert_ne!(
+                    control_a
+                        .runtime()
+                        .tool_executions()
+                        .database_id()
+                        .map_err(|e| e.to_string())?,
+                    control_b
+                        .runtime()
+                        .tool_executions()
+                        .database_id()
+                        .map_err(|e| e.to_string())?
+                );
+                assert_ne!(
+                    state
+                        .storage
+                        .tool_executions
+                        .database_id()
+                        .map_err(|e| e.to_string())?,
+                    runtime_a
+                        .tool_executions()
+                        .database_id()
+                        .map_err(|e| e.to_string())?
+                );
+
+                assert_eq!(control_a.project_root(), canonical_a.as_path());
+                assert_eq!(
+                    control_b.runtime().execution_scope().workspace_id(),
+                    "workspace-b"
+                );
+                assert_eq!(control_b.project_root(), canonical_b.as_path());
+                assert!(!Arc::ptr_eq(
+                    &control_a.plugin_runtime(),
+                    &control_b.plugin_runtime()
+                ));
+                let enabled = crate::skills_hub::enabled_skills::EnabledSkillsConfig::load(
+                    &crate::data_root::user_data_path("enabled-skills.json"),
+                )
+                .map_err(|error| error.to_string())?;
+                // ADR 0041:首次加载只创建空配置，不隐式启用任何产品内置 Skill。
+                assert!(enabled.skills.is_empty());
+                Ok(())
+            }),
         )
-        .map_err(|error| error.to_string())?;
-        // ADR 0041:首次加载只创建空配置，不隐式启用任何产品内置 Skill。
-        assert!(enabled.skills.is_empty());
-        Ok(())
+        .await
     }
 
     async fn relinked_task_control_fixture(
@@ -5319,7 +6853,7 @@ mod workspace_transition_tests {
             .task_runtime()
             .ok_or("old task runtime missing")?;
         old_store.create_run(
-            "same-run",
+            "before-relink-run",
             id.as_str(),
             "conversation",
             "root",
@@ -5338,6 +6872,23 @@ mod workspace_transition_tests {
             .runtime()
             .task_runtime()
             .ok_or("new task runtime missing")?;
+        assert_eq!(
+            store
+                .get_run("before-relink-run")?
+                .ok_or("interrupted original run missing")?
+                .status,
+            crate::tasks::task_runtime::TaskRunStatus::Interrupted,
+        );
+        store.create_run(
+            "same-run",
+            id.as_str(),
+            "conversation",
+            "root",
+            crate::tasks::task_runtime::DomainProfile::General,
+            "continue from the interrupted record",
+            "agent_autonomous",
+            crate::tasks::task_runtime::AttendedMode::Attended,
+        )?;
         store.transition_run(
             "same-run",
             crate::tasks::task_runtime::TaskRunStatus::Running,
@@ -5350,206 +6901,275 @@ mod workspace_transition_tests {
     #[tokio::test]
     async fn task_control_generation_rejects_relinked_workspace_without_mutation()
     -> Result<(), Box<dyn std::error::Error>> {
-        let temp = tempfile::tempdir()?;
-        let (state, id, old_generation, current_generation) =
-            relinked_task_control_fixture(temp.path()).await?;
-        let current = state
-            .workspace_control_for_generation(id.as_str(), &current_generation)
-            .await?;
-        let store = current
-            .runtime()
-            .task_runtime()
-            .ok_or("new task runtime missing")?;
-        let before = store.get_run_state("same-run")?.ok_or("new run missing")?;
-        // These commands all use this production helper before mutation or launch.
-        for action in [
-            "pause", "cancel", "resume", "retry", "goal", "budget", "graph", "recovery", "skip",
-        ] {
-            let rejected = state
-                .workspace_control_for_generation(id.as_str(), &old_generation)
-                .await;
-            assert!(
-                rejected.is_err(),
-                "late {action} accepted a replacement generation"
-            );
-            let unchanged = store.get_run_state("same-run")?.ok_or("run disappeared")?;
-            assert_eq!(unchanged.journal_sequence, before.journal_sequence);
-            assert_eq!(unchanged.run.status, before.run.status);
-        }
-        Ok(())
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(task_control_generation_rejects_relinked_workspace_without_mutation)
+        );
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory()?;
+                let (state, id, old_generation, current_generation) =
+                    relinked_task_control_fixture(temp.path()).await?;
+                let current = state
+                    .workspace_control_for_generation(id.as_str(), &current_generation)
+                    .await?;
+                let store = current
+                    .runtime()
+                    .task_runtime()
+                    .ok_or("new task runtime missing")?;
+                let before = store.get_run_state("same-run")?.ok_or("new run missing")?;
+                // These commands all use this production helper before mutation or launch.
+                for action in ["pause", "cancel", "resume", "goal", "budget", "recovery"] {
+                    let rejected = state
+                        .workspace_control_for_generation(id.as_str(), &old_generation)
+                        .await;
+                    assert!(
+                        rejected.is_err(),
+                        "late {action} accepted a replacement generation"
+                    );
+                    let unchanged = store.get_run_state("same-run")?.ok_or("run disappeared")?;
+                    assert_eq!(unchanged.journal_sequence, before.journal_sequence);
+                    assert_eq!(unchanged.run.status, before.run.status);
+                }
+                Ok(())
+            }),
+        )
+        .await
     }
 
     #[tokio::test]
     async fn task_control_generation_current_token_mutates_the_captured_store()
     -> Result<(), Box<dyn std::error::Error>> {
-        let temp = tempfile::tempdir()?;
-        let (state, id, _, generation) = relinked_task_control_fixture(temp.path()).await?;
-        let checked = state
-            .workspace_control_for_generation(id.as_str(), &generation)
-            .await?;
-        let store = checked
-            .runtime()
-            .task_runtime()
-            .ok_or("checked runtime missing")?;
-        let before = store
-            .get_run_state("same-run")?
-            .ok_or("running snapshot missing")?
-            .journal_sequence;
-        assert!(store.request_pause("same-run")?);
-        assert_eq!(
-            store
-                .get_run("same-run")?
-                .ok_or("paused run missing")?
-                .status,
-            crate::tasks::task_runtime::TaskRunStatus::Paused
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(task_control_generation_current_token_mutates_the_captured_store)
         );
-        assert!(
-            store
-                .get_run_state("same-run")?
-                .ok_or("paused snapshot missing")?
-                .journal_sequence
-                > before
-        );
-        Ok(())
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory()?;
+                let (state, id, _, generation) = relinked_task_control_fixture(temp.path()).await?;
+                let checked = state
+                    .workspace_control_for_generation(id.as_str(), &generation)
+                    .await?;
+                let store = checked
+                    .runtime()
+                    .task_runtime()
+                    .ok_or("checked runtime missing")?;
+                let before = store
+                    .get_run_state("same-run")?
+                    .ok_or("running snapshot missing")?
+                    .journal_sequence;
+                assert!(store.request_pause("same-run")?);
+                assert_eq!(
+                    store
+                        .get_run("same-run")?
+                        .ok_or("paused run missing")?
+                        .status,
+                    crate::tasks::task_runtime::TaskRunStatus::Paused
+                );
+                assert!(
+                    store
+                        .get_run_state("same-run")?
+                        .ok_or("paused snapshot missing")?
+                        .journal_sequence
+                        > before
+                );
+                Ok(())
+            }),
+        )
+        .await
     }
 
     #[tokio::test]
     async fn task_control_generation_retains_its_original_control_lease()
     -> Result<(), Box<dyn std::error::Error>> {
-        let temp = tempfile::tempdir()?;
-        let (state, id, _, generation) = relinked_task_control_fixture(temp.path()).await?;
-        let checked = state
-            .workspace_control_for_generation(id.as_str(), &generation)
-            .await?;
-        let pinned_runtime = checked.runtime().clone();
-        drop(checked);
-        // The returned runtime clone still owns the original lease used by every command.
-        assert!(
-            state
-                .evict_workspace_runtime_if_idle_for_test(&id)
-                .await
-                .is_err_and(|error| error.to_string().contains("controls: 1"))
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(task_control_generation_retains_its_original_control_lease)
         );
-        let store = pinned_runtime
-            .task_runtime()
-            .ok_or("pinned runtime missing")?;
-        assert!(store.request_pause("same-run")?);
-        drop(store);
-        drop(pinned_runtime);
-        // Once the captured operation releases its runtime clone, the original
-        // lifecycle may complete the same eviction path.
-        assert!(state.evict_workspace_runtime_if_idle_for_test(&id).await?);
-        Ok(())
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory()?;
+                let (state, id, _, generation) = relinked_task_control_fixture(temp.path()).await?;
+                let checked = state
+                    .workspace_control_for_generation(id.as_str(), &generation)
+                    .await?;
+                let pinned_runtime = checked.runtime().clone();
+                drop(checked);
+                // The returned runtime clone still owns the original lease used by every command.
+                assert!(
+                    state
+                        .evict_workspace_runtime_if_idle_for_test(&id)
+                        .await
+                        .is_err_and(|error| error.to_string().contains("controls: 1"))
+                );
+                let store = pinned_runtime
+                    .task_runtime()
+                    .ok_or("pinned runtime missing")?;
+                assert!(store.request_pause("same-run")?);
+                drop(store);
+                drop(pinned_runtime);
+                // Once the captured operation releases its runtime clone, the original
+                // lifecycle may complete the same eviction path.
+                assert!(state.evict_workspace_runtime_if_idle_for_test(&id).await?);
+                Ok(())
+            }),
+        )
+        .await
     }
 
     #[tokio::test]
     async fn extension_control_for_runtime_rejects_replaced_workspace_generation()
     -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root_a = temp.path().join("workspace-a");
-        let root_b = temp.path().join("workspace-b");
-        std::fs::create_dir_all(&root_a).map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(&root_b).map_err(|error| error.to_string())?;
-        let (state, _, _) = extension_control_state(temp.path()).await?;
-
-        state
-            .switch_workspace(workspace("workspace-a", root_a.clone()))
-            .await
-            .map_err(|error| error.to_string())?;
-        let runtime_a = state
-            .current_control_runtime()
-            .await
-            .map_err(|error| error.to_string())?;
-        // Preserve the captured identity without its control lease so the test
-        // can model a delayed surface request after the old host is evicted.
-        let stale_runtime = ScopedChatRuntime {
-            _lifetime: ScopedRuntimeLifetime::Global,
-            execution_scope: runtime_a.execution_scope.clone(),
-            workspace_io_identity: runtime_a.workspace_io_identity.clone(),
-            primary_agent: runtime_a.primary_agent.clone(),
-            pool: runtime_a.pool.clone(),
-            task_runtime: runtime_a.task_runtime.clone(),
-            review_integration: runtime_a.review_integration.clone(),
-            conversation_store: runtime_a.conversation_store.clone(),
-            runtime_state_store: runtime_a.runtime_state_store.clone(),
-            deletions: Arc::clone(&runtime_a.deletions),
-            handoffs: Arc::clone(&runtime_a.handoffs),
-        };
-        drop(runtime_a);
-        state
-            .switch_workspace(workspace("workspace-b", root_b))
-            .await
-            .map_err(|error| error.to_string())?;
-        let workspace_a_id = crate::workspace::WorkspaceId::from_name("workspace-a");
-        assert!(
-            state
-                .evict_workspace_runtime_if_idle_for_test(&workspace_a_id)
-                .await
-                .map_err(|error| error.to_string())?
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(extension_control_for_runtime_rejects_replaced_workspace_generation)
         );
-        state
-            .switch_workspace(workspace("workspace-a", root_a))
-            .await
-            .map_err(|error| error.to_string())?;
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let root_a = temp.path().join("workspace-a");
+                let root_b = temp.path().join("workspace-b");
+                std::fs::create_dir_all(&root_a).map_err(|error| error.to_string())?;
+                std::fs::create_dir_all(&root_b).map_err(|error| error.to_string())?;
+                let (state, _, _) = extension_control_state(temp.path()).await?;
 
-        let error = state
-            .extension_control_for_runtime(&stale_runtime)
-            .await
-            .err()
-            .ok_or_else(|| "replaced workspace generation was accepted".to_string())?;
-        assert!(
-            error
-                .to_string()
-                .contains("workspace 'workspace-a' extension runtime generation was replaced")
-        );
-        Ok(())
+                state
+                    .switch_workspace(registered_workspace_fixture(
+                        &state,
+                        "workspace-a",
+                        root_a.clone(),
+                    )?)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let runtime_a = state
+                    .current_control_runtime()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                // Preserve the captured identity without its control lease so the test
+                // can model a delayed surface request after the old host is evicted.
+                let stale_runtime = ScopedChatRuntime {
+                    _lifetime: ScopedRuntimeLifetime::Global,
+                    execution_scope: runtime_a.execution_scope.clone(),
+                    workspace_io_identity: runtime_a.workspace_io_identity.clone(),
+                    workspace_generation: runtime_a.workspace_generation.clone(),
+                    primary_agent: runtime_a.primary_agent.clone(),
+                    tool_executions: runtime_a.tool_executions.clone(),
+                    chat_events: runtime_a.chat_events.clone(),
+                    business_database: runtime_a.business_database.clone(),
+                    trace_store: runtime_a.trace_store.clone(),
+                    product_data_root: runtime_a.product_data_root.clone(),
+                    artifact_config: runtime_a.artifact_config.clone(),
+                    pool: runtime_a.pool.clone(),
+                    task_runtime: runtime_a.task_runtime.clone(),
+                    review_integration: runtime_a.review_integration.clone(),
+                    verified_application_files: runtime_a.verified_application_files.clone(),
+                    conversation_store: runtime_a.conversation_store.clone(),
+                    runtime_state_store: runtime_a.runtime_state_store.clone(),
+                    deletions: Arc::clone(&runtime_a.deletions),
+                    handoffs: Arc::clone(&runtime_a.handoffs),
+                };
+                drop(runtime_a);
+                state
+                    .switch_workspace(registered_workspace_fixture(&state, "workspace-b", root_b)?)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let workspace_a_id = crate::workspace::WorkspaceId::from_name("workspace-a");
+                assert!(
+                    state
+                        .evict_workspace_runtime_if_idle_for_test(&workspace_a_id)
+                        .await
+                        .map_err(|error| error.to_string())?
+                );
+                state
+                    .switch_workspace(registered_workspace_fixture(&state, "workspace-a", root_a)?)
+                    .await
+                    .map_err(|error| error.to_string())?;
+
+                let error = state
+                    .extension_control_for_runtime(&stale_runtime)
+                    .await
+                    .err()
+                    .ok_or_else(|| "replaced workspace generation was accepted".to_string())?;
+                assert!(
+                    error.to_string().contains(
+                        "workspace 'workspace-a' extension runtime generation was replaced"
+                    )
+                );
+                Ok(())
+            }),
+        )
+        .await
     }
 
     #[tokio::test]
     async fn extension_control_for_runtime_matches_global_pool_identity() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let (state, seed_pool, plugin_runtime) = extension_control_state(temp.path()).await?;
-        let global_runtime = state
-            .chat_runtime_for_scope("global")
-            .await
-            .map_err(|error| error.to_string())?;
-
-        let control = state
-            .extension_control_for_runtime(&global_runtime)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(control.runtime().execution_scope().workspace_id(), "global");
-        assert!(Arc::ptr_eq(
-            &control
-                .runtime()
-                .pool()
-                .ok_or_else(|| "global runtime pool missing".to_string())?,
-            &seed_pool
-        ));
-        assert!(Arc::ptr_eq(&control.plugin_runtime(), &plugin_runtime));
-
-        let other_agent = AgentHandle::new(
-            ReactAgentBuilder::new()
-                .llm_client(Arc::new(MockLlmClient::new()))
-                .system_prompt("replacement global runtime")
-                .build()
-                .map_err(|error| error.to_string())?,
+        const SELECTOR: &str = concat!(
+            "state::workspace_transition_tests::",
+            stringify!(extension_control_for_runtime_matches_global_pool_identity)
         );
-        let mismatched_runtime = ScopedChatRuntime {
-            pool: Some(Arc::new(
-                crate::agent_pool::AgentPool::new_for_test(other_agent, None, None, 1, false).await,
-            )),
-            ..global_runtime.clone()
-        };
-        assert!(
-            state
-                .extension_control_for_runtime(&mismatched_runtime)
-                .await
-                .is_err_and(|error| error
-                    .to_string()
-                    .contains("global extension runtime generation was replaced"))
-        );
-        Ok(())
+        isolated_extension_scenario(
+            SELECTOR,
+            Box::pin(async {
+                let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
+                let (state, seed_pool, plugin_runtime) =
+                    extension_control_state(temp.path()).await?;
+                let global_runtime = state
+                    .chat_runtime_for_scope("global")
+                    .await
+                    .map_err(|error| error.to_string())?;
+
+                let control = state
+                    .extension_control_for_runtime(&global_runtime)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                assert_eq!(control.runtime().execution_scope().workspace_id(), "global");
+                assert!(Arc::ptr_eq(
+                    &control
+                        .runtime()
+                        .pool()
+                        .ok_or_else(|| "global runtime pool missing".to_string())?,
+                    &seed_pool
+                ));
+                assert!(Arc::ptr_eq(&control.plugin_runtime(), &plugin_runtime));
+
+                let other_agent = AgentHandle::new(
+                    ReactAgentBuilder::new()
+                        .llm_client(Arc::new(MockLlmClient::new()))
+                        .system_prompt("replacement global runtime")
+                        .build()
+                        .map_err(|error| error.to_string())?,
+                );
+                let mismatched_runtime = ScopedChatRuntime {
+                    pool: Some(Arc::new(
+                        crate::agent_pool::AgentPool::new_for_test(
+                            other_agent,
+                            None,
+                            None,
+                            1,
+                            false,
+                        )
+                        .await,
+                    )),
+                    verified_application_files: global_runtime.verified_application_files.clone(),
+                    ..global_runtime.clone()
+                };
+                assert!(
+                    state
+                        .extension_control_for_runtime(&mismatched_runtime)
+                        .await
+                        .is_err_and(|error| error
+                            .to_string()
+                            .contains("global extension runtime generation was replaced"))
+                );
+                Ok(())
+            }),
+        )
+        .await
     }
 
     #[test]
@@ -5626,16 +7246,14 @@ mod workspace_transition_tests {
                 .system_prompt("same-project link regression")
                 .build()?,
         );
-        let seed = Arc::new(
-            crate::agent_pool::AgentPool::new_for_test(
-                primary.clone(),
-                Some(review.clone()),
-                Some(store),
-                2,
-                false,
-            )
-            .await,
-        );
+        let seed = crate::agent_pool::AgentPool::new_for_test(
+            primary.clone(),
+            Some(review.clone()),
+            Some(store),
+            2,
+            false,
+        )
+        .await;
         let mut state = AppState::from_shared(
             primary,
             None,
@@ -5651,7 +7269,9 @@ mod workspace_transition_tests {
         )?;
         state.workspace.registry = registry;
         state = state.with_review_integration(Some(review.clone()));
-        state.set_pool(seed.clone());
+        let (state, seed) = bind_seed_fixture(state, seed, temp.path())
+            .await
+            .map_err(anyhow::Error::msg)?;
         let state = Arc::new(state);
         state.switch_workspace(workspace.clone()).await?;
         let host = state
@@ -5702,6 +7322,16 @@ mod workspace_transition_tests {
         drop(generation);
         state.shutdown_workspace_runtimes().await?;
         seed.shutdown().await.map_err(anyhow::Error::msg)?;
+        state
+            .shutdown_command_cells()
+            .await
+            .map_err(anyhow::Error::msg)?;
+        state
+            .session
+            .product_data_io
+            .join_shutdown()
+            .await
+            .map_err(anyhow::Error::msg)?;
         Ok(())
     }
 
@@ -5724,9 +7354,8 @@ mod workspace_transition_tests {
                 .build()
                 .map_err(|error| error.to_string())?,
         );
-        let seed_pool = Arc::new(
-            crate::agent_pool::AgentPool::new_for_test(agent.clone(), None, None, 4, false).await,
-        );
+        let seed_pool =
+            crate::agent_pool::AgentPool::new_for_test(agent.clone(), None, None, 4, false).await;
         let global_store: Arc<dyn ConversationStore> = Arc::new(
             FileConversationStore::new(temp.path().join("global-conversations"))
                 .map_err(|error| error.to_string())?,
@@ -5746,23 +7375,6 @@ mod workspace_transition_tests {
             crate::product_data_io::ProductDataIoService::new(),
         )
         .map_err(|error| error.to_string())?;
-        state.tasks.runtime = Some(Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        ));
-        state.storage.chat_events = Arc::new(
-            crate::chat_event_log::ChatEventLog::open(
-                temp.path().join("chat-events"),
-                crate::chat_event_log::ChatEventRetention::default(),
-            )
-            .map_err(|error| error.to_string())?,
-        );
-        state.storage.tool_executions = Arc::new(
-            crate::tool_execution::ToolExecutionRepository::open(
-                temp.path().join("tool-executions"),
-            )
-            .map_err(|error| error.to_string())?,
-        );
         let workspace_registry = Arc::new(
             WorkspaceRegistry::with_base_dir(temp.path().join("workspace-registry"))
                 .map_err(|error| error.to_string())?,
@@ -5782,7 +7394,7 @@ mod workspace_transition_tests {
             )
             .map_err(|error| error.to_string())?;
         state.workspace.registry = workspace_registry;
-        state.set_pool(seed_pool);
+        let (state, _seed_pool) = bind_seed_fixture(state, seed_pool, temp.path()).await?;
         let state = Arc::new(state);
 
         state
@@ -5817,7 +7429,8 @@ mod workspace_transition_tests {
 
         let (entered, release) = state.park_next_workspace_transition()?;
         let detached_state = Arc::clone(&state);
-        let detached_workspace = workspace("workspace-a", root_a.clone());
+        let detached_workspace =
+            registered_workspace_fixture(&state, "workspace-a", root_a.clone())?;
         let waiter =
             tokio::spawn(async move { detached_state.switch_workspace(detached_workspace).await });
         entered
@@ -5833,7 +7446,7 @@ mod workspace_transition_tests {
             .send(())
             .map_err(|_| "workspace transition release receiver was dropped".to_string())?;
         state
-            .switch_workspace(workspace("workspace-a", root_a))
+            .switch_workspace(registered_workspace_fixture(&state, "workspace-a", root_a)?)
             .await
             .map_err(|error| error.to_string())?;
         let runtime_a = state
@@ -5911,7 +7524,7 @@ mod workspace_transition_tests {
         }
 
         let receipt_b = state
-            .switch_workspace(workspace("workspace-b", root_b))
+            .switch_workspace(registered_workspace_fixture(&state, "workspace-b", root_b)?)
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(
@@ -6000,7 +7613,7 @@ mod workspace_transition_tests {
         }
         std::fs::write(linked_project.join("same.txt"), "same bytes")
             .map_err(|error| error.to_string())?;
-        let linked_skill = linked_project.join(".eko/skills/linked-review");
+        let linked_skill = linked_project.join(".echo/skills/linked-review");
         std::fs::create_dir_all(&linked_skill).map_err(|error| error.to_string())?;
         std::fs::write(
             linked_project.join("AGENTS.md"),
@@ -6061,6 +7674,9 @@ mod workspace_transition_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(linked_context_text.contains("LINKED_PROJECT_AGENT_RULE"));
+        // The context retains its memory promoter and the exact SQL owner.
+        // Its instruction comparison is complete before B can be retired.
+        drop(linked_context);
         let task_store_b = runtime_b
             .task_runtime()
             .ok_or_else(|| "workspace B TaskRuntime missing".to_string())?;
@@ -6273,6 +7889,14 @@ mod workspace_transition_tests {
                 .map_err(|error| error.to_string())?
                 .is_some()
         );
+        // Release only the test's finished comparison borrows. Product
+        // AutoIngest/analysis controls below still retain their original B
+        // runtime until those accepted operations really settle.
+        drop(integration_b);
+        drop(evidence_b);
+        drop(profile_store_b);
+        drop(memory_manager_b);
+        drop(memory_b);
         let pool_a = runtime_a
             .pool()
             .ok_or_else(|| "workspace A pool missing".to_string())?;
@@ -6280,6 +7904,9 @@ mod workspace_transition_tests {
             .pool()
             .ok_or_else(|| "workspace B pool missing".to_string())?;
         assert!(!Arc::ptr_eq(&pool_a, &pool_b));
+        // Comparison is complete; these external handles must not outlive B retirement.
+        drop(pool_b);
+        drop(task_store_b);
         assert_eq!(
             runtime_a
                 .task_runtime()
@@ -6340,7 +7967,11 @@ mod workspace_transition_tests {
         product_io.abort();
         let _ = product_io.await;
         state
-            .switch_workspace(workspace("workspace-a", canonical_a.clone()))
+            .switch_workspace(registered_workspace_fixture(
+                &state,
+                "workspace-a",
+                canonical_a.clone(),
+            )?)
             .await
             .map_err(|error| error.to_string())?;
         assert!(
@@ -6527,7 +8158,7 @@ mod workspace_transition_tests {
         state
             .delete_workspace_owned(&workspace_b_id)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("delete settled workspace B: {error}"))?;
         let recreated_b_root = temp.path().join("workspace-b-recreated");
         let (recreated_b, created) = state
             .create_workspace_owned(
@@ -6573,11 +8204,21 @@ mod workspace_transition_tests {
         );
         drop(reopened_a);
         drop(runtime_a);
+        drop(pool_a);
+        drop(task_store_a);
+        drop(workspace_a_store);
+        drop(integration_a);
+        drop(evidence_a);
+        drop(profile_store_a);
+        drop(memory_manager_a);
+        drop(memory_a);
         state
             .delete_workspace_owned(&crate::workspace::WorkspaceId::from_name("workspace-a"))
             .await
             .map_err(|error| error.to_string())?;
         assert!(state.chat_runtime_for_scope("workspace-a").await.is_err());
+        state.shutdown_command_cells().await?;
+        state.session.product_data_io.join_shutdown().await?;
         Ok(())
     }
 }
@@ -6590,12 +8231,226 @@ mod service_bootstrap_tests {
     use echo_agent::testing::MockLlmClient;
     use futures::future::BoxFuture;
 
+    #[tokio::test]
+    async fn startup_warnings_inactive_ssh_is_deferred_until_explicit_workspace_activation()
+    -> anyhow::Result<()> {
+        use crate::workspace::{ProjectLocation, WorkspaceKind};
+        let temp = tempfile::tempdir()?;
+        let state =
+            boot_recovery_state(&temp.path().join("registry")).map_err(anyhow::Error::msg)?;
+        let location = ProjectLocation::Ssh {
+            host: "inactive.invalid".into(),
+            user: None,
+            port: None,
+            path: "/project".into(),
+        };
+        let workspace = state.workspace.registry.create_project(
+            "dormant-ssh",
+            WorkspaceKind::General,
+            location.clone(),
+            Some(location),
+        )?;
+        let workspace_state = crate::workspace::layout::WorkspaceLayout::state_dir(&workspace.root);
+        let workspace_database = crate::state::sqlite::open_workspace_database_in(
+            &workspace_state,
+            &crate::workspace::WorkspaceIoIdentity::workspace(&workspace),
+        )?;
+        {
+            let store = crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace_sqlite(
+                workspace_database.clone(),
+                workspace.id.to_string(),
+            )?;
+            seed_recoverable_attended_run(&store).map_err(anyhow::Error::msg)?;
+        }
+        let state = Arc::new(state);
+        let mut lifecycle =
+            crate::runtime::ApplicationLifecycleOwner::new(CancellationToken::new());
+        lifecycle.bind_app_state(state.clone());
+        let report = state.reconcile_task_runs_at_boot().await;
+        assert!(report.is_settled(), "{:?}", report.failed_scopes);
+        assert!(state.discover_agent_endpoints().await?.is_empty());
+        #[cfg(feature = "channels")]
+        {
+            struct NoDelivery;
+            impl crate::tasks::task_runtime::weixin_delivery::WeixinCronDelivery for NoDelivery {
+                fn freeze_target<'a>(
+                    &'a self,
+                    _invocation: &'a echo_agent::scheduler::SchedulerInvocation,
+                    _workspace_id: &'a str,
+                ) -> BoxFuture<
+                    'a,
+                    Result<
+                        Option<crate::tasks::task_runtime::weixin_delivery::WeixinDeliveryTarget>,
+                        String,
+                    >,
+                > {
+                    Box::pin(async { Err("dormant workspace must not freeze a target".into()) })
+                }
+                fn send<'a>(
+                    &'a self,
+                    _target: &'a crate::tasks::task_runtime::weixin_delivery::WeixinDeliveryTarget,
+                    _message_id: &'a str,
+                    _text: &'a str,
+                ) -> BoxFuture<'a, Result<echo_agent::channels::weixin::WeixinSendOutcome, String>>
+                {
+                    Box::pin(async { Err("dormant workspace must not send".into()) })
+                }
+            }
+            let notifications = state
+                .recover_weixin_notifications_after_channel_start(
+                    Arc::new(NoDelivery),
+                    &CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                notifications.pending.is_empty(),
+                "{:?}",
+                notifications.pending
+            );
+        }
+        assert!(
+            state
+                .workspace
+                .runtimes
+                .loaded_host(&workspace.id)
+                .await
+                .is_none()
+        );
+        // Explicit access still requires the real connection; there is no local fallback.
+        assert!(
+            state
+                .workspace
+                .runtimes
+                .get_or_open(workspace.clone())
+                .await
+                .is_err()
+        );
+
+        // Replace only external SSH verification. Host creation, current SQL state,
+        // owned workspace switching and recovery use the production paths.
+        let project = temp.path().join("verified-project");
+        std::fs::create_dir_all(&project)?;
+        let host = state
+            .workspace
+            .runtimes
+            .test_bind_verified_project(
+                workspace.clone(),
+                (
+                    project,
+                    Arc::new(echo_agent::tools::files::LocalFileSystem),
+                    Arc::new(echo_agent::sandbox::SandboxManager::local_sandbox()),
+                ),
+            )
+            .await?;
+        assert!(
+            state
+                .workspace
+                .runtimes
+                .can_open_in_background(&workspace)
+                .await
+        );
+        let unrelated = state
+            .workspace
+            .registry
+            .create("unrelated-corrupt", WorkspaceKind::General)?;
+        let unrelated_database =
+            crate::workspace::layout::WorkspaceLayout::state_dir(&unrelated.root)
+                .join("state.sqlite");
+        std::fs::write(&unrelated_database, "unrelated invalid SQLite data")?;
+        let saved_payload: String = workspace_database.transaction_blocking(None, |transaction| {
+            let previous = transaction.query_row(
+                "SELECT payload_content_id FROM echo_agent_task_run WHERE run_id='healthy-global-run'",
+                [], |row| row.get(0),
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            let malformed = echo_agent::sqlite::put_json(transaction, echo_agent::sqlite::CODEC_JSON, &serde_json::json!({}))?;
+            transaction.execute(
+                "UPDATE echo_agent_task_run SET payload_content_id=?1 WHERE run_id='healthy-global-run'",
+                [malformed],
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            Ok(previous)
+        })?;
+        let failed = state
+            .switch_workspace_registered(workspace.id.clone())
+            .await?;
+        assert_eq!(failed.status, WorkspaceTransitionStatus::Degraded);
+        workspace_database.transaction_blocking(None, |transaction| {
+            transaction.execute(
+                "UPDATE echo_agent_task_run SET payload_content_id=?1 WHERE run_id='healthy-global-run'",
+                [saved_payload],
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            Ok(())
+        })?;
+        let receipt = state
+            .switch_workspace_registered(workspace.id.clone())
+            .await?;
+        assert_eq!(receipt.status, WorkspaceTransitionStatus::Committed);
+        let store = host.task_runtime().await?;
+        assert_eq!(
+            store.get_run("healthy-global-run")?.map(|run| run.status),
+            Some(crate::tasks::task_runtime::TaskRunStatus::Interrupted),
+        );
+        assert!(Arc::ptr_eq(
+            &host,
+            &state
+                .workspace
+                .runtimes
+                .loaded_host(&workspace.id)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("original SSH host lost"))?,
+        ));
+        seed_running_run(
+            &store,
+            "live-ssh-run",
+            "live-ssh-conversation",
+            crate::tasks::task_runtime::AttendedMode::Attended,
+        )
+        .map_err(anyhow::Error::msg)?;
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let admission =
+            store.reserve_run_driver_admission("live-ssh-run".into(), CancellationToken::new())?;
+        let driver = store.spawn_run_driver(
+            admission,
+            store.lease_active_workspace_generation()?,
+            move |_owner| async move {
+                entered
+                    .send(())
+                    .map_err(|_| "driver observer lost".to_string())?;
+                released
+                    .await
+                    .map_err(|_| "driver release lost".to_string())?;
+                Ok(())
+            },
+        )?;
+        ready.await?;
+        state.exit_workspace().await?;
+        let switched = state
+            .switch_workspace_registered(workspace.id.clone())
+            .await?;
+        assert_eq!(switched.status, WorkspaceTransitionStatus::Committed);
+        assert_eq!(
+            store.get_run("live-ssh-run")?.map(|run| run.status),
+            Some(crate::tasks::task_runtime::TaskRunStatus::Running)
+        );
+        assert!(
+            state
+                .workspace
+                .runtimes
+                .loaded_host(&unrelated.id)
+                .await
+                .is_none()
+        );
+        release
+            .send(())
+            .map_err(|_| anyhow::anyhow!("driver release receiver lost"))?;
+        driver.await?.map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+
     fn seed_recoverable_attended_run(
         store: &crate::tasks::task_runtime::TaskRuntimeStore,
     ) -> Result<(), String> {
-        use crate::tasks::task_runtime::{
-            AttendedMode, DomainProfile, ExecutionMode, PlanTask, TaskPlan, TaskRunStatus,
-        };
+        use crate::tasks::task_runtime::{AttendedMode, DomainProfile, TaskRunStatus};
         let workspace_id = store.active_workspace_id();
         store
             .create_run(
@@ -6608,25 +8463,6 @@ mod service_bootstrap_tests {
                 "task",
                 AttendedMode::Attended,
             )
-            .map_err(|error| error.to_string())?;
-        store
-            .attach_plan_for_test(&TaskPlan {
-                domain_binding: None,
-                plan_id: "healthy-plan".to_string(),
-                run_id: "healthy-global-run".to_string(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: crate::tasks::task_runtime::task_goal_sha256("healthy global goal"),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: "healthy-task".to_string(),
-                    title: "Wait for owner".to_string(),
-                    ..Default::default()
-                }],
-            })
             .map_err(|error| error.to_string())?;
         store
             .transition_run("healthy-global-run", TaskRunStatus::Running)
@@ -6739,37 +8575,15 @@ mod service_bootstrap_tests {
     async fn corrupt_workspace_does_not_block_healthy_global_boot_recovery()
     -> std::result::Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let agent = ReactAgentBuilder::new()
-            .llm_client(Arc::new(MockLlmClient::new()))
-            .system_prompt("boot isolation test")
-            .build()
-            .map_err(|error| error.to_string())?;
-        let mcp_runtime = Arc::new(crate::mcp_config_runtime::McpConfigRuntime::new(
-            temp.path().join("mcp.json"),
-            Default::default(),
-        ));
-        let mut state = AppState::from_shared(
-            AgentHandle::new(agent),
-            None,
-            Arc::new(crate::hitl::HitlDispatcher::new()),
-            None,
-            None,
-            Default::default(),
-            mcp_runtime,
-            crate::product_data_io::ProductDataIoService::new(),
-        )
-        .map_err(|error| error.to_string())?;
-        let global = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
-        seed_recoverable_attended_run(&global)?;
-        state.tasks.runtime = Some(global.clone());
         let registry_root = temp.path().join("registry");
-        let registry = Arc::new(
-            crate::workspace::registry::WorkspaceRegistry::with_base_dir(registry_root)
-                .map_err(|error| error.to_string())?,
-        );
+        let state = boot_recovery_state(&registry_root)?;
+        let global = state
+            .tasks
+            .runtime
+            .clone()
+            .ok_or_else(|| "original global TaskRuntime is absent".to_string())?;
+        seed_recoverable_attended_run(&global)?;
+        let registry = state.workspace.registry.clone();
         let corrupt_root = temp.path().join("corrupt-workspace");
         registry
             .create_at(
@@ -6778,15 +8592,24 @@ mod service_bootstrap_tests {
                 corrupt_root.clone(),
             )
             .map_err(|error| error.to_string())?;
-        let tasks_root = crate::workspace::layout::WorkspaceLayout::tasks(&corrupt_root);
-        std::fs::remove_dir_all(&tasks_root).map_err(|error| error.to_string())?;
-        std::fs::write(&tasks_root, "not a directory").map_err(|error| error.to_string())?;
-        state.workspace.registry = registry;
+        let database_path = crate::workspace::layout::WorkspaceLayout::state_dir(&corrupt_root)
+            .join("state.sqlite");
+        let bad_database = b"not a SQLite database";
+        std::fs::write(&database_path, bad_database).map_err(|error| error.to_string())?;
 
         let report = state.reconcile_task_runs_at_boot().await;
+        eprintln!(
+            "STATE_BOOT_REPORT:corrupt_workspace_does_not_block_healthy_global_boot_recovery:{report:?}"
+        );
         assert_eq!(report.recovered, 1);
-        assert_eq!(report.blocked, 1);
+        assert_eq!(report.blocked, 0);
         assert_eq!(report.resumed, 0);
+        assert_eq!(report.failed_scopes.len(), 1);
+        assert!(!report.is_settled());
+        assert_eq!(
+            std::fs::read(&database_path).map_err(|error| error.to_string())?,
+            bad_database
+        );
         assert!(
             report
                 .failed_scopes
@@ -6798,7 +8621,7 @@ mod service_bootstrap_tests {
                 .get_run("healthy-global-run")
                 .map_err(|error| error.to_string())?
                 .map(|run| run.status),
-            Some(crate::tasks::task_runtime::TaskRunStatus::Paused)
+            Some(crate::tasks::task_runtime::TaskRunStatus::Interrupted)
         );
         Ok(())
     }
@@ -7112,9 +8935,37 @@ mod service_bootstrap_tests {
     /// Boot-recovery AppState with an isolated workspace registry so the scan
     /// never touches the developer's real workspaces.
     fn boot_recovery_state(registry_root: &std::path::Path) -> Result<AppState, String> {
+        // Boot recovery captures the global identity and one SQLite owner for
+        // memory, conversation, checkpoints, tasks, and current chat control.
+        let database = echo_agent::sqlite::SqliteDatabase::open_in_memory_core(
+            echo_agent::sqlite::DatabaseKind::Workspace,
+            "global",
+            Some("global"),
+        )
+        .map_err(|error| error.to_string())?;
+        crate::state::sqlite::ensure_workspace_schema(&database)
+            .map_err(|error| error.to_string())?;
+        let conversations: Arc<dyn echo_agent::memory::ConversationStore> = Arc::new(
+            echo_agent::memory::SqliteConversationStore::from_database(database.clone())
+                .map_err(|error| error.to_string())?,
+        );
+        let checkpoints: Arc<dyn echo_agent::state::RuntimeStateStore> = Arc::new(
+            echo_agent::state::SqliteRuntimeStateStore::from_database(database.clone())
+                .map_err(|error| error.to_string())?,
+        );
+        let memory = Arc::new(
+            echo_agent::memory::SqliteMemoryKv::new(
+                database.clone(),
+                crate::state::business_schema::business_scope_id(&database),
+            )
+            .map_err(|error| error.to_string())?,
+        );
         let agent = ReactAgentBuilder::new()
             .llm_client(Arc::new(MockLlmClient::new()))
             .system_prompt("task run boot recovery test")
+            .store(memory)
+            .conversation_store(conversations.clone())
+            .state_store(checkpoints.clone())
             .build()
             .map_err(|error| error.to_string())?;
         let mcp_runtime = Arc::new(crate::mcp_config_runtime::McpConfigRuntime::new(
@@ -7125,8 +8976,8 @@ mod service_bootstrap_tests {
             AgentHandle::new(agent),
             None,
             Arc::new(crate::hitl::HitlDispatcher::new()),
-            None,
-            None,
+            Some(conversations),
+            Some(checkpoints),
             Default::default(),
             mcp_runtime,
             crate::product_data_io::ProductDataIoService::new(),
@@ -7141,6 +8992,161 @@ mod service_bootstrap_tests {
         Ok(state)
     }
 
+    #[cfg(feature = "channels")]
+    #[tokio::test]
+    async fn channel_storage_discovery_reads_offline_local_database_without_an_execution_owner()
+    -> anyhow::Result<()> {
+        use crate::workspace::{ProjectLocation, WorkspaceKind};
+        let directory = tempfile::tempdir()?;
+        let state = Arc::new(
+            boot_recovery_state(&directory.path().join("registry")).map_err(anyhow::Error::msg)?,
+        );
+        assert!(state.connection.pool.is_none());
+        let location = ProjectLocation::Ssh {
+            host: "offline.invalid".into(),
+            user: None,
+            port: None,
+            path: "/unconnected-project".into(),
+        };
+        let workspace = state.workspace.registry.create_project(
+            "local-storage-offline",
+            WorkspaceKind::General,
+            location.clone(),
+            Some(location),
+        )?;
+        let state_root = crate::workspace::layout::WorkspaceLayout::state_dir(&workspace.root);
+        let identity = crate::workspace::WorkspaceIoIdentity::workspace(&workspace);
+        let database = crate::state::sqlite::open_workspace_database_in(&state_root, &identity)?;
+        let log = Arc::new(crate::chat_event_log::ChatEventLog::from_database(
+            database.clone(),
+        )?);
+        let input = crate::conversation_input::ConversationInputService::new(log.clone());
+        let address = crate::conversation_input::ConversationInputAddress {
+            workspace_id: workspace.id.to_string(),
+            conversation_id: "offline-channel-conversation".into(),
+        };
+        let saved = input
+            .submit(
+                address.clone(),
+                "original-offline-input".into(),
+                "原本机数据🙂".into(),
+                Vec::new(),
+            )
+            .await?;
+        drop(input);
+        drop(log);
+        drop(database);
+        let original = state
+            .channel_chat_events_for_generation(
+                workspace.id.as_str(),
+                &workspace.opaque_product_data_generation(),
+            )
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("existing local database was missed"))?;
+        let observed = crate::conversation_input::ConversationInputService::new(original.clone())
+            .list(&address)
+            .await?;
+        assert!(
+            observed
+                .items
+                .iter()
+                .any(|item| item.receipt.identity == saved.identity)
+        );
+        assert!(
+            state
+                .workspace
+                .runtimes
+                .loaded_host(&workspace.id)
+                .await
+                .is_none()
+        );
+        assert!(state.terminal.project_ssh(workspace.id.as_str()).is_err());
+        assert!(
+            state
+                .channel_chat_events_for_generation(workspace.id.as_str(), "foreign-generation")
+                .await
+                .is_err()
+        );
+        // A thin reader retains the physical database, not a publication
+        // read lock that could block its own next scope capture behind a writer.
+        let exclusive = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.workspace.transition.clone().write_owned(),
+        )
+        .await?;
+        drop(exclusive);
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.channel_chat_events_for_generation(
+                workspace.id.as_str(),
+                &workspace.opaque_product_data_generation(),
+            ),
+        )
+        .await??
+        .ok_or_else(|| anyhow::anyhow!("second original scope capture was lost"))?;
+        assert!(
+            original
+                .sqlite_database()?
+                .same_owner(&second.sqlite_database()?)
+        );
+        assert!(
+            echo_agent::sqlite::SqliteDatabase::remove_closed_workspace(
+                state_root.join("state.sqlite"),
+                identity.host_generation(),
+                identity.workspace_id()
+            )
+            .is_err()
+        );
+        let preserved = crate::conversation_input::ConversationInputService::new(original.clone())
+            .list(&address)
+            .await?;
+        assert_eq!(preserved.items.len(), 1);
+        drop(second);
+        drop(original);
+        Ok(())
+    }
+
+    #[cfg(feature = "channels")]
+    #[tokio::test]
+    async fn channel_storage_discovery_does_not_create_a_missing_database_or_open_unrelated_project()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let state =
+            boot_recovery_state(&directory.path().join("registry")).map_err(anyhow::Error::msg)?;
+        let workspace = state.workspace.registry.create_at(
+            "empty-channel-storage",
+            crate::workspace::WorkspaceKind::General,
+            directory.path().join("empty-workspace"),
+        )?;
+        let state_root = crate::workspace::layout::WorkspaceLayout::state_dir(&workspace.root);
+        let before = std::fs::read_dir(&state_root)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(
+            state
+                .channel_chat_events_for_generation(
+                    workspace.id.as_str(),
+                    &workspace.opaque_product_data_generation()
+                )
+                .await?
+                .is_none()
+        );
+        let after = std::fs::read_dir(&state_root)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(before, after);
+        assert!(!state_root.join("state.sqlite").exists());
+        assert!(
+            state
+                .workspace
+                .runtimes
+                .loaded_host(&workspace.id)
+                .await
+                .is_none()
+        );
+        Ok(())
+    }
+
     /// Seed one `Running` run with a resumable continuation.
     fn seed_running_run(
         store: &crate::tasks::task_runtime::TaskRuntimeStore,
@@ -7148,9 +9154,7 @@ mod service_bootstrap_tests {
         conversation_id: &str,
         attended_mode: crate::tasks::task_runtime::AttendedMode,
     ) -> Result<(), String> {
-        use crate::tasks::task_runtime::{
-            DomainProfile, ExecutionMode, PlanTask, TaskPlan, TaskRunStatus,
-        };
+        use crate::tasks::task_runtime::{DomainProfile, TaskRunStatus};
         let workspace_id = store.active_workspace_id();
         let goal = "seeded boot recovery goal";
         store
@@ -7166,25 +9170,6 @@ mod service_bootstrap_tests {
             )
             .map_err(|error| error.to_string())?;
         store
-            .attach_plan_for_test(&TaskPlan {
-                domain_binding: None,
-                plan_id: format!("{run_id}-plan"),
-                run_id: run_id.to_string(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: crate::tasks::task_runtime::task_goal_sha256(goal),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: format!("{run_id}-task"),
-                    title: "Seeded work".to_string(),
-                    ..Default::default()
-                }],
-            })
-            .map_err(|error| error.to_string())?;
-        store
             .transition_run(run_id, TaskRunStatus::Running)
             .map_err(|error| error.to_string())?;
         store
@@ -7193,27 +9178,30 @@ mod service_bootstrap_tests {
         Ok(())
     }
 
-    /// 普通启动恢复不得接管 cron 拥有的 run：scheduler 先于恢复启动，cron
-    /// slot 的归属权在 occurrence 投递侧；普通恢复只能把它计入 blocked。
+    /// Cold owner loss interrupts the old cron Run without resuming its future
+    /// or replaying the original effect. A later occurrence needs a new Run.
     #[tokio::test]
     async fn ordinary_boot_recovery_does_not_take_over_cron_owned_run() -> Result<(), String> {
         use crate::tasks::task_runtime::{AttendedMode, TaskRunStatus};
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let mut state = boot_recovery_state(&temp.path().join("registry"))?;
-        let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::new_in_memory()
-                .map_err(|error| error.to_string())?,
-        );
+        let state = boot_recovery_state(&temp.path().join("registry"))?;
+        let store = state
+            .tasks
+            .runtime
+            .clone()
+            .ok_or_else(|| "original global TaskRuntime is absent".to_string())?;
         seed_running_run(
             &store,
             "cron-owned-run",
             "cron:daily-summary:cron-scheduled:seed",
             AttendedMode::Unattended,
         )?;
-        state.tasks.runtime = Some(store.clone());
 
         let report = state.reconcile_task_runs_at_boot().await;
+        eprintln!(
+            "STATE_BOOT_REPORT:ordinary_boot_recovery_does_not_take_over_cron_owned_run:{report:?}"
+        );
 
         assert_eq!(
             report.recovered, 1,
@@ -7223,22 +9211,18 @@ mod service_bootstrap_tests {
             report.resumed, 0,
             "ordinary recovery must never resume a cron-owned run"
         );
-        assert!(
-            report.blocked >= 1,
-            "the skipped cron run must be observable as blocked"
-        );
-        assert!(
-            !report.is_settled(),
-            "a boot that left a cron run for its owner is not settled"
-        );
+        assert_eq!(report.blocked, 0);
+        assert!(report.failed_scopes.is_empty());
+        assert!(report.is_settled());
         assert_eq!(
             store
                 .get_run("cron-owned-run")
                 .map_err(|error| error.to_string())?
                 .map(|run| run.status),
-            Some(TaskRunStatus::Paused),
-            "the cron-owned run must stay Paused until its cron delivery owns it"
+            Some(TaskRunStatus::Interrupted),
+            "the original cron-owned Run must not be revived"
         );
+        assert!(store.resume_task_run("cron-owned-run").is_err());
         Ok(())
     }
 
@@ -7328,6 +9312,20 @@ mod service_bootstrap_tests {
                 .any(|scope| scope.contains("remain unsettled")),
             "the unsettled scope must be observable in the boot report: {:?}",
             report.failed_scopes
+        );
+        let mut activation_report = TaskRunBootReport::default();
+        state
+            .record_unsettled_task_runs("global", &store, true, &mut activation_report)
+            .await;
+        assert!(
+            !activation_report.is_settled(),
+            "activation must preserve original R1 uncertainty"
+        );
+        assert!(
+            store
+                .healthy_owned_run_ids()
+                .map_err(|error| error.to_string())?
+                .is_empty()
         );
         // Fence semantics are preserved: T3 never rewrites the run.
         assert_eq!(
@@ -7440,7 +9438,7 @@ mod permission_rule_tests {
         runtime
             .create_run(
                 "workspace-transition-run",
-                "workspace-a",
+                &runtime.active_workspace_id(),
                 "conversation-a",
                 "message-a",
                 DomainProfile::General,
@@ -7469,6 +9467,429 @@ mod permission_rule_tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("workspace-transition-run"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod agent_control_binding_tests {
+    use super::*;
+    use echo_agent::agent::ReactAgentBuilder;
+    use echo_agent::testing::MockLlmClient;
+
+    const CONTROL_TOOL_NAMES: [&str; 10] = [
+        "agent_list",
+        "agent_inspect",
+        "agent_message",
+        "agent_followup",
+        "agent_wait",
+        "agent_interrupt",
+        "agent_spawn",
+        "agent_resume",
+        "agent_handoff",
+        "agent_group",
+    ];
+
+    struct Fixture {
+        temp: tempfile::TempDir,
+        state: Arc<AppState>,
+    }
+
+    impl Fixture {
+        async fn finish(&self) -> Result<(), String> {
+            self.state
+                .shutdown_workspace_runtimes()
+                .await
+                .map_err(|error| error.to_string())?;
+            if let Some(pool) = self.state.connection.pool.as_ref() {
+                pool.shutdown().await?;
+            }
+            self.state.shutdown_command_cells().await?;
+            self.state.session.product_data_io.join_shutdown().await
+        }
+    }
+
+    async fn fixture() -> Result<Fixture, String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let primary = ReactAgentBuilder::new()
+            .llm_client(Arc::new(MockLlmClient::new().with_responses(["ok"])))
+            .system_prompt("agent control binding fixture")
+            .build()
+            .map(AgentHandle::new)
+            .map_err(|error| error.to_string())?;
+        let mcp = Arc::new(crate::mcp_config_runtime::McpConfigRuntime::new(
+            temp.path().join("mcp.json"),
+            Default::default(),
+        ));
+        let mut state = AppState::from_shared(
+            primary.clone(),
+            None,
+            Arc::new(crate::hitl::HitlDispatcher::new()),
+            None,
+            None,
+            Default::default(),
+            mcp,
+            crate::product_data_io::ProductDataIoService::new(),
+        )
+        .map_err(|error| error.to_string())?;
+        let command_cells =
+            crate::tasks::task_runtime::command_cells::CommandCellRuntimeService::new(
+                Arc::new(echo_agent::sandbox::SandboxManager::local_sandbox()),
+                state.storage.chat_events.clone(),
+                state.session.product_data_io.clone(),
+            )?;
+        let plugin_runtime = crate::plugin_runtime::PluginRuntimeService::new_for_test(
+            primary.clone(),
+            temp.path().to_path_buf(),
+            temp.path().join("plugins.json"),
+            temp.path().join("plugin-data"),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let pool = Arc::new(
+            crate::agent_pool::AgentPool::new_for_test(primary, None, None, 4, false)
+                .await
+                .with_workspace_fork_services_for_test(
+                    command_cells.clone(),
+                    state.session.product_data_io.clone(),
+                )
+                .map_err(|error| error.to_string())?,
+        );
+        state = state
+            .with_command_cell_runtime(command_cells)
+            .map_err(|error| error.to_string())?;
+        state.workspace.registry = Arc::new(
+            crate::state::WorkspaceRegistry::with_base_dir(temp.path().join("workspaces"))
+                .map_err(|error| error.to_string())?,
+        );
+        pool.update_mcp_config_snapshot(state.plugins.mcp_config.snapshot().await)
+            .await;
+        plugin_runtime
+            .bind_agent_pool(Arc::downgrade(&pool))
+            .await
+            .map_err(|error| error.to_string())?;
+        state = state.with_plugin_runtime(Some(plugin_runtime));
+        state.skills_hub = Arc::new(tokio::sync::RwLock::new(
+            crate::skills_hub::SkillsHub::with_root(temp.path().join("skills")),
+        ));
+        state.extension_control = Arc::new(
+            crate::extension_control::ExtensionControlService::with_enabled_config_path(
+                temp.path().join("enabled-skills.json"),
+            ),
+        );
+        state.set_pool(pool);
+        let state = Arc::new(state);
+        state.register_agent_control_tools().await;
+        Ok(Fixture { temp, state })
+    }
+
+    fn create_workspace(
+        fixture: &Fixture,
+        name: &str,
+    ) -> Result<crate::workspace::Workspace, String> {
+        let root = fixture.temp.path().join("workspace-roots").join(name);
+        fixture
+            .state
+            .workspace
+            .registry
+            .create_at(name, crate::workspace::WorkspaceKind::General, root)
+            .map_err(|error| error.to_string())
+    }
+
+    async fn focus(fixture: &Fixture, name: &str) -> Result<(), String> {
+        fixture
+            .state
+            .switch_workspace_registered(crate::workspace::WorkspaceId::from_name(name))
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn read_runtime(fixture: &Fixture, name: &str) -> Result<(), String> {
+        drop(
+            fixture
+                .state
+                .chat_runtime_for_scope(name)
+                .await
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(())
+    }
+
+    async fn workspace_execution(
+        fixture: &Fixture,
+        name: &str,
+    ) -> Result<Arc<crate::workspace::runtime::WorkspaceExecutionRuntime>, String> {
+        fixture
+            .state
+            .workspace
+            .runtimes
+            .loaded_execution_runtimes()
+            .await
+            .into_iter()
+            .find(|(workspace_id, _)| workspace_id.as_str() == name)
+            .map(|(_, runtime)| runtime)
+            .ok_or_else(|| format!("workspace '{name}' execution was not loaded"))
+    }
+
+    async fn tool_identities(agent: &AgentHandle) -> Vec<(String, usize)> {
+        agent
+            .read(|agent| {
+                CONTROL_TOOL_NAMES
+                    .iter()
+                    .filter_map(|name| {
+                        agent.tool_manager().get_tool(name).map(|tool| {
+                            (
+                                (*name).to_string(),
+                                Arc::as_ptr(&tool) as *const () as usize,
+                            )
+                        })
+                    })
+                    .collect()
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn repeated_workspace_reads_reuse_one_control_binding() -> Result<(), String> {
+        let fixture = fixture().await?;
+        create_workspace(&fixture, "repeated-reads")?;
+        focus(&fixture, "repeated-reads").await?;
+        read_runtime(&fixture, "repeated-reads").await?;
+        let execution = workspace_execution(&fixture, "repeated-reads").await?;
+        assert_eq!(execution.control_binding().install_count(), 1);
+        assert_eq!(execution.control_binding().attempt_count(), 1);
+        let before = tool_identities(&execution.primary_agent()).await;
+        assert_eq!(before.len(), CONTROL_TOOL_NAMES.len());
+
+        for _ in 0..100 {
+            read_runtime(&fixture, "repeated-reads").await?;
+        }
+
+        assert_eq!(execution.control_binding().install_count(), 1);
+        assert_eq!(execution.control_binding().attempt_count(), 1);
+        assert_eq!(
+            tool_identities(&execution.primary_agent()).await,
+            before,
+            "an unchanged read must not remove or replace any control tool"
+        );
+        fixture.finish().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_reads_share_one_control_binding() -> Result<(), String> {
+        let fixture = fixture().await?;
+        create_workspace(&fixture, "concurrent-first")?;
+        focus(&fixture, "concurrent-first").await?;
+        let callers = (0..8).map(|_| fixture.state.chat_runtime_for_scope("concurrent-first"));
+        let results = futures::future::join_all(callers).await;
+        for result in results {
+            assert!(result.is_ok(), "{:?}", result.err());
+        }
+
+        let execution = workspace_execution(&fixture, "concurrent-first").await?;
+        assert_eq!(execution.control_binding().install_count(), 1);
+        assert_eq!(execution.control_binding().attempt_count(), 1);
+        let names = execution
+            .primary_agent()
+            .read(|agent| agent.tool_names())
+            .await;
+        for name in CONTROL_TOOL_NAMES {
+            assert_eq!(
+                names
+                    .iter()
+                    .filter(|registered| registered.as_str() == name)
+                    .count(),
+                1,
+                "{name} must be registered exactly once"
+            );
+        }
+        fixture.finish().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bootstrap_binding_is_replaced_once_by_the_formal_wake() -> Result<(), String> {
+        let fixture = fixture().await?;
+        create_workspace(&fixture, "bootstrap-binding")?;
+        focus(&fixture, "bootstrap-binding").await?;
+        let execution = workspace_execution(&fixture, "bootstrap-binding").await?;
+        let bootstrap = Arc::new(crate::agent_control::AgentControlService::new(
+            Arc::clone(&fixture.state.agent_router),
+            execution.task_runtime(),
+            Arc::clone(&fixture.state.workspace.registry),
+        ));
+        let receipt = crate::agent_control::register_agent_control_tools_on_agent(
+            &execution.primary_agent(),
+            bootstrap,
+        )
+        .await;
+        assert!(receipt.complete);
+        assert_eq!(receipt.added, CONTROL_TOOL_NAMES.len());
+        assert_eq!(
+            execution.control_binding().install_count(),
+            0,
+            "a bootstrap pass alone must not publish a final binding"
+        );
+        let bootstrap_tools = tool_identities(&execution.primary_agent()).await;
+
+        read_runtime(&fixture, "bootstrap-binding").await?;
+        assert_eq!(execution.control_binding().install_count(), 1);
+        assert_eq!(execution.control_binding().attempt_count(), 1);
+        let formal_tools = tool_identities(&execution.primary_agent()).await;
+        assert_eq!(formal_tools.len(), CONTROL_TOOL_NAMES.len());
+        assert_ne!(
+            bootstrap_tools, formal_tools,
+            "the formal pass must replace the bootstrap tools in place"
+        );
+
+        read_runtime(&fixture, "bootstrap-binding").await?;
+        assert_eq!(execution.control_binding().install_count(), 1);
+        assert_eq!(
+            tool_identities(&execution.primary_agent()).await,
+            formal_tools
+        );
+        fixture.finish().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replaced_tool_manager_rebinds_exactly_once() -> Result<(), String> {
+        let fixture = fixture().await?;
+        create_workspace(&fixture, "replaced-tools")?;
+        focus(&fixture, "replaced-tools").await?;
+        read_runtime(&fixture, "replaced-tools").await?;
+        let execution = workspace_execution(&fixture, "replaced-tools").await?;
+        assert_eq!(execution.control_binding().install_count(), 1);
+
+        let replacement = Arc::new(echo_agent::tools::ToolManager::new());
+        execution
+            .primary_agent()
+            .write(move |agent| agent.set_tool_manager(replacement))
+            .await;
+        read_runtime(&fixture, "replaced-tools").await?;
+        assert_eq!(execution.control_binding().install_count(), 2);
+        assert_eq!(
+            tool_identities(&execution.primary_agent()).await.len(),
+            CONTROL_TOOL_NAMES.len()
+        );
+
+        read_runtime(&fixture, "replaced-tools").await?;
+        assert_eq!(execution.control_binding().install_count(), 2);
+        fixture.finish().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn focus_round_trip_and_recreated_generation_stay_scoped() -> Result<(), String> {
+        let fixture = fixture().await?;
+        let workspace_a = create_workspace(&fixture, "binding-a")?;
+        create_workspace(&fixture, "binding-b")?;
+
+        focus(&fixture, "binding-a").await?;
+        read_runtime(&fixture, "binding-a").await?;
+        let execution_a = workspace_execution(&fixture, "binding-a").await?;
+
+        focus(&fixture, "binding-b").await?;
+        read_runtime(&fixture, "binding-b").await?;
+        let execution_b = workspace_execution(&fixture, "binding-b").await?;
+        assert_eq!(execution_b.control_binding().install_count(), 1);
+
+        focus(&fixture, "binding-a").await?;
+        read_runtime(&fixture, "binding-a").await?;
+        assert_eq!(
+            execution_a.control_binding().install_count(),
+            1,
+            "A must reuse its own binding after B"
+        );
+        assert_eq!(
+            execution_b.control_binding().install_count(),
+            1,
+            "B must not be rebound by A's read"
+        );
+
+        // Keep only an identity observation after this borrowed runtime has
+        // served its comparisons. The product deletion path must drain and
+        // retire the old owner before recreating its SQLite root.
+        let retired_execution_a = Arc::downgrade(&execution_a);
+        drop(execution_a);
+        fixture
+            .state
+            .delete_workspace_owned(&workspace_a.id)
+            .await
+            .map_err(|error| error.to_string())?;
+        assert!(
+            retired_execution_a.upgrade().is_none(),
+            "deleted workspace retained its original execution generation"
+        );
+        let recreated = create_workspace(&fixture, "binding-a")?;
+        assert_ne!(
+            workspace_a.opaque_product_data_generation(),
+            recreated.opaque_product_data_generation(),
+            "recreation must produce a new opaque generation"
+        );
+        focus(&fixture, "binding-a").await?;
+        read_runtime(&fixture, "binding-a").await?;
+        let execution_after = workspace_execution(&fixture, "binding-a").await?;
+        assert_eq!(
+            tool_identities(&execution_after.primary_agent())
+                .await
+                .len(),
+            CONTROL_TOOL_NAMES.len()
+        );
+        if retired_execution_a.ptr_eq(&Arc::downgrade(&execution_after)) {
+            assert_eq!(
+                execution_after.control_binding().install_count(),
+                2,
+                "a reused owner must invalidate the retired generation"
+            );
+        } else {
+            assert_eq!(
+                execution_after.control_binding().install_count(),
+                1,
+                "a replacement owner must publish its own binding"
+            );
+        }
+        assert_eq!(execution_b.control_binding().install_count(), 1);
+        fixture.finish().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_generation_rejection_is_preserved() -> Result<(), String> {
+        let fixture = fixture().await?;
+        create_workspace(&fixture, "stale-generation")?;
+        focus(&fixture, "stale-generation").await?;
+        let generation = fixture
+            .state
+            .workspace
+            .registry
+            .open(&crate::workspace::WorkspaceId::from_name(
+                "stale-generation",
+            ))
+            .map_err(|error| error.to_string())?
+            .opaque_product_data_generation();
+
+        let rejected = fixture
+            .state
+            .workspace_control_for_generation("stale-generation", "stale-generation")
+            .await;
+        assert!(rejected.is_err(), "stale generation must still be rejected");
+
+        let control = fixture
+            .state
+            .workspace_control_for_generation("stale-generation", &generation)
+            .await
+            .map_err(|error| error.to_string())?;
+        drop(control);
+        let execution = workspace_execution(&fixture, "stale-generation").await?;
+        assert_eq!(execution.control_binding().install_count(), 1);
+        assert_eq!(
+            tool_identities(&execution.primary_agent()).await.len(),
+            CONTROL_TOOL_NAMES.len()
+        );
+        fixture.finish().await?;
         Ok(())
     }
 }

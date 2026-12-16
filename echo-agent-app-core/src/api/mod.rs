@@ -40,14 +40,17 @@ pub mod analysis_runtime {
 pub mod attachments {
     pub use crate::attachments::*;
 }
+pub mod application_backup {
+    pub use crate::application_backup::*;
+}
 pub mod auto_memory {
     pub use crate::auto_memory::*;
 }
-pub mod browser {
-    pub use crate::browser::*;
-}
 pub mod chat_driver {
     pub use crate::chat_driver::*;
+}
+pub mod chat_preview {
+    pub use crate::chat_preview::*;
 }
 pub mod chat_event_log {
     pub use crate::chat_event_log::*;
@@ -234,9 +237,6 @@ pub mod utils {
 }
 pub mod webhook {
     pub use crate::webhook::*;
-}
-pub mod workflow_service {
-    pub use crate::workflow_service::*;
 }
 pub mod workspace {
     pub use crate::workspace::*;

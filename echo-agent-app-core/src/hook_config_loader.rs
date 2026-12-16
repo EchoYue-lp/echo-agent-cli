@@ -24,8 +24,8 @@
 //! ## 合并顺序(后者覆盖前者同名 event 的 rules,additive merge)
 //!
 //! 1. `eko.yaml` 内嵌 `hooks:` 字段(最低优先级)
-//! 2. `~/.eko/hooks.yaml`(全局用户 hooks)
-//! 3. `.eko/hooks.yaml`(项目级 hooks,最高优先级)
+//! 2. `~/.echo/hooks.yaml`(全局用户 hooks)
+//! 3. `.echo/hooks.yaml`(项目级 hooks,最高优先级)
 
 use crate::config::EkoConfig;
 use echo_agent::skills::hooks::HooksDefinition;
@@ -43,7 +43,7 @@ pub struct HooksLoadResult {
     /// registration facts, not independent hook stores or configuration.
     pub(crate) origins: Vec<HookConfigOrigin>,
     /// 实际加载成功的文件路径列表(内嵌 eko.yaml 不算文件,
-    /// 不进入此列表;只含 `~/.eko/hooks.yaml` 与 `.eko/hooks.yaml`)。
+    /// 不进入此列表;只含 `~/.echo/hooks.yaml` 与 `.echo/hooks.yaml`)。
     pub loaded_from: Vec<PathBuf>,
     /// Read/parse errors. Reload callers must keep the existing live hook set
     /// when this is non-empty rather than replacing it with partial data.
@@ -65,9 +65,9 @@ pub(crate) struct HookConfigOrigin {
 pub enum HookConfigSource {
     /// `eko.yaml` 内嵌 `hooks:` 字段(最低优先级)。
     InlineConfig,
-    /// `~/.eko/hooks.yaml`(全局)。
+    /// `~/.echo/hooks.yaml`(全局)。
     GlobalFile,
-    /// `.eko/hooks.yaml`(项目级,最高优先级)。
+    /// `.echo/hooks.yaml`(项目级,最高优先级)。
     ProjectFile,
 }
 
@@ -76,8 +76,8 @@ impl HookConfigSource {
     fn label(self) -> &'static str {
         match self {
             HookConfigSource::InlineConfig => "eko.yaml (inline)",
-            HookConfigSource::GlobalFile => "~/.eko/hooks.yaml (global)",
-            HookConfigSource::ProjectFile => ".eko/hooks.yaml (project)",
+            HookConfigSource::GlobalFile => "~/.echo/hooks.yaml (global)",
+            HookConfigSource::ProjectFile => ".echo/hooks.yaml (project)",
         }
     }
 }
@@ -254,7 +254,7 @@ impl HookConfigLoader {
         project_root: Option<&Path>,
         files: &dyn echo_agent::tools::filesystem::FileSystem,
     ) {
-        // 2. 全局 hooks: ~/.eko/hooks.yaml
+        // 2. 全局 hooks: ~/.echo/hooks.yaml
         let global_path = crate::data_root::user_data_path("hooks.yaml");
         match try_load_yaml(&global_path) {
             Ok(Some(def)) => {
@@ -279,9 +279,9 @@ impl HookConfigLoader {
             Err(error) => errors.push(error),
         }
 
-        // 3. 项目级 hooks: <workspace>/.eko/hooks.yaml
+        // 3. 项目级 hooks: <workspace>/.echo/hooks.yaml
         if let Some(project_root) = project_root {
-            let project_path = project_root.join(".eko").join("hooks.yaml");
+            let project_path = project_root.join(".echo").join("hooks.yaml");
             match try_load_yaml_with_file_system(&project_path, files) {
                 Ok(Some(def)) => {
                     let count: usize = def.rules.values().map(Vec::len).sum();
@@ -464,8 +464,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let host = tempfile::tempdir()?;
         let project_root = host.path().join("same-name-project");
-        std::fs::create_dir_all(project_root.join(".eko"))?;
-        let path = project_root.join(".eko/hooks.yaml");
+        std::fs::create_dir_all(project_root.join(".echo"))?;
+        let path = project_root.join(".echo/hooks.yaml");
         std::fs::write(
             &path,
             serde_yaml::to_string(&single_def(HookEvent::Stop, "host-only", "wrong host"))?,
@@ -576,7 +576,7 @@ mod tests {
         let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
         let cfg = empty_app_config();
         let result = HookConfigLoader::load_merged_for_workspace(&cfg, Some(workspace.path()));
-        let workspace_hook = workspace.path().join(".eko").join("hooks.yaml");
+        let workspace_hook = workspace.path().join(".echo").join("hooks.yaml");
         assert!(!result.loaded_from.contains(&workspace_hook));
         assert!(
             result
@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn default_load_does_not_infer_a_workspace_root() -> Result<(), String> {
         let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let hooks_dir = workspace.path().join(".eko");
+        let hooks_dir = workspace.path().join(".echo");
         std::fs::create_dir_all(&hooks_dir).map_err(|error| error.to_string())?;
         let hooks_path = hooks_dir.join("hooks.yaml");
         std::fs::write(
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn explicit_workspace_root_selects_project_hooks() -> Result<(), String> {
         let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let hooks_dir = workspace.path().join(".eko");
+        let hooks_dir = workspace.path().join(".echo");
         std::fs::create_dir_all(&hooks_dir).map_err(|error| error.to_string())?;
         let hooks_path = hooks_dir.join("hooks.yaml");
         std::fs::write(

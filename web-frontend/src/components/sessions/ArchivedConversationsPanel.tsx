@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Archive, ArchiveRestore, Loader2, Trash2 } from 'lucide-react';
 import { useConversationStore } from '../../stores/conversationStore';
 import { useToastStore } from '../../stores/toastStore';
+import { isSubagentSession } from '../../lib/conversationIdentity';
 
 /** Manage archived conversations separately from the active conversation list. */
 export function ArchivedConversationsPanel() {
@@ -19,7 +20,10 @@ export function ArchivedConversationsPanel() {
   }, [init, workspaceId]);
 
   const archived = useMemo(
-    () => conversations.filter((conversation) => conversation.archived),
+    () =>
+      conversations.filter(
+        (conversation) => conversation.archived && !isSubagentSession(conversation.id)
+      ),
     [conversations]
   );
 
@@ -91,7 +95,6 @@ export function ArchivedConversationsPanel() {
                   {conversation.title || '新对话'}
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--text-tertiary)]">
-                  {conversation.messageCount} 条消息 ·{' '}
                   {new Date(conversation.updatedAt).toLocaleString()}
                 </div>
               </div>

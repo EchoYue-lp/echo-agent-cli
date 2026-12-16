@@ -1,103 +1,25 @@
-//! TaskRuntime panels.
-//!
-//! Renders the structured state of a complex-task run from the canonical
-//! file-backed TaskRuntime store (via taskRuntimeStore), NOT from regex-scanned chat messages.
-//! Shows the run header, plan, live todo status, recovery actions, and artifacts.
-//!
-//! RightRail mounts the run summary and plan; task details reuse the shared Modal.
-
+//! 轻量运行与Goal呈现，不拥有图、节点或调度器。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  CheckCircle2,
-  Circle,
-  Loader2,
-  AlertCircle,
-  ListTodo,
-  RefreshCw,
-  Gauge,
-  Trash2,
-  Play,
-  Pause,
-  RotateCcw,
-  SkipForward,
-  Edit3,
-  X,
-  AlertTriangle,
-  Clock3,
-  Save,
-} from 'lucide-react';
+import { RefreshCw, Gauge, X, Play, Edit3, Trash2, AlertTriangle } from 'lucide-react';
+import { WeixinNotificationResult } from '../scheduler/WeixinNotification';
 import { Card } from '../common/Card';
-import {
-  TaskRuntimeList,
-  taskTimestamp,
-  type TaskAction,
-  type TaskActionReceipt,
-} from './TaskRuntimeList';
-import './TaskRuntimePanel.css';
 import { useTaskRuntimeStore, taskRuntimePresentation } from '../../stores/taskRuntimeStore';
 import {
   useSubagentRunStore,
-  latestSubagentRunsByTask,
   type ExecutionEvent,
   type SubagentRunState,
 } from '../../stores/subagentRunStore';
-import type {
-  RunContinuationState,
-  RunPauseReason,
-  TaskRunStatus,
-  TodoStatus,
-} from '../../generated';
+import type { RunContinuationState } from '../../generated';
 import { isCanonicalUsageEvent } from '../compress/subagentUsage';
-
-const STATUS_LABEL: Record<string, string> = {
-  pending: '待处理',
-  running: '执行中',
-  paused: '已暂停',
-  cancelled: '已取消',
-  failed: '失败',
-  completed: '已完成',
-};
-
-const TODO_LABEL: Record<string, string> = {
-  pending: '待处理',
-  running: '执行中',
-  blocked: '阻塞',
-  completed: '已完成',
-  failed: '失败',
-  cancelled: '已取消',
-  timed_out: '已超时',
-  skipped: '已跳过',
-};
-
-const REQUIREMENT_LABEL: Record<string, string> = {
-  pending: '待验收',
-  accepted: '已验收',
-  skipped: '已确认跳过',
-  stale: '证据已失效',
-  failed: '验收失败',
-};
-
-const PAUSE_REASON_LABEL: Record<RunPauseReason, string> = {
-  user: '用户暂停',
-  needs_input: '等待补充信息',
-  approval: '等待确认',
-  boot_recovery: '启动恢复',
-  usage_limit: '用量限制',
-  token_budget: 'Token 预算已耗尽',
-  time_budget: '时间预算已耗尽',
-  repeated_blocker: '连续受阻',
-  indeterminate_side_effect: '副作用状态待确认',
-  provider_unavailable: '模型服务暂不可用',
-};
-
-const SUBAGENT_STATUS_LABEL: Record<SubagentRunState['status'], string> = {
-  running: '执行中',
-  completed: '执行已完成',
-  failed: '执行失败',
-  cancelled: '执行已取消',
-  timed_out: '执行超时',
-};
-
+import { PAUSE_REASON_LABEL, taskRunFollowupNotice } from '../../lib/taskRunPresentation';
+import { TODO_STATUS_LABEL } from '../../lib/conversationRuntimePresentation';
+import type { TaskRunFollowupReceipt } from '../../api/endpoints';
+import './TaskRuntimePanel.css';
+export function taskTimestamp(value: string | null): string {
+  if (!value) return '未记录';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+}
 type ContinuationBudget = Pick<
   RunContinuationState,
   'token_budget' | 'time_budget_seconds' | 'tokens_used' | 'time_used_seconds'
@@ -152,6 +74,25 @@ function formatBudgetLine(
   return `${label}已用 ${format(normalizedUsed)} · 预算 ${format(normalizedBudget)} · 剩余 ${format(remaining)}`;
 }
 
+function isTaskRunFollowupReceipt(value: unknown): value is TaskRunFollowupReceipt {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const receipt = value as Record<string, unknown>;
+  if (receipt.kind !== 'followup_queued' || typeof receipt.previous_run_id !== 'string')
+    return false;
+  const delivery = receipt.delivery;
+  if (!delivery || typeof delivery !== 'object' || Array.isArray(delivery)) return false;
+  const fields = delivery as Record<string, unknown>;
+  const durability = fields.durability;
+  if (!durability || typeof durability !== 'object' || Array.isArray(durability)) return false;
+  const status = (durability as Record<string, unknown>).status;
+  return (
+    typeof fields.message_id === 'string' &&
+    fields.message_id.trim().length > 0 &&
+    typeof fields.phase === 'string' &&
+    typeof status === 'string'
+  );
+}
+
 export function continuationBudgetLabels(continuation: ContinuationBudget): {
   tokens: string;
   time: string;
@@ -170,60 +111,6 @@ export function continuationBudgetLabels(continuation: ContinuationBudget): {
       formatDurationSeconds
     ),
   };
-}
-
-function statusColor(status: string): string {
-  if (['completed'].includes(status)) return 'var(--color-success)';
-  if (['running'].includes(status)) return 'var(--color-info)';
-  if (['failed', 'cancelled', 'timed_out'].includes(status)) return 'var(--color-error)';
-  if (['paused', 'blocked'].includes(status)) return 'var(--color-warning)';
-  return 'var(--text-tertiary)';
-}
-
-function TodoIcon({
-  status,
-  executionStatus,
-  taskRunStatus,
-}: {
-  status: string;
-  executionStatus?: SubagentRunState['status'];
-  taskRunStatus: TaskRunStatus;
-}) {
-  if (!todoShouldSpin(status, executionStatus, taskRunStatus) && status === 'running') {
-    if (executionStatus === 'failed' || executionStatus === 'timed_out') {
-      return <AlertCircle size={14} style={{ color: 'var(--color-error)' }} />;
-    }
-    return <Clock3 size={14} style={{ color: 'var(--text-tertiary)' }} />;
-  }
-  switch (status) {
-    case 'completed':
-      return <CheckCircle2 size={14} style={{ color: 'var(--color-success)' }} />;
-    case 'running':
-      return <Loader2 size={14} className="animate-spin" style={{ color: 'var(--color-info)' }} />;
-    case 'failed':
-    case 'timed_out':
-      return <AlertCircle size={14} style={{ color: 'var(--color-error)' }} />;
-    case 'cancelled':
-      return <Circle size={14} style={{ color: 'var(--color-error)' }} />;
-    case 'blocked':
-      return <AlertCircle size={14} style={{ color: 'var(--color-warning)' }} />;
-    case 'skipped':
-      return <Circle size={14} style={{ color: 'var(--text-tertiary)' }} />;
-    default:
-      return <Circle size={14} style={{ color: 'var(--text-tertiary)' }} />;
-  }
-}
-
-export function todoShouldSpin(
-  status: string,
-  executionStatus: SubagentRunState['status'] | undefined,
-  taskRunStatus: TaskRunStatus
-): boolean {
-  return (
-    status === 'running' &&
-    taskRunStatus === 'running' &&
-    (!executionStatus || executionStatus === 'running')
-  );
 }
 
 function uniqueValues(values: Array<string | null | undefined>): string[] {
@@ -518,789 +405,334 @@ function MetricCell({
   );
 }
 
-function traceRunForTodo(todo: { task_id: string }, runs: SubagentRunState[]) {
-  return latestSubagentRunsByTask(runs).find((run) => run.taskId === todo.task_id);
-}
-
-export function traceRunsForTaskRun(
-  runId: string | null,
-  runs: readonly SubagentRunState[]
-): SubagentRunState[] {
-  return runId
-    ? runs.filter((run) => run.runId === runId).sort((a, b) => a.startedAt - b.startedAt)
-    : [];
-}
-
-export function todoStatusDescription(
-  todo: { status: TodoStatus; task_id: string },
-  runs: SubagentRunState[]
-): string {
-  const status = todo.status;
-  const execution = traceRunForTodo(todo, runs);
-  if (!execution) return TODO_LABEL[status] ?? status;
-  const executionLabel = SUBAGENT_STATUS_LABEL[execution.status];
-  if (execution.status === 'completed' && status === 'blocked') {
-    return `${executionLabel} · 评审未通过`;
-  }
-  if (execution.status === 'completed' && status === 'skipped') {
-    return `${executionLabel} · 任务已跳过`;
-  }
-  if (execution.status === 'completed' && status === 'failed') {
-    return `${executionLabel} · 任务失败`;
-  }
-  if (execution.status === 'completed' && status === 'completed') {
-    return '执行与任务提交已完成';
-  }
-  if (execution.status === 'completed' && status === 'running') {
-    return `${executionLabel} · 评审/收尾中`;
-  }
-  if (execution.status === 'running' && status === 'running') {
-    return executionLabel;
-  }
-  return `${executionLabel} · 任务${TODO_LABEL[status] ?? status}`;
-}
-
-export function TaskRuntimePanel() {
-  const traceRuns = useSubagentRunStore((s) => s.runs);
-  const state = useTaskRuntimeStore();
-  const {
-    activeRun,
-    plan,
-    todos,
-    artifacts,
-    recoveryBlockers,
-    continuation,
-    backgroundCells,
-    completionGate,
-    error,
-    hasMoreEvents,
-  } = useTaskRuntimeStore(taskRuntimePresentation);
-  const {
-    selectedRunId,
-    loadingEvents,
-    loadMoreEvents,
-    refresh,
-    cancel,
-    pause,
-    updateGoal,
-    updateContinuationBudgets,
-    resumeTaskRun,
-    retryBlockedTask,
-    resolveRecoveryTask,
-    skipGoalRequirement,
-  } = state;
-  const [tokenBudgetInput, setTokenBudgetInput] = useState('');
-  const [timeBudgetInput, setTimeBudgetInput] = useState('');
-  const [budgetError, setBudgetError] = useState<string | null>(null);
-  const [pendingAction, setPendingAction] = useState<string | null>(null);
-  const actionInFlight = useRef<symbol | null>(null);
-  const [actionReceipt, setActionReceipt] = useState<TaskActionReceipt | null>(null);
-  const [goalInput, setGoalInput] = useState('');
-  const [goalReasonInput, setGoalReasonInput] = useState('');
-  const [goalError, setGoalError] = useState<string | null>(null);
-  const [requirementSkipId, setRequirementSkipId] = useState<string | null>(null);
-  const [requirementSkipReason, setRequirementSkipReason] = useState('');
-
-  useEffect(() => {
-    actionInFlight.current = null;
-    setPendingAction(null);
-    setActionReceipt(null);
-  }, [activeRun?.run_id, state.taskScope?.workspaceId, state.taskScope?.workspaceGeneration]);
-
-  useEffect(() => {
-    setTokenBudgetInput(continuation?.token_budget?.toString() ?? '');
-    setTimeBudgetInput(continuation?.time_budget_seconds?.toString() ?? '');
-    setBudgetError(null);
-  }, [activeRun?.run_id, continuation?.token_budget, continuation?.time_budget_seconds]);
-
-  useEffect(() => {
-    setGoalInput(activeRun?.goal ?? '');
-    setGoalReasonInput('');
-    setGoalError(null);
-    setRequirementSkipId(null);
-    setRequirementSkipReason('');
-  }, [activeRun?.run_id, activeRun?.goal_revision, activeRun?.goal]);
-
-  const visibleTraceRuns = useMemo(
-    () =>
-      activeRun
-        ? Object.values(traceRuns)
-            // P1.0: each inline subagent now has its own run_id (independent of
-            // the chat turn's root_message_id). Show ALL subagent runs that belong
-            // to this conversation, not just the single activeRun. Falls back to
-            // exact run_id match for non-inline (DAG) runs that don't carry a
-            // conversationId.
-            .filter(
-              (run) =>
-                run.runId === activeRun.run_id ||
-                (!selectedRunId && run.conversationId === activeRun.conversation_id)
-            )
-            .sort((a, b) => a.startedAt - b.startedAt)
-        : [],
-    [activeRun, traceRuns, selectedRunId]
-  );
-  const activeTaskTraceRuns = useMemo(
-    // A partial prefix can contain an old completed attempt followed by an unread retry.
-    // Keep canonical Todo facts visible without presenting that prefix as the latest execution.
-    () =>
-      hasMoreEvents ? [] : traceRunsForTaskRun(activeRun?.run_id ?? null, Object.values(traceRuns)),
-    [activeRun, traceRuns, hasMoreEvents]
-  );
-
-  if (!activeRun) return null;
-
-  // Detailed execution timeline is now in ConversationTimeline (main panel).
-  // Keep the plan summary and task details on the original runtime projection.
-  const runId = activeRun.run_id;
-  // The rendered target owns this token; a delayed click must not borrow a replacement host.
-  const controlTarget = {
-    workspace_id: activeRun.workspace_id,
-    run_id: runId,
-    workspace_generation:
-      state.taskScope?.workspaceId === activeRun.workspace_id
-        ? state.taskScope.workspaceGeneration
-        : '',
-  };
-  const usageSummary = cacheUsageForRuns(visibleTraceRuns);
-  const planGoalCurrent =
-    plan?.goal_revision === activeRun.goal_revision && plan?.goal_sha256 === activeRun.goal_sha256;
-  // 独立IPC读取可能跨越Goal/计划提交；只有同run和同revision报告可标为当前验收。
-  const completionGateCurrent =
-    completionGate?.run_id === activeRun.run_id &&
-    completionGate.goal_revision === activeRun.goal_revision &&
-    completionGate.plan_revision === (plan?.revision ?? 0) &&
-    (!completionGate.ready || planGoalCurrent);
-  const completedCount = planGoalCurrent
-    ? todos.filter((todo) => todo.status === ('completed' as TodoStatus)).length
-    : 0;
-  const executionCompletedCount = planGoalCurrent
-    ? todos.filter((todo) => {
-        const trace = traceRunForTodo(todo, activeTaskTraceRuns);
-        return trace?.status === 'completed' || todo.status === ('completed' as TodoStatus);
-      }).length
-    : 0;
-  const currentTurn = continuation?.active_turn ?? continuation?.last_turn;
-  const activeCellCount = backgroundCells.filter((cell) =>
-    ['prepared', 'queued', 'running'].includes(cell.phase)
-  ).length;
-  const budgetLabels = continuation?.enabled ? continuationBudgetLabels(continuation) : null;
-  const visibleActionReceipt =
-    actionReceipt?.runId === runId &&
-    actionReceipt.workspaceId === controlTarget.workspace_id &&
-    actionReceipt.workspaceGeneration === controlTarget.workspace_generation
-      ? actionReceipt
-      : null;
-  const performAction: TaskAction = async (label, operation, taskId) => {
-    const ownsTarget = () => {
-      const current = useTaskRuntimeStore.getState();
-      const run = taskRuntimePresentation(current).activeRun;
-      return (
-        !!controlTarget.workspace_generation &&
-        current.taskScope?.workspaceId === controlTarget.workspace_id &&
-        current.taskScope.workspaceGeneration === controlTarget.workspace_generation &&
-        run?.run_id === runId &&
-        run.workspace_id === controlTarget.workspace_id
-      );
-    };
-    if (actionInFlight.current || !ownsTarget()) return false;
-    const operationToken = Symbol(label);
-    actionInFlight.current = operationToken;
-    // Capture the original target before awaiting; the selected detail may change meanwhile.
-    const receiptIdentity = {
-      runId,
-      taskId,
-      workspaceId: controlTarget.workspace_id,
-      workspaceGeneration: controlTarget.workspace_generation,
-    };
-    setPendingAction(label);
-    setActionReceipt(null);
-    // A→B→A仍是新的访问；同身份旧Promise不能替代新请求的回执。
-    const ownsAction = () => actionInFlight.current === operationToken && ownsTarget();
-    try {
-      const receipt = await operation();
-      const snapshot = taskRuntimePresentation(useTaskRuntimeStore.getState());
-      if (!ownsAction() || !snapshot.activeRun) return false;
-      if (snapshot.error) {
-        setActionReceipt({
-          ...receiptIdentity,
-          text: `${label}未确认：${snapshot.error}`,
-          failed: true,
-        });
-        return false;
-      }
-      let outcome = '请求已返回';
-      if (receipt && typeof receipt === 'object') {
-        if ('run_id' in receipt && receipt.run_id !== runId)
-          throw new Error('后端回执不属于原运行');
-        if (taskId && 'task_id' in receipt && receipt.task_id !== taskId)
-          throw new Error('后端回执不属于原任务');
-        if ('success' in receipt && receipt.success === false)
-          outcome = '无需重复执行（后端未改变运行）';
-        else if ('success' in receipt && receipt.success === true)
-          outcome = '后端已接受请求，结算以运行记录为准';
-        else if ('kind' in receipt) {
-          outcome =
-            receipt.kind === 'retry_scheduled'
-              ? '重试已排期'
-              : receipt.kind === 'recovery_retry_recorded'
-                ? '恢复重试已记录'
-                : receipt.kind === 'continuation_resumed'
-                  ? '继续请求已接受'
-                  : receipt.kind === 'resumed'
-                    ? '恢复请求已接受'
-                    : '后端回执已返回';
-        }
-      }
-      setActionReceipt({
-        ...receiptIdentity,
-        text: `${label}${outcome} · 当前运行${STATUS_LABEL[snapshot.activeRun.status] ?? snapshot.activeRun.status}`,
-        failed: false,
-      });
-      return true;
-    } catch (actionError) {
-      if (!ownsAction()) return false;
-      setActionReceipt({
-        ...receiptIdentity,
-        text: `${label}失败：${actionError instanceof Error ? actionError.message : String(actionError)}`,
-        failed: true,
-      });
-      return false;
-    } finally {
-      if (actionInFlight.current === operationToken) {
-        actionInFlight.current = null;
-        setPendingAction(null);
-      }
-    }
-  };
-
-  const applyBudgets = async () => {
-    try {
-      const tokenBudget = parseContinuationBudgetInput(tokenBudgetInput, 'Token 预算');
-      const timeBudget = parseContinuationBudgetInput(timeBudgetInput, '时间预算');
-      setBudgetError(null);
-      await performAction('更新预算', () =>
-        updateContinuationBudgets(controlTarget, tokenBudget, timeBudget)
-      );
-    } catch (budgetInputError) {
-      setBudgetError(
-        budgetInputError instanceof Error ? budgetInputError.message : String(budgetInputError)
-      );
-    }
-  };
-  const applyGoal = async () => {
-    const goal = goalInput.trim();
-    const reason = goalReasonInput.trim();
-    if (!goal || !reason) {
-      setGoalError('目标和修改原因不能为空');
-      return;
-    }
-    setGoalError(null);
-    await performAction('更新目标', () =>
-      updateGoal(controlTarget, activeRun.goal_revision, goal, reason)
-    );
-  };
-  const confirmRequirementSkip = async () => {
-    const reason = requirementSkipReason.trim();
-    const requirementId = requirementSkipId;
-    if (!requirementId || !reason) return;
-    const succeeded = await performAction('确认跳过验收项', () =>
-      skipGoalRequirement(requirementId, reason, controlTarget)
-    );
-    if (!succeeded) return;
-    setRequirementSkipId(null);
-    setRequirementSkipReason('');
-  };
-
+const RUN_STATUS_LABEL: Record<string, string> = {
+  pending: '待处理',
+  running: '执行中',
+  paused: '已暂停',
+  interrupted: '已中断',
+  cancelled: '已取消',
+  failed: '失败',
+  completed: '已完成',
+};
+export function progressWithoutSteps(status: string, reading: boolean): string {
+  if (reading) return '正在读取任务记录。';
   return (
-    <section className="eko-task-runtime">
-      {hasMoreEvents && (
-        <div className="eko-task-history-notice" role="status">
-          <span>执行记录尚有后续页，当前执行明细可能不完整。</span>
-          <button
-            type="button"
-            className="eko-task-button"
-            disabled={loadingEvents}
-            onClick={() => void loadMoreEvents()}
-          >
-            {loadingEvents ? '正在读取…' : '继续读取执行记录'}
+    (
+      {
+        completed: '本次运行已结束，可在对应对话中查看结果。',
+        failed: '任务执行失败，可查看对应对话或运行记录。',
+        cancelled: '任务已取消，本次运行已结束。',
+        paused: '任务已暂停，原运行记录保留。',
+        interrupted: '上次运行已中断；接续消息会进入原会话，旧运行保持中断。',
+        running: '任务执行中，完成情况以运行记录为准。',
+        pending: '等待任务开始执行。',
+      } as Record<string, string>
+    )[status] ?? '原运行状态待确认。'
+  );
+}
+export function TaskRuntimePanel() {
+  const store = useTaskRuntimeStore();
+  const view = taskRuntimePresentation(store);
+  const run = view.activeRun;
+  const [goal, setGoal] = useState('');
+  const [reason, setReason] = useState('用户更新目标');
+  const [tokenBudget, setTokenBudget] = useState('');
+  const [timeBudget, setTimeBudget] = useState('');
+  const [notice, setNotice] = useState<string | null>(null);
+  const [recoveryReasons, setRecoveryReasons] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const action = useRef<symbol | null>(null);
+  useEffect(
+    () => () => {
+      action.current = null;
+    },
+    []
+  );
+  const calls = useSubagentRunStore((state) => state.runs);
+  const visibleCalls = useMemo(
+    () =>
+      Object.values(calls).filter(
+        (call) => call.runId === run?.run_id && call.workspaceId === run.workspace_id
+      ),
+    [calls, run]
+  );
+  useEffect(() => {
+    setGoal(run?.goal ?? '');
+    setTokenBudget(view.continuation?.token_budget?.toString() ?? '');
+    setTimeBudget(view.continuation?.time_budget_seconds?.toString() ?? '');
+    setNotice(null);
+    setRecoveryReasons({});
+    action.current = null;
+    setBusy(false);
+  }, [
+    run?.run_id,
+    run?.goal,
+    run?.goal_revision,
+    store.taskScope?.workspaceGeneration,
+    view.continuation?.token_budget,
+    view.continuation?.time_budget_seconds,
+  ]);
+  if (!run) return null;
+  const scope = store.taskScope;
+  const target = {
+    run_id: run.run_id,
+    workspace_id: run.workspace_id,
+    workspace_generation: scope?.workspaceId === run.workspace_id ? scope.workspaceGeneration : '',
+  };
+  const perform = async (work: () => Promise<unknown>) => {
+    if (action.current || !target.workspace_generation) return;
+    const token = Symbol('run-control');
+    action.current = token;
+    setBusy(true);
+    setNotice(null);
+    const owns = () =>
+      action.current === token &&
+      useTaskRuntimeStore.getState().taskScope?.workspaceId === target.workspace_id &&
+      useTaskRuntimeStore.getState().taskScope?.workspaceGeneration ===
+        target.workspace_generation &&
+      taskRuntimePresentation(useTaskRuntimeStore.getState()).activeRun?.run_id === target.run_id;
+    try {
+      const result = await work();
+      if (owns()) {
+        if (result === undefined) {
+          setNotice('请求未取得接纳回执，请核对当前运行。');
+        } else if (isTaskRunFollowupReceipt(result)) {
+          setNotice(taskRunFollowupNotice(result));
+        } else {
+          setNotice('请求已返回，状态以原运行记录为准。');
+        }
+      }
+    } catch (error) {
+      if (owns()) setNotice(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (owns()) {
+        action.current = null;
+        setBusy(false);
+      }
+    }
+  };
+  const labels = view.continuation ? continuationBudgetLabels(view.continuation) : null;
+  return (
+    <section aria-label="目标运行" className="eko-task-runtime space-y-3">
+      <header className="eko-task-run-summary">
+        <h2>{run.goal}</h2>
+        <p>
+          {RUN_STATUS_LABEL[run.status] ?? run.status} · 更新于 {taskTimestamp(run.updated_at)}
+        </p>
+        <p className="eko-task-progress-unknown">
+          {progressWithoutSteps(run.status, store.loadingRun)}
+        </p>
+      </header>
+      {run.workspace_id === 'global' &&
+        run.conversation_id.startsWith('background:') &&
+        run.status === 'completed' && (
+          <WeixinNotificationResult runId={run.run_id} hideUnconfigured />
+        )}
+      {view.error && <p role="alert">{view.error}</p>}
+      {view.toolReadError && <p role="alert">原子工具摘要读取失败：{view.toolReadError}</p>}
+      {notice && <p role="status">{notice}</p>}
+      {view.pendingToolDetailKeys.length > 0 && (
+        <p role="status">
+          {view.pendingToolDetailKeys.length} 个工具调用尚无可读详情；保留原运行事件作为观察记录。
+        </p>
+      )}
+      <div className="flex gap-2">
+        {run.status === 'running' && (
+          <button disabled={busy} onClick={() => void perform(() => store.pause(target))}>
+            暂停
           </button>
-        </div>
-      )}
-      <div className="eko-task-run-summary">
-        <div className="eko-task-run-eyebrow">
-          <span>
-            <ListTodo size={14} /> 任务运行
-          </span>
-          <span className="eko-task-run-status" style={{ color: statusColor(activeRun.status) }}>
-            {STATUS_LABEL[activeRun.status] ?? activeRun.status}
-          </span>
-        </div>
-        <h2>{activeRun.goal}</h2>
-        <div className="eko-task-run-meta">
-          <span>{activeRun.attended_mode === 'unattended' ? '后台触发' : '交互任务'}</span>
-          <span>更新于 {taskTimestamp(activeRun.updated_at)}</span>
-        </div>
-        {planGoalCurrent ? (
-          <>
-            <div className="eko-task-progress-heading">
-              <span>
-                已提交完成 <strong>{completedCount}</strong>
-                <span> / {todos.length} 项</span>
-              </span>
-              <span>
-                {hasMoreEvents ? '执行记录尚未读完' : `执行完成 ${executionCompletedCount} 项`}
-              </span>
-            </div>
-            {todos.length > 0 ? (
-              <div
-                className="eko-task-progress-track"
-                aria-label={`已提交完成 ${completedCount} / ${todos.length} 项任务`}
-              >
-                <span style={{ width: `${(completedCount / todos.length) * 100}%` }} />
-              </div>
-            ) : (
-              <p className="eko-task-progress-unknown">任务尚未展开 · 进度待记录</p>
-            )}
-          </>
-        ) : plan ? (
-          <p role="status" className="eko-task-progress-unknown">
-            旧计划未绑定当前 Goal r{activeRun.goal_revision}，保留为历史记录，不计当前目标完成进度。
-          </p>
-        ) : (
-          <p className="eko-task-progress-unknown">任务尚未展开 · 进度待记录</p>
         )}
-        {continuation?.pause && (
-          <div className="eko-task-wait-reason">
-            <Clock3 size={14} />
-            <span>
-              {PAUSE_REASON_LABEL[continuation.pause.reason] ?? continuation.pause.reason}
-              {continuation.pause.detail ? ` · ${continuation.pause.detail}` : ''}
-            </span>
-          </div>
+        {run.status === 'paused' && (
+          <button
+            disabled={busy || view.recoveryBlockers.length > 0}
+            onClick={() => void perform(() => store.resumeTaskRun(target))}
+          >
+            继续执行
+          </button>
         )}
-      </div>
-      {error && !visibleActionReceipt?.failed && (
-        <div role="alert" className="eko-task-action-receipt is-error">
-          {error}
-        </div>
-      )}
-      {visibleActionReceipt && (
-        <div
-          role={visibleActionReceipt.failed ? 'alert' : 'status'}
-          className={`eko-task-action-receipt ${visibleActionReceipt.failed ? 'is-error' : ''}`}
+        {run.status === 'interrupted' && (
+          <button
+            disabled={busy || !target.workspace_generation}
+            onClick={() => void perform(() => store.resumeTaskRun(target))}
+          >
+            <Play size={12} />
+            在本会话接续
+          </button>
+        )}
+        {['pending', 'running', 'paused'].includes(run.status) && (
+          <button disabled={busy} onClick={() => void perform(() => store.cancel(target))}>
+            取消
+          </button>
+        )}
+        <button
+          disabled={busy}
+          onClick={() => void perform(() => store.refresh(run.workspace_id, run.run_id))}
         >
-          {visibleActionReceipt.text}
-        </div>
-      )}
-      {pendingAction && (
-        <div role="status" className="eko-task-action-receipt">
-          <Loader2 size={14} className="animate-spin" />
-          {pendingAction}请求处理中，等待运行记录返回…
-        </div>
-      )}
-      {activeRun.status === 'running' && (
-        <div className="mb-2 grid grid-cols-2 gap-1.5">
-          <button
-            onClick={() => void performAction('暂停', () => pause(controlTarget))}
-            disabled={!!pendingAction}
-            className="flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] font-medium"
-            style={{ background: 'var(--bg-hover)', color: 'var(--text-primary)' }}
-            title="暂停任务运行"
-          >
-            <Pause size={12} /> 暂停
+          <RefreshCw size={12} />
+          刷新
+        </button>
+      </div>
+      <section aria-label="工作安排">
+        <h3>工作安排</h3>
+        {view.todos.length ? (
+          <ul>
+            {view.todos.map((todo) => (
+              <li key={todo.todo_id}>
+                {TODO_STATUS_LABEL[todo.status]} · {todo.content}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p>当前页没有工作安排。</p>
+        )}
+        {view.nextTodoAfterId && (
+          <button disabled={busy} onClick={() => void store.loadMoreWorkTodos()}>
+            继续读取工作安排
           </button>
-          <button
-            onClick={() => void performAction('取消', () => cancel(controlTarget))}
-            disabled={!!pendingAction}
-            className="flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] font-medium"
-            style={{ background: 'var(--bg-hover)', color: 'var(--color-error)' }}
-            title="取消任务运行"
-          >
-            <Trash2 size={12} /> 取消
+        )}
+      </section>
+      <section aria-label="Agent调用">
+        <h3>Agent调用</h3>
+        {view.invocations.map((call) => (
+          <p key={call.execution_id}>
+            {call.agent_role} · {call.status}
+            {call.outcome ? ` · ${call.outcome}` : ''}
+          </p>
+        ))}
+        {view.nextInvocationAfterId && (
+          <button disabled={busy} onClick={() => void store.loadMoreAgentInvocations()}>
+            继续读取Agent调用
           </button>
-        </div>
+        )}
+      </section>
+      {view.recoveryBlockers.length > 0 && (
+        <section aria-label="恢复阻塞">
+          <p>请先检查原执行的实际效果；解除阻塞不会重放工具、继续运行或认定结果成功。</p>
+          {view.recoveryBlockers.map((blocker) => {
+            const key = JSON.stringify([
+              run.run_id,
+              blocker.execution_id,
+              blocker.call_id,
+              blocker.tool_name,
+            ]);
+            const checkedReason = recoveryReasons[key] ?? '';
+            return (
+              <div key={key} className="space-y-1">
+                <p>
+                  {blocker.execution_id ?? '执行身份未记录'} · {blocker.call_id ?? '工具调用未记录'}{' '}
+                  · {blocker.tool_name ?? '原执行'} · {blocker.reason}
+                </p>
+                <label>
+                  人工检查说明
+                  <textarea
+                    value={checkedReason}
+                    disabled={busy || !target.workspace_generation}
+                    onChange={(event) =>
+                      setRecoveryReasons((previous) => ({ ...previous, [key]: event.target.value }))
+                    }
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={busy || !target.workspace_generation || !checkedReason.trim()}
+                  onClick={() =>
+                    void perform(() =>
+                      store.resolveRecoveryExecution(
+                        blocker.execution_id ?? null,
+                        blocker.call_id ?? null,
+                        checkedReason,
+                        target
+                      )
+                    )
+                  }
+                >
+                  已检查，解除阻塞
+                </button>
+              </div>
+            );
+          })}
+        </section>
       )}
-
-      {activeRun.status === 'paused' && recoveryBlockers.length === 0 && (
-        <div className="mb-2">
-          <button
-            onClick={() => void performAction('继续执行', () => resumeTaskRun(controlTarget))}
-            disabled={!planGoalCurrent || !!pendingAction}
-            className="flex w-full items-center justify-center gap-1 rounded-md px-3 py-1.5 text-[11px] font-medium"
-            style={{
-              background: planGoalCurrent ? 'var(--accent)' : 'var(--bg-hover)',
-              color: planGoalCurrent ? 'var(--text-on-accent)' : 'var(--text-tertiary)',
+      <details>
+        <summary>目标与运行控制 · Goal r{run.goal_revision}</summary>
+        {run.status === 'paused' && (
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void perform(() => store.updateGoal(target, run.goal_revision, goal, reason));
             }}
-            title={planGoalCurrent ? '继续执行' : '任务图尚未绑定当前目标'}
           >
-            <Play size={12} /> 继续执行
-          </button>
-        </div>
-      )}
-
-      <TaskRuntimeList
-        controlTarget={controlTarget}
-        key={runId}
-        run={activeRun}
-        plan={plan}
-        todos={todos}
-        traceRuns={activeTaskTraceRuns}
-        artifacts={artifacts}
-        recoveryBlockers={recoveryBlockers}
-        pendingAction={pendingAction}
-        actionReceipt={visibleActionReceipt}
-        onAction={performAction}
-        describeTodo={(todo) =>
-          planGoalCurrent
-            ? todoStatusDescription(todo, activeTaskTraceRuns)
-            : `历史计划 · ${TODO_LABEL[todo.status] ?? todo.status}（不计当前目标）`
-        }
-        renderStatus={(todo) =>
-          planGoalCurrent ? (
-            <TodoIcon
-              status={todo.status}
-              executionStatus={traceRunForTodo(todo, activeTaskTraceRuns)?.status}
-              taskRunStatus={activeRun.status}
-            />
-          ) : (
-            <Clock3 size={14} aria-label="历史计划状态" style={{ color: 'var(--text-tertiary)' }} />
-          )
-        }
-      />
-      <details className="eko-task-runtime-settings">
-        <summary>
-          运行控制与验收 <span>Goal r{activeRun.goal_revision}</span>
-        </summary>
-        <div className="eko-task-runtime-settings-body">
-          {activeRun.status === 'paused' && (
-            <form
-              className="mb-2 space-y-1"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void applyGoal();
-              }}
-            >
-              <label className="block">
-                <span className="sr-only">任务目标</span>
-                <textarea
-                  rows={2}
-                  value={goalInput}
-                  onChange={(event) => setGoalInput(event.target.value)}
-                  className="w-full resize-none rounded-md px-2 py-1.5 text-[10px] outline-none"
-                  style={{
-                    background: 'var(--bg-primary)',
-                    border: '1px solid var(--border-primary)',
-                    color: 'var(--text-primary)',
-                  }}
-                />
-              </label>
-              <div className="grid grid-cols-[minmax(0,1fr)_28px] gap-1">
-                <label className="min-w-0">
-                  <span className="sr-only">修改原因</span>
-                  <input
-                    value={goalReasonInput}
-                    onChange={(event) => setGoalReasonInput(event.target.value)}
-                    placeholder="修改原因"
-                    className="h-7 w-full min-w-0 rounded-md px-2 text-[10px] outline-none"
-                    style={{
-                      background: 'var(--bg-primary)',
-                      border: '1px solid var(--border-primary)',
-                      color: 'var(--text-primary)',
-                    }}
-                  />
-                </label>
-                <button
-                  type="submit"
-                  className="flex h-7 w-7 items-center justify-center rounded-md"
-                  style={{ background: 'var(--bg-hover)', color: 'var(--text-primary)' }}
-                  title="更新任务目标"
-                  aria-label="更新任务目标"
-                >
-                  <Save size={12} />
-                </button>
-              </div>
-              {goalError && <div style={{ color: 'var(--color-error)' }}>{goalError}</div>}
-              {!planGoalCurrent && (
-                <div className="text-[10px]" style={{ color: 'var(--color-warning)' }}>
-                  任务图待绑定 Goal r{activeRun.goal_revision}
-                </div>
-              )}
-            </form>
-          )}
-
-          {continuation?.enabled && (
-            <div className="mb-2 space-y-1 text-[10px]" style={{ color: 'var(--text-tertiary)' }}>
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                <span>第 {currentTurn?.ordinal ?? continuation.next_turn_ordinal} 轮</span>
-                <span>压缩 {continuation.compaction_count} 次</span>
-                {activeCellCount > 0 && <span>后台命令 {activeCellCount}</span>}
-              </div>
-              {budgetLabels && <div>{budgetLabels.tokens}</div>}
-              {budgetLabels && <div>{budgetLabels.time}</div>}
-              <form
-                className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_28px] gap-1 pt-1"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void applyBudgets();
-                }}
-              >
-                <label className="min-w-0">
-                  <span className="sr-only">Token 预算</span>
-                  <input
-                    type="number"
-                    min={1}
-                    step={1}
-                    inputMode="numeric"
-                    value={tokenBudgetInput}
-                    onChange={(event) => setTokenBudgetInput(event.target.value)}
-                    placeholder="Token 不限"
-                    className="h-7 w-full min-w-0 rounded-md px-1.5 text-[10px] outline-none"
-                    style={{
-                      background: 'var(--bg-primary)',
-                      border: '1px solid var(--border-primary)',
-                      color: 'var(--text-primary)',
-                    }}
-                  />
-                </label>
-                <label className="min-w-0">
-                  <span className="sr-only">时间预算（秒）</span>
-                  <input
-                    type="number"
-                    min={1}
-                    step={1}
-                    inputMode="numeric"
-                    value={timeBudgetInput}
-                    onChange={(event) => setTimeBudgetInput(event.target.value)}
-                    placeholder="秒数不限"
-                    className="h-7 w-full min-w-0 rounded-md px-1.5 text-[10px] outline-none"
-                    style={{
-                      background: 'var(--bg-primary)',
-                      border: '1px solid var(--border-primary)',
-                      color: 'var(--text-primary)',
-                    }}
-                  />
-                </label>
-                <button
-                  type="submit"
-                  className="flex h-7 w-7 items-center justify-center rounded-md"
-                  style={{ background: 'var(--bg-hover)', color: 'var(--text-primary)' }}
-                  title="应用任务预算"
-                  aria-label="应用任务预算"
-                >
-                  <Save size={12} />
-                </button>
-              </form>
-              {budgetError && <div style={{ color: 'var(--color-error)' }}>{budgetError}</div>}
-              {continuation.pause && (
-                <div style={{ color: 'var(--color-warning)' }}>
-                  {PAUSE_REASON_LABEL[continuation.pause.reason] ?? continuation.pause.reason}
-                  {continuation.pause.detail ? ` · ${continuation.pause.detail}` : ''}
-                </div>
-              )}
-            </div>
-          )}
-
-          {recoveryBlockers.length > 0 && (
-            <div
-              className="mb-2 space-y-2 rounded-md px-2 py-2"
-              style={{ background: 'var(--bg-hover)', border: '1px solid var(--color-warning)' }}
-            >
-              <div
-                className="flex items-center gap-1 text-[10px] font-medium"
-                style={{ color: 'var(--color-warning)' }}
-              >
-                <AlertTriangle size={11} /> 需要确认恢复操作
-              </div>
-              {recoveryBlockers.map((blocker) => {
-                const todo = todos.find((item) => item.task_id === blocker.task_id);
-                return (
-                  <div key={blocker.task_id} className="space-y-1">
-                    <div
-                      className="truncate text-[10px] font-medium"
-                      style={{ color: 'var(--text-primary)' }}
-                      title={todo?.title ?? blocker.task_id}
-                    >
-                      {todo?.title ?? blocker.task_id}
-                    </div>
-                    <div
-                      className="text-[9px] leading-snug"
-                      style={{ color: 'var(--text-secondary)' }}
-                    >
-                      {blocker.reason}
-                      {blocker.tool_name ? ` · ${blocker.tool_name}` : ''}
-                    </div>
-                    <div className="grid grid-cols-2 gap-1">
-                      <button
-                        onClick={() =>
-                          void performAction('重试恢复任务', () =>
-                            retryBlockedTask(blocker.task_id, controlTarget)
-                          )
-                        }
-                        disabled={!!pendingAction}
-                        className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[10px]"
-                        style={{ background: 'var(--bg-primary)', color: 'var(--text-primary)' }}
-                        title="确认工作区状态后重新执行"
-                      >
-                        <RotateCcw size={10} /> 重试
-                      </button>
-                      <button
-                        onClick={() =>
-                          void performAction('跳过恢复任务', () =>
-                            resolveRecoveryTask(blocker.task_id, 'skip', controlTarget)
-                          )
-                        }
-                        disabled={!!pendingAction}
-                        className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[10px]"
-                        style={{ background: 'var(--bg-primary)', color: 'var(--text-secondary)' }}
-                        title="保留当前工作区并跳过该任务"
-                      >
-                        <SkipForward size={10} /> 跳过
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {completionGate && !completionGateCurrent && (
-            <p role="status" className="eko-task-history-notice">
-              验收报告尚未匹配当前运行、Goal或计划版本，请刷新后确认；旧通过状态不计当前完成。
-            </p>
-          )}
-          {completionGate && completionGateCurrent && completionGate.requirements.length > 0 && (
-            <div className="mb-2 border-t border-[var(--border-primary)] pt-2">
-              <div className="mb-1 flex items-center justify-between text-[10px]">
-                <span className="font-medium" style={{ color: 'var(--text-tertiary)' }}>
-                  Goal 验收 · r{completionGate.goal_revision}
-                </span>
-                <span
-                  style={{
-                    color: completionGate.ready ? 'var(--color-success)' : 'var(--color-warning)',
-                  }}
-                >
-                  {completionGate.ready ? '通过' : `${completionGate.blockers.length} 项阻塞`}
-                </span>
-              </div>
-              <div className="space-y-1" data-testid="completion-gate-requirements">
-                {completionGate.requirements.map((assessment) => {
-                  const requirement = assessment.requirement;
-                  const taskStatus = todos.find(
-                    (todo) => todo.task_id === requirement.task_id
-                  )?.status;
-                  const canConfirmSkip =
-                    taskStatus === 'skipped' && assessment.status !== 'skipped' && planGoalCurrent;
-                  const editingSkip = requirementSkipId === requirement.requirement_id;
-                  return (
-                    <div key={requirement.requirement_id} className="min-w-0 px-1 py-0.5">
-                      <div className="flex min-w-0 items-center gap-1">
-                        <span
-                          className="min-w-0 flex-1 truncate text-[10px]"
-                          style={{ color: 'var(--text-primary)' }}
-                          title={requirement.description}
-                        >
-                          {requirement.title}
-                        </span>
-                        <span
-                          className="shrink-0 text-[9px]"
-                          style={{ color: 'var(--text-tertiary)' }}
-                        >
-                          {REQUIREMENT_LABEL[assessment.status] ?? assessment.status}
-                        </span>
-                        {canConfirmSkip && !editingSkip && (
-                          <button
-                            type="button"
-                            className="rounded-md p-0.5 hover:bg-[var(--bg-hover)]"
-                            title="确认跳过该 Goal requirement"
-                            aria-label="确认跳过该 Goal requirement"
-                            onClick={() => {
-                              setRequirementSkipId(requirement.requirement_id);
-                              setRequirementSkipReason('');
-                            }}
-                          >
-                            <SkipForward size={10} style={{ color: 'var(--color-warning)' }} />
-                          </button>
-                        )}
-                      </div>
-                      {editingSkip && (
-                        <div className="mt-1 grid grid-cols-[minmax(0,1fr)_24px_24px] gap-1">
-                          <input
-                            autoFocus
-                            value={requirementSkipReason}
-                            onChange={(event) => setRequirementSkipReason(event.target.value)}
-                            placeholder="跳过原因"
-                            className="h-6 min-w-0 rounded-md px-1.5 text-[9px] outline-none"
-                            style={{
-                              background: 'var(--bg-primary)',
-                              border: '1px solid var(--border-primary)',
-                              color: 'var(--text-primary)',
-                            }}
-                          />
-                          <button
-                            type="button"
-                            disabled={!requirementSkipReason.trim()}
-                            className="flex h-6 w-6 items-center justify-center rounded-md"
-                            style={{ background: 'var(--bg-hover)', color: 'var(--text-primary)' }}
-                            title="保存跳过原因"
-                            aria-label="保存跳过原因"
-                            onClick={() => void confirmRequirementSkip()}
-                          >
-                            <Save size={10} />
-                          </button>
-                          <button
-                            type="button"
-                            className="flex h-6 w-6 items-center justify-center rounded-md"
-                            style={{ background: 'var(--bg-hover)', color: 'var(--text-tertiary)' }}
-                            title="取消"
-                            aria-label="取消"
-                            onClick={() => {
-                              setRequirementSkipId(null);
-                              setRequirementSkipReason('');
-                            }}
-                          >
-                            <X size={10} />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          <div className="mb-2">
-            {hasMoreEvents ? (
-              <p className="text-xs text-[var(--text-tertiary)]">
-                执行记录未读完，用量汇总待确认。
-              </p>
-            ) : (
-              <CacheUsageCard summary={usageSummary} compact />
-            )}
-          </div>
-
-          {runId && (
-            <button
-              onClick={() =>
-                void performAction('刷新', () => refresh(activeRun.workspace_id, runId))
-              }
-              disabled={!!pendingAction}
-              className="ml-auto flex items-center gap-1 text-[10px]"
-              style={{ color: 'var(--text-tertiary)' }}
-            >
-              <RefreshCw size={11} /> 刷新
-            </button>
-          )}
-        </div>
+            <label>
+              任务目标
+              <textarea value={goal} onChange={(event) => setGoal(event.target.value)} />
+            </label>
+            <label>
+              变更原因
+              <input value={reason} onChange={(event) => setReason(event.target.value)} />
+            </label>
+            <button disabled={busy || !goal.trim() || !reason.trim()}>保存目标</button>
+          </form>
+        )}
+        {labels && (
+          <>
+            <p>{labels.tokens}</p>
+            <p>{labels.time}</p>
+          </>
+        )}
+        {view.continuation?.pause && (
+          <p>
+            {PAUSE_REASON_LABEL[view.continuation.pause.reason] ?? view.continuation.pause.reason} ·{' '}
+            {view.continuation.pause.detail}
+          </p>
+        )}
+        {view.continuation && (
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void perform(() =>
+                store.updateContinuationBudgets(
+                  target,
+                  parseContinuationBudgetInput(tokenBudget, 'Token预算'),
+                  parseContinuationBudgetInput(timeBudget, '时间预算')
+                )
+              );
+            }}
+          >
+            <label>
+              Token预算
+              <input value={tokenBudget} onChange={(event) => setTokenBudget(event.target.value)} />
+            </label>
+            <label>
+              时间预算（秒）
+              <input value={timeBudget} onChange={(event) => setTimeBudget(event.target.value)} />
+            </label>
+            <button disabled={busy}>保存预算</button>
+          </form>
+        )}
+        {view.backgroundCells.map((cell) => (
+          <p key={cell.cell_id}>
+            {cell.cell_id} · {cell.phase}
+          </p>
+        ))}
+        <section aria-label="实际产物">
+          {view.artifacts.map((artifact) => (
+            <details key={artifact.id}>
+              <summary>{artifact.title}</summary>
+              <p>{artifact.path}</p>
+              <pre>{JSON.stringify(artifact.metadata, null, 2)}</pre>
+            </details>
+          ))}
+        </section>
+        {view.hasMoreEvents ? (
+          <p>执行记录未读完，用量汇总待确认。</p>
+        ) : (
+          <CacheUsageCard summary={cacheUsageForRuns(visibleCalls)} compact />
+        )}
       </details>
     </section>
   );
 }
 
-/**
- * Interrupt prompt dialog — shown when a new message arrives while a run is
- * in-progress. Lets the user choose: resume, edit-and-resume, or abandon.
- */
 export function InterruptPromptDialog() {
   const interruptPrompt = useTaskRuntimeStore((s) => s.interruptPrompt);
   const dismiss = useTaskRuntimeStore((s) => s.dismissInterruptPrompt);
@@ -1325,7 +757,7 @@ export function InterruptPromptDialog() {
           </button>
         </div>
         <p className="mb-1 text-xs" style={{ color: 'var(--text-secondary)' }}>
-          当前有一个正在执行的任务计划：
+          当前有一个正在执行的目标运行：
         </p>
         <p className="mb-3 truncate text-xs font-medium" style={{ color: 'var(--text-primary)' }}>
           {interruptPrompt.goal}
@@ -1341,7 +773,7 @@ export function InterruptPromptDialog() {
               void interruptPrompt.resolve('continue');
             }}
           >
-            <Play size={12} /> 继续执行旧计划
+            <Play size={12} /> 继续执行原目标
           </button>
           <button
             className="flex items-center gap-2 rounded-md px-3 py-2 text-xs hover:bg-[var(--bg-hover)]"
@@ -1350,7 +782,7 @@ export function InterruptPromptDialog() {
               await interruptPrompt.resolve('edit');
             }}
           >
-            <Edit3 size={12} /> 编辑计划后继续
+            <Edit3 size={12} /> 编辑目标后继续
           </button>
           <button
             className="flex items-center gap-2 rounded-md px-3 py-2 text-xs hover:bg-[var(--bg-hover)]"
@@ -1359,7 +791,7 @@ export function InterruptPromptDialog() {
               await interruptPrompt.resolve('cancel_and_start');
             }}
           >
-            <Trash2 size={12} /> 废弃旧计划，开始新任务
+            <Trash2 size={12} /> 取消原目标，开始新任务
           </button>
         </div>
       </div>

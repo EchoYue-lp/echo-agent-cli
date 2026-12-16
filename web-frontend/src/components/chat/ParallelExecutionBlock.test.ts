@@ -96,11 +96,11 @@ describe('ParallelExecutionBlock visibility', () => {
     ).toEqual([candidate]);
   });
 
-  it('shows only the latest retry attempt for one PlanTask', () => {
+  it('keeps distinct ordinary calls and the prior real failure visible', () => {
     const first = run({
       subagentRunId: 'task-1:3:1',
       runId: 'formal-run',
-      taskId: 'task-1',
+
       messageId: 'assistant-message',
       status: 'failed',
       startedAt: 10,
@@ -108,7 +108,7 @@ describe('ParallelExecutionBlock visibility', () => {
     const retry = run({
       subagentRunId: 'task-1:3:2',
       runId: 'formal-run',
-      taskId: 'task-1',
+
       messageId: 'assistant-message',
       startedAt: 20,
     });
@@ -121,7 +121,7 @@ describe('ParallelExecutionBlock visibility', () => {
         'assistant-message',
         new Set(['assistant-message'])
       )
-    ).toEqual([retry]);
+    ).toEqual([first, retry]);
   });
 
   it('does not duplicate an older stable-message run onto the latest response', () => {

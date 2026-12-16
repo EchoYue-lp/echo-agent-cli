@@ -75,6 +75,8 @@ struct PluginAgentResources {
     files: Arc<dyn echo_agent::tools::filesystem::FileSystem>,
     local_state_dir: Option<PathBuf>,
     local_skill_source: echo_agent::skills::external::loader::SkillFileSource,
+    conversation_store: Option<Arc<dyn echo_agent::memory::ConversationStore>>,
+    state_store: Option<Arc<dyn echo_agent::state::RuntimeStateStore>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -788,6 +790,7 @@ pub(crate) async fn register_plugin_agents(
     prepared: &[PreparedPluginAgent],
     local_state_dir: Option<PathBuf>,
 ) -> Result<Vec<String>, String> {
+    crate::infra::remove_application_graph_tools(agent);
     let resources = PluginAgentResources {
         llm_client: agent.llm_client().cloned(),
         llm_config: agent.llm_config().cloned(),
@@ -801,6 +804,8 @@ pub(crate) async fn register_plugin_agents(
             .unwrap_or_else(|| Arc::new(echo_agent::tools::files::LocalFileSystem)),
         local_state_dir,
         local_skill_source: agent.default_skill_source(),
+        conversation_store: agent.conversation_store().clone(),
+        state_store: agent.state_store().clone(),
     };
     let mut registered = Vec::with_capacity(prepared.len());
     for plugin_agent in prepared {
@@ -947,6 +952,13 @@ fn build_plugin_agent(
         builder = builder.llm_config(config);
     }
     let mut agent = builder.build()?;
+    crate::infra::configure_subagent_work_tools(&mut agent, definition.readonly);
+    if let Some(store) = resources.conversation_store.as_ref() {
+        agent.set_conversation_store(store.clone());
+    }
+    if let Some(store) = resources.state_store.as_ref() {
+        agent.set_state_store(store.clone());
+    }
     crate::tasks::task_runtime::compact_context::install_domain_context_projection(&mut agent);
     if let Some(sandbox) = resources.sandbox.clone() {
         agent.set_sandbox_executor(sandbox);
@@ -1095,13 +1107,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn actual_plugin_factories_keep_role_boundaries_without_graph_defaults()
+    -> Result<(), String> {
+        let mut primary = ReactAgentBuilder::new()
+            .name("plugin-host")
+            .model("test-model")
+            .enable_tools()
+            .enable_subagent()
+            .register_agent_dispatch_tool()
+            .build()
+            .map_err(|error| error.to_string())?;
+        primary.set_sandbox_executor(Arc::new(
+            echo_agent::sandbox::SandboxManager::local_sandbox(),
+        ));
+        let prepared=[true,false].into_iter().map(|readonly| {
+            Ok(PreparedPluginAgent { plugin:"no-graph-domain".to_string(),
+                definition:crate::subagent_loader::parse_subagent_md(&format!(
+                    "---\nname: plugin-role-{readonly}\ndescription: Keep original capability boundary\nreadonly: {readonly}\ncan_delegate: true\n---\nInspect the assigned evidence.\n"),None)?,
+            })
+        }).collect::<Result<Vec<_>,String>>()?;
+        register_plugin_agents(&mut primary, &prepared, None).await?;
+        for readonly in [true, false] {
+            let role = format!("plugin-role-{readonly}");
+            let child = primary
+                .subagent_registry()
+                .get_agent(&role)
+                .await
+                .ok_or("original plugin factory is missing")?;
+            let names = child.tool_names();
+            for name in [
+                "task_create",
+                "task_update",
+                "task_list",
+                "task_execute",
+                "create_complex_task",
+            ] {
+                assert!(
+                    !names.iter().any(|actual| actual == name),
+                    "plugin child retained graph tool {name}"
+                );
+            }
+            assert!(names.iter().any(|name| name == "todo_list"));
+            assert_eq!(names.iter().any(|name| name == "todo_update"), !readonly);
+            assert!(names.iter().any(|name| name == "agent_tool"));
+        }
+        for name in [
+            "task_create",
+            "task_update",
+            "task_list",
+            "task_execute",
+            "create_complex_task",
+        ] {
+            assert!(!primary.tool_names().iter().any(|actual| actual == name));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn actual_agent_tool_plugin_factory_projects_persisted_domain_without_prompt_payload()
     -> Result<(), String> {
         use crate::tasks::task_runtime::compact_context::{
             DOMAIN_METHOD_MARKER, task_runtime_projection_registry,
         };
         use crate::tasks::task_runtime::{
-            AttendedMode, DomainProfile, RunPlanPolicy, TaskRunExecutionProfile, TaskRuntimeStore,
+            AttendedMode, DomainProfile, TaskRunExecutionProfile, TaskRuntimeStore,
         };
         // agent_tool constructs prompt_payload=None. The actual registered
         // plugin factory must still read the original RunCreated projection.
@@ -1168,7 +1237,7 @@ mod tests {
                 "inspect",
                 "task",
                 AttendedMode::Attended,
-                TaskRunExecutionProfile::orchestrated(RunPlanPolicy::AllowDirect),
+                TaskRunExecutionProfile::long_running(),
                 Some(&binding),
             )
             .map_err(|error| error.to_string())?;

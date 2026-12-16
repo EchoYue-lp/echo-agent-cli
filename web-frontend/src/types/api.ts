@@ -1,3 +1,4 @@
+import type { NativeSequence } from '../lib/nativeSequence';
 import type { AgentCommunicationInput } from '../lib/agentCommunication';
 // API type definitions (hand-written supplements)
 //
@@ -147,6 +148,10 @@ export interface ToolResult {
 }
 
 export interface ToolExecution {
+  /** Physical source receipt; absent on runtime-only boundaries. */
+  database_id?: string;
+  /** Original page/turn generation bound by the frontend producer adapter. */
+  workspace_generation?: string;
   id: string;
   call_id: string;
   owner: ToolExecutionOwner;
@@ -155,6 +160,8 @@ export interface ToolExecution {
   run_id?: string | null;
   name: string;
   args_preview: string;
+  /** 后端从完整调用派生的有界展示字段；旧记录缺失时回退到 args_preview。 */
+  display_detail?: string | null;
   status: ToolExecutionStatus;
   started_at: number;
   finished_at?: number | null;
@@ -162,12 +169,49 @@ export interface ToolExecution {
   detail_ref: string;
 }
 
-export interface ToolExecutionDetailManifest {
+export interface ToolExecutionCanonicalManifest {
   id: string;
   invocation: ToolInvocation;
   status: ToolExecutionStatus;
   result?: ToolResult | null;
   output_bytes: number;
+}
+
+export interface ToolExecutionMetadataRef {
+  part: 'invocation' | 'result_envelope' | 'result_data';
+  byte_length: number;
+}
+
+/** 独立有界显示envelope；未读取的canonical result不能用空output/data冒充。 */
+export interface ToolExecutionDetailManifest {
+  id: string;
+  invocation: ToolInvocation | null;
+  canonical_invocation_json: string | null;
+  invocation_ref: ToolExecutionMetadataRef | null;
+  status: ToolExecutionStatus;
+  output_bytes: number;
+  result: {
+    kind: ToolResult['kind'] | null;
+    kind_tag: string;
+    kind_deferred: boolean;
+    success: boolean;
+    truncated: boolean;
+    mime_type: string | null;
+    mime_type_deferred: boolean;
+    artifact: unknown | null;
+    failure: ToolResult['failure'];
+    failure_deferred: boolean;
+    metadata: Record<string, string> | null;
+    metadata_deferred: boolean;
+    data_present: boolean;
+    data_json: string | null;
+    data_deferred: boolean;
+    data_ref: ToolExecutionMetadataRef | null;
+    output_present: boolean;
+    error_present: boolean;
+    canonical_result_deferred: true;
+    envelope_ref: ToolExecutionMetadataRef;
+  } | null;
 }
 
 export type ToolExecutionDetailChannel = 'stdout' | 'stderr' | 'log' | 'result';
@@ -210,6 +254,40 @@ export interface HitlRequestIdentity {
   response_target: string;
   kind: 'approval' | 'input' | 'selection';
   scope: HitlRequestScope;
+}
+export type HitlRequestOutcome =
+  | 'approved'
+  | 'rejected'
+  | 'cancelled'
+  | 'timed_out'
+  | 'answered'
+  | 'unavailable';
+
+export interface CurrentGuiHitlScope {
+  workspace_id: string;
+  workspace_generation: string;
+  conversation_id: string;
+}
+export interface CurrentGuiHitlItem {
+  identity: HitlRequestIdentity;
+  status: 'pending' | 'settled' | 'unknown';
+  outcome: HitlRequestOutcome | null;
+  /** Opaque current-row revision, never a JavaScript numeric counter. */
+  revision: string;
+  gui_eligible: boolean;
+}
+export interface CurrentGuiHitlPage extends CurrentGuiHitlScope {
+  items: CurrentGuiHitlItem[];
+  next_cursor: string | null;
+  has_more: boolean;
+}
+export interface CurrentGuiHitlSource extends CurrentGuiHitlScope {
+  identity: HitlRequestIdentity;
+  revision: string;
+  event_id: string;
+  content_hash: string;
+  /** Original ChatEventEnvelope.payload JSON, including exact opaque numbers. */
+  payload_json: string;
 }
 export function isHitlRequestIdentity(value: unknown): value is HitlRequestIdentity {
   if (typeof value !== 'object' || value === null) return false;
@@ -309,7 +387,7 @@ export type ChatEvent = {
       context?: unknown;
       phase?: string | null;
     }
-  | { type: 'hitl_request_released'; identity: HitlRequestIdentity }
+  | { type: 'hitl_request_released'; identity: HitlRequestIdentity; outcome?: HitlRequestOutcome }
   | { type: 'tool_batch_start'; tool_count: number }
   | { type: 'tool_batch_end' }
   | {
@@ -379,8 +457,8 @@ export interface ProviderOutputSource {
   protocol: 'chat_completions' | 'responses' | 'anthropic';
   request_id: string;
   item_id: string;
-  output_index: number;
-  content_index?: number | null;
+  output_index: NativeSequence;
+  content_index?: NativeSequence | null;
   content_kind?: string | null;
   phase?: string | null;
 }
@@ -389,7 +467,7 @@ export interface AssistantMessageBlock {
   provider_source?: ProviderOutputSource | null;
   block_id: string;
   request_id: string;
-  sequence: number;
+  sequence: NativeSequence;
   phase: 'reasoning' | 'commentary' | 'partial_answer' | 'final_answer' | 'unknown';
   delta: string;
   complete: boolean;
@@ -412,7 +490,7 @@ export type AgentEvent =
       data: {
         execution_id: string;
         request_id: string | null;
-        sequence: number;
+        sequence: NativeSequence;
         phase: string;
         status:
           | 'started'
@@ -482,7 +560,7 @@ export type NativeExecutionStatus = Extract<AgentEvent, { type: 'execution_statu
 export interface NativeFinalAnswerSource {
   execution_id: string;
   request_id: string;
-  sequence: number;
+  sequence: NativeSequence;
   blocks: (Pick<AssistantMessageBlock, 'request_id' | 'block_id' | 'sequence'> & {
     publication_event_id: string;
   })[];
@@ -492,7 +570,7 @@ export interface AgentEventEnvelope {
   schema_version: number;
   event_id: string;
   content_hash: string;
-  sequence: number;
+  sequence: NativeSequence;
   stream_id: string;
   conversation_id: string | null;
   run_id: string | null;
@@ -546,7 +624,7 @@ export type ChatDriverEvent =
     }
   | {
       source: 'hitl_request_released';
-      event: { identity: HitlRequestIdentity };
+      event: { identity: HitlRequestIdentity; outcome?: HitlRequestOutcome };
     }
   | {
       source: 'context_compressed';
@@ -781,6 +859,10 @@ export interface TranscriptToolRecord {
   callType?: string;
   name?: string;
   requestedArguments?: string;
+  requestedArgumentsRef?: ConversationHistoryMessageRef;
+  sourceKind?: 'invocation' | 'imported_declaration';
+  canonicalDetailAvailable?: boolean;
+  journalSource?: NativeJournalCursor;
   recordedOutput?: string;
   identityAmbiguous?: boolean;
 }
@@ -790,7 +872,15 @@ export function transcriptToolExecution(
   record: TranscriptToolRecord,
   tools: Readonly<Record<string, ToolExecution>>
 ): ToolExecution | undefined {
-  if (record.identityAmbiguous || !record.messageId || !record.callId || !record.name) return;
+  if (
+    record.canonicalDetailAvailable === false ||
+    record.sourceKind === 'imported_declaration' ||
+    record.identityAmbiguous ||
+    !record.messageId ||
+    !record.callId ||
+    !record.name
+  )
+    return;
   const matches = Object.values(tools).filter(
     (tool) =>
       tool.workspace_id === record.workspaceId &&
@@ -815,7 +905,7 @@ export interface NativeTurnSource {
 
 export interface NativeJournalCursor {
   stream_id: string;
-  sequence: number;
+  sequence: NativeSequence;
 }
 
 export interface NativePresentationRecord {
@@ -844,14 +934,22 @@ export interface NativePresentationRecord {
         kind: 'chart';
         data: { execution_id: string | null; publication_event_id: string; spec: unknown };
       }
-    | { kind: 'subagent'; data: { event: ExecEvent } };
+    | { kind: 'subagent'; data: { event: ExecEvent } }
+    | {
+        kind: 'question_request';
+        data: { request_id: string; identity: HitlRequestIdentity; prompt: string };
+      }
+    | {
+        kind: 'question_released';
+        data: { identity: HitlRequestIdentity; outcome?: HitlRequestOutcome };
+      };
 }
 
 export interface NativePresentationSupplement {
   source: NativeTurnSource;
   journal_identity: unknown;
-  through_sequence: number;
-  first_observed_sequence: number;
+  through_sequence: NativeSequence;
+  first_observed_sequence: NativeSequence;
   prefix_complete: boolean;
   records: NativePresentationRecord[];
 }
@@ -865,9 +963,27 @@ export function isNativeTurnSource(value: unknown): value is NativeTurnSource {
 }
 
 export interface ChatMessage {
+  dialogueHistory?: boolean;
   id: string;
   role: 'user' | 'assistant' | 'tool';
   content: string;
+  /**
+   * 后端稳定的历史消息身份（SQLite 行/消息版本）。分页合并只按它去重，
+   * 不用正文、序号或加载顺序推断同一条消息。
+   */
+  historyMessageId?: string;
+  /** 原历史页的冻结身份，操作锚点只能原样回传。 */
+  historySnapshotId?: string;
+  historyWorkspaceGeneration?: string;
+  /** 超过页预算时后端只给内容引用；未读取前 `content` 为空串且不得视为完整正文。 */
+  contentRef?: ConversationHistoryMessageRef | null;
+  contentLoadState?: 'inline' | 'unloaded' | 'loading' | 'loaded' | 'failed';
+  nativeHistory?: NativeHistoryReadState;
+  /** An explicit original-owner denial stays false across later display stages. */
+  canonicalDetailAvailable?: boolean;
+  deferredHistoryFields?: Record<string, ConversationHistoryMessageRef>;
+  metadataLoadState?: 'unloaded' | 'loading' | 'loaded' | 'failed';
+
   assistantBlocks?: AssistantBlockView[];
   /** 只由运行时最终发布事件设置，块完成/phase 本身不产生资格。 */
   finalAnswerConfirmed?: boolean;
@@ -947,8 +1063,275 @@ export interface CompressResponse {
 
 // ── Conversation persistence types ──
 
+/**
+ * 单条正文超过响应预算时，后端返回的不透明内容引用。
+ * 持有它只表示"正文存在但未随页下发"，读取全文必须再走一次 IPC。
+ */
+export interface ConversationHistoryMessageRef {
+  ref: string;
+  bytes: string;
+  sha256?: string | null;
+  field?: string;
+}
+
+/**
+ * 一页历史的读取边界。`snapshot_id` 由后端生成并验证，绑定数据库身份、
+ * workspace/product-data generation、conversation epoch、transcript generation
+ * 与冻结 head；前端只原样回传，不自行拼接或推断。
+ */
+export interface ConversationHistoryPageMeta {
+  snapshot_id: string;
+  has_more: boolean;
+  next_before_id: string | null;
+  /** 本页是否需要额外按需读取工具/子代理详情；false 表示仍有未加载部分。 */
+  presentation_complete?: boolean;
+  pending_detail_count?: number;
+}
+
+/** 向前读取更早历史页的响应（不含会话元数据，元数据由首屏持有）。 */
+export interface ConversationHistoryPage {
+  dialogue_only?: boolean;
+  database_id?: string;
+  workspace_id: string;
+  workspace_generation: string;
+  conversation_id: string;
+  snapshot_id: string;
+  /** 按原顺序（时间正序）排列，仅本页；后端保证不与同快照其它页重叠。 */
+  messages: SavedMessage[];
+  tool_summaries: ToolExecution[];
+  has_more: boolean;
+  next_before_id: string | null;
+  presentation_complete?: boolean;
+  pending_detail_count?: number;
+}
+
+/** 按内容引用读取的超大正文页；`complete=false` 时用 `next_cursor` 续读。 */
+export interface ConversationHistoryContentPage {
+  ref: string;
+  content: string;
+  bytes: string;
+  complete: boolean;
+  next_cursor?: string | null;
+}
+
+/** 正文可读与模型上下文恢复是两个独立事实。 */
+export type ConversationRestorePhase = 'idle' | 'restoring' | 'ready' | 'failed';
+
+export interface HistoryField<T = unknown> {
+  state: 'absent' | 'loaded' | 'deferred';
+  value?: T;
+  reference?: ConversationHistoryMessageRef;
+}
+
+export interface NativeHistoryMessageInfo {
+  native: boolean;
+  canonical_ordinal: string;
+  metadata_complete: boolean;
+  raw_blocks: string | null;
+  approved_blocks: string | null;
+  native_manifest?: {
+    version_id: string;
+    message_digest: string;
+    candidate_content: ConversationHistoryMessageRef | null;
+    raw: { view_ref: string; block_count: string } | null;
+    approved: { view_ref: string; block_count: string } | null;
+  } | null;
+  tool_calls?: { view_ref: string; count: string } | null;
+  metadata_extensions?: { reference: { view_ref: string }; child_count: string } | null;
+  execution_status: HistoryField<NativeExecutionStatus>;
+  publication_pending: boolean;
+  provenance_pending: boolean;
+}
+
+export interface NativeHistoryReadState {
+  displayRef: string;
+  cursor: string | null;
+  state: 'unloaded' | 'loading' | 'partial' | 'loaded' | 'pending' | 'failed';
+  hasMore: boolean;
+  error: string | null;
+  pendingDetailCount: number;
+  parts: unknown[];
+  info: NativeHistoryMessageInfo;
+  activities?: NativeHistoryActivityRead[];
+  resources?: NativeHistoryResourceRead[];
+  resourceAttachments?: ChatMessage['attachments'];
+  metadataView?: {
+    reference: string;
+    path: string;
+    cursor: string | null;
+    hasMore: boolean;
+    nodes: HistoryMetadataNode[];
+    loading: boolean;
+    error: string | null;
+  };
+}
+
+export interface NativeHistoryDisplayFragment {
+  tool_summaries?: ToolExecution[];
+  message: SavedMessage;
+  native_parts: unknown[];
+  approved_tool_calls: NativeApprovedHistoryToolCall[];
+  activity_page: NativeHistoryActivityPage | null;
+  resource_page: NativeHistoryResourcePage | null;
+  display_fragment: {
+    kind: 'approved_part' | 'final_content' | 'empty' | 'tool_calls' | 'activity' | 'resources';
+    position?: string;
+    publication_event_id?: string;
+    body_complete: boolean;
+    body_ref: ConversationHistoryMessageRef | null;
+  };
+}
+
+export interface NativeHistoryResourceItem {
+  position: string;
+  kind?: 'text' | 'image' | 'file' | 'resource_link' | 'agent_input';
+  original_node: HistoryMetadataNode;
+  fields: Record<string, HistoryField>;
+  owned_resource?: boolean;
+  complete?: boolean;
+}
+
+export interface NativeHistoryResourcePage {
+  history_message_id: string;
+  version_id: string;
+  display_content_kind: 'authoritative' | 'parts' | 'absent';
+  text_joiner: string;
+  display_content: string | null;
+  content_ref: ConversationHistoryMessageRef | null;
+  parts: NativeHistoryResourceItem[];
+  attachments: NativeHistoryResourceItem[];
+  has_more: boolean;
+  next_after: string | null;
+  complete: boolean;
+  pending_detail_count: number;
+}
+
+export interface NativeHistoryResourceRead {
+  key: string;
+  page: NativeHistoryResourcePage;
+  body?: string;
+  state: 'unloaded' | 'loading' | 'loaded' | 'failed';
+  error: string | null;
+}
+
+export interface NativeHistoryActivityHeader extends Omit<NativePresentationRecord, 'payload'> {
+  payload_kind: NativePresentationRecord['payload']['kind'];
+}
+
+export interface NativeHistoryActivityBodyRef {
+  reference: string;
+  bytes: string;
+  sha256: string;
+  codec: 'json';
+}
+
+export interface NativeHistoryActivityRead {
+  source: NativeTurnSource;
+  header: NativeHistoryActivityHeader;
+  body_ref: NativeHistoryActivityBodyRef;
+  state: 'unloaded' | 'loading' | 'loaded' | 'failed';
+  error: string | null;
+}
+
+export interface NativeHistoryActivityPage extends Omit<NativePresentationSupplement, 'records'> {
+  items: Array<
+    | { state: 'inline'; record: NativePresentationRecord }
+    | {
+        state: 'deferred';
+        header: NativeHistoryActivityHeader;
+        body_ref: NativeHistoryActivityBodyRef;
+      }
+  >;
+  has_more: boolean;
+  next_after: string | null;
+  complete: boolean;
+  pending_detail_count: number;
+}
+
+export interface NativeHistoryActivityBodyPage {
+  workspace_id: string;
+  workspace_generation: string;
+  conversation_id: string;
+  snapshot_id: string;
+  history_message_id: string;
+  native_display_ref: string;
+  reference: string;
+  format: 'json';
+  content: string;
+  bytes: string;
+  complete: boolean;
+  next_cursor: string | null;
+}
+
+export interface NativeApprovedHistoryToolCall {
+  canonical_detail_available?: boolean;
+  position: string;
+  call_id: string;
+  call_type: string;
+  function_name: string;
+  arguments: HistoryField<string>;
+  arguments_canonical_sha256: string;
+  provider_source: HistoryField<ProviderOutputSource>;
+  provider_coordinates: HistoryField;
+  source: NativeTurnSource;
+  source_kind: 'invocation' | 'imported_declaration';
+  publication_event_id: string;
+  journal_source: NativeJournalCursor;
+}
+
+export interface NativeHistoryDisplayPage extends NativeHistoryDisplayFragment {
+  database_id?: string;
+  workspace_id: string;
+  workspace_generation: string;
+  conversation_id: string;
+  snapshot_id: string;
+  history_message_id: string;
+  native_display_ref: string;
+  fragments: NativeHistoryDisplayFragment[];
+  tool_summaries: ToolExecution[];
+  has_more: boolean;
+  next_cursor: string | null;
+  pending_detail_count: number;
+  display_state: 'ready' | 'pending';
+}
+
+export interface HistoryMetadataNode {
+  kind: 'object' | 'array' | 'text' | 'json' | 'native' | 'projection';
+  path: string;
+  position: string;
+  name: string | null;
+  child_count: string | null;
+  value: HistoryField | null;
+  reference: { view_ref: string };
+}
+
+export interface HistoryViewPage {
+  workspace_id: string;
+  workspace_generation: string;
+  conversation_id: string;
+  snapshot_id: string;
+  history_message_id: string;
+  view_ref: string;
+  items: unknown[];
+  has_more: boolean;
+  next_after: string | null;
+  node?: HistoryMetadataNode;
+}
+
 export interface SavedMessage {
+  canonical_detail_available?: boolean;
+  native_display_ref?: string | null;
+  native_message_info?: NativeHistoryMessageInfo;
+  deferred_fields?: Record<string, ConversationHistoryMessageRef>;
   message_id?: string;
+  /**
+   * 后端稳定的历史消息身份。分页响应必须为每条消息（含 tool 行）提供，
+   * 前端只用它合并页面；缺失时不猜测相等。
+   */
+  history_message_id?: string | null;
+  /** 超过页预算的正文引用；此时 `content` 为 null，不能当作空正文。 */
+  content_ref?: ConversationHistoryMessageRef | null;
+
   role: string;
   created_at: string;
   content: string | null;
@@ -960,6 +1343,7 @@ export interface SavedMessage {
   final_answer_confirmed?: boolean;
   /** 后端既有 publication 校验得到的原 Settled 坐标与精确候选块。 */
   execution_status?: NativeExecutionStatus;
+  execution_status_ref?: ConversationHistoryMessageRef;
   final_answer_source?: NativeFinalAnswerSource;
   turn_source?: NativeTurnSource | null;
   tool_calls?: {
@@ -982,6 +1366,11 @@ export interface SavedMessage {
 }
 
 export interface ConversationRecord {
+  dialogue_only?: boolean;
+  database_id?: string;
+  workspace_id: string;
+  workspace_generation: string;
+  tool_summaries: ToolExecution[];
   id: string;
   conversation_id: string;
   title: string;
@@ -990,6 +1379,11 @@ export interface ConversationRecord {
   updated_at: string;
   usage?: ConversationUsageSnapshot | null;
   usage_error?: string | null;
+  /**
+   * 首屏边界。后端未提供时表示该响应即完整 transcript（旧行为），
+   * 前端不会据此伪造"还有更早页面"。
+   */
+  history?: ConversationHistoryPageMeta | null;
 }
 
 export interface ModelCallObservation {
@@ -1024,9 +1418,9 @@ export interface ConversationUsageSnapshot {
   workspace_id: string;
   conversation_id: string;
   journal_identity: unknown | null;
-  through_sequence: number;
-  latest_sequence: number;
-  first_observed_sequence: number | null;
+  through_sequence: NativeSequence;
+  latest_sequence: NativeSequence;
+  first_observed_sequence: NativeSequence | null;
   prefix_complete: boolean;
   turns: number;
   turns_known: boolean;
@@ -1040,7 +1434,7 @@ export interface ConversationListItem {
   id: number;
   conversation_id: string;
   title: string | null;
-  message_count: number;
+  message_count?: number;
   created_at: string;
   updated_at: string;
   archived?: boolean;
@@ -1116,15 +1510,21 @@ export interface FullConfigUpdateRequest {
 // ── MCP 配置类型 ──
 
 export interface McpConfig {
+  $schema?: string | null;
   mcpServers: Record<string, McpServerEntry>;
 }
 
 export interface McpServerEntry {
+  type?: string;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
+  env_passthrough?: string[];
+  cwd?: string;
   url?: string;
   headers?: Record<string, string>;
+  bearer_token_env_var?: string;
+  env_http_headers?: Record<string, string>;
   transport?: string;
   disabled?: boolean;
 }

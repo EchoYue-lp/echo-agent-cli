@@ -355,7 +355,7 @@ async fn standard_chart_tool_real_producer_survives_saved_get_prune_and_cold_wra
             "真实裁剪/cold/get不改变图表资格: {mode}"
         );
         if mode == "json"
-            && let Some(output) = std::env::var_os("ECLIP_UI_STANDARD_CHART_FIXTURE_OUT")
+            && let Some(output) = std::env::var_os("ECHO_UI_STANDARD_CHART_FIXTURE_OUT")
         {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)

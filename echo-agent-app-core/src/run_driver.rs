@@ -2,8 +2,8 @@
 //!
 //! [`drive_run_async`] is the lower half that drives an already-created
 //! TaskRuntime run to completion on an **isolated pool agent**, decoupled from
-//! the front-desk chat agent. It is the bridge the `create_complex_task` tool
-//! (Phase B3) and cron (Phase B5) spawn/await.
+//! the front-desk chat agent. Shared Run admission and cron spawn or await
+//! this same driver.
 //!
 //! Concurrency-safety (spec §5.6, verified against current code):
 //! - `RunPayload` is fully owned + `Arc`'d ⇒ `Send + 'static`, so it can be
@@ -11,9 +11,8 @@
 //! - `AgentPool::acquire` returns an application execution receipt. The pool's
 //!   map lock is released before the ReAct loop, while the receipt pins the
 //!   workspace generation until the run reaches a terminal state.
-//! - Background runs MUST use an independent `CancellationToken` (spec §5.5),
-//!   never the chat turn's token — the caller (`create_complex_task`) supplies
-//!   it via `RunPayload.cancel`.
+//! - 后台长Goal使用自己的CancellationToken，由入口通过RunPayload值传，
+//!   不借父前台turn的取消与响应者。
 //!
 //! Terminal status is read from TaskRuntime after the Agent loop; completed and
 //! cancelled chat-owned runs then perform the blocking memory write.
@@ -25,13 +24,11 @@ use echo_agent::human_loop::HumanLoopProvider;
 
 use crate::agent_pool::AgentPool;
 use crate::tasks::task_runtime::executor::{
-    ExecSink, RunOutcome, TaskRuntimeOperation, drive_agent_run,
+    ExecSink, RunOutcome, TaskRuntimeOperation, drive_agent_run_with_resources,
 };
 use crate::tasks::task_runtime::memory_bridge::{MemoryEvent, MemoryPolicy};
 use crate::tasks::task_runtime::store::{RunDriverFailure, TaskRuntimeStore};
-use crate::tasks::task_runtime::types::{
-    RunPlanPolicy, TaskRunExecutionProfile, TaskRunStatus, UnattendedWriteMode,
-};
+use crate::tasks::task_runtime::types::{TaskRunExecutionProfile, TaskRunStatus};
 
 /// Fully-owned payload for driving a Run in the background or foreground.
 ///
@@ -54,8 +51,6 @@ pub struct RunPayload {
     /// Full prompt for the independent primary Agent. Kept separate from the
     /// persisted user-facing Run goal so domain methodology does not pollute UI.
     pub prompt: String,
-    /// Whether this Run must materialize a formal plan before completion.
-    pub plan_policy: RunPlanPolicy,
     /// Surface-owned approval/input transport for an attended independent run.
     /// Unattended launchers pass `None`, so they never wait on an interactive
     /// provider that has no owner.
@@ -63,6 +58,7 @@ pub struct RunPayload {
     /// Exact EKO product-data root and workspace lifetime authority captured
     /// by the originating surface. Background drivers never re-read focus.
     pub workspace_io: Option<crate::state::WorkspaceIoInvocation>,
+    pub(crate) host_resources: Option<Arc<crate::chat_resources::ChatResources>>,
     pub(crate) receipt_owner: crate::tasks::task_runtime::store::RunDriverReceiptOwner,
 }
 
@@ -73,8 +69,9 @@ struct RunExecutionPayload {
     memory_generation: Option<crate::evolution::ReviewGenerationLease>,
     trace_sink: Option<ExecSink>,
     prompt: String,
-    plan_policy: RunPlanPolicy,
     workspace_io: Option<crate::state::WorkspaceIoInvocation>,
+    host_resources: Option<Arc<crate::chat_resources::ChatResources>>,
+    invocation_resources: Vec<echo_agent::tools::InvocationResourceGuard>,
 }
 
 fn admitted_human_loop_provider(
@@ -88,9 +85,7 @@ fn admitted_human_loop_provider(
 }
 
 /// Drive an already-created TaskRuntime run to completion on an isolated pool
-/// agent. The isolated Agent first runs ReAct so it can materialize a formal
-/// plan through `task_create` + `task_execute`, or complete directly when the
-/// Run policy allows it.
+/// agent. 主模型安排工作、按需委派，目标完成仍由原运行时按真实要求结算。
 pub async fn drive_run_async(payload: RunPayload) -> Result<RunOutcome, RunDriverFailure> {
     let RunPayload {
         run_id,
@@ -100,9 +95,9 @@ pub async fn drive_run_async(payload: RunPayload) -> Result<RunOutcome, RunDrive
         memory_generation,
         trace_sink,
         prompt,
-        plan_policy,
         human_loop_provider,
         workspace_io,
+        host_resources,
         mut receipt_owner,
     } = payload;
     if let Some(generation) = memory_generation.as_ref() {
@@ -124,6 +119,23 @@ pub async fn drive_run_async(payload: RunPayload) -> Result<RunOutcome, RunDrive
             return Err(message.into());
         }
     };
+    let invocation_resources =
+        match crate::tasks::task_runtime::task_delegation_scope::capture_task_invocation_resources(
+            store.clone(),
+            &run_id,
+            Some(&pool_lease),
+        )
+        .await
+        {
+            Ok(resources) => resources,
+            Err(error) => {
+                let message =
+                    format!("independent run lost its original invocation admission: {error}");
+                settle_driver_error(store.clone(), &run_id, &message, cancel.is_cancelled())
+                    .await?;
+                return Err(message.into());
+            }
+        };
     let pool_agent = pool_lease.agent();
     receipt_owner.retain(pool.retain_for_supervised_run(run_id.clone(), pool_lease))?;
     let hitl_run_id = run_id.clone();
@@ -147,14 +159,6 @@ pub async fn drive_run_async(payload: RunPayload) -> Result<RunOutcome, RunDrive
             })
             .await;
     }
-    let execute_plan =
-        crate::tasks::task_runtime::ExecuteTaskTool::new(store.clone(), pool_agent.clone())
-            .with_workspace_io(workspace_io.clone());
-    pool_agent
-        .write(|agent| {
-            agent.add_tool(Box::new(execute_plan));
-        })
-        .await;
     let result = drive_run_async_inner(
         RunExecutionPayload {
             run_id,
@@ -163,8 +167,9 @@ pub async fn drive_run_async(payload: RunPayload) -> Result<RunOutcome, RunDrive
             memory_generation,
             trace_sink,
             prompt,
-            plan_policy,
             workspace_io,
+            host_resources,
+            invocation_resources,
         },
         pool_agent,
     )
@@ -190,48 +195,47 @@ async fn drive_run_async_inner(
     payload: RunExecutionPayload,
     pool_agent: crate::agent_handle::AgentHandle,
 ) -> Result<RunOutcome, RunDriverFailure> {
-    let drive_result = drive_agent_run(
+    let drive_result = drive_agent_run_with_resources(
         payload.store.clone(),
         pool_agent,
         &payload.run_id,
-        "create_complex_task",
+        "goal_run",
         &payload.run_id,
         &payload.prompt,
         payload.cancel,
-        UnattendedWriteMode::Disabled,
-        payload.plan_policy,
         payload.trace_sink.clone(),
         payload.workspace_io,
+        payload.invocation_resources,
+        None,
+        payload.host_resources,
     )
     .await;
     drive_result.map_err(RunDriverFailure::from)?;
 
     let load_run_id = payload.run_id.clone();
-    let (run, has_plan, execution_profile) = TaskRuntimeOperation::new(payload.store.clone())
+    let (run, execution_profile) = TaskRuntimeOperation::new(payload.store.clone())
         .run("load final supervised run status", move |store| {
             let run = store.get_run(&load_run_id)?.ok_or(
                 crate::tasks::task_runtime::StoreError::RunNotFound(load_run_id.clone()),
             )?;
-            let has_plan = store.get_plan(&load_run_id)?.is_some();
             let execution_profile = store
                 .get_run_state(&load_run_id)?
                 .map(|snapshot| snapshot.execution_profile)
                 .ok_or(crate::tasks::task_runtime::StoreError::RunNotFound(
                     load_run_id,
                 ))?;
-            Ok((run, has_plan, execution_profile))
+            Ok((run, execution_profile))
         })
         .await
         .map_err(|error| format!("read final run status failed: {error}"))?;
     let outcome = match run.status {
         TaskRunStatus::Completed => RunOutcome::Completed,
+        TaskRunStatus::Interrupted => RunOutcome::Interrupted,
         TaskRunStatus::Cancelled => RunOutcome::Cancelled,
         TaskRunStatus::Failed => RunOutcome::Failed {
-            failed_task_id: None,
             error: "agent-driven run failed".to_string(),
         },
         TaskRunStatus::Paused => RunOutcome::Paused {
-            failed_task_id: None,
             error: "agent-driven run paused".to_string(),
         },
         status => {
@@ -244,11 +248,8 @@ async fn drive_run_async_inner(
         }
     };
 
-    // ADR 0037: only a planless conversation turn is task-memory noise.
-    // Orchestrated AllowDirect runs may legitimately remain planless until
-    // cancellation, while a conversation run that committed a plan is a
-    // durable task outcome.
-    let memory_event = if suppress_terminal_task_memory(execution_profile, has_plan) {
+    // 普通会话不制造任务记忆；明确长Goal仍沿原终态写入真实结果。
+    let memory_event = if suppress_terminal_task_memory(execution_profile) {
         None
     } else {
         match &outcome {
@@ -260,7 +261,7 @@ async fn drive_run_async_inner(
                 run_id: payload.run_id.clone(),
                 goal: run.goal.clone(),
             }),
-            RunOutcome::Failed { .. } | RunOutcome::Paused { .. } => None,
+            RunOutcome::Failed { .. } | RunOutcome::Paused { .. } | RunOutcome::Interrupted => None,
         }
     };
     if let Some(event) = memory_event {
@@ -275,11 +276,8 @@ async fn drive_run_async_inner(
     Ok(outcome)
 }
 
-fn suppress_terminal_task_memory(
-    execution_profile: TaskRunExecutionProfile,
-    has_plan: bool,
-) -> bool {
-    execution_profile.is_conversation_turn() && !has_plan
+fn suppress_terminal_task_memory(execution_profile: TaskRunExecutionProfile) -> bool {
+    execution_profile.is_conversation_turn()
 }
 
 async fn settle_driver_error(
@@ -352,16 +350,10 @@ mod tests {
     #[test]
     fn terminal_memory_noise_gate_uses_typed_run_provenance() {
         assert!(suppress_terminal_task_memory(
-            TaskRunExecutionProfile::conversation_turn(),
-            false
+            TaskRunExecutionProfile::conversation_turn()
         ));
         assert!(!suppress_terminal_task_memory(
-            TaskRunExecutionProfile::conversation_turn(),
-            true
-        ));
-        assert!(!suppress_terminal_task_memory(
-            TaskRunExecutionProfile::orchestrated(RunPlanPolicy::AllowDirect),
-            false
+            TaskRunExecutionProfile::long_running()
         ));
     }
 
@@ -374,7 +366,7 @@ mod tests {
         let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
         let shadow = tempfile::tempdir().map_err(|error| error.to_string())?;
         let store = Arc::new(
-            TaskRuntimeStore::new_in_memory_with_shadow_root(shadow.path())
+            TaskRuntimeStore::open_for_workspace(shadow.path(), "global")
                 .map_err(|error| error.to_string())?,
         );
         let run_id = "background-auto-ingest";
@@ -388,7 +380,7 @@ mod tests {
                 "persist research evidence",
                 "agent_autonomous",
                 AttendedMode::Attended,
-                TaskRunExecutionProfile::orchestrated(RunPlanPolicy::AllowDirect),
+                TaskRunExecutionProfile::long_running(),
             )
             .map_err(|error| error.to_string())?;
         store
@@ -435,8 +427,9 @@ mod tests {
                 memory_generation: None,
                 trace_sink: None,
                 prompt: "Search for durable Agent research runtimes.".to_string(),
-                plan_policy: RunPlanPolicy::AllowDirect,
                 workspace_io: Some(workspace_io),
+                host_resources: None,
+                invocation_resources: Vec::new(),
             },
             agent,
         ));
@@ -501,7 +494,7 @@ mod tests {
         store
             .create_run(
                 "r1",
-                "default",
+                &store.active_workspace_id(),
                 "conversation",
                 "message",
                 DomainProfile::General,
@@ -544,7 +537,7 @@ mod tests {
         store
             .create_run(
                 "r1",
-                "default",
+                &store.active_workspace_id(),
                 "conversation",
                 "message",
                 DomainProfile::General,

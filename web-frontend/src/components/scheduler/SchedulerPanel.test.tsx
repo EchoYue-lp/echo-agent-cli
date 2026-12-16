@@ -82,7 +82,7 @@ describe('original scheduler management receipts', () => {
     api.run.mockResolvedValue({
       success: false,
       outcome_unknown: true,
-      cause: 'journal_failed',
+      cause: 'store_failed',
       result: 'callback finished',
       error: 'terminal commit unknown',
       occurrence: {

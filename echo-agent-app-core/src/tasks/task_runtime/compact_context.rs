@@ -1,10 +1,10 @@
 //! Compression-safe TaskRuntime context capsules.
 //!
 //! EKO's task runtime state is an application-layer concern: run status, plan
-//! tasks, subagent summaries, and GUI trace projections do not belong in the
+//! user Goal, ordinary work-list progress, invocation facts and GUI trace projections do not belong in the
 //! generic `echo-agent` framework. When the main-agent context is prepared or
 //! compacted mid-task, however, the LLM still needs a concise recovery view of
-//! the active run. This module derives that view from the file-backed
+//! the active run. This module derives that view from the SQLite current-state
 //! `TaskRuntimeStore`; the framework projection envelope protects it.
 
 use std::collections::HashMap;
@@ -19,14 +19,16 @@ use echo_agent::llm::types::Message;
 use futures::future::BoxFuture;
 use sha2::{Digest, Sha256};
 
+use super::agent_invocation_store::AgentInvocationPage;
 use super::store::TaskRuntimeStore;
-use super::types::{BackgroundCellState, PlanTask, TaskExecutionSummary, TodoItem, TodoStatus};
+use super::types::BackgroundCellState;
+use super::work_arrangement::{WorkTodoPage, WorkTodoStatus};
 
 /// Stable application marker identifying the run-level recovery projection.
 pub const RUNTIME_RECOVERY_MARKER: &str = "[eko_runtime_recovery_capsule]";
 const RAW_INPUT_HISTORY_MARKER: &str = "[eko_original_input_history]";
 const CANONICAL_GOAL_REFERENCE_MARKER: &str = "[eko_canonical_goal_reference]";
-/// Stable objective contract projected separately from volatile recovery state.
+/// Current Run request text is projected independently from volatile recovery state.
 pub const RUNTIME_GOAL_MARKER: &str = "[eko_run_goal_contract]";
 /// 有界预算的近似剩余量投影（追加式版本，按 5% 台阶变化）。
 pub const RUNTIME_BUDGET_MARKER: &str = "[eko_run_budget]";
@@ -45,25 +47,10 @@ pub const TASK_CONTEXT_MARKER: &str = "[task_context]";
 
 pub(crate) const MAX_GOAL_CHARS: usize = 420;
 const MAX_GOAL_CONTRACT_CHARS: usize = 8_000;
-
-/// 应用层轮次收尾要求：只扩展现有共享 Goal 合同的措辞，不新增独立轮次
-/// Goal、总结存储、完成判定或额外模型调用。总 Goal 对模型只读，本轮执行
-/// 重点只是模型从剩余义务中派生的可变选择；收尾说明仍是当前 turn 的正常
-/// 回复，运行时终态继续由 TaskRuntime 完成门禁决定。
-const GOAL_ROUND_REVIEW_RULES: &str = "\
-Round review (part of this turn's normal reply, not a separate model call, store, or completion signal):\n\
-- The user Goal above is read-only for you. Only an explicit user change creates a new Goal revision through the existing path. Your focus for this turn is your own selection from its remaining obligations; that focus is never a new, smaller goal and never retires an obligation.\n\
-- Before you close this turn naturally, briefly state which Goal obligation this turn advanced, the concrete evidence and its verification level, the obligations still open, the current blocker if any, and the next step. One short paragraph may cover all of it; do not repeat the plan. No fixed five-heading template is required; follow the user's explicitly requested output format.\n\
-- Prefer executable progress over writing a summary. If this turn produced no new acceptance evidence (for example, only organizing material), say so plainly instead of implying completion.\n\
-- Do not let material organization, passing tests, native operations, or publication status stand in for one another, and never present unverified work as done.\n\
-- The canonical Goal and current runtime facts outrank earlier summaries, plan text, and your own next-step suggestion; earlier summaries never retire unfinished obligations. An ordinary Steer does not modify the Goal.\n\
-- This wording adds no independent reflection model call, no summary store, and no completion authority. TaskRuntime completion blockers still decide the run terminal.\n";
 pub(crate) const MAX_TASK_TITLE_CHARS: usize = 96;
-const MAX_TASK_DESC_CHARS: usize = 220;
 const MAX_SUMMARY_CHARS: usize = 260;
-const MAX_ITEMS_PER_FIELD: usize = 3;
 
-/// Projects the authoritative file-backed TaskRuntime state at every model boundary.
+/// Projects the authoritative SQLite current TaskRuntime facts at every model boundary.
 pub struct TaskRuntimeContextProjector {
     registry: Arc<TaskRuntimeProjectionRegistry>,
     domain_only: bool,
@@ -100,7 +87,7 @@ struct ProjectionRegistration {
     domain_method: Option<DomainMethodProjection>,
 }
 
-/// Process-stable registry bridging application run ownership across framework spawns.
+/// 仅为已接纳调用提供上下文投影。业务执行必须显式捕获原owner，不能从此兜底。
 pub struct TaskRuntimeProjectionRegistry {
     registrations: RwLock<HashMap<String, ProjectionRegistration>>,
 }
@@ -310,28 +297,63 @@ impl PreModelContextProjector for TaskRuntimeContextProjector {
                 .filter_map(|message| message.content.as_text())
                 .collect::<Vec<_>>();
             super::executor::TaskRuntimeOperation::new(store)
-                .run_store(
-                    "qualify TaskRuntime source references against final model request",
-                    move |store| {
-                        let mut required = Vec::new();
-                        let mut visible = visible;
-                        if let Some(goal) = store.canonical_goal_reference(&run_id)?
-                            && let Some(text) =
-                                verified_artifact_text(&goal.artifact, &observed_reads)
-                        {
-                            visible.push(text);
+                .run_store("validate original input history context", move |store| {
+                    let mut required = Vec::new();
+                    let mut visible = visible;
+                    if let Some(goal) = store.canonical_goal_reference(&run_id)?
+                        && let Some(text) = verified_artifact_text(&goal.artifact, &observed_reads)
+                    {
+                        visible.push(text);
+                    }
+                    let current = store
+                        .get_run(&run_id)?
+                        .ok_or_else(|| super::store::StoreError::RunNotFound(run_id.clone()))?;
+                    let goal_visible = visible.iter().any(|message| {
+                        message == &current.goal
+                            || message.contains(&format!("Goal: {}\n", current.goal))
+                            || message.contains(&format!(
+                                "Current user goal{}:\n{}\n",
+                                if current.goal.chars().count() > MAX_GOAL_CONTRACT_CHARS {
+                                    " (bounded; original input remains available in the conversation history)"
+                                } else {
+                                    ""
+                                },
+                                current.goal.chars().take(MAX_GOAL_CONTRACT_CHARS).collect::<String>()
+                            ))
+                    });
+                    if !goal_visible {
+                        let mut current_goal = None;
+                        for goal in goals {
+                            if store.qualify_canonical_goal_reference(&run_id, &goal).is_ok() {
+                                current_goal = Some(goal);
+                                break;
+                            }
                         }
-                        for reference in &advertised {
-                            if store
-                                .qualify_raw_input_history_reference(&run_id, reference)
-                                .is_ok()
-                                && let Some(artifact) = &reference.artifact
-                                && let Some(text) =
-                                    verified_artifact_text(artifact, &observed_reads)
+                        let goal = current_goal.ok_or_else(|| {
+                            super::store::StoreError::InvalidPlan(
+                                "最终主模型请求缺少准确当前Goal版本的host可读全文引用".to_string(),
+                            )
+                        })?;
+                        required.push(goal.artifact);
+                    }
+                    let mut qualified = None;
+                    let mut rejected = None;
+                    for candidate in advertised {
+                        match store.qualify_raw_input_history_reference(&run_id, &candidate) {
+                            Ok(()) => {
+                                qualified = Some(candidate);
+                                break;
+                            }
+                            Err(error) => rejected = Some(error),
+                        }
+                    }
+                    match qualified {
+                        Some(reference) if reference.source_records != 0 => {
+                            if let Some(artifact) = &reference.artifact
+                                && let Some(text) = verified_artifact_text(artifact, &observed_reads)
                             {
                                 for line in text.lines().skip(1) {
-                                    if let Ok(record) =
-                                        serde_json::from_str::<serde_json::Value>(line)
+                                    if let Ok(record) = serde_json::from_str::<serde_json::Value>(line)
                                         && let Some(body) = record
                                             .pointer("/event/payload/input_snapshot/payload/text")
                                             .or_else(|| record.pointer("/event/payload/text"))
@@ -341,76 +363,22 @@ impl PreModelContextProjector for TaskRuntimeContextProjector {
                                     }
                                 }
                             }
-                        }
-                        let current = store
-                            .get_run(&run_id)?
-                            .ok_or_else(|| super::store::StoreError::RunNotFound(run_id.clone()))?;
-                        let goal_visible = visible.iter().any(|message| {
-                            message == &current.goal
-                                || message.contains(&format!("Goal: {}\n", current.goal))
-                                || message.contains(&format!(
-                                    "Objective:\n{}\nContinuation contract:",
-                                    current.goal
-                                ))
-                        });
-                        if !goal_visible {
-                            let mut current_goal = None;
-                            for goal in goals {
-                                if store
-                                    .qualify_canonical_goal_reference(&run_id, &goal)
-                                    .is_ok()
-                                {
-                                    current_goal = Some(goal);
-                                    break;
-                                }
-                            }
-                            let goal = current_goal.ok_or_else(|| {
-                                super::store::StoreError::InvalidPlan(
-                                    "最终主模型请求缺少准确当前Goal版本的host可读全文引用"
-                                        .to_string(),
-                                )
-                            })?;
-                            required.push(goal.artifact);
-                        }
-                        let mut qualified = None;
-                        let mut rejected = None;
-                        for candidate in advertised {
-                            match store.qualify_raw_input_history_reference(&run_id, &candidate) {
-                                Ok(()) => {
-                                    qualified = Some(candidate);
-                                    break;
-                                }
-                                Err(error) => rejected = Some(error),
+                            let omitted = store.raw_input_history_needs_reader(&run_id, &reference, &visible)?;
+                            if omitted || model_tools.contains("read_artifact") {
+                                required.push(reference.artifact.ok_or_else(|| {
+                                    super::store::StoreError::InvalidPlan("原文历史缺文件引用".to_string())
+                                })?);
                             }
                         }
-                        match qualified {
-                            Some(reference) if reference.source_records != 0 => {
-                                let omitted = store.raw_input_history_needs_reader(
-                                    &run_id, &reference, &visible,
-                                )?;
-                                if omitted || model_tools.contains("read_artifact") {
-                                    required.push(reference.artifact.ok_or_else(|| {
-                                        super::store::StoreError::InvalidPlan(
-                                            "原文历史缺文件引用".to_string(),
-                                        )
-                                    })?);
-                                }
-                            }
-                            Some(_) => {}
-                            None => {
-                                if store
-                                    .raw_input_history_reference(&run_id, None)?
-                                    .source_records
-                                    != 0
-                                {
-                                    return Err(rejected.unwrap_or_else(|| {
-                                        super::store::StoreError::InvalidPlan(
-                                            "最终主模型请求缺少完整原始输入历史入口".to_string(),
-                                        )
-                                    }));
-                                }
+                        Some(_) => {}
+                        None => {
+                            if store.raw_input_history_reference(&run_id, None)?.source_records != 0 {
+                                return Err(rejected.unwrap_or_else(|| super::store::StoreError::InvalidPlan(
+                                    "最终主模型请求缺少完整原始输入历史入口".to_string(),
+                                )));
                             }
                         }
+                    }
                         if required.is_empty() {
                             return Ok(());
                         }
@@ -449,9 +417,8 @@ impl PreModelContextProjector for TaskRuntimeContextProjector {
                                 ))
                             })?;
                         }
-                        Ok(())
-                    },
-                )
+                    Ok(())
+                })
                 .await
                 .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
         })
@@ -513,7 +480,7 @@ impl PreModelContextProjector for TaskRuntimeContextProjector {
             };
             // 固定指令留在 boundary；运行事实按语义版本追加在已见历史之后，使
             // provider 前缀在同一 generation 内保持逐字节稳定。
-            let mut projections = Vec::with_capacity(5);
+            let mut projections = Vec::with_capacity(4);
             projections.push(ContextProjection::replacing(
                 RUNTIME_GOAL_MARKER,
                 goal.map(Message::user),
@@ -788,46 +755,6 @@ fn verified_artifact_text(
     Some(text)
 }
 
-fn format_goal_reference(
-    reference: &super::store::CanonicalGoalReference,
-) -> Result<String, super::store::StoreError> {
-    Ok(format!(
-        "\n{CANONICAL_GOAL_REFERENCE_MARKER}\nreference: {}\npath: {}\nbytes: {}\nsha256: {}\n这是原TaskRuntime当前Goal的host全文引用；原goal_revision/SHA仍由用户CAS拥有，不代表新的输入或目标。\n[eko_canonical_goal_reference_end]\n",
-        serde_json::to_string(reference)?,
-        reference.artifact.path.display(),
-        reference.artifact.bytes,
-        reference.goal_sha256
-    ))
-}
-
-fn goal_references_from_request(
-    request: &echo_agent::llm::ChatRequest,
-    run_id: &str,
-) -> Vec<super::store::CanonicalGoalReference> {
-    let mut references = Vec::new();
-    for message in &request.messages {
-        let Some(text) = message.content.as_text_ref() else {
-            continue;
-        };
-        let Some((_, block)) = text.split_once(CANONICAL_GOAL_REFERENCE_MARKER) else {
-            continue;
-        };
-        let Some(encoded) = block
-            .lines()
-            .find_map(|line| line.strip_prefix("reference: "))
-        else {
-            continue;
-        };
-        if let Ok(reference) = serde_json::from_str::<super::store::CanonicalGoalReference>(encoded)
-            && reference.run_id == run_id
-        {
-            references.push(reference);
-        }
-    }
-    references.sort_by_key(|reference| std::cmp::Reverse(reference.goal_revision));
-    references
-}
-
 fn raw_history_reference_from_request(
     request: &echo_agent::llm::ChatRequest,
     run_id: &str,
@@ -859,11 +786,44 @@ fn raw_history_reference_from_request(
     references
 }
 
-/// Protect the dynamic task brief for the current Subagent invocation.
-pub async fn install_task_context_protection(agent: &ReactAgent) {
-    let mut ctx = agent.context().lock().await;
-    ctx.add_replaceable_protected_marker(TASK_CONTEXT_MARKER.to_string());
-    ctx.add_replaceable_protected_marker(DOMAIN_METHOD_MARKER.to_string());
+fn goal_references_from_request(
+    request: &echo_agent::llm::ChatRequest,
+    run_id: &str,
+) -> Vec<super::store::CanonicalGoalReference> {
+    let mut references = Vec::new();
+    for message in &request.messages {
+        let Some(text) = message.content.as_text_ref() else {
+            continue;
+        };
+        let Some((_, block)) = text.split_once(CANONICAL_GOAL_REFERENCE_MARKER) else {
+            continue;
+        };
+        let Some(encoded) = block
+            .lines()
+            .find_map(|line| line.strip_prefix("reference: "))
+        else {
+            continue;
+        };
+        if let Ok(reference) = serde_json::from_str::<super::store::CanonicalGoalReference>(encoded)
+            && reference.run_id == run_id
+        {
+            references.push(reference);
+        }
+    }
+    references.sort_by_key(|reference| std::cmp::Reverse(reference.goal_revision));
+    references
+}
+
+fn format_goal_reference(
+    reference: &super::store::CanonicalGoalReference,
+) -> Result<String, super::store::StoreError> {
+    Ok(format!(
+        "\n{CANONICAL_GOAL_REFERENCE_MARKER}\nreference: {}\npath: {}\nbytes: {}\nsha256: {}\n这是当前TaskRun用户目标的host全文引用；它只恢复用户输入，不表示验收结果。\n[eko_canonical_goal_reference_end]\n",
+        serde_json::to_string(reference)?,
+        reference.artifact.path.display(),
+        reference.artifact.bytes,
+        reference.goal_sha256
+    ))
 }
 
 /// Adhoc factory Agents consume the same persisted rules without inheriting
@@ -885,45 +845,25 @@ fn build_runtime_goal_contract_checked(
     store: &TaskRuntimeStore,
     run_id: &str,
 ) -> Result<Option<String>, super::store::StoreError> {
-    let Some(state) = store.get_run_state(run_id)? else {
+    let Some(run) = store.get_run(run_id)? else {
         return Ok(None);
     };
-    let Some(continuation) = state.continuation.as_ref() else {
-        return Ok(None);
-    };
-    if !continuation.enabled {
-        return Ok(None);
-    }
-    let goal_reference = store.canonical_goal_reference(run_id)?;
-    let run = state.run;
-    let mut hasher = Sha256::new();
-    hasher.update(run.goal.as_bytes());
-    let goal_hash = format!("{:x}", hasher.finalize());
     let objective = run
         .goal
         .chars()
         .take(MAX_GOAL_CONTRACT_CHARS)
         .collect::<String>();
     let objective_truncated = run.goal.chars().count() > MAX_GOAL_CONTRACT_CHARS;
+    let goal_reference = store.canonical_goal_reference(run_id)?;
     let mut contract = format!(
-        "{RUNTIME_GOAL_MARKER}\n\
-         Run: id={}, objective_sha256={}\n\
-         Objective{}:\n{}\n\
-         Continuation contract:\n\
-         - This finite Turn ending is not evidence that the TaskRun Goal is complete.\n\
-         - Do not narrow or replace the objective with what fits in one Turn.\n\
-         - Before completion, audit the original objective, current plan, artifacts, and verification evidence.\n\
-         - TaskRuntime completion blockers are authoritative; final wording never overrides them.\n\
-         - On a recoverable blocker, record the concrete blocker and preserve resumable state.\n\
-         {round_review}\n",
+        "{RUNTIME_GOAL_MARKER}\nRun: id={}\nCurrent user goal{}:\n{}\n",
         run.run_id,
-        goal_hash,
         if objective_truncated {
             let artifact = goal_reference.as_ref().ok_or_else(|| {
                 super::store::StoreError::InvalidPlan("长Goal缺本机可读引用".to_string())
             })?;
             format!(
-                " (bounded here; recover the full current Goal with host read_artifact: {}; sha256={})",
+                " (bounded here; recover the full original user input with host read_artifact: {}; sha256={})",
                 artifact.artifact.path.display(),
                 artifact.goal_sha256
             )
@@ -931,7 +871,6 @@ fn build_runtime_goal_contract_checked(
             String::new()
         },
         objective,
-        round_review = GOAL_ROUND_REVIEW_RULES,
     );
     if let Some(reference) = goal_reference {
         contract.push_str(&format_goal_reference(&reference)?);
@@ -959,17 +898,11 @@ fn build_runtime_recovery_capsule_checked(
     let recent_constraints = state.recent_constraints;
     let raw_history = store.raw_input_history_reference(run_id, None)?;
     let goal_reference = store.canonical_goal_reference(run_id)?;
-    let plan = store.get_plan(run_id).unwrap_or_default();
-    let todos = store.list_todos(run_id).unwrap_or_default();
-    let cells = store.list_background_cells(run_id).unwrap_or_default();
-
-    let has_plan_tasks = plan
-        .as_ref()
-        .map(|plan| !plan.tasks.is_empty())
-        .unwrap_or(false);
-    let has_runtime_todos = todos.iter().any(|todo| !todo.task_id.trim().is_empty());
-    if !has_plan_tasks
-        && !has_runtime_todos
+    let todos = store.work_arrangement_page(run_id, None, 12)?;
+    let calls = store.agent_invocation_page(run_id, None, 12)?;
+    let cells = store.list_background_cells(run_id)?;
+    if todos.items.is_empty()
+        && calls.items.is_empty()
         && recent_constraints.is_empty()
         && raw_history.source_records == 0
         && goal_reference.is_none()
@@ -985,7 +918,8 @@ fn build_runtime_recovery_capsule_checked(
     out.push_str(
         "Purpose: recover active TaskRuntime state after context compression. \
          Continue unfinished work from this capsule; do not treat it as a new user request. \
-         The file-backed TaskRuntimeStore remains authoritative.\n",
+         SQLite current state remains authoritative; the main Agent chooses the next work. Todo status, invocation outcome, Run result, Goal judgment and delivery are separate facts. \
+         Progress never proves Agent, Goal or delivery success.\n",
     );
     out.push_str(&format!(
         "Run: id={}, status={}, route={}, domain={}\nGoal: {}\n",
@@ -995,14 +929,6 @@ fn build_runtime_recovery_capsule_checked(
         run.domain_profile.as_str(),
         truncate_chars(&run.goal, MAX_GOAL_CHARS),
     ));
-    if run.goal.chars().count() > MAX_GOAL_CHARS
-        && let Some(artifact) = store.objective_artifact_path(run_id)
-    {
-        out.push_str(&format!(
-            "Full objective artifact: {}\n",
-            artifact.display()
-        ));
-    }
     if let Some(continuation) = continuation {
         // 每步精确的 tokens_used/剩余时间不再写进这个已被模型看过的快照：它们
         // 会随每一步变化，从而让整段 prompt 的早部前缀失效。有界预算的近似剩余量
@@ -1028,18 +954,6 @@ fn build_runtime_recovery_capsule_checked(
                 .map(|pause| pause.reason.as_str())
                 .unwrap_or("none"),
         ));
-    }
-
-    if let Some(plan) = &plan {
-        out.push_str(&format!(
-            "Plan: id={}, revision={}, execution_mode={}, tasks={}\n",
-            plan.plan_id,
-            plan.revision,
-            plan.execution_mode.as_str(),
-            plan.tasks.len()
-        ));
-        push_short_list(&mut out, "Assumptions", &plan.assumptions, 3, 120);
-        push_short_list(&mut out, "Risks", &plan.risks, 3, 120);
     }
 
     // ADR 0037: incremental user constraints recorded via run steers are as
@@ -1075,51 +989,8 @@ fn build_runtime_recovery_capsule_checked(
         out.push_str(&format_goal_reference(&reference)?);
     }
 
-    push_task_group(
-        &mut out,
-        "Running tasks",
-        &todos,
-        plan.as_ref().map(|p| p.tasks.as_slice()).unwrap_or(&[]),
-        store,
-        run_id,
-        &[TodoStatus::Running],
-        4,
-    );
-    push_task_group(
-        &mut out,
-        "Blocked/failed tasks",
-        &todos,
-        plan.as_ref().map(|p| p.tasks.as_slice()).unwrap_or(&[]),
-        store,
-        run_id,
-        &[
-            TodoStatus::Blocked,
-            TodoStatus::Failed,
-            TodoStatus::Cancelled,
-            TodoStatus::TimedOut,
-        ],
-        4,
-    );
-    push_task_group(
-        &mut out,
-        "Pending next tasks",
-        &todos,
-        plan.as_ref().map(|p| p.tasks.as_slice()).unwrap_or(&[]),
-        store,
-        run_id,
-        &[TodoStatus::Pending],
-        6,
-    );
-    push_task_group(
-        &mut out,
-        "Recently completed tasks",
-        &todos,
-        plan.as_ref().map(|p| p.tasks.as_slice()).unwrap_or(&[]),
-        store,
-        run_id,
-        &[TodoStatus::Completed],
-        5,
-    );
+    push_work_arrangement(&mut out, &todos);
+    push_agent_invocations(&mut out, &calls);
     push_background_cells(&mut out, &cells);
 
     Ok(Some(out))
@@ -1178,139 +1049,53 @@ fn push_background_cells(out: &mut String, cells: &[BackgroundCellState]) {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Compact rendering keeps the shared truncation/state inputs explicit.
-fn push_task_group(
-    out: &mut String,
-    label: &str,
-    todos: &[TodoItem],
-    tasks: &[PlanTask],
-    store: &TaskRuntimeStore,
-    run_id: &str,
-    statuses: &[TodoStatus],
-    limit: usize,
-) {
-    let mut selected: Vec<&TodoItem> = todos
-        .iter()
-        .filter(|todo| statuses.contains(&todo.status))
-        .collect();
-    selected.sort_by_key(|todo| task_sort_key(tasks, &todo.task_id));
-
-    if selected.is_empty() {
+fn push_work_arrangement(out: &mut String, page: &WorkTodoPage) {
+    if page.items.is_empty() && page.next_after_id.is_none() {
         return;
     }
-
-    out.push_str(label);
-    out.push_str(":\n");
-    for todo in selected.into_iter().take(limit) {
-        let task = tasks.iter().find(|task| task.id == todo.task_id);
-        let agent = todo.owner_agent.as_deref().unwrap_or_else(|| {
-            task.map(|task| task.agent_role.as_str())
-                .unwrap_or("unknown")
-        });
-        let title = task
-            .map(|task| task.title.as_str())
-            .unwrap_or(todo.title.as_str());
+    out.push_str("Work arrangement (model progress only):\n");
+    for todo in &page.items {
+        let status = match todo.item.status {
+            WorkTodoStatus::Pending => "pending",
+            WorkTodoStatus::InProgress => "in_progress",
+            WorkTodoStatus::Completed => "completed",
+        };
         out.push_str(&format!(
-            "- [{}] {} ({}, agent={})",
-            todo.status.as_str(),
-            truncate_chars(title, MAX_TASK_TITLE_CHARS),
-            todo.task_id,
-            agent,
+            "- [{}] {} (todo={}, revision={})\n",
+            status,
+            truncate_chars(&todo.item.content, MAX_SUMMARY_CHARS),
+            todo.item.todo_id,
+            todo.revision
         ));
-        if let Some(task) = task {
-            out.push_str(&format!(
-                "; kind={}; deps={}",
-                task.kind.as_str(),
-                if task.depends_on.is_empty() {
-                    "none".to_string()
-                } else {
-                    task.depends_on.join(",")
-                }
-            ));
-            if !task.description.trim().is_empty() {
-                out.push_str(&format!(
-                    "; brief={}",
-                    truncate_chars(&task.description, MAX_TASK_DESC_CHARS)
-                ));
-            }
-        }
-        if let Ok(Some(summary)) = store.get_summary(run_id, &todo.task_id) {
-            let compact = format_summary(&summary);
-            if !compact.is_empty() {
-                out.push_str(&format!("; summary={compact}"));
-            }
-        } else if let Some(summary) = &todo.summary {
-            out.push_str(&format!(
-                "; summary={}",
-                truncate_chars(summary, MAX_SUMMARY_CHARS)
-            ));
-        }
-        out.push('\n');
+    }
+    if let Some(after) = page.next_after_id.as_ref() {
+        out.push_str(&format!("Work arrangement is partial; more current items follow cursor {}. Unread items are not empty or completed.\n",truncate_chars(after,MAX_TASK_TITLE_CHARS)));
     }
 }
 
-fn task_sort_key(tasks: &[PlanTask], task_id: &str) -> i64 {
-    tasks
-        .iter()
-        .find(|task| task.id == task_id)
-        .map(|task| task.sort_order)
-        .unwrap_or(i64::MAX)
-}
-
-fn format_summary(summary: &TaskExecutionSummary) -> String {
-    let mut parts = Vec::new();
-    if !summary.outcome.summary.trim().is_empty() {
-        push_summary_field(
-            &mut parts,
-            "done",
-            std::slice::from_ref(&summary.outcome.summary),
-        );
-    }
-    push_summary_field(
-        &mut parts,
-        "changed",
-        &summary.outcome.touched_files.written,
-    );
-    push_summary_field(&mut parts, "decisions", &summary.decisions);
-    push_summary_field(&mut parts, "remaining", &summary.outcome.remaining_work);
-    push_summary_field(&mut parts, "next", &summary.next_implications);
-    truncate_chars(&parts.join(" | "), MAX_SUMMARY_CHARS)
-}
-
-fn push_summary_field(parts: &mut Vec<String>, label: &str, items: &[String]) {
-    if items.is_empty() {
+fn push_agent_invocations(out: &mut String, page: &AgentInvocationPage) {
+    if page.items.is_empty() && page.next_after_id.is_none() {
         return;
     }
-    let joined = items
-        .iter()
-        .take(MAX_ITEMS_PER_FIELD)
-        .map(|item| truncate_chars(item, 80))
-        .collect::<Vec<_>>()
-        .join("; ");
-    parts.push(format!("{label}: {joined}"));
-}
-
-fn push_short_list(
-    out: &mut String,
-    label: &str,
-    items: &[String],
-    limit: usize,
-    max_chars: usize,
-) {
-    if items.is_empty() {
-        return;
+    out.push_str("Agent invocation facts (not Todo or Goal completion):\n");
+    for call in &page.items {
+        let value = &call.invocation;
+        out.push_str(&format!("- session={}, execution={}, role={}, status={:?}, outcome={:?}, source_run={}, turn={}\n",
+            truncate_chars(&value.session_id,MAX_TASK_TITLE_CHARS),truncate_chars(&value.execution_id,MAX_TASK_TITLE_CHARS),
+            truncate_chars(&value.agent_role,MAX_TASK_TITLE_CHARS),value.status,value.outcome,
+            truncate_chars(&value.parent_run_id,MAX_TASK_TITLE_CHARS),truncate_chars(&value.turn_id,MAX_TASK_TITLE_CHARS)));
+        if let Some(result) = value.result.as_ref() {
+            out.push_str(&format!("  Original result: content={}, sha256={}, bytes={}, source_execution={}; body not loaded by this capsule.\n",
+                result.content_id,result.sha256,result.byte_length,truncate_chars(&result.source_execution_id,MAX_TASK_TITLE_CHARS)));
+        }
     }
-    out.push_str(label);
-    out.push_str(": ");
-    out.push_str(
-        &items
-            .iter()
-            .take(limit)
-            .map(|item| truncate_chars(item, max_chars))
-            .collect::<Vec<_>>()
-            .join("; "),
-    );
-    out.push('\n');
+    if let Some(after) = page.next_after_id.as_ref() {
+        out.push_str(&format!(
+            "Invocation page is partial; next cursor {}.\n",
+            truncate_chars(after, MAX_TASK_TITLE_CHARS)
+        ));
+    }
+    out.push_str("This is the current record owner's bounded page. Related sessions may retain a different original owner Run; do not infer no other work from an empty page or replay completed effects.\n");
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -1332,29 +1117,38 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tasks::task_runtime::types::{
-        AttendedMode, DomainProfile, ExecutionMode, PlanTaskKind, SubagentOutcome, SubagentStatus,
-        SubagentTouchedFiles, TaskPlan, TaskRunStatus,
-    };
-    use chrono::Utc;
+    use crate::tasks::task_runtime::types::{AttendedMode, DomainProfile, TaskRunStatus};
     use echo_agent::compression::{ContextManager, PreModelContextProjector, ProjectionContext};
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn subagent_task_context_protection_replaces_previous_brief() -> Result<(), String> {
-        let agent = ReactAgent::new(echo_agent::agent::AgentConfig::minimal(
+    async fn subagent_context_projection_preserves_assignment_history_and_latest_brief()
+    -> Result<(), String> {
+        let mut agent = ReactAgent::new(echo_agent::agent::AgentConfig::minimal(
             "test-model",
             "subagent",
         ));
-        install_task_context_protection(&agent).await;
+        // Actual assignments are user history. The existing domain projection
+        // protects its current version; ordinary recent-user protection keeps
+        // the latest assignment without deleting previous session work.
+        install_domain_context_projection(&mut agent);
         let context_handle = agent.context();
         let mut context = context_handle.lock().await;
-        context.push(Message::user(format!(
-            "{TASK_CONTEXT_MARKER} previous assignment"
-        )));
-        context.push(Message::user(format!(
-            "{TASK_CONTEXT_MARKER} current assignment"
-        )));
+        let baseline = context.messages().to_vec();
+        assert!(!baseline.is_empty());
+        assert!(
+            baseline
+                .iter()
+                .all(|message| message.role == echo_agent::llm::types::Role::System)
+        );
+        let original_history = vec![
+            Message::user(format!("{TASK_CONTEXT_MARKER} previous assignment")),
+            Message::assistant("previous original answer".to_string()),
+            Message::user(format!("{TASK_CONTEXT_MARKER} current assignment")),
+        ];
+        for message in &original_history {
+            context.push(message.clone());
+        }
 
         let briefs: Vec<_> = context
             .messages()
@@ -1366,13 +1160,42 @@ mod tests {
                     .is_some_and(|text| text.contains(TASK_CONTEXT_MARKER))
             })
             .collect();
-        if briefs.len() != 1 {
+        if briefs.len() != 2 {
             return Err(format!(
-                "expected one current task brief, got {}",
+                "expected both original assignments, got {}",
                 briefs.len()
             ));
         }
-        if !briefs.first().is_some_and(|message| {
+        assert_eq!(
+            context.messages().len(),
+            baseline.len() + original_history.len()
+        );
+        assert_eq!(
+            serde_json::to_vec(&context.messages()[..baseline.len()])
+                .map_err(|error| error.to_string())?,
+            serde_json::to_vec(&baseline).map_err(|error| error.to_string())?,
+            "the constructor's original system context must remain byte-for-byte unchanged"
+        );
+        assert_eq!(
+            serde_json::to_vec(&context.messages()[baseline.len()..])
+                .map_err(|error| error.to_string())?,
+            serde_json::to_vec(&original_history).map_err(|error| error.to_string())?,
+            "both original assignments and their intervening answer must remain ordered"
+        );
+        assert_eq!(
+            context.messages()[baseline.len() + 1]
+                .content
+                .as_text()
+                .as_deref(),
+            Some("previous original answer")
+        );
+        assert!(
+            briefs[0]
+                .content
+                .as_text_ref()
+                .is_some_and(|text| text.ends_with("previous assignment"))
+        );
+        if !briefs.last().is_some_and(|message| {
             message
                 .content
                 .as_text_ref()
@@ -1383,124 +1206,120 @@ mod tests {
         Ok(())
     }
 
-    fn seed_store() -> Result<TaskRuntimeStore, String> {
-        let store =
-            TaskRuntimeStore::new_in_memory().map_err(|err| format!("seed store failed: {err}"))?;
-        let _run = store
+    fn seed_store() -> Result<Arc<TaskRuntimeStore>, String> {
+        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
+        store
             .create_run(
                 "r1",
-                "default",
+                &store.active_workspace_id(),
                 "c1",
                 "m1",
-                DomainProfile::AiCoding,
-                "修复一个很长的中文任务，要求压缩之后不能丢失未完成计划",
-                "complex_runtime",
+                DomainProfile::General,
+                "修复一个很长的中文任务，压缩后保留原要求与真实结果",
+                "agent_run",
                 AttendedMode::Attended,
             )
-            .map_err(|err| format!("seed create_run failed: {err}"))?;
-        let _run = store
+            .map_err(|error| error.to_string())?;
+        store
             .transition_run("r1", TaskRunStatus::Running)
-            .map_err(|err| format!("seed transition failed: {err}"))?;
-        let plan = TaskPlan {
-            domain_binding: None,
-
-            plan_id: "p1".to_string(),
-            run_id: "r1".to_string(),
-            revision: 1,
-            domain_profile: DomainProfile::AiCoding,
-            goal_revision: 1,
-            goal_sha256: crate::tasks::task_runtime::task_goal_sha256("修复上下文压缩继承"),
-            assumptions: vec!["运行态来自文件 store".to_string()],
-            risks: vec!["自动压缩发生在 task_execute 之前".to_string()],
-            execution_mode: ExecutionMode::Parallel,
-            tasks: vec![
-                PlanTask {
-                    id: "t1".to_string(),
-                    title: "调查压缩路径".to_string(),
-                    description: "读取 ContextManager 和 TaskRuntimeStore".to_string(),
-                    kind: PlanTaskKind::Investigation,
-                    agent_role: "explorer".to_string(),
-                    status: echo_agent::tasks::TaskStatus::Pending,
-                    sort_order: 0,
-                    ..PlanTask::default()
+            .map_err(|error| error.to_string())?;
+        let generation = store
+            .sqlite_database()
+            .ok_or("original SQL owner missing")?
+            .product_data_generation()
+            .to_owned();
+        let work = super::super::work_arrangement::WorkArrangementStore::bind(
+            store.clone(),
+            "r1",
+            &generation,
+        )
+        .map_err(|error| error.to_string())?;
+        for (id, content, status) in [
+            (
+                "work-a",
+                "恢复信息放应用层",
+                super::super::work_arrangement::WorkTodoStatus::Completed,
+            ),
+            (
+                "work-b",
+                "实现恢复胶囊",
+                super::super::work_arrangement::WorkTodoStatus::InProgress,
+            ),
+        ] {
+            work.update(
+                super::super::work_arrangement::WorkTodoInput {
+                    todo_id: id.into(),
+                    content: content.into(),
+                    status,
                 },
-                PlanTask {
-                    id: "t2".to_string(),
-                    title: "实现恢复胶囊".to_string(),
-                    description: "把未完成任务写入受保护 runtime context".to_string(),
-                    kind: PlanTaskKind::Implementation,
-                    agent_role: "implementer".to_string(),
-                    depends_on: vec!["t1".to_string()],
-                    status: echo_agent::tasks::TaskStatus::Pending,
-                    sort_order: 1,
-                    ..PlanTask::default()
-                },
-            ],
-        };
-        store
-            .attach_plan_for_test(&plan)
-            .map_err(|err| format!("seed plan commit failed: {err}"))?;
-        store
-            .set_task_status(
-                "r1",
-                "t1",
-                echo_agent::tasks::TaskStatus::Completed,
-                Some("explorer"),
-                None,
+                0,
             )
-            .map_err(|err| format!("seed t1 status failed: {err}"))?;
-        store
-            .set_task_status(
-                "r1",
-                "t2",
-                echo_agent::tasks::TaskStatus::Running,
-                Some("implementer"),
-                None,
-            )
-            .map_err(|err| format!("seed t2 status failed: {err}"))?;
-        store
-            .put_summary(&TaskExecutionSummary {
-                run_id: "r1".to_string(),
-                task_id: "t1".to_string(),
-                subagent_name: "explorer".to_string(),
-                outcome: SubagentOutcome {
-                    contract_version: 1,
-                    status: SubagentStatus::Completed,
-                    summary: "确认 force_compress 不携带 TaskRuntime 状态".to_string(),
-                    artifacts: Vec::new(),
-                    evidence: Vec::new(),
-                    verification: Vec::new(),
-                    remaining_work: Vec::new(),
-                    touched_files: SubagentTouchedFiles {
-                        read: vec!["echo-state/src/compression/mod.rs".to_string()],
-                        written: Vec::new(),
-                    },
-                },
-                decisions: vec!["恢复信息放应用层".to_string()],
-                next_implications: vec!["t2 需要保护 runtime capsule".to_string()],
-                suggested_tasks: Vec::new(),
-                created_at: Utc::now(),
-            })
-            .map_err(|err| format!("seed summary failed: {err}"))?;
+            .map_err(|error| error.to_string())?;
+        }
         Ok(store)
     }
 
     #[test]
-    fn capsule_includes_unfinished_tasks_and_completed_summary() -> Result<(), String> {
+    fn capsule_includes_ordinary_work_without_implying_goal_completion() -> Result<(), String> {
         let store = seed_store()?;
         let capsule = build_runtime_recovery_capsule(&store, "r1")
             .ok_or_else(|| "capsule should be built".to_string())?;
         for expected in [
             RUNTIME_RECOVERY_MARKER,
-            "Running tasks",
+            "Work arrangement (model progress only)",
             "实现恢复胶囊",
-            "Recently completed tasks",
+            "completed",
             "恢复信息放应用层",
         ] {
             if !capsule.contains(expected) {
                 return Err(format!("capsule missing expected text: {expected}"));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn capsule_marks_unread_work_and_rejects_corrupt_current_rows() -> Result<(), String> {
+        let store = seed_store()?;
+        let database = store.sqlite_database().ok_or("original database missing")?;
+        let generation = database.product_data_generation().to_owned();
+        let work = super::super::work_arrangement::WorkArrangementStore::bind(
+            store.clone(),
+            "r1",
+            &generation,
+        )
+        .map_err(|error| error.to_string())?;
+        for index in 0..14 {
+            work.update(
+                super::super::work_arrangement::WorkTodoInput {
+                    todo_id: format!("extra-{index:02}"),
+                    content: "尚未读取的普通工作项".into(),
+                    status: super::super::work_arrangement::WorkTodoStatus::Pending,
+                },
+                0,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let capsule = build_runtime_recovery_capsule_checked(&store, "r1")
+            .map_err(|error| error.to_string())?
+            .ok_or("capsule missing")?;
+        assert!(capsule.contains("partial; more current items"));
+        assert!(capsule.contains("Progress never proves Agent, Goal or delivery success"));
+        database.transaction_blocking(None, |connection| {
+            let foreign_payload: String = connection.query_row(
+                "SELECT payload_content_id FROM echo_agent_work_todo WHERE conversation_id=?1 AND todo_id='extra-01'",
+                ["c1"],
+                |row| row.get(0),
+            ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            connection.execute(
+                "UPDATE echo_agent_work_todo SET payload_content_id=?1 WHERE conversation_id=?2 AND todo_id='extra-00'",
+                echo_agent::sqlite::rusqlite::params![foreign_payload, "c1"],
+            ).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))
+        }).map_err(|error|error.to_string())?;
+        assert!(
+            build_runtime_recovery_capsule_checked(&store, "r1").is_err(),
+            "current row failure cannot become an empty or complete capsule"
+        );
         Ok(())
     }
 
@@ -1695,7 +1514,7 @@ mod tests {
         let _run = store
             .create_run(
                 "r2",
-                "default",
+                &store.active_workspace_id(),
                 "c1",
                 "m2",
                 DomainProfile::General,
@@ -1707,10 +1526,13 @@ mod tests {
         if build_runtime_recovery_capsule(&store, "r2").is_some() {
             return Err("ordinary chat run should not get a capsule".to_string());
         }
-        // 普通聊天没有持续 Goal/continuation，不获得轮次收尾模板。
-        if build_runtime_goal_contract(&store, "r2").is_some() {
-            return Err("ordinary chat run should not get a goal contract".to_string());
-        }
+        // 普通聊天保留原用户目标输入，不注入 Goal/Review 收尾协议。
+        let input = build_runtime_goal_contract(&store, "r2")
+            .ok_or_else(|| "ordinary chat lost the original user goal".to_string())?;
+        assert!(input.contains("普通聊天"));
+        assert!(!input.contains("goal_check"));
+        assert!(!input.contains("goal_complete"));
+        assert!(!input.contains("GOAL_ROUND_REVIEW"));
         Ok(())
     }
 
@@ -1721,7 +1543,7 @@ mod tests {
         let _run = store
             .create_run(
                 "r3",
-                "default",
+                &store.active_workspace_id(),
                 "c1",
                 "m3",
                 DomainProfile::General,
@@ -1763,7 +1585,7 @@ mod tests {
         let _run = store
             .create_run(
                 "r4",
-                "default",
+                &store.active_workspace_id(),
                 "c1",
                 "m4",
                 DomainProfile::General,
@@ -1801,8 +1623,8 @@ mod tests {
         let capsule = build_runtime_recovery_capsule(&store, "r4")
             .ok_or_else(|| "capsule should be built".to_string())?;
         assert!(
-            capsule.contains("Full objective artifact:"),
-            "capsule should point at the spilled objective artifact"
+            capsule.contains(&canonical.artifact.path.display().to_string()),
+            "capsule should retain the host reference for the full current Goal input"
         );
         echo_agent::utils::fs::atomic_write(&artifact, b"stale objective")
             .map_err(|error| error.to_string())?;
@@ -1837,8 +1659,17 @@ mod tests {
         run_id: &str,
         task_title: &str,
     ) -> Result<Arc<TaskRuntimeStore>, String> {
+        // This fixture deliberately keeps the logical workspace and generation
+        // identical across independent physical databases. Its foreign-store
+        // negative control must exercise owner identity, not a different scope.
+        let database = echo_agent::sqlite::SqliteDatabase::open_in_memory_core(
+            echo_agent::sqlite::DatabaseKind::Workspace,
+            "projection-fixture-generation",
+            Some("default"),
+        )
+        .map_err(|err| format!("seed projection database failed: {err}"))?;
         let store = Arc::new(
-            TaskRuntimeStore::new_in_memory()
+            TaskRuntimeStore::open_for_workspace_sqlite(database, "default")
                 .map_err(|err| format!("seed projection store failed: {err}"))?,
         );
         store
@@ -1853,28 +1684,6 @@ mod tests {
                 AttendedMode::Attended,
             )
             .map_err(|err| format!("seed projection run failed: {err}"))?;
-        store
-            .attach_plan_for_test(&TaskPlan {
-                domain_binding: None,
-
-                plan_id: format!("plan-{run_id}"),
-                run_id: run_id.to_string(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: crate::tasks::task_runtime::task_goal_sha256(task_title),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: format!("task-{run_id}"),
-                    title: task_title.to_string(),
-                    kind: PlanTaskKind::Investigation,
-                    agent_role: "explorer".to_string(),
-                    ..PlanTask::default()
-                }],
-            })
-            .map_err(|err| format!("seed projection plan failed: {err}"))?;
         store
             .configure_run_continuation(run_id, true, false, None, None)
             .map_err(|err| format!("seed continuation failed: {err}"))?;
@@ -1902,6 +1711,13 @@ mod tests {
         let retained = registry.retain_for_invocation("retained-run", store.clone())?;
         assert!(Arc::ptr_eq(&original._inner, &retained._inner));
         let other = seed_projection_store("retained-run", "other owner")?;
+        assert_eq!(store.active_workspace_id(), other.active_workspace_id());
+        assert!(
+            !store
+                .sqlite_database()
+                .ok_or("original SQL owner missing")?
+                .same_owner(&other.sqlite_database().ok_or("foreign SQL owner missing")?)
+        );
         assert!(
             registry
                 .retain_for_invocation("retained-run", other)
@@ -2102,6 +1918,30 @@ mod tests {
         }
     }
 
+    /// Derive the captured local artifact namespace exactly as the SQL store's
+    /// original Goal/steer materialization does; cwd and remote file providers
+    /// do not select the product-data reader or fault-injection target.
+    fn fixture_artifact_root(store: &TaskRuntimeStore) -> Result<std::path::PathBuf, String> {
+        let shadow_root = store.active_shadow_root();
+        let root = shadow_root
+            .parent()
+            .ok_or("captured SQL state directory missing")?
+            .join("artifacts");
+        let database = store
+            .sqlite_database()
+            .ok_or("captured SQL owner missing")?;
+        assert_eq!(
+            root,
+            database
+                .path()
+                .parent()
+                .ok_or("original SQL database parent missing")?
+                .join("artifacts"),
+            "the reader and original SQL materializer must share one captured artifact root"
+        );
+        Ok(root)
+    }
+
     fn seed_bounded_steer_run(
         root: &std::path::Path,
         run_id: &str,
@@ -2138,7 +1978,7 @@ mod tests {
         let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
         let original = format!("{}末尾必须保留：禁止推送🚀", "大段背景说明 ".repeat(12_000));
         assert!(HeuristicTokenizer.count_tokens(&original) > 8_000);
-        let root = temporary.path().join(".eko/tasks");
+        let root = temporary.path().join(".echo/tasks");
         let store = seed_bounded_steer_run(&root, "oversized-context", &original)?;
         drop(store);
         let reopened = Arc::new(
@@ -2373,7 +2213,7 @@ mod tests {
                 "早期仍有效的完整背景 ".repeat(repetitions)
             );
             let store =
-                seed_bounded_steer_run(&temporary.path().join(".eko/tasks"), run_id, &original)?;
+                seed_bounded_steer_run(&temporary.path().join(".echo/tasks"), run_id, &original)?;
             let original_goal = store
                 .get_run(run_id)
                 .map_err(|error| error.to_string())?
@@ -2382,9 +2222,7 @@ mod tests {
                 crate::prepared_turn::UserTurnInput {
                     text: &original,
                     attachments: &[],
-                    spill_dir: &crate::prepared_turn::resolve_user_input_spill_dir(Some(
-                        temporary.path(),
-                    )),
+                    spill_dir: &fixture_artifact_root(&store)?.join("user-input"),
                     conversation_id: Some("bounded-conversation"),
                     turn_id: Some("oversized-steer"),
                 },
@@ -2406,7 +2244,7 @@ mod tests {
             drop(store);
             let store = Arc::new(
                 TaskRuntimeStore::new_in_memory_with_shadow_root(
-                    temporary.path().join(".eko/tasks"),
+                    temporary.path().join(".echo/tasks"),
                 )
                 .map_err(|error| error.to_string())?,
             );
@@ -2423,7 +2261,8 @@ mod tests {
             );
             let registry = Arc::new(TaskRuntimeProjectionRegistry::new());
             let _registration = registry.register(run_id, store.clone());
-            let config = crate::infra::tool_output_artifact_config(Some(temporary.path()));
+            let config =
+                crate::infra::tool_output_artifact_config_at(fixture_artifact_root(&store)?);
             let remote = Arc::new(UnreachableSshFiles(std::sync::atomic::AtomicUsize::new(0)));
             let make_agent = |llm: Arc<echo_agent::testing::MockLlmClient>| {
                 ReactAgentBuilder::new()
@@ -2740,7 +2579,7 @@ mod tests {
             "{}独立尾部约束：禁止发布🚀",
             "实际模型边界背景 ".repeat(12_000)
         );
-        let root = temporary.path().join(".eko/tasks");
+        let root = temporary.path().join(".echo/tasks");
         let store = seed_bounded_steer_run(&root, "actual-model-context", &original)?;
         let original_state = store
             .get_run_state("actual-model-context")
@@ -2769,14 +2608,12 @@ mod tests {
         assert_eq!(before_reopen.path, artifact.path);
         assert_eq!(before_reopen.sha256, artifact.sha256);
         let sha256 = artifact.sha256.clone().ok_or("原文摘要缺失")?;
-        let config = crate::infra::tool_output_artifact_config(Some(temporary.path()));
+        let config = crate::infra::tool_output_artifact_config_at(fixture_artifact_root(&store)?);
         let input =
             crate::prepared_turn::PreparedUserTurn::build(crate::prepared_turn::UserTurnInput {
                 text: &original,
                 attachments: &[],
-                spill_dir: &crate::prepared_turn::resolve_user_input_spill_dir(Some(
-                    temporary.path(),
-                )),
+                spill_dir: &fixture_artifact_root(&store)?.join("user-input"),
                 conversation_id: Some("bounded-conversation"),
                 turn_id: Some("original-message"),
             })
@@ -2921,7 +2758,7 @@ mod tests {
         use futures::StreamExt;
         for continuation in [false, true] {
             let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-            let root = directory.path().join(".eko/tasks");
+            let root = directory.path().join(".echo/tasks");
             let run_id = "updated-long-goal-model";
             let store = TaskRuntimeStore::new_in_memory_with_shadow_root(&root)
                 .map_err(|error| error.to_string())?;
@@ -2948,12 +2785,13 @@ mod tests {
                 .map_err(|error| error.to_string())?;
             let revised = format!(
                 "{}CURRENT_USER_GOAL_TAIL_9134🧭",
-                "current user goal detail ".repeat(if continuation { 600 } else { 25 })
+                "current user goal detail ".repeat(if continuation { 600 } else { 400 })
             );
             assert!(revised.chars().count() > MAX_GOAL_CHARS);
-            assert_eq!(
+            // 两种运行方式都实际超出当前 Goal 投影；完整内联无需 reader 由邻例保持。
+            assert!(
                 revised.chars().count() > MAX_GOAL_CONTRACT_CHARS,
-                continuation
+                "原 Goal 尾部必须被当前投影省略，才能验证 host reader 的必要性"
             );
             let user_goal = store
                 .update_run_goal(
@@ -2978,7 +2816,8 @@ mod tests {
             );
             let registry = Arc::new(TaskRuntimeProjectionRegistry::new());
             let _registration = registry.register(run_id, store.clone());
-            let config = crate::infra::tool_output_artifact_config(Some(directory.path()));
+            let config =
+                crate::infra::tool_output_artifact_config_at(fixture_artifact_root(&store)?);
             let remote = Arc::new(UnreachableSshFiles(std::sync::atomic::AtomicUsize::new(0)));
             let make_agent = |llm: Arc<echo_agent::testing::MockLlmClient>| {
                 ReactAgentBuilder::new()
@@ -3078,35 +2917,23 @@ mod tests {
             let calls = first.all_calls();
             assert_eq!(calls.len(), 1);
             let messages = calls.first().ok_or("实际Goal模型请求缺失")?;
-            let round_review_contracts = messages
+            let current_goal_contexts = messages
                 .iter()
                 .filter(|message| {
                     message.content.as_text_ref().is_some_and(|text| {
-                        text.contains(RUNTIME_GOAL_MARKER)
-                            && text.contains("which Goal obligation this turn advanced")
-                            && text.contains("read-only for you")
+                        text.contains(RUNTIME_GOAL_MARKER) && text.contains("Current user goal")
                     })
                 })
                 .count();
-            if continuation {
-                assert_eq!(
-                    round_review_contracts, 1,
-                    "启用continuation的首轮真实请求必须带共享Goal和轮次收尾要求"
-                );
-            } else {
-                assert_eq!(
-                    round_review_contracts, 0,
-                    "未启用continuation的普通聊天不得套用固定轮次总结模板"
-                );
-                assert!(
-                    !messages
-                        .iter()
-                        .any(|message| message.content.as_text_ref().is_some_and(
-                            |text| text.contains("which Goal obligation this turn advanced")
-                        )),
-                    "普通聊天请求里不能残留轮次收尾模板"
-                );
-            }
+            assert_eq!(current_goal_contexts, 1, "实际请求必须包含当前用户Goal");
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| message.content.as_text_ref().is_some_and(
+                        |text| text.contains("which Goal obligation this turn advanced")
+                    )),
+                "普通模型请求不得注入已退役的round-review协议"
+            );
             assert!(
                 !messages.iter().any(|message| message
                     .content
@@ -3132,7 +2959,7 @@ mod tests {
             assert_eq!(reference.goal_sha256, user_goal.goal_sha256);
             // macOS 上 tempdir 可能是 /var 而物化路径已解析为 /private/var，
             // 比较 canonical 根而不是原始前缀，避免把真实落点误判成越界。
-            let artifacts_root = std::fs::canonicalize(directory.path().join(".eko/artifacts"))
+            let artifacts_root = std::fs::canonicalize(fixture_artifact_root(&store)?)
                 .map_err(|error| error.to_string())?;
             assert!(
                 reference.artifact.path.starts_with(&artifacts_root),
@@ -3278,7 +3105,7 @@ mod tests {
                     assert!(initial.chars().count() < MAX_GOAL_CONTRACT_CHARS);
                 }
                 let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-                let root = directory.path().join(".eko/tasks");
+                let root = directory.path().join(".echo/tasks");
                 let store = Arc::new(
                     TaskRuntimeStore::new_in_memory_with_shadow_root(&root)
                         .map_err(|error| error.to_string())?,
@@ -3354,7 +3181,7 @@ mod tests {
                         crate::prepared_turn::UserTurnInput {
                             text: &initial,
                             attachments: &[],
-                            spill_dir: &directory.path().join(".eko/artifacts/user-input"),
+                            spill_dir: &fixture_artifact_root(&store)?.join("user-input"),
                             conversation_id: Some("short-goal-conversation"),
                             turn_id: Some("short-goal-turn"),
                         },
@@ -3378,9 +3205,9 @@ mod tests {
                     .model("mock-model")
                     .auto_project_rules(false)
                     .file_system(remote.clone())
-                    .tool_output_artifacts(crate::infra::tool_output_artifact_config(Some(
-                        directory.path(),
-                    )))
+                    .tool_output_artifacts(crate::infra::tool_output_artifact_config_at(
+                        fixture_artifact_root(&store)?,
+                    ))
                     .llm_client(model.clone())
                     .token_limit(8_000);
                 let agent = if reader_only {
@@ -3459,7 +3286,7 @@ mod tests {
         let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
         let original = format!("{}尾部义务仍在", "缓存缺失恢复 ".repeat(12_000));
         let store = seed_bounded_steer_run(
-            &temporary.path().join(".eko/tasks"),
+            &temporary.path().join(".echo/tasks"),
             "cache-recovery",
             &original,
         )?;
@@ -3476,7 +3303,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         assert_eq!(first.path, second.path);
         assert_eq!(first.sha256, second.sha256);
-        let config = crate::infra::tool_output_artifact_config(Some(temporary.path()));
+        let config = crate::infra::tool_output_artifact_config_at(fixture_artifact_root(&store)?);
         let reference = echo_agent::tools::artifact::ToolOutputArtifactRef {
             path: first.path.clone(),
             artifact_bytes: first.bytes,
@@ -3554,11 +3381,11 @@ mod tests {
         let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
         let original = format!("{}尾部仍是必须遵守的限制", "物化失败背景 ".repeat(12_000));
         let store = Arc::new(seed_bounded_steer_run(
-            &temporary.path().join(".eko/tasks"),
+            &temporary.path().join(".echo/tasks"),
             "blocked-model",
             &original,
         )?);
-        std::fs::write(temporary.path().join(".eko/artifacts"), "阻断原文缓存目录")
+        std::fs::write(fixture_artifact_root(&store)?, "阻断原文缓存目录")
             .map_err(|error| error.to_string())?;
         let registry = Arc::new(TaskRuntimeProjectionRegistry::new());
         let _registration = registry.register("blocked-model", store.clone());
@@ -3684,32 +3511,9 @@ mod tests {
         root: &std::path::Path,
         run_id: &str,
         text: &str,
-        allowed: &[&str],
+        _allowed: &[&str],
     ) -> Result<Arc<TaskRuntimeStore>, String> {
         let store = Arc::new(seed_bounded_steer_run(root, run_id, text)?);
-        store
-            .attach_plan_for_test(&TaskPlan {
-                domain_binding: None,
-                plan_id: format!("plan-{run_id}"),
-                run_id: run_id.to_owned(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: super::super::task_goal_sha256("保留原要求并继续当前任务"),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: "primary-verification".to_owned(),
-                    title: "核对真实 primary verification 恢复".to_owned(),
-                    description: "遵守完整用户约束并报告验证结果".to_owned(),
-                    kind: PlanTaskKind::Verification,
-                    agent_role: "primary".to_owned(),
-                    allowed_tools: allowed.iter().map(|name| (*name).to_owned()).collect(),
-                    ..Default::default()
-                }],
-            })
-            .map_err(|error| error.to_string())?;
         store
             .transition_run(run_id, TaskRunStatus::Running)
             .map_err(|error| error.to_string())?;
@@ -3723,8 +3527,9 @@ mod tests {
         remote: Arc<UnreachableSshFiles>,
         observed: FinalToolObservations,
         probe_calls: Arc<std::sync::atomic::AtomicUsize>,
+        allowed: &[&str],
     ) -> Result<crate::agent_handle::AgentHandle, String> {
-        let agent = echo_agent::agent::ReactAgentBuilder::new()
+        let mut agent = echo_agent::agent::ReactAgentBuilder::new()
             .model("mock-model")
             .enable_tools()
             .file_system(remote)
@@ -3743,6 +3548,11 @@ mod tests {
                 .any(|name| name == "read_artifact")
         );
         assert!(agent.tool_names().iter().any(|name| name == "read_file"));
+        for name in agent.tool_names() {
+            if !allowed.contains(&name.as_str()) {
+                let _ = agent.remove_tool(&name);
+            }
+        }
         *agent.context().lock().await = ContextManager::builder(8_000)
             .compressor(
                 echo_agent::compression::compressor::SlidingWindowCompressor::new(20)
@@ -3764,27 +3574,38 @@ mod tests {
         run_id: &str,
         agent: crate::agent_handle::AgentHandle,
     ) -> Result<super::super::executor::RunOutcome, String> {
-        let cancel = echo_agent::agent::CancellationToken::new();
-        let owner = store
-            .register_run_cancellation(run_id, cancel.clone())
-            .map_err(|error| error.to_string())?;
-        let outcome = super::super::executor::execute_run(
-            store.clone(),
-            Some(agent),
-            None,
-            None,
-            None,
-            None,
-            run_id,
-            cancel,
-            super::super::memory_bridge::MemoryPolicy::None,
-            None,
-        )
-        .await
-        .map_err(|error| error.to_string());
-        drop(owner);
+        let result=super::super::executor::drive_agent_run(store.clone(),agent,run_id,"context-test",&uuid::Uuid::new_v4().to_string(),
+            "Continue the original Goal and read the complete original source under the captured tool scope.",
+            echo_agent::agent::CancellationToken::new(),None,None).await;
         store.wait_for_run_driver_idle(run_id).await;
-        outcome
+        let run = store
+            .get_run(run_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("original Run missing")?;
+        match run.status {
+            TaskRunStatus::Completed => {
+                result.map_err(|error| error.to_string())?;
+                Ok(super::super::executor::RunOutcome::Completed)
+            }
+            TaskRunStatus::Interrupted => Ok(super::super::executor::RunOutcome::Interrupted),
+            TaskRunStatus::Paused => Ok(super::super::executor::RunOutcome::Paused {
+                error: result
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "original source unavailable".into()),
+            }),
+            TaskRunStatus::Failed => Ok(super::super::executor::RunOutcome::Failed {
+                error: result
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "original execution failed".into()),
+            }),
+            TaskRunStatus::Cancelled => Ok(super::super::executor::RunOutcome::Cancelled),
+            _ => Err(result
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "original driver did not settle its Run".into())),
+        }
     }
 
     #[tokio::test]
@@ -3798,7 +3619,7 @@ mod tests {
         );
         let run_id = "primary-context-recovery";
         let store = seed_primary_context_run(
-            &temporary.path().join(".eko/tasks"),
+            &temporary.path().join(".echo/tasks"),
             run_id,
             &original,
             &["read_artifact", "after_missing_constraint_probe"],
@@ -3806,8 +3627,8 @@ mod tests {
         let _resources = store.test_resource_scope();
         let registry = Arc::new(TaskRuntimeProjectionRegistry::new());
         let _registration = registry.register(run_id, store.clone());
-        let config = crate::infra::tool_output_artifact_config(Some(temporary.path()));
-        let artifact_root = temporary.path().join(".eko/artifacts");
+        let config = crate::infra::tool_output_artifact_config_at(fixture_artifact_root(&store)?);
+        let artifact_root = fixture_artifact_root(&store)?;
         std::fs::write(&artifact_root, "阻止本机原文缓存物化")
             .map_err(|error| error.to_string())?;
         let first_model = Arc::new(
@@ -3825,6 +3646,7 @@ mod tests {
             remote.clone(),
             observed.clone(),
             probe_calls.clone(),
+            &["read_artifact", "after_missing_constraint_probe"],
         )
         .await?;
         let result = execute_primary_context_run(store.clone(), run_id, first_agent).await?;
@@ -3839,16 +3661,13 @@ mod tests {
             .map_err(|error| error.to_string())?
             .ok_or("暂停 Run 缺失")?;
         assert_eq!(paused.run.status, TaskRunStatus::Paused);
-        let paused_plan = store
-            .get_plan(run_id)
-            .map_err(|error| error.to_string())?
-            .ok_or("暂停计划缺失")?;
-        let task = paused_plan.tasks.first().ok_or("暂停任务缺失")?;
-        assert!(matches!(
-            task.status,
-            echo_agent::tasks::TaskStatus::Paused(_)
-        ));
-        assert_eq!(task.retry_count, 0);
+        assert!(
+            store
+                .direct_run_result(run_id)
+                .map_err(|error| error.to_string())?
+                .is_none_or(|result| result.status != super::super::types::RunTurnStatus::Ended),
+            "source preparation failure must not create a successful original result"
+        );
         let stale = super::super::types::TaskRunResumeIdentity::capture(&paused);
         store
             .record_run_steer(run_id, "after-pause", "继续保持原工具范围")
@@ -3920,6 +3739,7 @@ mod tests {
             remote.clone(),
             observed.clone(),
             probe_calls,
+            &["read_artifact", "after_missing_constraint_probe"],
         )
         .await?;
         let expected = super::super::types::TaskRunResumeIdentity::capture(&current);
@@ -3931,6 +3751,7 @@ mod tests {
             None,
             None,
             echo_agent::agent::CancellationToken::new(),
+            None,
             None,
         )
         .await
@@ -3949,11 +3770,14 @@ mod tests {
                 .status,
             TaskRunStatus::Completed
         );
-        let final_plan = store
-            .get_plan(run_id)
-            .map_err(|error| error.to_string())?
-            .ok_or("计划缺失")?;
-        assert_eq!(final_plan.tasks.first().ok_or("任务缺失")?.retry_count, 0);
+        assert_eq!(
+            store
+                .direct_run_result(run_id)
+                .map_err(|error| error.to_string())?
+                .ok_or("original direct result missing")?
+                .status,
+            super::super::types::RunTurnStatus::Ended
+        );
         assert!(
             resumed_model
                 .all_calls()
@@ -3987,7 +3811,7 @@ mod tests {
         );
         let run_id = "primary-hard-w";
         let store = seed_primary_context_run(
-            &temporary.path().join(".eko/tasks"),
+            &temporary.path().join(".echo/tasks"),
             run_id,
             &original,
             &["read_file"],
@@ -4021,11 +3845,12 @@ mod tests {
         let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let agent = primary_context_agent(
             registry,
-            crate::infra::tool_output_artifact_config(Some(temporary.path())),
+            crate::infra::tool_output_artifact_config_at(fixture_artifact_root(&store)?),
             llm.clone(),
             remote.clone(),
             observed.clone(),
             probes.clone(),
+            &["read_file"],
         )
         .await?;
         let outcome = execute_primary_context_run(store.clone(), run_id, agent).await?;
@@ -4047,17 +3872,12 @@ mod tests {
             .map_err(|error| error.to_string())?
             .ok_or("Run 缺失")?;
         assert_eq!(run.status, TaskRunStatus::Paused);
-        let plan = store
-            .get_plan(run_id)
-            .map_err(|error| error.to_string())?
-            .ok_or("计划缺失")?;
-        let task = plan.tasks.first().ok_or("任务缺失")?;
-        assert_eq!(task.allowed_tools, vec!["read_file".to_owned()]);
-        assert!(matches!(
-            task.status,
-            echo_agent::tasks::TaskStatus::Paused(_)
-        ));
-        assert_eq!(task.retry_count, 0);
+        assert!(
+            store
+                .direct_run_result(run_id)
+                .map_err(|error| error.to_string())?
+                .is_none_or(|result| result.status != super::super::types::RunTurnStatus::Ended)
+        );
         Ok(())
     }
 
@@ -4118,12 +3938,7 @@ mod tests {
             );
             assert!(texts.iter().any(|text| text.contains(&sha256)));
             assert!(!texts.iter().any(|text| text.contains(&constraint)));
-            assert!(
-                texts
-                    .iter()
-                    .any(|text| text.contains("which Goal obligation this turn advanced")),
-                "轮次收尾要求必须经受真实压缩仍可见"
-            );
+            assert!(texts.iter().any(|text| text.contains(RUNTIME_GOAL_MARKER)));
             assert_eq!(
                 texts
                     .iter()
@@ -4150,7 +3965,7 @@ mod tests {
         let store = TaskRuntimeStore::new_in_memory_with_shadow_root(directory.path())?;
         store.create_run(
             "full-steer",
-            "default",
+            &store.active_workspace_id(),
             "original-conversation",
             "original-message",
             DomainProfile::General,
@@ -4210,7 +4025,7 @@ mod tests {
         store
             .create_run(
                 "long-goal",
-                "default",
+                &store.active_workspace_id(),
                 "c1",
                 "root-message",
                 DomainProfile::General,
@@ -4227,7 +4042,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let _registration = registry.register("long-goal", store);
         let mut context = ContextManager::builder(64_000).build();
-        let mut expected_hash = None;
+        let expected_hash = crate::tasks::task_runtime::task_goal_sha256(&objective);
 
         for _ in 0..100 {
             let projections = projector
@@ -4245,26 +4060,14 @@ mod tests {
                 .and_then(|projection| projection.message.as_ref())
                 .and_then(|message| message.content.as_text())
                 .ok_or_else(|| "Goal contract missing before Plan creation".to_string())?;
-            let hash = contract
-                .split("objective_sha256=")
-                .nth(1)
-                .and_then(|suffix| suffix.split(',').next())
-                .ok_or_else(|| "objective hash missing".to_string())?
-                .to_string();
-            match expected_hash.as_ref() {
-                Some(expected) if expected != &hash => {
-                    return Err("objective hash changed across projection refreshes".to_string());
-                }
-                None => expected_hash = Some(hash),
-                _ => {}
+            if !contract.contains(&expected_hash) {
+                return Err("current full-goal reference lost its original SHA".to_string());
             }
             if !contract.contains("跨窗口目标") || !contract.contains("bounded here") {
                 return Err("UTF-8 Goal contract was not safely bounded".to_string());
             }
-            if !contract.contains("which Goal obligation this turn advanced")
-                || !contract.contains("does not modify the Goal")
-            {
-                return Err("round review requirement disappeared on refresh".to_string());
+            if contract.contains("which Goal obligation this turn advanced") {
+                return Err("retired round-review prompt remains in Goal context".to_string());
             }
             let capsule = projections
                 .get(1)
@@ -4309,14 +4112,16 @@ mod tests {
         use super::super::store::{RunTurnClaimOutcome, RunTurnCompletion};
         use super::super::types::{RunTurnOrigin, RunTurnStatus as TurnStatus, TurnVisibility};
 
-        let store = TaskRuntimeStore::new_in_memory()
-            .map_err(|error| format!("seed store failed: {error}"))?;
+        let store = Arc::new(
+            TaskRuntimeStore::new_in_memory()
+                .map_err(|error| format!("seed store failed: {error}"))?,
+        );
         let goal = "总Goal：A 导出数据；B 补齐回归验收；C 更新发布说明";
         let goal_sha256 = crate::tasks::task_runtime::task_goal_sha256(goal);
         store
             .create_run(
                 "two-turn-run",
-                "default",
+                &store.active_workspace_id(),
                 "two-turn-conversation",
                 "two-turn-root",
                 DomainProfile::General,
@@ -4324,27 +4129,6 @@ mod tests {
                 "agent_task_plan",
                 AttendedMode::Attended,
             )
-            .map_err(|error| error.to_string())?;
-        store
-            .attach_plan_for_test(&TaskPlan {
-                domain_binding: None,
-                plan_id: "two-turn-plan".to_string(),
-                run_id: "two-turn-run".to_string(),
-                revision: 1,
-                domain_profile: DomainProfile::General,
-                goal_revision: 1,
-                goal_sha256: goal_sha256.clone(),
-                assumptions: Vec::new(),
-                risks: Vec::new(),
-                execution_mode: ExecutionMode::Sequential,
-                tasks: vec![PlanTask {
-                    id: "obligation-a".to_string(),
-                    title: "推进 A".to_string(),
-                    kind: PlanTaskKind::Implementation,
-                    agent_role: "implementer".to_string(),
-                    ..PlanTask::default()
-                }],
-            })
             .map_err(|error| error.to_string())?;
         store
             .configure_run_continuation("two-turn-run", true, false, None, None)
@@ -4396,28 +4180,35 @@ mod tests {
         assert_eq!(
             goal_identity(&second),
             goal_identity(&first),
-            "两个自然结束的 RunTurn 不能改写 Goal 身份或计划版本"
+            "两个自然结束的 RunTurn 不能改写 Goal 身份或目标身份"
         );
-        assert!(
-            second.contains("which Goal obligation this turn advanced"),
-            "两个自然结束Turn后收尾要求仍须可见"
-        );
+        assert!(second.contains(goal));
 
         // 推进 A、下一轮改做 B：只允许计划/任务状态变化，Goal 不变。
-        store
-            .set_task_status(
-                "two-turn-run",
-                "obligation-a",
-                echo_agent::tasks::TaskStatus::Completed,
-                Some("implementer"),
-                None,
-            )
-            .map_err(|error| error.to_string())?;
+        let generation = store
+            .sqlite_database()
+            .ok_or("SQL owner missing")?
+            .product_data_generation()
+            .to_owned();
+        super::super::work_arrangement::WorkArrangementStore::bind(
+            store.clone(),
+            "two-turn-run",
+            &generation,
+        )
+        .map_err(|error| error.to_string())?
+        .update(
+            super::super::work_arrangement::WorkTodoInput {
+                todo_id: "obligation-a".into(),
+                content: "推进 A".into(),
+                status: super::super::work_arrangement::WorkTodoStatus::Completed,
+            },
+            0,
+        )
+        .map_err(|error| error.to_string())?;
         let third = build_runtime_goal_contract(&store, "two-turn-run")
             .ok_or_else(|| "任务推进后合同不能消失".to_string())?;
         assert!(third.contains(goal), "A/B/C 总目标不能因推进 A 而缩小");
-        assert!(third.contains(&goal_sha256));
-        assert!(third.contains("which Goal obligation this turn advanced"));
+        assert!(third.contains(goal));
 
         let run = store
             .get_run("two-turn-run")
@@ -4450,7 +4241,7 @@ mod tests {
         store
             .create_run(
                 "focus-run",
-                "default",
+                &store.active_workspace_id(),
                 "focus-conversation",
                 "focus-root",
                 DomainProfile::General,
@@ -4471,29 +4262,7 @@ mod tests {
             .ok_or_else(|| "启用续接的Run必须有共享Goal合同".to_string())?;
         assert_eq!(first.matches(RUNTIME_GOAL_MARKER).count(), 1);
         assert!(first.contains(goal));
-        assert!(first.contains(&goal_sha256));
-        for required in [
-            "read-only for you",
-            "Only an explicit user change creates a new Goal revision",
-            "which Goal obligation this turn advanced",
-            "the concrete evidence and its verification level",
-            "the obligations still open",
-            "the next step",
-            "no new acceptance evidence",
-            "never present unverified work as done",
-            "does not modify the Goal",
-            "no independent reflection model call, no summary store, and no completion authority",
-        ] {
-            assert!(
-                first.contains(required),
-                "共享Goal合同缺少收尾要求: {required}"
-            );
-        }
-        assert!(
-            first.contains("No fixed five-heading template is required")
-                && first.contains("follow the user's explicitly requested output format"),
-            "收尾不强制五标题，也不能禁止用户明确要求的报告格式"
-        );
+        assert!(!first.contains("which Goal obligation this turn advanced"));
 
         // 本轮只推进 A，下一轮改做 B：steer 与轮次文字都只是执行选择。
         store
@@ -4519,8 +4288,7 @@ mod tests {
                 contract.contains(goal),
                 "A/B/C 总目标不能在执行重点变化后消失"
             );
-            assert!(contract.contains(&goal_sha256));
-            assert!(contract.contains("which Goal obligation this turn advanced"));
+            assert!(!contract.contains("which Goal obligation this turn advanced"));
         }
         let steady = store
             .get_run("focus-run")
@@ -4548,9 +4316,8 @@ mod tests {
         let fourth = build_runtime_goal_contract(&store, "focus-run")
             .ok_or_else(|| "用户更新后合同必须引用当前Goal".to_string())?;
         assert!(fourth.contains(revised));
-        assert!(fourth.contains(&updated.goal_sha256));
         assert!(!fourth.contains(goal), "合同只能引用当前 canonical Goal");
-        assert!(fourth.contains("which Goal obligation this turn advanced"));
+        assert!(!fourth.contains("which Goal obligation this turn advanced"));
 
         // 历史原文仍保留在 run journal：原创建目标不被覆盖。
         let events = store
@@ -4579,7 +4346,7 @@ mod tests {
         Ok(())
     }
     // 旧行为是事后隔离复现：旧 CLI ad0a22b / blob 67bdd20c 两个真实 producer
-    // 原文见 legacy 子模块；当前正式 projector 不注入手写 budget/recovery facts。
+    // 旧图producer原件已归档；无图负控只将真实逐轮预算放回replace marker，当前producer仍从SQL当前事实生成。
     // 只用本机 axum 合成应答，fake usage 驱动原 store 记账，不代表缓存收益。
     mod prefix_http_tests {
         use super::*;
@@ -4731,20 +4498,23 @@ mod tests {
             let mut recovery_before = None;
             for step in 1..=3 {
                 let projections = if old {
-                    // 原 TaskRuntime project 的三 marker 替换路由。旧两字段 literal
-                    // 仅机械适配为 replacing；业务文本未改写、未预置不稳定字段。
+                    // 同规模无图负控只重现逐轮精确预算+替换路由；旧图程序保原切点。
                     vec![
                         ContextProjection::replacing(
                             RUNTIME_GOAL_MARKER,
-                            legacy::build_runtime_goal_contract_checked(&store, run_id)
-                                .map_err(|error| error.to_string())?
-                                .map(Message::user),
+                            mutable_budget_control::build_runtime_goal_contract_checked(
+                                &store, run_id,
+                            )
+                            .map_err(|error| error.to_string())?
+                            .map(Message::user),
                         ),
                         ContextProjection::replacing(
                             RUNTIME_RECOVERY_MARKER,
-                            legacy::build_runtime_recovery_capsule_checked(&store, run_id)
-                                .map_err(|error| error.to_string())?
-                                .map(Message::user),
+                            mutable_budget_control::build_runtime_recovery_capsule_checked(
+                                &store, run_id,
+                            )
+                            .map_err(|error| error.to_string())?
+                            .map(Message::user),
                         ),
                         ContextProjection::replacing(DOMAIN_METHOD_MARKER, None),
                     ]
@@ -4878,7 +4648,7 @@ mod tests {
             let before = capture(protocol, true).await?;
             let after = capture(protocol, false).await?;
             for (label, bodies, expected_append) in [
-                ("旧producer隔离复现", before, false),
+                ("无图可变预算负控", before, false),
                 ("正式projector", after, true),
             ] {
                 let mut previous = None;
@@ -4913,316 +4683,66 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn app_projector_chat_http_before_after_three_requests() -> Result<(), String> {
+        async fn app_projector_chat_http_retained_append_and_mutable_control_three_requests()
+        -> Result<(), String> {
             verify(LlmApiProtocol::ChatCompletions).await
         }
 
         #[tokio::test]
-        async fn app_projector_responses_http_before_after_three_requests() -> Result<(), String> {
+        async fn app_projector_responses_http_retained_append_and_mutable_control_three_requests()
+        -> Result<(), String> {
             verify(LlmApiProtocol::Responses).await
         }
 
         #[tokio::test]
-        async fn app_projector_anthropic_http_before_after_three_requests() -> Result<(), String> {
+        async fn app_projector_anthropic_http_retained_append_and_mutable_control_three_requests()
+        -> Result<(), String> {
             verify(LlmApiProtocol::Anthropic).await
         }
 
-        mod legacy {
+        // 无图负控：在原Goal/body之后插入实际每轮预算，并替换已见marker，
+        // 复现前缀变动。旧逐字源码/命令已归档，不声称此为旧程序执行。
+        mod mutable_budget_control {
             use super::*;
-            // ad0a22b87bc115a6fd157c7ee49e63cf3e58017f:compact_context.rs
-            // blob 67bdd20cfdfb51bc8767361dea7c1abeb4701a49。
-            // 两函数只加pub(super)并经等价rustfmt缩进/换行；字符串与计算不变。
             pub(super) fn build_runtime_goal_contract_checked(
                 store: &TaskRuntimeStore,
                 run_id: &str,
             ) -> Result<Option<String>, super::store::StoreError> {
-                let Some(state) = store.get_run_state(run_id)? else {
+                let Some(mut value) =
+                    super::super::super::build_runtime_goal_contract_checked(store, run_id)?
+                else {
                     return Ok(None);
                 };
-                let Some(continuation) = state.continuation.as_ref() else {
-                    return Ok(None);
-                };
-                if !continuation.enabled {
-                    return Ok(None);
+                if let Some(continuation) = store
+                    .get_run_state(run_id)?
+                    .and_then(|state| state.continuation)
+                {
+                    value.push_str(&format!(
+                        "Control budget: tokens_used={}, time_used_seconds={}\n",
+                        continuation.tokens_used, continuation.time_used_seconds
+                    ));
                 }
-                let goal_reference = store.canonical_goal_reference(run_id)?;
-                let run = state.run;
-                let mut hasher = Sha256::new();
-                hasher.update(run.goal.as_bytes());
-                let goal_hash = format!("{:x}", hasher.finalize());
-                let objective = run
-                    .goal
-                    .chars()
-                    .take(MAX_GOAL_CONTRACT_CHARS)
-                    .collect::<String>();
-                let objective_truncated = run.goal.chars().count() > MAX_GOAL_CONTRACT_CHARS;
-                let plan_revision = store
-                    .get_plan(run_id)
-                    .ok()
-                    .flatten()
-                    .map(|plan| plan.revision);
-                let remaining_tokens = continuation
-                    .token_budget
-                    .map(|budget| budget.saturating_sub(continuation.tokens_used));
-                let remaining_time_seconds = continuation
-                    .time_budget_seconds
-                    .map(|budget| budget.saturating_sub(continuation.time_used_seconds));
-
-                let mut contract = format!(
-                    "{RUNTIME_GOAL_MARKER}\n\
-                     Run: id={}, status={}, objective_sha256={}, plan_revision={}\n\
-                     Objective{}:\n{}\n\
-                     Continuation contract:\n\
-                     - This finite Turn ending is not evidence that the TaskRun Goal is complete.\n\
-                     - Do not narrow or replace the objective with what fits in one Turn.\n\
-                     - Before completion, audit the original objective, current plan, artifacts, and verification evidence.\n\
-                     - TaskRuntime completion blockers are authoritative; final wording never overrides them.\n\
-                     - On a recoverable blocker, record the concrete blocker and preserve resumable state.\n\
-                     {round_review}\
-                     Budget: tokens_used={}, token_budget={}, tokens_remaining={}; time_used_seconds={}, time_budget_seconds={}, time_remaining_seconds={}\n",
-                    run.run_id,
-                    run.status.as_str(),
-                    goal_hash,
-                    plan_revision
-                        .map(|revision| revision.to_string())
-                        .unwrap_or_else(|| "none".to_string()),
-                    if objective_truncated {
-                        let artifact = goal_reference.as_ref().ok_or_else(|| {
-                            super::store::StoreError::InvalidPlan(
-                                "长Goal缺本机可读引用".to_string(),
-                            )
-                        })?;
-                        format!(
-                            " (bounded here; recover the full current Goal with host read_artifact: {}; sha256={})",
-                            artifact.artifact.path.display(),
-                            artifact.goal_sha256
-                        )
-                    } else {
-                        String::new()
-                    },
-                    objective,
-                    continuation.tokens_used,
-                    continuation
-                        .token_budget
-                        .map(|budget| budget.to_string())
-                        .unwrap_or_else(|| "none".to_string()),
-                    remaining_tokens
-                        .map(|tokens| tokens.to_string())
-                        .unwrap_or_else(|| "unbounded".to_string()),
-                    continuation.time_used_seconds,
-                    continuation
-                        .time_budget_seconds
-                        .map(|budget| budget.to_string())
-                        .unwrap_or_else(|| "none".to_string()),
-                    remaining_time_seconds
-                        .map(|seconds| seconds.to_string())
-                        .unwrap_or_else(|| "unbounded".to_string()),
-                    round_review = GOAL_ROUND_REVIEW_RULES,
-                );
-                if let Some(reference) = goal_reference {
-                    contract.push_str(&format_goal_reference(&reference)?);
-                }
-                Ok(Some(contract))
+                Ok(Some(value))
             }
-
             pub(super) fn build_runtime_recovery_capsule_checked(
                 store: &TaskRuntimeStore,
                 run_id: &str,
             ) -> Result<Option<String>, super::store::StoreError> {
-                let state = store
-                    .get_run_state(run_id)?
-                    .ok_or_else(|| super::store::StoreError::RunNotFound(run_id.to_string()))?;
-                let run = state.run;
-                let continuation = state.continuation;
-                let recent_constraints = state.recent_constraints;
-                let raw_history = store.raw_input_history_reference(run_id, None)?;
-                let goal_reference = store.canonical_goal_reference(run_id)?;
-                let plan = store.get_plan(run_id).unwrap_or_default();
-                let todos = store.list_todos(run_id).unwrap_or_default();
-                let cells = store.list_background_cells(run_id).unwrap_or_default();
-
-                let has_plan_tasks = plan
-                    .as_ref()
-                    .map(|plan| !plan.tasks.is_empty())
-                    .unwrap_or(false);
-                let has_runtime_todos = todos.iter().any(|todo| !todo.task_id.trim().is_empty());
-                if !has_plan_tasks
-                    && !has_runtime_todos
-                    && recent_constraints.is_empty()
-                    && raw_history.source_records == 0
-                    && goal_reference.is_none()
-                    && cells.is_empty()
-                    && continuation.as_ref().is_none_or(|state| !state.enabled)
-                {
+                let Some(mut value) =
+                    super::super::super::build_runtime_recovery_capsule_checked(store, run_id)?
+                else {
                     return Ok(None);
-                }
-
-                let mut out = String::new();
-                out.push_str(RUNTIME_RECOVERY_MARKER);
-                out.push('\n');
-                out.push_str(
-                    "Purpose: recover active TaskRuntime state after context compression. \
-                     Continue unfinished work from this capsule; do not treat it as a new user request. \
-                     The file-backed TaskRuntimeStore remains authoritative.\n",
-                );
-                out.push_str(&format!(
-                    "Run: id={}, status={}, route={}, domain={}\nGoal: {}\n",
-                    run.run_id,
-                    run.status.as_str(),
-                    run.route,
-                    run.domain_profile.as_str(),
-                    truncate_chars(&run.goal, MAX_GOAL_CHARS),
-                ));
-                if run.goal.chars().count() > MAX_GOAL_CHARS
-                    && let Some(artifact) = store.objective_artifact_path(run_id)
+                };
+                if let Some(continuation) = store
+                    .get_run_state(run_id)?
+                    .and_then(|state| state.continuation)
                 {
-                    out.push_str(&format!(
-                        "Full objective artifact: {}\n",
-                        artifact.display()
+                    value.push_str(&format!(
+                        "Control budget: tokens_used={}, time_used_seconds={}\n",
+                        continuation.tokens_used, continuation.time_used_seconds
                     ));
                 }
-                if let Some(continuation) = continuation {
-                    out.push_str(&format!(
-                        "Continuation: active_turn={}, last_turn={}, turns_next={}, tokens_used={}, token_budget={}, tokens_remaining={}, time_used_seconds={}, time_budget_seconds={}, time_remaining_seconds={}, compactions={}, deferred={}, pause={}\n",
-                        continuation
-                            .active_turn
-                            .as_ref()
-                            .map(|turn| format!("{}#{}", turn.turn_id, turn.ordinal))
-                            .unwrap_or_else(|| "none".to_string()),
-                        continuation
-                            .last_turn
-                            .as_ref()
-                            .map(|turn| format!("{}:{}", turn.turn_id, turn.status.as_str()))
-                            .unwrap_or_else(|| "none".to_string()),
-                        continuation.next_turn_ordinal,
-                        continuation.tokens_used,
-                        continuation
-                            .token_budget
-                            .map(|budget| budget.to_string())
-                            .unwrap_or_else(|| "none".to_string()),
-                        continuation
-                            .token_budget
-                            .map(|budget| budget.saturating_sub(continuation.tokens_used).to_string())
-                            .unwrap_or_else(|| "unbounded".to_string()),
-                        continuation.time_used_seconds,
-                        continuation
-                            .time_budget_seconds
-                            .map(|budget| budget.to_string())
-                            .unwrap_or_else(|| "none".to_string()),
-                        continuation
-                            .time_budget_seconds
-                            .map(|budget| {
-                                budget
-                                    .saturating_sub(continuation.time_used_seconds)
-                                    .to_string()
-                            })
-                            .unwrap_or_else(|| "unbounded".to_string()),
-                        continuation.compaction_count,
-                        continuation.deferred,
-                        continuation
-                            .pause
-                            .as_ref()
-                            .map(|pause| pause.reason.as_str())
-                            .unwrap_or("none"),
-                    ));
-                }
-
-                if let Some(plan) = &plan {
-                    out.push_str(&format!(
-                        "Plan: id={}, execution_mode={}, tasks={}\n",
-                        plan.plan_id,
-                        plan.execution_mode.as_str(),
-                        plan.tasks.len()
-                    ));
-                    push_short_list(&mut out, "Assumptions", &plan.assumptions, 3, 120);
-                    push_short_list(&mut out, "Risks", &plan.risks, 3, 120);
-                }
-
-                // ADR 0037: incremental user constraints recorded via run steers are as
-                // binding as the Goal — surface them in the compression-safe capsule so
-                // narrowed context cannot silently drop them.
-                if !recent_constraints.is_empty() {
-                    out.push_str("Recent user constraints:\n");
-                    // journal 保留全文；受保护 capsule 只放有界预览和可恢复原文引用。
-                    // 最近四条仍仅是本切片展示，不代表全部有效要求已得到覆盖。
-                    for steer in recent_constraints
-                        .iter()
-                        .rev()
-                        .take(4)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                    {
-                        let turn_preview = truncate_chars(&steer.turn_id, MAX_TASK_TITLE_CHARS);
-                        if steer.text.chars().count() <= crate::prepared_turn::PREVIEW_CHARS {
-                            out.push_str(&format!("- (turn {turn_preview}) {}\n", steer.text));
-                            continue;
-                        }
-                        let artifact = store.recorded_user_steer_artifact(run_id, steer)?;
-                        out.push_str(&format!(
-                            "- (turn {turn_preview}) {}\n",
-                            crate::prepared_turn::build_original_message_reference(
-                                &steer.text,
-                                &artifact
-                            ),
-                        ));
-                    }
-                    out.push('\n');
-                }
-
-                out.push_str(&format_raw_history_reference(&raw_history)?);
-                if let Some(reference) = goal_reference {
-                    out.push_str(&format_goal_reference(&reference)?);
-                }
-
-                push_task_group(
-                    &mut out,
-                    "Running tasks",
-                    &todos,
-                    plan.as_ref().map(|p| p.tasks.as_slice()).unwrap_or(&[]),
-                    store,
-                    run_id,
-                    &[TodoStatus::Running],
-                    4,
-                );
-                push_task_group(
-                    &mut out,
-                    "Blocked/failed tasks",
-                    &todos,
-                    plan.as_ref().map(|p| p.tasks.as_slice()).unwrap_or(&[]),
-                    store,
-                    run_id,
-                    &[
-                        TodoStatus::Blocked,
-                        TodoStatus::Failed,
-                        TodoStatus::Cancelled,
-                        TodoStatus::TimedOut,
-                    ],
-                    4,
-                );
-                push_task_group(
-                    &mut out,
-                    "Pending next tasks",
-                    &todos,
-                    plan.as_ref().map(|p| p.tasks.as_slice()).unwrap_or(&[]),
-                    store,
-                    run_id,
-                    &[TodoStatus::Pending],
-                    6,
-                );
-                push_task_group(
-                    &mut out,
-                    "Recently completed tasks",
-                    &todos,
-                    plan.as_ref().map(|p| p.tasks.as_slice()).unwrap_or(&[]),
-                    store,
-                    run_id,
-                    &[TodoStatus::Completed],
-                    5,
-                );
-                push_background_cells(&mut out, &cells);
-
-                Ok(Some(out))
+                Ok(Some(value))
             }
         }
     }

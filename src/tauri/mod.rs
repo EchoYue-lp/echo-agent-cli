@@ -11,16 +11,14 @@ pub mod path_validator;
 pub mod state;
 pub mod terminal;
 
-use echo_agent_app_core::api::{AppState, browser::BrowserRuntime};
+use echo_agent_app_core::api::AppState;
 use state::{TauriBridgeSupervisor, TauriState};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-use tauri::Emitter;
 
 pub fn build_tauri_app(
     app_state: Arc<AppState>,
     channel_runtime: Arc<echo_agent_app_core::api::channel_runtime::ChannelRuntime>,
-    browser_runtime: Arc<BrowserRuntime>,
     subagent_projection: Arc<
         echo_agent_app_core::api::subagent_event_projection::SubagentEnvelopeProjectionService,
     >,
@@ -36,7 +34,6 @@ pub fn build_tauri_app(
         .manage(TauriState::new(
             app_state,
             channel_runtime,
-            browser_runtime,
             subagent_projection,
             bridge_supervisor,
         ))
@@ -48,8 +45,6 @@ pub fn build_tauri_app(
             ipc::get_system_info,
             ipc::native_open_path,
             commands::extensions::execute_extension_command,
-            commands::browser::chrome_setup_status,
-            commands::browser::chrome_open_extensions_page,
             // File-backed data analysis
             commands::analysis::list_analyses,
             commands::analysis::create_analysis,
@@ -64,6 +59,9 @@ pub fn build_tauri_app(
             commands::channels::list_channel_status,
             commands::channels::control_channel,
             commands::channels::abandon_channel_recovery_input,
+            commands::channels::begin_wecom_login,
+            commands::channels::get_wecom_login_status,
+            commands::channels::cancel_wecom_login,
             commands::channels::begin_weixin_login,
             commands::channels::get_weixin_login_status,
             commands::channels::verify_weixin_login,
@@ -71,6 +69,8 @@ pub fn build_tauri_app(
             commands::channels::forget_weixin_login,
             commands::channels::get_weixin_notification_configuration,
             commands::channels::configure_weixin_notification,
+            commands::channels::configure_wecom_notification,
+            commands::channels::get_wecom_background_notification,
             commands::channels::get_weixin_notification_result,
             // Config
             commands::config::get_config,
@@ -93,6 +93,8 @@ pub fn build_tauri_app(
             commands::workspace::switch_workspace,
             commands::workspace::exit_workspace,
             commands::workspace::link_project,
+            commands::application_backup::create_application_backup,
+            commands::application_backup::restore_application_backup,
             // Session
             commands::session::get_session,
             commands::session::reset_session,
@@ -113,35 +115,27 @@ pub fn build_tauri_app(
             commands::tasks::submit_task,
             commands::tasks::get_task,
             commands::tasks::cancel_task,
-            // TaskRuntime (complex-task runs, plans, todos, events, artifacts, reviews)
+            // Shared Run lifecycle, ordinary Todo, real results and history
             commands::task_runtime::get_task_run,
-            commands::task_runtime::get_task_completion_gate,
-            commands::task_runtime::skip_task_goal_requirement,
             commands::task_runtime::get_task_continuation,
             commands::task_runtime::configure_task_continuation,
             commands::task_runtime::update_task_run_goal,
-            commands::task_runtime::send_task_subagent_message,
-            commands::task_runtime::queue_task_subagent_guidance,
-            commands::task_runtime::interrupt_task_subagent,
             commands::task_runtime::list_task_background_cells,
             commands::task_runtime::latest_task_run_for_conversation,
             commands::task_runtime::list_task_runs,
-            commands::task_runtime::get_task_plan,
-            commands::task_runtime::list_task_todos,
+            commands::task_runtime::list_work_todos,
+            commands::task_runtime::list_agent_invocations,
+            commands::task_runtime::send_agent_invocation_message,
+            commands::task_runtime::cancel_agent_invocation,
+            commands::task_runtime::inspect_agent_invocation,
             commands::task_runtime::list_task_events,
             commands::task_runtime::list_task_artifacts,
-            commands::task_runtime::list_task_reviews,
-            commands::task_runtime::get_task_summary,
             commands::task_runtime::list_recovery_blockers,
-            commands::task_runtime::resolve_recovery_task,
-            // TaskRuntime dynamic plan and recovery controls
+            commands::task_runtime::resolve_recovery_execution,
+            // TaskRuntime run recovery and control
             commands::task_runtime::resume_task_run,
-            commands::task_runtime::retry_blocked_task,
-            commands::task_runtime::update_tasks,
             commands::task_runtime::pause_task_run,
             commands::task_runtime::cancel_task_run,
-            // TaskRuntime progress ledger (PR 4)
-            commands::task_runtime::get_progress_ledger,
             // Memory
             commands::memory::list_memory,
             commands::memory::add_memory,
@@ -155,11 +149,14 @@ pub fn build_tauri_app(
             commands::tools::enable_tool,
             commands::tools::disable_tool,
             commands::tool_executions::get_tool_execution_detail,
+            commands::tool_executions::get_tool_execution_canonical_detail,
+            commands::tool_executions::read_tool_execution_metadata,
             commands::tool_executions::read_tool_execution_output,
             commands::tool_executions::list_tool_executions,
             // MCP
             commands::mcp::list_mcp_servers,
             commands::mcp::connect_mcp_server,
+            commands::mcp::upsert_mcp_server,
             commands::mcp::disconnect_mcp_server,
             commands::mcp::toggle_mcp_server,
             commands::mcp::get_mcp_config,
@@ -207,6 +204,15 @@ pub fn build_tauri_app(
             commands::conversations::create_conversation,
             commands::conversations::set_conversation_archived,
             commands::conversations::get_conversation,
+            commands::conversations::get_conversation_history_page,
+            commands::conversations::get_conversation_subagent_history,
+            commands::conversations::get_conversation_native_display_page,
+            commands::conversations::read_conversation_native_activity_body,
+            commands::conversations::get_conversation_history_part_page,
+            commands::conversations::get_conversation_history_tool_call_page,
+            commands::conversations::get_conversation_history_metadata_nodes,
+            commands::conversations::get_conversation_history_metadata_page,
+            commands::conversations::read_conversation_history_content,
             commands::conversations::get_conversation_usage,
             commands::conversations::get_agent_communication_inputs,
             commands::conversations::update_conversation,
@@ -220,7 +226,10 @@ pub fn build_tauri_app(
             commands::chat::send_chat_message,
             commands::chat::steer_chat_message,
             commands::chat::get_active_chat_turn,
+            commands::chat::get_active_chat_preview,
             commands::chat::replay_chat_events,
+            commands::chat::get_current_gui_hitl_requests,
+            commands::chat::get_current_gui_hitl_request,
             commands::chat::queue_chat_input,
             commands::chat::list_queued_chat_inputs,
             commands::chat::remove_queued_chat_input,
@@ -243,11 +252,6 @@ pub fn build_tauri_app(
             commands::panels::toggle_auto_memory,
             commands::panels::extract_auto_memory,
             commands::panels::get_auto_memory_observations,
-            commands::panels::list_workflows,
-            commands::panels::get_workflow,
-            commands::panels::create_workflow,
-            commands::panels::delete_workflow,
-            commands::panels::execute_workflow,
             commands::panels::get_sandbox_status,
             commands::panels::get_sandbox_config,
             commands::panels::update_sandbox_config,
@@ -260,6 +264,8 @@ pub fn build_tauri_app(
             commands::panels::get_context_stats,
             commands::panels::list_diagnostic_runs,
             commands::panels::get_run_diagnostics,
+            commands::panels::get_run_diagnostics_full,
+            commands::panels::read_run_diagnostic_event_content,
             commands::research::list_papers,
             commands::research::get_paper,
             commands::research::create_paper,
@@ -286,6 +292,8 @@ pub fn build_tauri_app(
             commands::panels::evidence_candidate_action,
             commands::panels::curator_action,
             commands::panels::get_evolution_dashboard,
+            commands::panels::list_managed_memories,
+            commands::panels::mutate_managed_memory,
             commands::panels::scan_rule_proposals,
             commands::panels::promote_rule,
             commands::panels::scan_skill_candidates,
@@ -309,9 +317,9 @@ pub fn build_tauri_app(
             if let tauri::WindowEvent::CloseRequested {api,..} = event
                 && let Err(error) = desktop::hide_requested_window(||api.prevent_close(),||window.hide()) {
                     use tauri_plugin_dialog::DialogExt;
-                    tracing::error!(%error,"Unable to hide Eclip window");
-                    if let Err(show_error) = window.show() {tracing::error!(%show_error,"Unable to restore visible Eclip window");}
-                    window.dialog().message("无法隐藏窗口，应用保持运行。请重试或使用托盘退出。").title("Eclip").show(|_|{});
+                    tracing::error!(%error,"Unable to hide Echo window");
+                    if let Err(show_error) = window.show() {tracing::error!(%show_error,"Unable to restore visible Echo window");}
+                    window.dialog().message("无法隐藏窗口，应用保持运行。请重试或使用托盘退出。").title("Echo").show(|_|{});
             }
         })
         .setup(move |app| {
@@ -326,9 +334,9 @@ pub fn build_tauri_app(
                 .on_menu_event(move |app,event| match event.id.as_ref() {
                     "eko-show" => {
                         if let Some(window) = app.get_webview_window("main") {
-                            if let Err(error) = window.show() {tracing::error!(%error,"Unable to show Eclip window");}
-                            if let Err(error) = window.unminimize() {tracing::error!(%error,"Unable to restore Eclip window");}
-                            if let Err(error) = window.set_focus() {tracing::error!(%error,"Unable to focus Eclip window");}
+                            if let Err(error) = window.show() {tracing::error!(%error,"Unable to show Echo window");}
+                            if let Err(error) = window.unminimize() {tracing::error!(%error,"Unable to restore Echo window");}
+                            if let Err(error) = window.set_focus() {tracing::error!(%error,"Unable to focus Echo window");}
                         }
                     }
                     "eko-quit" => {
@@ -361,35 +369,6 @@ pub fn build_tauri_app(
                 terminal_state.bridge_supervisor.cancellation_token(),
             );
             terminal_reservation.track(terminal_bridge);
-
-            let browser_app_handle = app.handle().clone();
-            let mut browser_events = app.state::<TauriState>().browser_runtime.subscribe();
-            let browser_bridge_cancel = app
-                .state::<TauriState>()
-                .bridge_supervisor
-                .cancellation_token();
-            let browser_reservation = app
-                .state::<TauriState>()
-                .bridge_supervisor
-                .reserve()?;
-            let browser_bridge = tokio::spawn(async move {
-                loop {
-                    let event = tokio::select! {
-                        _ = browser_bridge_cancel.cancelled() => break,
-                        event = browser_events.recv() => event,
-                    };
-                    match event {
-                        Ok(event) => {
-                            let _ = browser_app_handle.emit("browser://event", event);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
-                            tracing::warn!(count, "browser event receiver lagged");
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            });
-            browser_reservation.track(browser_bridge);
 
             let subagent_state = app.state::<TauriState>();
             let subagent_projection = Arc::clone(&subagent_state.subagent_projection);

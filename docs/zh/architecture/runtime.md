@@ -1,4 +1,10 @@
-# RuntimeTaskService 适配决策
+# 共享运行时与原应用图适配历史
+
+2026-11-18 当前执行合同：Echo 采用已确认的个人桌面轻量设计。主 Agent 根据真实结果判断完成，取消通用 Goal/Review/产物证明门禁；原执行路径保存 Run/ToolCall/子调用结果，UI、Trace、异步通知不拥有终态。Todo 按 conversation 共享跨 Run，同一会话新 Run 可继续更新；失去 owner 的旧活动运行标 Interrupted，新 Run 接续，不重发未知写入。保权限、角色/深度、HITL、实际 EOF、原 scope/数据库/产品代际、raw/approved、opaque/native 与必要入口去重。默认备份只含 SQLite 和应用托管文件，外部项目/用户库/远端为依赖。包在恢复安装时完整校验；安装后普通可写根不对照旧快照 SHA、不新增全量启动扫描，历史文件按清单在读取时校验。Framework 独立可选 DAG/存储合同保留。源码与验收仍进行中，旧段落中的通用证明/精确续跑要求及旧通过数字仅保历史切点。详见[ADR 0072](../adr/0072-personal-desktop-lightweight-execution.md)。
+
+2026-11-16 当前方向：Echo 以主 Agent、普通 Todo、按需委派和目标验收运行，退出应用通用 DAG；Framework 原 DAG仅供独立消费者。当前退役实现尚在功能开发，最终功能/备份/性能未取得。见[ADR0071](../adr/0071-main-agent-without-app-dag.md)和[当前架构](overview.md)。
+
+本文保留原 RuntimeTaskService 适配、图节点及文件权威的历史说明；下文 PlanTask/claim/task_execute/revisioned graph/events.jsonl 等旧机制不再是 Echo 当前实施目标，也不提供旧数据回读许可。共享运行接纳、消息/HITL、Goal/证据、取消/物理EOF、TaskRun/continuation及资源配额按真实非图消费者保留，不能按名称整包删除。旧结果只保原切点。
 
 ## 系统提示词与实际能力
 
@@ -18,8 +24,8 @@ SSH 项目文件继续读取原远端目标，本机输入与工具输出制品�
 后者沿原事件返回结果。结束观察不等于结束命令，取消接受不等于物理结算。
 Agent 应核对相关结果后再宣称完成，不能从普通回复承诺 App 退出后继续执行或定时提醒。
 
-TaskRun 继续拥有唯一 Goal 和 revisioned graph。恢复或压缩不创建替代 Run、不缩小 Goal，
-也不授权恢复暂停任务；普通 Steer 由主模型结合原文理解，计划变化经原 `task_update` 处理。
+TaskRun 保留原 Goal、轻量运行与恢复身份，不再拥有应用 revisioned graph。恢复或压缩不创建替代 Run、不缩小 Goal，
+也不授权恢复暂停任务；普通 Steer 由主模型结合原文理解，工作安排由主模型更新普通 Todo；用户 Goal 变化仍沿原明确修订入口，不能重新调用 task_update 建图。
 fresh/fork 的上下文选择、明确写入归属和协作消息的接受／执行区别只补充提示词说明，
 没有增加调度器、消息队列、Goal 工具或最终成果发布工具。Subagent 遇到缺信息或缺授权时
 只继续独立且已授权的工作，依赖该答案的动作保持阻塞，并在结果中说明。
@@ -48,6 +54,8 @@ fresh/fork 的上下文选择、明确写入归属和协作消息的接受／执
 应用内嵌配置与用户 hooks/Skills 保留本机文件与原本机执行器；项目 hooks/Skills 捕获项目文件与执行器，后续切换 host 执行器不改写已登记的来源。hooks 仍按内嵌、用户文件、项目文件的原顺序合并，并在同一个 UserConfig 槽位整体替换。项目读取失败会阻止初次加载，显式重载失败保留上次有效集合。自动文件监听只覆盖本机配置和本机项目；SSH 项目没有远端 notify/poller，使用既有显式重载读取同一远端目标。
 
 项目终端捕获项目身份；显式本地/独立 SSH tab 保持各自目标。人手终端不占 Agent 执行槽、不要求 LLM 或 full-auto。原 child/reader 结算前保持 host I/O receipt；退出先关闭用户 PTY，再结算其依赖，认证 master 等 Agent/file 使用者结算后关闭。源码和前端测试不代替真实远程写入、原生 GUI 或平台能力验收。
+
+启动时的任务恢复、Agent 地址发现和微信通知扫描跳过尚未激活的 SSH 项目，不预连接。用户通过现有 SSH 认证入口连接并激活或重连后，沿原 workspace Host、TaskRunBootReconciler 和通知/投递 owner 继续恢复；已加载 Host 的未结算责任在断连后继续保留。
 
 SSH 项目创建使用密码掩码表单，不展示认证终端。界面先订阅原会话事件，再启动原 OpenSSH master；只有原进程请求密码后才通过既有写入 IPC 暂时提交一次，提交后清空，失败或未知不自动重发。密码不进入 argv、env、配置、日志、模型或持久化 store。未知主机指纹由用户核对，不能自动确认。
 
@@ -100,6 +108,26 @@ live/cold runtime 选择、wake 调度、groups、retirement 和 surface policy�
 切换后旧本地 inbox 数据直接丢弃。
 
 状态：typed framework ledger 已成为唯一 delivery authority
+
+## Agent 控制工具绑定
+
+工作区 Pool 复用宿主的工具目录和原生工具配额。每个会话的内置 `agent_tool` 使用该会话的上下文、角色注册表和执行器。实际 Turn 捕获同一执行器，用于活跃子调用的消息与中断。
+
+模型可见的十个 Agent 协作工具（list/inspect/message/followup/wait/interrupt/spawn/
+resume/handoff/group）由 `AppState` 绑定到每个执行 owner 自己的 ToolManager。绑定是
+owner 生命周期内的初始化行为，而不是每次读取都重建的副作用：
+
+- 绑定身份同时包含 workspace 身份与 opaque generation、实际 `AgentHandle`、该 Agent
+  当前写入的共享 `ToolManager` 对象、owner 的 `TaskRuntimeStore`/`ConversationStore`，
+  以及稳定的 delivery wake 与 app ops owner。名称相同或进程级 bool 都不构成身份。
+- 普通消息/用量/任务读取继续取得同一 execution owner；身份一致时直接复用，不构造
+  service、不取得 Agent 写锁、不 remove/add 工具，也不打印注册日志。
+- 首次正式绑定、bootstrap 过渡、ToolManager 替换、workspace generation 变更或
+  binding 资源变化各自只触发一次必要更新。更新通过 ToolManager 的原子 replace 完成，
+  不先删除全部工具。只有十个工具全部存在时才发布成功身份。
+- 并发首次读取共用同一次初始化（slot 的初始化准入）；调用方取消或错误不会把未完成
+  绑定标成成功，下一次读取可重试。查询前后的 workspace generation 校验、弱引用
+  AppState 退出和 followup 唤醒语义保持不变。
 
 ## 背景
 

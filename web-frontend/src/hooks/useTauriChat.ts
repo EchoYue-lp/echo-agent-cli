@@ -1,16 +1,35 @@
 import { useRef, useCallback, useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { useChatStore } from '../stores/chatStore';
-import { captureConversationView, useConversationStore } from '../stores/conversationStore';
+import {
+  captureConversationView,
+  conversationCanSend,
+  ensureConversationReady,
+  selectedHitlConversation,
+  useConversationStore,
+} from '../stores/conversationStore';
 import { useTaskRuntimeStore, type TaskRuntimeState } from '../stores/taskRuntimeStore';
+import {
+  ordinaryInvocationMatchesParent,
+  subagentRunStoreKey,
+  useSubagentRunStore,
+} from '../stores/subagentRunStore';
 import { useToastStore } from '../stores/toastStore';
 import { useToolExecutionStore } from '../stores/toolExecutionStore';
+import { useChatPreviewStore } from '../stores/chatPreviewStore';
+import {
+  isChatPreviewEnvelope,
+  PREVIEW_LIMITS,
+  type ChatPreviewEnvelope,
+} from '../types/chatPreview';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import { isTauri, apiInvoke, errorMessage } from '../lib/tauri-bridge';
 import { workspaceIdForView, type ViewAddress } from '../lib/viewAddress';
 import { productDataScope, sameProductDataScope } from '../lib/productDataScope';
-import { handleChatEventEnvelope } from './chatEventHandler';
+import { taskRunFollowupNotice } from '../lib/taskRunPresentation';
+import { currentGuiHitlEventIdentity, handleChatEventEnvelope } from './chatEventHandler';
 import { ChatEventSequencer } from './chatEventSequencer';
+import { CurrentGuiHitlController } from './currentGuiHitl';
 import { reorderById } from './queuedChat';
 import { sameHitlIdentity } from '../types/api';
 import type { ForegroundTurnSnapshot } from '../generated';
@@ -130,6 +149,9 @@ function sameAttachments(
 export function useTauriChat() {
   const activeConversationId = useConversationStore((state) => state.activeId);
   const newConversationEpoch = useConversationStore((state) => state.newConversationEpoch);
+  const historyLoading = useConversationStore((state) => state.isLoading);
+  const hitlConversationId = useConversationStore(selectedHitlConversation);
+  const workspaceLoading = useWorkspaceStore((state) => state.isLoading);
   const currentWorkspaceId = useWorkspaceStore((state) => workspaceIdForView(state.current?.id));
   const currentWorkspaceGeneration = useWorkspaceStore(
     (state) => productDataScope(state.current).workspaceGeneration
@@ -143,6 +165,7 @@ export function useTauriChat() {
   const currentWorkspaceIdRef = useRef(currentWorkspaceId);
   const currentWorkspaceGenerationRef = useRef(currentWorkspaceGeneration);
   const identityGenerationRef = useRef(0);
+  const currentGuiHitlRef = useRef<CurrentGuiHitlController | null>(null);
   const previousActiveConversationIdRef = useRef(activeConversationId);
   const previousNewConversationEpochRef = useRef(newConversationEpoch);
   const thinkingIdRef = useRef<string | null>(null);
@@ -304,6 +327,8 @@ export function useTauriChat() {
       return;
     }
 
+    useChatPreviewStore.getState().close();
+
     activeTurnIdRef.current = null;
     activeInputIdRef.current = null;
     currentMessageKeyRef.current = null;
@@ -318,7 +343,78 @@ export function useTauriChat() {
     () => () => {
       identityGenerationRef.current += 1;
       pendingAdmissionRef.current = null;
+      useChatPreviewStore.getState().close();
     },
+    []
+  );
+
+  useEffect(() => {
+    if (historyLoading || workspaceLoading) useChatPreviewStore.getState().close();
+  }, [historyLoading, workspaceLoading]);
+
+  useEffect(() => {
+    if (!isTauri() || !hitlConversationId || workspaceLoading) return;
+    const controller = new CurrentGuiHitlController(
+      {
+        workspace_id: currentWorkspaceId,
+        workspace_generation: currentWorkspaceGeneration,
+        conversation_id: hitlConversationId,
+      },
+      () => {
+        const conversation = useConversationStore.getState();
+        const workspace = useWorkspaceStore.getState();
+        const scope = productDataScope(workspace.current);
+        return (
+          !workspace.isLoading &&
+          conversation.workspaceId === currentWorkspaceId &&
+          scope.workspaceId === currentWorkspaceId &&
+          scope.workspaceGeneration === currentWorkspaceGeneration &&
+          conversation.newConversationEpoch === newConversationEpoch &&
+          selectedHitlConversation(conversation) === hitlConversationId
+        );
+      }
+    );
+    currentGuiHitlRef.current = controller;
+    void controller.refresh();
+    return () => {
+      controller.dispose();
+      if (currentGuiHitlRef.current === controller) currentGuiHitlRef.current = null;
+      if (useChatStore.getState().currentGuiHitl?.observationId === controller.observationId)
+        useChatStore.setState({
+          currentGuiHitl: null,
+          pendingHitlRequests: [],
+          focusedHitlIdentity: null,
+          submittedHitlIdentities: [],
+        });
+    };
+  }, [
+    hitlConversationId,
+    currentWorkspaceId,
+    currentWorkspaceGeneration,
+    newConversationEpoch,
+    workspaceLoading,
+  ]);
+
+  const refreshCurrentGuiHitl = useCallback((workspaceId: string, conversationId: string) => {
+    const controller = currentGuiHitlRef.current;
+    if (
+      controller?.scope.workspace_id === workspaceId &&
+      controller.scope.conversation_id === conversationId
+    )
+      void controller.refresh();
+  }, []);
+
+  const loadCurrentGuiHitlRequest = useCallback(
+    (identity: HitlRequestIdentity) =>
+      currentGuiHitlRef.current?.load(identity) ?? Promise.resolve(false),
+    []
+  );
+  const refreshCurrentGuiHitlRequests = useCallback(
+    () => currentGuiHitlRef.current?.refresh() ?? Promise.resolve(),
+    []
+  );
+  const loadMoreCurrentGuiHitlRequests = useCallback(
+    () => currentGuiHitlRef.current?.more() ?? Promise.resolve(),
     []
   );
 
@@ -343,30 +439,38 @@ export function useTauriChat() {
     const inputId = next.receipt.identity.input_id;
     if (dispatchingInputIdRef.current === inputId) return;
     dispatchingInputIdRef.current = inputId;
-    queueMicrotask(() => {
+    const ownsView = captureConversationView();
+    const scope = productDataScope(useWorkspaceStore.getState().current);
+    const canDispatch = () => {
       const admission = pendingAdmissionRef.current;
-      if (
-        currentWorkspaceIdRef.current !== workspaceId ||
-        useConversationStore.getState().activeId !== conversationId ||
-        activeTurnIdRef.current ||
-        (admission?.workspaceId === workspaceId && admission.conversationId === conversationId)
-      ) {
+      return (
+        ownsView() &&
+        !useWorkspaceStore.getState().isLoading &&
+        sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current)) &&
+        currentWorkspaceIdRef.current === workspaceId &&
+        !activeTurnIdRef.current &&
+        !(admission?.workspaceId === workspaceId && admission.conversationId === conversationId)
+      );
+    };
+    queueMicrotask(async () => {
+      try {
+        if (!canDispatch()) return;
+        const history = useConversationStore.getState().history;
+        if (
+          history.snapshotId !== null &&
+          history.conversationId === conversationId &&
+          !(await ensureConversationReady(scope))
+        )
+          return;
+        if (!canDispatch() || frontierRef.current.queue_revision !== snapshot.queue_revision)
+          return;
+        await dispatchMessageRef.current?.(next.payload.text, next.payload.attachments, {
+          identity: next.receipt.identity,
+          queueRevision: snapshot.queue_revision,
+        });
+      } finally {
         if (dispatchingInputIdRef.current === inputId) dispatchingInputIdRef.current = null;
-        return;
       }
-      const dispatch = dispatchMessageRef.current;
-      if (!dispatch) {
-        dispatchingInputIdRef.current = null;
-        return;
-      }
-      void dispatch(next.payload.text, next.payload.attachments, {
-        identity: next.receipt.identity,
-        queueRevision: snapshot.queue_revision,
-      }).finally(() => {
-        if (dispatchingInputIdRef.current === inputId) {
-          dispatchingInputIdRef.current = null;
-        }
-      });
     });
   }, []);
 
@@ -409,6 +513,27 @@ export function useTauriChat() {
 
   const applyEvent = useCallback(
     (event: ChatEventEnvelope) => {
+      if (
+        [
+          'approval_request',
+          'input_request',
+          'selection_request',
+          'hitl_request_released',
+        ].includes(event.payload.source)
+      ) {
+        if (!isCurrentStreamEvent(event)) return;
+        // A replayed request is an activity fact, not an active-turn slot or reply grant.
+        handleChatEventEnvelope(event, {
+          assistantIdRef,
+          currentMessageKeyRef,
+          currentMessageIdRef: currentMessageKeyRef,
+          isCancelledRef,
+          currentThinkingIdRef: thinkingIdRef,
+          captureProjection: capturePresentationProjection,
+          onHitlCurrentChanged: refreshCurrentGuiHitl,
+        });
+        return;
+      }
       if (event.payload.source === 'input_lifecycle') {
         handleChatEventEnvelope(event, {
           assistantIdRef,
@@ -440,6 +565,7 @@ export function useTauriChat() {
         return;
       }
       if (!isCurrentRunEvent(event)) return;
+      useChatPreviewStore.getState().canonical(event);
       rebindEventRefs(event);
       handleChatEventEnvelope(event, {
         assistantIdRef,
@@ -456,6 +582,7 @@ export function useTauriChat() {
         event.payload.source === 'turn_status' &&
         ['completed', 'failed', 'cancelled'].includes(event.payload.event.status);
       if (terminalStatus) {
+        if (event.conversation_id) refreshCurrentGuiHitl(event.workspace_id, event.conversation_id);
         // 实时终态比此前发出的活跃快照更新，迟到快照不能复活这个执行槽。
         terminalProjectionRevisionRef.current += 1;
         activeTurnIdRef.current = null;
@@ -477,6 +604,7 @@ export function useTauriChat() {
       isCurrentStreamEvent,
       rebindEventRefs,
       refreshFrontier,
+      refreshCurrentGuiHitl,
     ]
   );
 
@@ -515,12 +643,25 @@ export function useTauriChat() {
 
     const setupListener = async () => {
       const setupIdentityGeneration = identityGenerationRef.current;
+      let pendingPreview: ChatPreviewEnvelope[] | null = null;
+      let pendingPreviewBytes = 0;
       if (aborted) return;
       const unlisten = await listen<ChatEventEnvelope>('chat://event', (event) => {
-        if (aborted || !isCurrentStreamEvent(event.payload)) return;
+        if (aborted) return;
         const envelope = event.payload;
+        const hitlIdentity = currentGuiHitlEventIdentity(envelope);
+        if (hitlIdentity && envelope.payload.source !== 'hitl_request_released')
+          currentGuiHitlRef.current?.observeLiveRequest(hitlIdentity);
+        const released = hitlIdentity && envelope.payload.source === 'hitl_request_released';
+        if (!isCurrentStreamEvent(envelope)) {
+          if (envelope.conversation_id && released)
+            refreshCurrentGuiHitl(envelope.workspace_id, envelope.conversation_id);
+          return;
+        }
         const sequencer = eventSequencerRef.current;
         const cursor = sequencer.cursor(envelope.stream_id);
+        if (envelope.sequence <= cursor && released && envelope.conversation_id)
+          refreshCurrentGuiHitl(envelope.workspace_id, envelope.conversation_id);
         sequencer.ingest(envelope, handleEvent);
         if (
           envelope.sequence > cursor + 1 &&
@@ -551,7 +692,12 @@ export function useTauriChat() {
       // `execution://event` now carries only secondary committed tool summaries.
       // Run/Subagent lifecycle arrives on the canonical journaled chat stream.
       const unlistenExec = await listen<Record<string, unknown>>('execution://event', (event) => {
-        if (aborted) return;
+        if (
+          aborted ||
+          currentWorkspaceIdRef.current !== currentWorkspaceId ||
+          currentWorkspaceGenerationRef.current !== currentWorkspaceGeneration
+        )
+          return;
         const payload = event.payload;
         const kind = payload.kind as string | undefined;
         const workspaceId =
@@ -563,14 +709,96 @@ export function useTauriChat() {
           console.error('[TauriChat] Ignored execution event without workspace address', payload);
           return;
         }
-        if (
-          workspaceId !== currentWorkspaceIdRef.current ||
-          conversationId !== activeConversation
-        ) {
+        if (workspaceId !== currentWorkspaceIdRef.current) {
           return;
         }
         if (kind === 'tool') {
-          const tool = payload as unknown as ToolExecution;
+          const original = payload as unknown as ToolExecution;
+          const task = useTaskRuntimeStore.getState();
+          const parentAddress = conversationId === activeConversation;
+          let invalidInvocation = false;
+          const currentTurn =
+            original.owner?.kind === 'chat'
+              ? parentAddress &&
+                original.workspace_id === workspaceId &&
+                original.owner.message_id === currentMessageKeyRef.current &&
+                activeTurnIdRef.current !== null
+              : (() => {
+                  const run = task.activeRun;
+                  const executionId =
+                    original.owner?.kind === 'subagent' ? original.owner.subagent_run_id : null;
+                  const invocation = executionId
+                    ? useSubagentRunStore.getState().runs[
+                        subagentRunStoreKey(original.run_id ?? '', executionId)
+                      ]?.invocation
+                    : undefined;
+                  const subagent = executionId
+                    ? useSubagentRunStore.getState().runs[
+                        subagentRunStoreKey(original.run_id ?? '', executionId)
+                      ]
+                    : undefined;
+                  const source = task.toolDatabaseOwner;
+                  const invocationOwnsChild = Boolean(
+                    invocation &&
+                    run &&
+                    source &&
+                    invocation.execution_id === executionId &&
+                    ordinaryInvocationMatchesParent(invocation, run, source) &&
+                    invocation.conversation_id === conversationId
+                  );
+                  invalidInvocation = Boolean(
+                    invocation && original.run_id === run?.run_id && !invocationOwnsChild
+                  );
+                  const frameworkOwnsChild = Boolean(
+                    subagent &&
+                    !invocation &&
+                    !subagent.childTargetConflict &&
+                    subagent.runId === run?.run_id &&
+                    subagent.workspaceId === workspaceId &&
+                    subagent.conversationId === activeConversation &&
+                    subagent.childConversationId === conversationId
+                  );
+                  return Boolean(
+                    !parentAddress &&
+                    run &&
+                    executionId &&
+                    original.run_id === run.run_id &&
+                    source?.run_id === run.run_id &&
+                    original.workspace_id === workspaceId &&
+                    run.conversation_id === activeConversation &&
+                    original.conversation_id === conversationId &&
+                    (invocationOwnsChild || frameworkOwnsChild) &&
+                    task.taskScope?.workspaceId === currentWorkspaceId &&
+                    task.taskScope?.workspaceGeneration === currentWorkspaceGeneration &&
+                    source?.workspace_id === workspaceId &&
+                    source.workspace_generation === currentWorkspaceGeneration &&
+                    source.database_id === original.database_id
+                  );
+                })();
+          const previous = useToolExecutionStore.getState().tools[original.id];
+          const sameAcceptedSource =
+            previous?.workspace_generation === currentWorkspaceGeneration &&
+            previous.database_id === original.database_id &&
+            previous.workspace_id === workspaceId &&
+            previous.conversation_id === conversationId &&
+            previous.run_id === original.run_id &&
+            previous.call_id === original.call_id &&
+            previous.name === original.name &&
+            JSON.stringify(previous.owner) === JSON.stringify(original.owner);
+          if (
+            invalidInvocation ||
+            (original.owner?.kind === 'chat' && !parentAddress) ||
+            (original.owner?.kind === 'subagent' && !currentTurn && !sameAcceptedSource)
+          )
+            return;
+          const originalTurn = currentTurn || sameAcceptedSource;
+          const tool = {
+            ...original,
+            workspace_generation:
+              originalTurn && typeof original.database_id === 'string' && original.database_id
+                ? currentWorkspaceGeneration
+                : undefined,
+          };
           useToolExecutionStore.getState().ingest(tool);
           if (payload.event === 'started' && tool.owner.kind === 'chat') {
             useChatStore.getState().recordToolStart(tool.owner.message_id, tool.id);
@@ -583,6 +811,44 @@ export function useTauriChat() {
         return;
       }
       pendingCleanup.push(unlistenExec);
+      const unlistenPreview = await listen<unknown>('chat://preview', (event) => {
+        if (aborted || !isChatPreviewEnvelope(event.payload)) return;
+        if (useWorkspaceStore.getState().isLoading || useConversationStore.getState().isLoading)
+          return;
+        const preview = event.payload;
+        const scope = productDataScope(useWorkspaceStore.getState().current);
+        if (
+          scope.workspaceId !== currentWorkspaceId ||
+          scope.workspaceGeneration !== currentWorkspaceGeneration ||
+          preview.workspace_id !== currentWorkspaceId ||
+          preview.workspace_generation !== currentWorkspaceGeneration ||
+          preview.conversation_id !== useConversationStore.getState().activeId
+        )
+          return;
+        if (pendingPreview) {
+          const bytes =
+            preview.preview.kind === 'text'
+              ? new TextEncoder().encode(preview.preview.delta).byteLength
+              : 0;
+          if (
+            pendingPreview.length >= 256 ||
+            pendingPreviewBytes + bytes > PREVIEW_LIMITS.textBytes
+          ) {
+            pendingPreview = null;
+            useChatPreviewStore.getState().close();
+            return;
+          }
+          pendingPreviewBytes += bytes;
+          pendingPreview.push(preview);
+        } else {
+          useChatPreviewStore.getState().accept(preview);
+        }
+      });
+      if (aborted) {
+        unlistenPreview();
+        return;
+      }
+      pendingCleanup.push(unlistenPreview);
       try {
         const recoveryTerminalRevision = terminalProjectionRevisionRef.current;
         const submissionAtSnapshot = pendingAdmissionRef.current;
@@ -606,7 +872,10 @@ export function useTauriChat() {
             ? undefined
             : (activeConversation ?? snapshot?.conversation_id);
           const messageKey = snapshot?.root_turn_id;
-          if (conversationId || messageKey) {
+          const selectedHistory = useConversationStore.getState().history;
+          const dialogueHistory =
+            selectedHistory.dialogueOnly && selectedHistory.conversationId === activeConversation;
+          if ((conversationId || messageKey) && (!dialogueHistory || snapshot)) {
             const streamId = chatStreamId(currentWorkspaceId, conversationId, messageKey);
             const cursor = eventSequencerRef.current.cursor(streamId);
             const replay = await apiInvoke<ChatEventReplay>('replay_chat_events', {
@@ -617,7 +886,7 @@ export function useTauriChat() {
             });
             if (!aborted && setupIdentityGeneration === identityGenerationRef.current) {
               eventSequencerRef.current.ingestReplay(replay, handleEvent);
-              if (cursor > 0) {
+              if (cursor > 0 && !dialogueHistory) {
                 const projectionReplay = await apiInvoke<ChatEventReplay>('replay_chat_events', {
                   workspaceId: currentWorkspaceId,
                   conversationId,
@@ -649,7 +918,71 @@ export function useTauriChat() {
               }
             }
           }
-          if (activeConversation) {
+          if (
+            snapshot?.surface === 'gui' &&
+            !snapshot.cancellation_requested &&
+            !snapshotIsOriginalSubmission &&
+            snapshot.workspace_id === currentWorkspaceId &&
+            snapshot.conversation_id === activeConversation &&
+            !aborted &&
+            setupIdentityGeneration === identityGenerationRef.current &&
+            recoveryTerminalRevision === terminalProjectionRevisionRef.current
+          ) {
+            const previewStore = useChatPreviewStore.getState();
+            const owner = previewStore.owner;
+            const sameOwner =
+              owner?.workspace_id === currentWorkspaceId &&
+              owner.workspace_generation === currentWorkspaceGeneration &&
+              owner.conversation_id === snapshot.conversation_id &&
+              owner.turn_id === snapshot.active_turn_id &&
+              owner.message_id === snapshot.root_turn_id;
+            const activation =
+              sameOwner && !previewStore.closed
+                ? previewStore.activation
+                : previewStore.arm({
+                    workspace_id: currentWorkspaceId,
+                    workspace_generation: currentWorkspaceGeneration,
+                    conversation_id: snapshot.conversation_id,
+                    turn_id: snapshot.active_turn_id,
+                    message_id: snapshot.root_turn_id,
+                  });
+            pendingPreview = [];
+            try {
+              const preview = await apiInvoke<unknown>('get_active_chat_preview', {
+                workspaceId: currentWorkspaceId,
+                workspaceGeneration: currentWorkspaceGeneration,
+                conversationId: snapshot.conversation_id,
+                rootTurnId: snapshot.root_turn_id,
+                activeTurnId: snapshot.active_turn_id,
+              });
+              if (
+                !aborted &&
+                setupIdentityGeneration === identityGenerationRef.current &&
+                recoveryTerminalRevision === terminalProjectionRevisionRef.current &&
+                useChatPreviewStore.getState().activation === activation
+              ) {
+                useChatPreviewStore.getState().restore(preview);
+              }
+            } catch (error) {
+              if (!aborted) console.warn('[TauriChat] Failed to recover active preview:', error);
+            } finally {
+              const queued = pendingPreview;
+              pendingPreview = null;
+              if (
+                !aborted &&
+                setupIdentityGeneration === identityGenerationRef.current &&
+                useChatPreviewStore.getState().activation === activation
+              ) {
+                for (const preview of queued ?? []) useChatPreviewStore.getState().accept(preview);
+              }
+            }
+          }
+          if (
+            activeConversation &&
+            !aborted &&
+            setupIdentityGeneration === identityGenerationRef.current
+          ) {
+            refreshCurrentGuiHitl(currentWorkspaceId, activeConversation);
             await refreshFrontier(currentWorkspaceId, activeConversation);
             if (!aborted && setupIdentityGeneration === identityGenerationRef.current) {
               if (!snapshot) {
@@ -666,7 +999,10 @@ export function useTauriChat() {
     };
 
     void setupListener().catch((error) => {
-      if (!aborted) console.warn('[TauriChat] Failed to attach event listeners:', error);
+      if (!aborted) {
+        useChatPreviewStore.getState().close();
+        console.warn('[TauriChat] Failed to attach event listeners:', error);
+      }
     });
 
     return () => {
@@ -685,6 +1021,7 @@ export function useTauriChat() {
     handleEvent,
     isCurrentStreamEvent,
     refreshFrontier,
+    refreshCurrentGuiHitl,
     restoreActiveTurnRefs,
   ]);
 
@@ -720,6 +1057,7 @@ export function useTauriChat() {
       )
         return false;
       let admission: PendingChatAdmission | null = null;
+      let previewActivation: number | undefined;
       const isOriginalView = () => {
         const conversation = useConversationStore.getState();
         return (
@@ -816,6 +1154,14 @@ export function useTauriChat() {
         if (ownsAdmissionProjection()) {
           currentConversationIdRef.current = conversationId;
         }
+        if (ownsAdmissionProjection())
+          previewActivation = useChatPreviewStore.getState().arm({
+            workspace_id: workspaceId,
+            workspace_generation: workspaceScope.workspaceGeneration,
+            conversation_id: conversationId,
+            turn_id: messageKey,
+            message_id: messageKey,
+          });
         const chatResult = await apiInvoke<SendChatResult>('send_chat_message', {
           request: {
             workspaceId,
@@ -851,6 +1197,7 @@ export function useTauriChat() {
           outcome === 'task_run_conflict' ||
           outcome === 'interrupt_prompt'
         ) {
+          useChatPreviewStore.getState().close(previewActivation);
           await refreshFrontier(workspaceId, conversationId);
           if (!ownsAdmissionProjection()) {
             if (pendingAdmissionRef.current === admission) pendingAdmissionRef.current = null;
@@ -876,12 +1223,24 @@ export function useTauriChat() {
                     workspace_generation: workspaceScope.workspaceGeneration,
                     run_id: admittedRunId,
                   });
-                  if ((!receipt || receipt.run_id !== admittedRunId) && ownsPrompt()) {
+                  const acceptedRunId = receipt
+                    ? 'previous_run_id' in receipt
+                      ? receipt.previous_run_id
+                      : receipt.run_id
+                    : null;
+                  if (acceptedRunId !== admittedRunId && ownsPrompt()) {
                     throw new Error(
                       useTaskRuntimeStore.getState().error ?? '后端未确认此运行的恢复请求'
                     );
                   }
-                  if (receipt?.run_id === admittedRunId && ownsPrompt()) {
+                  if (acceptedRunId === admittedRunId && ownsPrompt()) {
+                    if (receipt && 'previous_run_id' in receipt)
+                      useToastStore
+                        .getState()
+                        .addToast(
+                          receipt.delivery.duplicate ? 'info' : 'success',
+                          taskRunFollowupNotice(receipt)
+                        );
                     useTaskRuntimeStore.getState().dismissInterruptPrompt();
                   }
                   return;
@@ -927,6 +1286,33 @@ export function useTauriChat() {
         store.addUserMessage(text || '(附件)', displayAttachments);
         currentMessageKeyRef.current = chatResult.root_turn_id ?? messageKey;
         activeTurnIdRef.current = chatResult.active_turn_id ?? messageKey;
+        if (
+          previewActivation !== undefined &&
+          useChatPreviewStore.getState().activation === previewActivation &&
+          (currentMessageKeyRef.current !== messageKey || activeTurnIdRef.current !== messageKey)
+        )
+          previewActivation = useChatPreviewStore.getState().arm({
+            workspace_id: workspaceId,
+            workspace_generation: workspaceScope.workspaceGeneration,
+            conversation_id: conversationId,
+            turn_id: activeTurnIdRef.current,
+            message_id: currentMessageKeyRef.current,
+          });
+        // Secondary committed summaries can arrive before the matching send
+        // receipt. Only this admitted original turn may bind their generation.
+        for (const tool of Object.values(useToolExecutionStore.getState().tools)) {
+          if (
+            tool.database_id &&
+            tool.workspace_id === workspaceId &&
+            tool.conversation_id === conversationId &&
+            tool.owner.kind === 'chat' &&
+            tool.owner.message_id === currentMessageKeyRef.current
+          )
+            useToolExecutionStore
+              .getState()
+              .ingest({ ...tool, workspace_generation: workspaceScope.workspaceGeneration });
+        }
+
         activeInputIdRef.current = chatResult.input_id ?? null;
         assistantIdRef.current = store.startAssistantMessage(currentMessageKeyRef.current);
         notifyDirectAccepted(captureInputProjection());
@@ -944,6 +1330,8 @@ export function useTauriChat() {
         }
         return true;
       } catch (e) {
+        if (previewActivation !== undefined)
+          useChatPreviewStore.getState().close(previewActivation);
         const mayProject = admission ? ownsAdmissionProjection() : isOriginalView();
         if (pendingAdmissionRef.current === admission) pendingAdmissionRef.current = null;
         console.error('[TauriChat] Failed to send message:', e);
@@ -1104,6 +1492,13 @@ export function useTauriChat() {
       const activeConversation = conversation.activeId;
       const workspaceScope = productDataScope(useWorkspaceStore.getState().current);
       if (
+        useWorkspaceStore.getState().isLoading ||
+        !conversationCanSend(conversation, workspaceScope) ||
+        currentWorkspaceIdRef.current !== workspaceScope.workspaceId ||
+        currentWorkspaceGenerationRef.current !== workspaceScope.workspaceGeneration
+      )
+        return false;
+      if (
         submission &&
         (submission.externalId.trim().length === 0 ||
           useWorkspaceStore.getState().isLoading ||
@@ -1219,6 +1614,8 @@ export function useTauriChat() {
 
   const sendApproval = useCallback(
     async (identity: HitlRequestIdentity, approved: boolean, reason?: string, scope?: string) => {
+      const controller = currentGuiHitlRef.current;
+      if (!controller?.canSubmit(identity)) throw new Error('原请求尚未载入或当前已不可回复');
       try {
         const receipt = await apiInvoke<{ submitted: boolean; response_target: string }>(
           'send_approval_response',
@@ -1239,7 +1636,11 @@ export function useTauriChat() {
         if (receipt?.submitted !== true || receipt.response_target !== identity.response_target) {
           throw new Error('HITL response submission was not acknowledged');
         }
-        useChatStore.getState().removeHitlRequest(identity);
+        if (currentGuiHitlRef.current === controller && controller.canSubmit(identity)) {
+          useChatStore.getState().markHitlSubmitted(identity);
+          useChatStore.getState().removeHitlRequest(identity, true);
+          void controller.refresh();
+        }
       } catch (e) {
         console.error('[TauriChat] Failed to send approval:', e);
         throw e;
@@ -1250,6 +1651,8 @@ export function useTauriChat() {
 
   const sendInput = useCallback(
     async (identity: HitlRequestIdentity, text: string) => {
+      const controller = currentGuiHitlRef.current;
+      if (!controller?.canSubmit(identity)) return false;
       const ownsPresentation = captureInputProjection();
       try {
         const receipt = await apiInvoke<{ submitted: boolean; response_target: string }>(
@@ -1269,7 +1672,11 @@ export function useTauriChat() {
         if (receipt?.submitted !== true || receipt.response_target !== identity.response_target) {
           throw new Error('HITL response submission was not acknowledged');
         }
-        useChatStore.getState().removeHitlRequest(identity);
+        if (currentGuiHitlRef.current === controller && controller.canSubmit(identity)) {
+          useChatStore.getState().markHitlSubmitted(identity);
+          useChatStore.getState().removeHitlRequest(identity, true);
+          void controller.refresh();
+        }
         return true;
       } catch (e) {
         console.error('[TauriChat] Failed to send input:', e);
@@ -1289,6 +1696,8 @@ export function useTauriChat() {
 
   const sendSelection = useCallback(
     async (identity: HitlRequestIdentity, selection: string, instructions?: string) => {
+      const controller = currentGuiHitlRef.current;
+      if (!controller?.canSubmit(identity)) return false;
       const ownsPresentation = captureInputProjection();
       try {
         const receipt = await apiInvoke<{ submitted: boolean; response_target: string }>(
@@ -1309,7 +1718,11 @@ export function useTauriChat() {
         if (receipt?.submitted !== true || receipt.response_target !== identity.response_target) {
           throw new Error('HITL response submission was not acknowledged');
         }
-        useChatStore.getState().removeHitlRequest(identity);
+        if (currentGuiHitlRef.current === controller && controller.canSubmit(identity)) {
+          useChatStore.getState().markHitlSubmitted(identity);
+          useChatStore.getState().removeHitlRequest(identity, true);
+          void controller.refresh();
+        }
         return true;
       } catch (e) {
         console.error('[TauriChat] Failed to send selection:', e);
@@ -1328,6 +1741,10 @@ export function useTauriChat() {
 
   const cancel = useCallback(async () => {
     identityGenerationRef.current += 1;
+    useChatPreviewStore.getState().close();
+    const currentConversation = useConversationStore.getState().activeId;
+    if (currentConversation)
+      refreshCurrentGuiHitl(currentWorkspaceIdRef.current, currentConversation);
     let rootTurnId = currentMessageKeyRef.current;
     let conversationId = currentConversationIdRef.current;
     try {
@@ -1402,7 +1819,7 @@ export function useTauriChat() {
       console.error('[TauriChat] Failed to cancel:', e);
       useToastStore.getState().addToast('error', `停止任务失败：${errorMessage(e)}`);
     }
-  }, [getActiveTurnSnapshot, handleEvent, restoreActiveTurnRefs]);
+  }, [getActiveTurnSnapshot, handleEvent, restoreActiveTurnRefs, refreshCurrentGuiHitl]);
 
   const isSubmitting = Boolean(
     submittingAdmission &&
@@ -1588,6 +2005,9 @@ export function useTauriChat() {
     sendApproval,
     sendInput,
     sendSelection,
+    loadCurrentGuiHitlRequest,
+    refreshCurrentGuiHitlRequests,
+    loadMoreCurrentGuiHitlRequests,
     cancel,
     queuedInputs,
     clearQueuedMessages,

@@ -42,11 +42,17 @@ const mocks = vi.hoisted(() => ({
   conversation: {
     workspaceId: 'global',
     conversations: [],
+    conversationListNextOffset: null as number | null,
+    loadingMoreConversations: false,
     sideConversations: [],
     activeId: null as string | null,
+    loadingId: null as string | null,
     isLoading: false,
     newConversationEpoch: 0,
     loadConversation: vi.fn(),
+    refreshBackgroundDialogue: vi.fn().mockResolvedValue(true),
+    loadMoreConversations: vi.fn(),
+    retainCurrentSelection: vi.fn(),
     startNew: vi.fn(),
     archiveConversation: vi.fn(),
     deleteConversation: vi.fn(),
@@ -127,11 +133,19 @@ beforeEach(() => {
   mocks.workspace.current = a;
   mocks.workspace.isLoading = false;
   mocks.conversation.workspaceId = 'a';
+  mocks.conversation.conversations = [];
+  mocks.conversation.conversationListNextOffset = null;
+  mocks.conversation.loadingMoreConversations = false;
+  mocks.conversation.loadMoreConversations.mockReset();
+  mocks.conversation.sideConversations = [];
   mocks.conversation.activeId = null;
   mocks.conversation.newConversationEpoch = 0;
   mocks.ui.navigationEpoch = 0;
   mocks.ui.beginNavigation = () => ++mocks.ui.navigationEpoch;
   mocks.conversation.loadConversation = mocks.load;
+  mocks.conversation.retainCurrentSelection.mockImplementation(
+    (id: string) => mocks.conversation.activeId === id
+  );
   mocks.workspace.switchTo = mocks.switchTo;
   mocks.list.mockImplementation(async (id: string) => (id === 'b' ? [task('remote-task')] : []));
   mocks.switchTo.mockImplementation(async (id: string) => {
@@ -161,6 +175,33 @@ beforeEach(() => {
 });
 
 describe('task and workspace navigation', () => {
+  it('renames a recent conversation by context menu or double-click in its own workspace', async () => {
+    let title = 'remote-task';
+    mocks.list.mockImplementation(async (id: string) =>
+      id === 'b' ? [task('remote-task', { title })] : []
+    );
+    mocks.conversation.renameConversation.mockImplementation(async (_id: string, name: string) => {
+      title = name;
+    });
+    const view = render(<LeftSidebar onNewTask={vi.fn()} />);
+    const row = await view.findByRole('button', { name: '打开任务 remote-task，b' });
+    fireEvent.contextMenu(row, { clientX: 30, clientY: 40 });
+    fireEvent.click(view.getByRole('button', { name: '重命名' }));
+    const input = view.getByRole('textbox', { name: '修改标题' });
+    fireEvent.change(input, { target: { value: '新的标题' } });
+    fireEvent.submit(input.closest('form')!);
+    const renamed = await view.findByRole('button', { name: '打开任务 新的标题，b' });
+    expect(mocks.conversation.renameConversation).toHaveBeenCalledExactlyOnceWith(
+      'remote-task',
+      '新的标题',
+      { workspaceId: 'b', workspaceGeneration: 'b-v1' }
+    );
+    fireEvent.doubleClick(renamed);
+    expect(view.getByRole('textbox', { name: '修改标题' })).toHaveProperty('value', '新的标题');
+    fireEvent.keyDown(view.getByRole('textbox', { name: '修改标题' }), { key: 'Escape' });
+    expect(view.queryByRole('textbox', { name: '修改标题' })).toBeNull();
+    expect(mocks.switchTo).not.toHaveBeenCalled();
+  });
   it('offers reconnect for a remote recent-task transition without loading the old chat', async () => {
     const remote = {
       ...workspace('b'),
@@ -299,7 +340,7 @@ describe('task and workspace navigation', () => {
       goal: `运行 ${id}`,
       goal_revision: 1,
       goal_sha256: `goal-${id}`,
-      plan_id: null,
+
       route: 'agent_task_plan',
       attended_mode: 'attended',
       created_at: '2026-10-31T15:17:00Z',
@@ -327,7 +368,12 @@ describe('task and workspace navigation', () => {
       const view = render(<LeftSidebar onNewTask={vi.fn()} />);
       fireEvent.click(await view.findByRole('button', { name: '打开任务 运行 failed-recent，a' }));
       await act(async () => {});
-      expect(mocks.load).toHaveBeenCalledExactlyOnceWith(original.conversation_id);
+      expect(mocks.load).toHaveBeenCalledExactlyOnceWith(
+        original.conversation_id,
+        undefined,
+        false,
+        expect.any(Function)
+      );
       expect(mocks.loadByRun).not.toHaveBeenCalled();
       expect(mocks.openChat).not.toHaveBeenCalled();
       expect(mocks.openTasks).not.toHaveBeenCalled();
@@ -356,7 +402,12 @@ describe('task and workspace navigation', () => {
       const view = render(<LeftSidebar onNewTask={vi.fn()} />);
       fireEvent.click(await view.findByRole('button', { name: '打开任务 ordinary-unreadable，a' }));
       await act(async () => {});
-      expect(mocks.load).toHaveBeenCalledExactlyOnceWith(conversationId);
+      expect(mocks.load).toHaveBeenCalledExactlyOnceWith(
+        conversationId,
+        undefined,
+        false,
+        expect.any(Function)
+      );
       expect(mocks.conversation.activeId).toBe(previousId);
       expect(mocks.loadByRun).not.toHaveBeenCalled();
       expect(mocks.openChat).not.toHaveBeenCalled();
@@ -435,7 +486,12 @@ describe('task and workspace navigation', () => {
     const view = render(<LeftSidebar onNewTask={vi.fn()} />);
     fireEvent.click(await view.findByRole('button', { name: '打开任务 ordinary-readable，a' }));
     await waitFor(() => expect(mocks.openChat).toHaveBeenCalledOnce());
-    expect(mocks.load).toHaveBeenCalledExactlyOnceWith('ordinary-readable');
+    expect(mocks.load).toHaveBeenCalledExactlyOnceWith(
+      'ordinary-readable',
+      undefined,
+      false,
+      expect.any(Function)
+    );
     expect(mocks.loadByRun).not.toHaveBeenCalled();
     expect(mocks.openTasks).not.toHaveBeenCalled();
     expect(mocks.toast).not.toHaveBeenCalled();
@@ -529,7 +585,30 @@ describe('task and workspace navigation', () => {
         'second'
       )
     );
-    expect(mocks.load).toHaveBeenCalledExactlyOnceWith('channel:sha256:shared');
+    expect(mocks.load).toHaveBeenCalledExactlyOnceWith(
+      'channel:sha256:shared',
+      undefined,
+      false,
+      expect.any(Function)
+    );
+  });
+  it('shows an Interrupted TaskRun as terminal recent history without offering resume there', async () => {
+    const interrupted = {
+      ...run('interrupted-recent', 'channel:sha256:interrupted'),
+      status: 'interrupted' as const,
+    };
+    mocks.list.mockResolvedValue([]);
+    mocks.listRuns.mockImplementation(async (scope: { workspaceId: string }) => ({
+      items: scope.workspaceId === 'a' ? [interrupted] : [],
+      next_continuation: null,
+    }));
+
+    const view = render(<LeftSidebar onNewTask={vi.fn()} />);
+    const item = await view.findByRole('button', {
+      name: '打开任务 运行 interrupted-recent，a',
+    });
+    expect(item.textContent).toContain('IM · 已中断');
+    expect(view.queryByRole('button', { name: '继续执行原运行' })).toBeNull();
   });
   it('rejects a delayed run page after its workspace generation has changed', async () => {
     mocks.list.mockResolvedValue([]);
@@ -589,6 +668,41 @@ describe('task and workspace navigation', () => {
       8
     );
   });
+  it.each(['channel:sender', 'cron:task:slot'])(
+    '补读新落盘的 %s 会话，并在完成时刷新已打开的主聊天',
+    async (id) => {
+      vi.useFakeTimers();
+      try {
+        const running = { ...run('observed', id), status: 'running' as const };
+        const completed = { ...running, status: 'completed' as const };
+        let current = running as TaskRun;
+        mocks.conversation.activeId = id;
+        mocks.list.mockResolvedValue([]);
+        mocks.listRuns.mockImplementation(async (scope: { workspaceId: string }) => ({
+          items: scope.workspaceId === 'a' ? [current] : [],
+          next_continuation: null,
+        }));
+        render(<LeftSidebar onNewTask={vi.fn()} />);
+        await act(async () => vi.advanceTimersByTime(1000));
+        expect(mocks.conversation.refreshBackgroundDialogue).not.toHaveBeenCalled();
+        current = completed;
+        mocks.list.mockImplementation(async (workspaceId: string) =>
+          workspaceId === 'a' ? [task(id)] : []
+        );
+        await act(async () => vi.advanceTimersByTime(5000));
+        await act(async () => vi.advanceTimersByTime(500));
+        expect(mocks.conversation.refreshBackgroundDialogue).toHaveBeenCalledExactlyOnceWith(
+          { workspaceId: 'a', workspaceGeneration: 'a-v1' },
+          completed
+        );
+        await act(async () => vi.advanceTimersByTime(6000));
+        expect(mocks.conversation.refreshBackgroundDialogue).toHaveBeenCalledTimes(1);
+        expect(mocks.loadByRun).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
   it('stops hidden polling and refreshes immediately when the page becomes visible', async () => {
     mocks.list.mockResolvedValue([]);
     const view = render(<LeftSidebar onNewTask={vi.fn()} />);
@@ -679,7 +793,12 @@ describe('task and workspace navigation', () => {
     expect(mocks.switchTo).toHaveBeenCalledWith('b', undefined, 'b-v1');
     expect(mocks.load).not.toHaveBeenCalled();
     await act(async () => transition.resolve());
-    expect(mocks.load).toHaveBeenCalledExactlyOnceWith('remote-task');
+    expect(mocks.load).toHaveBeenCalledExactlyOnceWith(
+      'remote-task',
+      undefined,
+      false,
+      expect.any(Function)
+    );
     expect(mocks.openChat).toHaveBeenCalledOnce();
   });
   it('does not load the old task after a newer new-task intent', async () => {
@@ -767,7 +886,14 @@ describe('task and workspace navigation', () => {
       const row = label.closest('[role="button"]');
       if (!row) throw new Error('Search row missing');
       fireEvent.click(row);
-      await waitFor(() => expect(mocks.load).toHaveBeenCalledWith('search-result'));
+      await waitFor(() =>
+        expect(mocks.load).toHaveBeenCalledWith(
+          'search-result',
+          undefined,
+          false,
+          expect.any(Function)
+        )
+      );
       mocks.load.mockClear();
       const next = workspace(replacement === 'different workspace' ? 'b' : 'a');
       if (replacement === 'same id new generation') next.product_data_generation = 'a-v2';
@@ -796,4 +922,129 @@ it('最近任务可以折叠和重新展开，不重新请求或改变工作空�
   expect(toggle.getAttribute('aria-expanded')).toBe('true');
   expect(view.getByRole('button', { name: '打开任务 collapsible，a' })).toBe(item);
   expect(mocks.list.mock.calls.length).toBe(calls);
+});
+
+it('shows all active workspace conversations without a recent/archive subheading', () => {
+  mocks.workspace.current = workspace('a');
+  mocks.workspace.workspaces = [workspace('a')];
+  mocks.conversation.conversations = Array.from({ length: 7 }, (_, i) => ({
+    id: `active-${i}`,
+    title: `活跃会话${i}`,
+    messageCount: 2,
+    archived: false,
+  })) as never;
+  const view = render(<LeftSidebar onNewTask={() => undefined} />);
+  fireEvent.click(view.getByRole('button', { name: '打开工作空间 a' }));
+  expect(view.queryByText('最近会话')).toBeNull();
+  expect(view.queryByText('管理归档')).toBeNull();
+  expect(view.getByRole('button', { name: '打开会话 活跃会话6' })).toBeTruthy();
+});
+
+it('loads the next conversation metadata page from the expanded workspace list', () => {
+  mocks.workspace.current = workspace('a');
+  mocks.workspace.workspaces = [workspace('a')];
+  mocks.conversation.conversationListNextOffset = 50;
+  const view = render(<LeftSidebar onNewTask={() => undefined} />);
+  fireEvent.click(view.getByRole('button', { name: '打开工作空间 a' }));
+  fireEvent.click(view.getByRole('button', { name: '查看更多对话' }));
+  expect(mocks.conversation.loadMoreConversations).toHaveBeenCalledTimes(1);
+});
+
+it('keeps internal Subagent sessions out of recent tasks and workspace history', async () => {
+  mocks.workspace.workspaces = [workspace('a')];
+  const rows = [
+    task('primary', { title: '主会话', message_count: 149 }),
+    task('agent_session-00000000-0000-4000-8000-000000000001', { title: '', message_count: 252 }),
+    task('agent_session-00000000-0000-4000-8000-000000000002', { title: '', message_count: 178 }),
+    task('agent_session-00000000-0000-4000-8000-000000000003', { title: '', message_count: 148 }),
+  ];
+  mocks.list.mockImplementation(async (id: string) => (id === 'a' ? rows : []));
+  mocks.conversation.conversations = rows.map((row) => ({
+    id: row.conversation_id,
+    title: row.title,
+    messageCount: row.message_count,
+  })) as never;
+  const view = render(<LeftSidebar onNewTask={() => undefined} />);
+  fireEvent.click(view.getByRole('button', { name: '打开工作空间 a' }));
+
+  expect(await view.findByRole('button', { name: '打开任务 主会话，a' })).toBeTruthy();
+  expect(view.getByRole('button', { name: '打开会话 主会话' })).toBeTruthy();
+  expect(view.queryAllByRole('button', { name: '打开任务 新任务，a' })).toHaveLength(0);
+  expect(view.queryAllByRole('button', { name: '打开会话 新对话' })).toHaveLength(0);
+});
+
+it('filters Subagent sessions from sidebar search by identity rather than title', async () => {
+  mocks.search.mockResolvedValue([
+    task('agent_session-user-label', { title: '项目会话' }),
+    task('agent_session-00000000-0000-4000-8000-000000000001', { title: 'explorer 搜索命中' }),
+  ]);
+  const view = render(<LeftSidebar onNewTask={() => undefined} />);
+  fireEvent.change(view.getByRole('textbox', { name: '搜索任务或工作空间' }), {
+    target: { value: '搜索' },
+  });
+
+  expect(await view.findByText('项目会话')).toBeTruthy();
+  expect(view.queryByText('explorer 搜索命中')).toBeNull();
+});
+
+it('opens admitted workspace history before slow Agent restoration returns', async () => {
+  mocks.workspace.current = workspace('a');
+  mocks.workspace.workspaces = [workspace('a')];
+  mocks.conversation.conversations = [
+    { id: 'history', title: '慢恢复历史', messageCount: 2, archived: false },
+  ] as never;
+  let finish: (value: boolean) => void = () => undefined;
+  mocks.load.mockImplementationOnce(
+    (_id: string, _guard: unknown, _defer: boolean, onProjected: () => void) => {
+      onProjected();
+      return new Promise<boolean>((resolve) => {
+        finish = resolve;
+      });
+    }
+  );
+  const view = render(<LeftSidebar onNewTask={() => undefined} />);
+  fireEvent.click(view.getByRole('button', { name: '打开工作空间 a' }));
+  fireEvent.click(view.getByRole('button', { name: '打开会话 慢恢复历史' }));
+  expect(mocks.openChat).toHaveBeenCalled();
+  await act(async () => {
+    finish(true);
+  });
+});
+
+it('reopens the selected conversation from another workbench without reloading its context', () => {
+  mocks.workspace.current = workspace('a');
+  mocks.workspace.workspaces = [workspace('a')];
+  mocks.conversation.activeId = 'selected';
+  mocks.conversation.conversations = [
+    { id: 'selected', title: '已选择的会话', messageCount: 2, archived: false },
+  ] as never;
+  const view = render(<LeftSidebar onNewTask={() => undefined} />);
+  fireEvent.click(view.getByRole('button', { name: '打开工作空间 a' }));
+  fireEvent.click(view.getByRole('button', { name: '打开会话 已选择的会话' }));
+  expect(mocks.openChat).toHaveBeenCalledTimes(1);
+  expect(mocks.load).not.toHaveBeenCalled();
+});
+
+it('shows the chat while the selected conversation is loading so its approvals can be answered', async () => {
+  mocks.workspace.current = workspace('a');
+  mocks.workspace.workspaces = [workspace('a')];
+  mocks.conversation.conversations = [
+    { id: 'waiting', title: '待审批的会话', archived: false },
+  ] as never;
+  let finish!: (loaded: boolean) => void;
+  mocks.load.mockImplementationOnce((id: string) => {
+    mocks.conversation.loadingId = id;
+    return new Promise<boolean>((resolve) => {
+      finish = resolve;
+    });
+  });
+  const view = render(<LeftSidebar onNewTask={() => undefined} />);
+  fireEvent.click(view.getByRole('button', { name: '打开工作空间 a' }));
+  fireEvent.click(view.getByRole('button', { name: '打开会话 待审批的会话' }));
+  expect(mocks.openChat).toHaveBeenCalledOnce();
+  await act(async () => {
+    mocks.conversation.loadingId = null;
+    finish(false);
+  });
+  expect(mocks.openChat).toHaveBeenCalledOnce();
 });

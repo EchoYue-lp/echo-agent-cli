@@ -12,10 +12,11 @@ import { useChatStore } from '../../stores/chatStore';
 import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { useSubagentRunStore } from '../../stores/subagentRunStore';
 import { useToolExecutionStore } from '../../stores/toolExecutionStore';
-import type { AssistantMessageBlock } from '../../types/api';
+import type { AssistantMessageBlock, ChatMessage, HitlRequestIdentity } from '../../types/api';
 import { MessageBubble } from './MessageBubble';
 import { NativeMessageTimeline } from './NativeMessageTimeline';
 import { chatMessagesToSaved } from '../../stores/conversationStore';
+import { presentationRecordFromEnvelope } from '../../lib/nativePresentation';
 
 function block(
   block_id: string,
@@ -55,14 +56,251 @@ describe('原生消息时间线', () => {
     const message = useChatStore.getState().messages.at(-1);
     if (!message) throw new Error('missing assistant');
     const { container } = render(<MessageBubble message={message} />);
+    for (const button of screen.getAllByRole('button', { name: '展开中间过程' }))
+      fireEvent.click(button);
     const text = container.textContent ?? '';
-    expect(text.indexOf('先检查文件。')).toBeLessThan(text.indexOf('状态未恢复'));
-    expect(text.indexOf('状态未恢复')).toBeLessThan(text.indexOf('发现配置冲突。'));
-    expect(screen.queryByText('原生思考摘要')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '展开思考' }));
+    expect(text.indexOf('先检查文件。')).toBeLessThan(text.indexOf('详情未恢复'));
+    expect(text.indexOf('详情未恢复')).toBeLessThan(text.indexOf('发现配置冲突。'));
+    // 行内先显示公开预览，完整原文默认收起；展开后同一文本出现两处。
     expect(screen.getByText('原生思考摘要')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '折叠思考' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '展开思考' }));
+    expect(screen.getAllByText('原生思考摘要')).toHaveLength(2);
     expect(message.content).toBe('');
     expect(message.isStreaming).toBe(true);
+  });
+
+  it('真实人工请求成为提问行，只在原队列仍存在时可打开原弹窗', () => {
+    const identity: HitlRequestIdentity = {
+      request_id: 'req-1',
+      response_target: 'target-1',
+      scope: {
+        workspace_id: 'w',
+        host_generation: 'g',
+        conversation_id: 'c',
+        root_turn_id: 't',
+        turn_id: 't',
+      },
+      kind: 'input',
+    };
+    useChatStore.getState().enqueueHitlRequest({
+      kind: 'input',
+      identity,
+      requestId: 'req-1',
+      prompt: '是否保留旧配置？',
+    });
+    const message: ChatMessage = {
+      id: 'question-message',
+      role: 'assistant',
+      content: '',
+      timestamp: 1,
+      turnSource: {
+        workspace_id: 'w',
+        conversation_id: 'c',
+        root_turn_id: 't',
+        turn_id: 't',
+        execution_id: 'e',
+      },
+      assistantBlocks: [
+        {
+          block: {
+            block_id: 'body',
+            request_id: 'r',
+            sequence: 0,
+            phase: 'commentary',
+            delta: '等待你的决定',
+            complete: true,
+            provider: null,
+            reasoning: null,
+          },
+          content: '等待你的决定',
+          journal_source: { stream_id: 'stream', sequence: 3 },
+        },
+      ],
+      executionSteps: [{ type: 'assistant', index: 0 }],
+      presentationRecords: [
+        {
+          cursor: { stream_id: 'stream', sequence: 2 },
+          event_id: 'question-event',
+          content_hash: 'hash',
+          timestamp: '2026-01-01T00:00:00Z',
+          scope: {
+            workspace_id: 'w',
+            conversation_id: 'c',
+            root_turn_id: 't',
+            turn_id: 't',
+            message_id: 't',
+          },
+          payload: {
+            kind: 'question_request',
+            data: { request_id: 'req-1', identity, prompt: '是否保留旧配置？' },
+          },
+        },
+      ],
+    };
+    expect(useChatStore.getState().pendingHitlRequests).toHaveLength(1);
+    render(<NativeMessageTimeline message={message} />);
+    expect(screen.getByText('补充信息 · 是否保留旧配置？')).toBeTruthy();
+    expect(screen.getByText('等待你回答')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /补充信息/ }));
+    expect(useChatStore.getState().focusedHitlIdentity).toEqual(identity);
+  });
+
+  it.each([
+    [undefined, '请求结果未记录'],
+    ['approved', '已批准'],
+    ['rejected', '已拒绝'],
+    ['cancelled', '已取消'],
+    ['timed_out', '已超时'],
+    ['unavailable', '请求未完成'],
+  ] as const)('请求释放后按原记录显示结果：%s', (outcome, label) => {
+    const identity: HitlRequestIdentity = {
+      request_id: 'req-2',
+      response_target: 'target-2',
+      scope: {
+        workspace_id: 'w',
+        host_generation: 'g',
+        conversation_id: 'c',
+        root_turn_id: 't',
+        turn_id: 't',
+      },
+      kind: 'approval',
+    };
+    const message: ChatMessage = {
+      id: 'released-question',
+      role: 'assistant',
+      content: '',
+      timestamp: 1,
+      turnSource: {
+        workspace_id: 'w',
+        conversation_id: 'c',
+        root_turn_id: 't',
+        turn_id: 't',
+        execution_id: 'e',
+      },
+      assistantBlocks: [
+        {
+          block: {
+            block_id: 'body',
+            request_id: 'r',
+            sequence: 0,
+            phase: 'commentary',
+            delta: '已结束等待',
+            complete: true,
+            provider: null,
+            reasoning: null,
+          },
+          content: '已结束等待',
+          journal_source: { stream_id: 'stream', sequence: 6 },
+        },
+      ],
+      executionSteps: [{ type: 'assistant', index: 0 }],
+      presentationRecords: [
+        {
+          cursor: { stream_id: 'stream', sequence: 2 },
+          event_id: 'question-request',
+          content_hash: 'hash',
+          timestamp: '2026-01-01T00:00:00Z',
+          scope: {
+            workspace_id: 'w',
+            conversation_id: 'c',
+            root_turn_id: 't',
+            turn_id: 't',
+            message_id: 't',
+          },
+          payload: {
+            kind: 'question_request',
+            data: { request_id: 'req-2', identity, prompt: '是否执行破坏性命令？' },
+          },
+        },
+        ...[undefined, outcome, undefined].map((value, index) => ({
+          cursor: { stream_id: 'stream', sequence: index + 3 },
+          event_id: `question-released-${index}`,
+          content_hash: 'hash',
+          timestamp: '2026-01-01T00:00:00Z',
+          scope: {
+            workspace_id: 'w',
+            conversation_id: 'c',
+            root_turn_id: 't',
+            turn_id: 't',
+            message_id: 't',
+          },
+          payload: {
+            kind: 'question_released' as const,
+            data: { identity, ...(value ? { outcome: value } : {}) },
+          },
+        })),
+      ],
+    };
+    if (outcome === 'approved') {
+      const cold = message.presentationRecords?.find(
+        (record) => record.payload.kind === 'question_request'
+      );
+      if (!cold || cold.payload.kind !== 'question_request')
+        throw new Error('missing cold request');
+      cold.payload.data.prompt = `\uFEFF${'🙂'.repeat(499)}…`;
+      const live = presentationRecordFromEnvelope({
+        schema_version: 1,
+        event_id: 'live-question',
+        content_hash: 'live-hash',
+        stream_id: 'stream',
+        sequence: 1,
+        timestamp: '2026-01-01T00:00:00Z',
+        workspace_id: 'w',
+        conversation_id: 'c',
+        root_turn_id: 't',
+        turn_id: 't',
+        message_id: 't',
+        payload: {
+          source: 'approval_request',
+          event: {
+            request_id: identity.request_id,
+            identity,
+            tool_name: 'shell',
+            args: {},
+            prompt: `\u0085  \uFEFF${'🙂'.repeat(501)}  \u0085`,
+          },
+        },
+      });
+      if (!live || live.payload.kind !== 'question_request')
+        throw new Error('missing live request');
+      expect(live.payload.data.prompt).toBe(cold.payload.data.prompt);
+      expect([...live.payload.data.prompt]).toHaveLength(501);
+      message.presentationRecords?.push(live);
+    }
+    const { rerender } = render(<NativeMessageTimeline message={message} />);
+    fireEvent.click(screen.getByRole('button', { name: '展开中间过程' }));
+    expect(screen.getAllByText(/^操作确认 · /)).toHaveLength(1);
+    if (outcome !== 'approved')
+      expect(screen.getByText('操作确认 · 是否执行破坏性命令？')).toBeTruthy();
+    expect(screen.getByText(label)).toBeTruthy();
+    expect(screen.queryByText('已回答')).toBeNull();
+    if (outcome !== 'approved') expect(screen.queryByText('已批准')).toBeNull();
+    if (outcome === 'approved') {
+      const release = message.presentationRecords?.find(
+        (record) => record.payload.kind === 'question_released'
+      );
+      if (!release || release.payload.kind !== 'question_released')
+        throw new Error('missing release fixture');
+      rerender(
+        <NativeMessageTimeline
+          message={{
+            ...message,
+            presentationRecords: [
+              ...(message.presentationRecords ?? []),
+              {
+                ...release,
+                event_id: 'conflicting-outcome',
+                cursor: { stream_id: 'stream', sequence: 7 },
+                payload: { kind: 'question_released', data: { identity, outcome: 'rejected' } },
+              },
+            ],
+          }}
+        />
+      );
+      expect(screen.getByText('请求结果冲突')).toBeTruthy();
+      expect(screen.queryByText('已批准')).toBeNull();
+    }
   });
 
   it('候选块即便 complete 也不公开最终正文或赋予分叉资格', () => {
@@ -73,14 +311,14 @@ describe('原生消息时间线', () => {
     if (!message) throw new Error('missing assistant');
     const { rerender } = render(<MessageBubble message={message} onFork={vi.fn()} />);
     expect(screen.queryByText('尚未校验的候选')).toBeNull();
-    expect(screen.queryByRole('button', { name: '分叉会话' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '分拆对话' })).toBeNull();
     store.applyFinalAnswer('native', '运行时确认后的最终回答');
     const confirmed = useChatStore.getState().messages.at(-1);
     if (!confirmed) throw new Error('missing confirmed assistant');
     rerender(<MessageBubble message={confirmed} onFork={vi.fn()} />);
     expect(screen.queryByText('尚未校验的候选')).toBeNull();
     expect(screen.getByText('运行时确认后的最终回答')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '分叉会话' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '分拆对话' })).toBeTruthy();
   });
 
   it('增量身份不混请求，完成后拒绝迟到增量，序列与原始字段无损进入 UI DTO', () => {
@@ -119,7 +357,7 @@ describe('原生消息时间线', () => {
     const failed = useChatStore.getState().messages.at(-1);
     if (!failed) throw new Error('missing failed assistant');
     const { rerender, container } = render(<MessageBubble message={failed} onFork={vi.fn()} />);
-    expect(screen.queryByRole('button', { name: '分叉会话' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '分拆对话' })).toBeNull();
     rerender(
       <MessageBubble
         message={{
@@ -147,7 +385,7 @@ describe('原生消息时间线', () => {
     expect(container.childElementCount).toBe(0);
   });
 
-  it('工具前typed Reasoning空delta独立折叠并仅呈现thinking和公开summary，Unknown保普通正文', () => {
+  it('工具前typed Reasoning空delta逐项成行并仅呈现thinking和公开summary，Unknown保普通正文', () => {
     const signed = {
       ...block('mixed-original-reasoning-0', 'reasoning', '', 0),
       request_id: 'resource-chain-request-1',
@@ -200,14 +438,16 @@ describe('原生消息时间线', () => {
     const original = JSON.stringify(message);
     const { container } = render(<NativeMessageTimeline message={message} />);
     expect(screen.getByText(body.delta)).toBeTruthy();
-    expect(screen.queryByText('原签名推理🙂')).toBeNull();
-    expect(screen.queryByText('native-copy-summary')).toBeNull();
-    const foldButtons = screen.getAllByRole('button', { name: /^展开思考/ });
-    // 连续Reasoning共用一个过程入口，全部公开内容仍须原序保留。
-    expect(foldButtons).toHaveLength(1);
-    for (const button of foldButtons) fireEvent.click(button);
+    // 两个公开 Reasoning 各自成行：行内只有 96 字预览，完整原文默认收起。
+    for (const button of screen.getAllByRole('button', { name: '展开中间过程' }))
+      fireEvent.click(button);
     expect(screen.getByText('原签名推理🙂')).toBeTruthy();
     expect(screen.getByText('native-copy-summary')).toBeTruthy();
+    const foldButtons = screen.getAllByRole('button', { name: /^展开思考/ });
+    expect(foldButtons).toHaveLength(2);
+    for (const button of foldButtons) fireEvent.click(button);
+    expect(screen.getAllByText('原签名推理🙂')).toHaveLength(2);
+    expect(screen.getAllByText('native-copy-summary')).toHaveLength(2);
     expect(screen.queryByText('native-copy-signature')).toBeNull();
     expect(screen.queryByText('native-copy-redacted')).toBeNull();
     expect(screen.queryByText('native-copy-encrypted')).toBeNull();
@@ -223,7 +463,7 @@ describe('原生消息时间线', () => {
     }
     expect(displayed.indexOf('原签名推理🙂')).toBeLessThan(displayed.indexOf(body.delta));
     expect(displayed.indexOf('native-copy-summary')).toBeLessThan(displayed.indexOf(body.delta));
-    expect(displayed.indexOf(body.delta)).toBeLessThan(displayed.indexOf('状态未恢复'));
+    expect(displayed.indexOf(body.delta)).toBeLessThan(displayed.indexOf('详情未恢复'));
     expect(JSON.stringify(message)).toBe(original);
     expect(message.assistantBlocks.map((view) => view.block.phase)).toEqual([
       'reasoning',

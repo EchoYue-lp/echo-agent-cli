@@ -3,8 +3,8 @@
 ## 内容边界
 
 EKO 不随应用捆绑 Skill，也不从源码树、Tauri resources 或默认 catalog 加载 Skill。
-产品运行时消费三类外部内容：用户安装到 `~/.eko/skills/` 的独立 Skill、当前项目
-`<project>/.eko/skills/` 的项目 Skill，以及 Plugin generation 提供的 Skill。仓库根
+产品运行时消费三类外部内容：用户安装到 `~/.echo/skills/` 的独立 Skill、当前项目
+`<project>/.echo/skills/` 的项目 Skill，以及 Plugin generation 提供的 Skill。仓库根
 `.agents/skills/` 只指导 EKO 开发，不进入产品运行时。
 
 SkillsHub 负责独立 Skill 的安装、启停、卸载、上游记录和 surface 投影；PluginRuntime
@@ -18,7 +18,7 @@ SkillsHub 负责独立 Skill 的安装、启停、卸载、上游记录和 surfa
 
 ## enabled-skills.json
 
-`~/.eko/enabled-skills.json` 是外部 Skill 启用选择的唯一持久事实。当前 version 3：
+`~/.echo/enabled-skills.json` 是外部 Skill 启用选择的唯一持久事实。当前 version 3：
 
 ```json
 {
@@ -51,12 +51,12 @@ GUI、TUI、CLI/JSONL 和 channel 使用同一服务。文件已写但某个 run
 配置不回滚；下一次 Skill 操作、应用启动或 workspace load 会重新收敛。typed receipt 会分别
 报告 artifact 结果与逐 target runtime settlement，不保存精确重放状态。
 
-项目 Skill 不写入 `enabled-skills.json`。Agent 创建时从当前项目根的 `.eko/skills/` 发现并
+项目 Skill 不写入 `enabled-skills.json`。Agent 创建时从当前项目根的 `.echo/skills/` 发现并
 加载它们；项目根到当前工作目录的 `AGENTS.md`/`AGENTS.override.md` 链也在同一 instruction
 projection 中生效。项目 Skill 的内容和更新由项目仓库负责，用户 Skill 的 install/sync 命令
 不会覆盖或卸载它们。
 
-同名 Skill 的加载优先级固定为项目 `.eko/skills/`、Plugin Skill、用户 `~/.eko/skills/`；
+同名 Skill 的加载优先级固定为项目 `.echo/skills/`、Plugin Skill、用户 `~/.echo/skills/`；
 较高优先级的 descriptor 已存在时，较低优先级内容不会覆盖它。
 
 ## SKILL.md 格式

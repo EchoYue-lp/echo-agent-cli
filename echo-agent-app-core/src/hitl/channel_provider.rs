@@ -1,6 +1,7 @@
 //! Per-sender HumanLoopProvider for text-based IM channels.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{
@@ -15,9 +16,41 @@ use tokio::sync::{broadcast, oneshot};
 
 struct PendingChannelRequest {
     request_id: String,
+    // Immutable original wire rendering/options for this sender. Eligibility
+    // comes from its canonical SQL receipt, not this transport copy.
     request: HumanLoopRequest,
     identity: HitlRequestIdentity,
     response_tx: oneshot::Sender<Result<HumanLoopResponse, echo_agent::error::ReactError>>,
+    expires_at: tokio::time::Instant,
+    cancelled: Arc<AtomicBool>,
+    canonical: Option<CanonicalRequest>,
+}
+
+/// An immutable original-generation locator, not a pending-state mirror.
+#[derive(Clone)]
+struct CanonicalRequest {
+    log: Arc<crate::chat_event_log::ChatEventLog>,
+    receipt: crate::chat_event_log::HitlRequestReceipt,
+}
+impl CanonicalRequest {
+    fn is_pending(&self) -> echo_agent::error::Result<bool> {
+        self.log
+            .hitl_request_is_pending(&self.receipt)
+            .map_err(|error| {
+                echo_agent::error::ReactError::Other(format!(
+                    "original canonical HITL wait unavailable: {error}"
+                ))
+            })
+    }
+}
+impl PendingChannelRequest {
+    fn canonical_is_pending(&self) -> echo_agent::error::Result<bool> {
+        self.canonical
+            .as_ref()
+            .map(CanonicalRequest::is_pending)
+            .transpose()
+            .map(|pending| pending.unwrap_or(true))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +65,9 @@ struct ChannelHumanLoopState {
     close_reason: Option<String>,
     pending: VecDeque<PendingChannelRequest>,
     reserved_ids: HashSet<String>,
+    // Keep the original transport token until the paired owner's outcome
+    // callback, which runs after the response sender leaves the queue.
+    canonical_receipts: HashMap<String, CanonicalRequest>,
 }
 
 struct ChannelRequestReservation {
@@ -75,14 +111,82 @@ impl Drop for ChannelRequestReservation {
     }
 }
 
+#[cfg(feature = "channels")]
+struct ChannelPromptGuard {
+    state: Arc<Mutex<ChannelHumanLoopState>>,
+    identity: HitlRequestIdentity,
+}
+#[cfg(feature = "channels")]
+impl std::fmt::Debug for ChannelPromptGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChannelPromptGuard")
+    }
+}
+#[async_trait::async_trait]
+#[cfg(feature = "channels")]
+impl echo_agent::channels::OutboundSendObserver for ChannelPromptGuard {
+    fn is_control(&self) -> bool {
+        true
+    }
+    async fn started(&self) -> echo_agent::error::Result<bool> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let pending = state.pending.iter().find(|pending| {
+            pending.identity == self.identity
+                && !pending.response_tx.is_closed()
+                && tokio::time::Instant::now() < pending.expires_at
+        });
+        match pending {
+            Some(pending) if state.accepting => pending.canonical_is_pending(),
+            _ => Ok(false),
+        }
+    }
+    async fn before_network(&self) -> echo_agent::error::Result<bool> {
+        self.started().await
+    }
+    async fn finished(
+        &self,
+        _outcome: echo_agent::channels::OutboundSendOutcome,
+    ) -> echo_agent::error::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct ChannelHumanLoopProvider {
     state: Arc<Mutex<ChannelHumanLoopState>>,
     prompt_tx: broadcast::Sender<String>,
     scope: HitlRequestScope,
     scope_resolver: Option<super::HitlScopeResolver>,
+    journal: Option<Arc<crate::chat_event_log::ChatEventLog>>,
 }
 
 impl ChannelHumanLoopProvider {
+    /// 从原 provider 的确切提示取得资格；不从文本重建 request/scope。
+    #[cfg(feature = "channels")]
+    pub(crate) fn prompt_guard(
+        &self,
+        prompt: &str,
+        expected: Option<&super::HitlRequestScope>,
+    ) -> Option<Arc<dyn echo_agent::channels::OutboundSendObserver>> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state
+            .pending
+            .iter()
+            .find(|pending| {
+                format_prompt(&pending.identity.response_target, &pending.request) == prompt
+                    && expected.is_none_or(|scope| {
+                        pending.identity.scope.workspace_id == scope.workspace_id
+                            && pending.identity.scope.conversation_id == scope.conversation_id
+                            && pending.identity.scope.root_turn_id == scope.root_turn_id
+                    })
+            })
+            .filter(|pending| pending.canonical_is_pending().unwrap_or(false))
+            .map(|pending| {
+                Arc::new(ChannelPromptGuard {
+                    state: self.state.clone(),
+                    identity: pending.identity.clone(),
+                }) as Arc<dyn echo_agent::channels::OutboundSendObserver>
+            })
+    }
     pub fn new() -> Self {
         let (prompt_tx, _) = broadcast::channel(8);
         Self {
@@ -91,10 +195,12 @@ impl ChannelHumanLoopProvider {
                 close_reason: None,
                 pending: VecDeque::new(),
                 reserved_ids: HashSet::new(),
+                canonical_receipts: HashMap::new(),
             })),
             prompt_tx,
             scope: HitlRequestScope::default(),
             scope_resolver: None,
+            journal: None,
         }
     }
 
@@ -103,16 +209,43 @@ impl ChannelHumanLoopProvider {
         self
     }
 
+    pub fn with_journal(mut self, journal: Arc<crate::chat_event_log::ChatEventLog>) -> Self {
+        self.journal = Some(journal);
+        self
+    }
+
+    /// Reuse the original pending requests and prompt transport while one
+    /// admitted operation keeps its own immutable publication store.
+    #[cfg(any(feature = "channels", test))]
+    pub(crate) fn journal_view(&self, journal: Arc<crate::chat_event_log::ChatEventLog>) -> Self {
+        Self {
+            state: self.state.clone(),
+            prompt_tx: self.prompt_tx.clone(),
+            scope: self.scope.clone(),
+            scope_resolver: self.scope_resolver.clone(),
+            journal: Some(journal),
+        }
+    }
+
+    #[cfg(feature = "channels")]
+    pub(crate) fn entry_scope_resolver(&self) -> super::HitlScopeResolver {
+        self.scope_resolver.clone().unwrap_or_else(|| {
+            let scope = self.scope.clone();
+            Arc::new(move || Ok(scope.clone()))
+        })
+    }
+
     pub fn with_scope_resolver(mut self, resolver: super::HitlScopeResolver) -> Self {
         self.scope_resolver = Some(resolver);
         self
     }
 
     fn request_scope(&self) -> Result<HitlRequestScope, echo_agent::error::ReactError> {
-        match self.scope_resolver.as_ref() {
-            Some(resolve) => resolve(),
-            None => Ok(self.scope.clone().with_current_runtime()),
-        }
+        let scope = match self.scope_resolver.as_ref() {
+            Some(resolve) => resolve()?,
+            None => self.scope.clone().with_current_runtime(),
+        };
+        super::invocation_request_scope(scope)
     }
 
     pub fn subscribe_prompts(&self) -> broadcast::Receiver<String> {
@@ -125,6 +258,17 @@ impl ChannelHumanLoopProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::prune_closed(&mut state.pending);
+        if let Some(request) = state.pending.front() {
+            match request.canonical_is_pending() {
+                Ok(true) => {}
+                Ok(false) => {
+                    return ChannelHumanLoopResolution::Rejected(
+                        "The original canonical request is no longer pending.".into(),
+                    );
+                }
+                Err(error) => return ChannelHumanLoopResolution::Rejected(error.to_string()),
+            }
+        }
         let Some(request) = state.pending.pop_front() else {
             return ChannelHumanLoopResolution::NoPending;
         };
@@ -154,6 +298,15 @@ impl ChannelHumanLoopProvider {
         let reason = reason.into();
         let mut rejected = 0usize;
         while let Some(request) = state.pending.pop_front() {
+            if !matches!(request.canonical_is_pending(), Ok(true)) {
+                let _ = request
+                    .response_tx
+                    .send(Err(echo_agent::error::ReactError::Other(
+                        "original canonical HITL wait is unavailable".into(),
+                    )));
+                continue;
+            }
+            request.cancelled.store(true, Ordering::Release);
             if request
                 .response_tx
                 .send(Err(echo_agent::error::ReactError::Other(reason.clone())))
@@ -179,6 +332,15 @@ impl ChannelHumanLoopProvider {
         Self::prune_closed(&mut state.pending);
         let mut rejected = 0usize;
         while let Some(request) = state.pending.pop_front() {
+            if !matches!(request.canonical_is_pending(), Ok(true)) {
+                let _ = request
+                    .response_tx
+                    .send(Err(echo_agent::error::ReactError::Other(
+                        "original canonical HITL wait is unavailable".into(),
+                    )));
+                continue;
+            }
+            request.cancelled.store(true, Ordering::Release);
             if request
                 .response_tx
                 .send(Err(echo_agent::error::ReactError::Other(reason.clone())))
@@ -198,7 +360,9 @@ impl ChannelHumanLoopProvider {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self::prune_closed(&mut state.pending);
+        if Self::prune_closed(&mut state.pending) {
+            self.publish_front(&state.pending);
+        }
         let reply = parse_targeted_reply(message);
         let Some(request) = state.pending.front() else {
             if reply.is_some() {
@@ -214,6 +378,15 @@ impl ChannelHumanLoopProvider {
                 request.identity.response_target
             ));
         };
+        match request.canonical_is_pending() {
+            Ok(true) => {}
+            Ok(false) => {
+                return ChannelHumanLoopResolution::Rejected(
+                    "This original canonical reply target is no longer pending.".into(),
+                );
+            }
+            Err(error) => return ChannelHumanLoopResolution::Rejected(error.to_string()),
+        }
         if target != request.identity.response_target
             || request.identity.request_id != request.request_id
             || request.identity.kind != super::HitlRequestKind::from(&request.request.kind)
@@ -234,6 +407,9 @@ impl ChannelHumanLoopProvider {
         let Some(request) = state.pending.pop_front() else {
             return ChannelHumanLoopResolution::NoPending;
         };
+        request
+            .cancelled
+            .store(is_cancel_reply(answer), Ordering::Release);
         let request_id = request.request_id;
         let delivered = request.response_tx.send(Ok(response)).is_ok();
         self.publish_front(&state.pending);
@@ -249,7 +425,22 @@ impl ChannelHumanLoopProvider {
 
     fn prune_closed(pending: &mut VecDeque<PendingChannelRequest>) -> bool {
         let previous_front = pending.front().map(|request| request.request_id.clone());
-        pending.retain(|request| !request.response_tx.is_closed());
+        let now = tokio::time::Instant::now();
+        for _ in 0..pending.len() {
+            let Some(request) = pending.pop_front() else {
+                break;
+            };
+            if request.response_tx.is_closed() {
+                continue;
+            }
+            if now >= request.expires_at {
+                // Admission enforces the original deadline even if the timer
+                // future has not been polled since the reactor was delayed.
+                let _ = request.response_tx.send(Ok(HumanLoopResponse::Timeout));
+            } else {
+                pending.push_back(request);
+            }
+        }
         let current_front = pending.front().map(|request| request.request_id.clone());
         previous_front != current_front
     }
@@ -263,6 +454,9 @@ impl ChannelHumanLoopProvider {
         pending: &VecDeque<PendingChannelRequest>,
     ) {
         if let Some(request) = pending.front() {
+            if !matches!(request.canonical_is_pending(), Ok(true)) {
+                return;
+            }
             let _ = prompt_tx.send(format_prompt(
                 &request.identity.response_target,
                 &request.request,
@@ -284,15 +478,69 @@ impl HumanLoopProvider for ChannelHumanLoopProvider {
     ) -> BoxFuture<'_, Result<HumanLoopResponse, echo_agent::error::ReactError>> {
         Box::pin(async move {
             let paired = pair_request(request, self.request_scope()?)?;
-            self.request_paired(paired).await
+            let mut guard =
+                super::HitlOutcomeGuard::new(paired.identity.clone(), |identity, outcome| {
+                    self.observe_outcome(identity, outcome).map(|_| ())
+                });
+            let (response, outcome) = self.request_observed(paired).await.into_parts();
+            guard.finish(outcome);
+            response
         })
     }
 }
 
 impl PairedHumanLoopProvider for ChannelHumanLoopProvider {
+    fn observe_outcome(
+        &self,
+        identity: &HitlRequestIdentity,
+        outcome: super::HitlRequestOutcome,
+    ) -> echo_agent::error::Result<bool> {
+        let canonical = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state
+                .canonical_receipts
+                .get(&identity.response_target)
+                .is_some_and(|request| request.receipt.identity == *identity)
+            {
+                state.canonical_receipts.remove(&identity.response_target)
+            } else {
+                None
+            }
+        };
+        if let Some(canonical) = canonical {
+            super::outcome::observe_journal_outcome(&canonical.log, &canonical.receipt, outcome)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn request_paired(
         &self,
         paired: PairedHumanLoopRequest,
+    ) -> BoxFuture<'_, Result<HumanLoopResponse, echo_agent::error::ReactError>> {
+        Box::pin(async move { self.request_observed(paired).await.into_parts().0 })
+    }
+
+    fn request_observed(
+        &self,
+        paired: PairedHumanLoopRequest,
+    ) -> BoxFuture<'_, super::ObservedHumanLoopResult> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        Box::pin(async move {
+            let response = self
+                .request_with_observation(paired, cancelled.clone())
+                .await;
+            super::ObservedHumanLoopResult::new(response, cancelled.load(Ordering::Acquire))
+        })
+    }
+}
+
+impl ChannelHumanLoopProvider {
+    fn request_with_observation(
+        &self,
+        paired: PairedHumanLoopRequest,
+        cancelled: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<HumanLoopResponse, echo_agent::error::ReactError>> {
         Box::pin(async move {
             paired.validate()?;
@@ -312,6 +560,7 @@ impl PairedHumanLoopProvider for ChannelHumanLoopProvider {
             }
 
             let (response_tx, response_rx) = oneshot::channel();
+            let expires_at = paired.deadline;
             let request_id = identity.request_id.clone();
             {
                 let mut state = self
@@ -335,15 +584,12 @@ impl PairedHumanLoopProvider for ChannelHumanLoopProvider {
                         "duplicate channel human-loop request id: {request_id}"
                     )));
                 }
-                let publish = state.pending.is_empty();
-                state.pending.push_back(PendingChannelRequest {
-                    request_id: request_id.clone(),
-                    request: request.clone(),
-                    identity,
-                    response_tx,
-                });
-                if publish {
-                    self.publish_front(&state.pending);
+                if state
+                    .canonical_receipts
+                    .contains_key(&identity.response_target)
+                {
+                    state.reserved_ids.remove(&request_id);
+                    return Err(echo_agent::error::ReactError::Other("original HITL request receipt is already owned by its paired outcome observer".into()));
                 }
             }
             let mut reservation = ChannelRequestReservation {
@@ -353,11 +599,74 @@ impl PairedHumanLoopProvider for ChannelHumanLoopProvider {
                 active: true,
             };
 
-            let timeout = request
-                .timeout
-                .unwrap_or(std::time::Duration::from_secs(300))
-                .min(std::time::Duration::from_secs(300));
-            let response = match tokio::time::timeout(timeout, response_rx).await {
+            let committed = self
+                .journal
+                .as_ref()
+                .map(|journal| {
+                    super::outcome::observe_journal_request(journal, &identity, &request)
+                })
+                .transpose()?
+                .flatten();
+            let canonical = match (self.journal.as_ref(), committed.as_ref()) {
+                (Some(log), Some(admission)) => Some(CanonicalRequest {
+                    log: log.clone(),
+                    receipt: admission.receipt.clone(),
+                }),
+                _ => None,
+            };
+            if let Some(canonical) = canonical.as_ref() {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .canonical_receipts
+                    .insert(identity.response_target.clone(), canonical.clone());
+                if !canonical.is_pending()? {
+                    return Err(echo_agent::error::ReactError::Other(
+                        "original canonical HITL request was not admitted as pending".into(),
+                    ));
+                }
+            }
+            let publish = {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                if !state.accepting {
+                    return Err(echo_agent::error::ReactError::Other(format!(
+                        "channel human-loop provider is closed: {}",
+                        state
+                            .close_reason
+                            .as_deref()
+                            .unwrap_or("channel session ended")
+                    )));
+                }
+                if tokio::time::Instant::now() >= expires_at {
+                    return Ok(HumanLoopResponse::Timeout);
+                }
+                let publish = state.pending.is_empty();
+                state.pending.push_back(PendingChannelRequest {
+                    request_id: request_id.clone(),
+                    request: request.clone(),
+                    identity: identity.clone(),
+                    cancelled,
+                    response_tx,
+                    expires_at,
+                    canonical,
+                });
+                publish
+            };
+            if let (Some(journal), Some(envelope)) = (self.journal.as_ref(), committed.as_ref()) {
+                // The original prompt guard must exist when committed live
+                // observers see the request, and only after its SQL commit.
+                super::outcome::publish_committed_observation(
+                    journal,
+                    &identity,
+                    &envelope.envelope,
+                );
+            }
+            if publish {
+                let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                self.publish_front(&state.pending);
+            }
+
+            let response = match tokio::time::timeout_at(expires_at, response_rx).await {
                 Ok(Ok(response)) => response,
                 Ok(Err(_)) => Err(echo_agent::error::ReactError::Other(
                     "Channel response was dropped".to_string(),
@@ -388,9 +697,14 @@ fn parse_targeted_reply(message: &str) -> Option<Result<(&str, &str), &'static s
     Some(Ok((target, answer)))
 }
 
+fn is_cancel_reply(message: &str) -> bool {
+    let value = message.trim();
+    value.eq_ignore_ascii_case("/cancel") || value == "取消"
+}
+
 fn parse_response(request: &HumanLoopRequest, message: &str) -> Result<HumanLoopResponse, String> {
     let value = message.trim();
-    if value.eq_ignore_ascii_case("/cancel") || value == "取消" {
+    if is_cancel_reply(value) {
         return Ok(HumanLoopResponse::Rejected {
             reason: Some("Cancelled by user".to_string()),
         });
@@ -483,6 +797,462 @@ fn format_prompt(response_target: &str, request: &HumanLoopRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn canonical_sql_fixture() -> anyhow::Result<(
+        echo_agent::sqlite::SqliteDatabase,
+        Arc<crate::chat_event_log::ChatEventLog>,
+    )> {
+        let database = echo_agent::sqlite::SqliteDatabase::open_in_memory_core(
+            echo_agent::sqlite::DatabaseKind::Workspace,
+            "strict-hitl-owner",
+            Some("w"),
+        )?;
+        let log = Arc::new(crate::chat_event_log::ChatEventLog::from_database(
+            database.clone(),
+        )?);
+        Ok((database, log))
+    }
+
+    fn sql_trigger(database: &echo_agent::sqlite::SqliteDatabase, sql: &str) -> anyhow::Result<()> {
+        database.transaction_blocking(None, |transaction| {
+            transaction
+                .execute_batch(sql)
+                .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn complete_scope() -> HitlRequestScope {
+        HitlRequestScope {
+            workspace_id: Some("w".into()),
+            conversation_id: Some("c".into()),
+            root_turn_id: Some("root".into()),
+            turn_id: Some("turn".into()),
+            host_generation: Some("strict-hitl-owner".into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn canonical_request_sql_rejection_never_publishes_or_queues_a_wait() -> anyhow::Result<()>
+    {
+        let mut selection = HumanLoopRequest::input("choose original option");
+        selection.kind = HumanLoopKind::Selection;
+        selection.options = Some(vec!["original".into()]);
+        for mut request in [
+            HumanLoopRequest::approval("read", serde_json::json!({})),
+            HumanLoopRequest::input("original input"),
+            selection,
+        ] {
+            let (database, log) = canonical_sql_fixture()?;
+            sql_trigger(
+                &database,
+                "CREATE TRIGGER reject_canonical_hitl_request BEFORE INSERT ON echo_agent_chat_change WHEN NEW.change_kind IN ('approval_request','input_request','selection_request') BEGIN SELECT RAISE(ABORT,'original canonical HITL request rejected'); END;",
+            )?;
+            request.timeout = Some(std::time::Duration::from_secs(2));
+            let scope = complete_scope();
+            let paired = pair_request(request, scope.clone())?;
+            let provider = Arc::new(
+                ChannelHumanLoopProvider::new()
+                    .with_scope(scope)
+                    .with_journal(log),
+            );
+            let mut prompts = provider.subscribe_prompts();
+            let result = provider.request_paired(paired.clone()).await;
+            assert!(
+                result.is_err_and(|error| error
+                    .to_string()
+                    .contains("original canonical HITL request rejected")),
+                "persistence rejection cannot become a prompt, timeout or approved response"
+            );
+            assert!(matches!(
+                prompts.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+            {
+                let state = provider
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                assert!(state.pending.is_empty() && state.reserved_ids.is_empty());
+                assert!(
+                    state.accepting,
+                    "a rejected write must not close the original provider"
+                );
+            }
+            let (changes,turns,waits,activities):(i64,i64,i64,i64)=database.read_blocking(None,|connection| {
+                connection.query_row("SELECT (SELECT COUNT(*) FROM echo_agent_chat_change),(SELECT COUNT(*) FROM echo_agent_chat_turn WHERE workspace_id='w' AND conversation_id='c'),(SELECT COUNT(*) FROM echo_agent_chat_control WHERE control_kind='hitl' AND status IN ('active','pending','waiting')),(SELECT COUNT(*) FROM echo_agent_chat_control WHERE control_kind='native_display_activity')",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))
+                    .map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))
+            })?;
+            assert_eq!(
+                (changes, turns, waits, activities),
+                (0, 0, 0, 0),
+                "failed append must roll back current wait and its original request facts"
+            );
+            // The exact reserved identity can be retried after storage repair;
+            // the original deadline is retained rather than resetting a budget.
+            sql_trigger(&database, "DROP TRIGGER reject_canonical_hitl_request;")?;
+            let actor = provider.clone();
+            let identity = paired.identity.clone();
+            let task = tokio::spawn(async move { actor.request_paired(paired).await });
+            tokio::time::timeout(std::time::Duration::from_secs(2), prompts.recv()).await??;
+            let answer = match identity.kind {
+                super::super::HitlRequestKind::Approval => "y",
+                super::super::HitlRequestKind::Selection => "1",
+                super::super::HitlRequestKind::Input => "original reply",
+            };
+            assert!(matches!(
+                provider
+                    .try_resolve_message(&format!("/reply {} {answer}", identity.response_target)),
+                ChannelHumanLoopResolution::Resolved(_)
+            ));
+            let response = task.await??;
+            match identity.kind {
+                super::super::HitlRequestKind::Approval => {
+                    assert!(matches!(response, HumanLoopResponse::Approved))
+                }
+                super::super::HitlRequestKind::Selection => assert!(
+                    matches!(response,HumanLoopResponse::Selection{selection,..} if selection=="original")
+                ),
+                super::super::HitlRequestKind::Input => assert!(
+                    matches!(response,HumanLoopResponse::Text(text) if text=="original reply")
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sql_pending_controls_reply_reject_and_prompt_while_cleanup_is_nonterminal()
+    -> anyhow::Result<()> {
+        let (_, log) = canonical_sql_fixture()?;
+        let provider = Arc::new(
+            ChannelHumanLoopProvider::new()
+                .with_scope(complete_scope())
+                .with_journal(log.clone()),
+        );
+        let mut prompts = provider.subscribe_prompts();
+        let scope = complete_scope();
+        let paired = pair_request(
+            HumanLoopRequest::approval("read", serde_json::json!({})),
+            scope,
+        )?;
+        let identity = paired.identity.clone();
+        let actor = provider.clone();
+        let task = tokio::spawn(async move { actor.request_paired(paired).await });
+        let prompt =
+            tokio::time::timeout(std::time::Duration::from_secs(2), prompts.recv()).await??;
+        let canonical = provider
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
+            .front()
+            .and_then(|pending| pending.canonical.clone())
+            .ok_or_else(|| anyhow::anyhow!("original canonical transport receipt absent"))?;
+        log.observe_hitl_outcome(&canonical.receipt, None)?;
+        assert!(
+            log.hitl_request_is_pending(&canonical.receipt)?,
+            "observer cleanup is not a terminal choice"
+        );
+        #[cfg(feature = "channels")]
+        {
+            let guard = provider
+                .prompt_guard(&prompt, None)
+                .ok_or_else(|| anyhow::anyhow!("original prompt guard absent"))?;
+            assert!(guard.started().await?);
+        }
+        #[cfg(not(feature = "channels"))]
+        let _ = prompt;
+        // A different paired endpoint has selected the original request's
+        // terminal observation. The stale RAM sender cannot authorize another.
+        log.observe_hitl_outcome(
+            &canonical.receipt,
+            Some(super::super::HitlRequestOutcome::Rejected),
+        )?;
+        assert!(matches!(
+            provider.try_resolve_message(&format!("/reply {} y", identity.response_target)),
+            ChannelHumanLoopResolution::Rejected(_)
+        ));
+        assert!(matches!(
+            provider.reject_front("late rejection").await,
+            ChannelHumanLoopResolution::Rejected(_)
+        ));
+        #[cfg(feature = "channels")]
+        assert!(provider.prompt_guard(&prompt, None).is_none());
+        provider.close_now("original transport closed");
+        assert!(task.await?.is_err());
+        assert!(!log.hitl_request_is_pending(&canonical.receipt)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn old_generation_reply_and_outcome_never_recreate_forgotten_scope() -> anyhow::Result<()>
+    {
+        let (database, log) = canonical_sql_fixture()?;
+        let provider = Arc::new(
+            ChannelHumanLoopProvider::new()
+                .with_scope(complete_scope())
+                .with_journal(log.clone()),
+        );
+        let mut prompts = provider.subscribe_prompts();
+        let paired = pair_request(
+            HumanLoopRequest::approval("read", serde_json::json!({})),
+            complete_scope(),
+        )?;
+        let identity = paired.identity.clone();
+        let actor = provider.clone();
+        let task = tokio::spawn(async move { actor.request_paired(paired).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), prompts.recv()).await??;
+        log.remove_conversation("w", "c")?;
+        assert!(matches!(
+            provider.try_resolve_message(&format!("/reply {} y", identity.response_target)),
+            ChannelHumanLoopResolution::Rejected(_)
+        ));
+        assert!(
+            provider.observe_outcome(&identity, super::super::HitlRequestOutcome::Approved)?,
+            "the old observer attempted its original token; this must not create a new scope or approval"
+        );
+        assert!(log.replay("w", Some("c"), "root", 0)?.events.is_empty());
+        let counts:(i64,i64)=database.read_blocking(None,|connection|connection.query_row("SELECT (SELECT COUNT(*) FROM echo_agent_chat_turn WHERE workspace_id='w' AND conversation_id='c'),(SELECT COUNT(*) FROM echo_agent_chat_control WHERE workspace_id='w' AND conversation_id='c')",[],|row|Ok((row.get(0)?,row.get(1)?))).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+        assert_eq!(
+            counts,
+            (0, 0),
+            "late original-generation observation must not recreate current rows"
+        );
+        provider.close_now("forgotten original scope");
+        assert!(task.await?.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn selected_answer_survives_sql_rejection_of_outcome_observation() -> anyhow::Result<()> {
+        let (database, log) = canonical_sql_fixture()?;
+        sql_trigger(
+            &database,
+            "CREATE TRIGGER reject_hitl_outcome BEFORE INSERT ON echo_agent_chat_change WHEN NEW.change_kind='hitl_request_released' BEGIN SELECT RAISE(ABORT,'original outcome observation rejected'); END;",
+        )?;
+        let provider = Arc::new(
+            ChannelHumanLoopProvider::new()
+                .with_scope(complete_scope())
+                .with_journal(log.clone()),
+        );
+        let mut prompts = provider.subscribe_prompts();
+        let actor = provider.clone();
+        let task = tokio::spawn(async move {
+            actor
+                .request(HumanLoopRequest::approval("read", serde_json::json!({})))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), prompts.recv()).await??;
+        let identity = provider
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
+            .front()
+            .map(|pending| pending.identity.clone())
+            .ok_or_else(|| anyhow::anyhow!("original committed wait missing"))?;
+        assert!(matches!(
+            provider.try_resolve_message(&format!("/reply {} y", identity.response_target)),
+            ChannelHumanLoopResolution::Resolved(_)
+        ));
+        assert!(
+            matches!(task.await??, HumanLoopResponse::Approved),
+            "outcome observation must not change an already chosen answer"
+        );
+        let events = log.replay("w", Some("c"), "root", 0)?.events;
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0].payload,
+            crate::chat_driver::ChatDriverEvent::ApprovalRequest { .. }
+        ));
+        assert!(
+            provider
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pending
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_missing_journal_scope_does_not_block_the_original_standalone_request()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let log = Arc::new(crate::chat_event_log::ChatEventLog::open(
+            directory.path(),
+            crate::chat_event_log::ChatEventRetention::default(),
+        )?);
+        let provider = Arc::new(ChannelHumanLoopProvider::new().with_journal(log));
+        let mut prompts = provider.subscribe_prompts();
+        let actor = provider.clone();
+        let task = tokio::spawn(async move {
+            actor
+                .request(HumanLoopRequest::approval("read", serde_json::json!({})))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), prompts.recv()).await??;
+        let identity = provider
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
+            .front()
+            .map(|request| request.identity.clone())
+            .ok_or_else(|| anyhow::anyhow!("original request absent"))?;
+        assert!(identity.scope.workspace_id.is_none());
+        assert!(matches!(
+            provider.try_resolve_message(&format!("/reply {} y", identity.response_target)),
+            ChannelHumanLoopResolution::Resolved(_)
+        ));
+        assert!(matches!(task.await??, HumanLoopResponse::Approved));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn journal_view_keeps_original_pending_request_and_operation_store() -> anyhow::Result<()>
+    {
+        use crate::chat_driver::ChatDriverEvent;
+        let directory = tempfile::tempdir()?;
+        let original = Arc::new(crate::chat_event_log::ChatEventLog::open(
+            directory.path().join("original"),
+            Default::default(),
+        )?);
+        let other = Arc::new(crate::chat_event_log::ChatEventLog::open(
+            directory.path().join("other"),
+            Default::default(),
+        )?);
+        let manager = Arc::new(
+            ChannelHumanLoopProvider::new()
+                .with_scope(HitlRequestScope {
+                    workspace_id: Some("w".into()),
+                    conversation_id: Some("c".into()),
+                    root_turn_id: Some("root".into()),
+                    turn_id: Some("turn".into()),
+                    ..Default::default()
+                })
+                .with_journal(other.clone()),
+        );
+        let scoped = Arc::new(manager.journal_view(original.clone()));
+        let mut prompts = manager.subscribe_prompts();
+        let task = tokio::spawn(async move {
+            scoped
+                .request(HumanLoopRequest::approval("read", serde_json::json!({})))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), prompts.recv()).await??;
+        let replay = original.replay("w", Some("c"), "root", 0)?;
+        let identity = replay
+            .events
+            .iter()
+            .find_map(|event| match &event.payload {
+                ChatDriverEvent::ApprovalRequest {
+                    identity: Some(identity),
+                    ..
+                } => Some(identity.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| anyhow::anyhow!("original request not recorded in captured store"))?;
+        assert!(matches!(
+            manager.try_resolve_message(&format!("/reply {} y", identity.response_target)),
+            ChannelHumanLoopResolution::Resolved(_)
+        ));
+        assert!(matches!(task.await??, HumanLoopResponse::Approved));
+        assert_eq!(original.replay("w", Some("c"), "root", 0)?.events.len(), 2);
+        assert!(other.replay("w", Some("c"), "root", 0)?.events.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn journal_records_im_request_and_outcome_without_changing_reply_semantics()
+    -> anyhow::Result<()> {
+        use crate::chat_driver::ChatDriverEvent;
+        use crate::chat_event_log::{ChatEventLog, ChatEventRetention};
+        use crate::hitl::HitlRequestOutcome;
+        for (answer, expected) in [
+            ("y", HitlRequestOutcome::Approved),
+            ("n", HitlRequestOutcome::Rejected),
+            ("/cancel", HitlRequestOutcome::Cancelled),
+            ("close", HitlRequestOutcome::Cancelled),
+            ("timeout", HitlRequestOutcome::TimedOut),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let log = Arc::new(ChatEventLog::open(
+                directory.path(),
+                ChatEventRetention::default(),
+            )?);
+            let provider = Arc::new(
+                ChannelHumanLoopProvider::new()
+                    .with_scope(HitlRequestScope {
+                        workspace_id: Some("w".into()),
+                        conversation_id: Some("c".into()),
+                        root_turn_id: Some("root".into()),
+                        turn_id: Some("turn".into()),
+                        ..Default::default()
+                    })
+                    .with_journal(log.clone()),
+            );
+            let mut prompts = provider.subscribe_prompts();
+            let mut request = HumanLoopRequest::approval("read", serde_json::json!({}));
+            request.timeout = Some(std::time::Duration::from_millis(if answer == "timeout" {
+                20
+            } else {
+                2000
+            }));
+            let actor = provider.clone();
+            let task = tokio::spawn(async move { actor.request(request).await });
+            tokio::time::timeout(std::time::Duration::from_secs(2), prompts.recv()).await??;
+            let replay = log.replay("w", Some("c"), "root", 0)?;
+            let identity = replay
+                .events
+                .iter()
+                .find_map(|event| match &event.payload {
+                    ChatDriverEvent::ApprovalRequest {
+                        identity: Some(identity),
+                        ..
+                    } => Some(identity.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| anyhow::anyhow!("missing original journal request"))?;
+            if answer == "close" {
+                assert_eq!(provider.close_now("original close error"), 1);
+            } else if answer != "timeout" {
+                assert!(matches!(
+                    provider.try_resolve_message(&format!(
+                        "/reply {} {answer}",
+                        identity.response_target
+                    )),
+                    ChannelHumanLoopResolution::Resolved(_)
+                ));
+            }
+            let response = task.await?;
+            match answer {
+                "y" => assert!(matches!(response?, HumanLoopResponse::Approved)),
+                "n" | "/cancel" => assert!(matches!(response?, HumanLoopResponse::Rejected { .. })),
+                "close" => assert!(
+                    response
+                        .err()
+                        .is_some_and(|error| error.to_string().contains("original close error"))
+                ),
+                _ => assert!(matches!(response?, HumanLoopResponse::Timeout)),
+            }
+            drop(provider);
+            drop(log);
+            let reopened = ChatEventLog::open(directory.path(), ChatEventRetention::default())?;
+            let replay = reopened.replay("w", Some("c"), "root", 0)?;
+            assert_eq!(replay.events.len(), 2);
+            assert!(
+                matches!(replay.events.last().map(|event| &event.payload), Some(ChatDriverEvent::HitlRequestReleased {
+                identity: original, outcome: Some(actual),
+            }) if original == &identity && *actual == expected)
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cancelled_id_reuse_never_accepts_an_old_target_bare_text_or_foreign_scope()
@@ -592,6 +1362,87 @@ mod tests {
         answer: &str,
     ) -> ChannelHumanLoopResolution {
         provider.try_resolve_message(&format!("/reply {} {answer}", front_target(provider)))
+    }
+
+    #[tokio::test]
+    async fn elapsed_deadline_rejects_reply_before_timeout_future_is_polled() -> anyhow::Result<()>
+    {
+        let provider = ChannelHumanLoopProvider::new();
+        let mut request = HumanLoopRequest::approval("shell", serde_json::json!({}));
+        request.timeout = Some(std::time::Duration::from_millis(30));
+        let mut waiting = provider.request(request);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        let target = front_target(&provider);
+        let deadline = provider
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
+            .front()
+            .map(|request| request.expires_at)
+            .ok_or_else(|| anyhow::anyhow!("original pending request missing"))?;
+        // Deliberately leave the original timer future unpolled during a reactor stall.
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_add(std::time::Duration::from_millis(1)),
+        );
+        assert!(matches!(
+            provider.try_resolve_message(&format!("/reply {target} y")),
+            ChannelHumanLoopResolution::Rejected(_)
+        ));
+        assert!(matches!(waiting.await?, HumanLoopResponse::Timeout));
+        assert!(matches!(
+            provider.try_resolve_message(&format!("/reply {target} y")),
+            ChannelHumanLoopResolution::Rejected(_)
+        ));
+        assert!(matches!(
+            provider.try_resolve_message("ordinary chat"),
+            ChannelHumanLoopResolution::NoPending
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_reply_promotes_and_publishes_the_next_original_request() -> anyhow::Result<()> {
+        let provider = ChannelHumanLoopProvider::new();
+        let mut prompts = provider.subscribe_prompts();
+        let mut first = HumanLoopRequest::approval("first", serde_json::json!({}));
+        first.timeout = Some(std::time::Duration::from_millis(30));
+        let mut a = provider.request(first);
+        assert!(futures::poll!(a.as_mut()).is_pending());
+        let target = front_target(&provider);
+        let _first_prompt = prompts.try_recv()?;
+        let mut next = HumanLoopRequest::approval("second", serde_json::json!({}));
+        next.timeout = Some(std::time::Duration::from_secs(5));
+        let mut b = provider.request(next);
+        assert!(futures::poll!(b.as_mut()).is_pending());
+        let deadline = provider
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
+            .front()
+            .map(|request| request.expires_at)
+            .ok_or_else(|| anyhow::anyhow!("original request missing"))?;
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_add(std::time::Duration::from_millis(1)),
+        );
+        assert!(matches!(
+            provider.try_resolve_message(&format!("/reply {target} y")),
+            ChannelHumanLoopResolution::Rejected(_)
+        ));
+        let published = prompts.try_recv()?;
+        assert!(published.contains(&front_target(&provider)) && published.contains("second"));
+        assert!(matches!(
+            reply_front(&provider, "y"),
+            ChannelHumanLoopResolution::Resolved(_)
+        ));
+        assert!(matches!(a.await?, HumanLoopResponse::Timeout));
+        assert!(matches!(b.await?, HumanLoopResponse::Approved));
+        Ok(())
     }
 
     #[tokio::test]

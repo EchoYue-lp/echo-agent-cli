@@ -9,8 +9,6 @@ export type RequirementEvidence = {
   evidence_id: string;
   requirement_id: string;
   goal_revision: number;
-  plan_revision: number;
-  task_id: string;
   kind: RequirementEvidenceKind;
   source_event_seq: string;
   status: RequirementEvidenceStatus;

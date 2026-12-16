@@ -1,409 +1,365 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, Pencil, Plus, Power, RefreshCw, Trash2 } from 'lucide-react';
 import { extensionRequestScope, mcpApi, mcpConfigDisposition } from '../../api/endpoints';
-import type { TauriMcpServerInfo, McpConfig } from '../../types/api';
-import { Globe, Trash2, ChevronDown, ChevronRight, Save, RefreshCw, Power } from 'lucide-react';
+import type { McpConfig, McpServerEntry, TauriMcpServerInfo } from '../../types/api';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
+import {
+  McpServerForm,
+  mcpInput,
+  mcpPrimary,
+  mcpSecondary,
+  serverTransport,
+} from './McpServerForm';
+
+type Scope = ReturnType<typeof extensionRequestScope>;
+type Editing = { name: string; server: McpServerEntry };
+type Mutation = () => ReturnType<typeof mcpApi.upsert>;
+type Notice = { type: 'success' | 'error'; text: string };
+
+const transportNames = { stdio: 'STDIO', http: 'Streamable HTTP', sse: 'SSE' };
+
+function errorText(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
 
 export function McpPanel() {
   const workspace = useWorkspaceStore((state) => state.current);
-  const requestScope = useMemo(() => extensionRequestScope(workspace), [workspace]);
-  const [servers, setServers] = useState<TauriMcpServerInfo[]>([]);
-  const [config, setConfig] = useState<McpConfig | null>(null);
-  const [expanded, setExpanded] = useState<string | null>(null);
-  const [jsonEditor, setJsonEditor] = useState<string>('');
-  const [parseError, setParseError] = useState<string | null>(null);
-  const [isSaving, setIsSaving] = useState(false);
-  const [saveMessage, setSaveMessage] = useState<{
-    type: 'success' | 'pending' | 'error';
-    text: string;
-  } | null>(null);
+  const scope = useMemo(() => extensionRequestScope(workspace), [workspace]);
+  return <ScopedMcpPanel key={JSON.stringify(scope)} scope={scope} />;
+}
 
-  const loadData = useCallback(async () => {
-    try {
-      const [serversData, configData] = await Promise.all([
-        mcpApi.list(requestScope),
-        mcpApi.getConfig(),
-      ]);
-      setServers(serversData);
-      setConfig(configData);
-      setJsonEditor(JSON.stringify(configData, null, 2));
-    } catch (e) {
-      console.error(e);
-    }
-  }, [requestScope]);
+function ScopedMcpPanel({ scope }: { scope: Scope }) {
+  const [config, setConfig] = useState<McpConfig>();
+  const [servers, setServers] = useState<TauriMcpServerInfo[]>([]);
+  const [editing, setEditing] = useState<Editing | 'new' | null>(null);
+  const [busy, setBusy] = useState(false);
+  const saving = useRef(false);
+  const [notice, setNotice] = useState<Notice>();
+  const mounted = useRef(false);
+  const loadRevision = useRef(0);
+  const [loading, setLoading] = useState(true);
+
+  const refresh = useCallback(
+    async (revealEmptyForm = false) => {
+      const revision = ++loadRevision.current;
+      setLoading(true);
+      const [stored, active] = await Promise.allSettled([mcpApi.getConfig(), mcpApi.list(scope)]);
+      if (!mounted.current || revision !== loadRevision.current) return;
+      setLoading(false);
+      if (stored.status === 'fulfilled') {
+        setConfig(stored.value);
+        if (revealEmptyForm && Object.keys(stored.value.mcpServers).length === 0) setEditing('new');
+      } else {
+        setNotice({ type: 'error', text: errorText(stored.reason) });
+      }
+      if (active.status === 'fulfilled') setServers(active.value);
+      else if (stored.status === 'fulfilled')
+        setNotice({ type: 'error', text: errorText(active.reason) });
+    },
+    [scope]
+  );
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    mounted.current = true;
+    void refresh(true);
+    return () => {
+      mounted.current = false;
+    };
+  }, [refresh]);
 
-  const saveConfig = async () => {
+  async function mutate(action: Mutation, onCommitted?: () => void) {
+    if (saving.current) return;
+    saving.current = true;
+    setBusy(true);
+    setNotice(undefined);
+    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      setIsSaving(true);
-      setSaveMessage(null);
-
-      const parsedConfig = JSON.parse(jsonEditor);
-
-      if (!parsedConfig.mcpServers || typeof parsedConfig.mcpServers !== 'object') {
-        throw new Error('Config must have "mcpServers" object');
-      }
-
-      // Timeout guard: even if the backend stalls, the spinner must release so
-      // the user isn't left looking at "保存中..." forever. 20s is well above
-      // the expected config-persist time (the heavy reconnect now runs in the
-      // background on the Rust side).
-      const SAVE_TIMEOUT_MS = 20_000;
       const result = await Promise.race([
-        mcpApi.updateConfig(requestScope, parsedConfig),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('保存超时，请重试')), SAVE_TIMEOUT_MS)
-        ),
+        action(),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error('保存超时，请刷新列表确认配置状态。')),
+            20_000
+          );
+        }),
       ]);
-
       const disposition = mcpConfigDisposition(result);
-      if (disposition.status === 'pending') {
-        setSaveMessage({
-          type: 'pending',
-          text: disposition.message,
-        });
-        await loadData();
-      } else if (disposition.status === 'settled') {
-        setSaveMessage({ type: 'success', text: disposition.message });
-        await loadData();
-      } else {
-        setSaveMessage({
-          type: 'error',
-          text: disposition.message,
-        });
-      }
-    } catch (e: any) {
-      console.error(e);
-      const msg = e?.message || '无效的JSON配置';
-      setParseError(msg);
-      setSaveMessage({ type: 'error', text: msg });
+      if (disposition.status === 'failed') throw new Error(disposition.message);
+      if (!mounted.current) return;
+      onCommitted?.();
+      setNotice({
+        type: 'success',
+        text: disposition.status === 'pending' ? '配置已保存，连接状态正在更新。' : '配置已保存。',
+      });
+      await refresh();
     } finally {
-      setIsSaving(false);
+      clearTimeout(timeout);
+      saving.current = false;
+      if (mounted.current) setBusy(false);
     }
-  };
+  }
 
-  const disconnect = async (name: string) => {
-    try {
-      await mcpApi.disconnect(requestScope, name);
-      await loadData();
-    } catch (e) {
-      console.error(e);
-    }
-  };
+  function run(action: Mutation) {
+    void mutate(action).catch((error: unknown) => {
+      if (mounted.current) setNotice({ type: 'error', text: errorText(error) });
+    });
+  }
 
-  const toggle = async (name: string, currentEnabled: boolean) => {
-    try {
-      await mcpApi.toggle(requestScope, name, !currentEnabled);
-      await loadData();
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
-  const s = {
-    text: 'var(--text-primary)',
-    textSec: 'var(--text-secondary)',
-    textTer: 'var(--text-tertiary)',
-    border: 'var(--border-primary)',
-    bg: 'var(--bg-primary)',
-    bgHover: 'var(--bg-hover)',
-    bgInput: 'var(--bg-input)',
-    accent: 'var(--accent)',
-    code: 'var(--bg-code)',
-  };
+  const configuredNames = Object.keys(config?.mcpServers ?? {});
+  const names = [...new Set([...configuredNames, ...servers.map((server) => server.name)])].sort(
+    (left, right) => left.localeCompare(right)
+  );
 
   return (
-    <div className="p-3 space-y-3">
-      <div className="flex items-center justify-between">
-        <h3 className="text-sm font-semibold" style={{ color: s.text }}>
-          MCP 服务器 ({servers.length})
-          {config && ` • 已配置 ${Object.keys(config.mcpServers || {}).length} 个`}
-        </h3>
-        <button
-          onClick={loadData}
-          className="rounded-md p-1 transition-colors"
-          style={{ color: s.textTer }}
+    <div className="space-y-6">
+      {notice && (
+        <p
+          role={notice.type === 'error' ? 'alert' : 'status'}
+          className={`rounded-lg px-3 py-2 text-sm ${
+            notice.type === 'error'
+              ? 'bg-[var(--color-error-bg)] text-[var(--color-error)]'
+              : 'bg-[var(--bg-hover)] text-[var(--text-secondary)]'
+          }`}
         >
-          <RefreshCw size={16} />
-        </button>
-      </div>
-
-      {saveMessage && (
-        <div
-          className="rounded-lg px-3 py-2 text-xs"
-          style={{
-            background:
-              saveMessage.type === 'success'
-                ? 'var(--color-success-bg)'
-                : saveMessage.type === 'pending'
-                  ? 'var(--color-warning-bg)'
-                  : 'var(--color-error-bg)',
-            color:
-              saveMessage.type === 'success'
-                ? 'var(--color-success)'
-                : saveMessage.type === 'pending'
-                  ? 'var(--color-warning)'
-                  : 'var(--color-error)',
-          }}
-        >
-          {saveMessage.text}
-        </div>
+          {notice.text}
+        </p>
       )}
 
-      <div
-        className="space-y-2 rounded-lg border p-3"
-        style={{ borderColor: s.border, background: s.bgHover }}
-      >
-        <label
-          htmlFor="mcp-config-editor"
-          className="text-xs font-medium mb-1"
-          style={{ color: s.text }}
-        >
-          MCP 配置（JSON 格式）
-        </label>
-        <div className="text-xs mb-2" style={{ color: s.textSec }}>
-          编辑完整的 MCP 配置，保存后将立即应用。
-        </div>
-
-        <textarea
-          id="mcp-config-editor"
-          value={jsonEditor}
-          onChange={(e) => {
-            setJsonEditor(e.target.value);
-            setParseError(null);
-            setSaveMessage(null);
-          }}
-          className="w-full rounded-lg border px-2 py-1.5 text-sm font-mono min-h-[300px]"
-          style={{ background: s.bgInput, borderColor: s.border, color: s.text }}
-          placeholder={`{\n  "mcpServers": {}\n}`}
+      {editing && (
+        <McpServerForm
+          key={editing === 'new' ? 'new' : `edit:${editing.name}`}
+          original={editing === 'new' ? undefined : editing}
+          configuredNames={configuredNames}
+          busy={busy}
+          onCancel={() => setEditing(null)}
+          onSave={(name, server) =>
+            mutate(
+              () => mcpApi.upsert(scope, name, server),
+              () => setEditing(null)
+            )
+          }
         />
+      )}
 
-        {parseError && (
-          <div
-            className="rounded-lg px-2 py-1.5 text-xs"
-            style={{ background: 'var(--color-error-bg)', color: 'var(--color-error)' }}
-          >
-            JSON 错误：{parseError}
-          </div>
-        )}
-
-        <div className="flex gap-2">
-          <button
-            onClick={() => {
-              const example = {
-                mcpServers: {
-                  playwright: {
-                    command: 'npx',
-                    args: ['@playwright/mcp@latest'],
-                    env: { NODE_OPTIONS: '--no-warnings' },
-                  },
-                  'my-http-server': {
-                    url: 'http://localhost:8100/mcp',
-                    headers: {},
-                  },
-                  'my-sse-server': {
-                    url: 'https://api.example.com/mcp/sse',
-                    headers: { Authorization: 'Bearer your-token' },
-                    transport: 'sse',
-                  },
-                },
-              };
-              setJsonEditor(JSON.stringify(example, null, 2));
-              setParseError(null);
-              setSaveMessage(null);
-            }}
-            className="flex-1 rounded-lg border py-1.5 text-xs transition-colors"
-            style={{ borderColor: s.border, background: s.bg, color: s.text }}
-          >
-            加载示例
-          </button>
-          <button
-            onClick={() => {
-              try {
-                const parsed = JSON.parse(jsonEditor);
-                setJsonEditor(JSON.stringify(parsed, null, 2));
-                setParseError(null);
-                setSaveMessage(null);
-              } catch {
-                setParseError('Invalid JSON - cannot format');
-              }
-            }}
-            className="flex-1 rounded-lg border py-1.5 text-xs transition-colors"
-            style={{ borderColor: s.border, background: s.bg, color: s.text }}
-          >
-            格式化 JSON
-          </button>
-        </div>
-
-        <div className="flex gap-2">
-          <button
-            onClick={() => {
-              if (config) setJsonEditor(JSON.stringify(config, null, 2));
-              setParseError(null);
-              setSaveMessage(null);
-            }}
-            disabled={!config}
-            className="flex-1 rounded-lg border py-1.5 text-xs transition-colors disabled:opacity-50"
-            style={{ borderColor: s.border, background: s.bg, color: s.text }}
-          >
-            重置
-          </button>
-          <button
-            onClick={saveConfig}
-            disabled={isSaving}
-            className="flex-1 rounded-lg py-1.5 text-xs font-medium text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1"
-            style={{ background: s.accent }}
-          >
-            {isSaving ? (
-              <>
-                <RefreshCw size={14} className="animate-spin" /> 保存中...
-              </>
-            ) : (
-              <>
-                <Save size={14} /> 保存配置
-              </>
-            )}
-          </button>
-        </div>
-      </div>
-
-      <div className="space-y-2">
-        <div className="text-xs font-medium" style={{ color: s.text }}>
-          已连接的服务器
-        </div>
-        {servers.length === 0 ? (
-          <div
-            className="rounded-lg px-3 py-4 text-center text-xs"
-            style={{ color: s.textTer, background: s.bgHover }}
-          >
-            暂无 MCP 服务器连接
-          </div>
-        ) : (
-          servers.map((srv) => {
-            const isEnabled = srv.enabled !== false;
-            const isUserConfigured = Boolean(
-              config?.mcpServers &&
-              Object.prototype.hasOwnProperty.call(config.mcpServers, srv.name)
-            );
-            return (
-              <div
-                key={srv.name}
-                className="rounded-lg border"
-                style={{ borderColor: s.border, background: s.bg, opacity: isEnabled ? 1 : 0.6 }}
+      <section>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-[var(--text-primary)]">MCP 服务器</h3>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              className={mcpSecondary}
+              aria-label="刷新 MCP 服务器"
+              onClick={() => void refresh()}
+              disabled={busy || loading}
+            >
+              <RefreshCw size={16} className={loading ? 'animate-spin' : undefined} />
+            </button>
+            {!editing && config && (
+              <button
+                type="button"
+                className={mcpPrimary}
+                disabled={busy}
+                onClick={() => setEditing('new')}
               >
-                <div className="flex items-center gap-2 px-3 py-2">
-                  <button
-                    onClick={() => setExpanded(expanded === srv.name ? null : srv.name)}
-                    style={{ color: s.textTer }}
-                  >
-                    {expanded === srv.name ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  </button>
-                  <Globe
-                    size={12}
-                    style={{
-                      color:
-                        isEnabled && srv.status === 'connected'
-                          ? 'var(--color-success)'
-                          : 'var(--text-tertiary)',
-                    }}
-                  />
-                  <span className="flex-1 truncate text-xs font-medium" style={{ color: s.text }}>
-                    {srv.name}
-                  </span>
-                  <span className="text-[10px]" style={{ color: s.textTer }}>
-                    {srv.transport} • {srv.tool_count ?? 0} tools
-                  </span>
-                  {/* Toggle enable/disable */}
-                  {isUserConfigured && (
-                    <button
-                      onClick={() => toggle(srv.name, isEnabled)}
-                      title={isEnabled ? '禁用' : '启用'}
-                      className="rounded-md p-1 transition-colors"
-                      style={{ color: isEnabled ? 'var(--color-success)' : 'var(--text-tertiary)' }}
-                    >
-                      <Power size={12} />
-                    </button>
-                  )}
-                  {isUserConfigured && (
-                    <button
-                      onClick={() => disconnect(srv.name)}
-                      title="删除配置"
-                      aria-label={`删除 MCP 配置 ${srv.name}`}
-                      style={{ color: s.textTer }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  )}
-                </div>
-                {expanded === srv.name && (
-                  <div className="border-t px-3 py-2 space-y-2" style={{ borderColor: s.border }}>
-                    <div className="grid grid-cols-2 gap-1 text-xs">
-                      <div>
-                        <span style={{ color: s.textSec }}>状态：</span>
-                        <span
-                          className="ml-2 font-medium"
-                          style={{
-                            color:
-                              srv.status === 'connected'
-                                ? 'var(--color-success)'
-                                : srv.status === 'error'
-                                  ? 'var(--color-error)'
-                                  : 'var(--color-warning)',
+                <Plus size={16} /> 添加服务器
+              </button>
+            )}
+          </div>
+        </div>
+        {names.length === 0 && !editing && (
+          <p className="rounded-lg bg-[var(--bg-hover)] px-4 py-4 text-sm text-[var(--text-secondary)]">
+            {loading ? '正在加载服务器…' : '暂无 MCP 服务器'}
+          </p>
+        )}
+        {names.length > 0 && (
+          <ul className="divide-y divide-[var(--border-primary)] rounded-lg border border-[var(--border-primary)]">
+            {names.map((name) => {
+              const entry =
+                config && Object.hasOwn(config.mcpServers, name)
+                  ? config.mcpServers[name]
+                  : undefined;
+              const active = servers.find((server) => server.name === name);
+              const enabled = entry ? !entry.disabled : active?.enabled !== false;
+              const status = !enabled
+                ? '已停用'
+                : active?.status === 'connected'
+                  ? '已连接'
+                  : active?.status === 'error'
+                    ? '连接失败'
+                    : '未连接';
+              const transport = entry ? transportNames[serverTransport(entry)] : active?.transport;
+              return (
+                <li key={name} className="px-3 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium text-[var(--text-primary)]">
+                        {name}
+                      </p>
+                      <p className="text-xs text-[var(--text-secondary)]">
+                        {[transport, status].filter(Boolean).join(' · ')}
+                      </p>
+                    </div>
+                    {entry && (
+                      <>
+                        <button
+                          type="button"
+                          aria-label={`编辑 ${name}`}
+                          className={mcpSecondary}
+                          disabled={busy}
+                          onClick={() => {
+                            setNotice(undefined);
+                            setEditing({ name, server: entry });
                           }}
                         >
-                          {srv.status}
-                        </span>
-                      </div>
-                      <div>
-                        <span style={{ color: s.textSec }}>传输：</span>
-                        <span className="ml-2 font-medium" style={{ color: s.text }}>
-                          {srv.transport}
-                        </span>
-                      </div>
-                      {srv.connected_at && (
-                        <div className="col-span-2">
-                          <span style={{ color: s.textSec }}>连接时间：</span>
-                          <span className="ml-2" style={{ color: s.text }}>
-                            {new Date(srv.connected_at).toLocaleString()}
-                          </span>
-                        </div>
-                      )}
-                      {srv.error && (
-                        <div className="col-span-2">
-                          <span style={{ color: s.textSec }}>错误：</span>
-                          <span className="ml-2" style={{ color: 'var(--color-error)' }}>
-                            {srv.error}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
-                    {(srv.tools?.length ?? 0) > 0 && (
-                      <div className="space-y-1">
-                        <div className="text-xs font-medium" style={{ color: s.textSec }}>
-                          Tools ({srv.tools!.length}):
-                        </div>
-                        {srv.tools!.map((t) => (
-                          <div key={t.name} className="text-xs pl-2">
-                            <span className="font-mono" style={{ color: s.text }}>
-                              {t.name}
-                            </span>
-                            <span className="ml-2" style={{ color: s.textTer }}>
-                              {t.description}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
+                          <Pencil size={15} />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`${enabled ? '停用' : '启用'} ${name}`}
+                          className={mcpSecondary}
+                          disabled={busy || editing !== null}
+                          onClick={() => run(() => mcpApi.toggle(scope, name, !enabled))}
+                        >
+                          <Power size={15} />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`删除 MCP 配置 ${name}`}
+                          className={mcpSecondary}
+                          disabled={busy || editing !== null}
+                          onClick={() => run(() => mcpApi.disconnect(scope, name))}
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      </>
                     )}
                   </div>
-                )}
-              </div>
-            );
-          })
+                  {active && <ConnectionDetails server={active} />}
+                </li>
+              );
+            })}
+          </ul>
         )}
+      </section>
+
+      {config && (
+        <details className="border-t border-[var(--border-primary)] pt-4">
+          <summary className="cursor-pointer text-sm text-[var(--text-secondary)]">
+            高级 · 编辑 JSON
+          </summary>
+          <AdvancedConfig
+            key={JSON.stringify(config)}
+            config={config}
+            busy={busy || editing !== null}
+            save={(document) => mutate(() => mcpApi.updateConfig(scope, document))}
+          />
+        </details>
+      )}
+    </div>
+  );
+}
+
+function ConnectionDetails({ server }: { server: TauriMcpServerInfo }) {
+  if (!server.tools?.length && !server.error && !server.connected_at) return null;
+  return (
+    <details className="mt-2 text-xs text-[var(--text-secondary)]">
+      <summary className="inline-flex cursor-pointer items-center gap-1">
+        <ChevronDown size={14} /> 连接详情
+        {server.tool_count ? ` · ${server.tool_count} 个工具` : ''}
+      </summary>
+      {server.connected_at && (
+        <p className="mt-2">{new Date(server.connected_at).toLocaleString()}</p>
+      )}
+      {server.error && <p className="mt-2 break-words text-[var(--color-error)]">{server.error}</p>}
+      {server.tools?.map((tool) => (
+        <p key={tool.name} className="mt-1 break-words">
+          <code>{tool.name}</code> {tool.description}
+        </p>
+      ))}
+    </details>
+  );
+}
+
+function AdvancedConfig({
+  config,
+  busy,
+  save,
+}: {
+  config: McpConfig;
+  busy: boolean;
+  save: (document: McpConfig) => Promise<void>;
+}) {
+  const [text, setText] = useState(() => JSON.stringify(config, null, 2));
+  const [error, setError] = useState('');
+  function parse(): McpConfig {
+    const document = JSON.parse(text);
+    const entries = document?.mcpServers;
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+      throw new Error('JSON 必须包含 mcpServers 对象。');
+    }
+    return document;
+  }
+  return (
+    <div className="mt-3 space-y-2">
+      <label className="block text-sm text-[var(--text-primary)]">
+        MCP 配置（JSON）
+        <textarea
+          spellCheck={false}
+          className={`${mcpInput} mt-2 block h-64 min-h-48 resize-y font-mono`}
+          value={text}
+          onChange={(event) => {
+            setText(event.target.value);
+            setError('');
+          }}
+        />
+      </label>
+      {error && (
+        <p role="alert" className="text-sm text-[var(--color-error)]">
+          {error}
+        </p>
+      )}
+      <div className="flex flex-wrap justify-end gap-2">
+        <button
+          type="button"
+          className={mcpSecondary}
+          disabled={busy}
+          onClick={() => {
+            setText(JSON.stringify(config, null, 2));
+            setError('');
+          }}
+        >
+          重置
+        </button>
+        <button
+          type="button"
+          className={mcpSecondary}
+          disabled={busy}
+          onClick={() => {
+            try {
+              setText(JSON.stringify(parse(), null, 2));
+              setError('');
+            } catch (error) {
+              setError(errorText(error));
+            }
+          }}
+        >
+          格式化 JSON
+        </button>
+        <button
+          type="button"
+          className={mcpPrimary}
+          disabled={busy}
+          onClick={() => {
+            try {
+              setError('');
+              void save(parse()).catch((error: unknown) => setError(errorText(error)));
+            } catch (error) {
+              setError(errorText(error));
+            }
+          }}
+        >
+          保存 JSON
+        </button>
       </div>
     </div>
   );

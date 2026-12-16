@@ -53,7 +53,7 @@ it('shows a valid typed Agent input with an unavailable source address without g
   expect(screen.getByText(input.payload.payload.text)).toBeDefined();
   expect(container.querySelector('.ml-auto')).not.toBeNull();
   expect(screen.queryByRole('button', { name: '编辑' })).toBeNull();
-  expect(screen.queryByRole('button', { name: '分叉会话' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '分拆对话' })).toBeNull();
   expect(screen.queryByRole('button', { name: '重新生成' })).toBeNull();
 });
 
