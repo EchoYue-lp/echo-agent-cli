@@ -113,7 +113,9 @@ jobs:
           # ts-rs export tests must not overwrite the checked-in bindings. Some
           # cross-crate wire types need curated imports that ts-rs 9 cannot infer.
           TS_RS_EXPORT_DIR: ${{ runner.temp }}/ts-rs
-        run: cargo test -p echo-agent-app-core --lib --locked
+        # 多个测试独占进程级 Shell 配额。只串行调度顶层用例，
+        # 用例内部仍并发执行，子进程保持默认 libtest 输出。
+        run: cargo test -p echo-agent-app-core --lib --locked -- --test-threads=1
 
   linux-rust:
     # Preserve the existing combined required-check name. A cancelled, failed,
