@@ -3,7 +3,7 @@
 //! These tests guard against regressions of the review findings:
 //!
 //! 1. `infra::create_runtime_state_store_in` actually creates a SQLite
-//!    runtime_state directory.
+//!    state.sqlite file.
 //! 2. `AgentCreateParams::state_store + conversation_id` flow through the
 //!    builder so `agent.state_store()` is `Some` and `agent.conversation_id()`
 //!    matches — without this both `save_runtime_checkpoint` and
@@ -62,21 +62,18 @@ async fn create_runtime_state_store_creates_sqlite_database() -> Result<(), Stri
         return Err("default runtime factory still published a file checkpoint authority".into());
     }
     drop(store);
-    // The product opens the business/core scope: a reopened database must not
-    // require (or create) the optional generic journal tables.
-    let database =
-        echo_agent::sqlite::SqliteDatabase::open_workspace_core(&database_path, "global", "global")
-            .map_err(|error| error.to_string())?;
-    let reopened = echo_agent::state::SqliteRuntimeStateStore::from_database(database)
-        .map_err(|error| error.to_string())?;
-    if reopened
+    // Echo owns the transcript schema. Reopen through the same business
+    // factory so the read exercises the actual product format and scope.
+    let reopened = infra::create_runtime_state_store_in(&base_dir)
+        .map_err(|error| format!("reopen runtime state: {error}"))?;
+    let restored = reopened
         .get_checkpoint("default-store-probe")
         .await
         .map_err(|error| error.to_string())?
-        .is_none()
-    {
-        return Err("default SQLite checkpoint did not survive reopening".into());
-    }
+        .ok_or("default SQLite checkpoint did not survive reopening")?;
+    assert_eq!(restored.conversation_id, checkpoint.conversation_id);
+    assert_eq!(restored.payload, checkpoint.payload);
+    assert_eq!(restored.timestamp, checkpoint.timestamp);
     Ok(())
 }
 
