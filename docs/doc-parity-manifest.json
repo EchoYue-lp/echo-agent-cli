@@ -673,6 +673,12 @@
       "kind": "adr",
       "sourceLanguage": "zh",
       "translationStatus": "reviewed"
+    },
+    {
+      "targetPath": "adr/0073-wecom.md",
+      "kind": "adr",
+      "sourceLanguage": "zh",
+      "translationStatus": "not_required"
     }
   ],
   "engineeringEntries": [
