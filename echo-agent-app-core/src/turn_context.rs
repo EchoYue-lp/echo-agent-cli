@@ -71,6 +71,9 @@ struct TurnContract {
 struct TurnRegistration {
     id: uuid::Uuid,
     contract: Option<TurnContract>,
+    /// Local clock at turn admission. Stable for the whole turn so a repeated
+    /// model boundary never rewrites the earlier projection.
+    clock: String,
     /// Already-read values belonging to this exact turn, never an I/O cache
     /// for another turn or a replacement for the Workspace location owner.
     project: Option<Arc<crate::infra::PreparedProjectContext>>,
@@ -125,6 +128,7 @@ impl TurnPromptContextRegistry {
                 TurnRegistration {
                     id,
                     contract,
+                    clock: chrono::Local::now().to_rfc3339(),
                     project,
                     progress: TurnProgressState::new(Instant::now()),
                 },
@@ -150,6 +154,14 @@ impl TurnPromptContextRegistry {
             .unwrap_or_else(|error| error.into_inner())
             .get(turn_id)
             .and_then(|registration| registration.project.clone())
+    }
+
+    fn clock(&self, turn_id: &str) -> Option<String> {
+        self.registrations
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(turn_id)
+            .map(|registration| registration.clock.clone())
     }
 
     fn progress_reminder(&self, turn_id: &str, iteration: usize) -> bool {
@@ -388,6 +400,22 @@ impl PreModelContextProjector for EkoContextProjector {
             } else {
                 projections.push(ContextProjection::versioned(
                     TURN_CONTRACT_MARKER,
+                    projection_content_version(&[turn_id, "cleared"]),
+                    None,
+                ));
+            }
+            if let Some(clock) = turns.clock(turn_id) {
+                let text = format!(
+                    "[eko_runtime_clock]\nLocal time when this turn was admitted: {clock}\nUse this only for time-dependent requests and scheduling. For relative times such as \"tomorrow\", compute the target from this value and pass an ISO-8601 local time or RFC3339 to schedule_create; do not claim the current date from training knowledge.\n[/eko_runtime_clock]"
+                );
+                projections.push(ContextProjection::versioned(
+                    "[eko_runtime_clock]",
+                    projection_content_version(&[turn_id, clock.as_str()]),
+                    Some(Message::user(text)),
+                ));
+            } else {
+                projections.push(ContextProjection::versioned(
+                    "[eko_runtime_clock]",
                     projection_content_version(&[turn_id, "cleared"]),
                     None,
                 ));
@@ -682,6 +710,7 @@ mod tests {
             registry: registry.clone(),
         });
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: crate::workspace::WorkspaceExecutionScope::workspace(
                 &workspace_id,
                 runtime,
@@ -1190,6 +1219,7 @@ mod tests {
                 observed: observed.clone(),
             });
             let resources = Arc::new(crate::chat_resources::ChatResources {
+                notification_source: None,
                 execution_scope: crate::workspace::WorkspaceExecutionScope::workspace(
                     &crate::workspace::WorkspaceId::from_name("progress-fixture"),
                     ".",

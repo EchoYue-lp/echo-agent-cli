@@ -58,6 +58,9 @@ const EXECUTION_TOOLS: &[&str] = &["shell"];
 const CODE_EXECUTION_TOOLS: &[&str] = &["run_code"];
 const WORK_ARRANGEMENT_TOOLS: &[&str] = &["todo_update", "todo_list"];
 const RUN_CONTROL_TOOLS: &[&str] = &["check_run_status", "cancel_run"];
+// User-facing scheduled-work management. These tools create real scheduler
+// definitions and bind their IM destination; they are not a second runtime.
+const SCHEDULE_TOOLS: &[&str] = crate::scheduler::tools::SCHEDULE_TOOL_NAMES;
 // Background command cells: long-poll primitives for commands started with
 // shell(background=true). They share the foreground shell safety classifier
 // and are not a second task API.
@@ -68,7 +71,6 @@ const CELL_TOOLS: &[&str] = &[
     "watch_cell",
     "interrupt_command_cell_watch",
 ];
-const WEB_SEARCH_TOOLS: &[&str] = &["web_search"];
 const WEB_FETCH_TOOLS: &[&str] = &["web_fetch"];
 const REPOSITORY_INSPECTION_TOOLS: &[&str] = &["diff"];
 const MEMORY_TOOLS: &[&str] = &["recall", "search_memory"];
@@ -82,7 +84,7 @@ fn initial_groups() -> &'static [&'static [&'static str]] {
         CELL_TOOLS,
         WORK_ARRANGEMENT_TOOLS,
         RUN_CONTROL_TOOLS,
-        WEB_SEARCH_TOOLS,
+        SCHEDULE_TOOLS,
         WEB_FETCH_TOOLS,
         REPOSITORY_INSPECTION_TOOLS,
         MEMORY_TOOLS,
@@ -99,7 +101,7 @@ fn task_run_groups() -> &'static [&'static [&'static str]] {
         CELL_TOOLS,
         WORK_ARRANGEMENT_TOOLS,
         RUN_CONTROL_TOOLS,
-        WEB_SEARCH_TOOLS,
+        SCHEDULE_TOOLS,
         REPOSITORY_INSPECTION_TOOLS,
     ];
     TASK_RUN
@@ -164,7 +166,7 @@ mod tests {
             CELL_TOOLS,
             WORK_ARRANGEMENT_TOOLS,
             RUN_CONTROL_TOOLS,
-            WEB_SEARCH_TOOLS,
+            SCHEDULE_TOOLS,
             WEB_FETCH_TOOLS,
             REPOSITORY_INSPECTION_TOOLS,
             MEMORY_TOOLS,
@@ -200,6 +202,12 @@ mod tests {
                 "read_artifact",
                 "read_file",
                 "recall",
+                "schedule_create",
+                "schedule_delete",
+                "schedule_list",
+                "schedule_pause",
+                "schedule_run",
+                "schedule_update",
                 "search_memory",
                 "shell",
                 "stop_cell",
@@ -209,7 +217,6 @@ mod tests {
                 "wait",
                 "watch_cell",
                 "web_fetch",
-                "web_search",
             ]
         );
     }
@@ -269,6 +276,16 @@ mod tests {
             .await;
         eprintln!("registered built-in tool catalog: {}", registered.len());
 
+        assert!(
+            !registered.iter().any(|name| name == "web_search"),
+            "Echo invocation assembly must not register built-in web_search"
+        );
+        for retained in ["web_fetch", "web_extract"] {
+            assert!(
+                registered.iter().any(|name| name == retained),
+                "Echo invocation assembly lost retained web tool {retained}"
+            );
+        }
         for retired in [
             "goal_check",
             "goal_complete",
@@ -334,6 +351,8 @@ mod tests {
         }
 
         let visible = initial_visible_tools(&registered);
+        assert!(!visible.contains("web_search"));
+        assert!(visible.contains("web_fetch"));
         let selected = definitions
             .iter()
             .filter(|definition| visible.contains(&definition.function.name))
@@ -341,10 +360,12 @@ mod tests {
             .collect::<Vec<_>>();
         let stats = ToolManager::schema_stats_for(&selected)?;
         eprintln!("invocation tool schema baseline: {stats:?}");
-        assert!((15..=27).contains(&stats.tool_count));
+        // 内置 web_search 移除后，同一 bare 装配的首轮首屏为 14 项；上限保持不变。
+        assert!((14..=27).contains(&stats.tool_count));
         assert!(stats.schema_bytes <= 16_000);
         assert!(stats.estimated_tokens <= 4_000);
         let task_visible = initial_visible_tools_for_task_run(&registered);
+        assert!(!task_visible.contains("web_search"));
         let task_selected = definitions
             .iter()
             .filter(|definition| task_visible.contains(&definition.function.name))

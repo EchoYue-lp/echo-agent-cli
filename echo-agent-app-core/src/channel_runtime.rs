@@ -15,8 +15,8 @@ mod management;
 #[cfg(feature = "channels")]
 mod weixin_control;
 pub use management::{
-    ChannelConfigurationPatch, ChannelControlAction, ChannelRuntime, ManagedChannel, WecomQrStatus,
-    WeixinQrStatus,
+    ChannelConfigurationPatch, ChannelControlAction, ChannelRuntime, ManagedChannel,
+    NotificationChoice, WecomQrStatus, WeixinQrStatus,
 };
 
 #[cfg(test)]
@@ -1915,6 +1915,8 @@ async fn drive_weixin_reply_stream(
 /// pre-judged here.
 #[cfg(feature = "channels")]
 pub struct AppChannelMessageHandler {
+    notification_contacts: Arc<management::destinations::Contacts>,
+    notification_account: Option<(String, String)>,
     service_cancel: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
     weixin_identity: Option<(String, String)>,
     admission: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -3405,7 +3407,26 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 input_pump::ChannelInputExecutionError::from_driver_error(error.to_string().into())
             })?;
             let driver_cancel = cancel.clone();
+            let notification_source =
+                item.projection
+                    .payload
+                    .channel_binding
+                    .as_ref()
+                    .map(|binding| crate::chat_resources::ChannelNotificationSource {
+                        channel: binding.channel_id.clone(),
+                        account_id: binding.account_id.clone(),
+                        credential_generation: binding.credential_generation.clone(),
+                        peer_id: binding.peer_id.clone(),
+                        group: false,
+                        workspace_id: item.runtime.execution_scope().workspace_id().to_owned(),
+                    })
+                    .or_else(|| {
+                        reply.notification_source.map(|s| *s).filter(|s| {
+                            s.workspace_id == item.runtime.execution_scope().workspace_id()
+                        })
+                    });
             let resources = Arc::new(crate::chat_resources::ChatResources {
+                notification_source,
                 execution_scope: item.runtime.execution_scope().clone(),
                 workspace_io_receipt: Some(item.runtime.workspace_io_receipt()),
                 pool: Some(pool),
@@ -3727,6 +3748,40 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
 
 #[cfg(feature = "channels")]
 impl AppChannelMessageHandler {
+    /// Capture the original channel conversation for scheduler notification
+    /// defaults. This is a descriptor only; credentials and send authority stay
+    /// with the current channel configuration and delivery owners.
+    async fn notification_source(
+        &self,
+        msg: &echo_agent::channels::InboundMessage,
+        runtime: &crate::state::ScopedChatRuntime,
+    ) -> Option<crate::chat_resources::ChannelNotificationSource> {
+        let workspace_id = runtime.execution_scope().workspace_id();
+        // 保留收到消息时的实例身份。缺少原始授权时禁止回退到 GUI 目的地。
+        let (account_id, credential_generation) =
+            self.notification_account.clone().unwrap_or_default();
+        let group = matches!(msg.chat_type, echo_agent::channels::ChatType::Group);
+        let peer_id =
+            crate::scheduler::notifications::original_peer(msg, &account_id).unwrap_or_default();
+        let source = crate::chat_resources::ChannelNotificationSource {
+            channel: msg.channel_id.clone(),
+            account_id,
+            credential_generation,
+            peer_id,
+            group,
+            workspace_id: workspace_id.to_string(),
+        };
+        if self
+            .notification_contacts
+            .remember(&self.app_state, runtime.workspace_generation(), &source)
+            .await
+            .is_err()
+        {
+            tracing::warn!("本次接收会话未能加入通知列表，原消息继续处理");
+        }
+        Some(source)
+    }
+
     async fn start_input_pump(
         &self,
         address: crate::conversation_input::ConversationInputAddress,
@@ -3812,6 +3867,8 @@ impl AppChannelMessageHandler {
                 .with_journal(runtime.hitl_chat_events()),
         );
         Self {
+            notification_contacts: Arc::default(),
+            notification_account: None,
             service_cancel: std::sync::Mutex::new(None),
             weixin_identity: None,
             admission: None,
@@ -6579,6 +6636,13 @@ impl AppChannelMessageHandler {
                     "Channel session identity changed after framework routing.",
                 ));
             }
+            // 企微已在上游执行权限与消息去重。选择口令仅返回短期候选，不能执行任务。
+            if let Some(reply) = self
+                .notification_contacts
+                .wecom_command(self.notification_account.as_ref(), &msg)
+            {
+                return Ok(channel_immediate_response(&msg, reply));
+            }
             // Only the dedicated reply command bypasses ordinary control admission.
             // Existing developer/steering commands keep their original paths.
             if msg.text.split_whitespace().next() == Some("/reply") {
@@ -7955,7 +8019,11 @@ impl AppChannelMessageHandler {
                         format!("Channel input remains persisted: {error}"),
                     ));
                 }
-                let (reply_route, reply_receiver) = input_pump::channel_input_reply_route(&msg);
+                let (mut reply_route, reply_receiver) = input_pump::channel_input_reply_route(&msg);
+                reply_route.notification_source =
+                    Box::pin(self.notification_source(&msg, &retirement_runtime))
+                        .await
+                        .map(Box::new);
                 if self.active_turn(&active_surface_id).is_some() {
                     match self
                         .route_live_conversation_input(
@@ -8205,6 +8273,8 @@ impl AppChannelMessageHandler {
                     )
                 },
             );
+            let notification_source =
+                Box::pin(self.notification_source(&msg, &scoped_runtime)).await;
             let uploads_dir = scoped_runtime.uploads_dir();
             let user_input_spill_dir = scoped_runtime.user_input_spill_dir();
             let captured_log = scoped_runtime.chat_events();
@@ -8378,6 +8448,7 @@ None, Some(source_epoch),
                         };
                         let res =
                             std::sync::Arc::new(crate::chat_resources::ChatResources {
+                                notification_source,
                                 execution_scope,
                                 workspace_io_receipt: Some(workspace_io_receipt),
                                 pool: Some(pool.clone()),
@@ -9665,6 +9736,7 @@ mod tests {
                 }
             };
             let resources = Arc::new(crate::chat_resources::ChatResources {
+                notification_source: None,
                 execution_scope: runtime.execution_scope().clone(),
                 workspace_io_receipt: Some(runtime.workspace_io_receipt()),
                 pool: Some(pool),
@@ -13537,6 +13609,7 @@ mod tests {
             })
             .map_err(|error| error.to_string())?;
         let resources = std::sync::Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: crate::workspace::WorkspaceExecutionScope::workspace(
                 &crate::workspace::WorkspaceId::from_raw(workspace_id.clone()),
                 &temporary,

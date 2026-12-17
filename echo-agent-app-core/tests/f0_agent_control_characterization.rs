@@ -65,7 +65,9 @@ fn authority_definitions_register_and_reach_production_paths() {
     assert!(FRAMEWORK_REACT.contains("config.register_agent_dispatch_tool"));
     assert!(INFRA.contains("register_agent_dispatch_tool"));
     assert!(TASK_RUNTIME_REGISTER.contains("register_run_tools_on_agent"));
-    assert!(TASK_RUNTIME_REGISTER.contains("remove_application_graph_tools"));
+    assert!(TASK_RUNTIME_REGISTER.contains("remove_application_retired_tools"));
+    assert!(INFRA.contains("remove_application_graph_tools"));
+    assert!(INFRA.contains("remove_application_retired_tools"));
     for symbol in [
         "WorkTodoUpdateTool::new",
         "WorkTodoListTool::new",

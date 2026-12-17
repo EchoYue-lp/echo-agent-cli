@@ -65,6 +65,27 @@ impl ChannelRuntime {
         peer: String,
         group: bool,
     ) -> Result<WecomDestination, String> {
+        let workspace_id = self
+            .state()?
+            .global_chat_runtime()
+            .execution_scope()
+            .workspace_id()
+            .to_owned();
+        self.capture_wecom_notification_for_workspace(revision, peer, group, &workspace_id)
+            .await
+    }
+
+    /// Capture a verified WeCom target for the task's explicit workspace.
+    pub async fn capture_wecom_notification_for_workspace(
+        &self,
+        revision: &str,
+        peer: String,
+        group: bool,
+        workspace_id: &str,
+    ) -> Result<WecomDestination, String> {
+        if workspace_id.is_empty() || workspace_id.trim() != workspace_id {
+            return Err("notification workspace is invalid".to_string());
+        }
         let _operation = self.operation.lock().await;
         let state = self.state()?;
         let (config, current) = state.config.configuration_snapshot().await;
@@ -99,11 +120,7 @@ impl ChannelRuntime {
             generation: bot.generation.clone(),
             peer,
             group,
-            workspace_id: state
-                .global_chat_runtime()
-                .execution_scope()
-                .workspace_id()
-                .to_owned(),
+            workspace_id: workspace_id.to_string(),
         })
     }
 }
@@ -243,6 +260,36 @@ async fn exercise_wecom(open: bool, group: bool) -> anyhow::Result<()> {
             }
         }
         anyhow::ensure!(llm.call_count() == 2, "duplicate invocation");
+        let choices=channels.notification_options("global").await.map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(choices["connections"]["wecom"]=="connected");
+        let verified=choices["wecom"].as_array().ok_or_else(||anyhow::anyhow!("missing sessions"))?;
+        anyhow::ensure!(verified.len()==1 && verified.first().is_some_and(|v|v["peer"]==peer&&v["group"]==group));
+        let selection=channels.wecom_notification_selection("global".into(),revision.clone(),group,"begin".into(),None).await.map_err(anyhow::Error::msg)?;
+        let phrase=selection["phrase"].as_str().ok_or_else(||anyhow::anyhow!("no phrase"))?;
+        let challenge=selection["id"].as_str().ok_or_else(||anyhow::anyhow!("no id"))?.to_string();
+        let mut linking=json!({"cmd":"aibot_msg_callback","headers":{"req_id":"pair"},
+          "body":{"msgtype":"text","chattype":"single","msgid":format!("link-{message_id}"),"aibotid":"bot","from":{"userid":"u"},"text":{"content":phrase}}});
+        if group{
+            linking["body"]["chattype"]=json!("group");
+            linking["body"]["chatid"]=json!(peer);
+            linking["body"]["text"]["content"]=json!(format!("@Echo {phrase}"));
+        }
+        ws.send(Message::Text(linking.to_string())).await?;
+        loop {
+            let frame:Value=serde_json::from_str(ws.next().await.ok_or_else(||anyhow::anyhow!("missing pairing response"))??.to_text()?)?;
+            anyhow::ensure!(frame["headers"]["req_id"]=="pair");
+            ws.send(Message::Text(json!({"headers":frame["headers"],"errcode":0}).to_string())).await?;
+            if frame["body"]["stream"]["finish"]==true{
+                anyhow::ensure!(frame["body"]["stream"]["content"].as_str().is_some_and(|text|text.contains("已识别当前会话")));
+                break;
+            }
+        }
+        let matched=channels.wecom_notification_selection("global".into(),revision.clone(),group,"status".into(),Some(challenge.clone())).await.map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(matched["phase"]=="confirmed"&&matched["peer"]==peer&&matched["group"]==group);
+        anyhow::ensure!(llm.call_count()==2&&state.config.configuration_revision()==revision);
+        channels.wecom_notification_selection("global".into(),revision.clone(),group,"cancel".into(),Some(challenge.clone())).await.map_err(anyhow::Error::msg)?;
+        let gone=channels.wecom_notification_selection("global".into(),revision.clone(),group,"status".into(),Some(challenge)).await.map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(gone["phase"]=="expired");
         let dest = channels
             .capture_wecom_notification(&revision, peer.into(), group)
             .await

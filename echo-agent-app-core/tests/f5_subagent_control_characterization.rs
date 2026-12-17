@@ -326,6 +326,7 @@ async fn drive(
         review_integration: scoped.review_integration(),
         memory_generation: None,
         human_loop_provider: None,
+        notification_source: None,
     });
     let child_params = Arc::new(AgentCreateParams {
         context_prepared_by_invocation: true,

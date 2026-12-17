@@ -1300,6 +1300,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         review_integration: scoped_runtime.review_integration(),
         memory_generation: None,
         human_loop_provider: Some(hitl_handler),
+        notification_source: None,
     });
     let started_input = match input_service
         .dispatch_selected(input_identity, dispatch_queue_revision, message_key.clone())

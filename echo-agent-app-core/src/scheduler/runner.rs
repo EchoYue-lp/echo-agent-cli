@@ -115,28 +115,90 @@ fn build_occurrence_fire_fn_with_cancel(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_occurrence_fire_fn_with_runtime(
+struct CronRuntimeTarget {
     agent: AgentHandle,
-    task_runtime_store: Option<Arc<TaskRuntimeStore>>,
+    store: Option<Arc<TaskRuntimeStore>>,
     pool: Option<Arc<AgentPool>>,
-    webhook_emitter: Option<Arc<crate::webhook::WebhookEmitter>>,
     review_integration: Option<Arc<crate::evolution::ReviewIntegration>>,
+    original: Option<Arc<crate::state::ScopedChatRuntime>>,
+}
+
+#[derive(Clone)]
+enum CronRuntimeSource {
+    Fixed {
+        agent: AgentHandle,
+        store: Option<Arc<TaskRuntimeStore>>,
+        pool: Option<Arc<AgentPool>>,
+        review_integration: Option<Arc<crate::evolution::ReviewIntegration>>,
+        original: Option<Arc<crate::state::ScopedChatRuntime>>,
+    },
+    Workspace(Arc<crate::scheduler::CronRuntimeBinding>),
+}
+
+async fn resolve_cron_runtime(
+    source: &CronRuntimeSource,
+    invocation: &SchedulerInvocation,
+) -> echo_agent::error::Result<CronRuntimeTarget> {
+    match source {
+        CronRuntimeSource::Fixed {
+            agent,
+            store,
+            pool,
+            review_integration,
+            original,
+        } => Ok(CronRuntimeTarget {
+            agent: agent.clone(),
+            store: store.clone(),
+            pool: pool.clone(),
+            review_integration: review_integration.clone(),
+            original: original.clone(),
+        }),
+        CronRuntimeSource::Workspace(binding) => {
+            let workspace_id = crate::scheduler::task_workspace_id(&invocation.task)
+                .map_err(echo_agent::error::ReactError::Other)?;
+            let runtime = binding.resolve(&workspace_id).await?;
+            let store = runtime.task_runtime().ok_or_else(|| {
+                echo_agent::error::ReactError::Other(format!(
+                    "cron workspace '{workspace_id}' has no TaskRuntimeStore"
+                ))
+            })?;
+            let actual = store.active_workspace_id();
+            if actual != workspace_id {
+                return Err(echo_agent::error::ReactError::Other(format!(
+                    "cron workspace '{workspace_id}' resolved to TaskRuntime workspace '{actual}'"
+                )));
+            }
+            Ok(CronRuntimeTarget {
+                agent: runtime.primary_agent(),
+                store: Some(store),
+                pool: runtime.pool(),
+                review_integration: runtime.review_integration(),
+                original: Some(runtime),
+            })
+        }
+    }
+}
+
+fn build_occurrence_fire_fn_with_source(
+    runtime_source: CronRuntimeSource,
+    webhook_emitter: Option<Arc<crate::webhook::WebhookEmitter>>,
     scheduler_cancel: CancellationToken,
     notifications: Option<Arc<dyn WeixinCronDelivery>>,
-    original: Option<Arc<crate::state::ScopedChatRuntime>>,
 ) -> OccurrenceFireFn {
     Arc::new(move |invocation: SchedulerInvocation| {
-        let fallback_agent = agent.clone();
-        let runtime_store = task_runtime_store.clone();
-        let pool = pool.clone();
+        let runtime_source = runtime_source.clone();
         let webhook_emitter = webhook_emitter.clone();
-        let review_integration = review_integration.clone();
         let scheduler_cancel = scheduler_cancel.clone();
         let notifications = notifications.clone();
-        let original = original.clone();
         Box::pin(async move {
-            let store = runtime_store.ok_or_else(|| {
+            let CronRuntimeTarget {
+                agent: fallback_agent,
+                store,
+                pool,
+                review_integration,
+                original,
+            } = resolve_cron_runtime(&runtime_source, &invocation).await?;
+            let store = store.ok_or_else(|| {
                 echo_agent::error::ReactError::Other(
                     "TaskRuntimeStore not configured — cron cannot run".into(),
                 )
@@ -362,25 +424,42 @@ fn build_occurrence_fire_fn_with_runtime(
                     .await
                 }
                 .map_err(cron_execution_error);
-                let settled_run_id = result?;
-                #[cfg(feature = "channels")]
-                deliver_weixin_without_changing_run(
-                    &owned_store,
-                    &owned_identity,
-                    notifications.as_deref(),
-                )
-                .await;
-                if let Some(emitter) = webhook_emitter.as_ref() {
-                    emitter.emit(crate::webhook::WebhookEvent::CronTaskCompleted {
-                        task_id: owned_task.id.clone(),
-                        task_name: owned_task.name.clone(),
-                        result_summary: format!("cron run {settled_run_id} finished"),
-                    });
+                match result {
+                    Ok(settled_run_id) => {
+                        #[cfg(feature = "channels")]
+                        deliver_weixin_without_changing_run(
+                            &owned_store,
+                            &owned_identity,
+                            notifications.as_deref(),
+                        )
+                        .await;
+                        if let Some(emitter) = webhook_emitter.as_ref() {
+                            emitter.emit(crate::webhook::WebhookEvent::CronTaskCompleted {
+                                task_id: owned_task.id.clone(),
+                                task_name: owned_task.name.clone(),
+                                result_summary: format!("cron run {settled_run_id} finished"),
+                            });
+                        }
+                        Ok(format!(
+                            "cron run {settled_run_id} finished for task {}",
+                            owned_task.id
+                        ))
+                    }
+                    Err(error) => {
+                        // The original failure is the execution fact. A failed
+                        // run may still own an independently durable result
+                        // notification; its delivery never changes the run or
+                        // retries the prompt.
+                        #[cfg(feature = "channels")]
+                        deliver_weixin_without_changing_run(
+                            &owned_store,
+                            &owned_identity,
+                            notifications.as_deref(),
+                        )
+                        .await;
+                        Err(error)
+                    }
                 }
-                Ok(format!(
-                    "cron run {settled_run_id} finished for task {}",
-                    owned_task.id
-                ))
             });
             match waiter.await {
                 Ok(Ok(result)) => Ok(result),
@@ -391,6 +470,45 @@ fn build_occurrence_fire_fn_with_runtime(
             }
         }) as futures::future::BoxFuture<'static, echo_agent::error::Result<String>>
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_occurrence_fire_fn_with_runtime(
+    agent: AgentHandle,
+    task_runtime_store: Option<Arc<TaskRuntimeStore>>,
+    pool: Option<Arc<AgentPool>>,
+    webhook_emitter: Option<Arc<crate::webhook::WebhookEmitter>>,
+    review_integration: Option<Arc<crate::evolution::ReviewIntegration>>,
+    scheduler_cancel: CancellationToken,
+    notifications: Option<Arc<dyn WeixinCronDelivery>>,
+    original: Option<Arc<crate::state::ScopedChatRuntime>>,
+) -> OccurrenceFireFn {
+    build_occurrence_fire_fn_with_source(
+        CronRuntimeSource::Fixed {
+            agent,
+            store: task_runtime_store,
+            pool,
+            review_integration,
+            original,
+        },
+        webhook_emitter,
+        scheduler_cancel,
+        notifications,
+    )
+}
+
+fn build_occurrence_fire_fn_with_workspace_runtime(
+    runtime: Arc<crate::scheduler::CronRuntimeBinding>,
+    webhook_emitter: Option<Arc<crate::webhook::WebhookEmitter>>,
+    scheduler_cancel: CancellationToken,
+    notifications: Option<Arc<dyn WeixinCronDelivery>>,
+) -> OccurrenceFireFn {
+    build_occurrence_fire_fn_with_source(
+        CronRuntimeSource::Workspace(runtime),
+        webhook_emitter,
+        scheduler_cancel,
+        notifications,
+    )
 }
 
 /// Immutable run request for one cron scheduling slot.
@@ -503,26 +621,23 @@ fn cron_execution_error(error: ExecError) -> RunDriverFailure {
     }
 }
 
-/// Production captures the original global or workspace context once. The
-/// scheduler owns occurrence policy; Agent execution uses the shared owner.
+/// Production resolves the captured task workspace for each occurrence. The
+/// scheduler owns occurrence policy; Agent execution uses the shared owner of
+/// that workspace, never the currently focused GUI workspace.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn new_scheduler_runner_for_runtime(
     store: CronTaskStore,
     cancel: CancellationToken,
-    original: Arc<crate::state::ScopedChatRuntime>,
+    runtime: Arc<crate::scheduler::CronRuntimeBinding>,
     webhook_emitter: Option<Arc<crate::webhook::WebhookEmitter>>,
     notifications: Option<Arc<dyn WeixinCronDelivery>>,
     schedule_store: Arc<dyn echo_agent::scheduler::ScheduleStore>,
 ) -> echo_agent::error::Result<SchedulerRunner> {
-    let fire_fn = build_occurrence_fire_fn_with_runtime(
-        original.primary_agent(),
-        original.task_runtime(),
-        original.pool(),
+    let fire_fn = build_occurrence_fire_fn_with_workspace_runtime(
+        runtime,
         webhook_emitter,
-        original.review_integration(),
         cancel.clone(),
         notifications,
-        Some(original),
     );
     SchedulerRunner::new_with_schedule_store(store, cancel, fire_fn, schedule_store).await
 }
@@ -651,8 +766,8 @@ async fn deliver_weixin_without_changing_run(
     if let Some(sender) = sender
         && let Err(error) = store.deliver_weixin_completion(identity, sender).await
     {
-        // The TaskRun is already terminal. Delivery owns its independent
-        // journal outcome; neither scheduler retry nor failure changes it.
+        // Completed or failed TaskRuns stay terminal. Delivery owns its
+        // independent outcome; neither scheduler retry nor failure changes it.
         tracing::warn!(run_id = %identity.run_id(), %error, "cron Weixin notification remains independently unsettled");
     }
 }
@@ -1489,6 +1604,7 @@ mod tests {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(Some(
                     crate::tasks::task_runtime::weixin_delivery::WeixinDeliveryTarget {
+                        source_im: None,
                         wecom: None,
                         account_id: "frozen-account".to_string(),
                         credential_generation: "original-generation".to_string(),
@@ -1609,13 +1725,14 @@ mod tests {
 
     #[cfg(feature = "channels")]
     #[tokio::test]
-    async fn notification_remains_unsent_for_each_uncompleted_task_run() -> anyhow::Result<()> {
+    async fn notification_remains_unsent_for_non_notifiable_task_runs() -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        // Failed is terminal and is handled by the failure-notification path;
+        // these states have no result to deliver and must return no claim.
         for status in [
             TaskRunStatus::Pending,
             TaskRunStatus::Running,
             TaskRunStatus::Paused,
-            TaskRunStatus::Failed,
             TaskRunStatus::Cancelled,
         ] {
             let store = std::sync::Arc::new(TaskRuntimeStore::new_in_memory()?);
@@ -1661,7 +1778,8 @@ mod tests {
                 store
                     .deliver_weixin_completion(&identity, &sender)
                     .await
-                    .is_err()
+                    .is_ok(),
+                "non-notifiable run status must not produce a delivery error"
             );
             let after = store
                 .get_run_state(&run_id)?
@@ -1707,6 +1825,7 @@ mod tests {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(Some(
                     crate::tasks::task_runtime::weixin_delivery::WeixinDeliveryTarget {
+                        source_im: None,
                         wecom: None,
                         account_id: "original-account".to_string(),
                         credential_generation: "original-generation".to_string(),
@@ -2225,6 +2344,8 @@ mod tests {
                     name: "edited definition lifecycle".into(),
                     cron_expr: "0 0 2 1 *".into(),
                     prompt: "edited prompt".into(),
+                    timezone: None,
+                    metadata: None,
                 },
             )
             .await?;
@@ -2298,6 +2419,7 @@ mod tests {
                     self.freeze_calls.fetch_add(1, Ordering::SeqCst);
                     Ok(Some(
                         crate::tasks::task_runtime::weixin_delivery::WeixinDeliveryTarget {
+                            source_im: None,
                             wecom: None,
                             account_id: "original-account".into(),
                             credential_generation: "original-generation".into(),
@@ -2573,6 +2695,7 @@ mod tests {
             peer: &str,
         ) -> WeixinDeliveryTarget {
             WeixinDeliveryTarget {
+                source_im: None,
                 wecom: None,
                 definition_id: definition.into(),
                 account_id: account.into(),
@@ -2674,6 +2797,8 @@ mod tests {
                         name: "edited route".into(),
                         cron_expr: "0 0 2 1 *".into(),
                         prompt: "original post-edit prompt".into(),
+                        timezone: None,
+                        metadata: None,
                     },
                 )
                 .await?;

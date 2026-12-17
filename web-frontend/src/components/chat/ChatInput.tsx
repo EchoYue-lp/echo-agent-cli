@@ -1,8 +1,9 @@
-import { useState, useRef, useEffect, useCallback, useMemo, useId } from 'react';
+import { lazy, Suspense, useState, useRef, useEffect, useCallback, useMemo, useId } from 'react';
 import {
   ArrowUp,
   Square,
   LoaderCircle,
+  Minimize2,
   Paperclip,
   X,
   File,
@@ -18,6 +19,8 @@ import {
   Server,
 } from 'lucide-react';
 import { Card } from '../common/Card';
+import { ErrorBoundary } from '../common/ErrorBoundary';
+import { Modal } from '../common/Modal';
 import { workspaceLocationLabel, workspaceIsRemote } from '../../lib/workspacePresentation';
 import { useWorkspaceViewStore } from '../../stores/workspaceViewStore';
 import { permissionsApi, providerApi } from '../../api/endpoints';
@@ -53,6 +56,11 @@ import {
   normalizePermissionMode,
   notifyPermissionsChanged,
 } from '../../lib/permissionModes';
+
+// 压缩面板只在输入框上下文用量区域主动打开后加载，避免聊天首屏拉起压缩接口。
+const CompressPanel = lazy(() =>
+  import('../compress/CompressPanel').then((module) => ({ default: module.CompressPanel }))
+);
 
 const THINKING_STORAGE_KEY = 'echo_thinking_level';
 function loadThinkingLevel(): string {
@@ -518,6 +526,7 @@ export function ChatInput({
   const [switchingModelId, setSwitchingModelId] = useState<string | null>(null);
   const [permissionMode, setPermissionMode] = useState('default');
   const [permissionMenuOpen, setPermissionMenuOpen] = useState(false);
+  const [compressOpen, setCompressOpen] = useState(false);
   const [switchingPermissionMode, setSwitchingPermissionMode] = useState<string | null>(null);
   const [thinkingLevel, setThinkingLevel] = useState<string>(loadThinkingLevel);
   const [thinkingMenuOpen, setThinkingMenuOpen] = useState(false);
@@ -1505,10 +1514,76 @@ export function ChatInput({
                 source={ctxUsage.source}
               />
             )}
+            <button
+              type="button"
+              onClick={() => setCompressOpen(true)}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-1.5 text-[10px] text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] sm:px-2 sm:text-xs"
+              title="上下文压缩"
+              aria-label="上下文压缩"
+              aria-haspopup="dialog"
+              aria-expanded={compressOpen}
+            >
+              <Minimize2 size={12} />
+              <span className="hidden sm:inline">压缩</span>
+            </button>
             {text.length > 0 && <span className="hidden shrink-0 sm:inline">{text.length} 字</span>}
           </div>
         </div>
       </div>
+      {compressOpen && (
+        <Modal
+          onClose={() => setCompressOpen(false)}
+          ariaLabelledBy="chat-compress-dialog-title"
+          className="flex h-[min(680px,86vh)] w-[92vw] max-w-[560px] flex-col overflow-hidden rounded-xl border border-[var(--border-primary)] bg-[var(--bg-primary)] shadow-[var(--shadow-xl)]"
+        >
+          <div className="flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-secondary)] px-5 py-3">
+            <h2
+              id="chat-compress-dialog-title"
+              className="flex items-center gap-2 text-base font-semibold text-[var(--text-primary)]"
+            >
+              <Minimize2 size={16} />
+              上下文压缩
+            </h2>
+            <button
+              type="button"
+              onClick={() => setCompressOpen(false)}
+              aria-label="关闭上下文压缩"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X size={16} />
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <ErrorBoundary
+              fallback={
+                <div role="alert" className="space-y-3 p-4 text-sm text-[var(--text-secondary)]">
+                  <p>上下文压缩加载失败。你可以关闭弹层，或刷新页面后再试。</p>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => window.location.reload()}
+                  >
+                    刷新页面
+                  </button>
+                </div>
+              }
+            >
+              <Suspense
+                fallback={
+                  <div
+                    role="status"
+                    className="flex min-h-40 items-center justify-center text-sm text-[var(--text-secondary)]"
+                  >
+                    正在加载…
+                  </div>
+                }
+              >
+                <CompressPanel />
+              </Suspense>
+            </ErrorBoundary>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

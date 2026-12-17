@@ -679,6 +679,54 @@
       "kind": "adr",
       "sourceLanguage": "zh",
       "translationStatus": "not_required"
+    },
+    {
+      "targetPath": "adr/0074-remove-builtin-web-search.md",
+      "kind": "adr",
+      "sourceLanguage": "zh",
+      "translationStatus": "not_required"
+    },
+    {
+      "targetPath": "adr/0075-scheduled-task-agent-and-im-delivery.md",
+      "kind": "adr",
+      "sourceLanguage": "zh",
+      "translationStatus": "not_required"
+    },
+    {
+      "targetPath": "guides/scheduled-agent-tasks.md",
+      "kind": "guide",
+      "sourceLanguage": "zh",
+      "translationStatus": "not_required"
+    },
+    {
+      "targetPath": "adr/0076-dingtalk-channel.md",
+      "kind": "adr",
+      "sourceLanguage": "zh",
+      "translationStatus": "not_required"
+    },
+    {
+      "targetPath": "adr/0077-im-channel-setup.md",
+      "kind": "adr",
+      "sourceLanguage": "zh",
+      "translationStatus": "not_required"
+    },
+    {
+      "targetPath": "adr/0078-scheduled-notification-channels.md",
+      "kind": "adr",
+      "sourceLanguage": "zh",
+      "translationStatus": "not_required"
+    },
+    {
+      "targetPath": "adr/0079-schedule-recipient-selection.md",
+      "kind": "adr",
+      "sourceLanguage": "zh",
+      "translationStatus": "not_required"
+    },
+    {
+      "targetPath": "adr/0080-scheduled-recipient-switch.md",
+      "kind": "adr",
+      "sourceLanguage": "zh",
+      "translationStatus": "not_required"
     }
   ],
   "engineeringEntries": [

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -20,6 +20,7 @@ vi.mock('../../api/endpoints', () => ({
 
 import { useConversationStore } from '../../stores/conversationStore';
 import { ArchivedConversationsPanel } from './ArchivedConversationsPanel';
+import { ArchivedConversationsDialog } from './ArchivedConversationsDialog';
 
 describe('ArchivedConversationsPanel', () => {
   afterEach(() => {
@@ -92,5 +93,16 @@ describe('ArchivedConversationsPanel', () => {
 
     fireEvent.click(getByRole('button', { name: '永久删除' }));
     expect(mocks.delete).not.toHaveBeenCalled();
+  });
+
+  it('wraps the archived panel in a closable sidebar dialog', async () => {
+    const onClose = vi.fn();
+    render(<ArchivedConversationsDialog onClose={onClose} />);
+    const dialog = screen.getByRole('dialog', { name: '已归档会话' });
+    expect(await within(dialog).findByText('Archived task')).toBeTruthy();
+    expect(within(dialog).getByRole('button', { name: '恢复' })).toBeTruthy();
+    expect(within(dialog).getByRole('button', { name: '永久删除' })).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('button', { name: '关闭已归档会话' }));
+    expect(onClose).toHaveBeenCalledOnce();
   });
 });

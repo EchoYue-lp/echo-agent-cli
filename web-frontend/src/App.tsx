@@ -157,8 +157,8 @@ function App() {
       },
       {
         id: 'settings-memory',
-        label: 'Settings: Memory',
-        description: 'View agent memory entries',
+        label: 'Settings: Memory & Self-Evolution',
+        description: 'View memory entries, review inbox, and self-evolution',
         action: () => {
           setActiveSettingsTab('memory');
         },
@@ -166,10 +166,10 @@ function App() {
       },
       {
         id: 'settings-observability',
-        label: 'Settings: Observability',
-        description: 'Inspect token, cache, model, and session trends',
+        label: 'Settings: Run Diagnostics',
+        description: 'Inspect token, cache, model, session trends, and audit logs',
         action: () => {
-          setActiveSettingsTab('observability');
+          setActiveSettingsTab('diagnostics');
         },
         category: 'Settings',
       },
@@ -178,6 +178,7 @@ function App() {
         label: 'Settings: Self-Evolution',
         description: 'Memory review, rule proposals, and skill curation',
         action: () => {
+          // 保留旧命令入口；兼容映射会打开“记忆与自进化”的自进化子页。
           setActiveSettingsTab('evolution');
         },
         category: 'Settings',

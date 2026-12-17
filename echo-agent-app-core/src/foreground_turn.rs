@@ -395,6 +395,7 @@ impl ForegroundTurnProgress {
             delivery: Arc::clone(&delivery),
         });
         let controlled_resources = Arc::new(ChatResources {
+            notification_source: None,
             execution_scope: resources.execution_scope.clone(),
             workspace_io_receipt: resources.workspace_io_receipt.clone(),
             pool: resources.pool.clone(),
@@ -2441,6 +2442,7 @@ where
     // `memory_generation` into this controlled view. This wrapper must never
     // reacquire a generation while decorating the sink.
     let controlled_resources = Arc::new(ChatResources {
+        notification_source: None,
         execution_scope: resources.execution_scope.clone(),
         workspace_io_receipt: resources.workspace_io_receipt.clone(),
         pool: resources.pool.clone(),
@@ -2531,6 +2533,7 @@ mod tests {
             "projection-root",
         )?;
         let resources = Arc::new(ChatResources {
+            notification_source: None,
             execution_scope: crate::workspace::WorkspaceExecutionScope::global("."),
             workspace_io_receipt: None,
             pool: None,

@@ -235,8 +235,14 @@ pub struct McpYamlConfig {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ChannelsConfig {
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub scheduled_im: std::collections::HashMap<
+        String,
+        crate::scheduler::notifications::ChannelNotificationSource,
+    >,
     pub qq: QqChannelConfig,
     pub feishu: FeishuChannelConfig,
+    pub dingtalk: DingtalkChannelConfig,
     pub weixin: WeixinChannelConfig,
     pub wecom: WecomChannelConfig,
     pub session: SessionYamlConfig,
@@ -370,7 +376,18 @@ pub struct WeixinNotificationConfig {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
+pub struct ChannelCallback {
+    pub enabled: bool,
+    pub bind: String,
+    pub path: String,
+    pub token: String,
+    pub aes_key: String,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct QqChannelConfig {
+    pub webhook: ChannelCallback,
     pub enabled: bool,
     pub app_id: String,
     pub client_secret: String,
@@ -386,6 +403,7 @@ pub struct FeishuChannelConfig {
     pub webhook_bind: String,
     pub webhook_path: String,
     pub webhook_verification_token: Option<String>,
+    pub webhook_encrypt_key: Option<String>,
 }
 
 impl std::fmt::Debug for QqChannelConfig {
@@ -427,13 +445,35 @@ impl Default for FeishuChannelConfig {
             webhook_bind: "127.0.0.1:9000".to_string(),
             webhook_path: "/webhook/feishu".to_string(),
             webhook_verification_token: None,
+            webhook_encrypt_key: None,
         }
+    }
+}
+
+/// 钉钉企业内部应用机器人凭据（Stream 模式）。
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DingtalkChannelConfig {
+    pub webhook: ChannelCallback,
+    pub enabled: bool,
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl std::fmt::Debug for DingtalkChannelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DingtalkChannelConfig")
+            .field("enabled", &self.enabled)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[redacted]")
+            .finish()
     }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SessionYamlConfig {
+    pub auto_reset: bool,
     pub timeout_minutes: u64,
     pub reset_keywords: Vec<String>,
     pub reset_commands: Vec<String>,
@@ -443,6 +483,7 @@ impl Default for SessionYamlConfig {
     fn default() -> Self {
         Self {
             timeout_minutes: 60,
+            auto_reset: true,
             reset_keywords: vec![
                 "reset conversation".to_string(),
                 "new conversation".to_string(),
@@ -586,6 +627,13 @@ pub fn apply_env_overrides(config: &mut EkoConfig) {
     }
     if let Ok(value) = std::env::var("FEISHU_APP_SECRET") {
         config.channels.feishu.app_secret = value;
+    }
+    if let Ok(value) = std::env::var("DINGTALK_CLIENT_ID") {
+        config.channels.dingtalk.client_id = value;
+        config.channels.dingtalk.enabled = !config.channels.dingtalk.client_id.is_empty();
+    }
+    if let Ok(value) = std::env::var("DINGTALK_CLIENT_SECRET") {
+        config.channels.dingtalk.client_secret = value;
     }
     if let Ok(value) = std::env::var("MCP_CONFIG_PATH") {
         config.mcp.config_path = Some(value);

@@ -18,6 +18,10 @@ primary profile 复用基础提示词中完整相同的共享规则；独立 com
 不因提示词提醒而重复索取；分析、审查也不自动扩张成实施。
 
 主智能体和 Subagent 共用精准搜索、分页读取、先读后改、引用原文恢复及后台命令规则。
+Echo 当前不提供内置联网搜索。主 Agent、TaskRun/Subagent、插件 Subagent 及共享池装配都会移除
+框架内置 `web_search`；提示词 `Web Access` 段要求模型不得虚构搜索能力，已知 URL 使用
+`web_fetch`/`web_extract`，搜索仅使用用户配置的 MCP 工具。Framework 公开的搜索实现仍由独立
+消费者按需使用；Provider 原生搜索尚未实现，留待单独 Provider 验证。
 SSH 项目文件继续读取原远端目标，本机输入与工具输出制品仍走 `read_artifact`。
 `shell(background=true)` 的 `cell_id` 与后台 `agent_tool` 的 `execution_id` 不能互换：
 前者用 `wait` 的 `next_cursor` 增量收集输出和真实终态，或用 `watch_cell` 观察；

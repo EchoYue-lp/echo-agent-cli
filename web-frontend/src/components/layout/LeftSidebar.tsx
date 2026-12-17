@@ -20,8 +20,11 @@ import {
   Server,
   CalendarClock,
   MessagesSquare,
+  History,
 } from 'lucide-react';
 import { BrandIcon } from '../common/BrandIcon';
+import { ArchivedConversationsDialog } from '../sessions/ArchivedConversationsDialog';
+import { CheckpointDialog } from '../sessions/CheckpointDialog';
 import { useUiStore } from '../../stores/uiStore';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
 import { useConversationStore } from '../../stores/conversationStore';
@@ -253,6 +256,12 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
   const [recentRunPages, setRecentRunPages] = useState(1);
   const [recentHasMoreRuns, setRecentHasMoreRuns] = useState(false);
   const [recentTitleRefresh, setRecentTitleRefresh] = useState(0);
+  const [checkpointTarget, setCheckpointTarget] = useState<{
+    workspaceId: string;
+    conversationId: string;
+    title: string;
+  } | null>(null);
+  const [archivedConversationsOpen, setArchivedConversationsOpen] = useState(false);
   const recentScopes = useMemo(
     () => [
       {
@@ -1249,7 +1258,7 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                           <ConversationTitleButton
                             title={conv.title}
                             label={`打开会话 ${conv.title || '新对话'}`}
-                            className="block w-full cursor-pointer px-2 py-1.5 pr-10 text-left"
+                            className="block w-full cursor-pointer px-2 py-1.5 pr-16 text-left"
                             onOpen={() => void handleSelectConv(conv.id)}
                             onRename={(title) =>
                               renameConversation(conv.id, title, productDataScope(ws))
@@ -1266,6 +1275,22 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                             </div>
                           </ConversationTitleButton>
                           <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setCheckpointTarget({
+                                  workspaceId: ws.id,
+                                  conversationId: conv.id,
+                                  title: conv.title || '新对话',
+                                });
+                              }}
+                              className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                              title="会话检查点"
+                              aria-label={`会话检查点 ${conv.title || '新对话'}`}
+                            >
+                              <History size={11} />
+                            </button>
                             <button
                               type="button"
                               onClick={(e) => handleArchiveConversation(conv.id, e)}
@@ -1414,6 +1439,16 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
             </div>
           );
         })}
+        <button
+          type="button"
+          onClick={() => setArchivedConversationsOpen(true)}
+          className="mt-1 flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-[13px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]"
+          title="查看、恢复或永久删除已归档会话"
+          aria-label="已归档会话"
+        >
+          <Archive size={13} />
+          已归档会话
+        </button>
       </div>
 
       {/* Bottom actions */}
@@ -1433,6 +1468,17 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
           设置
         </button>
       </div>
+      {archivedConversationsOpen && (
+        <ArchivedConversationsDialog onClose={() => setArchivedConversationsOpen(false)} />
+      )}
+      {checkpointTarget && (
+        <CheckpointDialog
+          workspaceId={checkpointTarget.workspaceId}
+          conversationId={checkpointTarget.conversationId}
+          conversationTitle={checkpointTarget.title}
+          onClose={() => setCheckpointTarget(null)}
+        />
+      )}
     </div>
   );
 }

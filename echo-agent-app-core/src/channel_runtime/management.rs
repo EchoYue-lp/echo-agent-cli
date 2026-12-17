@@ -3,8 +3,15 @@
 //! are projections; neither a closed watch nor a discarded waiter settles work.
 
 use super::ChannelSessionCoordinator;
+pub(super) mod destinations;
+#[cfg(test)]
+mod dingtalk_tests;
+#[cfg(test)]
+mod setup_tests;
+pub use destinations::NotificationChoice;
 mod wecom;
 mod wecom_qr;
+mod wecom_selection;
 pub use wecom_qr::WecomQrStatus;
 #[path = "management/weixin_auth.rs"]
 mod weixin_auth;
@@ -12,7 +19,8 @@ use crate::state::AppState;
 use crate::tasks::task_runtime::weixin_delivery::WeixinNotificationRecoveryReport;
 use echo_agent::channels::{
     ChannelHandle, ChannelManager, ChannelPlugin, ChannelTransportEvidence, ChannelTransportPhase,
-    FeishuChannel, FeishuConfig, MessageHandler, QqChannel, QqConfig, SessionHandler,
+    DingTalkChannel, DingTalkConfig, FeishuChannel, FeishuConfig, MessageHandler, QqChannel,
+    QqConfig, SessionHandler,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,6 +38,7 @@ pub enum ManagedChannel {
     Feishu,
     Wecom,
     Weixin,
+    Dingtalk,
 }
 impl ManagedChannel {
     pub fn id(self) -> &'static str {
@@ -38,6 +47,7 @@ impl ManagedChannel {
             Self::Feishu => "feishu",
             Self::Wecom => "wecom",
             Self::Weixin => "weixin",
+            Self::Dingtalk => "dingtalk",
         }
     }
 }
@@ -85,6 +95,8 @@ pub struct ChannelConfigurationPatch {
     pub webhook_path: Option<String>,
     #[serde(default)]
     pub verification_token: ChannelSecretUpdate,
+    #[serde(default)]
+    pub encrypt_key: ChannelSecretUpdate,
     pub access: Option<crate::config::WecomAccessMode>,
     pub users: Option<Vec<String>>,
     pub groups: Option<Vec<String>>,
@@ -150,10 +162,13 @@ pub struct ChannelRuntime {
     retention: Mutex<Weak<crate::runtime::ApplicationLifecycleRetention>>,
     // Receipt metadata for original adapter construction, not connection state.
     configured_revisions: Mutex<HashMap<String, String>>,
+    contacts: Arc<destinations::Contacts>,
+    notification_accounts: Mutex<HashMap<String, (String, String)>>,
     completed_cleanup_failures: Mutex<HashMap<String, Vec<String>>>,
     transport_observers: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     observer_cancel: tokio_util::sync::CancellationToken,
     wecom_qr: Arc<wecom_qr::ScanOwner>,
+    qq_qr: Arc<wecom_qr::ScanOwner>,
     wecom_sender: Mutex<Option<echo_agent::channels::wecom::WecomSender>>,
     weixin_auth: Arc<weixin_auth::AuthOwner>,
     weixin_auth_action: tokio::sync::Mutex<()>,
@@ -163,6 +178,10 @@ pub struct ChannelRuntime {
     weixin_fixture_address: Option<std::net::SocketAddr>,
     #[cfg(test)]
     wecom_fixture_address: Option<std::net::SocketAddr>,
+    #[cfg(test)]
+    dingtalk_fixture_address: Option<std::net::SocketAddr>,
+    #[cfg(test)]
+    feishu_fixture_address: Option<std::net::SocketAddr>,
     weixin_delivery: Mutex<
         Option<(
             crate::config::WeixinAccountConfig,
@@ -185,10 +204,13 @@ impl ChannelRuntime {
             shutdown: Mutex::new(None),
             retention: Mutex::new(Weak::new()),
             configured_revisions: Mutex::default(),
+            contacts: Arc::default(),
+            notification_accounts: Mutex::default(),
             completed_cleanup_failures: Mutex::default(),
             transport_observers: Arc::default(),
             observer_cancel: tokio_util::sync::CancellationToken::new(),
             wecom_qr: Arc::default(),
+            qq_qr: Arc::default(),
             wecom_sender: Mutex::default(),
             weixin_auth: Arc::default(),
             weixin_auth_action: tokio::sync::Mutex::new(()),
@@ -197,6 +219,10 @@ impl ChannelRuntime {
             weixin_fixture_address: None,
             #[cfg(test)]
             wecom_fixture_address: None,
+            #[cfg(test)]
+            dingtalk_fixture_address: None,
+            #[cfg(test)]
+            feishu_fixture_address: None,
             weixin_delivery: Mutex::default(),
         }
     }
@@ -268,10 +294,117 @@ impl ChannelRuntime {
             .map_err(|_| "Original channel manager is unavailable".to_string())
             .map(|manager| manager.get_owned(id))
     }
+    /// 原会话授权、当前配置与已连接实例三者必须匹配。控制操作在途时拒绝接纳。
+    pub(crate) async fn source_notification(
+        &self,
+        source: &crate::scheduler::notifications::ChannelNotificationSource,
+        text: Option<&str>,
+    ) -> Result<bool, String> {
+        Ok(matches!(
+            self.deliver_source(source, text).await?,
+            echo_agent::channels::integration::channels::dingtalk::NotificationReceipt::Accepted
+        ))
+    }
+    pub(crate) async fn deliver_source(
+        &self,
+        source: &crate::scheduler::notifications::ChannelNotificationSource,
+        text: Option<&str>,
+    ) -> Result<echo_agent::channels::integration::channels::dingtalk::NotificationReceipt, String>
+    {
+        use echo_agent::channels::integration::channels::dingtalk::NotificationReceipt;
+        use echo_agent::channels::{ChatType, OutboundMessage};
+        let _guard = self
+            .operation
+            .try_lock()
+            .map_err(|_| "渠道正在切换，请稍后重试")?;
+        let route = source.route()?;
+        let id = route.channel.id();
+        let expected = (
+            source.account_id.clone(),
+            source.credential_generation.clone(),
+        );
+        let state = self.state()?;
+        let (config, _) = state.config.configuration_snapshot().await;
+        if !self.accepting.load(Ordering::Acquire)
+            || crate::scheduler::notifications::channel_identity(&config.channels, id).as_ref()
+                != Some(&expected)
+            || self
+                .notification_accounts
+                .lock()
+                .map_err(|_| "渠道实例不可用")?
+                .get(id)
+                != Some(&expected)
+        {
+            return Err("原会话授权已变更，请从原渠道重新绑定".into());
+        }
+        let handle = self.handle(id)?.ok_or("原渠道未连接")?;
+        if !handle.management_snapshot().await.handler_attached {
+            return Err("原渠道已停止".into());
+        }
+        let Some(text) = text else {
+            return Ok(NotificationReceipt::Accepted);
+        };
+        if id == "dingtalk" {
+            let bot = &config.channels.dingtalk;
+            let options = DingTalkConfig::new(bot.client_id.clone(), bot.client_secret.clone());
+            #[cfg(test)]
+            let options = if let Some(addr) = self.dingtalk_fixture_address {
+                options.with_api_domain(format!("http://{addr}"))
+            } else {
+                options
+            };
+            return Box::pin(options.notify_text(&source.peer_id, source.group, text))
+                .await
+                .map_err(|err| err.to_string());
+        }
+        let kind = if source.group {
+            ChatType::Group
+        } else {
+            ChatType::Direct
+        };
+        // send 等待适配器回执。提交到适配器后无法确认的错误不能据此重发。
+        Ok(
+            if handle
+                .send(OutboundMessage::new(id, &source.peer_id, kind, text))
+                .await
+                .is_ok()
+            {
+                NotificationReceipt::Accepted
+            } else {
+                NotificationReceipt::Unknown
+            },
+        )
+    }
     pub async fn configuration(&self) -> Result<Value, String> {
         let state = self.state()?;
         let (config, revision) = state.config.configuration_snapshot().await;
         Ok(configuration_view(&config.channels, &revision))
+    }
+    pub async fn save_session_settings(
+        &self,
+        revision: String,
+        auto_reset: bool,
+        timeout_minutes: u64,
+    ) -> Result<Value, String> {
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err("渠道正在关闭".into());
+        }
+        if !(1..=525600).contains(&timeout_minutes) {
+            return Err("空闲时长须为 1 至 525600 分钟".into());
+        }
+        let saved = self
+            .state()?
+            .update_channels_config_owned(revision, move |cfg| {
+                cfg.session.auto_reset = auto_reset;
+                cfg.session.timeout_minutes = timeout_minutes;
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(configuration_view(
+            &saved.config.channels,
+            &saved.configuration_revision,
+        ))
     }
     pub async fn save_configuration(
         &self,
@@ -291,13 +424,21 @@ impl ChannelRuntime {
             webhook_bind,
             webhook_path,
             verification_token,
+            encrypt_key,
             access,
             users,
             groups,
             direct,
         } = patch;
         // 策略或凭据不可在旧接收者仍可执行时替换。先停止并结算该实例。
-        let _wecom_guard = if matches!(channel, ManagedChannel::Wecom) {
+        let _scan_guard = if matches!(channel, ManagedChannel::Qqbot) {
+            let lock = self.operation.lock().await;
+            if state.config.configuration_revision() != expected_revision {
+                return Err("配置已变更，请重新载入".into());
+            }
+            self.qq_qr.stop().await?;
+            Some(lock)
+        } else if matches!(channel, ManagedChannel::Wecom) {
             let lock = self.operation.lock().await;
             if state.config.configuration_snapshot().await.1 != expected_revision {
                 return Err("配置已变更，请重新载入".into());
@@ -314,6 +455,24 @@ impl ChannelRuntime {
         };
         let receipt = state
             .update_channels_config_owned(expected_revision, move |config| {
+                if let Some((current, has_secret)) = match channel {
+                    ManagedChannel::Qqbot => {
+                        Some((&config.qq.app_id, !config.qq.client_secret.is_empty()))
+                    }
+                    ManagedChannel::Feishu => {
+                        Some((&config.feishu.app_id, !config.feishu.app_secret.is_empty()))
+                    }
+                    ManagedChannel::Dingtalk => Some((
+                        &config.dingtalk.client_id,
+                        !config.dingtalk.client_secret.is_empty(),
+                    )),
+                    _ => None,
+                } && current != &app_id
+                    && has_secret
+                    && matches!(secret, ChannelSecretUpdate::Preserve)
+                {
+                    return Err("更换应用 ID 时请重新填写密钥".into());
+                }
                 match channel {
                     ManagedChannel::Wecom => {
                         let item = &mut config.wecom;
@@ -348,6 +507,14 @@ impl ChannelRuntime {
                         config.qq.enabled = enabled;
                         config.qq.app_id = app_id;
                         secret.apply(&mut config.qq.client_secret)?;
+                        update_callback(
+                            &mut config.qq.webhook,
+                            mode,
+                            webhook_bind,
+                            webhook_path,
+                            verification_token,
+                            encrypt_key,
+                        )?;
                     }
                     ManagedChannel::Weixin => {
                         // Credentials only enter through the backend QR commit.
@@ -380,6 +547,22 @@ impl ChannelRuntime {
                         verification_token.apply(&mut token)?;
                         config.feishu.webhook_verification_token =
                             (!token.is_empty()).then_some(token);
+                        let mut key = config.feishu.webhook_encrypt_key.take().unwrap_or_default();
+                        encrypt_key.apply(&mut key)?;
+                        config.feishu.webhook_encrypt_key = (!key.is_empty()).then_some(key);
+                    }
+                    ManagedChannel::Dingtalk => {
+                        config.dingtalk.enabled = enabled;
+                        config.dingtalk.client_id = app_id;
+                        secret.apply(&mut config.dingtalk.client_secret)?;
+                        update_callback(
+                            &mut config.dingtalk.webhook,
+                            mode,
+                            webhook_bind,
+                            webhook_path,
+                            verification_token,
+                            encrypt_key,
+                        )?;
                     }
                 }
                 if enabled {
@@ -424,6 +607,7 @@ impl ChannelRuntime {
             ManagedChannel::Feishu,
             ManagedChannel::Weixin,
             ManagedChannel::Wecom,
+            ManagedChannel::Dingtalk,
         ] {
             let id = channel.id();
             let handle = self.handle(id)?;
@@ -659,7 +843,7 @@ impl ChannelRuntime {
         &self,
         state: Arc<AppState>,
         id: &str,
-        timeout: u64,
+        session: echo_agent::channels::SessionConfig,
     ) -> Result<
         (
             Arc<dyn MessageHandler>,
@@ -732,8 +916,16 @@ impl ChannelRuntime {
         let gui_hitl = self.gui_hitl_factory.clone();
         let foreground = state.session.foreground_turns.clone();
         let webhook = state.webhook.emitter.clone();
+        let contacts = self.contacts.clone();
+        let notification_account = self
+            .notification_accounts
+            .lock()
+            .map_err(|_| "IM 账号不可用")?
+            .get(id)
+            .cloned()
+            .or_else(|| weixin_identity.clone());
         let handler = SessionHandler::new(
-            super::channel_session_config(timeout),
+            session,
             move |instance: &echo_agent::channels::ChannelSessionInstance| {
                 let mut handler = super::AppChannelMessageHandler::new(
                     state.clone(),
@@ -743,6 +935,8 @@ impl ChannelRuntime {
                     coordinator.clone(),
                 )
                 .with_admission_gate(admission.clone());
+                handler.notification_contacts = contacts.clone();
+                handler.notification_account = notification_account.clone();
                 if let Some(runtime) = factory_runtime.as_ref() {
                     handler = handler.with_bound_control_runtime(runtime.clone());
                     handler.bound_workspace_generation = bound_workspace_generation.clone();
@@ -1083,6 +1277,9 @@ impl ChannelRuntime {
         if !matches!(action, ChannelControlAction::Stop) && revision != expected_revision {
             return Err("Channel configuration changed; reload before applying".to_string());
         }
+        if matches!(channel, ManagedChannel::Qqbot) && !from_scan {
+            self.qq_qr.stop().await?;
+        }
         if matches!(channel, ManagedChannel::Wecom) && !from_scan {
             self.wecom_qr.stop().await?;
         }
@@ -1101,6 +1298,7 @@ impl ChannelRuntime {
             ManagedChannel::Feishu => config.channels.feishu.enabled,
             ManagedChannel::Wecom => config.channels.wecom.enabled,
             ManagedChannel::Weixin => config.channels.weixin.enabled,
+            ManagedChannel::Dingtalk => config.channels.dingtalk.enabled,
         };
         if !enabled {
             return Err("Enable and save this channel before connecting".to_string());
@@ -1147,6 +1345,18 @@ impl ChannelRuntime {
                     Some(delivery);
             }
         }
+        {
+            let mut accounts = self
+                .notification_accounts
+                .lock()
+                .map_err(|_| "IM 账号不可用")?;
+            accounts.remove(id);
+            if let Some(identity) =
+                crate::scheduler::notifications::channel_identity(&config.channels, id)
+            {
+                accounts.insert(id.to_string(), identity);
+            }
+        }
         self.configured_revisions
             .lock()
             .map_err(|_| "Channel configuration receipt unavailable".to_string())?
@@ -1155,7 +1365,11 @@ impl ChannelRuntime {
             .handle(id)?
             .ok_or_else(|| "Original channel registration missing".to_string())?;
         let (handler, bound_runtime) = self
-            .handler(state.clone(), id, config.channels.session.timeout_minutes)
+            .handler(
+                state.clone(),
+                id,
+                session_for_channel(&config.channels.session),
+            )
             .await?;
         let started = handle.start(handler.clone()).await;
         if matches!(channel, ManagedChannel::Weixin) && started.is_ok() {
@@ -1215,6 +1429,7 @@ impl ChannelRuntime {
             ManagedChannel::Feishu,
             ManagedChannel::Weixin,
             ManagedChannel::Wecom,
+            ManagedChannel::Dingtalk,
         ] {
             let (config, revision) = state.config.configuration_snapshot().await;
             let enabled = match channel {
@@ -1222,6 +1437,7 @@ impl ChannelRuntime {
                 ManagedChannel::Feishu => config.channels.feishu.enabled,
                 ManagedChannel::Wecom => config.channels.wecom.enabled,
                 ManagedChannel::Weixin => config.channels.weixin.enabled,
+                ManagedChannel::Dingtalk => config.channels.dingtalk.enabled,
             };
             let epoch = match self.handle(channel.id()) {
                 Ok(Some(handle)) => Some(
@@ -1281,6 +1497,7 @@ impl ChannelRuntime {
             "feishu" => "feishu",
             "weixin" => "weixin",
             "wecom" => "wecom",
+            "dingtalk" => "dingtalk",
             _ => "other",
         };
         let initial = if receiver.has_changed().is_err() {
@@ -1318,6 +1535,7 @@ impl ChannelRuntime {
     fn close_admission(&self) -> Result<(), String> {
         self.accepting.store(false, Ordering::Release);
         self.wecom_qr.cancel();
+        self.qq_qr.cancel();
         self.weixin_auth.cancel();
         let coordinators = self
             .coordinators
@@ -1341,6 +1559,7 @@ impl ChannelRuntime {
     }
     fn no_registered_owners(&self) -> Result<bool, String> {
         Ok(!self.wecom_qr.has_operation()
+            && !self.qq_qr.has_operation()
             && !self.weixin_auth.has_operation()
             && self
                 .manager
@@ -1445,6 +1664,7 @@ impl ChannelRuntime {
         let observer_cancel = self.observer_cancel.clone();
         let root = self.root();
         let scan = self.wecom_qr.clone();
+        let qq_scan = self.qq_qr.clone();
         let authentication = self.weixin_auth.clone();
         let weixin_workspace = self.weixin_workspace.clone();
         let (sender, receiver) = tokio::sync::watch::channel(None);
@@ -1452,6 +1672,9 @@ impl ChannelRuntime {
             let _operation = operation.lock().await;
             let mut failures = Vec::new();
             let mut physically_settled = true;
+            if let Err(error) = qq_scan.stop().await {
+                failures.push(error);
+            }
             if let Err(error) = scan.stop().await {
                 failures.push(error);
             }
@@ -1586,7 +1809,7 @@ async fn original_shutdown_facts(
         let manager = manager
             .lock()
             .map_err(|_| "Original manager unavailable".to_string())?;
-        ["qqbot", "feishu", "weixin", "wecom"]
+        ["qqbot", "feishu", "weixin", "wecom", "dingtalk"]
             .into_iter()
             .filter_map(|id| manager.get_owned(id))
             .collect::<Vec<_>>()
@@ -1657,13 +1880,58 @@ async fn original_shutdown_facts(
     Ok(ChannelShutdownFacts { channels, sessions })
 }
 
+fn session_for_channel(
+    settings: &crate::config::SessionYamlConfig,
+) -> echo_agent::channels::SessionConfig {
+    let session = super::channel_session_config(settings.timeout_minutes);
+    if settings.auto_reset {
+        session
+    } else {
+        session.with_timeout(std::time::Duration::MAX)
+    }
+}
+fn update_callback(
+    hook: &mut crate::config::ChannelCallback,
+    mode: Option<String>,
+    bind: Option<String>,
+    path: Option<String>,
+    token: ChannelSecretUpdate,
+    key: ChannelSecretUpdate,
+) -> Result<(), String> {
+    if let Some(m) = mode {
+        hook.enabled = match m.as_str() {
+            "long_poll" => false,
+            "webhook" => true,
+            _ => return Err("连接方式无效".into()),
+        };
+    }
+    if let Some(v) = bind {
+        hook.bind = v;
+    }
+    if let Some(v) = path {
+        hook.path = v;
+    }
+    token.apply(&mut hook.token)?;
+    key.apply(&mut hook.aes_key)?;
+    Ok(())
+}
+fn channel_view(
+    id: &str,
+    secret: &str,
+    enabled: bool,
+    hook: &crate::config::ChannelCallback,
+) -> Value {
+    json!({"enabled":enabled,"app_id":id,"has_secret":!secret.is_empty(),"mode":if hook.enabled{"webhook"}else{"long_poll"},
+        "webhook_bind":hook.bind,"webhook_path":hook.path,"has_verification_token":!hook.token.is_empty(),"has_encrypt_key":!hook.aes_key.is_empty()})
+}
 fn configuration_view(config: &crate::config::ChannelsConfig, revision: &str) -> Value {
-    json!({"revision":revision,"qq":{"enabled":config.qq.enabled,"app_id":config.qq.app_id,"has_secret":!config.qq.client_secret.is_empty()},
+    json!({"revision":revision,"qq":channel_view(&config.qq.app_id,&config.qq.client_secret,config.qq.enabled,&config.qq.webhook),
         "feishu":{"enabled":config.feishu.enabled,"app_id":config.feishu.app_id,"has_secret":!config.feishu.app_secret.is_empty(),"mode":config.feishu.mode,
-            "webhook_bind":config.feishu.webhook_bind,"webhook_path":config.feishu.webhook_path,"has_verification_token":config.feishu.webhook_verification_token.as_ref().is_some_and(|token|!token.is_empty())},
+            "has_encrypt_key":config.feishu.webhook_encrypt_key.as_ref().is_some_and(|key|!key.is_empty()),"webhook_bind":config.feishu.webhook_bind,"webhook_path":config.feishu.webhook_path,"has_verification_token":config.feishu.webhook_verification_token.as_ref().is_some_and(|token|!token.is_empty())},
         "wecom":{"access":config.wecom.access_mode(),"enabled":config.wecom.enabled,"app_id":config.wecom.bot_id,"has_secret":!config.wecom.secret.is_empty(),"users":config.wecom.users,"groups":config.wecom.groups,"direct":config.wecom.direct},
+        "dingtalk":channel_view(&config.dingtalk.client_id,&config.dingtalk.client_secret,config.dingtalk.enabled,&config.dingtalk.webhook),
         "weixin":{"enabled":config.weixin.enabled,"has_credential":config.weixin.account.is_some(),"account_id":config.weixin.account.as_ref().map(|account|&account.account_id)},
-        "session":{"timeout_minutes":config.session.timeout_minutes}})
+        "session":{"timeout_minutes":config.session.timeout_minutes,"auto_reset":config.session.auto_reset}})
 }
 
 fn transport_evidence_name(evidence: ChannelTransportEvidence) -> &'static str {
@@ -1674,6 +1942,7 @@ fn transport_evidence_name(evidence: ChannelTransportEvidence) -> &'static str {
         ChannelTransportEvidence::LocalWebhookListener => "local_webhook_listener",
         ChannelTransportEvidence::WecomSubscribed => "wecom_subscribed",
         ChannelTransportEvidence::WeixinAuthenticatedPoll => "weixin_authenticated_poll",
+        ChannelTransportEvidence::DingTalkStreamConnected => "dingtalk_stream_connected",
     }
 }
 
@@ -1747,6 +2016,82 @@ fn transport_error_class(error: Option<&str>) -> &'static str {
     }
 }
 
+fn dingtalk_plugin(
+    config: &crate::config::DingtalkChannelConfig,
+    fixture: Option<std::net::SocketAddr>,
+) -> Result<Box<dyn ChannelPlugin>, String> {
+    let options = DingTalkConfig::new(config.client_id.clone(), config.client_secret.clone());
+    let options = match fixture {
+        Some(address) => options.with_api_domain(format!("http://{address}")),
+        None => options,
+    };
+    DingTalkChannel::new(options)
+        .and_then(|channel| {
+            let hook = &config.webhook;
+            if hook.enabled {
+                channel.with_webhook(
+                    hook.bind.clone(),
+                    hook.path.clone(),
+                    hook.token.clone(),
+                    &hook.aes_key,
+                )
+            } else {
+                Ok(channel)
+            }
+        })
+        .map(|plugin| Box::new(plugin) as Box<dyn ChannelPlugin>)
+        .map_err(|error| error.to_string())
+}
+
+fn feishu_plugin(
+    config: &crate::config::ChannelsConfig,
+    fixture: Option<std::net::SocketAddr>,
+) -> Result<Box<dyn ChannelPlugin>, String> {
+    let encrypted = config
+        .feishu
+        .webhook_encrypt_key
+        .as_ref()
+        .filter(|_| config.feishu.mode == "webhook");
+    if config.feishu.mode == "webhook"
+        && config
+            .feishu
+            .webhook_verification_token
+            .as_ref()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err("请提供飞书 Verification Token 以验证回调".into());
+    }
+    let config = match config.feishu.mode.as_str() {
+        "long_poll" => FeishuConfig::new_long_poll(
+            config.feishu.app_id.clone(),
+            config.feishu.app_secret.clone(),
+        ),
+        "webhook" => FeishuConfig::new_webhook(
+            config.feishu.app_id.clone(),
+            config.feishu.app_secret.clone(),
+            config.feishu.webhook_bind.clone(),
+            config.feishu.webhook_path.clone(),
+            config.feishu.webhook_verification_token.clone(),
+        ),
+        _ => return Err("Unknown Feishu mode".to_string()),
+    };
+    let config = if let Some(address) = fixture {
+        config.with_domain(format!("http://{address}"), format!("http://{address}"))
+    } else {
+        config
+    };
+    FeishuChannel::new(config)
+        .and_then(|ch| {
+            if let Some(key) = encrypted {
+                ch.with_webhook_encrypt_key(key.clone())
+            } else {
+                Ok(ch)
+            }
+        })
+        .map(|plugin| Box::new(plugin) as Box<dyn ChannelPlugin>)
+        .map_err(|error| error.to_string())
+}
+
 fn plugin_from_config(
     channel: ManagedChannel,
     config: &crate::config::ChannelsConfig,
@@ -1760,27 +2105,18 @@ fn plugin_from_config(
             app_id: config.qq.app_id.clone(),
             client_secret: config.qq.client_secret.clone(),
         })
+        .and_then(|channel| {
+            let hook = &config.qq.webhook;
+            if hook.enabled {
+                channel.with_webhook(hook.bind.clone(), hook.path.clone())
+            } else {
+                Ok(channel)
+            }
+        })
         .map(|plugin| Box::new(plugin) as Box<dyn ChannelPlugin>)
         .map_err(|error| error.to_string()),
-        ManagedChannel::Feishu => {
-            let config = match config.feishu.mode.as_str() {
-                "long_poll" => FeishuConfig::new_long_poll(
-                    config.feishu.app_id.clone(),
-                    config.feishu.app_secret.clone(),
-                ),
-                "webhook" => FeishuConfig::new_webhook(
-                    config.feishu.app_id.clone(),
-                    config.feishu.app_secret.clone(),
-                    config.feishu.webhook_bind.clone(),
-                    config.feishu.webhook_path.clone(),
-                    config.feishu.webhook_verification_token.clone(),
-                ),
-                _ => return Err("Unknown Feishu mode".to_string()),
-            };
-            FeishuChannel::new(config)
-                .map(|plugin| Box::new(plugin) as Box<dyn ChannelPlugin>)
-                .map_err(|error| error.to_string())
-        }
+        ManagedChannel::Feishu => feishu_plugin(config, None),
+        ManagedChannel::Dingtalk => dingtalk_plugin(&config.dingtalk, None),
     }
 }
 
@@ -2284,7 +2620,11 @@ mod tests {
                 .map_err(|_| anyhow::anyhow!("original delivery slot unavailable"))? =
                 Some((account.clone(), delivery));
             let (handler, _) = channels
-                .handler(state.clone(), "weixin", 30)
+                .handler(
+                    state.clone(),
+                    "weixin",
+                    super::super::channel_session_config(30),
+                )
                 .await
                 .map_err(anyhow::Error::msg)?;
             let cancel = echo_agent::agent::CancellationToken::new();
@@ -2403,7 +2743,11 @@ mod tests {
         fixture.handler.close().await?;
         let (reopened, _) = fixture
             .channels
-            .handler(fixture.state.clone(), "weixin", 30)
+            .handler(
+                fixture.state.clone(),
+                "weixin",
+                super::super::channel_session_config(30),
+            )
             .await
             .map_err(anyhow::Error::msg)?;
         let reopened_cancel = echo_agent::agent::CancellationToken::new();
@@ -2919,6 +3263,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dingtalk_configuration_is_redacted_and_rejects_missing_credentials()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let state = state(temp.path()).await?;
+        let runtime = ChannelRuntime::new(&state);
+        let revision = state.config.configuration_snapshot().await.1;
+        let patch = json!({
+            "channel": "dingtalk",
+            "expected_revision": revision,
+            "enabled": true,
+            "app_id": "fixture-client-id",
+            "secret": {"action": "set", "value": "hidden-dingtalk-secret"}
+        });
+        let saved = runtime
+            .save_configuration(serde_json::from_value(patch)?)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(saved["dingtalk"]["enabled"], true);
+        assert_eq!(saved["dingtalk"]["app_id"], "fixture-client-id");
+        assert_eq!(saved["dingtalk"]["has_secret"], true);
+        assert!(!saved.to_string().contains("hidden-dingtalk-secret"));
+        let config = crate::config::load_config_file(&temp.path().join("eko.yaml"))
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(config.channels.dingtalk.client_id, "fixture-client-id");
+        assert_eq!(
+            config.channels.dingtalk.client_secret,
+            "hidden-dingtalk-secret"
+        );
+        assert!(!format!("{:?}", config.channels.dingtalk).contains("hidden-dingtalk-secret"));
+        let plugin = plugin_from_config(ManagedChannel::Dingtalk, &config.channels)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(plugin.id(), "dingtalk");
+        assert_eq!(
+            transport_evidence_name(ChannelTransportEvidence::DingTalkStreamConnected),
+            "dingtalk_stream_connected"
+        );
+        let invalid = json!({
+            "channel": "dingtalk",
+            "expected_revision": saved["revision"],
+            "enabled": true,
+            "app_id": "",
+            "secret": {"action": "clear"}
+        });
+        assert!(
+            runtime
+                .save_configuration(serde_json::from_value(invalid)?)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn stale_channel_save_is_checked_inside_the_existing_owned_config_mutation()
     -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
@@ -2952,6 +3349,81 @@ mod tests {
                 .app_id,
             "committed-original-owner"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scheduled_source_uses_connected_channel_and_refuses_replaced_credentials()
+    -> anyhow::Result<()> {
+        use crate::scheduler::notifications::{ChannelNotificationSource, channel_identity};
+        let temp = tempfile::tempdir()?;
+        let state = state(temp.path()).await?;
+        let (account_id, credential_generation) = {
+            let mut config = state.config.app_config.write().await;
+            config.channels.qq.enabled = true;
+            config.channels.qq.app_id = "fixture-account".into();
+            config.channels.qq.client_secret = "fixture".into();
+            channel_identity(&config.channels, "qqbot")
+                .ok_or_else(|| anyhow::anyhow!("missing account"))?
+        };
+        let (plugin, _) = test_support::channel(false, false, false);
+        let runtime = ChannelRuntime::with_original_test_plugin(Arc::downgrade(&state), plugin)
+            .map_err(anyhow::Error::msg)?;
+        let source = ChannelNotificationSource {
+            channel: "qqbot".into(),
+            account_id,
+            credential_generation,
+            peer_id: "peer".into(),
+            group: false,
+            workspace_id: "global".into(),
+        };
+        runtime
+            .notification_accounts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("account slot"))?
+            .insert(
+                "qqbot".into(),
+                (
+                    source.account_id.clone(),
+                    source.credential_generation.clone(),
+                ),
+            );
+        let handle = runtime
+            .handle("qqbot")
+            .map_err(anyhow::Error::msg)?
+            .ok_or_else(|| anyhow::anyhow!("handle"))?;
+        assert!(runtime.source_notification(&source, None).await.is_err());
+        handle.start(Arc::new(test_support::Handler)).await?;
+        assert!(
+            runtime
+                .source_notification(&source, None)
+                .await
+                .map_err(anyhow::Error::msg)?
+        );
+        assert!(
+            runtime
+                .source_notification(&source, Some("local fixture"))
+                .await
+                .map_err(anyhow::Error::msg)?
+        );
+        state
+            .config
+            .app_config
+            .write()
+            .await
+            .channels
+            .qq
+            .client_secret = "replacement".into();
+        assert!(
+            runtime
+                .source_notification(&source, Some("do not send"))
+                .await
+                .is_err()
+        );
+        runtime
+            .shutdown_and_wait()
+            .await
+            .map_err(anyhow::Error::msg)?;
         Ok(())
     }
 

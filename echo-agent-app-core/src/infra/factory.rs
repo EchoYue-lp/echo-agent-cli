@@ -1180,7 +1180,7 @@ pub(crate) async fn create_agent_with_diagnostics_and_event_bus(
         tracing::error!("Failed to build agent: {e}");
         format!("Failed to initialize agent: {e}. Please check your configuration and try again.")
     })?;
-    remove_application_graph_tools(&mut agent);
+    remove_application_retired_tools(&mut agent);
     // 父 Agent 持有刚才选定的记忆权威；默认 Subagent 复用其同一 Store 实例。
     // SQL owner 初始化失败已在装配阶段返回，不会改用 Framework 文件后端。
     let subagent_memory_store = agent.store().cloned();
@@ -1495,9 +1495,19 @@ pub(crate) fn remove_application_graph_tools(agent: &mut ReactAgent) {
     }
 }
 
+/// Echo 装配统一裁剪产品当前不提供的框架默认工具：应用内存图与内置 `web_search`。
+///
+/// 框架自身公开的搜索 API、`web_fetch`/`web_extract` 以及用户配置的 MCP 搜索工具继续保留。
+/// MCP 工具以 `mcp__<server>__<tool>` 身份暴露，不会被这里的精确名称裁剪命中；移除发生在
+/// Agent 构建后、外部 MCP/扩展工具注册前，因此只影响框架标准工具包中内置搜索的注册。
+pub(crate) fn remove_application_retired_tools(agent: &mut ReactAgent) {
+    remove_application_graph_tools(agent);
+    agent.remove_tool("web_search");
+}
+
 /// 子角色保原能力上界，owner只从已校验的本次调用范围消费。
 pub(crate) fn configure_subagent_work_tools(agent: &mut ReactAgent, readonly: bool) {
-    remove_application_graph_tools(agent);
+    remove_application_retired_tools(agent);
     // 仅替换原角色已具备的消息能力，不给root或不可通信角色增加入口。
     // Echo只有真实execution地址，Framework独立DAG的task_id定址不进入产品schema。
     if agent.tool_manager().get_tool("subagent_message").is_some() {

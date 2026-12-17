@@ -2,25 +2,85 @@ import { create } from 'zustand';
 import { extensionRequestScope, pluginApi, type PluginThemeDefinition } from '../api/endpoints';
 import { useWorkspaceStore } from './workspaceStore';
 
+/** 当前设置导航的 14 个入口；旧入口只通过兼容映射进入这些页面。 */
 export type SettingsTabId =
+  | 'providers'
+  | 'config'
+  | 'channels'
   | 'tools'
   | 'mcp'
   | 'skills'
+  | 'plugins'
   | 'memory'
-  | 'config'
-  | 'providers'
+  | 'scheduler'
+  | 'hooks'
+  | 'backup'
+  | 'diagnostics'
+  | 'sandbox'
+  | 'worktree';
+
+/**
+ * 精简后不再拥有独立设置页的旧入口。命令面板或深链仍可能传入这些 ID，
+ * 打开时映射到最接近的新页面，避免落到空白页。
+ */
+export type LegacySettingsTabId =
   | 'sessions'
   | 'archives'
-  | 'audit'
-  | 'sandbox'
-  | 'observability'
   | 'compress'
-  | 'evolution'
-  | 'plugins'
-  | 'hooks'
-  | 'channels'
-  | 'scheduler'
-  | 'worktree';
+  | 'audit'
+  | 'observability'
+  | 'evolution';
+
+export type SettingsTabTarget = SettingsTabId | LegacySettingsTabId;
+
+/** 合并页内部 tab 提示：旧入口或命令面板可以直达对应子页。 */
+export type SettingsSection = 'memory' | 'evolution' | 'observability' | 'audit';
+
+const settingsTabIds: readonly SettingsTabId[] = [
+  'providers',
+  'config',
+  'channels',
+  'tools',
+  'mcp',
+  'skills',
+  'plugins',
+  'memory',
+  'scheduler',
+  'hooks',
+  'backup',
+  'diagnostics',
+  'sandbox',
+  'worktree',
+];
+
+const legacySettingsTabMap: Record<LegacySettingsTabId, SettingsTabId> = {
+  sessions: 'backup',
+  archives: 'backup',
+  compress: 'diagnostics',
+  audit: 'diagnostics',
+  observability: 'diagnostics',
+  evolution: 'memory',
+};
+
+export function resolveSettingsTabId(tab: unknown): SettingsTabId | null {
+  if (typeof tab !== 'string') return null;
+  if ((settingsTabIds as readonly string[]).includes(tab)) return tab as SettingsTabId;
+  return legacySettingsTabMap[tab as LegacySettingsTabId] ?? null;
+}
+
+function legacySettingsSection(tab: unknown): SettingsSection | null {
+  switch (tab) {
+    case 'evolution':
+      return 'evolution';
+    case 'audit':
+      return 'audit';
+    case 'observability':
+    case 'compress':
+      return 'observability';
+    default:
+      return null;
+  }
+}
 
 type Theme = 'light' | 'dark';
 export type WorkspaceSourceKind = 'existing_local' | 'new_local' | 'ssh';
@@ -29,6 +89,8 @@ interface UiState {
   leftSidebarOpen: boolean;
   settingsOpen: boolean;
   activeSettingsTab: SettingsTabId;
+  /** 合并页的初始/指定内部 tab；普通点击新入口时为 null。 */
+  activeSettingsSection: SettingsSection | null;
   theme: Theme;
   activePluginTheme: string | null;
   terminalOpen: boolean;
@@ -46,7 +108,7 @@ interface UiState {
   toggleLeftSidebar: () => void;
   openSettings: () => void;
   closeSettings: () => void;
-  setActiveSettingsTab: (tab: SettingsTabId) => void;
+  setActiveSettingsTab: (tab: SettingsTabTarget) => void;
   toggleTheme: () => Promise<void>;
   setTheme: (theme: Theme) => Promise<void>;
   openTerminal: () => void;
@@ -113,6 +175,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   leftSidebarOpen: typeof window !== 'undefined' && window.innerWidth >= 768,
   settingsOpen: false,
   activeSettingsTab: 'providers',
+  activeSettingsSection: null,
   theme: getInitialTheme(),
   activePluginTheme: null,
   terminalOpen: false,
@@ -135,9 +198,15 @@ export const useUiStore = create<UiState>((set, get) => ({
   closeWorkspaceDialog: () => set({ workspaceDialogOpen: false, workspaceDialogReconnect: null }),
 
   toggleLeftSidebar: () => set((s) => ({ leftSidebarOpen: !s.leftSidebarOpen })),
-  openSettings: () => set({ settingsOpen: true, activeSettingsTab: 'providers' }),
+  openSettings: () =>
+    set({ settingsOpen: true, activeSettingsTab: 'providers', activeSettingsSection: null }),
   closeSettings: () => set({ settingsOpen: false }),
-  setActiveSettingsTab: (tab) => set({ activeSettingsTab: tab, settingsOpen: true }),
+  setActiveSettingsTab: (tab) =>
+    set({
+      activeSettingsTab: resolveSettingsTabId(tab) ?? 'providers',
+      activeSettingsSection: legacySettingsSection(tab),
+      settingsOpen: true,
+    }),
   toggleTheme: async () => {
     const next = get().theme === 'dark' ? 'light' : 'dark';
     if (!(await deactivatePluginTheme())) return;

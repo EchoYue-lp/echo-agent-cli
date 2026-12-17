@@ -320,6 +320,8 @@ mod tests {
                     name: "edited".to_string(),
                     cron_expr: "5 9 * * *".to_string(),
                     prompt: "next".to_string(),
+                    timezone: None,
+                    metadata: None,
                 },
             )
             .await?;

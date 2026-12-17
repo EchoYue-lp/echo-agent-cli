@@ -149,9 +149,16 @@ cleanup 失败时 owner 不释放，因此任何 surface 的删除都会一致�
 | --- | --- | --- |
 | GUI | send_chat→ConversationInput→foreground owner→chat_driver→AgentTurnDriver | 输入/流式展示、HITL/steer/stop交互 |
 | IM | channel消息identity→ConversationInput/原渠道接纳→同foreground driver→AgentTurnDriver | 认证、收发/送达、session连接与重连 |
-| cron | definition/occurrence admit+claim→受监督TaskRun→unattended owner→同AgentTurnDriver | 计划时间/missed-run、后台策略与按需通知；不复制GUI队列 |
+| cron | definition/occurrence admit+claim→受监督TaskRun→unattended owner→同AgentTurnDriver | 任务时区/工作区归属、计划时间/missed-run、成功与失败结果通知；不复制GUI队列 |
 
 共同运行上下文是原owner的载体，不是第二执行器。输入/occurrence、run/turn、attempt与delivery各保原身份；映射原RunTurnBinder后执行。有人值守与无人值守策略可不同，状态权威、取消和恢复合同不分叉。
+
+定时任务由框架调度器产生标准 Cron、单次或间隔 occurrence；Echo 在通用 `metadata` 中保存
+`workspace_id` 与 `schedule_kind`，触发时按冻结 occurrence 解析原工作区运行时，GUI 焦点不能
+改道。Agent 的六个 `schedule_*` 工具只调用原 SchedulerRunner、通知服务和当前 ChatResources，
+不创建第二调度器或 TaskRun。新通知以稳定 `task_id` 绑定个人微信/企业微信，失败执行沿同一
+DeliveryLedger/TaskRuntime journal 投递；飞书和 QQ 通过原会话的渠道实例投递。通用 SQLite 调度存储
+已下沉 framework，Echo 仅注入业务 scope。见 [ADR 0075](../adr/0075-scheduled-task-agent-and-im-delivery.md)。
 
 正常流程是接纳与最小登记→取得执行权/按需排队→Agent即时stream→微批与关键保存→提交结果/Task终态→发布完成/按需delivery。恢复是中断分支，stop/cancel可在执行中发生，重连只属渠道；设置和历史浏览不是新任务。原TurnReceipt的真实outcome必须检查，不能将Ok(Failed)忽略后归因为“没有工具投影”。
 
@@ -298,9 +305,11 @@ Tauri 模式使用既有 `VITE_EKO_TAURI` 检测标记。
 
 侧栏与设置使用可读标签，并在键盘聚焦时显示行内操作。设置页面沿用原 tab 注册表按需加载；
 取消总览页，打开设置直接进入模型页。分类导航使用紧凑行距，内容与导航分别滚动，关闭按钮
-统一位于右上角。设置按模型与扩展、会话与记忆、连接与自动化、运行与诊断、高级组织；高级组
-默认收起，直接打开其设置项时自动展示该组。等待或加载失败时，导航、关闭控件和主工作区保持挂载；可选择其它设置项，
-或刷新应用后重新加载对应模块。
+统一位于右上角。设置按“基础、能力与扩展、智能与自动化、高级”组织，默认可见 10 个入口；
+高级组默认收起，直接打开其设置项时自动展示该组。自进化按建议、长期记忆、规则、技能和变更分区，运行诊断整合观测和审计。数据备份与恢复、沙箱和 Worktree 位于高级组。旧设置 ID
+兼容映射到新入口，不产生空白设置页。会话检查点改由左侧会话入口打开弹层，已归档会话和上下文
+压缩分别移至左侧会话列表与聊天输入框上下文用量区域；备份/恢复抽出为高级设置页。等待或加载
+失败时，导航、关闭控件和主工作区保持挂载；可选择其它设置项，或刷新应用后重新加载对应模块。
 
 浏览器隔离夹具的主题/布局截图与原生 Tauri 窗口验收分别取证。视觉层不新增 chat、HITL、
 任务、终端或插件执行状态，也不引入新组件框架或主题 store。

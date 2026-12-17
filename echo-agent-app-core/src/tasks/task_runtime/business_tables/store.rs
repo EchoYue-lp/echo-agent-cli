@@ -1702,11 +1702,17 @@ pub(crate) fn unsettled_weixin_notification_runs(
     scope_id: &str,
 ) -> Result<Vec<TaskRun>, ShadowError> {
     read_with(database, |connection| {
+        // Completed runs keep their original obligation even before the
+        // delivery record exists. Failed runs become eligible only after the
+        // failure result was explicitly admitted to the delivery lane, so an
+        // upgrade never backfills historical failures that were never intended
+        // to be notified.
         let mut statement=connection.prepare(&format!("SELECT {RUN_HEADER_COLUMNS} FROM echo_agent_task_record a
             JOIN echo_agent_task_run r ON r.run_id=a.run_id
             LEFT JOIN echo_agent_delivery d ON d.scope_id=r.workspace_id AND d.delivery_id=a.record_id
-            WHERE a.record_kind='admission' AND a.status='notification' AND r.status='completed'
+            WHERE a.record_kind='admission' AND a.status='notification'
               AND r.workspace_id=?1
+              AND (r.status='completed' OR (r.status='failed' AND d.delivery_id IS NOT NULL))
               AND (d.delivery_id IS NULL OR d.status<>'turn_settled')
               AND NOT EXISTS(SELECT 1 FROM echo_agent_task_record t WHERE t.run_id=r.run_id AND t.record_kind='deletion')
             ORDER BY r.created_at,r.run_id")).map_err(|error|sql_error("prepare pending notification inventory",error))?;

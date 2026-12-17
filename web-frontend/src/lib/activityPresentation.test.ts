@@ -36,7 +36,7 @@ describe('tool action mapping', () => {
     ['write_file', '写入文件', 'edit'],
     ['read_file', '读取文件', 'read'],
     ['grep', '搜索内容', 'search'],
-    ['web_search', '搜索网页', 'search'],
+    ['web_fetch', '获取网页', 'tool'],
     ['todo_update', '更新工作安排', 'tool'],
     ['todo_list', '读取工作安排', 'read'],
     ['agent_tool', '派发子智能体', 'subagent'],
@@ -57,6 +57,11 @@ describe('tool action mapping', () => {
 
   it('keeps ordinary work-list reads distinct from updates', () => {
     expect(toolActionLabel('todo_list')).not.toBe(toolActionLabel('todo_update'));
+  });
+  it('does not give the removed built-in web_search a product action label', () => {
+    // Echo 不再注册内置 web_search；MCP/扩展搜索工具保留真实暴露名。
+    expect(toolActionLabel('web_search')).toBe('web_search');
+    expect(toolActivityKind('web_search')).toBe('tool');
   });
   it.each(['task_create', 'task_update', 'task_list', 'task_execute'])(
     'does not give the retired graph tool %s a product action label',

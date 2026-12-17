@@ -3196,6 +3196,7 @@ pub(crate) mod workspace_transition_tests {
         let active_sink: Arc<dyn crate::chat_driver::ChatSink> =
             Arc::new(AgentDeliveryCaptureSink::default());
         let active_resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: runtime.execution_scope().clone(),
             workspace_io_receipt: Some(runtime.workspace_io_receipt()),
             pool: runtime.pool(),
@@ -9393,6 +9394,9 @@ mod permission_rule_tests {
             #[cfg(feature = "channels")]
             weixin_notifications: Arc::new(crate::weixin_cron::WeixinCronBinding::default()),
             runner: Some(runner),
+            cron_runtime: Arc::new(crate::scheduler::CronRuntimeBinding::new(
+                cancel_token.clone(),
+            )),
             cancel_token,
             handle: Mutex::new(Some(handle)),
         };

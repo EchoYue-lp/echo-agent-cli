@@ -398,6 +398,8 @@ pub struct HistoryState {
 pub struct SchedulerState {
     pub runner: Option<Arc<crate::scheduler::SchedulerRunner>>,
     pub cancel_token: echo_agent::agent::CancellationToken,
+    /// Weak composition bridge for resolving the captured workspace runtime.
+    pub(crate) cron_runtime: Arc<crate::scheduler::CronRuntimeBinding>,
     /// EKO-only weak composition bridge; occurrences and receipts remain in
     /// the original scheduler/TaskRuntime owners.
     #[cfg(feature = "channels")]
@@ -577,6 +579,9 @@ pub(crate) mod scheduler_shutdown_tests {
                 _directory: directory,
                 scheduler: Some(SchedulerState {
                     runner: Some(runner),
+                    cron_runtime: Arc::new(crate::scheduler::CronRuntimeBinding::new(
+                        cancel.clone(),
+                    )),
                     cancel_token: cancel,
                     #[cfg(feature = "channels")]
                     weixin_notifications: Arc::new(crate::weixin_cron::WeixinCronBinding::default()),

@@ -1391,6 +1391,7 @@ mod persistent_generation_tests {
         let receipt = crate::state::ScopedWorkspaceIoReceipt::global_for_test(root);
         let guards = receipt.invocation().resource_guards();
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: crate::workspace::WorkspaceExecutionScope::global(root),
             workspace_io_receipt: Some(receipt),
             pool: None,

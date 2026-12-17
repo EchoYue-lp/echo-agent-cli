@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nickel-lang/json-schema-store/main/tauri.v2.schema.json",
   "productName": "Echo",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "identifier": "com.eko.desktop",
   "mainBinaryName": "echo-agent-tauri",
   "build": {

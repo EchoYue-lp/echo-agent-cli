@@ -1055,6 +1055,7 @@ mod tests {
         .map_err(|e| e.to_string())?;
         let owner = crate::chat_resources::ChatToolExecutionScope::capture_root(
             Arc::new(crate::chat_resources::ChatResources {
+                notification_source: None,
                 execution_scope: scope_b,
                 workspace_io_receipt: None,
                 store: Some(store_b),

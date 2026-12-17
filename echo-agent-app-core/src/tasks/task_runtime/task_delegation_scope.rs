@@ -34,6 +34,7 @@ impl CapturedTaskHost {
     ) -> Result<Self, StoreError> {
         let original = self.resources;
         Self::from_resources(Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: original.execution_scope.clone(),
             workspace_io_receipt: original.workspace_io_receipt.clone(),
             pool: original.pool.clone(),
@@ -119,6 +120,7 @@ pub async fn capture_task_execution_host(
         StoreError::InvalidPlan("task execution lost its captured AgentPool".into())
     })?;
     let resources = Arc::new(crate::chat_resources::ChatResources {
+        notification_source: None,
         execution_scope: runtime.execution_scope().clone(),
         workspace_io_receipt: Some(runtime.workspace_io_receipt()),
         pool: Some(pool),
@@ -245,6 +247,7 @@ pub(crate) fn task_chat_resources_for_turn(
         ));
     }
     Ok(Some(Arc::new(crate::chat_resources::ChatResources {
+        notification_source: None,
         execution_scope: scope,
         workspace_io_receipt: receipt,
         pool,

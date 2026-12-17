@@ -1,16 +1,16 @@
 {
   "schema_version": 1,
   "outcome": "unchanged",
-  "lock_sha256": "ba64e0c1f2df417a39c3f427232d5d48d2080be571dbeb08463b3596f9e88f4b",
-  "origin_lock_sha256": "9947f1df96775e4557e08473ceab6ba74c67a4aa58c04a2bae0f3b724d7f5a1e",
+  "lock_sha256": "9eb6d30bee2bce1b0b82c64fea98b66fc31f9f3a4e392f51138538394f580d9a",
+  "origin_lock_sha256": "590157cde6ea9e918dfe09875adb7990e2cbd00b0d757de7be10602b2299a98b",
   "risks_sha256": "cf120f0397d4185708f3bb00c355a3d81a8de7c5b5082b0debdb6f4afe55d54d",
   "assessment": {
-    "glib": "仅改变 Agent 构造 future 的存放位置和任务完成条件。未增加 GTK、VariantStrIter 或系统事件处理路径。",
-    "proc-macro-error": "未改变编译依赖、派生宏或构建脚本，新增 Box::pin 使用标准库。",
-    "zbus_names": "未增加 D-Bus 名称、服务发现、通知或外部名称输入。",
-    "zvariant": "未新增 D-Bus 消息类型、反序列化入口或插件权限。",
-    "zvariant_derive": "未改变宏派生类型或 D-Bus 序列化合同。",
-    "chrono": "原有时间读取保持不变，任务完成条件仍使用相同的状态字段，未增加日期解析、时区或外部时间输入。"
+    "glib": "桌面命令与任务设置沿用 Tauri IPC 和 JSON，未增加 GTK、GVariant 或 VariantStrIter 迭代调用。",
+    "proc-macro-error": "本次沿用原构建依赖与版本，新增 tauri::command 和 serde 派生沿用已有宏。未添加新的过程宏来源或构建脚本。",
+    "zbus_names": "IM 回调使用 HTTP 或 WebSocket，未将机器人、账号或会话标识作为 D-Bus 名称使用。",
+    "zvariant": "新入站消息和通知通过 serde_json 及平台接口处理，未增加 D-Bus 消息反序列化或授予插件新权限。",
+    "zvariant_derive": "新增的通知 DTO 使用 serde 派生，未增加 zvariant 派生类型或修改 D-Bus 序列化约定。",
+    "chrono": "本次确认的使用范围增加了定时任务的一次性日期解析、预览和时区计算。支持 RFC3339 或固定模板，时区限制为本机、UTC 和校验后的固定偏移，非法输入在调度前拒绝。保留 0.4.41 的维护风险。"
   },
-  "exposure_sha256": "a54c26f44e6f112cdc77d8f1045e2e82751c00f2099f0ff4a9af41443f7f40c0"
+  "exposure_sha256": "e1d43669b5952535aa6eb3e25a0758fc1008ef1d5eed354e322d2717e2ec0a1f"
 }

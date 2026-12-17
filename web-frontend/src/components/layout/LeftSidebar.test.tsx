@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Workspace } from '../../api/endpoints';
 import type { ConversationListItem } from '../../types/api';
@@ -94,6 +94,40 @@ vi.mock('../../stores/contextPaneStore', () => ({
   useContextPaneStore: { getState: () => ({ openTasks: mocks.openTasks }) },
 }));
 vi.mock('../../lib/tauri-bridge', () => ({ fileSystem: { openPath: vi.fn() } }));
+vi.mock('../sessions/CheckpointDialog', () => ({
+  CheckpointDialog: ({
+    workspaceId,
+    conversationId,
+    conversationTitle,
+    onClose,
+  }: {
+    workspaceId: string;
+    conversationId: string;
+    conversationTitle?: string;
+    onClose: () => void;
+  }) => (
+    <div
+      role="dialog"
+      aria-label="会话检查点"
+      data-workspace={workspaceId}
+      data-conversation={conversationId}
+    >
+      <span>{conversationTitle}</span>
+      <button type="button" onClick={onClose}>
+        关闭检查点
+      </button>
+    </div>
+  ),
+}));
+vi.mock('../sessions/ArchivedConversationsDialog', () => ({
+  ArchivedConversationsDialog: ({ onClose }: { onClose: () => void }) => (
+    <div role="dialog" aria-label="已归档会话">
+      <button type="button" onClick={onClose}>
+        关闭归档
+      </button>
+    </div>
+  ),
+}));
 import { LeftSidebar } from './LeftSidebar';
 
 const workspace = (id: string): Workspace => ({
@@ -1047,4 +1081,26 @@ it('shows the chat while the selected conversation is loading so its approvals c
     finish(false);
   });
   expect(mocks.openChat).toHaveBeenCalledOnce();
+});
+
+it('opens session checkpoints and archived conversations from the sidebar', async () => {
+  mocks.workspace.current = workspace('a');
+  mocks.workspace.workspaces = [workspace('a')];
+  mocks.conversation.conversations = [
+    { id: 'active-1', title: '待检查点', messageCount: 2, archived: false },
+  ] as never;
+  const view = render(<LeftSidebar onNewTask={vi.fn()} />);
+  fireEvent.click(view.getByRole('button', { name: '打开工作空间 a' }));
+  fireEvent.click(await view.findByRole('button', { name: '会话检查点 待检查点' }));
+  const checkpoint = view.getByRole('dialog', { name: '会话检查点' });
+  expect(checkpoint.getAttribute('data-workspace')).toBe('a');
+  expect(checkpoint.getAttribute('data-conversation')).toBe('active-1');
+  expect(within(checkpoint).getByText('待检查点')).toBeTruthy();
+  fireEvent.click(within(checkpoint).getByRole('button', { name: '关闭检查点' }));
+  expect(view.queryByRole('dialog', { name: '会话检查点' })).toBeNull();
+
+  fireEvent.click(view.getByRole('button', { name: '已归档会话' }));
+  expect(view.getByRole('dialog', { name: '已归档会话' })).toBeTruthy();
+  fireEvent.click(view.getByRole('button', { name: '关闭归档' }));
+  expect(view.queryByRole('dialog', { name: '已归档会话' })).toBeNull();
 });

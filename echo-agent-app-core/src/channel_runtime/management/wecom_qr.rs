@@ -1,4 +1,4 @@
-//! 企微智能机器人扫码。每次授权只持有一个本机 ID，临时查询凭据随原任务释放。
+//! 企微和 QQ 机器人各持有独立扫码任务。每次授权只持有一个本机 ID，临时查询凭据随原任务释放。
 use super::*;
 use echo_agent::channels::wecom::bot_qr::{BotQrApi, LIFETIME, POLL_INTERVAL, Progress};
 use futures::{FutureExt, future::BoxFuture, future::Shared};
@@ -108,7 +108,75 @@ fn publish(view: &watch::Sender<WecomQrStatus>, phase: &'static str, error: Opti
     });
 }
 
+enum Provider {
+    Wecom(BotQrApi),
+    Qq,
+}
+impl Provider {
+    fn channel(&self) -> ManagedChannel {
+        match self {
+            Self::Wecom(_) => ManagedChannel::Wecom,
+            Self::Qq => ManagedChannel::Qqbot,
+        }
+    }
+    async fn scan(
+        &self,
+        view: &watch::Sender<WecomQrStatus>,
+        interval: Duration,
+    ) -> Result<Progress, String> {
+        match self {
+            Self::Wecom(api) => scan(api, view, interval).await,
+            Self::Qq => {
+                use echo_agent::channels::integration::qq_binding::{
+                    Binding, Progress as QqProgress,
+                };
+                let binding = Binding::begin().await?;
+                let svg = super::weixin_auth::qr_svg(&binding.qr_url())?;
+                view.send_modify(|v| {
+                    v.qr_svg = Some(svg);
+                    v.phase = "waiting_scan";
+                });
+                loop {
+                    tokio::time::sleep(interval).await;
+                    match binding.poll().await? {
+                        QqProgress::Waiting => (),
+                        QqProgress::Expired => return Ok(Progress::Expired),
+                        QqProgress::Bound(config) => {
+                            return Ok(Progress::Authorized {
+                                bot_id: config.app_id,
+                                secret: config.client_secret,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl ChannelRuntime {
+    pub async fn qq_login_status(&self, id: Option<String>) -> Result<WecomQrStatus, String> {
+        self.qq_qr.status(id.as_deref(), self.state()?.as_ref())
+    }
+    pub async fn cancel_qq_login(&self, id: String) -> Result<WecomQrStatus, String> {
+        let _guard = self.operation.lock().await;
+        self.qq_login_status(Some(id.clone())).await?;
+        self.qq_qr.stop().await?;
+        self.qq_login_status(Some(id)).await
+    }
+    pub async fn begin_qq_login(
+        self: &Arc<Self>,
+        revision: String,
+    ) -> Result<WecomQrStatus, String> {
+        self.begin_scan(
+            revision,
+            Provider::Qq,
+            Duration::from_secs(300),
+            Duration::from_secs(2),
+        )
+        .await
+    }
+
     pub async fn wecom_login_status(&self, id: Option<String>) -> Result<WecomQrStatus, String> {
         self.wecom_qr.status(id.as_deref(), self.state()?.as_ref())
     }
@@ -136,18 +204,34 @@ impl ChannelRuntime {
         lifetime: Duration,
         interval: Duration,
     ) -> Result<WecomQrStatus, String> {
+        self.begin_scan(revision, Provider::Wecom(api), lifetime, interval)
+            .await
+    }
+    async fn begin_scan(
+        self: &Arc<Self>,
+        revision: String,
+        provider: Provider,
+        lifetime: Duration,
+        interval: Duration,
+    ) -> Result<WecomQrStatus, String> {
+        let channel = provider.channel();
+        let scan_owner = if matches!(channel, ManagedChannel::Qqbot) {
+            &self.qq_qr
+        } else {
+            &self.wecom_qr
+        };
         let _guard = self.operation.lock().await;
         let state = self.state()?;
         if state.config.configuration_revision() != revision {
-            return Err("配置已变更，请重新载入企业微信配置".into());
+            return Err("配置已变更，请重新载入机器人配置".into());
         }
-        if let Some(handle) = self.handle("wecom")? {
+        if let Some(handle) = self.handle(channel.id())? {
             let snapshot = handle.management_snapshot().await;
             if snapshot.handler_attached || !snapshot.shutdown_settled {
-                return Err("请先断开企业微信，再扫码连接".into());
+                return Err("请先断开机器人，再扫码连接".into());
             }
         }
-        self.wecom_qr.stop().await?;
+        scan_owner.stop().await?;
         let initial = WecomQrStatus {
             challenge_id: Some(uuid::Uuid::new_v4().to_string()),
             phase: "generating",
@@ -159,7 +243,7 @@ impl ChannelRuntime {
         let cancel = CancellationToken::new();
         let token = cancel.clone();
         let owner = Arc::downgrade(self);
-        let mut slot = self.wecom_qr.slot();
+        let mut slot = scan_owner.slot();
         if !self.accepting.load(Ordering::Acquire) {
             return Err("渠道正在关闭".into());
         }
@@ -169,7 +253,7 @@ impl ChannelRuntime {
                 biased;
                 _=token.cancelled()=>return publish(&view,"cancelled",None),
                 _=tokio::time::sleep_until(deadline)=>return publish(&view,"expired",None),
-                result=scan(&api,&view,interval)=>result,
+                result=provider.scan(&view,interval)=>result,
             };
             match result {
                 Ok(Progress::Authorized { bot_id, secret }) => {
@@ -186,23 +270,20 @@ impl ChannelRuntime {
                     if !runtime.accepting.load(Ordering::Acquire) || token.is_cancelled() {
                         return publish(&view, "cancelled", None);
                     }
-                    runtime.finish_wecom_scan(&view, bot_id, secret).await;
+                    runtime.finish_scan(channel, &view, bot_id, secret).await;
                 }
                 Ok(Progress::Expired) => publish(&view, "expired", None),
                 Ok(Progress::Cancelled) => publish(&view, "cancelled", None),
                 _ => publish(
                     &view,
                     "failed",
-                    Some("无法完成企业微信扫码，请检查网络或重新获取二维码"),
+                    Some("无法完成机器人扫码，请检查网络或重新获取二维码"),
                 ),
             }
         });
-        let join = async move {
-            task.await
-                .map_err(|_| "企业微信扫码任务异常退出".to_owned())
-        }
-        .boxed()
-        .shared();
+        let join = async move { task.await.map_err(|_| "机器人扫码任务异常退出".to_owned()) }
+            .boxed()
+            .shared();
         *slot = Some(Scan {
             view: rx,
             cancel,
@@ -211,8 +292,9 @@ impl ChannelRuntime {
         Ok(initial)
     }
 
-    async fn finish_wecom_scan(
+    async fn finish_scan(
         &self,
+        channel: ManagedChannel,
         view: &watch::Sender<WecomQrStatus>,
         bot_id: String,
         secret: String,
@@ -224,26 +306,33 @@ impl ChannelRuntime {
         if state.config.configuration_revision() != revision {
             return publish(view, "stale", Some("配置已变更，请重新载入"));
         }
-        let epoch = match self.handle("wecom") {
+        let epoch = match self.handle(channel.id()) {
             Ok(Some(handle)) => {
                 let snapshot = handle.management_snapshot().await;
                 if snapshot.handler_attached || !snapshot.shutdown_settled {
-                    return publish(view, "failed", Some("企业微信连接已变更，请重新扫码"));
+                    return publish(view, "failed", Some("机器人连接已变更，请重新扫码"));
                 }
                 Some(snapshot.mutation_epoch.to_string())
             }
             Ok(None) => None,
-            Err(_) => return publish(view, "failed", Some("无法读取企业微信连接")),
+            Err(_) => return publish(view, "failed", Some("无法读取机器人连接")),
         };
         let applied = self
             .configured_revisions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get("wecom")
+            .get(channel.id())
             .cloned();
         publish(view, "saving", None);
         let saved = state
             .update_channels_config_owned(revision, move |channels| {
+                if matches!(channel, ManagedChannel::Qqbot) {
+                    channels.qq.enabled = true;
+                    channels.qq.app_id = bot_id;
+                    channels.qq.client_secret = secret;
+                    channels.qq.webhook.enabled = false;
+                    return plugin_from_config(channel, channels).map(|_| ());
+                }
                 let bot = &mut channels.wecom;
                 // 新用户默认开放单聊和群内 @。换绑保留已选范围，清除旧机器人的具体身份。
                 bot.access = Some(bot.access_mode());
@@ -260,21 +349,17 @@ impl ChannelRuntime {
                 bot.enabled = true;
                 bot.protocol()
                     .validate()
-                    .map_err(|_| "企业微信机器人凭据无效".to_string())
+                    .map_err(|_| "机器人凭据无效".to_string())
             })
             .await;
         let Ok(receipt) = saved else {
-            return publish(
-                view,
-                "failed",
-                Some("未确认凭据保存，请重新载入企业微信配置"),
-            );
+            return publish(view, "failed", Some("未确认凭据保存，请重新载入机器人配置"));
         };
         let revision = receipt.configuration_revision;
         view.send_modify(|v| v.configuration_revision = revision.clone());
         let started = self
             .control_locked(
-                ManagedChannel::Wecom,
+                channel,
                 revision,
                 epoch,
                 applied,

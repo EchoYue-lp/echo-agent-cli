@@ -828,6 +828,7 @@ async fn drive_one(
         review_integration: scoped.review_integration(),
         memory_generation: None,
         human_loop_provider: Some(context.runtime.hitl_dispatcher.clone()),
+        notification_source: None,
     });
     // 与GUI保持同一原lease/driver路径，性能探针不重复支付工厂上下文准备。
     let held_execution = Arc::new(Mutex::new(Some(pool_execution)));

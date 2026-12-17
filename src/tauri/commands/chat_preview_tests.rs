@@ -620,6 +620,7 @@ async fn real_preview_wire(workspace_case: bool) -> Result<()> {
         review_integration: captured.review_integration(),
         memory_generation: None,
         human_loop_provider: None,
+        notification_source: None,
     });
     let observed_inputs = inputs.clone();
     let observed_attempt = attempt.clone();
@@ -1610,6 +1611,7 @@ mod cancelled_preview_recovery {
             review_integration: captured.review_integration(),
             memory_generation: None,
             human_loop_provider: None,
+            notification_source: None,
         });
         let observed_inputs = inputs.clone();
         let observed_attempt = attempt.clone();

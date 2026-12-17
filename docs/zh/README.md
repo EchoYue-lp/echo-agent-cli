@@ -26,6 +26,8 @@ Task/Subagent／HITL／附件／记忆／恢复继续保留。包名、identifie
 
 - [个人桌面轻量执行与应用备份](adr/0072-personal-desktop-lightweight-execution.md)：当前原 Goal 的执行与恢复边界。
 - [主 Agent 与应用 DAG 退役](adr/0071-main-agent-without-app-dag.md)：普通 Todo、子会话与独立 Framework 图能力的边界。
+- [移除内置 Web Search](adr/0074-remove-builtin-web-search.md)：已知 URL 抓取、MCP 搜索与 Provider 原生搜索边界。
+- [定时任务 Agent 工具与 IM 通知](adr/0075-scheduled-task-agent-and-im-delivery.md)：标准 Cron/时区/工作区归属、稳定任务通知与失败通知边界。
 - [当前架构](architecture/overview.md)与 [SQLite 持久化](architecture/persistence.md)。
 - [SQLite 表结构与用途](architecture/sqlite-tables.md)。
 - [功能总览](features.md)与 [运行历史](guides/task-run-history.md)：实现、当前源码验证与人工资格分列。
@@ -43,3 +45,4 @@ Task/Subagent／HITL／附件／记忆／恢复继续保留。包名、identifie
 - [HITL回放身份](guides/hitl-replay-identity.md)
 - [插件面板回执归属](guides/plugin-panel-scope-settlement.md)
 - [有限任务历史](guides/task-run-history.md)
+- [定时任务与 Agent 工具](guides/scheduled-agent-tasks.md)

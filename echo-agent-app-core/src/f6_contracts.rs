@@ -709,6 +709,7 @@ async fn ordinary_invocation_cursor_and_control_receipt_survive_cold_store_witho
     let receipt = crate::state::ScopedWorkspaceIoReceipt::global_for_test(root.path());
     let scope = crate::delegation_scope::AppDelegationScope::capture(Arc::new(
         crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope,
             workspace_io_receipt: Some(receipt.clone()),
             pool: Some(pool.clone()),

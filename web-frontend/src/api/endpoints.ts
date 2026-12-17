@@ -3570,6 +3570,14 @@ export const wecomQrApi = {
     apiInvoke<WecomQrStatus>('cancel_wecom_login', { challenge_id }),
 };
 
+export const qqQrApi = {
+  begin: (expected_revision: string) =>
+    apiInvoke<WecomQrStatus>('begin_qq_login', { expected_revision }),
+  status: (challenge_id?: string) =>
+    apiInvoke<WecomQrStatus>('get_qq_login_status', { challenge_id }),
+  cancel: (challenge_id: string) => apiInvoke<WecomQrStatus>('cancel_qq_login', { challenge_id }),
+};
+
 export interface WecomDestination {
   peer: string;
   group: boolean;
@@ -3596,6 +3604,8 @@ export const wecomNotificationApi = {
     }),
 };
 export interface WeixinNotificationConfiguration {
+  source_im?: 'feishu' | 'qqbot' | 'dingtalk' | null;
+  source_destination?: { group: boolean; peer: string } | null;
   wecom?: WecomDestination | null;
   wecom_available?: boolean;
   enabled: boolean;
@@ -3604,7 +3614,7 @@ export interface WeixinNotificationConfiguration {
 }
 
 export interface WeixinNotificationResult {
-  channel?: 'wecom' | 'weixin';
+  channel?: 'wecom' | 'weixin' | 'feishu' | 'qqbot' | 'dingtalk';
   configured: boolean;
   run_id: string;
   phase?: string | null;
@@ -3612,9 +3622,56 @@ export interface WeixinNotificationResult {
   reason?: string | null;
 }
 
+export type TaskNotificationChannel = 'dingtalk' | 'weixin' | 'wecom' | 'feishu';
+export type TaskNotificationChoice = {
+  channel: TaskNotificationChannel;
+  revision: string;
+  contact?: string;
+  peer?: string;
+  group?: boolean;
+};
+export type NotificationConnection =
+  | 'connected'
+  | 'listening'
+  | 'connecting'
+  | 'disconnected'
+  | 'unknown';
+export interface TaskNotificationOptions {
+  connections: Record<TaskNotificationChannel, NotificationConnection>;
+  revision: string;
+  contacts: Array<{ key: string; peer: string; group: boolean; channel: 'dingtalk' | 'feishu' }>;
+  wecom: Array<{ peer: string; group: boolean; last_seen?: number }>;
+}
+export type WecomSelection =
+  | { phase: 'waiting'; id?: string; phrase?: string }
+  | { phase: 'confirmed'; peer: string; group: boolean }
+  | { phase: 'expired' | 'cancelled' };
 export const weixinNotificationApi = {
-  configuration: (definition_id: string) =>
+  wecomSelection: (
+    workspace_id: string,
+    expected_revision: string,
+    group: boolean,
+    action: 'begin' | 'status' | 'cancel',
+    challenge_id?: string
+  ) =>
+    apiInvoke<WecomSelection>('wecom_notification_selection', {
+      workspace_id,
+      expected_revision,
+      group,
+      action,
+      challenge_id,
+    }),
+  options: (workspace_id: string) =>
+    apiInvoke<TaskNotificationOptions>('get_task_notification_options', { workspace_id }),
+  select: (task_id: string, definition_id: string, choice: TaskNotificationChoice) =>
+    apiInvoke<WeixinNotificationConfiguration>('configure_task_notification', {
+      task_id,
+      definition_id,
+      choice,
+    }),
+  configuration: (task_id: string, definition_id: string) =>
     apiInvoke<WeixinNotificationConfiguration>('get_weixin_notification_configuration', {
+      task_id,
       definition_id,
     }),
   configure: (
@@ -3629,19 +3686,30 @@ export const weixinNotificationApi = {
       expected_revision,
       enabled,
     }),
-  result: (run_id: string) =>
+  result: (run_id: string, workspace_id?: string) =>
     apiInvoke<WeixinNotificationResult>('get_weixin_notification_result', {
       run_id,
+      ...(workspace_id ? { workspace_id } : {}),
     }),
 };
 
 // Existing channel management projects the original application owners.
-export type ManagedChannelId = 'qqbot' | 'feishu' | 'weixin' | 'wecom';
+export type ManagedChannelId = 'qqbot' | 'feishu' | 'weixin' | 'wecom' | 'dingtalk';
 export type ChannelSecretUpdate =
   | { action: 'preserve' }
   | { action: 'clear' }
   | { action: 'set'; value: string };
 export type WecomAccessMode = 'all' | 'direct_only' | 'allowlist';
+interface BotSettings {
+  enabled: boolean;
+  app_id: string;
+  has_secret: boolean;
+  mode?: string;
+  webhook_bind?: string;
+  webhook_path?: string;
+  has_verification_token?: boolean;
+  has_encrypt_key?: boolean;
+}
 export interface ManagedChannelsConfiguration {
   wecom?: {
     access: WecomAccessMode;
@@ -3658,17 +3726,15 @@ export interface ManagedChannelsConfiguration {
     has_credential: boolean;
     account_id?: string | null;
   };
-  qq: { enabled: boolean; app_id: string; has_secret: boolean };
-  feishu: {
-    enabled: boolean;
-    app_id: string;
-    has_secret: boolean;
+  qq: BotSettings;
+  feishu: BotSettings & {
     mode: string;
     webhook_bind: string;
     webhook_path: string;
     has_verification_token: boolean;
   };
-  session: { timeout_minutes: number };
+  dingtalk: BotSettings;
+  session: { timeout_minutes: number; auto_reset?: boolean };
 }
 export interface ManagedChannelStatus {
   discovered?: [string, string | null][];
@@ -3707,8 +3773,15 @@ export interface ManagedChannelPatch {
   webhook_bind?: string;
   webhook_path?: string;
   verification_token?: ChannelSecretUpdate;
+  encrypt_key?: ChannelSecretUpdate;
 }
 export const channelApi = {
+  saveSession: (expected_revision: string, auto_reset: boolean, timeout_minutes: number) =>
+    apiInvoke<ManagedChannelsConfiguration>('save_channel_session_settings', {
+      expected_revision,
+      auto_reset,
+      timeout_minutes,
+    }),
   configuration: () => apiInvoke<ManagedChannelsConfiguration>('get_channel_configuration'),
   save: (patch: ManagedChannelPatch) =>
     apiInvoke<ManagedChannelsConfiguration>('save_channel_configuration', {
@@ -3733,6 +3806,7 @@ export const channelApi = {
 // ── Scheduler API (定时任务) ──────────────────────────────────────
 
 export interface SchedulerTask {
+  recent_notification_run?: SchedulerRunReference;
   id: string;
   definition_id: string;
   control_revision: number;
@@ -3743,7 +3817,19 @@ export interface SchedulerTask {
   last_run_at: string | null;
   last_result: string | null;
   created_at: string;
+  timezone: string;
   next_run: string | null;
+  next_run_local: string | null;
+  timezone_label: string;
+  workspace_id: string | null;
+}
+
+export interface SchedulerSchedulePreview {
+  valid: boolean;
+  error: string | null;
+  next_run: string | null;
+  next_run_local: string | null;
+  timezone_label: string;
 }
 
 export interface SchedulerRunReference {
@@ -3831,14 +3917,43 @@ export const schedulerApi = {
     isTauri()
       ? apiInvoke<SchedulerTask[]>('list_scheduler_tasks')
       : get<SchedulerTask[]>('/scheduler/tasks'),
-  create: (data: { name: string; cron_expr: string; prompt: string }) =>
+  create: (data: {
+    name: string;
+    cron_expr: string;
+    prompt: string;
+    timezone?: string;
+    workspace_id?: string;
+    notification_choice?: TaskNotificationChoice;
+  }) => {
+    const payload = {
+      name: data.name,
+      ...(data.notification_choice ? { notificationChoice: data.notification_choice } : {}),
+      cronExpr: data.cron_expr,
+      prompt: data.prompt,
+      ...(data.timezone !== undefined ? { timezone: data.timezone } : {}),
+      ...(data.workspace_id !== undefined ? { workspaceId: data.workspace_id } : {}),
+    };
+    return isTauri()
+      ? apiInvoke<{
+          success: boolean;
+          task?: SchedulerTask;
+          notification?: unknown;
+          notification_error?: string | null;
+        }>('add_scheduler_task', payload)
+      : post<{
+          success: boolean;
+          task?: SchedulerTask;
+          notification?: unknown;
+          notification_error?: string | null;
+        }>('/scheduler/tasks', data);
+  },
+  preview: (cron_expr: string, timezone = 'local') =>
     isTauri()
-      ? apiInvoke<{ success: boolean }>('add_scheduler_task', {
-          name: data.name,
-          cronExpr: data.cron_expr,
-          prompt: data.prompt,
+      ? apiInvoke<SchedulerSchedulePreview>('preview_scheduler_task', {
+          cronExpr: cron_expr,
+          timezone,
         })
-      : post<{ success: boolean }>('/scheduler/tasks', data),
+      : post<SchedulerSchedulePreview>('/scheduler/preview', { cron_expr, timezone }),
   updateStatus: (id: string, enabled: boolean) =>
     isTauri()
       ? apiInvoke<{ success: boolean }>('set_scheduler_task_status', {

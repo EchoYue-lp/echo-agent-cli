@@ -53,9 +53,11 @@ pub(crate) fn tool_category(name: &str) -> Option<crate::types::ToolCategory> {
     use crate::types::ToolCategory::*;
     match name {
         "tool_search" | "todo_update" | "todo_list" | "check_run_status" | "cancel_run"
-        | "agent_tool" | "agent_spawn" | "agent_list" | "agent_inspect" | "agent_wait"
-        | "agent_followup" | "agent_message" | "agent_interrupt" | "agent_resume"
-        | "agent_handoff" | "agent_group" | "human_in_loop" => Some(TaskCollaboration),
+        | "schedule_create" | "schedule_list" | "schedule_update" | "schedule_pause"
+        | "schedule_delete" | "schedule_run" | "agent_tool" | "agent_spawn" | "agent_list"
+        | "agent_inspect" | "agent_wait" | "agent_followup" | "agent_message"
+        | "agent_interrupt" | "agent_resume" | "agent_handoff" | "agent_group"
+        | "human_in_loop" => Some(TaskCollaboration),
         "read_file" | "read_artifact" | "apply_patch" | "grep" | "glob" | "list_dir"
         | "code_search" | "repo_map" | "diff" | "git_status" | "git_diff" | "git_log"
         | "git_blame" | "git_branch" | "git_commit" | "enter_worktree" | "exit_worktree"
@@ -67,8 +69,7 @@ pub(crate) fn tool_category(name: &str) -> Option<crate::types::ToolCategory> {
         | "list_cells"
         | "watch_cell"
         | "interrupt_command_cell_watch" => Some(CommandsRuntime),
-        "web_search"
-        | "web_fetch"
+        "web_fetch"
         | "web_extract"
         | "arxiv_search"
         | "semantic_scholar_search"
@@ -298,6 +299,10 @@ mod product_policy_tests {
             assert!(required_tool_reason(retired).is_none());
             assert!(tool_category(retired).is_none());
         }
+        // Echo 不再注册内置 web_search；MCP/扩展搜索工具按真实暴露名保留，
+        // 不继承被移除内置工具的产品分类或必需性。
+        assert!(required_tool_reason("web_search").is_none());
+        assert!(tool_category("web_search").is_none());
         assert!(required_tool_reason("task_create_custom").is_none());
         assert!(tool_category("mcp__random__shell").is_none());
         assert!(tool_category("new_dynamic_capability").is_none());
@@ -333,7 +338,7 @@ mod product_policy_tests {
             Some(crate::types::ToolCategory::CommandsRuntime)
         );
         assert_eq!(
-            tool_category("web_search"),
+            tool_category("web_fetch"),
             Some(crate::types::ToolCategory::SearchBrowse)
         );
         assert_eq!(

@@ -297,6 +297,7 @@ impl DelegationScope for AppDelegationScope {
                 Some(calls)
             };
             let resources = Arc::new(ChatResources {
+                notification_source: None,
                 execution_scope: self.resources.execution_scope.clone(),
                 workspace_io_receipt: self.resources.workspace_io_receipt.clone(),
                 pool: Some(pool),
@@ -767,6 +768,7 @@ mod tests {
             store.bind_native_primary_source("root-run", &identity)?;
             let cancel = CancellationToken::new();
             let resources = Arc::new(ChatResources {
+                notification_source: None,
                 execution_scope: crate::workspace::WorkspaceExecutionScope::global(
                     directory.path(),
                 ),
@@ -995,6 +997,7 @@ mod tests {
             ..Default::default()
         };
         let child_resources = Arc::new(ChatResources {
+            notification_source: None,
             execution_scope: fixture.resources.execution_scope.clone(),
             workspace_io_receipt: fixture.resources.workspace_io_receipt.clone(),
             pool: None,

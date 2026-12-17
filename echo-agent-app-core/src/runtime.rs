@@ -1368,6 +1368,9 @@ impl ApplicationServices {
 
         let app_state = Arc::new(state);
         lifecycle.bind_app_state(app_state.clone());
+        if let Err(error) = app_state.scheduler.cron_runtime.bind(&app_state) {
+            return Err(rollback_composition(lifecycle, anyhow::anyhow!(error)).await);
+        }
         // Publish the original channel binding before recovery awaits: an
         // admitted cron callback may already hold its workspace generation.
         #[cfg(feature = "channels")]
@@ -1384,6 +1387,7 @@ impl ApplicationServices {
             channels
         };
         app_state.register_agent_control_tools().await;
+        app_state.register_scheduler_tools().await;
         if let Err(error) = app_state.recover_pending_conversation_handoffs().await {
             return Err(rollback_composition(lifecycle, anyhow::anyhow!(error)).await);
         }

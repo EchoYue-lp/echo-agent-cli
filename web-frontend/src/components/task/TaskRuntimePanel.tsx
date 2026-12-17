@@ -1,7 +1,7 @@
 //! 轻量运行与Goal呈现，不拥有图、节点或调度器。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Gauge, X, Play, Edit3, Trash2, AlertTriangle } from 'lucide-react';
-import { WeixinNotificationResult } from '../scheduler/WeixinNotification';
+import { WeixinNotificationResult } from '../scheduler/NotificationReceipt';
 import { Card } from '../common/Card';
 import { useTaskRuntimeStore, taskRuntimePresentation } from '../../stores/taskRuntimeStore';
 import {

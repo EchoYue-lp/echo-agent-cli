@@ -316,6 +316,7 @@ mod ssh_operations_consumer_tests {
         {
             std::fs::write(root.join("AGENTS.md"), rule)?;
             let resources = Arc::new(crate::chat_resources::ChatResources {
+                notification_source: None,
                 execution_scope: crate::workspace::WorkspaceExecutionScope::global(root.clone()),
                 workspace_io_receipt: None,
                 pool: None,
@@ -2990,6 +2991,26 @@ mod no_graph_factory_tests {
         .map_err(anyhow::Error::msg)?;
         let registry = created.agent.subagent_registry().clone();
         let names = created.agent.tool_names();
+        assert!(
+            !names.iter().any(|actual| actual == "web_search"),
+            "root retained built-in web_search"
+        );
+        for retained in ["web_fetch", "web_extract"] {
+            assert!(
+                names.iter().any(|actual| actual == retained),
+                "root lost retained web capability {retained}"
+            );
+        }
+        let visible = crate::tool_exposure::initial_visible_tools(&names);
+        assert!(!visible.contains("web_search"));
+        assert!(visible.contains("web_fetch"));
+        assert!(
+            !crate::tool_exposure::initial_visible_tools_for_task_run(&names)
+                .contains("web_search")
+        );
+        let root_prompt = created.agent.current_system_prompt();
+        assert!(root_prompt.contains("Echo has no built-in web search tool"));
+        assert!(!root_prompt.contains("web_search"));
         for name in [
             "goal_check",
             "goal_complete",
@@ -3022,6 +3043,17 @@ mod no_graph_factory_tests {
                 .await
                 .ok_or_else(|| anyhow::anyhow!("actual factory role {role} missing"))?;
             let names = child.tool_names();
+            assert!(
+                !names.iter().any(|actual| actual == "web_search"),
+                "child {role} retained built-in web_search"
+            );
+            assert!(
+                names.iter().any(|actual| actual == "web_fetch"),
+                "child {role} lost retained web_fetch"
+            );
+            let prompt = child.system_prompt();
+            assert!(prompt.contains("## Web Access"));
+            assert!(!prompt.contains("web_search"));
             for name in [
                 "goal_check",
                 "goal_complete",

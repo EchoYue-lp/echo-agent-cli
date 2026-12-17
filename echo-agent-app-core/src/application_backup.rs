@@ -2126,6 +2126,7 @@ mod tests {
         )?
         .with_execution_id(turn)?;
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: crate::workspace::WorkspaceExecutionScope::workspace(
                 &crate::workspace::WorkspaceId::from_name(workspace),
                 project.to_path_buf(),

@@ -3582,6 +3582,7 @@ mod tests {
         let guards = receipt.invocation().resource_guards();
         let scope = crate::delegation_scope::AppDelegationScope::capture(Arc::new(
             crate::chat_resources::ChatResources {
+                notification_source: None,
                 execution_scope,
                 workspace_io_receipt: Some(receipt),
                 pool: Some(pool.clone()),
@@ -4169,6 +4170,7 @@ mod tests {
         let maximum_tokens = Arc::new(AtomicUsize::new(0));
         let observed_events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: crate::workspace::WorkspaceExecutionScope::workspace(
                 &crate::workspace::WorkspaceId::from_name(&workspace),
                 directory.path(),
@@ -4425,6 +4427,7 @@ mod tests {
             binding.domain_plugin = Some("evidence-domain".to_string());
             let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
             let resources = Arc::new(crate::chat_resources::ChatResources {
+                notification_source: None,
                 execution_scope: crate::workspace::WorkspaceExecutionScope::workspace(
                     &crate::workspace::WorkspaceId::from_name(&store.active_workspace_id()),
                     directory.path(),
@@ -4796,6 +4799,7 @@ mod tests {
         let reached = Arc::new(tokio::sync::Semaphore::new(0));
         let cancel = CancellationToken::new();
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: crate::workspace::WorkspaceExecutionScope::global(
                 temp.path().to_path_buf(),
             ),
@@ -4838,6 +4842,7 @@ mod tests {
             agent_input: None,
         };
         let foreign_resources = crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: resources.execution_scope.clone(),
             workspace_io_receipt: None,
             pool: Some(pool.clone()),

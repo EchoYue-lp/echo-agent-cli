@@ -921,6 +921,7 @@ async fn prepare_chat_execution_with_source(
         }
     };
     let res = std::sync::Arc::new(crate::chat_resources::ChatResources {
+        notification_source: None,
         execution_scope: res.execution_scope.clone(),
         workspace_io_receipt: res.workspace_io_receipt.clone(),
         pool: res.pool.clone(),
@@ -2809,6 +2810,7 @@ mod tests {
             expected_resume: None,
         };
         let resources = crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: crate::workspace::WorkspaceExecutionScope::workspace(
                 &crate::workspace::WorkspaceId::from_name(&workspace),
                 ".",
@@ -3355,6 +3357,7 @@ mod tests {
                 turn,
             );
             Ok(Arc::new(crate::chat_resources::ChatResources {
+                notification_source: None,
                 execution_scope: crate::workspace::WorkspaceExecutionScope::global(
                     self.root.path(),
                 ),
@@ -3515,6 +3518,7 @@ mod tests {
         let agent = AgentHandle::new(react_agent);
         let sink = Arc::new(MockChatSink::default());
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -3662,6 +3666,7 @@ mod tests {
                 .build()?,
         );
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -3786,6 +3791,7 @@ mod tests {
             let lease =
                 control.begin_scoped("test", surface, "shared-conversation", "resume-turn")?;
             let resources = Arc::new(crate::chat_resources::ChatResources {
+                notification_source: None,
                 execution_scope: test_execution_scope(),
                 workspace_io_receipt: None,
                 pool: None,
@@ -3900,6 +3906,7 @@ mod tests {
             "resume-turn",
         )?;
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -3980,6 +3987,7 @@ mod tests {
         let sink = std::sync::Arc::new(MockChatSink::default());
         let renderer = std::sync::Arc::downgrade(&sink);
         let resources = std::sync::Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -4043,6 +4051,7 @@ mod tests {
         let chat_sink = std::sync::Arc::new(MockChatSink::default());
         let sink: std::sync::Arc<dyn ChatSink> = chat_sink.clone();
         let resources = std::sync::Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -4179,6 +4188,7 @@ mod tests {
         ));
         let agent = AgentHandle::new(raw_agent);
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -4268,6 +4278,7 @@ mod tests {
         let agent = AgentHandle::new(raw);
         let cancel = echo_agent::agent::CancellationToken::new();
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -5352,6 +5363,7 @@ mod tests {
             std::sync::Arc::new(InMemoryStore::new()) as std::sync::Arc<dyn Store>,
         ));
         let resources = crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -5400,6 +5412,7 @@ mod tests {
         let configured = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let configured_for_call = configured.clone();
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: Some(pool.clone()),
@@ -5479,6 +5492,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let cancel = CancellationToken::new();
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: Some(pool.clone()),
@@ -5596,6 +5610,7 @@ mod tests {
             .configure_run_continuation("pre-driver-shutdown-run", true, false, None, None)
             .map_err(|error| error.to_string())?;
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: Some(pool.clone()),
@@ -5715,6 +5730,7 @@ mod tests {
 
         let resources_for = |turn_id: &str| {
             Arc::new(crate::chat_resources::ChatResources {
+                notification_source: None,
                 execution_scope: test_execution_scope(),
                 workspace_io_receipt: None,
                 pool: None,
@@ -6010,6 +6026,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let sink = Arc::new(MockChatSink::default());
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -6107,6 +6124,7 @@ mod tests {
             &ordinary_agent,
             &make_turn("continue"),
             Arc::new(crate::chat_resources::ChatResources {
+                notification_source: None,
                 execution_scope: test_execution_scope(),
                 workspace_io_receipt: None,
                 pool: None,
@@ -6186,6 +6204,7 @@ mod tests {
             .len();
         let expected = crate::tasks::task_runtime::TaskRunResumeIdentity::capture(&before);
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -6585,6 +6604,7 @@ mod tests {
         let agent = AgentHandle::new(agent);
         let sink = Arc::new(MockChatSink::default());
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -6650,6 +6670,7 @@ mod tests {
         let expected = TaskRunResumeIdentity::capture(&paused);
         let resume_turn = "ordinary-required-context-resume";
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -6707,6 +6728,7 @@ mod tests {
         let _resource_scope = store.test_resource_scope();
         let turn_id = "stream-agent-events-contract-turn";
         let res = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -6838,6 +6860,7 @@ mod tests {
         );
         let chat_sink = Arc::new(MockChatSink::default());
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -6946,6 +6969,7 @@ mod tests {
         let chat_sink = Arc::new(MockChatSink::default());
         let sink: Arc<dyn ChatSink> = chat_sink;
         let res = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -7040,6 +7064,7 @@ mod tests {
         let _resource_scope = store.test_resource_scope();
         let turn_id = "raw-user-text-contract-turn";
         let res = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -7111,6 +7136,7 @@ mod tests {
                 .map_err(|error| error.to_string())?,
         );
         let resources = std::sync::Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: crate::workspace::WorkspaceExecutionScope::workspace(
                 &crate::workspace::WorkspaceId::from_name("scope-test"),
                 root.clone(),
@@ -7202,6 +7228,7 @@ mod tests {
             let turn_id = format!("runless-project-{name}");
             let sink = Arc::new(MockChatSink::default());
             let resources = Arc::new(crate::chat_resources::ChatResources {
+                notification_source: None,
                 execution_scope: crate::workspace::WorkspaceExecutionScope::global(cwd),
                 workspace_io_receipt: Some(
                     crate::state::ScopedWorkspaceIoReceipt::global_for_test(
@@ -7287,6 +7314,7 @@ mod tests {
                 .map_err(|error| error.to_string())?,
         );
         let resources = std::sync::Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: crate::workspace::WorkspaceExecutionScope::global("."),
             workspace_io_receipt: None,
             pool: None,
@@ -7476,6 +7504,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
             let expected = crate::tasks::task_runtime::TaskRunResumeIdentity::capture(&before);
             let resources = Arc::new(crate::chat_resources::ChatResources {
+                notification_source: None,
                 execution_scope: test_execution_scope(),
                 workspace_io_receipt: None,
                 pool: None,
@@ -7578,6 +7607,7 @@ mod tests {
         {
             std::fs::write(root.join("AGENTS.md"), rule)?;
             let resources = Arc::new(crate::chat_resources::ChatResources {
+                notification_source: None,
                 execution_scope: crate::workspace::WorkspaceExecutionScope::global(root.clone()),
                 workspace_io_receipt: None,
                 pool: None,

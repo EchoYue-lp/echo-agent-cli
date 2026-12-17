@@ -1,236 +1,290 @@
-import { useEffect, useRef, useState } from 'react';
-import { WecomNotification } from '../channels/WecomNotification';
-import { weixinNotificationApi } from '../../api/endpoints';
-import type {
-  WeixinNotificationConfiguration as NotificationConfiguration,
-  WeixinNotificationResult as NotificationResult,
+import { useState, useRef, useEffect, useCallback } from 'react';
+import { Ellipsis, Bell } from 'lucide-react';
+import { Brand } from '../channels/ChannelCatalog';
+import { notificationNames, WeixinNotificationResult } from './NotificationReceipt';
+export { WeixinNotificationResult } from './NotificationReceipt';
+import {
+  manualNotification,
+  NotificationPicker,
+  type NotificationDraft,
+} from './NotificationPicker';
+import {
+  weixinNotificationApi,
+  type WeixinNotificationConfiguration as Config,
 } from '../../api/endpoints';
+type Task = {
+  id: string;
+  definition_id: string;
+  workspace_id?: string | null;
+  recent_notification_run?: { run_id: string; workspace_id: string };
+};
+type Props = { task: Task; onChanged?: () => void };
 
-export function WeixinNotificationConfiguration({
-  task,
-}: {
-  task: { id: string; definition_id: string };
-}) {
-  const [configuration, setConfiguration] = useState<NotificationConfiguration | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [reload, setReload] = useState(0);
-  const generation = useRef(0);
-  const pending = useRef(false);
-
-  useEffect(() => {
-    // 清理时推进同一 ref 的最新代次，不回写 effect 启动时的旧值。
-    const invalidate = () => ++generation.current;
-    const request = invalidate();
-    pending.current = true;
-    setBusy(true);
-    setConfiguration(null);
-    setError(null);
-    void weixinNotificationApi
-      .configuration(task.definition_id)
-      .then((value) => {
-        if (request === generation.current) setConfiguration(value);
-      })
-      .catch(() => {
-        if (request === generation.current) setError('无法读取微信通知配置，请重新载入。');
-      })
-      .finally(() => {
-        if (request === generation.current) {
-          pending.current = false;
-          setBusy(false);
-        }
-      });
-    return () => {
-      invalidate();
-    };
-  }, [task.id, task.definition_id, reload]);
-
-  const toggle = async () => {
-    if (!configuration || pending.current) return;
-    const request = ++generation.current;
-    pending.current = true;
-    setBusy(true);
-    setError(null);
-    try {
-      const next = await weixinNotificationApi.configure(
-        task.id,
-        task.definition_id,
-        configuration.revision,
-        !configuration.enabled
-      );
-      if (request === generation.current) {
-        setConfiguration({ ...next, wecom_available: configuration.wecom_available });
-      }
-    } catch {
-      if (request === generation.current) {
-        setConfiguration(null);
-        setError('微信通知更新未确认，请重新载入配置后再操作。');
-      }
-    } finally {
-      if (request === generation.current) {
-        pending.current = false;
-        setBusy(false);
-      }
-    }
-  };
-
+function boundChannel(c: Config) {
+  return c.source_im ?? (c.wecom ? 'wecom' : c.enabled ? 'weixin' : null);
+}
+function summary(c: Config) {
+  const channel = boundChannel(c);
+  const destination = c.source_destination ?? c.wecom;
+  if (!channel) return '待设置';
+  if (channel === 'weixin') return '微信 · 本人';
+  if (channel === 'wecom') return destination?.group ? '企业微信 · 群聊' : '企业微信 · 机器人单聊';
   return (
-    <div className="space-y-1 border-t border-[var(--border-primary)] pt-2 text-xs">
-      <p>
-        {configuration
-          ? configuration.enabled
-            ? '微信结果通知已启用'
-            : '微信结果通知未启用'
-          : busy
-            ? '正在读取微信通知配置'
-            : '微信通知配置未确认'}
-      </p>
-      {configuration?.enabled && configuration.account_id && (
-        <p className="text-[var(--text-secondary)]">接收账号：{configuration.account_id}</p>
-      )}
-      <p className="text-[var(--text-secondary)]">
-        发送给已连接微信的扫码本人；配置变更仅影响之后开始的任务。
-      </p>
-      <div className="flex gap-3">
-        <button
-          type="button"
-          disabled={busy || !configuration || !!configuration.wecom}
-          onClick={() => void toggle()}
-          className="underline disabled:opacity-50"
-        >
-          {configuration?.enabled ? '停用微信结果通知' : '启用微信结果通知'}
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => setReload((value) => value + 1)}
-          className="underline disabled:opacity-50"
-        >
-          重新载入通知配置
-        </button>
-      </div>
-      {configuration &&
-        !configuration.enabled &&
-        (configuration.wecom_available || configuration.wecom) && (
-          <WecomNotification
-            key={task.definition_id + configuration.revision}
-            task={task}
-            revision={configuration.revision}
-            destination={configuration.wecom}
-            onChanged={() => setReload((value) => value + 1)}
-          />
-        )}
-      {configuration?.wecom && <p>切换到个人微信前，请先停用企微通知。</p>}
-      {error && (
-        <p role="alert" className="text-[var(--color-error-text)]">
-          {error}
-        </p>
-      )}
-    </div>
+    notificationNames[channel] +
+    ' · ' +
+    (destination ? (destination.group ? '群聊' : '单聊') + ' ' + destination.peer : '原会话')
   );
 }
 
-function canonical(value: string | null | undefined): string {
-  return (value ?? '').replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase();
+export function WeixinNotificationConfiguration(props: Props) {
+  const { task } = props;
+  return (
+    <NotificationSettings
+      key={JSON.stringify([task.workspace_id, task.id, task.definition_id])}
+      {...props}
+    />
+  );
 }
 
-function receiptLabel(result: NotificationResult): string {
-  if (!result.configured) return '本次运行未配置微信结果通知';
-  switch (canonical(result.outcome)) {
-    case 'completed':
-      return '微信已接受结果通知';
-    case 'failed':
-      return '微信结果通知失败';
-    case 'cancelled':
-      return '微信结果通知已取消';
-    case 'dropped':
-      return '微信结果通知未发送';
-    case 'outcome_unknown':
-      return '微信发送结果未知，请勿直接重发';
-  }
-  if (result.outcome) return '微信投递结果尚未识别';
-  switch (canonical(result.phase)) {
-    case 'awaiting_result':
-      return '等待本次任务结果后发送微信通知';
-    case 'persisted':
-      return '微信通知已准入，尚未确认发送';
-    case 'claimed':
-      return '微信通知等待发送';
-    case 'effect_started':
-      return '微信发送已开始，结果待确认';
-    case 'turn_settled':
-      return '微信通知已结算，结果未确认';
-    default:
-      return '微信通知处理中，平台结果待确认';
-  }
-}
+function NotificationSettings({ task, onChanged }: Props) {
+  const [configuration, setConfiguration] = useState<Config | null>(null);
+  const [mode, show] = useState<'summary' | 'edit' | 'clear'>('summary');
+  const [draft, change] = useState<NotificationDraft>(manualNotification);
+  const [busy, pending] = useState(false);
+  const [menu, toggleMenu] = useState(false);
+  const [error, report] = useState('');
+  const [unconfirmed, markUnknown] = useState(false);
+  const [attempt, retry] = useState(0);
+  const generation = useRef(0);
+  const saving = useRef(false);
+  const refreshing = useRef(false);
+  const actions = useRef<HTMLDivElement>(null);
+  const more = useRef<HTMLButtonElement>(null);
+  const current = configuration && boundChannel(configuration);
+  const recent = task.recent_notification_run;
+  const editing = mode === 'edit';
+  const { id, definition_id: definition } = task;
 
-/** Observe only the original run's journal projection; task completion is a separate fact. */
-export function WeixinNotificationResult({
-  runId,
-  hideUnconfigured = false,
-}: {
-  runId: string;
-  hideUnconfigured?: boolean;
-}) {
-  const [result, setResult] = useState<NotificationResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [reload, setReload] = useState(0);
+  const read = useCallback(async () => {
+    if (saving.current || refreshing.current) return;
+    const gen = ++generation.current;
+    refreshing.current = true;
+    try {
+      const next = await weixinNotificationApi.configuration(id, definition);
+      if (gen !== generation.current) return;
+      setConfiguration(next);
+      markUnknown(false);
+    } catch {
+      if (gen === generation.current) markUnknown(true);
+    } finally {
+      if (gen === generation.current) refreshing.current = false;
+    }
+  }, [id, definition]);
+
   useEffect(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    setResult(null);
-    setError(null);
-    const read = async () => {
-      try {
-        const next = await weixinNotificationApi.result(runId);
-        if (!active) return;
-        if (next.run_id !== runId) {
-          setError('微信通知记录与本次运行不匹配，请重新读取。');
-          return;
-        }
-        setResult(next);
-        if (next.configured && !next.outcome && canonical(next.phase) !== 'turn_settled')
-          timer = setTimeout(() => void read(), 2000);
-      } catch {
-        if (active) setError('无法确认本次微信通知结果，请重新读取。');
-      }
-    };
+    const invalidate = () => ++generation.current;
     void read();
     return () => {
-      active = false;
-      if (timer) clearTimeout(timer);
+      invalidate();
+      refreshing.current = false;
     };
-  }, [runId, reload]);
+  }, [read, attempt]);
+  useEffect(() => {
+    if (!unconfirmed || busy) return;
+    const timer = setTimeout(() => retry((n) => n + 1), 4000);
+    return () => clearTimeout(timer);
+  }, [unconfirmed, busy, attempt]);
+  useEffect(() => {
+    if (!menu) return;
+    const outside = (event: PointerEvent) => {
+      if (!actions.current?.contains(event.target as Node)) toggleMenu(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        toggleMenu(false);
+        more.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', outside);
+    window.addEventListener('keydown', escape, true);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      window.removeEventListener('keydown', escape, true);
+    };
+  }, [menu]);
 
-  const visibleResult = result?.run_id === runId ? result : null;
-  if (hideUnconfigured && !error && !visibleResult?.configured) return null;
+  const syncVersion = useCallback(() => {
+    void read();
+  }, [read]);
+  function cancel() {
+    show('summary');
+    change(manualNotification);
+    report('');
+    toggleMenu(false);
+  }
+  function begin() {
+    report('');
+    change(manualNotification);
+    show('edit');
+  }
+  async function save(clear = false) {
+    if (!configuration || saving.current || unconfirmed) return;
+    const choice = draft.choice;
+    if (!clear && (!choice || choice.revision !== configuration.revision)) return;
+    const gen = ++generation.current;
+    refreshing.current = false;
+    saving.current = true;
+    pending(true);
+    report('');
+    try {
+      const next =
+        clear || !choice || choice.channel === 'weixin'
+          ? await weixinNotificationApi.configure(id, definition, configuration.revision, !clear)
+          : await weixinNotificationApi.select(id, definition, choice);
+      if (gen !== generation.current) return;
+      setConfiguration(next);
+      markUnknown(false);
+      cancel();
+      onChanged?.();
+    } catch (e) {
+      if (gen !== generation.current) return;
+      change(manualNotification);
+      report(
+        e instanceof Error && /[一-龥]/.test(e.message)
+          ? e.message
+          : '保存未确认，已重新检查通知设置。请核对当前渠道后再试。'
+      );
+      try {
+        const fresh = await weixinNotificationApi.configuration(id, definition);
+        if (gen !== generation.current) return;
+        setConfiguration(fresh);
+        markUnknown(false);
+        if (boundChannel(fresh) !== current || fresh.revision !== configuration.revision)
+          onChanged?.();
+      } catch {
+        if (gen === generation.current) markUnknown(true);
+      }
+    } finally {
+      if (gen === generation.current) {
+        saving.current = false;
+        pending(false);
+      }
+    }
+  }
   return (
-    <div className="space-y-1 text-xs" aria-label="本次运行微信通知">
-      <p role="status">
-        {visibleResult
-          ? visibleResult.channel === 'wecom'
-            ? receiptLabel(visibleResult).replace('微信', '企业微信')
-            : receiptLabel(visibleResult)
-          : '正在读取本次微信通知结果'}
-      </p>
-      {visibleResult?.reason && (
-        <p className="text-[var(--text-secondary)]">{visibleResult.reason}</p>
+    <section aria-label={'推送设置 ' + id} className="notify-config">
+      <div className="notify-overview">
+        <div className="notify-binding">
+          {current ? <Brand id={current} /> : <Bell size={18} aria-hidden />}
+          <div>
+            <span>推送渠道</span>
+            <strong>
+              {unconfirmed ? '正在确认配置…' : configuration ? summary(configuration) : '正在读取…'}
+            </strong>
+          </div>
+        </div>
+        {mode === 'summary' && configuration && !unconfirmed && (
+          <div className="notify-controls" ref={actions}>
+            <button className="notify-secondary" type="button" onClick={begin}>
+              {current ? '更换' : '设置推送'}
+            </button>
+            {current && (
+              <button
+                ref={more}
+                type="button"
+                className="notify-more"
+                aria-label="更多推送操作"
+                aria-expanded={menu}
+                onClick={() => toggleMenu(!menu)}
+              >
+                <Ellipsis size={17} />
+              </button>
+            )}
+            {menu && (
+              <div className="notify-menu">
+                <button
+                  type="button"
+                  onClick={() => {
+                    show('clear');
+                    toggleMenu(false);
+                    report('');
+                  }}
+                >
+                  暂停任务并解除通知
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+      {recent && (
+        <div className="notify-last">
+          <span>最近投递</span>
+          <WeixinNotificationResult runId={recent.run_id} workspaceId={recent.workspace_id} />
+        </div>
       )}
-      {error && (
-        <>
-          <p role="alert" className="text-[var(--color-error-text)]">
-            {error}
-          </p>
-          <button
-            type="button"
-            className="underline"
-            onClick={() => setReload((value) => value + 1)}
-          >
-            重新读取微信通知结果
-          </button>
-        </>
+      {mode === 'clear' && (
+        <div className="notify-confirm">
+          <p>解除通知会暂停此任务。已开始的运行仍会发送到原会话。</p>
+          <div className="notify-actions">
+            <button type="button" disabled={busy} onClick={cancel} className="notify-secondary">
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={busy || unconfirmed}
+              className="notify-destructive"
+              onClick={() => void save(true)}
+            >
+              确认暂停并解除
+            </button>
+          </div>
+        </div>
       )}
-    </div>
+      {editing && configuration && (
+        <div className="notify-editor">
+          <NotificationPicker
+            workspace={task.workspace_id ?? 'global'}
+            draft={draft}
+            change={change}
+            disabled={busy || unconfirmed}
+            revision={configuration.revision}
+            current={current}
+            onVersion={syncVersion}
+          />
+          <div className="notify-edit-footer">
+            <p>
+              {draft.channel === 'weixin' && current === 'weixin'
+                ? '保存后将重新绑定当前微信会话。'
+                : '仅对后续运行生效，暂停的任务需另行启用。'}
+            </p>
+            <div className="notify-actions">
+              <button className="notify-secondary" type="button" disabled={busy} onClick={cancel}>
+                取消
+              </button>
+              <button
+                className="notify-primary"
+                type="button"
+                disabled={
+                  busy ||
+                  unconfirmed ||
+                  !draft.choice ||
+                  draft.choice.revision !== configuration.revision
+                }
+                onClick={() => void save()}
+              >
+                {busy ? '保存中…' : '保存'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {unconfirmed ? (
+        <p role="alert">暂时无法确认当前配置，正在自动重试。</p>
+      ) : (
+        error && <p role="alert">{error}</p>
+      )}
+    </section>
   );
 }

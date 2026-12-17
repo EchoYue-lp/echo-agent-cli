@@ -54,6 +54,56 @@ pub async fn cancel_wecom_login(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub async fn begin_qq_login(
+    state: tauri::State<'_, TauriState>,
+    expected_revision: String,
+) -> Result<WecomQrStatus, IpcError> {
+    state
+        .channel_runtime
+        .begin_qq_login(expected_revision)
+        .await
+        .map_err(IpcError::Validation)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_qq_login_status(
+    state: tauri::State<'_, TauriState>,
+    challenge_id: Option<String>,
+) -> Result<WecomQrStatus, IpcError> {
+    state
+        .channel_runtime
+        .qq_login_status(challenge_id)
+        .await
+        .map_err(IpcError::Validation)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn cancel_qq_login(
+    state: tauri::State<'_, TauriState>,
+    challenge_id: String,
+) -> Result<WecomQrStatus, IpcError> {
+    state
+        .channel_runtime
+        .cancel_qq_login(challenge_id)
+        .await
+        .map_err(IpcError::Validation)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_channel_session_settings(
+    state: tauri::State<'_, TauriState>,
+    expected_revision: String,
+    auto_reset: bool,
+    timeout_minutes: u64,
+) -> Result<serde_json::Value, IpcError> {
+    state
+        .channel_runtime
+        .save_session_settings(expected_revision, auto_reset, timeout_minutes)
+        .await
+        .map_err(IpcError::Validation)
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn begin_weixin_login(
     state: tauri::State<'_, TauriState>,
     expected_revision: String,
@@ -172,30 +222,11 @@ pub async fn abandon_channel_recovery_input(
 }
 
 /// Notification configuration belongs to EKO, not the framework CronTask.
-#[tauri::command(rename_all = "snake_case")]
-pub async fn get_weixin_notification_configuration(
-    state: tauri::State<'_, TauriState>,
-    definition_id: String,
-) -> Result<serde_json::Value, IpcError> {
-    let (config, revision) = state.app_state.config.configuration_snapshot().await;
-    let destination = config.channels.weixin.notifications.get(&definition_id);
-    let wecom = config.channels.wecom.notifications.get(&definition_id);
-    Ok(
-        serde_json::json!({"enabled": destination.is_some(), "revision": revision,
-        "account_id": destination.map(|value| value.account_id.clone()),
-        "wecom":wecom.map(|dest|serde_json::json!({"group":dest.group,"peer":dest.peer,"bot_id":dest.bot_id})),
-        "wecom_available":config.channels.wecom.enabled}),
-    )
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub async fn configure_weixin_notification(
-    state: tauri::State<'_, TauriState>,
-    task_id: String,
-    definition_id: String,
-    expected_revision: String,
-    enabled: bool,
-) -> Result<serde_json::Value, IpcError> {
+async fn notification_task_workspace(
+    state: &TauriState,
+    task_id: &str,
+    definition_id: &str,
+) -> Result<String, IpcError> {
     let runner = state
         .app_state
         .scheduler
@@ -213,67 +244,114 @@ pub async fn configure_weixin_notification(
             "Scheduled definition changed; reload before saving".to_string(),
         ));
     }
-    let destination = if enabled {
-        Some(
-            state
-                .channel_runtime
-                .capture_weixin_notification(&definition_id, &expected_revision)
-                .await
-                .map_err(IpcError::Validation)?,
+    echo_agent_app_core::api::scheduler::task_workspace_id(&task).map_err(IpcError::Validation)
+}
+
+fn weixin_notification_configuration_json(
+    config: &echo_agent_app_core::api::config::EkoConfig,
+    revision: &str,
+    task_id: &str,
+    definition_id: &str,
+) -> serde_json::Value {
+    let destination = config
+        .channels
+        .weixin
+        .notifications
+        .get(task_id)
+        .or_else(|| config.channels.weixin.notifications.get(definition_id));
+    let wecom = config
+        .channels
+        .wecom
+        .notifications
+        .get(task_id)
+        .or_else(|| config.channels.wecom.notifications.get(definition_id));
+    serde_json::json!({
+        "source_im": config.channels.scheduled_im.get(task_id).map(|source|&source.channel),
+        "source_destination":config.channels.scheduled_im.get(task_id).map(|s|serde_json::json!({"peer":s.peer_id,"group":s.group})),
+        "enabled": destination.is_some(),
+        "revision": revision,
+        "account_id": destination.map(|value| value.account_id.clone()),
+        "wecom": wecom.map(|dest| serde_json::json!({
+            "group": dest.group,
+            "peer": dest.peer,
+            "bot_id": dest.bot_id,
+        })),
+        "wecom_available": config.channels.wecom.enabled,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_weixin_notification_configuration(
+    state: tauri::State<'_, TauriState>,
+    task_id: String,
+    definition_id: String,
+) -> Result<serde_json::Value, IpcError> {
+    let (config, revision) = state.app_state.config.configuration_snapshot().await;
+    Ok(weixin_notification_configuration_json(
+        &config,
+        &revision,
+        &task_id,
+        &definition_id,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn configure_weixin_notification(
+    state: tauri::State<'_, TauriState>,
+    task_id: String,
+    definition_id: String,
+    expected_revision: String,
+    enabled: bool,
+) -> Result<serde_json::Value, IpcError> {
+    let workspace_id = notification_task_workspace(&state, &task_id, &definition_id).await?;
+    let target = if enabled {
+        echo_agent_app_core::api::scheduler::notifications::SchedulerNotificationTarget::Channel(
+            "weixin".into(),
         )
     } else {
-        None
+        echo_agent_app_core::api::scheduler::notifications::SchedulerNotificationTarget::None
     };
-    let key = definition_id.clone();
-    let receipt = state
+    state
         .app_state
-        .update_channels_config_owned(expected_revision, move |channels| {
-            if let Some(destination) = destination {
-                if !channels.weixin.account.as_ref().is_some_and(|account| {
-                    account.account_id == destination.account_id
-                        && account.generation == destination.credential_generation
-                }) {
-                    return Err(
-                        "Weixin authorization changed; select the destination again".to_string()
-                    );
-                }
-                if channels.wecom.notifications.contains_key(&key) {
-                    return Err("请先停用企业微信通知".into());
-                }
-                channels.weixin.notifications.insert(key, destination);
-            } else {
-                channels.weixin.notifications.remove(&key);
-            }
-            Ok(())
-        })
+        .configure_scheduler_notification(
+            echo_agent_app_core::api::scheduler::notifications::SchedulerNotificationRequest {
+                task_id: task_id.clone(),
+                definition_id: definition_id.clone(),
+                workspace_id,
+                expected_revision: Some(expected_revision),
+                target,
+                source: None,
+                wecom_target: None,
+            },
+        )
         .await
-        .map_err(|_| {
-            IpcError::Validation(
-                "Unable to save notification; reload the original configuration".to_string(),
-            )
-        })?;
-    Ok(serde_json::json!({"enabled":enabled,"revision":receipt.configuration_revision}))
+        .map_err(IpcError::Validation)?;
+    let (config, revision) = state.app_state.config.configuration_snapshot().await;
+    Ok(weixin_notification_configuration_json(
+        &config,
+        &revision,
+        &task_id,
+        &definition_id,
+    ))
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_weixin_notification_result(
     state: tauri::State<'_, TauriState>,
     run_id: String,
+    workspace_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     let store = state
         .app_state
-        .tasks
-        .runtime
-        .as_ref()
+        .chat_runtime_for_scope(workspace_id.as_deref().unwrap_or("global"))
+        .await
+        .map_err(|_| IpcError::Internal("原任务工作区不可用".into()))?
+        .task_runtime()
         .ok_or_else(|| IpcError::Internal("TaskRuntime is unavailable".to_string()))?;
     let route = store
         .frozen_weixin_notification(&run_id)
         .map_err(|_| IpcError::Internal("无法读取原通知目标".into()))?;
-    let channel = if route.as_ref().is_some_and(|r| r.wecom.is_some()) {
-        "wecom"
-    } else {
-        "weixin"
-    };
+    let channel = route.as_ref().map(|r| r.channel()).unwrap_or("weixin");
     let status = store.weixin_notification_status(&run_id).map_err(|_| {
         IpcError::Internal("Unable to read original notification receipt".to_string())
     })?;
@@ -310,54 +388,131 @@ pub async fn configure_wecom_notification(
     peer: Option<String>,
     group: bool,
 ) -> Result<(), IpcError> {
-    match (&task_id, &definition_id, background) {
-        (Some(task), Some(definition), false) if !definition.trim().is_empty() => {
-            let runner = state
-                .app_state
-                .scheduler
-                .runner
-                .as_ref()
-                .ok_or_else(|| IpcError::Internal("调度器不可用".into()))?;
-            if !runner
-                .list_tasks()
-                .await
-                .iter()
-                .any(|t| t.id == *task && t.definition_id == *definition)
-            {
-                return Err(IpcError::Validation("定时任务已变更，请刷新".into()));
-            }
+    if background {
+        if task_id.is_some() || definition_id.is_some() {
+            return Err(IpcError::Validation("通知范围无效".into()));
         }
-        (None, None, true) => {}
-        _ => return Err(IpcError::Validation("通知范围无效".into())),
+        let destination = match peer {
+            Some(peer) => Some(
+                state
+                    .channel_runtime
+                    .capture_wecom_notification(&expected_revision, peer, group)
+                    .await
+                    .map_err(IpcError::Validation)?,
+            ),
+            None => None,
+        };
+        state
+            .app_state
+            .update_channels_config_owned(expected_revision, move |channels| {
+                channels.wecom.background = destination;
+                Ok(())
+            })
+            .await
+            .map_err(|_| IpcError::Validation("通知配置变更，请重新载入".into()))?;
+        return Ok(());
     }
-    let destination = match peer {
-        Some(peer) => Some(
-            state
-                .channel_runtime
-                .capture_wecom_notification(&expected_revision, peer, group)
-                .await
-                .map_err(IpcError::Validation)?,
+    let Some(task_id) = task_id else {
+        return Err(IpcError::Validation("通知范围无效".into()));
+    };
+    let Some(definition_id) = definition_id else {
+        return Err(IpcError::Validation("通知范围无效".into()));
+    };
+    let workspace_id = notification_task_workspace(&state, &task_id, &definition_id).await?;
+    let (target, wecom_target) = match peer {
+        Some(peer) => (
+            echo_agent_app_core::api::scheduler::notifications::SchedulerNotificationTarget::Channel(
+                "wecom".into(),
+            ),
+            Some(
+                echo_agent_app_core::api::scheduler::notifications::WecomTargetSelection {
+                    peer,
+                    group,
+                },
+            ),
         ),
-        None => None,
+        None => (
+            echo_agent_app_core::api::scheduler::notifications::SchedulerNotificationTarget::None,
+            None,
+        ),
     };
     state
         .app_state
-        .update_channels_config_owned(expected_revision, move |channels| {
-            if let Some(key) = definition_id {
-                if let Some(dest) = destination {
-                    if channels.weixin.notifications.contains_key(&key) {
-                        return Err("请先停用个人微信通知".into());
-                    }
-                    channels.wecom.notifications.insert(key, dest);
-                } else {
-                    channels.wecom.notifications.remove(&key);
-                }
-            } else {
-                channels.wecom.background = destination;
-            }
-            Ok(())
-        })
+        .configure_scheduler_notification(
+            echo_agent_app_core::api::scheduler::notifications::SchedulerNotificationRequest {
+                task_id,
+                definition_id,
+                workspace_id,
+                expected_revision: Some(expected_revision),
+                target,
+                source: None,
+                wecom_target,
+            },
+        )
         .await
         .map_err(|_| IpcError::Validation("通知配置变更，请重新载入".into()))?;
     Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_task_notification_options(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+) -> Result<serde_json::Value, IpcError> {
+    state
+        .app_state
+        .validate_scheduler_workspace_id(&workspace_id)
+        .map_err(IpcError::Validation)?;
+    state
+        .channel_runtime
+        .notification_options(&workspace_id)
+        .await
+        .map_err(IpcError::Validation)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn configure_task_notification(
+    state: tauri::State<'_, TauriState>,
+    task_id: String,
+    definition_id: String,
+    choice: echo_agent_app_core::api::channel_runtime::NotificationChoice,
+) -> Result<serde_json::Value, IpcError> {
+    let workspace = notification_task_workspace(&state, &task_id, &definition_id).await?;
+    let request = state
+        .channel_runtime
+        .selected_notification(task_id.clone(), definition_id.clone(), workspace, choice)
+        .await
+        .map_err(IpcError::Validation)?;
+    state
+        .app_state
+        .configure_scheduler_notification(request)
+        .await
+        .map_err(IpcError::Validation)?;
+    let (config, revision) = state.app_state.config.configuration_snapshot().await;
+    Ok(weixin_notification_configuration_json(
+        &config,
+        &revision,
+        &task_id,
+        &definition_id,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn wecom_notification_selection(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    expected_revision: String,
+    group: bool,
+    action: String,
+    challenge_id: Option<String>,
+) -> Result<serde_json::Value, IpcError> {
+    state
+        .app_state
+        .validate_scheduler_workspace_id(&workspace_id)
+        .map_err(IpcError::Validation)?;
+    state
+        .channel_runtime
+        .wecom_notification_selection(workspace_id, expected_revision, group, action, challenge_id)
+        .await
+        .map_err(IpcError::Validation)
 }

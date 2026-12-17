@@ -790,7 +790,7 @@ pub(crate) async fn register_plugin_agents(
     prepared: &[PreparedPluginAgent],
     local_state_dir: Option<PathBuf>,
 ) -> Result<Vec<String>, String> {
-    crate::infra::remove_application_graph_tools(agent);
+    crate::infra::remove_application_retired_tools(agent);
     let resources = PluginAgentResources {
         llm_client: agent.llm_client().cloned(),
         llm_config: agent.llm_config().cloned(),
@@ -1135,6 +1135,15 @@ mod tests {
                 .await
                 .ok_or("original plugin factory is missing")?;
             let names = child.tool_names();
+            assert!(
+                !names.iter().any(|actual| actual == "web_search"),
+                "plugin child retained built-in web_search"
+            );
+            assert!(
+                names.iter().any(|actual| actual == "web_fetch"),
+                "plugin child lost retained web_fetch"
+            );
+            assert!(!child.system_prompt().contains("web_search"));
             for name in [
                 "task_create",
                 "task_update",
@@ -1160,6 +1169,18 @@ mod tests {
         ] {
             assert!(!primary.tool_names().iter().any(|actual| actual == name));
         }
+        assert!(
+            !primary
+                .tool_names()
+                .iter()
+                .any(|actual| actual == "web_search")
+        );
+        assert!(
+            primary
+                .tool_names()
+                .iter()
+                .any(|actual| actual == "web_fetch")
+        );
         Ok(())
     }
 

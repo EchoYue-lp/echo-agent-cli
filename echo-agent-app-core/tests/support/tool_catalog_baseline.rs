@@ -55,15 +55,18 @@ fn request_facts(
     let mut registered = agent.tool_names();
     registered.sort();
     for retired in [
+        "goal_check",
+        "goal_complete",
         "task_create",
         "task_update",
         "task_list",
         "task_execute",
         "create_complex_task",
+        "web_search",
     ] {
         assert!(
             !registered.iter().any(|name| name == retired),
-            "actual product catalog retained graph tool {retired}"
+            "actual product catalog retained retired tool {retired}"
         );
     }
     for retained in [
@@ -72,8 +75,8 @@ fn request_facts(
         "agent_tool",
         "check_run_status",
         "cancel_run",
-        "goal_check",
-        "goal_complete",
+        "web_fetch",
+        "web_extract",
     ] {
         assert!(
             registered.iter().any(|name| name == retained),
@@ -86,6 +89,16 @@ fn request_facts(
         "task" => initial_visible_tools_for_task_run(&registered),
         _ => return Err("unknown invocation profile".into()),
     };
+    assert!(
+        !selected.contains("web_search"),
+        "retired built-in web_search remains initially visible"
+    );
+    if profile == "chat" {
+        assert!(
+            selected.contains("web_fetch"),
+            "chat initial surface lost retained web_fetch"
+        );
+    }
     let snapshot = AgentRunSnapshot::from_agent_with_invocation(
         agent,
         &AgentInvocationContext {

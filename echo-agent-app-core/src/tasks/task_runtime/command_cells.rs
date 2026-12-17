@@ -3997,6 +3997,7 @@ mod tests {
                 .authority;
             let scope = ChatToolExecutionScope::capture_root(
                 Arc::new(ChatResources {
+                    notification_source: None,
                     execution_scope: execution_scope.clone(),
                     workspace_io_receipt: None,
                     pool: None,

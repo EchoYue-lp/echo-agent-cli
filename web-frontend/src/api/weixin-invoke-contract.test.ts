@@ -58,15 +58,20 @@ describe('real Weixin endpoints through the native invoke boundary', () => {
   it('keeps every channel command explicitly bound to the snake_case frontend contract', () => {
     expect([...commands.keys()].sort()).toEqual([
       'abandon_channel_recovery_input',
+      'begin_qq_login',
       'begin_wecom_login',
       'begin_weixin_login',
+      'cancel_qq_login',
       'cancel_wecom_login',
       'cancel_weixin_login',
+      'configure_task_notification',
       'configure_wecom_notification',
       'configure_weixin_notification',
       'control_channel',
       'forget_weixin_login',
       'get_channel_configuration',
+      'get_qq_login_status',
+      'get_task_notification_options',
       'get_wecom_background_notification',
       'get_wecom_login_status',
       'get_weixin_login_status',
@@ -74,7 +79,9 @@ describe('real Weixin endpoints through the native invoke boundary', () => {
       'get_weixin_notification_result',
       'list_channel_status',
       'save_channel_configuration',
+      'save_channel_session_settings',
       'verify_weixin_login',
+      'wecom_notification_selection',
     ]);
     for (const producer of commands.values())
       expect(producer.annotation.replace(/\s/g, '')).toBe('rename_all="snake_case"');
@@ -130,7 +137,7 @@ describe('real Weixin endpoints through the native invoke boundary', () => {
 
   it('passes original task, definition, revision and run identity for notifications', async () => {
     const { weixinNotificationApi } = await import('./endpoints');
-    await weixinNotificationApi.configuration('definition-original');
+    await weixinNotificationApi.configuration('task-original', 'definition-original');
     await weixinNotificationApi.configure(
       'task-original',
       'definition-original',
@@ -145,7 +152,10 @@ describe('real Weixin endpoints through the native invoke boundary', () => {
     );
     await weixinNotificationApi.result('run-original');
     expect(native.invoke.mock.calls).toEqual([
-      ['get_weixin_notification_configuration', { definition_id: 'definition-original' }],
+      [
+        'get_weixin_notification_configuration',
+        { task_id: 'task-original', definition_id: 'definition-original' },
+      ],
       [
         'configure_weixin_notification',
         {
@@ -248,4 +258,51 @@ it('uses the native WeCom scan commands without passing credentials through the 
     ['get_wecom_login_status', { challenge_id: 'scan' }],
     ['cancel_wecom_login', { challenge_id: 'scan' }],
   ]);
+});
+
+it('QQ 绑定只传本机挑战标识，关闭空闲换会话仍保留分钟数', async () => {
+  const { qqQrApi, channelApi } = await import('./endpoints');
+  await qqQrApi.begin('v1');
+  await qqQrApi.status('local-scan');
+  await qqQrApi.cancel('local-scan');
+  await channelApi.saveSession('v2', false, 90);
+  expect(native.invoke.mock.calls).toEqual([
+    ['begin_qq_login', { expected_revision: 'v1' }],
+    ['get_qq_login_status', { challenge_id: 'local-scan' }],
+    ['cancel_qq_login', { challenge_id: 'local-scan' }],
+    [
+      'save_channel_session_settings',
+      { expected_revision: 'v2', auto_reset: false, timeout_minutes: 90 },
+    ],
+  ]);
+});
+
+it('定时通知只提交工作区、任务身份和所选会话，不允许从前端注入账号凭据', async () => {
+  const { weixinNotificationApi } = await import('./endpoints');
+  await weixinNotificationApi.options('project');
+  const choice = { channel: 'dingtalk', revision: 'v1', contact: 'key' } as const;
+  await weixinNotificationApi.select('t', 'def', choice);
+  expect(native.invoke.mock.calls).toEqual([
+    ['get_task_notification_options', { workspace_id: 'project' }],
+    ['configure_task_notification', { task_id: 't', definition_id: 'def', choice }],
+  ]);
+});
+
+it('企微会话口令只提交本机挑战和范围，不接收机器人密钥', async () => {
+  const { weixinNotificationApi } = await import('./endpoints');
+  await weixinNotificationApi.wecomSelection('global', 'rev', true, 'begin');
+  await weixinNotificationApi.wecomSelection('global', 'rev', true, 'status', 'slot');
+  await weixinNotificationApi.wecomSelection('global', 'rev', true, 'cancel', 'slot');
+  expect(native.invoke.mock.calls).toEqual(
+    ['begin', 'status', 'cancel'].map((action) => [
+      'wecom_notification_selection',
+      {
+        workspace_id: 'global',
+        expected_revision: 'rev',
+        group: true,
+        action,
+        challenge_id: action === 'begin' ? undefined : 'slot',
+      },
+    ])
+  );
 });

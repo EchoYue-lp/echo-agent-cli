@@ -25,7 +25,7 @@ npm install
 
 ## 配置模型
 
-GUI 用户在“设置 -> 模型 Provider”中：
+GUI 用户在“设置 → 基础 → 模型”中：
 
 1. 新建 Provider，填写 API 根地址和认证方式。
 2. 在 Provider 下添加模型。
