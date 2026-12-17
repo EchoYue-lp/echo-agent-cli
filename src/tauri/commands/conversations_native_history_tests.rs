@@ -2830,6 +2830,23 @@ mod resource_chain_acceptance {
         )
     }
 
+    // 首次分叉和冷启动后的再次分叉都经过真实的 GUI 入口。在辅助函数内
+    // 固定 future，避免同一个测试栈帧同时为两次分叉预留完整的状态空间。
+    fn run_fixture_fork(
+        app: &Arc<core::AppState>,
+        workspace_id: &str,
+        source_id: String,
+        request: ReplyForkRequest,
+    ) -> futures::future::LocalBoxFuture<'static, Result<serde_json::Value, IpcError>> {
+        Box::pin(run_reply_fork_owned(
+            app.clone(),
+            workspace_id.to_string(),
+            source_id,
+            request.preparation.anchor.clone(),
+            request,
+        ))
+    }
+
     async fn complete_chain_with_model_mode(
         destination: ReplyForkDestination,
         mode: NativeFixtureMode,
@@ -2931,14 +2948,8 @@ mod resource_chain_acceptance {
         };
         let fixed_head = request.preparation.worktree.head.clone();
         // 调用GUI同一个owned入口，不调用copy helper，也不手工构造managed import。
-        let response = run_reply_fork_owned(
-            app.app.clone(),
-            source.id.to_string(),
-            source_id.into(),
-            request.preparation.anchor.clone(),
-            request,
-        )
-        .await;
+        let response =
+            run_fixture_fork(&app.app, source.id.as_str(), source_id.into(), request).await;
         if source_rows == SourceRows::Untouched {
             assert_source_still_original(&source, source_id, &seed).await?;
         }
@@ -3077,14 +3088,7 @@ mod resource_chain_acceptance {
             ReplyForkDestination::CurrentWorkspace,
         )
         .await?;
-        let second = run_reply_fork_owned(
-            app.app.clone(),
-            target.id.to_string(),
-            target_id,
-            second.preparation.anchor.clone(),
-            second,
-        )
-        .await?;
+        let second = run_fixture_fork(&app.app, target.id.as_str(), target_id, second).await?;
         let (last, last_rows, last_config) =
             target_facts(&app.app, &second, &original_status).await?;
         assert_actual_import_binding(
