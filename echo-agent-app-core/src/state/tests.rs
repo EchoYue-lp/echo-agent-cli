@@ -5271,6 +5271,12 @@ pub(crate) mod workspace_transition_tests {
         root: &'a std::path::Path,
         snapshot: ImportedTargetHandoffSnapshot,
     ) -> futures::future::LocalBoxFuture<'a, Result<(), String>> {
+        // 在进入恢复调用链之前把冷启动 future 放到堆上，避免轮询验证逻辑时
+        // 仍在测试线程的栈上为整个启动状态预留空间。
+        handoff_fixture_phase("cold.reopen.construct", None);
+        let reopen = extension_control_state(root);
+        handoff_fixture_phase("cold.reopen.future", Some(std::mem::size_of_val(&reopen)));
+        let reopen = Box::pin(reopen);
         Box::pin(async move {
             let ImportedTargetHandoffSnapshot {
                 operation_id,
@@ -5281,9 +5287,6 @@ pub(crate) mod workspace_transition_tests {
             } = snapshot;
             // Production compose owns cold recovery; observe it before the original
             // explicit recover call below proves the same operation is idempotent.
-            handoff_fixture_phase("cold.reopen.construct", None);
-            let reopen = extension_control_state(root);
-            handoff_fixture_phase("cold.reopen.future", Some(std::mem::size_of_val(&reopen)));
             let (state, _, _) = reopen.await?;
             handoff_fixture_phase("cold.reopen.return", None);
             assert!(
