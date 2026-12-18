@@ -1962,6 +1962,10 @@ impl AgentPool {
         tracing::info!(?path, pooled_agents, "AgentPool: working_dir applied");
     }
 
+    pub(crate) async fn default_task_mode(&self) -> crate::conversation_input::BuiltinTaskMode {
+        crate::conversation_input::BuiltinTaskMode::from(&*self.workspace_kind.read().await)
+    }
+
     /// Apply one workspace prompt/skill profile to existing and future agents.
     pub async fn apply_workspace_routing(&self, kind: WorkspaceKind) {
         let _creation = self.creation.lock().await;
@@ -2053,10 +2057,20 @@ impl AgentPool {
     /// The caller retains this same execution lease through invocation settlement.
     /// Plugin publication cannot replace its prepared data or role catalog while
     /// the lease is live; this is not a queue-time readiness observation.
+    #[cfg(test)]
     pub(crate) async fn bind_domain(
         &self,
         lease: &AgentPoolExecutionLease,
         plugin_id: &str,
+    ) -> Result<crate::domain_plugin::DomainBinding, String> {
+        self.bind_task_rules(lease, Some(plugin_id), None).await
+    }
+
+    pub(crate) async fn bind_task_rules(
+        &self,
+        lease: &AgentPoolExecutionLease,
+        plugin_id: Option<&str>,
+        mode: Option<&crate::conversation_input::TaskMode>,
     ) -> Result<crate::domain_plugin::DomainBinding, String> {
         self.require_domain_lease(lease)?;
         let (components, style) = lease
@@ -2068,7 +2082,13 @@ impl AgentPool {
             .as_ref()
             .ok_or_else(|| "domain admission lost its original Agent catalogs".to_string())?;
         let definitions = registry.list_available().await;
-        let binding = components.bind(plugin_id, style.as_deref(), &definitions)?;
+        let binding = match (plugin_id, mode) {
+            (Some(id), None) => components.bind(id, style.as_deref(), &definitions)?,
+            (None, Some(mode)) => {
+                components.bind_task_mode(mode, style.as_deref(), &definitions)?
+            }
+            _ => return Err("任务只能选择一种模式".into()),
+        };
         let policy = self
             .tool_control
             .snapshot()

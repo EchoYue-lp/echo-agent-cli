@@ -88,15 +88,15 @@ function App() {
       useToastStore.getState().addToast('info', '工作空间正在切换，请稍候');
       return;
     }
-    const epoch = useUiStore.getState().beginNavigation();
+    const ui = useUiStore.getState();
+    ui.beginNavigation();
+    if (window.innerWidth < 768 && ui.leftSidebarOpen) ui.toggleLeftSidebar();
+    useContextPaneStore.getState().reset();
+    useWorkspaceViewStore.getState().openChat();
+    // 切到新草稿的操作同步完成，旧会话的元数据刷新可以稍后结束。
     void useConversationStore
       .getState()
       .startNew()
-      .then(() => {
-        if (useUiStore.getState().navigationEpoch === epoch) {
-          useWorkspaceViewStore.getState().openChat();
-        }
-      })
       .catch(() => useToastStore.getState().addToast('error', '新建任务失败，请重试'));
   }, []);
 
@@ -157,8 +157,8 @@ function App() {
       },
       {
         id: 'settings-memory',
-        label: 'Settings: Memory',
-        description: 'View agent memory entries',
+        label: 'Settings: Memory & Self-Evolution',
+        description: 'View memory entries, review inbox, and self-evolution',
         action: () => {
           setActiveSettingsTab('memory');
         },
@@ -166,10 +166,10 @@ function App() {
       },
       {
         id: 'settings-observability',
-        label: 'Settings: Observability',
-        description: 'Inspect token, cache, model, and session trends',
+        label: 'Settings: Run Diagnostics',
+        description: 'Inspect token, cache, model, session trends, and audit logs',
         action: () => {
-          setActiveSettingsTab('observability');
+          setActiveSettingsTab('diagnostics');
         },
         category: 'Settings',
       },
@@ -178,6 +178,7 @@ function App() {
         label: 'Settings: Self-Evolution',
         description: 'Memory review, rule proposals, and skill curation',
         action: () => {
+          // 保留旧命令入口；兼容映射会打开“记忆与自进化”的自进化子页。
           setActiveSettingsTab('evolution');
         },
         category: 'Settings',

@@ -1,6 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { QrCode } from 'lucide-react';
-import { wecomQrApi, type ManagedChannelStatus, type WecomQrStatus } from '../../api/endpoints';
+import {
+  qqQrApi,
+  wecomQrApi,
+  type ManagedChannelStatus,
+  type WecomQrStatus,
+} from '../../api/endpoints';
 
 const labels: Record<WecomQrStatus['phase'], string> = {
   idle: '用企业微信扫一扫，在手机上确认后自动保存凭据并连接。',
@@ -12,7 +17,7 @@ const labels: Record<WecomQrStatus['phase'], string> = {
   cancelled: '已取消扫码。',
   expired: '二维码已过期，请重新获取。',
   failed: '未完成扫码，请重新获取二维码。',
-  stale: '配置已变更，请重新载入企业微信配置。',
+  stale: '配置已变更，请重新载入机器人配置。',
 };
 
 function active(phase: WecomQrStatus['phase']) {
@@ -20,6 +25,8 @@ function active(phase: WecomQrStatus['phase']) {
 }
 
 type Props = {
+  qq?: boolean;
+  onManual?: () => void;
   revision: string;
   busy: boolean;
   edited: boolean;
@@ -28,7 +35,18 @@ type Props = {
   onAuthorized: () => Promise<void>;
 };
 
-export function WecomQrCard({ revision, busy, edited, status, onScanning, onAuthorized }: Props) {
+export function WecomQrCard({
+  qq = false,
+  onManual,
+  revision,
+  busy,
+  edited,
+  status,
+  onScanning,
+  onAuthorized,
+}: Props) {
+  const api = qq ? qqQrApi : wecomQrApi;
+  const label = qq ? 'QQ' : '企业微信';
   const [scan, setScan] = useState<WecomQrStatus | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -54,7 +72,7 @@ export function WecomQrCard({ revision, busy, edited, status, onScanning, onAuth
     let timer: ReturnType<typeof setTimeout> | undefined;
     const read = async (id?: string) => {
       try {
-        const next = await wecomQrApi.status(id);
+        const next = await api.status(id);
         if (!alive || request !== version.current || action.current) return;
         if (id && next.challenge_id !== id) {
           setScan(null);
@@ -69,7 +87,7 @@ export function WecomQrCard({ revision, busy, edited, status, onScanning, onAuth
         if (active(next.phase)) timer = setTimeout(() => void read(next.challenge_id), 1200);
       } catch {
         if (!alive || request !== version.current) return;
-        setError('暂时无法读取企业微信扫码状态，正在重试。');
+        setError('暂时无法读取机器人扫码状态，正在重试。');
         // 另一窗口可能已经换码，下一次按运行时当前状态恢复。
         timer = setTimeout(() => void read(), 2000);
       }
@@ -79,7 +97,7 @@ export function WecomQrCard({ revision, busy, edited, status, onScanning, onAuth
       alive = false;
       if (timer) clearTimeout(timer);
     };
-  }, [challenge, needsRead, pending, revision]);
+  }, [api, challenge, needsRead, pending, revision]);
 
   useEffect(() => {
     if (phase !== 'authorized' || !scan?.challenge_id || published.current === scan.challenge_id)
@@ -87,16 +105,16 @@ export function WecomQrCard({ revision, busy, edited, status, onScanning, onAuth
     published.current = scan.challenge_id;
     if (scan.configuration_revision === revision) return;
     if (edited) {
-      setError('凭据已保存，当前有未保存的修改，请重新载入企业微信配置。');
+      setError('凭据已保存，当前有未保存的修改，请重新载入机器人配置。');
       return;
     }
     const original = version.current;
     void refresh.current().catch(() => {
-      if (original === version.current) setError('凭据已保存，请重新载入企业微信配置。');
+      if (original === version.current) setError('凭据已保存，请重新载入机器人配置。');
     });
   }, [phase, scan?.challenge_id, scan?.configuration_revision, revision, edited]);
 
-  async function perform(cancel: boolean) {
+  async function perform(cancel: boolean, manual = false) {
     if (action.current || (cancel && !scan?.challenge_id)) return;
     action.current = true;
     const previous = scan?.challenge_id;
@@ -105,15 +123,20 @@ export function WecomQrCard({ revision, busy, edited, status, onScanning, onAuth
     setPending(true);
     setScan(null);
     try {
-      const next =
-        cancel && previous ? await wecomQrApi.cancel(previous) : await wecomQrApi.begin(revision);
-      if (!cancel || next.challenge_id === previous) setScan(next);
+      const next = cancel && previous ? await api.cancel(previous) : await api.begin(revision);
+      if (cancel && next.challenge_id !== previous) {
+        setError('二维码已更新，请检查当前授权状态。');
+        setScan(null);
+      } else if (manual && (next.phase === 'cancelled' || next.phase === 'expired')) {
+        onScanning(false);
+        onManual?.();
+      } else setScan(next);
     } catch {
       setScan(running ? null : { phase: 'failed', configuration_revision: revision });
       setError(
         cancel
           ? '未确认取消结果，请检查授权状态。'
-          : '无法开始扫码，请先断开连接并重新载入企业微信配置。'
+          : '无法开始扫码，请先断开连接并重新载入机器人配置。'
       );
     } finally {
       action.current = false;
@@ -121,6 +144,13 @@ export function WecomQrCard({ revision, busy, edited, status, onScanning, onAuth
     }
   }
 
+  const automatic = useRef(qq);
+  useEffect(() => {
+    if (!scan || !automatic.current) return;
+    automatic.current = false;
+    if (!active(scan.phase) && !attached && !edited && !busy && scan.phase !== 'authorized')
+      void perform(false);
+  });
   const showQr =
     !error && (phase === 'waiting_scan' || phase === 'waiting_confirmation') && scan?.qr_svg;
   if (attached && !running && !pending) {
@@ -142,7 +172,7 @@ export function WecomQrCard({ revision, busy, edited, status, onScanning, onAuth
           <QrCode size={16} aria-hidden="true" />
           {running || phase === 'expired' || phase === 'failed'
             ? '重新获取二维码'
-            : '扫码连接企业微信'}
+            : '扫码连接' + label}
         </button>
         {running && phase !== 'saving' && (
           <button
@@ -151,7 +181,7 @@ export function WecomQrCard({ revision, busy, edited, status, onScanning, onAuth
             disabled={pending}
             onClick={() => void perform(true)}
           >
-            取消企业微信扫码
+            取消{label}扫码
           </button>
         )}
       </div>
@@ -159,15 +189,15 @@ export function WecomQrCard({ revision, busy, edited, status, onScanning, onAuth
         {pending
           ? '正在处理扫码请求…'
           : running
-            ? labels[phase]
+            ? labels[phase].replaceAll('企业微信', label)
             : edited
               ? '请先保存或重新载入手动配置，再扫码。'
-              : labels[phase]}
+              : labels[phase].replaceAll('企业微信', label)}
       </p>
       {showQr && (
         <img
           src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(showQr)}`}
-          alt="企业微信连接二维码"
+          alt={label + '连接二维码'}
           draggable={false}
           referrerPolicy="no-referrer"
           className="mx-auto aspect-square w-56 max-w-full rounded bg-white"
@@ -175,8 +205,22 @@ export function WecomQrCard({ revision, busy, edited, status, onScanning, onAuth
       )}
       {running && (
         <p className="text-[var(--text-secondary)]">
-          请勿分享二维码。换绑会清空原成员和群 ID，保留对话范围。
+          请勿分享二维码。
+          {qq ? '扫码成功后使用 QQ 长连接。' : '换绑会清空原成员和群 ID，保留对话范围。'}
         </p>
+      )}
+      {onManual && (
+        <button
+          type="button"
+          className="im-link"
+          disabled={pending || busy || phase === 'saving' || (running && !challenge)}
+          onClick={() => {
+            if (running) void perform(true, true);
+            else onManual();
+          }}
+        >
+          更多连接方式
+        </button>
       )}
       {(error || scan?.error) && (
         <p role="alert" className="text-[var(--color-error-text)]">

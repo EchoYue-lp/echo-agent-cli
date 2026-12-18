@@ -266,9 +266,102 @@ impl ChannelInputBinding {
     }
 }
 
+/// 内置配置使用稳定标识，提示词与可选技能由应用的工作空间路由提供。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BuiltinTaskMode {
+    General,
+    Code,
+    DataAnalysis,
+    Research,
+    Medical,
+}
+
+impl BuiltinTaskMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::General => "标准模式",
+            Self::Code => "代码模式",
+            Self::DataAnalysis => "数据分析模式",
+            Self::Research => "学术研究模式",
+            Self::Medical => "医学研究模式",
+        }
+    }
+}
+
+/// 桌面任务的不可变模式快照。只接受扩展标识，绝不接受凭据、路径或 Hook 命令。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct TaskMode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub builtin: Option<BuiltinTaskMode>,
+    pub name: String,
+    pub prompt: String,
+    pub skills: Vec<String>,
+    pub mcp: Vec<String>,
+    pub plugins: Vec<String>,
+    pub hooks: Vec<String>,
+    pub tools: Vec<String>,
+}
+
+impl TaskMode {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if let Some(builtin) = self.builtin
+            && (self.name != builtin.label()
+                || !self.prompt.is_empty()
+                || [
+                    &self.skills,
+                    &self.mcp,
+                    &self.plugins,
+                    &self.hooks,
+                    &self.tools,
+                ]
+                .iter()
+                .any(|list| !list.is_empty()))
+        {
+            return Err("内置模式不接受自定义字段".into());
+        }
+        if self.name.trim().is_empty()
+            || self.name.chars().count() > 48
+            || self.name.chars().any(char::is_control)
+            || self.prompt.chars().count() > 4000
+            || self.prompt.contains('\0')
+        {
+            return Err("请检查模式名称和提示词长度".into());
+        }
+        for items in [
+            &self.skills,
+            &self.mcp,
+            &self.plugins,
+            &self.hooks,
+            &self.tools,
+        ] {
+            let mut unique = std::collections::HashSet::new();
+            if items.len() > 128
+                || items.iter().any(|v| {
+                    v.trim().is_empty()
+                        || v.trim() != v
+                        || v.len() > 256
+                        || v.chars().any(char::is_control)
+                        || !unique.insert(v)
+                })
+            {
+                return Err("模式包含无效、重复或过多的能力名称".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[ts(export, rename = "ConversationInputPayload")]
 pub struct ConversationInputPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub task_mode: Option<TaskMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub channel_binding: Option<ChannelInputBinding>,
@@ -343,6 +436,24 @@ impl ConversationInputPayload {
         attachments: Vec<crate::types::AttachmentData>,
         domain_plugin: Option<String>,
     ) -> Result<Self, ConversationInputError> {
+        Self::new_with_mode(text, attachments, domain_plugin, None)
+    }
+
+    pub(crate) fn new_with_mode(
+        text: String,
+        attachments: Vec<crate::types::AttachmentData>,
+        domain_plugin: Option<String>,
+        task_mode: Option<TaskMode>,
+    ) -> Result<Self, ConversationInputError> {
+        if let Some(mode) = &task_mode {
+            mode.validate()
+                .map_err(ConversationInputError::Validation)?;
+            if domain_plugin.is_some() {
+                return Err(ConversationInputError::Validation(
+                    "自定义模式与领域插件不能同时绑定".into(),
+                ));
+            }
+        }
         if domain_plugin
             .as_ref()
             .is_some_and(|id| id.trim().is_empty())
@@ -360,12 +471,18 @@ impl ConversationInputPayload {
             .map_err(|error| ConversationInputError::Validation(error.to_string()))?;
         // Preserve the original General identity. A selected domain is part
         // of the same durable queue payload, never reconstructed from the UI.
-        let canonical = match domain_plugin.as_deref() {
-            None => echo_agent::utils::canonical_json::canonical_json_bytes(&(
+        let canonical = match (task_mode.as_ref(), domain_plugin.as_deref()) {
+            (Some(mode), _) => echo_agent::utils::canonical_json::canonical_json_bytes(&(
+                "gui-task-mode-v1",
+                text.as_str(),
+                attachments.as_slice(),
+                mode,
+            )),
+            (None, None) => echo_agent::utils::canonical_json::canonical_json_bytes(&(
                 text.as_str(),
                 attachments.as_slice(),
             )),
-            Some(plugin) => echo_agent::utils::canonical_json::canonical_json_bytes(&(
+            (None, Some(plugin)) => echo_agent::utils::canonical_json::canonical_json_bytes(&(
                 text.as_str(),
                 attachments.as_slice(),
                 plugin,
@@ -375,6 +492,7 @@ impl ConversationInputPayload {
         let payload_sha256 = format!("{:x}", Sha256::digest(canonical));
         Ok(Self {
             channel_binding: None,
+            task_mode,
             domain_plugin,
             text,
             attachments,
@@ -656,13 +774,27 @@ impl ConversationInputService {
         attachments: Vec<crate::types::AttachmentData>,
         domain_plugin: Option<String>,
     ) -> Result<ConversationInputReceipt, ConversationInputError> {
+        self.submit_with_mode(address, input_id, text, attachments, domain_plugin, None)
+            .await
+    }
+
+    pub async fn submit_with_mode(
+        &self,
+        address: ConversationInputAddress,
+        input_id: String,
+        text: String,
+        attachments: Vec<crate::types::AttachmentData>,
+        domain_plugin: Option<String>,
+        task_mode: Option<TaskMode>,
+    ) -> Result<ConversationInputReceipt, ConversationInputError> {
         self.validate_address(&address)?;
         if input_id.trim().is_empty() {
             return Err(ConversationInputError::Validation(
                 "conversation input id must not be empty".to_string(),
             ));
         }
-        let payload = ConversationInputPayload::new_with_domain(text, attachments, domain_plugin)?;
+        let payload =
+            ConversationInputPayload::new_with_mode(text, attachments, domain_plugin, task_mode)?;
         self.log
             .submit_conversation_input(address, input_id, payload)
             .await
@@ -708,7 +840,16 @@ impl ConversationInputService {
         domain_plugin: Option<String>,
     ) -> Result<ConversationInputReceipt, ConversationInputError> {
         self.validate_address(&identity.address)?;
-        let payload = ConversationInputPayload::new_with_domain(text, attachments, domain_plugin)?;
+        // 编辑排队正文时保留原模式。日志仍使用原身份与队列版本执行 CAS。
+        let task_mode = self
+            .list(&identity.address)
+            .await?
+            .items
+            .into_iter()
+            .find(|entry| entry.receipt.identity == identity)
+            .and_then(|entry| entry.payload.task_mode);
+        let payload =
+            ConversationInputPayload::new_with_mode(text, attachments, domain_plugin, task_mode)?;
         let revision = identity.revision.checked_add(1).ok_or_else(|| {
             ConversationInputError::Validation("conversation input revision overflow".into())
         })?;
@@ -3364,6 +3505,99 @@ mod channel_binding_tests {
             context: FrozenChannelContext::Absent,
             execution: ChannelExecutionIntent::Chat,
         }
+    }
+
+    #[tokio::test]
+    async fn task_mode_survives_queued_edit_and_original_snapshot_validation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::tasks::task_runtime::RunInputSnapshot;
+        let temp = tempfile::tempdir()?;
+        let address = ConversationInputAddress {
+            workspace_id: "global".into(),
+            conversation_id: "test-mode".into(),
+        };
+        let service = ConversationInputService::new(Arc::new(ChatEventLog::open(
+            temp.path(),
+            ChatEventRetention::default(),
+        )?));
+        let mode = TaskMode {
+            builtin: None,
+            name: "研究".into(),
+            prompt: "保留出处".into(),
+            skills: vec!["research".into()],
+            mcp: vec!["papers".into()],
+            plugins: vec![],
+            hooks: vec!["user_config".into()],
+            tools: vec!["read_file".into()],
+        };
+        let saved = service
+            .submit_with_mode(
+                address.clone(),
+                "input".into(),
+                "旧文本".into(),
+                vec![],
+                None,
+                Some(mode.clone()),
+            )
+            .await?;
+        let edited = service
+            .replace(
+                saved.identity.clone(),
+                saved.queue_revision,
+                "新文本".into(),
+                vec![],
+                None,
+            )
+            .await?;
+        assert_ne!(
+            saved.identity.payload_sha256,
+            edited.identity.payload_sha256
+        );
+        let original = service
+            .dispatch_selected(
+                edited.identity.clone(),
+                edited.queue_revision,
+                "mode-turn".into(),
+            )
+            .await?;
+        assert_eq!(original.payload.task_mode.as_ref(), Some(&mode));
+        let mut input = RunInputSnapshot {
+            source: ConversationInputSource::Gui,
+            identity: edited.identity,
+            payload: original.payload,
+        };
+        input.validate()?;
+        input.source = ConversationInputSource::Channel;
+        assert!(input.validate().is_err());
+        input.source = ConversationInputSource::Gui;
+        input
+            .payload
+            .task_mode
+            .as_mut()
+            .ok_or("missing task mode")?
+            .tools
+            .clear();
+        assert!(input.validate().is_err());
+        assert!(
+            ConversationInputPayload::new_with_mode(
+                "test".into(),
+                vec![],
+                Some("domain".into()),
+                Some(mode.clone())
+            )
+            .is_err()
+        );
+        let binding = crate::domain_plugin::PreparedDomainComponents::default().bind_task_mode(
+            &mode,
+            None,
+            &[],
+        )?;
+        assert!(binding.effective_allowed_tools(&["shell".into()]).is_err());
+        assert_eq!(
+            binding.effective_allowed_tools(&[])?,
+            Some(std::collections::HashSet::from(["read_file".to_string()]))
+        );
+        Ok(())
     }
 
     #[tokio::test]

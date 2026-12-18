@@ -54,6 +54,8 @@ pub(super) struct DeferredWeixinReply {
 
 /// Sender half retained until the exact durable input is claimed.
 pub(super) struct ChannelInputReplyRoute {
+    // 只在当前输入的原路由中保留会话标识。恢复时绝不从当前窗口或最近联系人推导目标。
+    pub(super) notification_source: Option<Box<crate::chat_resources::ChannelNotificationSource>>,
     pub(super) delivery_scope: Arc<Mutex<Option<super::delivery::DeliveryScope>>>,
     pub(super) deferred_weixin: Option<DeferredWeixinReply>,
     pub(super) render_tx: tokio::sync::mpsc::Sender<ChannelRenderEvent>,
@@ -90,6 +92,7 @@ pub(super) fn channel_input_reply_route(
     let (terminal_tx, terminal_rx) = tokio::sync::oneshot::channel();
     (
         ChannelInputReplyRoute {
+            notification_source: None,
             delivery_scope: delivery_scope.clone(),
             deferred_weixin: None,
             render_tx,

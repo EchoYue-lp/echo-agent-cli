@@ -10,7 +10,11 @@ const { useUiStore } = await import('./uiStore');
 
 describe('settings navigation', () => {
   beforeEach(() => {
-    useUiStore.setState({ settingsOpen: false, activeSettingsTab: 'providers' });
+    useUiStore.setState({
+      settingsOpen: false,
+      activeSettingsTab: 'providers',
+      activeSettingsSection: null,
+    });
   });
 
   it('打开设置直接进入模型页', () => {
@@ -25,6 +29,32 @@ describe('settings navigation', () => {
 
     expect(useUiStore.getState().settingsOpen).toBe(true);
     expect(useUiStore.getState().activeSettingsTab).toBe('providers');
+    expect(useUiStore.getState().activeSettingsSection).toBeNull();
+  });
+
+  it.each([
+    ['sessions', 'backup', null],
+    ['archives', 'backup', null],
+    ['compress', 'diagnostics', 'observability'],
+    ['audit', 'diagnostics', 'audit'],
+    ['observability', 'diagnostics', 'observability'],
+    ['evolution', 'memory', 'evolution'],
+  ] as const)(
+    'maps legacy settings id %s to %s without losing its section hint',
+    (legacy, mapped, section) => {
+      useUiStore.getState().setActiveSettingsTab(legacy);
+
+      expect(useUiStore.getState().settingsOpen).toBe(true);
+      expect(useUiStore.getState().activeSettingsTab).toBe(mapped);
+      expect(useUiStore.getState().activeSettingsSection).toBe(section);
+    }
+  );
+
+  it('falls back to the model page for unknown settings ids', () => {
+    useUiStore.getState().setActiveSettingsTab('lsp' as never);
+
+    expect(useUiStore.getState().activeSettingsTab).toBe('providers');
+    expect(useUiStore.getState().activeSettingsSection).toBeNull();
   });
 });
 

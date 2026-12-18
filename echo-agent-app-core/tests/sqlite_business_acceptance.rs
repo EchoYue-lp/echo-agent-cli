@@ -1335,6 +1335,7 @@ async fn exercise_public_driver(state: &AppState, root: &Path) -> Result<Value> 
         review_integration: captured.review_integration(),
         memory_generation: None,
         human_loop_provider: Some(human.clone()),
+        notification_source: None,
     });
     let observer_inputs = inputs.clone();
     let observer_attempt = attempt.clone();
@@ -1864,6 +1865,7 @@ async fn exercise_public_artifact_driver(state: &AppState, root: &Path) -> Resul
         review_integration: captured.review_integration(),
         memory_generation: None,
         human_loop_provider: Some(human.clone()),
+        notification_source: None,
     });
     let observer_inputs = inputs.clone();
     let observer_attempt = attempt.clone();

@@ -115,6 +115,7 @@ pub(super) fn channel_transport_chunk_bytes(channel_id: &str) -> usize {
     match channel_id.to_ascii_lowercase().as_str() {
         "qq" | "qqbot" => 1_800,
         "feishu" | "lark" => 4_000,
+        "dingtalk" => 4_000,
         "wecom" => 16_384,
         _ => 2_000,
     }

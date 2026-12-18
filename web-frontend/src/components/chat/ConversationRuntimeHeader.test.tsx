@@ -95,13 +95,23 @@ describe('顶部专业模式', () => {
     expect(screen.queryByRole('button', { name: '代码模式' })).toBeNull();
   });
 
-  it('点击展开说明，Escape 关闭并收回焦点', () => {
+  it('点击展开所有内置模式，Escape 关闭并收回焦点', () => {
     renderHeader({ kind: 'code' });
     const trigger = screen.getByRole('button', { name: '代码模式' });
     fireEvent.click(trigger);
-    expect(screen.getByRole('dialog', { name: '专业模式说明' })).toBeTruthy();
+    const picker = within(screen.getByRole('dialog', { name: '选择任务模式' }));
+    for (const name of [
+      '标准模式',
+      '代码模式',
+      '数据分析模式',
+      '学术研究模式',
+      '医学研究模式',
+      '新建模式',
+    ]) {
+      expect(picker.getByRole('button', { name })).toBeTruthy();
+    }
     fireEvent.keyDown(document, { key: 'Escape' });
-    expect(screen.queryByRole('dialog', { name: '专业模式说明' })).toBeNull();
+    expect(screen.queryByRole('dialog', { name: '选择任务模式' })).toBeNull();
     expect(document.activeElement).toBe(trigger);
   });
 });

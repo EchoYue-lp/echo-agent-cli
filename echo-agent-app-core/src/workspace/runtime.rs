@@ -2194,6 +2194,7 @@ mod tests {
         let task_runtime = host_a.task_runtime().await?;
         let _source_lifetime = task_runtime.test_resource_scope();
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: host_a.execution_scope(),
             workspace_io_receipt: None,
             pool: Some(execution.pool()),

@@ -65,6 +65,12 @@ channels:
     app_secret: ""             # 飞书 App Secret
     mode: "long_poll"          # 连接模式: long_poll | webhook
 
+  # 钉钉企业内部应用机器人（Stream 模式）
+  dingtalk:
+    enabled: false             # 是否启用
+    client_id: ""              # 钉钉应用 Client ID
+    client_secret: ""          # 钉钉应用 Client Secret
+
   # 会话配置
   session:
     timeout_minutes: 60                    # 会话超时（分钟）

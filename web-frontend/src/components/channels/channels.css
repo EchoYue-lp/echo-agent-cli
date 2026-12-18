@@ -1,0 +1,331 @@
+.im-panel,
+.im-sheet {
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.im-panel {
+  container-type: inline-size;
+}
+.im-panel h3,
+.im-sheet h3 {
+  font-size: 15px;
+  font-weight: 600;
+}
+.im-panel p,
+.im-sheet p {
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.65;
+}
+.im-panel [role='alert'],
+.im-sheet [role='alert'] {
+  color: var(--color-error-text);
+}
+.im-line,
+.im-name {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.im-line {
+  justify-content: space-between;
+}
+.im-intro {
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+.im-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.im-entry {
+  background: var(--settings-panel-bg);
+  border-radius: 16px;
+  border: 1px solid var(--border-secondary);
+  padding: 18px;
+  box-shadow: 0 2px 5px #152b4705;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.im-entry:hover {
+  border-color: var(--border-primary);
+}
+
+.im-ready {
+  color: var(--color-success-text);
+  font-weight: 500;
+}
+.im-ready::before {
+  content: '';
+  display: inline-block;
+  border-radius: 100%;
+  height: 7px;
+  width: 7px;
+  margin: 0 6px 2px 1px;
+  background: currentColor;
+}
+.im-notice {
+  color: var(--text-secondary);
+}
+.im-primary,
+.im-secondary,
+.im-link,
+.im-modes button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.4;
+  font-weight: 500;
+  min-height: 33px;
+  padding: 6px 14px;
+  border-radius: 8px;
+  flex-shrink: 0;
+  transition:
+    background 0.16s,
+    opacity 0.16s;
+  cursor: pointer;
+}
+.im-primary {
+  background: var(--text-primary);
+  color: var(--bg-primary);
+}
+.im-primary:hover {
+  opacity: 0.86;
+}
+.im-secondary {
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+}
+.im-link {
+  color: var(--text-link);
+  padding: 4px 3px;
+  min-height: 28px;
+}
+.im-secondary:hover,
+.im-link:hover {
+  background: var(--bg-hover);
+}
+.im-sheet button:disabled,
+.im-panel button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.im-session {
+  margin-top: 16px;
+  gap: 14px;
+}
+.im-session h3 {
+  margin-bottom: 4px;
+}
+.im-switch {
+  appearance: none;
+  cursor: pointer;
+  width: 39px;
+  height: 23px;
+  flex-shrink: 0;
+  border-radius: 22px;
+  background: var(--text-tertiary);
+  padding: 3px;
+}
+.im-switch::after {
+  content: '';
+  display: block;
+  width: 17px;
+  height: 17px;
+  background: white;
+  border-radius: 50%;
+  box-shadow: 0 1px 3px #141b2633;
+  transition: transform 0.14s;
+}
+.im-switch:checked {
+  background: #00ad87;
+}
+.im-switch:checked::after {
+  transform: translateX(16px);
+}
+.im-stepper,
+.im-disable {
+  border-top: 1px solid var(--border-secondary);
+  padding-top: 14px;
+  flex-wrap: wrap;
+}
+.im-stepper input,
+.im-stepper select,
+.im-field input,
+.im-field select {
+  min-width: 0;
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-primary);
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--text-primary);
+}
+.im-stepper input {
+  width: 80px;
+  text-align: center;
+  appearance: textfield;
+  padding: 6px;
+}
+.im-stepper input::-webkit-inner-spin-button {
+  appearance: none;
+}
+.im-stepper select {
+  padding: 6px;
+}
+.im-stepper button {
+  padding: 5px;
+  width: 32px;
+}
+.im-sheet {
+  display: flex;
+  flex-direction: column;
+  max-height: 90vh;
+  width: min(450px, 94vw);
+  background: var(--bg-primary);
+  border-radius: 18px;
+  box-shadow: var(--shadow-xl);
+  overflow: hidden;
+  border: 1px solid var(--border-primary);
+}
+
+.im-sheet > header {
+  padding: 17px 22px;
+  border-bottom: 1px solid var(--border-secondary);
+}
+.im-sheet h2 {
+  font-size: 17px;
+  font-weight: 600;
+}
+.im-sheet > header .im-link {
+  color: var(--text-secondary);
+  width: 32px;
+}
+.im-sheet > header svg:not(.lucide) {
+  height: 28px;
+  width: 28px;
+}
+.im-detail {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 20px 22px;
+}
+.im-detail > section {
+  border: 0;
+  padding: 0;
+  box-shadow: none;
+}
+.im-detail > section > div:first-child > h3 {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+.im-disable {
+  margin-top: 16px;
+  flex-wrap: nowrap;
+}
+.im-disable p {
+  font-size: 12px;
+}
+.im-modes {
+  display: flex;
+  padding: 4px;
+  gap: 3px;
+  background: var(--action-soft);
+  border-radius: 10px;
+}
+.im-modes button {
+  color: var(--text-secondary);
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 6px;
+}
+.im-modes [aria-pressed='true'] {
+  color: var(--text-primary);
+  background: var(--bg-primary);
+  box-shadow: 0 1px 4px #17203317;
+  font-weight: 600;
+}
+.im-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-weight: 500;
+  font-size: 13px;
+}
+.im-advanced {
+  display: grid;
+  gap: 10px;
+  font-size: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--bg-secondary);
+}
+.im-advanced .im-link {
+  font-size: 12px;
+}
+@container (max-width:575px) {
+  .im-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .im-entry {
+    padding: 14px;
+    gap: 8px;
+  }
+  .im-entry .im-line {
+    flex-wrap: wrap;
+  }
+  .im-session .im-line:first-child {
+    flex-wrap: nowrap;
+  }
+  .im-stepper input {
+    width: 64px;
+  }
+}
+.im-form-actions {
+  position: sticky;
+  bottom: -20px;
+  z-index: 1;
+  padding: 12px 0;
+  border-top: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+}
+.im-sheet .im-bind input {
+  font-size: 13px;
+}
+@media (max-height: 800px) {
+  .im-sheet > header {
+    padding: 12px 20px;
+  }
+  .im-detail {
+    padding-top: 14px;
+  }
+  .im-sheet .im-field {
+    gap: 4px;
+  }
+  .im-sheet .im-field input {
+    padding-block: 6px;
+  }
+  .im-sheet fieldset.space-y-3\.5 > :not(:last-child) {
+    margin-bottom: 10px;
+  }
+}
+@media (max-width: 405px) {
+  .im-sheet .im-bind {
+    grid-template-columns: 1fr;
+  }
+}
+
+.im-grid > .im-entry:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}

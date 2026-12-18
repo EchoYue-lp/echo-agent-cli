@@ -2949,7 +2949,6 @@ pub fn tool_display_detail(name: &str, args: &serde_json::Value) -> Option<Strin
         "shell" => "command",
         "read_file" | "read_artifact" | "write_file" | "edit_file" | "list_dir" => "path",
         "glob" | "grep" | "code_search" => "pattern",
-        "web_search" => "query",
         "web_fetch" => "url",
         "task_create" => {
             let title = object
@@ -2962,6 +2961,9 @@ pub fn tool_display_detail(name: &str, args: &serde_json::Value) -> Option<Strin
         }
         "agent_tool" => "task",
         "human_in_loop" => "reasoning",
+        // 内置 web_search 已从 Echo 装配移除；MCP/扩展搜索工具以真实暴露名
+        // （MCP 为 `mcp__<server>__<tool>`）进入执行记录，不能按字面名沿用
+        // 内置 `query` 参数映射，未知工具保持原始参数预览回退。
         _ => return None,
     };
     bounded_detail(object.get(field)?.as_str()?)
@@ -3785,8 +3787,18 @@ mod tests {
             Some("fn main")
         );
         assert_eq!(
-            detail("web_search", serde_json::json!({"query": "rust 2024"})).as_deref(),
-            Some("rust 2024")
+            detail(
+                "web_fetch",
+                serde_json::json!({"url": "https://example.com"})
+            )
+            .as_deref(),
+            Some("https://example.com")
+        );
+        // Echo 只移除了内置 web_search；MCP/扩展搜索仍以真实暴露名记录，
+        // 不再为历史内置名保留专有参数提取。
+        assert_eq!(
+            detail("web_search", serde_json::json!({"query": "rust 2024"})),
+            None
         );
         assert_eq!(
             detail(

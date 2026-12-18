@@ -2114,6 +2114,52 @@ describe('useTauriChat foreground turn recovery', () => {
     expect(mocks.apiInvoke).not.toHaveBeenCalledWith('steer_chat_message', expect.anything());
   });
 
+  it.each([true, false])('模式快照随原文发送，排队时不覆盖当前轮次 (active=%s)', async (active) => {
+    const conversationId = activeSnapshot.conversation_id;
+    useConversationStore.setState({ activeId: conversationId });
+    const previous = mocks.apiInvoke.getMockImplementation();
+    mocks.apiInvoke.mockImplementation(async (command, args) => {
+      if (command === 'get_active_chat_turn') return active ? activeSnapshot : null;
+      if (command === 'send_chat_message')
+        return { kind: 'started', root_turn_id: 'start', active_turn_id: 'start' };
+      return previous?.(command, args);
+    });
+    const hook = renderHook(() => useTauriChat());
+    await waitFor(() =>
+      expect(mocks.apiInvoke).toHaveBeenCalledWith('list_queued_chat_inputs', expect.anything())
+    );
+    const text = '分析趋势';
+    const taskMode = {
+      builtin: 'data_analysis' as const,
+      name: '数据分析模式',
+      prompt: '',
+      skills: [],
+      mcp: [],
+      plugins: [],
+      hooks: [],
+      tools: [],
+    };
+    await act(async () => {
+      expect(
+        await hook.result.current.sendMessage(text, undefined, undefined, {
+          ...draftSubmission(text),
+          payload: { text, taskMode },
+        })
+      ).toBe(true);
+    });
+    if (active) {
+      expect(mocks.apiInvoke).toHaveBeenCalledWith(
+        'queue_chat_input',
+        expect.objectContaining({ text, taskMode, conversationId })
+      );
+      expect(mocks.apiInvoke).not.toHaveBeenCalledWith('steer_chat_message', expect.anything());
+    } else {
+      expect(mocks.apiInvoke).toHaveBeenCalledWith('send_chat_message', {
+        request: expect.objectContaining({ message: text, taskMode, conversationId }),
+      });
+    }
+  });
+
   it('forwards an explicit domain on the unchanged ordinary send without fabricating persistence', async () => {
     const conversationId = 'ordinary-explicit-domain';
     useConversationStore.setState({ activeId: conversationId, workspaceId: 'global' });

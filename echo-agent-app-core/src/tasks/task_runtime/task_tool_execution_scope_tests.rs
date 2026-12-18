@@ -361,6 +361,7 @@ impl Fixture {
             )
         };
         let resources = Arc::new(ChatResources {
+            notification_source: None,
             execution_scope: crate::workspace::WorkspaceExecutionScope::global(self.root.path()),
             workspace_io_receipt: Some(
                 self.runtime
@@ -1881,6 +1882,7 @@ async fn production_delegation_rejects_missing_or_foreign_runtime_before_child_e
                 assert_eq!(baseline.1 - before_positive.1, 2, "one real child read followed by its final model request");
                 assert!(baseline.2 > before_positive.2);
                 let resources = |store, execution_scope| Arc::new(ChatResources {
+                    notification_source: None,
                     execution_scope,
                     workspace_io_receipt: Some(runtime.workspace_io_receipt()),
                     pool: Some(fixture.pool.clone()), store,
@@ -2293,6 +2295,7 @@ async fn app_two_wave_control_scenario(control: AppWaveControl) -> anyhow::Resul
     let turn_id = format!("app-two-wave-{}", control.label());
     let run_id = super::formal_run_id_for_turn(&turn_id);
     let resources = Arc::new(ChatResources {
+        notification_source: None,
         execution_scope: runtime.execution_scope().clone(),
         workspace_io_receipt: Some(runtime.workspace_io_receipt()),
         pool: runtime.pool(),

@@ -234,6 +234,9 @@ impl AppState {
         .map_err(anyhow::Error::msg)?;
         let terminal = crate::terminal::TerminalService::new();
         let scheduler_cancel_token = CancellationToken::new();
+        let cron_runtime = Arc::new(crate::scheduler::CronRuntimeBinding::new(
+            scheduler_cancel_token.clone(),
+        ));
         #[cfg(feature = "channels")]
         let weixin_notifications = Arc::new(crate::weixin_cron::WeixinCronBinding::new(
             scheduler_cancel_token.clone(),
@@ -304,6 +307,7 @@ impl AppState {
             scheduler: SchedulerState {
                 runner: None,
                 cancel_token: scheduler_cancel_token,
+                cron_runtime,
                 #[cfg(feature = "channels")]
                 weixin_notifications,
                 handle: Mutex::new(None),
@@ -1961,10 +1965,10 @@ impl AppState {
         if self.scheduler.runner.is_some() {
             return Ok(());
         }
-        // Preserve the original global owner regardless of GUI focus. Definition,
-        // occurrence and execution stores join this same local database owner.
-        let original_runtime = Arc::new(self.global_chat_runtime());
-        let schedule_database = original_runtime.business_database();
+        // Definition and occurrence rows stay in the global scheduler database.
+        // Each occurrence's captured workspace resolves its own TaskRuntime
+        // owner when it fires; GUI focus never retargets an admitted task.
+        let schedule_database = self.global_chat_runtime().business_database();
         let schedule_store: Arc<dyn echo_agent::scheduler::ScheduleStore> = Arc::new(
             crate::scheduler::open_business_schedule_store(&schedule_database)
                 .map(|store| store.with_authoritative_definitions())
@@ -1997,7 +2001,7 @@ impl AppState {
         let runner = crate::scheduler::runner::new_scheduler_runner_for_runtime(
             store,
             self.scheduler.cancel_token.clone(),
-            original_runtime,
+            self.scheduler.cron_runtime.clone(),
             Some(self.webhook.emitter.clone()),
             notifications,
             schedule_store,
@@ -2017,6 +2021,102 @@ impl AppState {
     /// workspace host execution remains independently owned.
     pub async fn shutdown_scheduler(&self) -> echo_agent::error::Result<()> {
         self.scheduler.shutdown().await
+    }
+
+    /// Validate a user task's captured workspace before it becomes durable.
+    ///
+    /// The scheduler resolves this workspace at fire time; rejecting an unknown
+    /// ID here prevents a task that can only fail later. The legacy `global`
+    /// workspace is the scheduler's own default and always valid.
+    pub fn validate_scheduler_workspace_id(&self, workspace_id: &str) -> Result<(), String> {
+        if workspace_id == "global" {
+            return Ok(());
+        }
+        if workspace_id.is_empty() || workspace_id.trim() != workspace_id {
+            return Err("scheduled task workspace must be a non-empty trimmed string".to_string());
+        }
+        let workspaces = self
+            .workspace
+            .registry
+            .list()
+            .map_err(|error| format!("list workspaces: {error}"))?;
+        if workspaces
+            .iter()
+            .any(|workspace| workspace.id.as_str() == workspace_id)
+        {
+            Ok(())
+        } else {
+            Err(format!("workspace '{workspace_id}' is not registered"))
+        }
+    }
+
+    /// Bind or clear one user task's IM notification destination through the
+    /// original channel configuration owner.
+    pub async fn configure_scheduler_notification(
+        self: &Arc<Self>,
+        request: crate::scheduler::notifications::SchedulerNotificationRequest,
+    ) -> Result<crate::scheduler::notifications::SchedulerNotificationOutcome, String> {
+        #[cfg(feature = "channels")]
+        {
+            self.scheduler
+                .weixin_notifications
+                .configure_task_notification(&request)
+                .await
+        }
+        #[cfg(not(feature = "channels"))]
+        {
+            let _ = request;
+            Err("IM channels are not enabled in this build".to_string())
+        }
+    }
+
+    /// Current notification channel binding of a user task, if any.
+    pub async fn describe_scheduler_notification(
+        &self,
+        task_id: &str,
+        definition_id: &str,
+    ) -> Result<Option<String>, String> {
+        #[cfg(feature = "channels")]
+        {
+            self.scheduler
+                .weixin_notifications
+                .describe_task_notification(task_id, definition_id)
+                .await
+        }
+        #[cfg(not(feature = "channels"))]
+        {
+            let _ = (task_id, definition_id);
+            Err("IM channels are not enabled in this build".to_string())
+        }
+    }
+
+    /// Register the model-facing scheduled-task tools on the shared Agent
+    /// ToolManager. The tools use only the existing scheduler runner,
+    /// notification configuration owner and the current invocation resources.
+    pub async fn register_scheduler_tools(self: &Arc<Self>) {
+        let Some(runner) = self.scheduler.runner.clone() else {
+            tracing::warn!("scheduled task tools require a running scheduler");
+            return;
+        };
+        let notifications: Arc<dyn crate::scheduler::tools::SchedulerNotificationPort> =
+            Arc::new(Arc::downgrade(self));
+        let service = Arc::new(crate::scheduler::tools::SchedulerToolService::new(
+            runner,
+            notifications,
+        ));
+        let tools = crate::scheduler::tools::scheduler_tools(service);
+        let agent = self.connection.primary_agent();
+        agent
+            .write(move |agent| {
+                for tool in tools {
+                    agent.add_tool(tool);
+                }
+                crate::subagent_prompt::refresh_primary_system_prompt(
+                    agent,
+                    &crate::tool_exposure::disabled_tools(),
+                );
+            })
+            .await;
     }
 
     /// Sole startup entry for the scheduler and TaskRun recovery.
@@ -5266,6 +5366,7 @@ impl AppState {
             capture.clone()
         };
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: runtime.execution_scope().clone(),
             workspace_io_receipt: Some(runtime.workspace_io_receipt()),
             pool: runtime.pool(),

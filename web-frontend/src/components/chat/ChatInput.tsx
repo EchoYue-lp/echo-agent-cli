@@ -1,8 +1,19 @@
-import { useState, useRef, useEffect, useCallback, useMemo, useId } from 'react';
+import {
+  lazy,
+  Suspense,
+  useState,
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useMemo,
+  useId,
+} from 'react';
 import {
   ArrowUp,
   Square,
   LoaderCircle,
+  Minimize2,
   Paperclip,
   X,
   File,
@@ -18,6 +29,8 @@ import {
   Server,
 } from 'lucide-react';
 import { Card } from '../common/Card';
+import { ErrorBoundary } from '../common/ErrorBoundary';
+import { Modal } from '../common/Modal';
 import { workspaceLocationLabel, workspaceIsRemote } from '../../lib/workspacePresentation';
 import { useWorkspaceViewStore } from '../../stores/workspaceViewStore';
 import { permissionsApi, providerApi } from '../../api/endpoints';
@@ -54,6 +67,11 @@ import {
   notifyPermissionsChanged,
 } from '../../lib/permissionModes';
 
+// 压缩面板只在输入框上下文用量区域主动打开后加载，避免聊天首屏拉起压缩接口。
+const CompressPanel = lazy(() =>
+  import('../compress/CompressPanel').then((module) => ({ default: module.CompressPanel }))
+);
+
 const THINKING_STORAGE_KEY = 'echo_thinking_level';
 function loadThinkingLevel(): string {
   try {
@@ -76,6 +94,8 @@ interface PendingFile {
 }
 
 interface ChatInputProps {
+  taskMode?: ChatSendSubmission['payload']['taskMode'];
+  onTaskCreated?: (id: string) => void;
   onSend: (
     text: string,
     attachments?: Attachment[],
@@ -467,12 +487,21 @@ export function ChatInput({
   onCancel,
   queuedCount = 0,
   home = false,
+  taskMode,
+  onTaskCreated,
 }: ChatInputProps) {
   const [text, setText] = useState('');
   const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
   const textRef = useRef('');
   const filesRef = useRef<PendingFile[]>([]);
   const draftRevisionRef = useRef(0);
+  const modeRef = useRef(taskMode);
+  useLayoutEffect(() => {
+    if (modeRef.current !== taskMode) {
+      modeRef.current = taskMode;
+      draftRevisionRef.current += 1;
+    }
+  }, [taskMode]);
   const submissionRef = useRef<DraftSubmission | null>(null);
   const mountedRef = useRef(true);
   const [pendingSubmissionId, setPendingSubmissionId] = useState<string | null>(null);
@@ -518,6 +547,7 @@ export function ChatInput({
   const [switchingModelId, setSwitchingModelId] = useState<string | null>(null);
   const [permissionMode, setPermissionMode] = useState('default');
   const [permissionMenuOpen, setPermissionMenuOpen] = useState(false);
+  const [compressOpen, setCompressOpen] = useState(false);
   const [switchingPermissionMode, setSwitchingPermissionMode] = useState<string | null>(null);
   const [thinkingLevel, setThinkingLevel] = useState<string>(loadThinkingLevel);
   const [thinkingMenuOpen, setThinkingMenuOpen] = useState(false);
@@ -527,6 +557,52 @@ export function ChatInput({
   const thinkingPublicationRef = useRef<string | null>(null);
   const thinkingModelRef = useRef<string | undefined>(undefined);
   const controlsRef = useRef<HTMLDivElement>(null);
+  const draftStart = useConversationStore((state) => state.taskDraftEpoch);
+  const lastStart = useRef<number | null>(null);
+  const [previousDraft, setPreviousDraft] = useState<{
+    text: string;
+    files: PendingFile[];
+    target: string;
+  } | null>(null);
+  useEffect(
+    () => () => {
+      for (const file of previousDraft?.files ?? [])
+        if (file.previewUrl) URL.revokeObjectURL(file.previewUrl);
+    },
+    [previousDraft]
+  );
+  useLayoutEffect(() => {
+    if (
+      draftStart == null ||
+      draftStart !== selectedConversationEpoch ||
+      lastStart.current === draftStart ||
+      selectedConversationId
+    )
+      return;
+    lastStart.current = draftStart;
+    if (textRef.current || filesRef.current.length) {
+      setPreviousDraft({
+        text: textRef.current,
+        files: filesRef.current,
+        target: currentDraftTargetKey,
+      });
+    }
+    updateDraftText('');
+    filesRef.current = [];
+    setPendingFiles([]);
+    submissionRef.current = null;
+    setPendingSubmissionId(null);
+    if (textareaRef.current) {
+      textareaRef.current.style.height = 'auto';
+      textareaRef.current.focus();
+    }
+  }, [
+    draftStart,
+    currentDraftTargetKey,
+    selectedConversationEpoch,
+    selectedConversationId,
+    updateDraftText,
+  ]);
   const controlLabelId = useId();
   useEffect(() => {
     if (!modelMenuOpen && !permissionMenuOpen && !thinkingMenuOpen) return;
@@ -892,9 +968,10 @@ export function ChatInput({
       }
     }
     const revision = draftRevisionRef.current;
+    // 重试沿用提交身份与已编码的内容，每次尝试单独记录进行状态。
     const submission: DraftSubmission =
       previous && previous.revision === revision && sameDraftTarget(previous.target, target)
-        ? previous
+        ? { ...previous, inFlight: true }
         : {
             externalId: crypto.randomUUID(),
             target,
@@ -902,12 +979,11 @@ export function ChatInput({
             draftText,
             files: [...files],
             payload: null,
-            inFlight: false,
+            inFlight: true,
             ackSeen: false,
             directSeen: false,
           };
     submissionRef.current = submission;
-    submission.inFlight = true;
     setPendingSubmissionId(submission.externalId);
     setReceiptNotice(null);
 
@@ -950,6 +1026,8 @@ export function ChatInput({
           }))
         );
         submission.payload = {
+          // 模式随本次提交冻结，后续修改设置不会改变重试使用的能力清单。
+          ...(taskMode && { taskMode: structuredClone(taskMode) }),
           text: trimmed,
           attachments:
             attachments.length > 0
@@ -958,11 +1036,19 @@ export function ChatInput({
         };
       }
       // Preparing an attachment must never choose a newer sidebar target.
-      if (!mountedRef.current || !sameDraftTarget(submission.target, readDraftTarget())) return;
+      if (
+        !mountedRef.current ||
+        !sameDraftTarget(submission.target, readDraftTarget()) ||
+        modeRef.current !== taskMode
+      )
+        return;
       const options: ChatSendSubmission = {
         externalId: submission.externalId,
         ...submission.target,
         payload: submission.payload,
+        ...(taskMode && {
+          onConversationCreated: (address) => onTaskCreated?.(address.conversation_id),
+        }),
         onPersisted: (receipt, canProject) => {
           // Observe the original fact before checking current presentation. A
           // late boolean must not clear another draft after this callback.
@@ -1142,6 +1228,27 @@ export function ChatInput({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
+      {previousDraft &&
+        previousDraft.target === currentDraftTargetKey &&
+        !text &&
+        !pendingFiles.length && (
+          <button
+            type="button"
+            className="mb-2 text-xs text-[var(--accent)] hover:underline"
+            onClick={() => {
+              updateDraftText(previousDraft.text);
+              filesRef.current = previousDraft.files.map((file) => ({
+                ...file,
+                previewUrl: file.previewUrl ? URL.createObjectURL(file.file) : '',
+              }));
+              setPendingFiles(filesRef.current);
+              setPreviousDraft(null);
+              textareaRef.current?.focus();
+            }}
+          >
+            恢复上一份未发送的草稿
+          </button>
+        )}
       {/* Relative container so the absolute-positioned palette anchors here */}
       <div className="relative w-full">
         {/* ── Slash Command Palette ── */}
@@ -1505,10 +1612,76 @@ export function ChatInput({
                 source={ctxUsage.source}
               />
             )}
+            <button
+              type="button"
+              onClick={() => setCompressOpen(true)}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-1.5 text-[10px] text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] sm:px-2 sm:text-xs"
+              title="上下文压缩"
+              aria-label="上下文压缩"
+              aria-haspopup="dialog"
+              aria-expanded={compressOpen}
+            >
+              <Minimize2 size={12} />
+              <span className="hidden sm:inline">压缩</span>
+            </button>
             {text.length > 0 && <span className="hidden shrink-0 sm:inline">{text.length} 字</span>}
           </div>
         </div>
       </div>
+      {compressOpen && (
+        <Modal
+          onClose={() => setCompressOpen(false)}
+          ariaLabelledBy="chat-compress-dialog-title"
+          className="flex h-[min(680px,86vh)] w-[92vw] max-w-[560px] flex-col overflow-hidden rounded-xl border border-[var(--border-primary)] bg-[var(--bg-primary)] shadow-[var(--shadow-xl)]"
+        >
+          <div className="flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-secondary)] px-5 py-3">
+            <h2
+              id="chat-compress-dialog-title"
+              className="flex items-center gap-2 text-base font-semibold text-[var(--text-primary)]"
+            >
+              <Minimize2 size={16} />
+              上下文压缩
+            </h2>
+            <button
+              type="button"
+              onClick={() => setCompressOpen(false)}
+              aria-label="关闭上下文压缩"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X size={16} />
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <ErrorBoundary
+              fallback={
+                <div role="alert" className="space-y-3 p-4 text-sm text-[var(--text-secondary)]">
+                  <p>上下文压缩加载失败。你可以关闭弹层，或刷新页面后再试。</p>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => window.location.reload()}
+                  >
+                    刷新页面
+                  </button>
+                </div>
+              }
+            >
+              <Suspense
+                fallback={
+                  <div
+                    role="status"
+                    className="flex min-h-40 items-center justify-center text-sm text-[var(--text-secondary)]"
+                  >
+                    正在加载…
+                  </div>
+                }
+              >
+                <CompressPanel />
+              </Suspense>
+            </ErrorBoundary>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

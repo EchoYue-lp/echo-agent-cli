@@ -58,6 +58,9 @@ pub struct WecomRoute {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WeixinDeliveryTarget {
+    /// 原 IM 的渠道和会话类型。省略空值以保持原微信投递 ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_im: Option<crate::scheduler::notifications::SourceRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wecom: Option<WecomRoute>,
     pub account_id: String,
@@ -70,6 +73,15 @@ pub struct WeixinDeliveryTarget {
 }
 
 impl WeixinDeliveryTarget {
+    pub fn channel(&self) -> &'static str {
+        if let Some(route) = &self.source_im {
+            route.channel.id()
+        } else if self.wecom.is_some() {
+            "wecom"
+        } else {
+            "weixin"
+        }
+    }
     pub fn validate_for_occurrence(&self, identity: &OccurrenceIdentity) -> Result<(), StoreError> {
         self.validate()
             .map_err(|error| StoreError::InvalidPlan(error.to_string()))?;
@@ -99,7 +111,15 @@ impl DeliveryRoute for WeixinDeliveryTarget {
         ]
         .iter()
         .any(|field| field.trim().is_empty())
-            || (self.wecom.is_none() && self.context_ref.trim().is_empty())
+            || (self.wecom.is_none()
+                && self.source_im.is_none()
+                && self.context_ref.trim().is_empty())
+            || self.source_im.as_ref().is_some_and(|route| {
+                self.wecom.is_some()
+                    || !self.context_ref.is_empty()
+                    || route.conversation(&self.account_id, &self.peer_id)
+                        != self.channel_conversation
+            })
             || (self.wecom.is_some() && !self.context_ref.is_empty())
         {
             return Err(echo_agent::error::ReactError::Other(
@@ -255,7 +275,7 @@ impl SqliteWeixinDeliveryInboxes {
     /// inbox, and the conversation is folded in so a re-bound definition ends up
     /// in its own inbox instead of inheriting another destination's attempts.
     fn target_key(target: &WeixinDeliveryTarget) -> String {
-        if target.wecom.is_some() {
+        if target.wecom.is_some() || target.source_im.is_some() {
             let mut hash = Sha256::new();
             for part in [
                 &target.channel_conversation,
@@ -265,7 +285,7 @@ impl SqliteWeixinDeliveryInboxes {
                 hash.update(part.len().to_le_bytes());
                 hash.update(part.as_bytes());
             }
-            return format!("wecom:{:x}", hash.finalize());
+            return format!("{}:{:x}", target.channel(), hash.finalize());
         }
         let bounded = |value: &str| -> String {
             value
@@ -312,7 +332,9 @@ pub(crate) fn notification_id(
     target: &WeixinDeliveryTarget,
 ) -> Result<String, StoreError> {
     let canonical = serde_json::to_vec(&(1_u8, run_id, target, "completed"))?;
-    let prefix = if target.wecom.is_some() {
+    let prefix = if let Some(route) = &target.source_im {
+        route.channel.id()
+    } else if target.wecom.is_some() {
         "wecom"
     } else {
         "weixin-cron"
@@ -408,10 +430,10 @@ impl TaskRuntimeStore {
         let mut report = WeixinNotificationRecoveryReport::default();
         let runs = match super::TaskRuntimeOperation::new(self.clone())
             .run_store(
-                "list original completed Weixin notification obligations",
+                "list original terminal Weixin notification obligations",
                 |store| match store.shadow.unsettled_weixin_notification_runs()? {
                     Some(runs) => Ok(runs),
-                    None => store.list_runs_in(&[TaskRunStatus::Completed]),
+                    None => store.list_runs_in(&[TaskRunStatus::Completed, TaskRunStatus::Failed]),
                 },
             )
             .await
@@ -459,6 +481,12 @@ impl TaskRuntimeStore {
                 }
             };
             report.scanned = report.scanned.saturating_add(1);
+            // A failed run is recovered only after its failure delivery was
+            // admitted (the SQL inventory applies the same rule). Completed
+            // runs keep their original "enqueue on recovery" obligation.
+            if run.status == TaskRunStatus::Failed && status.is_none() {
+                continue;
+            }
             if target_workspace != workspace_id || target_workspace != run.workspace_id {
                 report.pending.push(format!(
                     "{}: original notification workspace does not match this physical store",
@@ -552,6 +580,45 @@ impl TaskRuntimeStore {
             "run_id": run.run_id,
             "direct_result": {"turn_id":result.turn_id, "final_message_id":result.final_message_id, "full_output":answer},
         }))?)
+    }
+
+    /// Build the user-facing result for a failed scheduled run.
+    ///
+    /// Only the original `RunFailed` fact is used. The error is bounded and
+    /// sanitized before it enters the durable delivery payload; the run status
+    /// remains the execution fact and delivery remains a separate receipt.
+    pub fn weixin_failure_output(&self, run_id: &str) -> Result<String, StoreError> {
+        let run = self
+            .get_run(run_id)?
+            .ok_or_else(|| StoreError::RunNotFound(run_id.to_owned()))?;
+        if run.status != TaskRunStatus::Failed {
+            return Err(store_error(
+                "notification failure requires a failed TaskRun",
+            ));
+        }
+        let error = self
+            .list_events(run_id, 0)?
+            .into_iter()
+            .rev()
+            .find(|event| event.event_type == super::types::RuntimeEventKind::RunFailed)
+            .and_then(|event| {
+                event
+                    .payload
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "定时任务执行失败，但未保存具体错误。".to_string());
+        let sanitized = echo_agent::utils::retention::ContentRetentionPolicy {
+            max_string_chars: 4_000,
+            ..Default::default()
+        }
+        .sanitize_text(&error);
+        let bounded: String = sanitized.chars().take(4_000).collect();
+        Ok(format!(
+            "定时任务执行失败（运行 {}）：\n{}",
+            run.run_id, bounded
+        ))
     }
 
     /// Run one delivery operation against the frozen destination's inbox.
@@ -655,8 +722,10 @@ impl TaskRuntimeStore {
         let run = self
             .get_run(run_id)?
             .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-        if run.status != TaskRunStatus::Completed {
-            return Err(store_error("notification requires a completed TaskRun"));
+        if !matches!(run.status, TaskRunStatus::Completed | TaskRunStatus::Failed) {
+            // A failed notification can only be admitted after the execution
+            // owner finalized the run. Non-terminal runs have no result to send.
+            return Ok(None);
         }
         let Some(target) = self.frozen_weixin_notification(run_id)? else {
             return Ok(None);
@@ -711,12 +780,21 @@ impl TaskRuntimeStore {
                     return Ok(None);
                 }
             } else {
+                let text = match run.status {
+                    TaskRunStatus::Completed => self.weixin_completed_output(run_id)?,
+                    TaskRunStatus::Failed => self.weixin_failure_output(run_id)?,
+                    _ => {
+                        return Err(store_error(
+                            "notification requires a completed or failed TaskRun",
+                        ));
+                    }
+                };
                 let payload = WeixinCompletionPayload {
                     run_id: run_id.to_string(),
                     occurrence_id: identity
                         .map(|id| id.occurrence_id.clone())
                         .unwrap_or_else(|| run_id.to_string()),
-                    text: self.weixin_completed_output(run_id)?,
+                    text,
                 };
                 // Idempotent per notification identity: a retained record is
                 // reported as a duplicate instead of being overwritten.
@@ -764,6 +842,12 @@ impl TaskRuntimeStore {
     ) -> Result<(), StoreError> {
         use echo_agent::channels::weixin::WeixinSendOutcome;
         let (outcome, reason, reply) = match outcome {
+            Ok(WeixinSendOutcome::NotSent {
+                reason: Some(reason),
+                ..
+            }) if claim.route.channel() == "dingtalk" => {
+                (DeliveryOutcome::Failed, Some(reason), None)
+            }
             Ok(WeixinSendOutcome::NotSent { .. }) => (
                 DeliveryOutcome::Failed,
                 Some("(local not sent) original sender confirmed no network admission".to_string()),
@@ -955,6 +1039,7 @@ mod tests {
 
     fn target() -> WeixinDeliveryTarget {
         WeixinDeliveryTarget {
+            source_im: None,
             wecom: None,
             account_id: "original-account".to_string(),
             credential_generation: "generation-uuid".to_string(),
@@ -1456,8 +1541,8 @@ mod tests {
         );
         assert!(
             store
-                .claim_weixin_completion(&run_id, &request.identity)
-                .is_err()
+                .claim_weixin_completion(&run_id, &request.identity)?
+                .is_none()
         );
         assert!(store.weixin_notification_status(&run_id)?.is_none());
         assert_eq!(
@@ -1884,6 +1969,48 @@ mod tests {
                 TaskRunStatus::Completed
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_run_notifies_with_bounded_failure_and_enters_recovery_only_after_admission()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = Arc::new(task_runtime_store()?);
+        let request = request();
+        let target = target();
+        let run_id = request.run_id();
+        store.get_or_create_occurrence_run_with_weixin(&request, Some(&target))?;
+        store.transition_run(&run_id, TaskRunStatus::Running)?;
+        assert!(
+            store
+                .claim_weixin_completion(&run_id, &request.identity)?
+                .is_none(),
+            "a running run must not produce a result notification"
+        );
+
+        store.transition_run(&run_id, TaskRunStatus::Failed)?;
+        let claim = store
+            .claim_weixin_completion(&run_id, &request.identity)?
+            .ok_or("failed run notification claim missing")?;
+        assert!(claim.payload.text.contains("定时任务执行失败"));
+        assert!(claim.payload.text.contains(run_id.as_str()));
+        assert!(claim.payload.text.chars().count() <= 5_000);
+
+        let inventory = store
+            .shadow
+            .unsettled_weixin_notification_runs()?
+            .ok_or("SQL notification inventory unavailable")?;
+        assert!(
+            inventory
+                .iter()
+                .any(|run| run.run_id.as_str() == run_id.as_str())
+        );
+        assert!(
+            store
+                .claim_weixin_completion(&run_id, &request.identity)?
+                .is_none(),
+            "an admitted failure notification must not be duplicated"
+        );
         Ok(())
     }
 }

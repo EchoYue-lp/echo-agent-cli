@@ -1,8 +1,10 @@
+import { WecomBackgroundNotification } from '../channels/WecomNotification';
 import { useEffect, useState, useCallback, useRef } from 'react';
 import {
   schedulerApi,
   type SchedulerTask,
   type SchedulerManualResponse,
+  type SchedulerSchedulePreview,
 } from '../../api/endpoints';
 import {
   Plus,
@@ -18,73 +20,41 @@ import {
   HelpCircle,
 } from 'lucide-react';
 import { useToastStore } from '../../stores/toastStore';
+import { useWorkspaceStore } from '../../stores/workspaceStore';
+import { GLOBAL_WORKSPACE_ID } from '../../lib/viewAddress';
 import { SchedulerHistory, SchedulerRunLink } from './SchedulerHistory';
+import {
+  NotificationPicker,
+  manualNotification,
+  type NotificationDraft,
+} from './NotificationPicker';
 import { WeixinNotificationConfiguration } from './WeixinNotification';
 
 // ── Cron helpers ───────────────────────────────────────────────────
 
 const CRON_FIELDS = ['分', '时', '日', '月', '周'];
 
-function describeCron(expr: string): string {
-  const parts = expr.trim().split(/\s+/);
-  if (parts.length !== 5) return expr;
-
-  const [min, hr, dom, mon, dow] = parts;
-
-  // Every N minutes
-  if (/^\*\/(\d+)$/.test(min) && hr === '*' && dom === '*' && mon === '*' && dow === '*') {
-    return `每 ${min.slice(2)} 分钟`;
-  }
-  // Every N hours
-  if (min === '0' && /^\*\/(\d+)$/.test(hr) && dom === '*' && mon === '*' && dow === '*') {
-    return `每 ${hr.slice(2)} 小时`;
-  }
-  // Daily at HH:MM
-  if (/^\d+$/.test(min) && /^\d+$/.test(hr) && dom === '*' && mon === '*' && dow === '*') {
-    return `每天 ${hr.padStart(2, '0')}:${min.padStart(2, '0')}`;
-  }
-  // Weekly
-  if (/^\d+$/.test(min) && /^\d+$/.test(hr) && dom === '*' && mon === '*' && /^\d+$/.test(dow)) {
-    const days = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-    const dayName = days[parseInt(dow, 10) % 7] || dow;
-    return `每${dayName} ${hr.padStart(2, '0')}:${min.padStart(2, '0')}`;
-  }
-  // Monthly
-  if (/^\d+$/.test(min) && /^\d+$/.test(hr) && /^\d+$/.test(dom) && mon === '*' && dow === '*') {
-    return `每月 ${dom} 日 ${hr.padStart(2, '0')}:${min.padStart(2, '0')}`;
-  }
-  // Every minute
-  if (min === '*' && hr === '*' && dom === '*' && mon === '*' && dow === '*') {
-    return '每分钟';
-  }
-
-  return expr;
-}
-
-function validateCron(expr: string): string | null {
-  const parts = expr.trim().split(/\s+/);
-  if (parts.length !== 5) {
-    return 'Cron 表达式需要 5 段：分 时 日 月 周';
-  }
-
-  const token = /^(\*|\d+|\d+-\d+|\*\/\d+|\d+(,\d+)*|\d+-\d+\/\d+)$/;
-  if (!parts.every((part) => token.test(part))) {
-    return 'Cron 表达式包含暂不支持的字段格式';
-  }
-
-  return null;
-}
-
 // ── Component ──────────────────────────────────────────────────────
 
 export function SchedulerPanel() {
+  const [mode, setMode] = useState<'cron' | 'once' | 'interval'>('cron');
+  const [at, setAt] = useState('');
   const [tasks, setTasks] = useState<SchedulerTask[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [notification, setNotification] = useState<NotificationDraft>(manualNotification);
+  const [backgroundOpen, setBackgroundOpen] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
-  const [form, setForm] = useState({ name: '', cron_expr: '', prompt: '' });
+  const [form, setForm] = useState({
+    name: '',
+    cron_expr: '',
+    prompt: '',
+    timezone: 'local',
+  });
   const [editing, setEditing] = useState<SchedulerTask | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<SchedulerSchedulePreview | null>(null);
+  const [previewing, setPreviewing] = useState(false);
   const [runResults, setRunResults] = useState<
     Record<string, Partial<SchedulerManualResponse> & { pending: boolean }>
   >({});
@@ -94,7 +64,10 @@ export function SchedulerPanel() {
   const pendingTasks = useRef(new Set<string>());
   const observer = useRef({ active: true });
   const listRequest = useRef(0);
+  const previewRequest = useRef(0);
   const addToast = useToastStore((s) => s.addToast);
+  const currentWorkspace = useWorkspaceStore((state) => state.current);
+  const workspaces = useWorkspaceStore((state) => state.workspaces);
 
   const s = {
     text: 'var(--text-primary)',
@@ -107,7 +80,51 @@ export function SchedulerPanel() {
     bgInput: 'var(--bg-input)',
     accent: 'var(--accent)',
   };
-  const cronError = form.cron_expr.trim() ? validateCron(form.cron_expr) : null;
+  const workspaceLabel = (workspaceId: string | null | undefined) => {
+    if (!workspaceId) return '未绑定';
+    if (workspaceId === GLOBAL_WORKSPACE_ID) return '全局';
+    return workspaces.find((workspace) => workspace.id === workspaceId)?.name ?? workspaceId;
+  };
+  const createWorkspaceId = currentWorkspace?.id ?? GLOBAL_WORKSPACE_ID;
+  useEffect(() => {
+    setNotification(manualNotification);
+  }, [createWorkspaceId]);
+
+  useEffect(() => {
+    if (!showAdd || !form.cron_expr.trim()) {
+      setPreview(null);
+      setPreviewing(false);
+      previewRequest.current += 1;
+      return;
+    }
+    setPreview(null);
+    const request = ++previewRequest.current;
+    setPreviewing(true);
+    const timer = window.setTimeout(() => {
+      void schedulerApi
+        .preview(form.cron_expr, form.timezone)
+        .then((result) => {
+          if (request === previewRequest.current) setPreview(result);
+        })
+        .catch((error) => {
+          if (request !== previewRequest.current) return;
+          setPreview({
+            valid: false,
+            error: error instanceof Error ? error.message : String(error),
+            next_run: null,
+            next_run_local: null,
+            timezone_label: form.timezone,
+          });
+        })
+        .finally(() => {
+          if (request === previewRequest.current) setPreviewing(false);
+        });
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      if (request === previewRequest.current) previewRequest.current += 1;
+    };
+  }, [showAdd, form.cron_expr, form.timezone]);
 
   const fetchTasks = useCallback(async () => {
     const current = observer.current;
@@ -157,14 +174,16 @@ export function SchedulerPanel() {
 
   const handleCreate = async () => {
     if (!form.name.trim() || !form.cron_expr.trim() || !form.prompt.trim()) return;
-    const cronError = validateCron(form.cron_expr);
-    if (cronError) {
-      addToast('warning', cronError);
+    if (!editing && notification.channel !== 'manual' && !notification.choice) return;
+    if (!preview?.valid) {
+      addToast('warning', preview?.error ?? '请等待定时计划校验完成');
       return;
     }
     const current = observer.current;
     setSubmitting(true);
     setSaveError(null);
+    let createdDisabled = false;
+    let createError: string | null = null;
     try {
       if (editing) {
         const response = await schedulerApi.edit(editing, form);
@@ -178,12 +197,27 @@ export function SchedulerPanel() {
           return;
         }
       } else {
-        await schedulerApi.create(form);
+        const response = await schedulerApi.create({
+          ...form,
+          workspace_id: createWorkspaceId,
+          ...(notification.channel === 'manual'
+            ? {}
+            : { notification_choice: notification.choice }),
+        });
+        if (!current.active) return;
+        createdDisabled = response.task?.status === 'disabled';
+        createError = response.notification_error ?? null;
       }
       if (!current.active) return;
-      addToast('success', editing ? '定时任务已修改' : '定时任务已创建');
+      if (!editing && createdDisabled) {
+        addToast('warning', createError ?? '任务已创建但保持未启用，请先配置 IM 通知目的地');
+      } else {
+        addToast('success', editing ? '定时任务已修改' : '定时任务已创建');
+      }
       setEditing(null);
-      setForm({ name: '', cron_expr: '', prompt: '' });
+      setMode('cron');
+      setAt('');
+      setForm({ name: '', cron_expr: '', prompt: '', timezone: 'local' });
       setShowAdd(false);
       await fetchTasks();
     } catch (e) {
@@ -293,7 +327,10 @@ export function SchedulerPanel() {
             onClick={() => {
               setEditing(null);
               setSaveError(null);
-              setForm({ name: '', cron_expr: '', prompt: '' });
+              setMode('cron');
+              setAt('');
+              setForm({ name: '', cron_expr: '', prompt: '', timezone: 'local' });
+              setNotification(manualNotification);
               setShowAdd(!showAdd);
             }}
             className="rounded-md p-1.5 transition-colors hover:opacity-80"
@@ -304,6 +341,11 @@ export function SchedulerPanel() {
           </button>
         </div>
       </div>
+      <p className="text-[11px]" style={{ color: s.textTer }}>
+        定时任务由 Echo
+        在后台执行；应用退出、电脑关机或休眠期间错过的触发不会补执行。新建任务默认使用本机时区，
+        由后端计算实际执行时间。
+      </p>
 
       {/* Definition edits carry the original captured task snapshot. */}
       {showAdd && (
@@ -312,6 +354,14 @@ export function SchedulerPanel() {
           style={{ borderColor: s.border, background: s.bgCard }}
         >
           {saveError && <p role="alert">{saveError}</p>}
+          <p className="text-[11px]" style={{ color: s.textTer }}>
+            {editing
+              ? `所属工作区：${workspaceLabel(editing.workspace_id)}`
+              : `创建到工作区：${workspaceLabel(createWorkspaceId)}`}
+            {' · '}时区：{form.timezone === 'local' ? '本机时区' : form.timezone}
+            {' · '}
+            {editing ? '通知渠道可在任务卡片中单独修改' : '可选择通知渠道'}
+          </p>
           <input
             type="text"
             value={form.name}
@@ -322,37 +372,130 @@ export function SchedulerPanel() {
           />
 
           <div className="space-y-1.5">
-            <input
-              type="text"
-              value={form.cron_expr}
-              onChange={(e) => setForm({ ...form, cron_expr: e.target.value })}
-              placeholder="Cron 表达式，例: */5 * * * *"
-              className="w-full rounded-lg border px-3 py-2 text-xs font-mono"
-              style={{ borderColor: s.border, background: s.bgInput, color: s.text }}
-            />
-            {/* Cron field labels */}
-            <div className="flex gap-0 px-1">
-              {CRON_FIELDS.map((label) => (
-                <span
-                  key={label}
-                  className="flex-1 text-center text-[10px]"
-                  style={{ color: s.textTer }}
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <label>
+                执行方式{' '}
+                <select
+                  aria-label="执行方式"
+                  value={mode}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    const next = value === 'once' || value === 'interval' ? value : 'cron';
+                    setMode(next);
+                    setAt('');
+                    setForm({ ...form, cron_expr: next === 'interval' ? '0 * * * *' : '' });
+                  }}
+                  className="rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2"
                 >
-                  {label}
-                </span>
-              ))}
+                  <option value="cron">周期计划</option>
+                  <option value="once">仅一次</option>
+                  <option value="interval">固定间隔</option>
+                </select>
+              </label>
+              <label>
+                时区{' '}
+                <input
+                  aria-label="任务时区"
+                  value={form.timezone}
+                  onChange={(e) => setForm({ ...form, timezone: e.target.value })}
+                  list="schedule-timezones"
+                  placeholder="local / UTC / +08:00"
+                  className="w-40 rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2"
+                />
+              </label>
+              <datalist id="schedule-timezones">
+                <option value="local" />
+                <option value="UTC" />
+                <option value="+08:00" />
+              </datalist>
             </div>
-            {/* Human readable description */}
+            {mode === 'once' ? (
+              <input
+                type="datetime-local"
+                aria-label="执行日期和时间"
+                className="w-full rounded-md border border-[var(--border-primary)] p-2 text-sm"
+                value={at}
+                onChange={(e) => {
+                  const time = e.target.value;
+                  setAt(time);
+                  const [year, month, day, hour, minute] = time.split(/[-T:]/).map(Number);
+                  setForm({
+                    ...form,
+                    cron_expr: time ? `0 ${minute} ${hour} ${day} ${month} * ${year}` : '',
+                  });
+                }}
+              />
+            ) : mode === 'interval' ? (
+              <select
+                aria-label="间隔"
+                value={form.cron_expr}
+                onChange={(e) => setForm({ ...form, cron_expr: e.target.value })}
+                className="w-full rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-sm"
+              >
+                {[5, 10, 15, 20, 30].map((n) => (
+                  <option key={n} value={`*/${n} * * * *`}>
+                    每 {n} 分钟
+                  </option>
+                ))}
+                <option value="0 * * * *">每小时整点</option>
+                {[2, 3, 4, 6, 8, 12].map((n) => (
+                  <option key={n} value={`0 */${n} * * *`}>
+                    每 {n} 小时整点
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <>
+                <input
+                  type="text"
+                  value={form.cron_expr}
+                  onChange={(e) => setForm({ ...form, cron_expr: e.target.value })}
+                  placeholder="Cron 表达式，例: */5 * * * *"
+                  className="w-full rounded-lg border px-3 py-2 text-xs font-mono"
+                  style={{ borderColor: s.border, background: s.bgInput, color: s.text }}
+                />
+                {/* Cron field labels */}
+                <div className="flex gap-0 px-1">
+                  {CRON_FIELDS.map((label) => (
+                    <span
+                      key={label}
+                      className="flex-1 text-center text-[10px]"
+                      style={{ color: s.textTer }}
+                    >
+                      {label}
+                    </span>
+                  ))}
+                </div>
+              </>
+            )}
+            {/* The backend owns cron weekday/timezone semantics and preview. */}
             {form.cron_expr.trim() && (
               <div
                 className="flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px]"
                 style={{
-                  background: cronError ? 'rgba(239,68,68,0.08)' : s.bgHover,
-                  color: cronError ? 'var(--color-error, #ef4444)' : s.textSec,
+                  background: preview && !preview.valid ? 'rgba(239,68,68,0.08)' : s.bgHover,
+                  color: preview && !preview.valid ? 'var(--color-error, #ef4444)' : s.textSec,
                 }}
               >
-                {cronError ? <AlertCircle size={11} /> : <HelpCircle size={11} />}
-                <span>{cronError ?? describeCron(form.cron_expr)}</span>
+                {previewing || !preview ? (
+                  <>
+                    <HelpCircle size={11} />
+                    <span>正在校验计划与下次执行时间…</span>
+                  </>
+                ) : preview.valid ? (
+                  <>
+                    <Clock size={11} />
+                    <span>
+                      下次执行：{preview.next_run_local ?? preview.next_run}（
+                      {preview.timezone_label}）
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <AlertCircle size={11} />
+                    <span>{preview.error ?? '无效的定时计划'}</span>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -366,11 +509,22 @@ export function SchedulerPanel() {
             style={{ borderColor: s.border, background: s.bgInput, color: s.text }}
           />
 
+          {!editing && (
+            <NotificationPicker
+              key={createWorkspaceId}
+              workspace={createWorkspaceId}
+              draft={notification}
+              change={setNotification}
+              disabled={submitting}
+            />
+          )}
           <button
             onClick={handleCreate}
             disabled={
               submitting ||
-              Boolean(cronError) ||
+              (!editing && notification.channel !== 'manual' && !notification.choice) ||
+              previewing ||
+              !preview?.valid ||
               !form.name.trim() ||
               !form.cron_expr.trim() ||
               !form.prompt.trim()
@@ -378,7 +532,14 @@ export function SchedulerPanel() {
             className="flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-white transition-colors disabled:opacity-50"
             style={{ background: s.accent }}
           >
-            <Plus size={12} /> {submitting ? '保存中...' : editing ? '保存修改' : '创建任务'}
+            <Plus size={12} />{' '}
+            {submitting
+              ? '保存中...'
+              : editing
+                ? '保存修改'
+                : notification.channel === 'manual'
+                  ? '保存为暂停任务'
+                  : '创建任务'}
           </button>
         </div>
       )}
@@ -433,7 +594,10 @@ export function SchedulerPanel() {
                     {task.cron_expr}
                   </code>
                   <span style={{ color: s.textTer }}>→</span>
-                  <span>{describeCron(task.cron_expr)}</span>
+                  <span>{task.timezone_label}</span>
+                  {enabled && !task.next_run && !task.next_run_local && (
+                    <span>没有后续执行时间</span>
+                  )}
                 </div>
 
                 {/* Row 3: ID + times */}
@@ -442,14 +606,16 @@ export function SchedulerPanel() {
                   style={{ color: s.textTer }}
                 >
                   <span>ID: {task.id.slice(0, 8)}</span>
+                  <span>工作区: {workspaceLabel(task.workspace_id)}</span>
                   {task.last_run_at && (
                     <span className="flex items-center gap-1">
                       <Clock size={10} /> 上次: {new Date(task.last_run_at).toLocaleString()}
                     </span>
                   )}
-                  {task.next_run && enabled && (
+                  {(task.next_run_local || task.next_run) && enabled && (
                     <span className="flex items-center gap-1">
-                      <Clock size={10} /> 下次: {new Date(task.next_run).toLocaleString()}
+                      <Clock size={10} /> 下次:{' '}
+                      {task.next_run_local ?? new Date(task.next_run ?? '').toLocaleString()}
                     </span>
                   )}
                 </div>
@@ -469,7 +635,14 @@ export function SchedulerPanel() {
                     aria-label={`编辑${task.name}`}
                     onClick={() => {
                       setEditing(task);
-                      setForm({ name: task.name, cron_expr: task.cron_expr, prompt: task.prompt });
+                      setMode('cron');
+                      setAt('');
+                      setForm({
+                        name: task.name,
+                        cron_expr: task.cron_expr,
+                        prompt: task.prompt,
+                        timezone: task.timezone || 'local',
+                      });
                       setSaveError(null);
                       setShowAdd(true);
                     }}
@@ -528,7 +701,7 @@ export function SchedulerPanel() {
                   )}
                 </div>
 
-                <WeixinNotificationConfiguration task={task} />
+                <WeixinNotificationConfiguration task={task} onChanged={() => void fetchTasks()} />
 
                 {/* Run result */}
                 {runResult && (
@@ -611,6 +784,27 @@ export function SchedulerPanel() {
         </div>
       )}
       <SchedulerHistory />
+      <section
+        className="space-y-2 border-t border-[var(--border-secondary)] pt-3"
+        aria-label="独立后台任务设置"
+      >
+        <button
+          type="button"
+          className="text-xs font-medium"
+          aria-expanded={backgroundOpen}
+          onClick={() => setBackgroundOpen(!backgroundOpen)}
+        >
+          {backgroundOpen ? '▾' : '▸'} 后台任务通知
+        </button>
+        {backgroundOpen && (
+          <>
+            <p className="text-xs text-[var(--text-secondary)]">
+              仅适用于非定时的后台任务。定时任务各自选择接收会话。
+            </p>
+            <WecomBackgroundNotification />
+          </>
+        )}
+      </section>
     </div>
   );
 }

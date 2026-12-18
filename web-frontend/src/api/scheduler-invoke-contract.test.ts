@@ -59,7 +59,11 @@ const task: SchedulerTask = {
   last_run_at: null,
   last_result: null,
   created_at: '2026-11-01T00:00:00Z',
+  timezone: 'local',
   next_run: null,
+  next_run_local: null,
+  timezone_label: '本机时区（UTC+08:00）',
+  workspace_id: 'global',
 };
 const edit = { name: task.name, cron_expr: task.cron_expr, prompt: task.prompt };
 const cursor =
@@ -81,8 +85,8 @@ afterEach(() => {
 });
 
 describe('scheduler endpoints at the actual bridge boundary', () => {
-  it('tracks the seven current Rust commands using default Tauri argument naming', () => {
-    expect(commands.size).toBe(7);
+  it('tracks the eight current Rust commands using default Tauri argument naming', () => {
+    expect(commands.size).toBe(8);
     for (const producer of commands.values()) expect(producer.annotation).toBe('');
   });
 
@@ -102,6 +106,17 @@ describe('scheduler endpoints at the actual bridge boundary', () => {
     expect(() => decodeNativeArguments('add_scheduler_task', edit)).toThrow(
       'missing required key cronExpr'
     );
+  });
+
+  it('previews cron and timezone through the actual native command', async () => {
+    const { schedulerApi } = await import('./endpoints');
+    await expect(schedulerApi.preview('0 9 * * 1', 'local')).resolves.toEqual({
+      original_native_receipt: 'preview_scheduler_task',
+    });
+    expect(native.invoke).toHaveBeenCalledExactlyOnceWith('preview_scheduler_task', {
+      cronExpr: '0 9 * * 1',
+      timezone: 'local',
+    });
   });
 
   it('keeps edit payloads in their original serde shape under unchanged top-level arguments', async () => {

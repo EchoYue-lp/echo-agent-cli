@@ -57,7 +57,8 @@ const TOOL_ACTIVITY: Record<string, { kind: ActivityKind; action: string }> = {
   glob: { kind: 'search', action: '查找文件' },
   grep: { kind: 'search', action: '搜索内容' },
   code_search: { kind: 'search', action: '搜索代码' },
-  web_search: { kind: 'search', action: '搜索网页' },
+  // Echo 不再注册内置 web_search；MCP/扩展搜索工具按真实暴露名进入下方未知名
+  // 回退，不在此处呈现成内置产品搜索动作。
   web_fetch: { kind: 'tool', action: '获取网页' },
   create_terminal: { kind: 'tool', action: '打开终端' },
   remember: { kind: 'tool', action: '写入记忆' },

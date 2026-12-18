@@ -6,35 +6,36 @@ import type {
   ManagedChannelId,
   ManagedChannelsConfiguration,
   ManagedChannelStatus,
-  ChannelSecretUpdate,
 } from '../../api/endpoints';
 
-function secretUpdate(value: string, clear: boolean): ChannelSecretUpdate {
-  return clear ? { action: 'clear' } : value ? { action: 'set', value } : { action: 'preserve' };
-}
-function initialDraft(config: ManagedChannelsConfiguration, channel: 'qqbot' | 'feishu') {
-  const current = channel === 'qqbot' ? config.qq : config.feishu;
-  return {
-    revision: config.revision,
-    enabled: current.enabled,
-    app_id: current.app_id,
-    has_secret: current.has_secret,
-    mode: config.feishu.mode,
-    webhook_bind: config.feishu.webhook_bind,
-    webhook_path: config.feishu.webhook_path,
-    has_verification_token: config.feishu.has_verification_token,
-  };
-}
+import { BookOpen, X } from 'lucide-react';
+import { Modal } from '../common/Modal';
+import { Brand, channels, entries, channelReady, type Entry } from './ChannelCatalog';
+import { SessionSettings } from './ChannelExtras';
+import { BotCard } from './BotCard';
+import './channels.css';
 function connectionLabel(status: ManagedChannelStatus | undefined): string {
   if (!status) return '观察尚未载入';
   const { phase, evidence } = status.transport;
   if (phase === 'ready') {
-    if (evidence === 'local_webhook_listener') return '本机 webhook 监听就绪（平台可达性未验证）';
-    if (evidence === 'feishu_websocket_handshake') return '飞书 WebSocket 握手已确认';
-    if (evidence === 'qq_session_ready' || evidence === 'qq_session_resumed')
+    if (
+      evidence === 'local_webhook_listener' &&
+      ['feishu', 'qqbot', 'dingtalk'].includes(status.id)
+    )
+      return '本机 webhook 监听就绪（平台可达性未验证）';
+    if (status.id === 'feishu') {
+      if (evidence === 'feishu_websocket_handshake') return '飞书 WebSocket 握手已确认';
+    }
+    if (
+      status.id === 'qqbot' &&
+      (evidence === 'qq_session_ready' || evidence === 'qq_session_resumed')
+    )
       return 'QQ 会话就绪已确认';
-    if (evidence === 'wecom_subscribed') return '企业微信长连接已认证';
-    if (evidence === 'weixin_authenticated_poll') return '微信鉴权轮询已确认';
+    if (status.id === 'wecom' && evidence === 'wecom_subscribed') return '企业微信长连接已认证';
+    if (status.id === 'weixin' && evidence === 'weixin_authenticated_poll')
+      return '微信鉴权轮询已确认';
+    if (status.id === 'dingtalk' && evidence === 'dingtalk_stream_connected')
+      return '钉钉 Stream 长连接已确认';
     return '未知（尚无就绪证据）';
   }
   return {
@@ -45,280 +46,21 @@ function connectionLabel(status: ManagedChannelStatus | undefined): string {
     unknown: '未知',
   }[phase];
 }
-function ChannelCard({
-  channel,
-  configuration,
-  status,
-  onControl,
-  onRefresh,
-}: {
-  channel: 'qqbot' | 'feishu';
-  configuration: ManagedChannelsConfiguration;
-  status: ManagedChannelStatus | undefined;
-  onControl: (
-    channel: ManagedChannelId,
-    revision: string,
-    instance: ManagedChannelStatus,
-    action: 'start' | 'stop' | 'reconnect'
-  ) => Promise<void>;
-  onRefresh: () => Promise<void>;
-}) {
-  const name = channel === 'qqbot' ? 'QQ Bot' : '飞书';
-  const [draft, setDraft] = useState(() => initialDraft(configuration, channel));
-  const [secret, setSecret] = useState('');
-  const [clearSecret, setClearSecret] = useState(false);
-  const [token, setToken] = useState('');
-  const [clearToken, setClearToken] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
-  const reset = (next: ManagedChannelsConfiguration) => {
-    setDraft(initialDraft(next, channel));
-    setSecret('');
-    setClearSecret(false);
-    setToken('');
-    setClearToken(false);
-  };
-  const save = async () => {
-    setBusy(true);
-    setError(null);
-    setSaved(false);
-    try {
-      const next = await channelApi.save({
-        channel,
-        expected_revision: draft.revision,
-        enabled: draft.enabled,
-        app_id: draft.app_id,
-        secret: secretUpdate(secret, clearSecret),
-        ...(channel === 'feishu'
-          ? {
-              mode: draft.mode,
-              webhook_bind: draft.webhook_bind,
-              webhook_path: draft.webhook_path,
-              verification_token: secretUpdate(token, clearToken),
-            }
-          : {}),
-      });
-      reset(next);
-      setSaved(true);
-      await onRefresh();
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
-    } finally {
-      setBusy(false);
-    }
-  };
-  const reload = async () => {
-    setBusy(true);
-    setError(null);
-    setSaved(false);
-    try {
-      reset(await channelApi.configuration());
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
-    } finally {
-      setBusy(false);
-    }
-  };
-  const control = async (action: 'start' | 'stop' | 'reconnect') => {
-    if (!status) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await onControl(channel, draft.revision, status, action);
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
-      await onRefresh();
-    } finally {
-      setBusy(false);
-    }
-  };
-  const inputClass = 'w-full rounded border bg-transparent p-2 text-sm';
-  return (
-    <section
-      className="space-y-3 rounded-lg border p-4"
-      style={{ borderColor: 'var(--border-primary)' }}
-    >
-      <h3 className="font-medium">{name}</h3>
-      <form
-        className="space-y-2"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void save();
-        }}
-      >
-        <label className="flex items-center gap-2">
-          <input
-            type="checkbox"
-            checked={draft.enabled}
-            onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })}
-          />
-          启用{name}配置
-        </label>
-        <label className="block text-xs">
-          App ID
-          <input
-            className={inputClass}
-            aria-label={`${name} App ID`}
-            value={draft.app_id}
-            onChange={(event) => setDraft({ ...draft, app_id: event.target.value })}
-          />
-        </label>
-        <label className="block text-xs">
-          密钥
-          <input
-            className={inputClass}
-            type="password"
-            autoComplete="new-password"
-            aria-label={`${name}密钥`}
-            value={secret}
-            disabled={clearSecret}
-            placeholder={draft.has_secret ? '已配置，留空保留' : '尚未配置'}
-            onChange={(event) => setSecret(event.target.value)}
-          />
-        </label>
-        <label className="flex items-center gap-2 text-xs">
-          <input
-            type="checkbox"
-            checked={clearSecret}
-            onChange={(event) => setClearSecret(event.target.checked)}
-          />
-          明确清除{name}密钥
-        </label>
-        {channel === 'feishu' && (
-          <>
-            <label className="block text-xs">
-              连接模式
-              <select
-                aria-label="飞书连接模式"
-                value={draft.mode}
-                onChange={(event) => setDraft({ ...draft, mode: event.target.value })}
-              >
-                <option value="long_poll">长连接</option>
-                <option value="webhook">已有 webhook</option>
-              </select>
-            </label>
-            {draft.mode === 'webhook' && (
-              <>
-                <label className="block text-xs">
-                  监听地址
-                  <input
-                    className={inputClass}
-                    aria-label="飞书监听地址"
-                    value={draft.webhook_bind}
-                    onChange={(event) => setDraft({ ...draft, webhook_bind: event.target.value })}
-                  />
-                </label>
-                <label className="block text-xs">
-                  路径
-                  <input
-                    className={inputClass}
-                    aria-label="飞书webhook路径"
-                    value={draft.webhook_path}
-                    onChange={(event) => setDraft({ ...draft, webhook_path: event.target.value })}
-                  />
-                </label>
-                <label className="block text-xs">
-                  Verification token
-                  <input
-                    className={inputClass}
-                    type="password"
-                    autoComplete="new-password"
-                    aria-label="飞书Verification token"
-                    value={token}
-                    disabled={clearToken}
-                    placeholder={draft.has_verification_token ? '已配置，留空保留' : '尚未配置'}
-                    onChange={(event) => setToken(event.target.value)}
-                  />
-                </label>
-                <label className="text-xs">
-                  <input
-                    type="checkbox"
-                    checked={clearToken}
-                    onChange={(event) => setClearToken(event.target.checked)}
-                  />
-                  明确清除 Verification token
-                </label>
-                <p className="text-xs">
-                  仅使用你已有的 webhook 可达入口；本机监听成功不代表平台可达。
-                </p>
-              </>
-            )}
-          </>
-        )}
-        <div className="flex gap-3 text-sm">
-          <button type="submit" disabled={busy}>
-            保存{name}配置
-          </button>
-          <button type="button" disabled={busy} onClick={() => void reload()}>
-            重新载入{name}配置
-          </button>
-        </div>
-      </form>
-      {saved && <p className="text-xs">{name}配置已保存</p>}
-      {error && (
-        <p role="alert" className="text-xs text-red-500">
-          {error}
-        </p>
-      )}
-      <div
-        className="space-y-1 border-t pt-2 text-xs"
-        style={{ borderColor: 'var(--border-primary)' }}
-      >
-        <p>{connectionLabel(status)}</p>
-        {status?.transport.error && <p>{status.transport.error}</p>}
-        {status?.completed_cleanup_failures.map((failure, index) => (
-          <p key={`${index}:${failure}`} role="status">
-            上次清理已结算，保留失败记录：{failure}
-          </p>
-        ))}
-        {status?.applied_configuration_revision &&
-          status.applied_configuration_revision !== status.configuration_revision && (
-            <p>应用配置版本已更新；现有连接保持原实例，可单独断开或应用配置。</p>
-          )}
-        {status && (
-          <p>
-            {status.shutdown_settled
-              ? '原连接资源已结算'
-              : status.handler_attached
-                ? '原会话仍由运行时持有'
-                : '原连接清理未确认'}{' '}
-            · 活跃调用 {status.active_invocations}
-          </p>
-        )}
-        {status?.transport.observed_at && (
-          <p>观察于 {new Date(status.transport.observed_at).toLocaleString()}</p>
-        )}
-        <div className="flex gap-3 text-sm">
-          <button
-            disabled={busy || !status || !draft.enabled}
-            onClick={() => void control('start')}
-          >
-            连接{name}
-          </button>
-          <button
-            disabled={busy || !status || !draft.enabled}
-            onClick={() => void control('reconnect')}
-          >
-            应用配置并重连{name}
-          </button>
-          <button
-            disabled={busy || !status || !status.registered}
-            onClick={() => void control('stop')}
-          >
-            断开{name}
-          </button>
-        </div>
-        <p>连接状态与发送结果分别确认；实际发送结果请查看原 IM 会话记录。</p>
-      </div>
-    </section>
-  );
-}
-
 export function ChannelsPanel() {
+  return <ChannelSettings />;
+}
+export function ChannelSettings({
+  connectTo,
+  onReturn,
+}: { connectTo?: ManagedChannelId; onReturn?: () => void } = {}) {
   const [configuration, setConfiguration] = useState<ManagedChannelsConfiguration | null>(null);
   const [statuses, setStatuses] = useState<ManagedChannelStatus[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [open, setOpen] = useState<Entry | 'guide' | null>(connectTo ?? null);
+  const [configError, failConfig] = useState(false);
+  const [attempt, retry] = useState(0);
+  const [busy, pending] = useState(false);
+  const [message, setMessage] = useState('');
   const request = useRef(0);
   const mounted = useRef(true);
   const publish = useCallback(
@@ -359,10 +101,13 @@ export function ChannelsPanel() {
     void channelApi
       .configuration()
       .then((value) => {
-        if (active) setConfiguration(value);
+        if (active) {
+          setConfiguration(value);
+          failConfig(false);
+        }
       })
-      .catch((failure) => {
-        if (active) setError(String(failure));
+      .catch(() => {
+        if (active) failConfig(true);
       });
     const poll = async () => {
       await refresh();
@@ -374,7 +119,7 @@ export function ChannelsPanel() {
       mounted.current = false;
       if (timer) clearTimeout(timer);
     };
-  }, [refresh]);
+  }, [refresh, attempt]);
   const refreshWeixinAuthorization = useCallback(async () => {
     const next = await channelApi.configuration();
     if (!mounted.current) return;
@@ -402,56 +147,312 @@ export function ChannelsPanel() {
     if (mounted.current && generation === request.current) publish(value.channels);
     await refresh();
   };
-  const wecomStatus = statuses.find((status) => status.id === 'wecom');
-  const weixinStatus = statuses.find((status) => status.id === 'weixin');
+  const reload = useCallback(async () => {
+    try {
+      const next = await channelApi.configuration();
+      if (mounted.current) {
+        setConfiguration(next);
+        failConfig(false);
+      }
+    } catch {
+      if (mounted.current) failConfig(true);
+    }
+  }, []);
+  const id = open && open !== 'guide' ? open : null;
+  const instance = statuses.find((item) => item.id === id);
+  const selected = configuration && id ? configuration[id === 'qqbot' ? 'qq' : id] : null;
+  const close = () => {
+    if (!busy) {
+      if (onReturn) {
+        onReturn();
+        return;
+      }
+      setOpen(null);
+      setMessage('');
+      void reload();
+      void refresh();
+    }
+  };
+  const changeEnabled = async (enabled: boolean) => {
+    if (!configuration || !instance || !id || !selected || busy) return;
+    pending(true);
+    setMessage('');
+    let stored = false;
+    try {
+      let original = instance;
+      if (instance.handler_attached) {
+        if (instance.active_invocations) throw new Error('请等待当前对话结束后再停用。');
+        const stopped = await channelApi.control(id, configuration.revision, instance, 'stop');
+        const row = stopped.channels.find((s) => s.id === id);
+        if (
+          !row?.shutdown_settled ||
+          row.handler_attached ||
+          row.configuration_revision !== configuration.revision
+        )
+          throw new Error('原连接尚未停止或配置已变更。请重新载入。');
+        original = row;
+      }
+      const next = await channelApi.save({
+        channel: id,
+        expected_revision: configuration.revision,
+        enabled,
+        app_id: 'app_id' in selected ? selected.app_id : '',
+        secret: { action: 'preserve' },
+        ...('access' in selected
+          ? {
+              access: selected.access,
+              users: selected.users,
+              groups: selected.groups,
+              direct: selected.direct,
+            }
+          : {}),
+      });
+      stored = true;
+      setConfiguration(next);
+      if (enabled) await control(id, next.revision, original, 'start');
+      else if (onReturn) onReturn();
+      else setOpen(null);
+    } catch (e) {
+      setMessage(
+        stored
+          ? '已启用，连接未确认，请检查状态后重试。'
+          : e instanceof Error
+            ? e.message
+            : '配置更新未确认，请重新载入。'
+      );
+    } finally {
+      await refresh();
+      pending(false);
+    }
+  };
   return (
-    <div className="space-y-4 p-4" style={{ color: 'var(--text-primary)' }}>
-      <h2 className="text-base font-semibold">IM 渠道</h2>
-      <p className="text-xs">
-        管理 QQ Bot、飞书、个人微信和企业微信。连接状态与消息投递结果分别显示。
-      </p>
-      {error && <p role="alert">{error}</p>}
-      {!configuration ? (
-        <p>正在读取配置</p>
-      ) : (
-        <>
-          <WeixinQrCard
-            api={weixinQrApi}
-            expectedRevision={configuration.revision}
-            onChanged={refreshWeixinAuthorization}
-            account={configuration.weixin}
-            connection={weixinStatus}
-            connectionLabel={connectionLabel(weixinStatus)}
-            onControl={async (action) => {
-              if (weixinStatus)
-                await control('weixin', configuration.revision, weixinStatus, action);
-            }}
-          />
-          <ChannelCard
-            channel="qqbot"
-            configuration={configuration}
-            status={statuses.find((status) => status.id === 'qqbot')}
-            onControl={control}
-            onRefresh={refresh}
-          />
-          {configuration.wecom && (
-            <WecomCard
-              configuration={configuration}
-              status={wecomStatus}
-              connectionLabel={connectionLabel(wecomStatus)}
-              onConfiguration={setConfiguration}
-              onRefresh={refresh}
-            />
+    <>
+      {!connectTo && (
+        <div className="im-panel">
+          <div className="im-line im-intro">
+            <p>连接常用的聊天工具，给这台电脑上的 Echo 发任务、收结果。</p>
+            <button type="button" className="im-link" onClick={() => setOpen('guide')}>
+              <BookOpen size={15} />
+              配置指南
+            </button>
+          </div>
+          {error && <p role="alert">连接状态暂时不可用，正在重试。</p>}
+          {configError && (
+            <p role="alert">
+              无法读取渠道配置。<button onClick={() => retry((x) => x + 1)}>重新载入</button>
+            </p>
           )}
-          <ChannelCard
-            channel="feishu"
-            configuration={configuration}
-            status={statuses.find((status) => status.id === 'feishu')}
-            onControl={control}
-            onRefresh={refresh}
-          />
-        </>
+          {!configuration ? (
+            !configError && <p>正在读取配置</p>
+          ) : (
+            <>
+              <div className="im-grid">
+                {entries.map((key) => {
+                  if (key === 'wecom' && !configuration.wecom) return null;
+                  const row = statuses.find((s) => s.id === key);
+                  const config = configuration[key === 'qqbot' ? 'qq' : key];
+                  const hasCredential =
+                    !!config &&
+                    ('has_credential' in config ? config.has_credential : config.has_secret);
+                  const ready = !error && channelReady(row);
+                  const listening =
+                    !error &&
+                    row?.transport.phase === 'ready' &&
+                    row.transport.evidence === 'local_webhook_listener';
+                  const failed =
+                    row?.transport.phase === 'failed' || row?.transport.phase === 'disconnected';
+                  const label =
+                    ready || listening || row?.handler_attached
+                      ? '管理'
+                      : failed
+                        ? '重试'
+                        : hasCredential && !config?.enabled
+                          ? '启用'
+                          : '连接';
+                  const display = error
+                    ? '状态待确认'
+                    : listening
+                      ? '本机已监听，平台可达性待验证'
+                      : row?.transport.error
+                        ? '请检查连接详情'
+                        : ready
+                          ? '已连接'
+                          : row?.transport.phase === 'connecting'
+                            ? '连接中'
+                            : failed
+                              ? '连接异常'
+                              : hasCredential
+                                ? config?.enabled
+                                  ? '未连接'
+                                  : '已停用'
+                                : '';
+                  return (
+                    <article key={key} className="im-entry">
+                      <div className="im-line">
+                        <div className="im-name">
+                          <Brand id={key} />
+                          <h3>{channels[key].name}</h3>
+                        </div>
+                        <button
+                          type="button"
+                          className={label === '管理' ? 'im-secondary' : 'im-primary'}
+                          aria-label={label + channels[key].name}
+                          onClick={() => setOpen(key)}
+                        >
+                          {label}
+                        </button>
+                      </div>
+                      {display ? (
+                        <p>
+                          <span
+                            className={ready && !row?.transport.error ? 'im-ready' : 'im-notice'}
+                          >
+                            {display}
+                          </span>
+                          {ready && !row?.transport.error && (
+                            <span>
+                              {' '}
+                              ·{' '}
+                              {key === 'wecom'
+                                ? {
+                                    direct_only: '仅单聊',
+                                    all: '所有成员',
+                                    allowlist: '指定成员和群',
+                                  }[configuration.wecom?.access ?? 'allowlist']
+                                : connectionLabel(row)}
+                            </span>
+                          )}
+                        </p>
+                      ) : (
+                        <p>{channels[key].description}</p>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+              <SessionSettings config={configuration} onSaved={setConfiguration} />
+            </>
+          )}
+        </div>
       )}
-    </div>
+      {open && (
+        <Modal
+          ariaLabelledBy="im-sheet-title"
+          className="im-sheet"
+          onClose={close}
+          closeOnBackdrop={false}
+        >
+          <header className="im-line">
+            <div className="im-name">
+              {open !== 'guide' && <Brand id={open} />}
+              <h2 id="im-sheet-title">{open === 'guide' ? '配置指南' : channels[open].name}</h2>
+            </div>
+            <button
+              aria-label="关闭渠道详情"
+              type="button"
+              disabled={busy}
+              className="im-link"
+              onClick={close}
+            >
+              <X size={20} />
+            </button>
+          </header>
+          <div className="im-detail">
+            {connectTo &&
+              !configuration &&
+              (configError ? (
+                <p role="alert">
+                  读取失败。<button onClick={() => retry((n) => n + 1)}>重试</button>
+                </p>
+              ) : (
+                <p>正在读取连接信息…</p>
+              ))}
+            {open === 'guide' ? (
+              <div className="space-y-5">
+                {entries.map((k) => (
+                  <div className="flex gap-3" key={k}>
+                    <Brand id={k} />
+                    <div>
+                      <h3>{channels[k].name}</h3>
+                      <p>{channels[k].guide}</p>
+                    </div>
+                  </div>
+                ))}
+                <p>
+                  URL 回调需要可被平台访问的 HTTPS
+                  地址。将请求转发至本机监听地址和路径，保持请求正文及签名头不变。
+                </p>
+              </div>
+            ) : (
+              configuration &&
+              id && (
+                <>
+                  {error && <p role="alert">正在重新获取连接状态。</p>}
+                  {id === 'weixin' ? (
+                    <WeixinQrCard
+                      api={weixinQrApi}
+                      startOnOpen={
+                        !configuration.weixin?.has_credential && !instance?.handler_attached
+                      }
+                      expectedRevision={configuration.revision}
+                      onChanged={refreshWeixinAuthorization}
+                      account={configuration.weixin}
+                      connection={instance}
+                      connectionLabel={connectionLabel(instance)}
+                      onControl={async (action) => {
+                        if (instance)
+                          await control('weixin', configuration.revision, instance, action);
+                      }}
+                    />
+                  ) : id === 'wecom' ? (
+                    <WecomCard
+                      configuration={configuration}
+                      status={instance}
+                      connectionLabel={connectionLabel(instance)}
+                      onConfiguration={setConfiguration}
+                      onRefresh={refresh}
+                    />
+                  ) : (
+                    <BotCard
+                      channel={id}
+                      configuration={configuration}
+                      status={instance}
+                      connectionLabel={connectionLabel(instance)}
+                      onControl={control}
+                      onConfiguration={setConfiguration}
+                      onRefresh={refresh}
+                      onClose={close}
+                    />
+                  )}
+                  {selected &&
+                    instance &&
+                    ('has_secret' in selected ? selected.has_secret : selected.has_credential) && (
+                      <div className="im-line im-disable">
+                        <p>
+                          {selected.enabled
+                            ? '暂时断开后，Echo 下次启动时会尝试重连。停用保留本机配置。'
+                            : '已保留本机配置，启动 Echo 时不会自动连接。'}
+                        </p>
+                        <button
+                          className="im-secondary"
+                          disabled={
+                            busy ||
+                            (!selected.enabled && instance.handler_attached) ||
+                            !!instance.active_invocations
+                          }
+                          onClick={() => void changeEnabled(!selected.enabled)}
+                        >
+                          {selected.enabled ? '停用渠道' : '启用并连接'}
+                        </button>
+                      </div>
+                    )}
+                  {message && <p role="alert">{message}</p>}
+                </>
+              )
+            )}
+          </div>
+        </Modal>
+      )}
+    </>
   );
 }

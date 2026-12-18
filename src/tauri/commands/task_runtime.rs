@@ -980,6 +980,7 @@ async fn resume_continuation_run(
         review_integration: runtime.review_integration(),
         memory_generation: None,
         human_loop_provider: Some(hitl_provider),
+        notification_source: None,
     });
     let binding = RunTurnBinding::resume_expected_with_visibility(
         expected_resume,

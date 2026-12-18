@@ -117,9 +117,7 @@ export function WecomBackgroundNotification() {
         destination={config.wecom}
         onChanged={() => setReload((n) => n + 1)}
       />
-      {reload > 0 && (
-        <p className="text-xs">后台通知配置已刷新。继续编辑机器人前请重新载入企业微信配置。</p>
-      )}
+      {reload > 0 && <p className="text-xs">后台通知配置已刷新。此设置不影响定时任务。</p>}
     </>
   ) : null;
 }

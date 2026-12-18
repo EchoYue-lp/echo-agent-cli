@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({
@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({
   curator: vi.fn(),
   listEvidence: vi.fn(),
   review: vi.fn(),
+  evidenceAction: vi.fn(),
 }));
 
 vi.mock('../../api/endpoints', () => ({ evolutionApi: api }));
@@ -113,5 +114,55 @@ describe('EvolutionPanel run review settlement', () => {
     expect(screen.getByText(/operation-failed/)).toBeTruthy();
     expect(screen.queryByText(/已加入 Review Inbox/)).toBeNull();
     expect(screen.queryByText(/置信度:/)).toBeNull();
+  });
+
+  const candidate = {
+    candidate_id: 'c1',
+    kind: 'project_fact',
+    action: { kind: 'save_memory' },
+    content: '保留项目约定',
+    scope: { kind: 'workspace', id: 'demo' },
+    status: 'pending',
+    confidence: 0.9,
+    evidence: [{ source: 'auto_memory', quote: '使用中文' }],
+  };
+  it('separates evidence, edit and confirmation from history', async () => {
+    api.listEvidence.mockResolvedValue({ candidates: [candidate] });
+    render(<EvolutionPanel />);
+    expect(await screen.findByText('保留项目约定')).toBeTruthy();
+    expect(screen.queryByText('进化概览')).toBeNull();
+    fireEvent.click(screen.getByText(/查看依据/));
+    expect(screen.getByText('使用中文')).toBeTruthy();
+    fireEvent.click(screen.getByTitle('编辑候选'));
+    fireEvent.change(screen.getByLabelText('建议内容'), { target: { value: '修改约定' } });
+    fireEvent.click(screen.getByTitle('保存编辑'));
+    expect(api.evidenceAction).toHaveBeenCalledWith('edit', 'c1', '修改约定');
+    await act(async () => {});
+    fireEvent.click(screen.getByText('变更记录'));
+    expect(screen.getByText('进化概览')).toBeTruthy();
+    expect(screen.queryByText('保留项目约定')).toBeNull();
+  });
+  it('never displays a late result for another filter', async () => {
+    let resolve: (v: unknown) => void = () => {};
+    api.listEvidence.mockReturnValueOnce(
+      new Promise((r) => {
+        resolve = r;
+      })
+    );
+    render(<EvolutionPanel />);
+    fireEvent.click(screen.getByRole('button', { name: '可撤销' }));
+    await act(async () => {
+      resolve({ candidates: [candidate] });
+    });
+    expect(screen.queryByText(candidate.content)).toBeNull();
+    expect(screen.getByText('当前筛选下没有候选。')).toBeTruthy();
+  });
+  it('provides retry on a read failure instead of showing empty data', async () => {
+    api.listEvidence.mockRejectedValueOnce(new Error('读取中断'));
+    render(<EvolutionPanel />);
+    expect(await screen.findByText(/读取中断/)).toBeTruthy();
+    expect(screen.queryByText('当前筛选下没有候选。')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByText('当前筛选下没有候选。')).toBeTruthy();
   });
 });

@@ -6,6 +6,7 @@ import {
   MoreHorizontal,
   type LucideIcon,
 } from 'lucide-react';
+import type { BuiltinTaskMode } from '../generated/BuiltinTaskMode';
 
 /**
  * Workspace kind → visual identity (icon + color + label).
@@ -75,35 +76,17 @@ export function getWorkspaceKind(kind: string): WorkspaceKindMeta {
   return KIND_MAP[normalized] ?? DEFAULT_KIND;
 }
 
-/**
- * 会话顶部"专业模式"文案。
- *
- * 与工作区名称分开：侧栏说的是用户建的"代码项目"，顶部说的是当前运行的专业
- * 配置。未知 kind 不静默落回标准模式，否则用户会以为专业配置生效了。
- */
-const PROFESSIONAL_MODE_LABEL: Record<string, string> = {
-  general: '标准模式',
-  code: '代码模式',
-  data_analysis: '数据分析模式',
-  research: '学术研究模式',
-  medical: '医学研究模式',
-};
+// 模式名称需要与运行时的 BuiltinTaskMode 对应，工作空间名称与图标沿用原配置。
+const profiles = {
+  general: { label: '标准模式', description: '通用问答、写作和日常任务' },
+  code: { label: '代码模式', description: '阅读代码、实现功能并验证改动' },
+  data_analysis: { label: '数据分析模式', description: '核对数据口径、分析指标并验证结果' },
+  research: { label: '学术研究模式', description: '检索文献、比较研究并核实引用' },
+  medical: { label: '医学研究模式', description: '梳理临床证据、适用范围和局限' },
+} satisfies Record<BuiltinTaskMode, { label: string; description: string }>;
 
-export interface ProfessionalModePresentation {
-  /** 展示文案：已知类型用确认名称，未知类型给出明确提示。 */
-  label: string;
-  /** 未知类型时沿用通用图标，但不冒用标准模式的语义。 */
-  meta: WorkspaceKindMeta;
-  known: boolean;
-}
-
-export function professionalModeFor(
-  kind: string | null | undefined
-): ProfessionalModePresentation | null {
-  if (!kind) return null;
-  const normalized = kind === 'data' ? 'data_analysis' : kind;
-  const label = PROFESSIONAL_MODE_LABEL[normalized];
-  const meta = KIND_MAP[normalized];
-  if (!label || !meta) return { label: '模式待识别', meta: DEFAULT_KIND, known: false };
-  return { label, meta, known: true };
-}
+export const BUILTIN_MODES = (Object.keys(profiles) as BuiltinTaskMode[]).map((builtin) => ({
+  builtin,
+  ...profiles[builtin],
+  meta: getWorkspaceKind(builtin),
+}));

@@ -2280,6 +2280,7 @@ impl RetentionPins {
                     },
                     payload: ConversationInputPayload {
                         channel_binding: None,
+                        task_mode: None,
                         domain_plugin: None,
                         text: String::new(),
                         attachments: Vec::new(),

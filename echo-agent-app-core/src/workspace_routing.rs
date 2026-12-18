@@ -3,7 +3,20 @@
 //! 当用户切换到特定类型的工作区时，自动配置 Agent 以适应该工作区的专业需求；
 //! 只有已经安装且启用的同名 Skill 才会被激活。
 
+use crate::conversation_input::BuiltinTaskMode;
 use crate::workspace::WorkspaceKind;
+
+impl From<&WorkspaceKind> for BuiltinTaskMode {
+    fn from(kind: &WorkspaceKind) -> Self {
+        match kind {
+            WorkspaceKind::Medical { .. } => Self::Medical,
+            WorkspaceKind::Research { .. } => Self::Research,
+            WorkspaceKind::DataAnalysis { .. } => Self::DataAnalysis,
+            WorkspaceKind::Code { .. } => Self::Code,
+            WorkspaceKind::General => Self::General,
+        }
+    }
+}
 use echo_agent::agent::ReactAgent;
 use echo_agent::llm::types::Message;
 
@@ -67,35 +80,45 @@ Outcome: deliver a repository-native change that solves the requested behavior a
 - Add or update tests in proportion to behavioral risk, then run the relevant formatter, type/build checks, tests, and feature targets required by the repository.
 - Completion requires a clear change summary, exact verification evidence, and disclosure of any unverified path. Use only tools actually available in the current context."#;
 
-/// 根据工作区类型配置 Agent
-///
-/// 激活已安装且启用的相关 Skills，并注入专业系统提示词。
-pub async fn configure_agent_for_workspace(agent: &mut ReactAgent, kind: &WorkspaceKind) {
-    let (skills, profile, label): (&[&str], Option<&str>, &str) = match kind {
-        WorkspaceKind::Medical { .. } => (
-            MEDICAL_SKILLS,
-            Some(MEDICAL_RESEARCH_PROMPT),
-            "medical_research",
-        ),
-        WorkspaceKind::Research { .. } => {
-            (RESEARCH_SKILLS, Some(RESEARCH_PROMPT), "academic_research")
+impl BuiltinTaskMode {
+    fn profile(self) -> (&'static [&'static str], Option<&'static str>) {
+        match self {
+            Self::Medical => (MEDICAL_SKILLS, Some(MEDICAL_RESEARCH_PROMPT)),
+            Self::Research => (RESEARCH_SKILLS, Some(RESEARCH_PROMPT)),
+            Self::DataAnalysis => (DATA_SKILLS, Some(DATA_ANALYSIS_PROMPT)),
+            Self::Code => (CODE_SKILLS, Some(CODE_PROMPT)),
+            Self::General => (&[], None),
         }
-        WorkspaceKind::DataAnalysis { .. } => {
-            (DATA_SKILLS, Some(DATA_ANALYSIS_PROMPT), "data_analysis")
-        }
-        WorkspaceKind::Code { .. } => (CODE_SKILLS, Some(CODE_PROMPT), "ai_coding"),
-        WorkspaceKind::General => (&[], None, "general"),
-    };
-
-    for skill in skills {
-        activate_skill_safe(agent, skill).await;
     }
 
-    agent.context().lock().await.replace_projection(
-        WORKSPACE_PROFILE_PROJECTION,
-        profile.map(|prompt| Message::system(prompt.trim().to_string())),
-    );
-    tracing::info!(profile = label, "Workspace routing configured");
+    pub(crate) fn projection(self) -> echo_agent::compression::ContextProjection {
+        echo_agent::compression::ContextProjection::replacing(
+            WORKSPACE_PROFILE_PROJECTION,
+            self.profile()
+                .1
+                .map(|prompt| Message::system(prompt.trim().to_string())),
+        )
+    }
+
+    pub(crate) async fn activate_available(self, agent: &ReactAgent) {
+        for skill in self.profile().0 {
+            if agent.has_skill(skill) {
+                activate_skill_safe(agent, skill).await;
+            }
+        }
+    }
+}
+
+/// 工作空间默认路由与显式选择共用同一组专业提示词和可选技能。
+pub async fn configure_agent_for_workspace(agent: &mut ReactAgent, kind: &WorkspaceKind) {
+    let profile = BuiltinTaskMode::from(kind);
+    profile.activate_available(agent).await;
+    agent
+        .context()
+        .lock()
+        .await
+        .apply_projections(&[profile.projection()]);
+    tracing::info!(profile = ?profile, "Workspace routing configured");
 }
 
 /// 安全地激活 Skill（忽略错误）

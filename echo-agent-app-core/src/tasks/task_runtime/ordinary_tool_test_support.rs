@@ -38,6 +38,7 @@ impl CapturedToolCall {
             .bind_workspace_io_identity(crate::workspace::WorkspaceIoIdentity::global(data_root))?;
         let receipt = crate::state::ScopedWorkspaceIoReceipt::global_for_test(data_root);
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: crate::workspace::WorkspaceExecutionScope::global(data_root),
             workspace_io_receipt: Some(receipt.clone()),
             pool: None,

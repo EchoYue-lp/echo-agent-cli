@@ -290,6 +290,8 @@ interface ConversationState {
   activeId: string | null;
   /** Increments for every explicit new-chat action, including null -> null transitions. */
   newConversationEpoch: number;
+  /** 仅显式新建才重置输入框，选择工作空间时保留正在编辑的内容。 */
+  taskDraftEpoch: number | null;
   /** Whether we're loading a conversation */
   isLoading: boolean;
   loadingId: string | null;
@@ -980,6 +982,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   archivedConversationIds: [],
   activeId: null,
   newConversationEpoch: 0,
+  taskDraftEpoch: null,
   isLoading: false,
   loadingId: null,
   failedHistoryId: null,
@@ -3113,6 +3116,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     bindSubagentRead(null, 'complete');
     set((state) => ({
       activeId: null,
+      taskDraftEpoch: state.newConversationEpoch + 1,
       newConversationEpoch: state.newConversationEpoch + 1,
       isLoading: false,
       loadingId: null,

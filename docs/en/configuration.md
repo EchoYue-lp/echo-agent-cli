@@ -1,5 +1,18 @@
 # EKO Configuration Guide
 
+## Task modes
+
+Open **Settings → Capabilities and extensions → Modes** to see the five built-in
+modes and the workspace default. Choose **New mode**, enter a name, and add a
+prompt or select skills, MCP servers, plugins, Hooks or tools. A tool list
+narrows the permitted tools. Existing permission and approval rules still apply.
+Keep credentials out of prompts.
+
+Custom modes are saved locally for the current workspace. Use **Edit** to change
+or delete one. Saving a new mode here leaves the task selection unchanged.
+Editing a selected mode affects future sends. Deleting it restores the default.
+Submitted messages keep their original settings.
+
 ## Maximum Subagent depth
 
 Use the GUI configuration panel or the EKO-owned top-level YAML value below. Only integers 1, 2 and 3 are accepted; the default is 1. Primary is layer 0. Changes apply to new runs/turns; existing runs, new tasks within them, retries and recovery keep their original binding. Invalid configuration files fail explicitly instead of silently loading defaults.

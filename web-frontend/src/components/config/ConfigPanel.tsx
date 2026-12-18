@@ -182,25 +182,6 @@ export function ConfigPanel() {
         />
       </Section>
 
-      {/* Session */}
-      <Section title="会话">
-        <Field
-          label="超时（分钟）"
-          value={String(
-            edit.channels?.session?.timeout_minutes ?? fullConfig.channels.session.timeout_minutes
-          )}
-          onChange={(v) =>
-            markDirty({
-              channels: {
-                ...edit.channels,
-                session: { ...edit.channels?.session, timeout_minutes: Number(v) },
-              },
-            })
-          }
-          type="number"
-        />
-      </Section>
-
       {/* Logging */}
       <Section title="日志">
         <Field

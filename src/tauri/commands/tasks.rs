@@ -24,7 +24,7 @@ pub struct TaskInfo {
     /// Real-time progress percentage (0.0–100.0) from ProgressBridge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress_pct: Option<f64>,
-    /// Current phase name (e.g., "thinking", "web_search", "completed").
+    /// Current phase name (e.g., "thinking", "tool", "completed").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress_phase: Option<String>,
     /// Human-readable progress message (e.g., "Iteration 3", "Using: arxiv_search").

@@ -1482,7 +1482,7 @@ dependencies = [
 
 [[package]]
 name = "echo-agent-app-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "echo-agent-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1661,10 +1661,12 @@ dependencies = [
 name = "echo_integration"
 version = "0.2.0"
 dependencies = [
+ "aes",
  "async-stream",
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "cbc",
  "chrono",
  "dashmap",
  "dotenvy",
@@ -1675,8 +1677,10 @@ dependencies = [
  "prost",
  "rand 0.9.5",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "subtle",
  "tokio",

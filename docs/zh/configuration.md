@@ -2,14 +2,42 @@
 
 ## GUI 设置入口
 
-打开设置仍默认进入“模型”，用于管理供应商和默认模型，不增加总览页。“基础与扩展”中的
-“基础配置”直接打开智能体层数、系统提示词等常用应用配置，无需先展开“高级”。
-Worktree 和实验性自进化仍在侧栏“高级”分组。
-IM 渠道、定时任务、工具与权限继续使用各自原入口。基础配置沿原保存接口持久化并读取
-后端保存结果，不改变运行中任务或既有恢复的配置绑定。
+打开设置默认进入“模型”，可以在这里管理供应商和默认模型。设置导航分为四组。
 
-QQ、飞书和个人微信统一从“设置 → 基础与扩展 → IM 渠道”管理；主侧栏的“IM 渠道”快捷入口
-也打开同一页面。渠道页保留设置分类导航；基础配置不再显示IM渠道区块、跳转按钮或QQ、飞书
+| 分组 | 菜单 |
+| --- | --- |
+| 基础 | 模型、基础配置、IM 渠道 |
+| 能力与扩展 | 模式、工具与权限、MCP、技能、插件 |
+| 智能与自动化 | 记忆与自进化、定时任务、Hooks |
+| 高级（默认折叠） | 数据备份与恢复、运行诊断、沙箱、Worktree |
+
+“基础配置”直接打开智能体层数、系统提示词等常用应用配置，无需先展开“高级”；基础配置沿原保存接口
+持久化并读取后端保存结果，不改变运行中任务或既有恢复的配置绑定。旧入口不再拥有独立设置页：
+`sessions`、`archives` 兼容映射到“数据备份与恢复”，`compress`、`audit`、`observability` 映射到
+“运行诊断”，`evolution` 映射到“记忆与自进化”；直接打开旧 ID 或高级设置项时会自动展示高级分组，
+不产生空白设置页。
+
+**设置 → 能力与扩展 → 模式** 列出五种只读的内置模式，并标出工作空间的默认模式。
+点击“新建模式”，填写名称，再填写提示词或选择至少一项能力。可以选择技能、MCP、插件、
+Hooks 和工具调用。工具清单留空时沿用已有权限，指定后仅在原有权限范围内使用所选工具，
+审批规则照常生效。请勿在提示词中填写密钥。
+
+自定义模式保存在本机当前工作空间。点击自定义模式旁的“编辑”可修改或删除它。
+从设置直接保存的新模式需要回到任务中选择。编辑当前选中的模式会更新后续发送的内容，
+删除它会恢复工作空间默认模式。已提交的消息保留原模式。
+
+“记忆与自进化”提供记忆管理和自进化两个入口。打开自进化先看学习建议，可展开全部依据、核对适用范围，再编辑、采纳或拒绝。可撤销的采纳项、过期建议、长期记忆、协作规则、技能和变更记录分别查看。读取失败可单独重试。
+
+“运行诊断”以页内标签
+组合原运行观测与审计日志，保留审批和工具风险记录；“数据备份与恢复”承载原会话页中的应用备份/恢复
+表单，保留创建、恢复、外部依赖显示与错误处理。
+
+会话检查点不再位于设置页：左侧会话列表的每条会话提供“会话检查点”入口，打开弹层后沿用原列表、
+创建与恢复能力。左侧列表底部提供“已归档会话”入口，复用原归档面板恢复或永久删除会话。上下文压缩
+位于聊天输入框的上下文用量区域，通过“上下文压缩”按钮打开原压缩面板；设置中不再保留“压缩”入口。
+
+QQ、飞书、钉钉、个人微信和企业微信统一从“设置 → 基础 → IM 渠道”管理；主侧栏的“IM 渠道”快捷入口
+也打开同一页面。渠道页保留设置分类导航；基础配置不再显示IM渠道区块、跳转按钮或QQ、飞书、钉钉
 表单。该页保留启用、App ID、密钥和飞书连接模式等配置，
 以及连接、断开、应用配置并重连。密钥留空保留已存值，只有明确选择清除才移除；保存
 失败保留当前草稿。保存配置与真实连接状态分别确认，保存成功不代表渠道在线。
@@ -24,7 +52,7 @@ QQ、飞书和个人微信统一从“设置 → 基础与扩展 → IM 渠道�
 
 ## 最大子智能体层数
 
-在 GUI“设置 → 基础配置”或 Echo 独有的顶层 YAML 字段中设置。只接受整数 1、2、3，默认 1；主智能体为第 0 层。仅对新运行/turn 生效，已运行任务及同 Run 新任务、重试和恢复保持原绑定。非法配置文件明确失败，不静默加载默认配置。
+在 GUI“设置 → 基础 → 基础配置”或 Echo 独有的顶层 YAML 字段中设置。只接受整数 1、2、3，默认 1；主智能体为第 0 层。仅对新运行/turn 生效，已运行任务及同 Run 新任务、重试和恢复保持原绑定。非法配置文件明确失败，不静默加载默认配置。
 
 ```yaml
 max_subagent_depth: 1
@@ -245,6 +273,11 @@ Echo 对用户配置的 MCP 不做权限级拦截。stdio 命令只做明显输�
 
 浏览器自动化通过用户自行配置的 MCP 服务提供；应用不再内置或自动启动 Playwright MCP。
 
+Echo 当前不提供内置联网搜索：应用装配时移除框架内置 `web_search`，它不会出现在工具目录或
+首轮可见工具中。已知 URL 使用 `web_fetch`/`web_extract`；需要搜索时由用户配置的 MCP 搜索
+工具提供，并按实际注册的暴露名出现在工具目录。Provider 原生搜索尚未接入，留待后续单独的
+Provider 能力验证。
+
 ## Hooks 与 Webhooks
 
 Hook 合并顺序从低到高：
@@ -316,7 +349,7 @@ Echo 使用当前项目标准 `AGENTS.md` / `AGENTS.override.md` 的 root-to-cwd
 
 ## Channel
 
-QQ 和飞书在 GUI 的“IM 渠道”页编辑，底层配置仍位于 `channels`，复用原渠道配置版本
+QQ、飞书和钉钉在 GUI 的“IM 渠道”页编辑，底层配置仍位于 `channels`，复用原渠道配置版本
 与保存接口；不需要在基础配置重复录入。环境变量覆盖：
 
 ```bash
@@ -324,7 +357,25 @@ QQ_APP_ID=...
 QQ_CLIENT_SECRET=...
 FEISHU_APP_ID=...
 FEISHU_APP_SECRET=...
+DINGTALK_CLIENT_ID=...
+DINGTALK_CLIENT_SECRET=...
 ```
+
+在 **IM 渠道** 选择卡片。个人微信扫码后在手机上确认。QQ 也支持扫码，绑定凭据保存在本机。需要手动输入 QQ 凭据时，先取消当前扫码，再选择更多连接方式。企微提供扫码、手动配置以及对话范围管理。点击 **保存并连接** 会启用该渠道并尝试启动。高级设置可独立保存。**断开** 仅停止当前实例，**停用渠道** 会保留本机凭据并关闭下次自动连接。
+
+### URL 回调和空闲时间
+
+QQ、飞书和钉钉默认采用长连接。回调模式需要平台能访问的 HTTPS 地址。建议将 HTTPS 入口转发到回环地址，透传原始正文、查询参数及平台签名头。监听成功后，请在平台验证回调，再发送一条测试消息确认回复。Echo 不会自动建立公网隧道。
+
+| 渠道 | 本机默认入口 | 回调验证 |
+| --- | --- | --- |
+| QQ | `127.0.0.1:9001/webhook/qqbot` | App Secret，平台地址挑战和事件签名 |
+| 飞书 | `127.0.0.1:9000/webhook/feishu` | Verification Token，加密时还需 Encrypt Key |
+| 钉钉 | `127.0.0.1:9002/webhook/dingtalk` | 加密回调 Token、43 位 AES Key，接收方须与应用 Client ID 一致 |
+
+QQ 和钉钉的回调设置在各自的 `webhook` 下，使用 `enabled`、`bind`、`path`，钉钉还需要 `token` 和 `aes_key`。飞书使用 `mode`、`webhook_bind`、`webhook_path`、`webhook_verification_token` 和可选的 `webhook_encrypt_key`。请勿分享二维码、密钥或配置文件。
+
+`channels.session.auto_reset` 默认开启，`timeout_minutes` 默认 60。可在 IM 渠道底部按分钟或小时调整，关闭开关仍保留时长。新策略在各渠道下次连接时生效。下一次消息到达时按空闲状态判断是否开启新对话，活跃工作和正在投递的回复不会被超时清理中断。
 
 飞书支持 `long_poll` 与 `webhook`。Channel 是完整 Agent surface，使用与GUI及原后台触发相同的chat driver、TaskRuntime、HITL 和 memory 权威。framework 与 Echo 都按
 `channel_id + conversation_id + sender_id` 隔离会话；同一群聊的不同 sender 不共享 Agent
@@ -332,6 +383,12 @@ FEISHU_APP_SECRET=...
 identity，但保留稳定产品 transcript 与 TaskRun；旧 incarnation 在 foreground/lease 与 pool
 retirement barrier 后被精确回收。reset 不是产品历史擦除；删除产品 conversation 时才会清理该
 scope 的全部 incarnation checkpoint/transcript 和稳定 transcript。
+
+### 钉钉
+
+钉钉使用 `channels.dingtalk` 的 `enabled`、`client_id` 和 `client_secret`；这三个字段对应企业内部应用机器人的 Stream 模式，可手写或在 IM 渠道页保存。配置只保存在本机。保存成功或启动任务成功不代表在线：页面仅在原传输观察为 `ready` 且证据为 `dingtalk_stream_connected` 时显示“钉钉 Stream 长连接已确认”。
+
+入口只接受单聊和群内 @ 机器人的文字消息（含富文本文字与语音识别结果），以 `staff:<senderStaffId>`（缺失时 `sender:<senderId>`）隔离发送者、以 `conversationId` 区分会话。回复使用随入站消息下发的短期 `sessionWebhook`，只保留在当前实例的内存中；网络中断后同一实例会重新注册，已有回复地址仍按原时间过期。过期、重启或手动重建实例后，需要新消息刷新地址。定时任务和后台任务不会使用该地址。定时任务可另选钉钉主动通知，使用企业内部应用的 Client ID 作为 robotCode。平台接纳以 HTTP 成功且 `errcode == 0` 为准；明确拒绝不重发，无响应或无法确认的响应为 Unknown。互动卡片和媒体收发暂未支持。
 
 ### 个人微信（源码候选，待编译与原生验收）
 
@@ -354,14 +411,33 @@ channels:
 首版一个 active 账号，只接受扫码本人对应的 direct 单聊文字进入原 Agent/TaskRun/HITL；换账号不借旧 context、会话或 HITL 身份。
 群聊、媒体及混合媒体不执行残余文字。不安装 OpenClaw Gateway，也不接管桌面微信。
 
-定时任务页可为准确的 task definition 启用微信结果通知，目标为已连接账号的扫码本人；需先从手机发过单聊以取得原 context reference。
-`notifications` 属于 Echo 配置，不向通用 CronTask 添加产品字段。原 occurrence 准入在同一 TaskRuntime journal 提交中冻结 account、credential generation、peer、context reference、workspace、channel conversation 和 definition。
-之后改配置、切项目或重新授权不重选已准入目标。真实完成结果与产物引用沿原 DeliveryLedger/TaskRuntime journal 投递；通知失败或 Unknown 不改任务结果、不重跑 prompt，潜在已发送的 Unknown 不自动重发。
+定时任务可以用标准 5 段 Cron、单次 `at` 或经 Cron 表达的 `every_minutes` 创建；星期语义为
+`0/7=Sunday, 1=Monday..6=Saturday`，任务时区默认本机时区并支持 `UTC`/固定偏移。下次执行时间
+由后端在任务时区计算并返回，任务卡片和 Agent 工具显示真实结果；创建、编辑与预览共用同一
+校验。Agent 通过 `schedule_create`、`schedule_list`、`schedule_update`、`schedule_pause`、
+`schedule_delete`、`schedule_run` 管理真实任务，工具创建的任务绑定当前会话工作区。
+
+通知设置与任务执行状态分开。新通知以稳定 `task_id` 保存；旧 `definition_id` 键保留只读兼容
+查找，下一次显式保存会迁移到 `task_id`。从「设置 → 定时任务」选择通知渠道和接收人，或先保存为暂停任务。
+通过对话创建时，未指定渠道会触发选择。后台通知配置独立生效。个人微信目标为已连接账号
+的扫码本人，需先从手机发过单聊以取得原 context reference；企业微信目标须经授权校验。没有
+可用 IM 目的地时，Agent 创建的任务保持未启用，GUI 创建会返回明确提示。恢复已暂停任务或在
+GUI 中启用用户任务同样要求已验证的通知绑定；插件监控等内部任务不经过该用户工具约束。
+
+`timezone` 与 `metadata` 是框架 `CronTask` 的通用字段；Echo 只在 `metadata` 中写入业务
+`workspace_id` 与 `schedule_kind`，并把通知策略保留在 Echo 配置中，不向框架写入产品字段。
+原 occurrence 准入在同一 TaskRuntime journal 提交中冻结 account、credential generation、
+peer、context reference、workspace、channel conversation 和 definition；之后改配置、切项目
+或重新授权不重选已准入目标。任务属于哪个工作区由创建时 metadata 决定，GUI 焦点不会改道。
+
+成功和失败执行都沿原 DeliveryLedger/TaskRuntime journal 投递。失败通知只有在该失败通知
+已被接纳后才进入恢复扫描，不向升级前的历史失败任务回填。通知失败或 Unknown 不改任务结果、
+不重跑 prompt，潜在已发送的 Unknown 不自动重发；应用退出、关机或休眠期间错过的触发不补执行。
 窗口、额度、无 context 或重启后主动发送是否被服务接受均须实际验证，不能承诺必达。
 
 控制完成依据原效果 owner 的类型化结果，不依据渲染文字或流 EOF。原 owner 确认未准入时，同一 provider ID/payload 持久 Deferred，暂不 ACK 以便重试；部分或不明效果先持久记录 Unknown，再发布恢复回执，不能自动重放。原生渠道命令显式使用 snake_case 参数，与既有 endpoints、Tauri bridge 一致。
 
-原已配置渠道启动完成后，恢复入口扫描全局及已登记 workspace 的原 Completed run journal，使用冻结 occurrence/target 身份补回从未开始的通知义务，不重跑 prompt、不改变 TaskRun Completed。既有 Accepted 不重发，已开始且效果不明仍保留 Unknown；缺失身份或持久化证明继续报告诊断。
+原已配置渠道启动完成后，恢复入口扫描全局及已登记 workspace 的原 Completed run journal，以及已接纳过失败通知且交付记录仍未终态的 Failed run；使用冻结 occurrence/target 身份补回从未开始的通知义务，不重跑 prompt、不改变原 TaskRun 终态。升级前没有交付记录的 Failed run 不回填。既有 Accepted 不重发，已开始且效果不明仍保留 Unknown；缺失身份或持久化证明继续报告诊断。
 
 原 input pump 的微信回复 route 在等待 claim 时只保留 receiver、精确消息 context 和 fenced 消息模板数据，不保留 response task、SessionStreamReceipt 或 delivery permit。原单一 pump claim 后才并行驱动同一 foreground 与回复 consumer，通过原 bounded sender 投递；不新建微信 inbox。context 的显式 None 也按原消息身份固定，不借之后的 peer token。
 

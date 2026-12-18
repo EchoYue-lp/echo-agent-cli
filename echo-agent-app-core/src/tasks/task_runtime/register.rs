@@ -19,7 +19,7 @@ pub async fn register_run_tools_on_agent(agent_handle: &AgentHandle, store: Arc<
         .await;
     agent_handle
         .write(|agent| {
-            crate::infra::remove_application_graph_tools(agent);
+            crate::infra::remove_application_retired_tools(agent);
             agent.add_tool(Box::new(WorkTodoUpdateTool::new(store.clone())));
             agent.add_tool(Box::new(WorkTodoListTool::new(store.clone())));
             agent.add_tool(Box::new(CheckRunStatusTool));
@@ -79,6 +79,31 @@ mod tests {
             weak_agent.upgrade().is_none(),
             "run tools retained their owning Agent"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn registration_removes_builtin_web_search_and_keeps_web_fetch()
+    -> std::result::Result<(), String> {
+        // 延迟装配同样裁剪内置 web_search，避免其它组合在首轮后重新获得搜索能力。
+        let agent = echo_agent::agent::ReactAgentBuilder::new()
+            .llm_client(Arc::new(echo_agent::testing::MockLlmClient::new()))
+            .system_prompt("ordinary work and web access")
+            .enable_tools()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let handle = AgentHandle::new(agent);
+        let before = handle.read(|agent| agent.tool_names()).await;
+        assert!(before.iter().any(|name| name == "web_search"));
+        assert!(before.iter().any(|name| name == "web_fetch"));
+        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
+        register_run_tools_on_agent(&handle, store).await;
+        let after = handle.read(|agent| agent.tool_names()).await;
+        assert!(!after.iter().any(|name| name == "web_search"));
+        assert!(after.iter().any(|name| name == "web_fetch"));
+        let prompt = handle.read(|agent| agent.current_system_prompt()).await;
+        assert!(prompt.contains("## Web Access"));
+        assert!(!prompt.contains("web_search"));
         Ok(())
     }
 }

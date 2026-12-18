@@ -612,6 +612,7 @@ async fn start_turn_on_runtime(
         })
     });
     let resources = Arc::new(ChatResources {
+        notification_source: None,
         execution_scope: runtime.execution_scope().clone(),
         workspace_io_receipt: Some(runtime.workspace_io_receipt()),
         pool: runtime.pool(),

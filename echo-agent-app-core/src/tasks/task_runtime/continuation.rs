@@ -87,6 +87,7 @@ impl ContinuationLauncher {
         Self {
             fallback_agent: self.fallback_agent.clone(),
             resources: Arc::new(ChatResources {
+                notification_source: None,
                 execution_scope: self.resources.execution_scope.clone(),
                 workspace_io_receipt: self.resources.workspace_io_receipt.clone(),
                 pool: self.resources.pool.clone(),
@@ -197,6 +198,7 @@ impl TaskContinuationRuntime {
             .continuation_sink()
             .unwrap_or_else(|| resources.sink.clone());
         let retained = Arc::new(ChatResources {
+            notification_source: None,
             execution_scope: resources.execution_scope.clone(),
             workspace_io_receipt: resources.workspace_io_receipt.clone(),
             pool: resources.pool.clone(),
@@ -930,6 +932,7 @@ async fn drive_continuation_turn(
     cancel: CancellationToken,
 ) -> Result<crate::chat_driver::RunTurnDriveOutcome, crate::chat_driver::ChatTurnError> {
     let resources = Arc::new(ChatResources {
+        notification_source: None,
         execution_scope: launcher.resources.execution_scope.clone(),
         workspace_io_receipt: launcher.resources.workspace_io_receipt.clone(),
         pool: launcher.resources.pool.clone(),
@@ -1416,6 +1419,7 @@ mod tests {
         )?;
         let cancel = lease.cancellation_token();
         let resources = Arc::new(ChatResources {
+            notification_source: None,
             execution_scope,
             workspace_io_receipt: None,
             pool: None,
@@ -1651,6 +1655,7 @@ mod tests {
         let agent = AgentHandle::new(raw);
         let cancel = CancellationToken::new();
         let resources = Arc::new(ChatResources {
+            notification_source: None,
             execution_scope,
             workspace_io_receipt: None,
             pool: None,
@@ -1891,6 +1896,7 @@ mod tests {
                 .map_err(|error| error.to_string())?,
         );
         let resources = Arc::new(ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -2288,6 +2294,7 @@ mod tests {
                 .map_err(|error| error.to_string())?,
         );
         let resources = Arc::new(ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -2376,6 +2383,7 @@ mod tests {
         );
         let renderer_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let resources = Arc::new(ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -2568,6 +2576,7 @@ mod tests {
         let (drop_entered_tx, drop_entered_rx) = std::sync::mpsc::sync_channel(1);
         let (drop_release_tx, drop_release_rx) = std::sync::mpsc::sync_channel(1);
         let resources = Arc::new(ChatResources {
+            notification_source: None,
             execution_scope: test_execution_scope(),
             workspace_io_receipt: None,
             pool: None,
@@ -2671,6 +2680,7 @@ mod tests {
         ))));
         let agent = AgentHandle::new(raw);
         let resources = Arc::new(ChatResources {
+            notification_source: None,
             execution_scope,
             workspace_io_receipt: None,
             pool: None,

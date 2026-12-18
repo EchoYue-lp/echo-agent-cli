@@ -1,50 +1,52 @@
 import { type ComponentProps, useEffect, useId, useRef, useState } from 'react';
 import type { Workspace } from '../../api/endpoints';
-import { professionalModeFor, type ProfessionalModePresentation } from '../../lib/workspaceKinds';
+import { Check, ChevronDown, Layers3, Plus } from 'lucide-react';
+import type { TaskMode } from '../../generated/TaskMode';
+import { BUILTIN_MODES } from '../../lib/workspaceKinds';
+import { builtinMode, defaultMode, modeStorageKey, savedModes } from '../../lib/taskModes';
 import type {
   SubagentRuntimeRecord,
   SubagentScopeSummary,
 } from '../../lib/conversationRuntimePresentation';
 import { SubagentStatusPopover } from './SubagentStatusPopover';
 
-/**
- * 主会话顶部：标题 + 专业模式 + 子智能体摘要 + 既有操作。
- *
- * 模式文案来自当前工作区配置（`workspaceStore.current.kind`），不读右栏正在查看
- * 的历史 run。切换未完成时只显示"正在切换"，避免短暂显示上一个工作区的专业模式。
- * 点击模式只展开简短说明：标签表示配置来源，不代表相关 Skill 已经安装或执行成功。
- */
-
-/** 工作区 kind 是带标签的联合值；历史数据里也可能是裸字符串。 */
-function workspaceKindValue(workspace: Workspace | null): string | null {
-  if (!workspace) return 'general';
-  const kind = workspace.kind as unknown;
-  if (typeof kind === 'string') return kind;
-  if (kind && typeof kind === 'object' && typeof (kind as { type?: unknown }).type === 'string')
-    return (kind as { type: string }).type;
-  return null;
-}
-
-function modeIcon(presentation: ProfessionalModePresentation) {
-  const Icon = presentation.meta.icon;
-  return <Icon size={13} style={{ color: presentation.meta.color }} aria-hidden="true" />;
-}
+type ModeSelection = {
+  mode?: TaskMode;
+  onSelectMode?: (mode?: TaskMode) => void;
+  onCreateMode?: () => void;
+};
 
 function ProfessionalModeChip({
   workspace,
   switching,
-}: {
+  mode,
+  onSelectMode,
+  onCreateMode,
+}: ModeSelection & {
   workspace: Workspace | null;
   switching: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const [modes, setModes] = useState<TaskMode[] | null>([]);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const panelId = useId();
-  const presentation = switching ? null : professionalModeFor(workspaceKindValue(workspace));
+  const workspaceMode = defaultMode(workspace);
+  const active = mode ? BUILTIN_MODES.find((item) => item.builtin === mode.builtin) : workspaceMode;
+  const label = switching ? '正在切换' : (mode?.name ?? active?.label ?? '模式待识别');
+  const Icon = !switching && active && active.builtin !== 'general' ? active.meta.icon : Layers3;
 
+  const closeMenu = () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+  const choose = (value?: TaskMode) => {
+    onSelectMode?.(value);
+    closeMenu();
+  };
   useEffect(() => {
     if (!open) return;
+    rootRef.current?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus();
     const onPointerDown = (event: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false);
     };
@@ -61,48 +63,130 @@ function ProfessionalModeChip({
     };
   }, [open]);
 
-  if (!switching && !presentation) return null;
-
-  const label = switching ? '正在切换' : (presentation?.label ?? '模式待识别');
+  const optionClass =
+    'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-left hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--accent-bg)]';
   return (
-    <div ref={rootRef} className="relative shrink-0">
+    <div ref={rootRef} className="relative min-w-0 shrink-0">
       <button
         ref={triggerRef}
         type="button"
+        aria-label={label}
+        aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        onClick={() => setOpen((value) => !value)}
         disabled={switching}
         title={label}
-        className="flex h-7 items-center gap-1 rounded-md border border-[var(--border-secondary)] px-1.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none disabled:opacity-60"
+        onClick={() => {
+          if (!open) setModes(savedModes(modeStorageKey(workspace)));
+          setOpen(!open);
+        }}
+        className="flex h-8 max-w-44 items-center gap-1.5 rounded-full border border-[var(--border-secondary)] bg-[var(--bg-secondary)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-60 @max-[460px]:max-w-28 @max-[370px]:px-2"
       >
-        {presentation ? (
-          modeIcon(presentation)
-        ) : (
-          <span
-            className="h-2 w-2 animate-pulse rounded-full bg-[var(--accent)]"
-            aria-hidden="true"
-          />
-        )}
-        <span className="truncate @max-[620px]:hidden">{label}</span>
+        <Icon
+          size={14}
+          className="shrink-0"
+          style={{ color: switching ? undefined : (active?.meta.color ?? 'var(--accent)') }}
+          aria-hidden
+        />
+        <span className="truncate @max-[300px]:hidden">{label}</span>
+        <ChevronDown size={13} aria-hidden className="shrink-0 text-[var(--text-tertiary)]" />
       </button>
-      {open && presentation && (
+      {open && !switching && (
         <div
           id={panelId}
           role="dialog"
-          aria-label="专业模式说明"
-          className="absolute left-0 top-full z-40 mt-1 w-[260px] rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 shadow-lg"
+          aria-label="选择任务模式"
+          className="absolute right-0 top-full z-40 mt-2 flex max-h-[calc(100dvh-5rem)] w-64 max-w-[calc(100vw-2rem)] flex-col rounded-xl border border-[var(--border-primary)] bg-[var(--bg-primary)] p-1.5 text-[13px] text-[var(--text-primary)] shadow-lg @max-[560px]:-right-16"
         >
-          <p className="text-[12px] font-medium text-[var(--text-primary)]">{presentation.label}</p>
-          <p className="mt-1 text-[11px] leading-4 text-[var(--text-secondary)]">
-            {presentation.known
-              ? presentation.meta.desc
-              : '当前工作区类型无法识别为已知专业模式，请检查工作区配置。'}
-          </p>
-          <p className="mt-1 text-[10px] leading-4 text-[var(--text-tertiary)]">
-            模式只表示当前工作区的专业配置；相关 Skill
-            是否已安装、启用或执行成功需在各技能页面确认。
-          </p>
+          <div className="min-h-0 max-h-[60vh] overflow-y-auto">
+            <div className="px-2.5 py-1.5 text-xs text-[var(--text-tertiary)]">内置模式</div>
+            {BUILTIN_MODES.map(({ builtin, label, description, meta }) => {
+              const selected = active?.builtin === builtin;
+              const isDefault = workspaceMode?.builtin === builtin;
+              const ModeIcon = builtin === 'general' ? Layers3 : meta.icon;
+              return (
+                <button
+                  key={builtin}
+                  type="button"
+                  aria-label={label}
+                  title={description}
+                  aria-pressed={selected}
+                  className={optionClass}
+                  onClick={() =>
+                    selected
+                      ? closeMenu()
+                      : choose(isDefault ? undefined : builtinMode(builtin, label))
+                  }
+                >
+                  <ModeIcon size={15} style={{ color: meta.color }} aria-hidden />
+                  {label}
+                  {isDefault && (
+                    <span className="text-[11px] text-[var(--text-tertiary)]">默认</span>
+                  )}
+                  {selected && (
+                    <Check
+                      size={15}
+                      className="ml-auto shrink-0 text-[var(--accent)]"
+                      aria-hidden
+                    />
+                  )}
+                </button>
+              );
+            })}
+            {modes === null ? (
+              <p role="alert" className="p-2 text-xs text-[var(--color-error)]">
+                无法读取自定义模式，请检查本机存储
+              </p>
+            ) : (
+              modes.length > 0 && (
+                <>
+                  <div className="mt-1 border-t border-[var(--border-secondary)] px-2.5 pb-1 pt-2.5 text-xs text-[var(--text-tertiary)]">
+                    自定义模式
+                  </div>
+                  {modes.map((item) => {
+                    const selected = !mode?.builtin && mode?.name === item.name;
+                    return (
+                      <button
+                        key={item.name}
+                        type="button"
+                        title={item.name}
+                        className={optionClass}
+                        onClick={() => (selected ? closeMenu() : choose(item))}
+                        aria-pressed={selected}
+                      >
+                        <Layers3
+                          size={15}
+                          className="shrink-0 text-[var(--text-tertiary)]"
+                          aria-hidden
+                        />
+                        <span className="truncate">{item.name}</span>
+                        {selected && (
+                          <Check
+                            size={15}
+                            className="ml-auto shrink-0 text-[var(--accent)]"
+                            aria-hidden
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </>
+              )
+            )}
+          </div>
+          <div className="mt-1 border-t border-[var(--border-secondary)] pt-1">
+            <button
+              type="button"
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 font-medium text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+              onClick={() => {
+                closeMenu();
+                onCreateMode?.();
+              }}
+            >
+              <Plus size={15} aria-hidden />
+              新建模式
+            </button>
+          </div>
         </div>
       )}
     </div>
@@ -112,11 +196,14 @@ function ProfessionalModeChip({
 export function ConversationRuntimeHeader({
   workspace,
   switching = false,
+  mode,
+  onSelectMode,
+  onCreateMode,
   summary,
   runs,
   onOpenSubagent,
   history,
-}: {
+}: ModeSelection & {
   workspace: Workspace | null;
   switching?: boolean;
   summary: SubagentScopeSummary;
@@ -125,8 +212,15 @@ export function ConversationRuntimeHeader({
   history?: ComponentProps<typeof SubagentStatusPopover>['history'];
 }) {
   return (
-    <div className="flex min-w-0 shrink items-center gap-1">
-      <ProfessionalModeChip workspace={workspace} switching={switching} />
+    <div className="flex min-w-0 shrink-0 items-center gap-1">
+      <ProfessionalModeChip
+        key={switching ? 'switching' : modeStorageKey(workspace)}
+        workspace={workspace}
+        switching={switching}
+        mode={mode}
+        onSelectMode={onSelectMode}
+        onCreateMode={onCreateMode}
+      />
       <SubagentStatusPopover
         summary={summary}
         runs={runs}

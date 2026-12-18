@@ -26,7 +26,7 @@ Echo 是一个生产级的通用 Agent 产品，基于 Rust 生态构建，以 *
 - 🤖 **桌面主入口**：Tauri GUI；IM 收发和 cron 继续沿共享 app-core 运行
 - 🔄 **长程任务支持**：保存记录、进度追踪与人机协作；进程中断后以新 Run 接续
 - 🧩 **可扩展架构**：MCP 服务器、插件系统（PluginRegistry）、技能管理
-- 📡 **IM 通道集成**：支持 QQ Bot、飞书（飞书 webhook/long_poll 模式）
+- 📡 **IM 通道集成**：支持 QQ Bot（扫码或手动）、飞书、钉钉（支持长连接或 URL 回调）、企业微信与个人微信
 - 🔗 **Hooks 系统**：可配置的事件钩子，支持自定义工作流
 - 🎨 **现代化 GUI**：React + Tailwind CSS + typed Tauri IPC 实时投影
 - 🧠 **统一记忆系统**：User / Project / Local 三层记忆，支持自动提取
@@ -240,10 +240,20 @@ echo-agent-cli 启用以下 echo-agent 框架 features：
 | `human-loop`              | 人机协作循环          |
 | `subagent`                | 子 Agent 编排         |
 | `git` / `shell` / `files` | 编码与本地执行工具    |
-| `web` / `media` / `chart` | Web、多模态与图表工具 |
+| `web` / `media` / `chart` | 网页抓取、多模态与图表工具（Echo 装配不注册内置 `web_search`） |
 | `research` / `rag`        | 学术研究与检索能力    |
 
+Echo 保留框架 `web` feature 的 `web_fetch`/`web_extract` 用于抓取已知 URL；应用装配时通过
+`remove_tool` 移除内置 `web_search`，因此不提供内置联网搜索，系统提示也不得虚构搜索能力。
+需要搜索时由用户自行配置的 MCP 搜索工具提供；模型 Provider 原生搜索尚未接入，留待单独的
+Provider 能力验证。
+
 Echo App Core 启用 Framework 的 `sqlite` feature。Echo 的会话、运行状态、记忆和 TaskRun 由应用所属的 SQLite 数据库持久化。Framework 的独立消费者仍可按需选择 File、InMemory 或 SQLite。
+
+定时任务可通过对话中的 Agent 工具创建、修改、暂停/恢复、删除或立即运行；任务绑定创建时的
+工作区与任务时区，到期按冻结的 occurrence 执行。通知默认使用原 IM 会话或配置的微信/企业微信
+目的地，未绑定通知时任务保持未启用；成功与失败执行都有独立结果通知。退出、关机或休眠期间
+错过的触发不补执行。详见 [定时任务与 Agent 工具](docs/zh/guides/scheduled-agent-tasks.md)。
 
 ---
 

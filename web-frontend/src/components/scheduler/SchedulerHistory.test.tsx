@@ -141,7 +141,7 @@ it('observes notification status only for the run identified by a loaded history
   expect(notificationResult).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: '读取运行历史' }));
   expect(await screen.findByText('微信结果通知失败')).toBeTruthy();
-  expect(notificationResult).toHaveBeenCalledWith('history-run-original');
+  expect(notificationResult).toHaveBeenCalledWith('history-run-original', 'workspace-original');
   expect(history).toHaveBeenCalledTimes(1);
   expect(screen.queryByText('微信已接受结果通知')).toBeNull();
 });

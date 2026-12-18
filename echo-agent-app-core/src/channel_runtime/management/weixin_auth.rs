@@ -284,6 +284,27 @@ impl ChannelRuntime {
         definition_id: &str,
         expected_revision: &str,
     ) -> Result<crate::config::WeixinNotificationConfig, String> {
+        let workspace_id = self.weixin_workspace_id()?;
+        self.capture_weixin_notification_for_workspace(
+            definition_id,
+            expected_revision,
+            &workspace_id,
+        )
+        .await
+    }
+
+    /// Capture the connected personal Weixin destination for a task in the
+    /// explicit workspace. The channel account is global, while the frozen
+    /// target belongs to the run's original workspace.
+    pub async fn capture_weixin_notification_for_workspace(
+        &self,
+        definition_id: &str,
+        expected_revision: &str,
+        workspace_id: &str,
+    ) -> Result<crate::config::WeixinNotificationConfig, String> {
+        if workspace_id.is_empty() || workspace_id.trim() != workspace_id {
+            return Err("notification workspace is invalid".to_string());
+        }
         let _operation = self.operation.lock().await;
         let state = self.state()?;
         let (config, revision) = state.config.configuration_snapshot().await;
@@ -302,7 +323,6 @@ impl ChannelRuntime {
         let conversation =
             echo_agent::channels::weixin::encode_target(&account.account_id, &account.user_id)
                 .map_err(|_| "Weixin destination is invalid".to_string())?;
-        let workspace_id = self.weixin_workspace_id()?;
         let context = handle
             .capture_context(&conversation)
             .await
@@ -318,7 +338,7 @@ impl ChannelRuntime {
             peer_id: account.user_id.clone(),
             context_ref: serde_json::to_string(&context)
                 .map_err(|_| "Unable to freeze Weixin context reference".to_string())?,
-            workspace_id,
+            workspace_id: workspace_id.to_string(),
             channel_conversation: conversation,
         })
     }
@@ -352,6 +372,16 @@ impl ChannelRuntime {
         channel: ManagedChannel,
         config: &crate::config::ChannelsConfig,
     ) -> Result<ConstructedPlugin, String> {
+        #[cfg(test)]
+        if matches!(channel, ManagedChannel::Feishu) && self.feishu_fixture_address.is_some() {
+            return super::feishu_plugin(config, self.feishu_fixture_address)
+                .map(|plugin| (plugin, None));
+        }
+        #[cfg(test)]
+        if matches!(channel, ManagedChannel::Dingtalk) {
+            return super::dingtalk_plugin(&config.dingtalk, self.dingtalk_fixture_address)
+                .map(|plugin| (plugin, None));
+        }
         if matches!(channel, ManagedChannel::Wecom) {
             return self
                 .construct_wecom(&config.wecom)

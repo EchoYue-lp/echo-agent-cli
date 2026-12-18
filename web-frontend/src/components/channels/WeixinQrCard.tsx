@@ -37,8 +37,10 @@ export function WeixinQrCard({
   connection,
   connectionLabel,
   onControl,
+  startOnOpen = false,
 }: {
   api: WeixinQrApi;
+  startOnOpen?: boolean;
   expectedRevision: string;
   onChanged: () => void | Promise<void>;
   account?: ManagedChannelsConfiguration['weixin'];
@@ -196,6 +198,13 @@ export function WeixinQrCard({
     }
   }
 
+  const requested = useRef(startOnOpen);
+  useEffect(() => {
+    if (!requested.current || !status) return;
+    requested.current = false;
+    if (!status.has_credential && !isActive(status.phase) && !busy && !account?.has_credential)
+      void perform('begin');
+  });
   const activeChallenge = !!status?.challenge_id && isActive(status.phase);
   const qrVisible = status?.qr_svg && activeChallenge;
   const hasCredential = status?.has_credential ?? account?.has_credential;
@@ -207,7 +216,7 @@ export function WeixinQrCard({
     transport?.phase === 'connecting' ||
     (connection?.handler_attached && transport?.phase !== 'stopped');
   const locked = busy || controlling;
-  const canConnect = !!account?.has_credential && !!connection && !!onControl;
+  const canConnect = !!account?.enabled && !!account?.has_credential && !!connection && !!onControl;
   const showConnection =
     hasCredential || attached || connection?.registered || transport?.phase === 'failed';
   const showScan = activeChallenge || (!hasCredential && !ready);

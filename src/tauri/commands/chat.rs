@@ -15,7 +15,7 @@ use echo_agent_app_core::api::chat_event_log::{
 use echo_agent_app_core::api::conversation_input::{
     ConversationInputAddress, ConversationInputAttempt, ConversationInputIdentity,
     ConversationInputOutcome, ConversationInputPhase, ConversationInputProjection,
-    ConversationInputReceipt, ConversationInputSource, stable_scoped_input_id,
+    ConversationInputReceipt, ConversationInputSource, TaskMode, stable_scoped_input_id,
 };
 use echo_agent_app_core::api::hitl::{
     HitlOutcomeGuard, HitlRequestIdentity, HitlRequestKind, HitlRequestOutcome, HitlRequestScope,
@@ -170,6 +170,8 @@ pub struct SendChatMessageRequest {
     message: String,
     #[serde(default)]
     domain_plugin: Option<String>,
+    #[serde(default)]
+    task_mode: Option<TaskMode>,
     conversation_id: Option<String>,
     message_key: Option<String>,
     attachments: Option<Vec<echo_agent_app_core::api::types::AttachmentData>>,
@@ -192,6 +194,7 @@ impl SendChatMessageRequest {
             workspace_id,
             message,
             domain_plugin: None,
+            task_mode: None,
             conversation_id: Some(conversation_id),
             message_key: Some(message_key),
             attachments: None,
@@ -929,6 +932,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         workspace_id,
         message,
         domain_plugin,
+        task_mode,
         conversation_id,
         message_key,
         attachments,
@@ -979,12 +983,13 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         let input_id = stable_scoped_input_id(&address, ConversationInputSource::Gui, &message_key)
             .map_err(|error| IpcError::Validation(error.to_string()))?;
         let receipt = input_service
-            .submit_with_domain(
+            .submit_with_mode(
                 address.clone(),
                 input_id,
                 message,
                 attachments.unwrap_or_default(),
                 domain_plugin,
+                task_mode,
             )
             .await
             .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -1300,6 +1305,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         review_integration: scoped_runtime.review_integration(),
         memory_generation: None,
         human_loop_provider: Some(hitl_handler),
+        notification_source: None,
     });
     let started_input = match input_service
         .dispatch_selected(input_identity, dispatch_queue_revision, message_key.clone())
@@ -1574,6 +1580,11 @@ pub async fn steer_chat_message(
         .cloned()
         .ok_or_else(|| IpcError::Validation("queued input is no longer pending".to_string()))?;
     require_gui_owned_input(&queued.payload)?;
+    if queued.payload.task_mode.is_some() {
+        return Err(IpcError::Validation(
+            "带有模式的排队消息需要作为新一轮运行，不能覆盖当前任务的模式".into(),
+        ));
+    }
     if let Some(selected) = queued.payload.domain_plugin.as_deref() {
         let run_id = snapshot.run_id.as_deref().ok_or_else(|| {
             IpcError::Validation("domain steer requires its original TaskRun identity".to_string())
@@ -2034,6 +2045,7 @@ pub async fn queue_chat_input(
     text: String,
     attachments: Option<Vec<echo_agent_app_core::api::types::AttachmentData>>,
     domain_plugin: Option<String>,
+    task_mode: Option<TaskMode>,
 ) -> Result<ConversationInputReceipt, IpcError> {
     let scoped_runtime = validate_queue_address(&state, &workspace_id, &conversation_id).await?;
     let address = conversation_input_address(&workspace_id, &conversation_id);
@@ -2045,12 +2057,13 @@ pub async fn queue_chat_input(
     let input_id = stable_scoped_input_id(&address, ConversationInputSource::Gui, &external_id)
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     let receipt = service
-        .submit_with_domain(
+        .submit_with_mode(
             address.clone(),
             input_id,
             text,
             attachments.unwrap_or_default(),
             domain_plugin,
+            task_mode,
         )
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;

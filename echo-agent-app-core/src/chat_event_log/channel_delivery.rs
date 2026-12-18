@@ -65,8 +65,8 @@ impl ChatEventLog {
                     payload.validate_channel_digest(&address)
                         .map_err(|error| ChatEventLogError::InvalidIdentity(error.to_string()))?;
                 } else {
-                    let validated = ConversationInputPayload::new_with_domain(
-                        payload.text.clone(), payload.attachments.clone(), payload.domain_plugin.clone(),
+                    let validated = ConversationInputPayload::new_with_mode(
+                        payload.text.clone(), payload.attachments.clone(), payload.domain_plugin.clone(), payload.task_mode.clone(),
                     ).map_err(|error| ChatEventLogError::InvalidIdentity(error.to_string()))?;
                     if validated.payload_sha256 != payload.payload_sha256 {
                         return Err(ChatEventLogError::InvalidIdentity(

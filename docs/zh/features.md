@@ -31,9 +31,9 @@ native与发布各自验收，文稿同步不把保留能力统称“全验收�
 | 对话标题 | 新建普通对话时由已配置的默认模型概括首条输入，标题最多 10 个字符。侧边栏标题可双击，或右键选择“重命名”。 | `src/tauri/commands/conversations.rs`、`web-frontend/src/components/layout/LeftSidebar.tsx` |
 | 分叉会话       | GUI 将已确认的最终结果独立展示于可展开的执行过程下方，提供“复制最终结果 / 重新生成 / 分拆对话”；Fork 包含该回复所在的完整回合和工具记录，打开带 `(branch)` 标题的独立普通会话，刷新当前工作区列表并保留原会话；后续回合及隐藏内部消息不复制。编辑/重新生成仍在目标用户回合前分叉并重发 | `src/tauri/commands/conversations.rs`、`web-frontend/src/components/chat/ChatPanel.tsx`                                  |
 | 支线对话       | GUI 专属侧栏布局；committed context 快照、一级 Subagent 关系、独立模型/turn 与隐藏内部消息，channel无专用入口                                                                                                                            | `echo-agent-app-core/src/side_conversation.rs`、`web-frontend/src/components/chat/SideConversationDialog.tsx`            |
-| 会话归档       | 侧边栏只显示未归档会话；“设置 -> 项目数据 -> 归档”可恢复或永久删除                                                                                                                                                                       | `echo-agent-app-core/src/conversation_archive.rs`、`web-frontend/src/components/sessions/ArchivedConversationsPanel.tsx` |
+| 会话归档       | 侧边栏只显示未归档会话；左侧列表“已归档会话”入口复用原归档面板恢复或永久删除                                                                                                                                                             | `echo-agent-app-core/src/conversation_archive.rs`、`web-frontend/src/components/sessions/ArchivedConversationsPanel.tsx` |
 | 附件与长输入   | 上传文件、长粘贴和超预算文本落到 workspace artifact，再按引用读取                                                                                                                                                                        | `echo-agent-app-core/src/attachments.rs`                                                                                 |
-| 上下文压缩     | summary/hybrid/sliding/adaptive 策略、默认 token 近期窗口、跨 surface focus/cancel 与 goal/recovery 投影                                                                                                                                 | `echo-agent-app-core/src/manual_compression.rs`                                                                          |
+| 上下文压缩     | summary/hybrid/sliding/adaptive 策略、默认 token 近期窗口、跨 surface focus/cancel 与 goal/recovery 投影；GUI 入口位于聊天输入框上下文用量区域的“上下文压缩”按钮                                                                         | `echo-agent-app-core/src/manual_compression.rs`                                                                          |
 
 GUI 聊天正文沿同一内容列直接对齐，不再为助手消息预留机器人头像列。历史中没有正文、
 附件、思考、已恢复工具步骤、关联 Subagent 或内部消息标记的空记录不占消息行；流式
@@ -74,6 +74,7 @@ Echo 不注册或消费 task_create/task_update/task_list/task_execute、PlanTas
 | 代码执行与分析   | `run_code` 使用 EKO 锁定的 Python analytics runtime                                                                               | `echo-agent-app-core/src/analysis_runtime.rs`          |
 | Terminal         | 本地/系统 OpenSSH 交互终端与 Agent shell 分离；源码已准备，原生/远端待验                                                          | `echo-agent-app-core/src/terminal.rs`                  |
 | Browser/Chrome   | 托管 Chromium、Chrome extension backend、tab/session/observation 与保留入口／Subagent的同owner控制                                | Browser runtime + Extension dispatcher                 |
+| 网页访问         | 仅保留已知 URL 抓取 `web_fetch`/`web_extract`；内置 `web_search` 已移除；用户 MCP 搜索按实际注册保留；Provider 原生搜索未实现    | `echo-agent-app-core/src/infra/factory.rs`、`tool_exposure.rs` |
 | 结构化抽取       | pooled Agent `extract_json`、JSON Schema 输入/输出验证、typed 多 surface outcome                                                  | `echo-agent-app-core/src/structured_extraction.rs`     |
 | MCP              | 一份用户 `mcp.json`、真实 reconcile、scope-keyed health、plugin name ownership                                                    | `McpConfigRuntime` + Extension control                 |
 | Tool output      | 原执行路径直存、summary/detail 分离、opaque detail ref 和有界 cursor 读取                                                              | `echo-agent-app-core/src/tool_execution_projection.rs` |
@@ -81,6 +82,11 @@ Echo 不注册或消费 task_create/task_update/task_list/task_execute、PlanTas
 | Hooks/Webhooks   | 生命周期事件、command/Subagent/MCP actions、配置热重载                                                                            | `echo-agent-app-core/src/hook_config_loader.rs`        |
 | Plugins          | framework prepared generation、captured target fanout、typed generation receipt、Subagents/scope-qualified monitors/themes/styles | `echo-agent-app-core/src/plugin_runtime/runtime.rs`    |
 | Skills           | 递归发现、安装、启停、upstream staging sync、flat policy 原子写与即时 reconcile                                                   | `skills_hub/` + `extension_control/skills.rs`          |
+
+Echo 不提供内置联网搜索。框架 `web` feature 仍提供网页抓取与搜索实现，但 Echo 在所有真实
+Agent 装配点通过 `remove_tool` 移除内置 `web_search`，不注册它，也不把它放入首轮可见工具。
+系统提示明确要求模型不得虚构搜索；已知 URL 使用 `web_fetch`/`web_extract`，搜索能力由用户
+配置的 MCP 搜索工具提供。Provider 原生搜索需要单独的 Provider 验证，本阶段未实现。
 
 ### Extension Control Authority
 
@@ -113,13 +119,22 @@ store。
 | 学术研究     | paper library、scholarly search、Zotero、Europe PMC、citation audit/export                                                     | `echo-agent-app-core/src/research.rs`                                         |
 | 医学研究     | PICO/PECO、screening、RoB、GRADE、PRISMA、适用性风险                                                                           | `web-frontend/src/components/papers/ReviewWorkbench.tsx`                      |
 | Sandbox      | GUI 已挂载配置、可用性检查和真实本地 sandbox execution                                                                         | `src/tauri/commands/panels.rs`                                                |
-| 定时任务     | SQLite definition/occurrence、GUI与渠道控制及原样 prompt                                                                     | `echo-agent-app-core/src/scheduler/`                                          |
+| 定时任务     | 标准 Cron/单次/间隔、任务时区与真实 next_run、工作区归属、Agent `schedule_*` 工具、按任务选择接收渠道及成功与失败结果通知             | `echo-agent-app-core/src/scheduler/`、`web-frontend/src/components/scheduler/` |
 | 记忆与自进化 | generation-bound layered memory、safe-point hot projection、`/reflect`、Review Inbox、Curator、rule/Skill promotion、dashboard | `echo-agent-app-core/src/evolution/`、`echo-agent-app-core/src/reflection.rs` |
 
 GUI 设置已挂载渠道与定时任务页面，配置、控制及历史继续使用原 ChannelRuntime、scheduler
 和 TaskRuntime 权威。IM handler由app-core的ChannelRuntime及原management/input-pump/outbound拥有；这不表示真实平台
 收发、GUI/IM 人工请求组合、隐藏/退出/重启及完整产品验收均已通过。边界见
 [IM/cron owner 决策](./adr/0053-im-cron-gui-control.md)。
+
+定时任务可通过自然语言由 Agent 创建、修改、暂停/恢复、删除或立即运行；每项任务绑定创建时的
+会话工作区与任务时区，执行时间由后端计算。创建任务必须先绑定已验证的 IM 通知目的地，否则
+保持未启用；支持个人微信本人与企业微信。任务到期按冻结的 occurrence 工作区执行，不因 GUI
+焦点改道；应用退出、关机或休眠期间错过的触发不补执行。成功与失败执行共用独立结果通知账本，
+失败通知只在已被接纳后参与恢复，不回填升级前的历史失败。新建任务或修改通知时可选钉钉、微信、企业微信和飞书。QQ 可以绑定创建或修改任务时的原会话。飞书私聊需要原发送者的 open_id。实际投递受机器人权限和平台额度限制，回执未知时请先核实，Echo 不会自动重发。
+定时存储复用框架 `SqliteScheduleStore`，Echo 只注入业务 scope。详见
+[定时任务与 Agent 工具](./guides/scheduled-agent-tasks.md) 与
+[ADR 0075](./adr/0075-scheduled-task-agent-and-im-delivery.md)。
 
 ## 配置与可观测性
 
@@ -135,9 +150,15 @@ GUI 设置已挂载渠道与定时任务页面，配置、控制及历史继续�
   typed projection；长输出按需加载，不进入首屏完整状态。
 - 应用结构化状态使用 SQLite 当前业务表与必要历史，无内部 JSONL 回读；配置、凭据、AGENTS/Skill/Hook 源和托管大文件继续各自职责。默认应用备份不承诺完整外部项目环境恢复。
 
-设置页使用统一的表单字号、间距、控件高度与错误反馈，基础配置常显，QQ、飞书、个人微信和企业微信
-继续在独立 IM 渠道页管理。模型编辑沿原弹窗设置初始焦点，按 Esc 关闭后回到触发按钮；
-取消和保存失败保留原来的草稿与写入规则。界面排版调整不改变配置含义、默认值或保存接口。
+设置页使用统一的表单字号、间距、控件高度与错误反馈，基础配置常显，QQ、飞书、钉钉、个人微信和企业微信
+继续在独立 IM 渠道页管理。导航按“基础、能力与扩展、智能与自动化、高级（默认折叠）”组织，默认
+可见 11 个入口。“模式”页用于查看内置模式和管理自定义模式。自进化集中展示学习建议，并可分别管理长期记忆、协作规则、技能和变更记录。运行诊断保留观测和审计。
+数据备份与恢复、沙箱和 Worktree 位于高级分组。模型编辑沿原弹窗设置初始焦点，按 Esc 关闭后回到
+触发按钮；取消和保存失败保留原来的草稿与写入规则。界面排版调整不改变配置含义、默认值或保存接口。
+
+会话检查点从设置页移至左侧会话列表的“会话检查点”弹层，沿用原创建、列表和恢复能力；左侧列表
+底部“已归档会话”打开原归档面板。上下文压缩从设置页移至聊天输入框的上下文用量区域。旧设置 ID
+继续兼容映射到对应新入口，不产生空白设置页。
 
 ## 个人微信
 
@@ -163,7 +184,21 @@ GUI 设置已挂载渠道与定时任务页面，配置、控制及历史继续�
 
 展开 **手动配置与连接详情** 可设置 Bot ID、长连接密钥和启动选项。凭据保存在本机，请限制配置文件访问权限。一个机器人只保留一个有效连接。若被其他实例替换，检查复用该 Bot ID 的客户端后再重连。
 
-在定时任务中选择通知目标，或展开 **后台任务通知** 单独配置。仅能选择已获授权并与机器人有过交互的会话。更换账号或密钥后请重新配置目标。详见 [ADR 0073](adr/0073-wecom.md)。
+在定时任务卡片点击 **更换**，可单独选择机器人单聊或群聊。Echo 会恢复有交互记录的企微会话，也可用五分钟有效的口令指定目标。详见[推送设置](adr/0080-scheduled-recipient-switch.md)。非定时后台任务的通知可在定时任务页底部展开 **后台任务通知** 单独配置。仅能选择已获授权并与机器人有过交互的会话。更换账号或密钥后请重新配置目标。详见 [ADR 0073](adr/0073-wecom.md)。
+
+## IM 渠道
+
+点击侧栏的 **IM 渠道**。总览显示五个消息渠道，连接时再填写凭据。个人微信用手机确认，QQ 可扫码或手动连接。企微可选择谁能对话，扫码前请确认授权范围。飞书、钉钉与 QQ 支持长连接和 URL 回调。在 **设置 → 定时任务** 逐项选择接收会话和查看投递记录。通过对话新建时，Agent 会询问缺少的通知信息。选择稍后设置会保留暂停任务。**空闲后开启新对话** 默认一小时，可切换分钟或关闭，保存后下次连接生效。
+
+详见[连接与会话设置](adr/0077-im-channel-setup.md)。
+
+## 钉钉
+
+1. 在钉钉开发者后台创建企业内部应用机器人，消息接收模式选择 Stream，记录应用的 Client ID 与 Client Secret。
+2. 在 Echo 打开 **IM 渠道 → 钉钉**，填写 **Client ID** 与 **Client Secret**，点击 **保存并连接**。高级设置可独立保存。使用加密 URL 回调时还需填写 Token、AES Key 和监听信息。
+3. 等待页面显示 **钉钉 Stream 长连接已确认**，在钉钉单聊中直接向机器人发送文字，或在群里 @ 机器人提问。群内回复对群成员可见，群成员各自拥有独立会话上下文。
+
+钉钉渠道只处理单聊和群内 @ 机器人的文字入口（含富文本文字与语音识别结果），回复通过平台随消息下发的短期 `sessionWebhook` 以 Markdown 发送。该地址只保存在当前连接实例的内存中，过期或重建渠道实例后需要重新发消息；定时任务可通过独立的机器人主动通知接口发送给员工或群。后台任务仍使用企业微信。详见[定时通知渠道](adr/0078-scheduled-notification-channels.md)。修改凭据后，点击 **保存并重连**。有未保存的修改时，仍可断开旧连接。网络中断后应用会自动重新注册。实际连接与发送结果分别以传输状态、发送回执和钉钉端收件为准；本仓的本地 fixture 验证不代表真实企业应用验收。详见 [ADR 0076](adr/0076-dingtalk-channel.md)。
 
 ## CommandCell 观察
 

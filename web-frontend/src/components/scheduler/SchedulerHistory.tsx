@@ -14,7 +14,7 @@ import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { useContextPaneStore } from '../../stores/contextPaneStore';
 import { useWorkspaceViewStore } from '../../stores/workspaceViewStore';
 import { productDataScope, sameProductDataScope } from '../../lib/productDataScope';
-import { WeixinNotificationResult } from './WeixinNotification';
+import { WeixinNotificationResult } from './NotificationReceipt';
 
 export function SchedulerRunLink({ run }: { run: SchedulerRunReference }) {
   const open = async () => {
@@ -79,7 +79,7 @@ export function SchedulerRunLink({ run }: { run: SchedulerRunReference }) {
       <button className="text-xs underline" onClick={() => void open()}>
         查看任务结果 {run.run_id}
       </button>
-      <WeixinNotificationResult runId={run.run_id} />
+      <WeixinNotificationResult runId={run.run_id} workspaceId={run.workspace_id} />
     </div>
   );
 }

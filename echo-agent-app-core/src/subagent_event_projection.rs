@@ -1543,6 +1543,7 @@ mod tests {
         let pool = execution_runtime.pool();
         pool.bind_lifecycle_retention(&lifetime);
         let resources = Arc::new(crate::chat_resources::ChatResources {
+            notification_source: None,
             execution_scope: host.execution_scope(),
             workspace_io_receipt: None,
             pool: Some(pool),

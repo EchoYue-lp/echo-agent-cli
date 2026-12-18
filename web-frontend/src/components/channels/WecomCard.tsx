@@ -6,7 +6,6 @@ import {
   type ManagedChannelStatus,
   type WecomAccessMode,
 } from '../../api/endpoints';
-import { WecomBackgroundNotification } from './WecomNotification';
 import { WecomQrCard } from './WecomQrCard';
 
 const modes: { value: WecomAccessMode; label: string; hint: string }[] = [
@@ -68,9 +67,7 @@ export function WecomCard({
 }: Props) {
   const [draft, setDraft] = useState(() => draftOf(configuration));
   const manualId = useId();
-  const notificationId = useId();
   const [manualOpen, setManualOpen] = useState(false);
-  const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [edited, setEdited] = useState(false);
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
@@ -123,11 +120,11 @@ export function WecomCard({
     run(async () => {
       if (status) await channelApi.control('wecom', draft.revision, status, action);
     });
-  const save = () =>
+  const save = (connect = false) =>
     run(async () => {
       const botId = draft.botId.trim();
       if (
-        draft.enabled &&
+        (connect || draft.enabled) &&
         (!botId ||
           draft.clear ||
           (!draft.secret.trim() && (!draft.hasSecret || botId !== draft.originalId)))
@@ -153,7 +150,7 @@ export function WecomCard({
         .save({
           channel: 'wecom',
           expected_revision: draft.revision,
-          enabled: draft.enabled,
+          enabled: connect || draft.enabled,
           app_id: botId,
           secret: draft.clear
             ? { action: 'clear' }
@@ -173,9 +170,10 @@ export function WecomCard({
           );
         });
       reset(next);
-      if (stopped && next.wecom?.enabled) {
+      const target = stopped ?? (connect ? status : undefined);
+      if (target && next.wecom?.enabled) {
         try {
-          await channelApi.control('wecom', next.revision, stopped, 'start');
+          await channelApi.control('wecom', next.revision, target, 'start');
         } catch {
           throw new Error('权限已保存，重新连接未确认。请检查状态后手动连接。');
         }
@@ -433,6 +431,16 @@ export function WecomCard({
           </div>
           {(edited || stale || error) && (
             <div className="flex flex-wrap items-center gap-2">
+              {edited && !attached && manualOpen && (
+                <button
+                  type="button"
+                  className="im-primary"
+                  disabled={!status || stale || draft.clear}
+                  onClick={() => void save(true)}
+                >
+                  保存并连接
+                </button>
+              )}
               {edited && (
                 <button
                   type="submit"
@@ -466,23 +474,6 @@ export function WecomCard({
         <p role="alert" className="text-xs text-[var(--color-error-text)]">
           {error}
         </p>
-      )}
-      {!scanning && configured && (
-        <div className="border-t border-[var(--border-secondary)]">
-          <button
-            type="button"
-            className={summary}
-            aria-expanded={notificationsOpen}
-            aria-controls={notificationId}
-            onClick={() => setNotificationsOpen(!notificationsOpen)}
-          >
-            后台任务通知
-            <ChevronDown size={14} className={notificationsOpen ? 'rotate-180' : ''} />
-          </button>
-          <div id={notificationId} hidden={!notificationsOpen}>
-            {notificationsOpen && <WecomBackgroundNotification key={draft.revision} />}
-          </div>
-        </div>
       )}
     </section>
   );

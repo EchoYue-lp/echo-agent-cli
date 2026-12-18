@@ -14,7 +14,13 @@ export function useKeyboardShortcuts({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Cmd/Ctrl + Shift + O: New Chat
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'o') {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === 'o' &&
+        !e.repeat &&
+        !e.isComposing
+      ) {
         e.preventDefault();
         onNewChat?.();
       }

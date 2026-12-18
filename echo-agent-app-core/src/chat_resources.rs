@@ -17,6 +17,8 @@ use crate::attachments::AttachmentRef;
 use crate::chat_driver::ChatSink;
 use crate::tasks::task_runtime::store::TaskRuntimeStore;
 
+pub use crate::scheduler::notifications::ChannelNotificationSource;
+
 /// Everything an agent may need during one chat turn. Built by the caller
 /// (TUI `handle_enter`, channel `handle_stream`, GUI) and scoped by
 /// `drive_chat` via [`with_chat_resources`].
@@ -53,6 +55,8 @@ pub struct ChatResources {
     /// Surface-owned approval/input transport. Long-horizon continuation
     /// replays this onto its run-scoped pooled agent for every finite turn.
     pub human_loop_provider: Option<Arc<dyn HumanLoopProvider>>,
+    /// Original channel conversation, when this turn came from an IM surface.
+    pub notification_source: Option<ChannelNotificationSource>,
 }
 
 impl ChatResources {
@@ -879,6 +883,7 @@ mod tests {
             database, "scope-a",
         )?);
         let resources = Arc::new(ChatResources {
+            notification_source: None,
             execution_scope: crate::workspace::WorkspaceExecutionScope::workspace(
                 &crate::workspace::WorkspaceId::from_name("scope-a"),
                 std::path::PathBuf::from("/scoped-fixture"),
@@ -972,6 +977,7 @@ mod tests {
                 AttendedMode::Attended,
             )?;
             let child_resources = ChatResources {
+                notification_source: None,
                 execution_scope: resources.execution_scope.clone(),
                 workspace_io_receipt: resources.workspace_io_receipt.clone(),
                 pool: resources.pool.clone(),
@@ -1905,6 +1911,7 @@ mod tests {
             Some(original_key.clone())
         );
         let next_resources = ChatResources {
+            notification_source: None,
             execution_scope: resources.execution_scope.clone(),
             workspace_io_receipt: resources.workspace_io_receipt.clone(),
             pool: resources.pool.clone(),

@@ -725,7 +725,13 @@ mod tests {
                 .system_prompt,
         ] {
             assert_eq!(prompt.matches(TOOL_DISCOVERY_POLICY).count(), 1);
+            assert_eq!(prompt.matches("## Web Access").count(), 1);
         }
+        assert!(
+            system
+                .system_prompt
+                .contains("Echo has no built-in web search tool")
+        );
         assert_eq!(
             system
                 .system_prompt
@@ -793,6 +799,7 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(subagent.system_prompt.matches("## Web Access").count(), 1);
         assert_eq!(subagent.diagnostics.count("contract"), 1);
         Ok(())
     }
