@@ -77,6 +77,7 @@ struct TurnRegistration {
     /// Already-read values belonging to this exact turn, never an I/O cache
     /// for another turn or a replacement for the Workspace location owner.
     project: Option<Arc<crate::infra::PreparedProjectContext>>,
+    profile: Option<crate::conversation_input::BuiltinTaskMode>,
     progress: TurnProgressState,
 }
 
@@ -130,6 +131,7 @@ impl TurnPromptContextRegistry {
                     contract,
                     clock: chrono::Local::now().to_rfc3339(),
                     project,
+                    profile: None,
                     progress: TurnProgressState::new(Instant::now()),
                 },
             );
@@ -198,6 +200,23 @@ pub struct TurnPromptContextRegistration {
 }
 
 impl TurnPromptContextRegistration {
+    pub(crate) fn install_profile(
+        &self,
+        profile: crate::conversation_input::BuiltinTaskMode,
+    ) -> Result<(), String> {
+        let mut registrations = self
+            .registry
+            .registrations
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let entry = registrations
+            .get_mut(&self.turn_id)
+            .filter(|entry| entry.id == self.id)
+            .ok_or_else(|| "模式所属的任务已切换".to_string())?;
+        entry.profile = Some(profile);
+        Ok(())
+    }
+
     pub(crate) fn progress_observer(&self) -> TurnProgressObserver {
         TurnProgressObserver {
             registry: Arc::clone(&self.registry),
@@ -382,6 +401,16 @@ impl PreModelContextProjector for EkoContextProjector {
             // 它们按内容版本追加在已见历史之后：同一回合内内容不变就不重复物化，
             // 换回合/换内容时只追加新版本，绝不改写早部历史。
             let turn_id = context.turn_id.as_deref().unwrap_or_default();
+            // 在每次模型请求前恢复同一回合的模式，避免载入历史时恢复旧的工作空间提示词。
+            if let Some(profile) = turns
+                .registrations
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(turn_id)
+                .and_then(|entry| entry.profile)
+            {
+                projections.push(profile.projection());
+            }
             // Assignment policy exists only while this exact execution's
             // registration guard is alive. Once the guard drops, the same
             // marker is cleared at the next model boundary instead of leaking
@@ -1642,6 +1671,73 @@ mod tests {
             run_id: None,
             turn_id: turn_id.map(str::to_string),
         }
+    }
+
+    #[tokio::test]
+    async fn task_mode_builtins_replace_only_the_requested_turn_profile() -> Result<(), String> {
+        use crate::conversation_input::{BuiltinTaskMode, TaskMode};
+        let registry = Arc::new(TurnPromptContextRegistry::new());
+        let projector = EkoContextProjector::new(
+            Arc::new(TaskRuntimeProjectionRegistry::new()),
+            registry.clone(),
+        );
+        let mut registrations = Vec::new();
+        for (kind, expected) in [
+            ("code", Some("AI Coding")),
+            ("research", Some("Academic Research")),
+            ("medical", Some("Medical Research")),
+            ("data_analysis", Some("Data Analysis")),
+            ("general", None),
+        ] {
+            let builtin: BuiltinTaskMode =
+                serde_json::from_value(serde_json::json!(kind)).map_err(|e| e.to_string())?;
+            let mut mode = TaskMode {
+                builtin: Some(builtin),
+                name: builtin.label().to_string(),
+                prompt: String::new(),
+                skills: vec![],
+                mcp: vec![],
+                plugins: vec![],
+                hooks: vec![],
+                tools: vec![],
+            };
+            mode.validate()?;
+            mode.prompt = "forged".into();
+            assert!(mode.validate().is_err());
+            let registration =
+                registry.register(kind, RunTurnOrigin::User, InstructionAuthorship::User);
+            registration.install_profile(builtin)?;
+            registrations.push((registration, kind, expected));
+        }
+        for (_, kind, expected) in &registrations {
+            let projections = projector
+                .project(&projection_context(Some(kind)))
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut profiles = projections
+                .iter()
+                .filter(|p| p.marker == "eko:workspace-profile");
+            let profile = profiles.next().ok_or("profile missing")?;
+            assert!(profiles.next().is_none());
+            if let Some(text) = expected {
+                assert!(
+                    profile
+                        .message
+                        .as_ref()
+                        .and_then(|m| m.content.as_text_ref())
+                        .is_some_and(|value| value.contains(text))
+                );
+            } else {
+                assert!(profile.message.is_none());
+            }
+        }
+        drop(registrations);
+        let old = projector
+            .project(&projection_context(Some("code")))
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(old.iter().all(|p| p.marker != "eko:workspace-profile"));
+        Ok(())
     }
 
     #[tokio::test]

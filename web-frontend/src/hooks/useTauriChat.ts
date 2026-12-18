@@ -1,3 +1,4 @@
+import type { TaskMode } from '../generated/TaskMode';
 import { useRef, useCallback, useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { useChatStore } from '../stores/chatStore';
@@ -75,6 +76,7 @@ export type ChatSendSubmission = {
     readonly text: string;
     readonly attachments?: readonly Readonly<Attachment>[];
     readonly domainPlugin?: string;
+    readonly taskMode?: TaskMode;
   };
   /** The original durable receipt; canProject also fences the private turn identity. */
   readonly onPersisted?: (
@@ -1032,7 +1034,8 @@ export function useTauriChat() {
       queued?: QueuedDispatch,
       domainPlugin?: string,
       onDirectAccepted?: ChatSendSubmission['onDirectAccepted'],
-      onConversationCreated?: ChatSendSubmission['onConversationCreated']
+      onConversationCreated?: ChatSendSubmission['onConversationCreated'],
+      taskMode?: TaskMode
     ) => {
       const store = useChatStore.getState();
       const displayAttachments = attachments?.map((a) => ({
@@ -1174,6 +1177,7 @@ export function useTauriChat() {
             inputIdentity: queued?.identity,
             expectedQueueRevision: queued?.queueRevision,
             ...(domainPlugin === undefined ? {} : { domainPlugin }),
+            ...(taskMode && { taskMode }),
           },
         });
         const pendingEvents = admission.events;
@@ -1520,6 +1524,7 @@ export function useTauriChat() {
           .addToast('error', '本次提交的内容或领域已改变，请使用新的草稿提交身份');
         return false;
       }
+      const taskMode = submission?.payload.taskMode;
       const belongsToActiveConversation = activeConversation
         ? currentConversationIdRef.current === activeConversation
         : currentConversationIdRef.current === null && currentMessageKeyRef.current !== null;
@@ -1551,6 +1556,7 @@ export function useTauriChat() {
             attachments:
               payloadAttachments && payloadAttachments.length > 0 ? payloadAttachments : undefined,
             ...(domainPlugin === undefined ? {} : { domainPlugin }),
+            ...(taskMode && { taskMode }),
           });
           if (
             !receipt?.identity ||
@@ -1587,7 +1593,7 @@ export function useTauriChat() {
               );
               // Preserve the original explicit-domain admission path. A queued
               // selection cannot silently change the active TaskRun binding.
-              if (selected && domainPlugin === undefined) {
+              if (selected && domainPlugin === undefined && !taskMode) {
                 return steerConversationInput(selected, current.queue_revision);
               }
             })
@@ -1606,7 +1612,8 @@ export function useTauriChat() {
         undefined,
         domainPlugin,
         submission?.onDirectAccepted,
-        submission?.onConversationCreated
+        submission?.onConversationCreated,
+        taskMode
       );
     },
     [captureInputProjection, dispatchMessage, refreshFrontier, steerConversationInput]

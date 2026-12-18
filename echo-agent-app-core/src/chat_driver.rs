@@ -941,41 +941,46 @@ async fn prepare_chat_execution_with_source(
     let trace_sink = subagent_trace_sink_for(&sink);
     let store = res.store.clone();
     let mut domain_projection = None;
-    let (domain_admission, selected_domain) =
-        if let Some(plugin_id) = binding.domain_plugin.as_deref() {
-            if plugin_id.trim().is_empty() || !drives_task_run {
-                return Err("domain selection requires a nonempty plugin id and TaskRun".into());
-            }
-            let pool = res
-                .pool
-                .as_ref()
-                .ok_or_else(|| "domain selection requires the original AgentPool".to_string())?;
-            let key = res
-                .conv_id
-                .as_deref()
-                .ok_or_else(|| "domain selection requires a conversation identity".to_string())?;
-            if let Some(projection) = foreground_pool_projection()? {
-                let selected = pool.bind_domain(projection.execution(), plugin_id).await?;
-                domain_projection = Some(projection);
-                (None, Some(selected))
-            } else {
-                let lease = match pool
-                    .lease_existing(key)
-                    .await
-                    .map_err(|error| error.to_string())?
-                {
-                    Some(lease) => lease,
-                    None => pool
-                        .acquire_for_turn(key)
-                        .await
-                        .map_err(|error| error.to_string())?,
-                };
-                let selected = pool.bind_domain(&lease, plugin_id).await?;
-                (Some(lease), Some(selected))
-            }
+    let task_mode = input_source
+        .as_ref()
+        .and_then(|input| input.snapshot.payload.task_mode.as_ref());
+    let plugin_id = binding.domain_plugin.as_deref();
+    let (domain_admission, selected_domain) = if plugin_id.is_some() || task_mode.is_some() {
+        if plugin_id.is_some_and(|id| id.trim().is_empty()) || !drives_task_run {
+            return Err("domain selection requires a nonempty plugin id and TaskRun".into());
+        }
+        let pool = res
+            .pool
+            .as_ref()
+            .ok_or_else(|| "domain selection requires the original AgentPool".to_string())?;
+        let key = res
+            .conv_id
+            .as_deref()
+            .ok_or_else(|| "domain selection requires a conversation identity".to_string())?;
+        if let Some(projection) = foreground_pool_projection()? {
+            let selected = pool
+                .bind_task_rules(projection.execution(), plugin_id, task_mode)
+                .await?;
+            domain_projection = Some(projection);
+            (None, Some(selected))
         } else {
-            (None, None)
-        };
+            let lease = match pool
+                .lease_existing(key)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                Some(lease) => lease,
+                None => pool
+                    .acquire_for_turn(key)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            };
+            let selected = pool.bind_task_rules(&lease, plugin_id, task_mode).await?;
+            (Some(lease), Some(selected))
+        }
+    } else {
+        (None, None)
+    };
     if binding.expected_resume.is_some() {
         check_resume_domain_selection(
             binding.domain_plugin.as_deref(),
@@ -1130,6 +1135,53 @@ async fn prepare_chat_execution_with_source(
     )))
 }
 
+/// 在原任务租约内核对当前 Agent。这里不安装插件、连接新服务器或改写共享 Hook。
+async fn apply_task_mode(
+    agent: &AgentHandle,
+    mode: &crate::conversation_input::TaskMode,
+) -> Result<(), String> {
+    if let Some(builtin) = mode.builtin {
+        agent
+            .read_async(move |agent| Box::pin(builtin.activate_available(agent)))
+            .await;
+        return Ok(());
+    }
+    let (servers, registry, missing) = agent
+        .read(|agent| {
+            (
+                agent.mcp_server_names(),
+                agent.hook_registry().clone(),
+                mode.skills
+                    .iter()
+                    .find(|name| !agent.has_skill(name))
+                    .cloned(),
+            )
+        })
+        .await;
+    if let Some(name) = missing {
+        return Err(format!("模式需要的技能 {name} 未启用"));
+    }
+    if let Some(name) = mode.mcp.iter().find(|name| !servers.contains(name)) {
+        return Err(format!("模式需要的 MCP 服务 {name} 未连接"));
+    }
+    let sources = registry.read().await.list_sources();
+    if let Some(name) = mode.hooks.iter().find(|name| {
+        !sources
+            .iter()
+            .any(|(source, count)| source == *name && *count > 0)
+    }) {
+        return Err(format!("模式需要的 Hook 来源 {name} 未注册"));
+    }
+    for name in &mode.skills {
+        let skill = name.clone();
+        agent
+            .read_async(move |agent| Box::pin(async move { agent.activate_skill(&skill).await }))
+            .await
+            .map_err(|error| format!("模式技能 {name} 激活失败，{error}"))?;
+    }
+    Ok(())
+}
+
 async fn drive_prepared_chat(
     agent: AgentHandle,
     turn: &crate::prepared_turn::PreparedUserTurn,
@@ -1179,7 +1231,11 @@ async fn drive_prepared_chat(
                                 .to_string(),
                         );
                     }
-                    pool.verify_domain_binding(lease, binding).await
+                    pool.verify_domain_binding(lease, binding).await?;
+                    if let Some(mode) = binding.snapshot.task_mode.as_ref() {
+                        apply_task_mode(&agent, mode).await?;
+                    }
+                    Ok::<(), String>(())
                 }
                 .await;
                 if let Err(error) = check {
@@ -2414,7 +2470,17 @@ async fn drive_chat_inner(
     let domain_binding = domain_state
         .as_ref()
         .and_then(|state| state.domain_binding.as_ref());
-    if let Some(binding) = domain_binding {
+    // 自定义提示词由 TaskRun 的绑定投影注入，保持用户原文和历史记录不变。
+    if let Some(pool) = &res.pool {
+        let profile = match domain_binding.and_then(|binding| binding.snapshot.task_mode.as_ref()) {
+            Some(mode) => mode
+                .builtin
+                .unwrap_or(crate::conversation_input::BuiltinTaskMode::General),
+            None => pool.default_task_mode().await,
+        };
+        _turn_projection_registration.install_profile(profile)?;
+    }
+    if let Some(binding) = domain_binding.filter(|binding| binding.snapshot.task_mode.is_none()) {
         let instructions = binding.prompt_instructions();
         match &mut msg.content {
             echo_agent::llm::types::MessageContent::Text(text) => {
@@ -3423,6 +3489,37 @@ mod tests {
             authorship: crate::prepared_turn::InstructionAuthorship::User,
             agent_input: None,
         }
+    }
+
+    #[tokio::test]
+    async fn task_mode_requires_live_skills_servers_and_hooks() -> anyhow::Result<()> {
+        let agent = AgentHandle::new(
+            echo_agent::agent::ReactAgentBuilder::new()
+                .llm_client(std::sync::Arc::new(
+                    echo_agent::testing::MockLlmClient::new(),
+                ))
+                .build()?,
+        );
+        let mut mode = crate::conversation_input::TaskMode {
+            builtin: None,
+            name: "校对".into(),
+            prompt: "标记错字".into(),
+            skills: vec![],
+            mcp: vec![],
+            plugins: vec![],
+            hooks: vec![],
+            tools: vec![],
+        };
+        assert!(apply_task_mode(&agent, &mode).await.is_ok());
+        mode.skills.push("missing".into());
+        assert!(apply_task_mode(&agent, &mode).await.is_err());
+        mode.skills.clear();
+        mode.mcp.push("missing".into());
+        assert!(apply_task_mode(&agent, &mode).await.is_err());
+        mode.mcp.clear();
+        mode.hooks.push("plugin:missing".into());
+        assert!(apply_task_mode(&agent, &mode).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]

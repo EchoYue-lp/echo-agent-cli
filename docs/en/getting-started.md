@@ -82,6 +82,12 @@ the selected Workspace without creating a directory. Use the Workspace menu
 to select an existing local folder, create a folder, or open an SSH device and
 remote project directory.
 
+Use the mode selector at the top right of a new task to choose Standard,
+Code, Data Analysis, Academic Research, Medical Research or a saved custom mode.
+**New mode** opens **Settings → Capabilities and extensions → Modes**.
+Choose **Save and use** to return to the draft with the new mode selected.
+You can edit or delete custom modes in the same settings page.
+
 You can add input while a conversation is running. “Received” means the input
 has been saved; the unchanged submitted text and attachments clear without
 waiting for the model or tools. It does not mean execution or task completion.

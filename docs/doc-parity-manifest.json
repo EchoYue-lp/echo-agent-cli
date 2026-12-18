@@ -727,6 +727,12 @@
       "kind": "adr",
       "sourceLanguage": "zh",
       "translationStatus": "not_required"
+    },
+    {
+      "targetPath": "adr/0081-task-modes.md",
+      "kind": "adr",
+      "sourceLanguage": "zh",
+      "translationStatus": "not_required"
     }
   ],
   "engineeringEntries": [

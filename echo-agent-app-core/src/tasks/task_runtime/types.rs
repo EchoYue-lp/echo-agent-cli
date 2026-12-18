@@ -962,6 +962,7 @@ impl RunInputSnapshot {
             || identity.address.workspace_id.trim().is_empty()
             || identity.address.conversation_id.trim().is_empty()
             || identity.payload_sha256 != self.payload.payload_sha256
+            || (self.source != ConversationInputSource::Gui && self.payload.task_mode.is_some())
             || (self.source != ConversationInputSource::Channel
                 && self.payload.channel_binding.is_some())
         {
@@ -975,10 +976,11 @@ impl RunInputSnapshot {
                 self.payload.domain_plugin.clone(),
                 binding.clone(),
             ),
-            None => ConversationInputPayload::new_with_domain(
+            None => ConversationInputPayload::new_with_mode(
                 self.payload.text.clone(),
                 self.payload.attachments.clone(),
                 self.payload.domain_plugin.clone(),
+                self.payload.task_mode.clone(),
             ),
         }
         .map_err(|_| "原输入版本无法验证".to_string())?;

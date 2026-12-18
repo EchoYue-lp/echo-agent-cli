@@ -94,6 +94,8 @@ interface PendingFile {
 }
 
 interface ChatInputProps {
+  taskMode?: ChatSendSubmission['payload']['taskMode'];
+  onTaskCreated?: (id: string) => void;
   onSend: (
     text: string,
     attachments?: Attachment[],
@@ -485,12 +487,21 @@ export function ChatInput({
   onCancel,
   queuedCount = 0,
   home = false,
+  taskMode,
+  onTaskCreated,
 }: ChatInputProps) {
   const [text, setText] = useState('');
   const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
   const textRef = useRef('');
   const filesRef = useRef<PendingFile[]>([]);
   const draftRevisionRef = useRef(0);
+  const modeRef = useRef(taskMode);
+  useLayoutEffect(() => {
+    if (modeRef.current !== taskMode) {
+      modeRef.current = taskMode;
+      draftRevisionRef.current += 1;
+    }
+  }, [taskMode]);
   const submissionRef = useRef<DraftSubmission | null>(null);
   const mountedRef = useRef(true);
   const [pendingSubmissionId, setPendingSubmissionId] = useState<string | null>(null);
@@ -957,9 +968,10 @@ export function ChatInput({
       }
     }
     const revision = draftRevisionRef.current;
+    // 重试沿用提交身份与已编码的内容，每次尝试单独记录进行状态。
     const submission: DraftSubmission =
       previous && previous.revision === revision && sameDraftTarget(previous.target, target)
-        ? previous
+        ? { ...previous, inFlight: true }
         : {
             externalId: crypto.randomUUID(),
             target,
@@ -967,12 +979,11 @@ export function ChatInput({
             draftText,
             files: [...files],
             payload: null,
-            inFlight: false,
+            inFlight: true,
             ackSeen: false,
             directSeen: false,
           };
     submissionRef.current = submission;
-    submission.inFlight = true;
     setPendingSubmissionId(submission.externalId);
     setReceiptNotice(null);
 
@@ -1015,6 +1026,8 @@ export function ChatInput({
           }))
         );
         submission.payload = {
+          // 模式随本次提交冻结，后续修改设置不会改变重试使用的能力清单。
+          ...(taskMode && { taskMode: structuredClone(taskMode) }),
           text: trimmed,
           attachments:
             attachments.length > 0
@@ -1023,11 +1036,19 @@ export function ChatInput({
         };
       }
       // Preparing an attachment must never choose a newer sidebar target.
-      if (!mountedRef.current || !sameDraftTarget(submission.target, readDraftTarget())) return;
+      if (
+        !mountedRef.current ||
+        !sameDraftTarget(submission.target, readDraftTarget()) ||
+        modeRef.current !== taskMode
+      )
+        return;
       const options: ChatSendSubmission = {
         externalId: submission.externalId,
         ...submission.target,
         payload: submission.payload,
+        ...(taskMode && {
+          onConversationCreated: (address) => onTaskCreated?.(address.conversation_id),
+        }),
         onPersisted: (receipt, canProject) => {
           // Observe the original fact before checking current presentation. A
           // late boolean must not clear another draft after this callback.

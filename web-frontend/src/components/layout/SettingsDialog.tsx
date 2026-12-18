@@ -6,6 +6,7 @@ import {
   Archive,
   ShieldCheck,
   Wrench,
+  Layers3,
   Globe,
   BookOpen,
   Brain,
@@ -44,6 +45,9 @@ const RunDiagnosticsPanel = lazy(() =>
   import('../diagnostics/RunDiagnosticsPanel').then((module) => ({
     default: module.RunDiagnosticsPanel,
   }))
+);
+const ModesPanel = lazy(() =>
+  import('../modes/ModesPanel').then((module) => ({ default: module.ModesPanel }))
 );
 const ToolsPanel = lazy(() =>
   import('../tools/ToolsPanel').then((module) => ({ default: module.ToolsPanel }))
@@ -128,6 +132,13 @@ const settingsGroups: SettingsGroup[] = [
     label: '能力与扩展',
     tier: 'core',
     items: [
+      {
+        id: 'modes',
+        label: '模式',
+        icon: Layers3,
+        maturity: 'core',
+        description: '查看内置模式，管理当前工作空间的自定义模式',
+      },
       {
         id: 'tools',
         label: '工具与权限',
@@ -216,6 +227,7 @@ const settingsGroups: SettingsGroup[] = [
 ];
 
 const panels: Record<SettingsTabId, React.ComponentType<SettingsPanelProps>> = {
+  modes: ModesPanel,
   tools: ToolsPanel,
   mcp: McpPanel,
   skills: SkillsPanel,

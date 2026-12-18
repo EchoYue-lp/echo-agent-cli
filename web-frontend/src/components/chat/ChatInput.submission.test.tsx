@@ -365,6 +365,65 @@ describe('ChatInput original draft admission', () => {
     expect(view.input.value).toBe('');
   });
 
+  it('模式跟随重试快照，切换模式后同一条文本使用新的提交身份', async () => {
+    const view = await editor();
+    const mode = {
+      name: '周报',
+      prompt: '汇总本周',
+      skills: [],
+      mcp: [],
+      plugins: [],
+      hooks: [],
+      tools: ['read_file'],
+    };
+    view.rerender(<ChatInput onSend={view.onSend} taskMode={mode} />);
+    view.type('相同原文');
+    view.send();
+    await waitFor(() => expect(view.onSend).toHaveBeenCalledTimes(1));
+    const original = submissionOf(view.onSend);
+    expect(original.payload.taskMode).toEqual(mode);
+    expect(original.payload.taskMode?.tools).not.toBe(mode.tools);
+    view.send();
+    await waitFor(() => expect(view.onSend).toHaveBeenCalledTimes(2));
+    const retry = submissionOf(view.onSend, 1);
+    expect(retry.externalId).toBe(original.externalId);
+    expect(retry.payload).toBe(original.payload);
+    view.rerender(<ChatInput onSend={view.onSend} />);
+    view.send();
+    await waitFor(() => expect(view.onSend).toHaveBeenCalledTimes(3));
+    const changed = submissionOf(view.onSend, 2);
+    expect(changed.externalId).not.toBe(original.externalId);
+    expect(changed.payload.taskMode).toBeUndefined();
+    await acknowledge(original);
+    expect(view.input.value).toBe('相同原文');
+  });
+
+  it('附件读取期间改选模式时保留草稿，重新发送使用新模式', async () => {
+    const view = await editor();
+    view.type('带附件');
+    view.attach();
+    view.send();
+    const mode = {
+      name: '学术研究模式',
+      builtin: 'research' as const,
+      prompt: '',
+      skills: [],
+      mcp: [],
+      plugins: [],
+      hooks: [],
+      tools: [],
+    };
+    view.rerender(<ChatInput onSend={view.onSend} taskMode={mode} />);
+    await act(async () => HeldFileReader.reads[0]?.complete());
+    expect(view.onSend).not.toHaveBeenCalled();
+    expect(view.input.value).toBe('带附件');
+    expect(view.getByText('note.txt')).toBeTruthy();
+    view.send();
+    await act(async () => HeldFileReader.reads[1]?.complete());
+    await waitFor(() => expect(view.onSend).toHaveBeenCalledOnce());
+    expect(submissionOf(view.onSend).payload.taskMode).toEqual(mode);
+  });
+
   it('allocates a new identity for an edited draft even after the text is edited back to the same bytes', async () => {
     const onSend = vi.fn<Send>().mockResolvedValue(false);
     const view = await editor(onSend);

@@ -3220,6 +3220,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_mode_uses_admitted_plugins_and_rejects_missing_capabilities() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let pool = create_test_pool(2, false).await?;
+        publish_domain_for_test(
+            &pool,
+            domain_components_for_test(directory.path(), "initial")?,
+        )
+        .await?;
+        let lease = pool
+            .acquire("mode-conversation")
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut mode = crate::conversation_input::TaskMode {
+            builtin: None,
+            name: "周报".into(),
+            prompt: "只汇总已核对内容".into(),
+            plugins: vec!["evidence-domain".into()],
+            skills: vec![],
+            mcp: vec![],
+            hooks: vec![],
+            tools: vec![],
+        };
+        let bound = pool.bind_task_rules(&lease, None, Some(&mode)).await?;
+        assert!(bound.prompt_instructions().contains("只汇总已核对内容"));
+        assert!(
+            bound
+                .snapshot
+                .dependency_closure
+                .iter()
+                .any(|source| source.plugin_id == "evidence-domain")
+        );
+        lease.verify_domain_binding(&bound).await?;
+        assert!(
+            pool.bind_task_rules(&lease, Some("evidence-domain"), Some(&mode))
+                .await
+                .is_err()
+        );
+        mode.tools.push("unregistered_mode_tool".into());
+        assert!(
+            pool.bind_task_rules(&lease, None, Some(&mode))
+                .await
+                .is_err()
+        );
+        mode.tools.clear();
+        mode.plugins.push("unpublished".into());
+        assert!(
+            pool.bind_task_rules(&lease, None, Some(&mode))
+                .await
+                .is_err()
+        );
+        drop(lease);
+        let replacement = create_test_pool(2, false).await?;
+        publish_domain_for_test(
+            &replacement,
+            domain_components_for_test(directory.path(), "replacement")?,
+        )
+        .await?;
+        let new_lease = replacement
+            .acquire("new-mode-conversation")
+            .await
+            .map_err(|err| err.to_string())?;
+        assert!(new_lease.verify_domain_binding(&bound).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn domain_same_name_provider_replacement_is_rejected_without_leaking_lease() -> TestResult
     {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
@@ -4152,8 +4218,10 @@ mod tests {
         let database = crate::state::sqlite::open_global_database_in(directory.path())
             .map_err(|error| error.to_string())?;
         let store = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace_sqlite(database, "global")
-                .map_err(|error| error.to_string())?,
+            crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace_sqlite(
+                database, "global",
+            )
+            .map_err(|error| error.to_string())?,
         );
         let _original_resource_scope = store.test_resource_scope();
         let workspace = store.active_workspace_id();

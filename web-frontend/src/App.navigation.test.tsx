@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Workspace } from './api/endpoints';
 
@@ -52,8 +52,44 @@ vi.mock('./api/endpoints', async (original) => {
       getLatest: vi.fn().mockResolvedValue({ found: false }),
       reset: mocks.reset,
     },
+    skillsApi: {
+      ...actual.skillsApi,
+      list: vi.fn().mockResolvedValue({
+        extension: 'skills',
+        meta: { status: 'settled' },
+        receipt: {
+          action: 'listed',
+          skills: {
+            items: [
+              { name: 'report', loaded: true, missing_dependencies: [] },
+              { name: 'disabled', loaded: false, missing_dependencies: [] },
+            ],
+            omitted: 0,
+          },
+        },
+      }),
+    },
+    hooksApi: {
+      ...actual.hooksApi,
+      list: vi.fn().mockResolvedValue({
+        sources: [{ source: 'workspace_config', rule_count: 1 }],
+        omitted: 0,
+      }),
+    },
+    mcpApi: {
+      ...actual.mcpApi,
+      list: vi.fn().mockResolvedValue([{ name: 'stats', status: 'connected' }]),
+    },
+    toolsApi: {
+      ...actual.toolsApi,
+      list: vi.fn().mockResolvedValue([
+        { name: 'read_file', enabled: true, policy_enabled: true },
+        { name: 'unavailable', enabled: true, policy_enabled: false },
+      ]),
+    },
     pluginApi: {
       ...actual.pluginApi,
+      list: vi.fn().mockResolvedValue({ plugins: [{ name: 'weekly', enabled: true }], omitted: 0 }),
       themes: vi.fn().mockResolvedValue({ themes: [], active: null }),
     },
     providerApi: {
@@ -110,7 +146,6 @@ vi.mock('./components/layout/AppLayout', () => ({
   ),
 }));
 vi.mock('./components/layout/ContextPane', () => ({ ContextPane: () => null }));
-vi.mock('./components/layout/SettingsDialog', () => ({ SettingsDialog: () => null }));
 vi.mock('./components/task/TaskRuntimePanel', () => ({ InterruptPromptDialog: () => null }));
 vi.mock('./components/Auth/RequireAuth', () => ({
   RequireAuth: ({ children }: { children: React.ReactNode }) => children,
@@ -185,6 +220,7 @@ const row = (scope: string) => ({
 });
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   useConversationStore.setState({ clearCurrent: originalClearCurrent });
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -210,12 +246,19 @@ beforeEach(() => {
     workspaceId: 'a',
     activeId: null,
     newConversationEpoch: 0,
+    taskDraftEpoch: null,
     conversations: [],
     sideConversations: [],
     isLoading: false,
   });
   useChatStore.getState().clearMessages();
-  useUiStore.setState({ navigationEpoch: 0, workspaceDialogOpen: false });
+  useUiStore.setState({
+    navigationEpoch: 0,
+    workspaceDialogOpen: false,
+    settingsOpen: false,
+    taskModeSelection: null,
+    modeCreationTarget: null,
+  });
   useWorkspaceViewStore.setState({ activeView: 'chat' });
 });
 
@@ -228,6 +271,187 @@ async function ready(view: ReturnType<typeof render>) {
 }
 
 describe('real task and workbench navigation callbacks', () => {
+  it.each([
+    ['标准模式', 'general'],
+    ['数据分析模式', 'data_analysis'],
+    ['学术研究模式', 'research'],
+    ['医学研究模式', 'medical'],
+  ])('在代码项目内单独选择%s并随本次任务发送', async (name, builtin) => {
+    const view = render(<App />);
+    await ready(view);
+    const click = (name: string) => fireEvent.click(view.getByRole('button', { name }));
+    click('新建任务');
+    click('代码模式');
+    const picker = within(view.getByRole('dialog', { name: '选择任务模式' }));
+    expect(picker.getAllByRole('button')).toHaveLength(6);
+    expect(picker.getByRole('button', { name: '代码模式' }).getAttribute('aria-pressed')).toBe(
+      'true'
+    );
+    fireEvent.click(picker.getByRole('button', { name }));
+    expect(view.getByRole('button', { name })).toBeTruthy();
+    await waitFor(() =>
+      expect(view.getByRole('button', { name: '选择模型' }).textContent).toContain('Model')
+    );
+    const editor = view.getByRole('textbox', { name: '消息' });
+    fireEvent.change(editor, { target: { value: '这是原文' } });
+    fireEvent.keyDown(editor, { key: 'Enter' });
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[3].payload).toMatchObject({
+      text: '这是原文',
+      taskMode: {
+        name,
+        builtin,
+        prompt: '',
+        skills: [],
+        mcp: [],
+        plugins: [],
+        hooks: [],
+        tools: [],
+      },
+    });
+    expect(useWorkspaceStore.getState().current?.kind).toEqual({ type: 'code' });
+    click('新建任务');
+    expect(view.getByRole('button', { name: '代码模式' })).toBeTruthy();
+  });
+
+  it('从新建任务选择并应用模式，保留原始消息，下一任务不自动复用', async () => {
+    const view = render(<App />);
+    await ready(view);
+    const click = (name: string) => fireEvent.click(view.getByRole('button', { name }));
+    click('新建任务');
+    const draft = view.getByRole('textbox', { name: '消息' });
+    fireEvent.change(draft, { target: { value: '整理周报' } });
+    click('代码模式');
+    click('新建模式');
+    const settings = within(view.getByRole('dialog', { name: '设置' }));
+    const capabilities = within(settings.getByRole('group', { name: '能力与扩展' }));
+    expect(capabilities.getByRole('button', { name: '模式' }).getAttribute('aria-current')).toBe(
+      'page'
+    );
+    expect(view.queryByRole('dialog', { name: '选择任务模式' })).toBeNull();
+    const form = within(await settings.findByRole('form', { name: '新建模式' }));
+    fireEvent.change(form.getByRole('textbox', { name: '模式名称' }), {
+      target: { value: '周报模式' },
+    });
+    fireEvent.change(view.getByRole('textbox', { name: '提示词' }), {
+      target: { value: '先列数据来源' },
+    });
+    for (const [category, name] of [
+      ['技能', 'report'],
+      ['MCP', 'stats'],
+      ['插件', 'weekly'],
+      ['Hooks', 'workspace_config'],
+      ['工具调用', 'read_file'],
+    ] as const) {
+      fireEvent.click(form.getByRole('button', { name: category }));
+      fireEvent.click(await form.findByRole('checkbox', { name }));
+    }
+    expect(view.queryByText('unavailable')).toBeNull();
+    click('保存并使用');
+    expect(view.queryByRole('dialog', { name: '设置' })).toBeNull();
+    expect(view.getByRole('button', { name: '周报模式' })).toBeTruthy();
+    await waitFor(() =>
+      expect(view.getByRole('button', { name: '选择模型' }).textContent).toContain('Model')
+    );
+    const editor = view.getByRole('textbox', { name: '消息' });
+    expect(editor).toBe(draft);
+    expect((editor as HTMLTextAreaElement).value).toBe('整理周报');
+    fireEvent.keyDown(editor, { key: 'Enter' });
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[0]).toBe('整理周报');
+    expect(mocks.send.mock.calls[0]?.[3].payload.taskMode).toEqual({
+      name: '周报模式',
+      prompt: '先列数据来源',
+      skills: ['report'],
+      mcp: ['stats'],
+      plugins: ['weekly'],
+      hooks: ['workspace_config'],
+      tools: ['read_file'],
+    });
+    click('新建任务');
+    click('代码模式');
+    expect(view.queryByRole('button', { name: /编辑模式|删除模式/ })).toBeNull();
+    click('周报模式');
+    act(() => useUiStore.getState().setActiveSettingsTab('modes'));
+    fireEvent.click(await view.findByRole('button', { name: '编辑模式 周报模式' }));
+    click('删除模式');
+    click('确认删除模式');
+    click('关闭设置');
+    click('代码模式');
+    expect(view.queryByText('周报模式')).toBeNull();
+  });
+
+  it('设置页只管理自定义模式，普通保存不改变任务，选中后修改会更新下一条消息', async () => {
+    const view = render(<App />);
+    await ready(view);
+    const click = (name: string) => fireEvent.click(view.getByRole('button', { name }));
+    click('新建任务');
+    click('代码模式');
+    click('学术研究模式');
+    click('设置');
+    click('模式');
+    const settings = within(view.getByRole('dialog', { name: '设置' }));
+    const builtins = within(await settings.findByRole('region', { name: '内置模式' }));
+    expect(builtins.getAllByRole('listitem')).toHaveLength(5);
+    expect(builtins.getByText('默认').parentElement?.textContent).toContain('代码模式');
+    expect(builtins.queryByRole('button')).toBeNull();
+    click('新建模式');
+    const setField = (name: string, value: string) =>
+      fireEvent.change(settings.getByRole('textbox', { name }), { target: { value } });
+    setField('模式名称', '代码模式');
+    setField('提示词', '按主题整理');
+    click('保存模式');
+    expect(settings.getByRole('alert').textContent).toContain('内置模式');
+    setField('模式名称', '资料整理');
+    click('保存模式');
+    expect(settings.getByRole('button', { name: '编辑模式 资料整理' })).toBeTruthy();
+    click('关闭设置');
+    click('学术研究模式');
+    click('资料整理');
+    click('设置');
+    click('模式');
+    fireEvent.click(await view.findByRole('button', { name: '编辑模式 资料整理' }));
+    fireEvent.change(view.getByRole('textbox', { name: '模式名称' }), {
+      target: { value: '资料归档' },
+    });
+    fireEvent.change(view.getByRole('textbox', { name: '提示词' }), {
+      target: { value: '按年份归档' },
+    });
+    click('保存模式');
+    click('关闭设置');
+    expect(view.getByRole('button', { name: '资料归档' })).toBeTruthy();
+    const editor = view.getByRole('textbox', { name: '消息' });
+    fireEvent.change(editor, { target: { value: '处理本月资料' } });
+    fireEvent.keyDown(editor, { key: 'Enter' });
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[3].payload.taskMode).toMatchObject({
+      name: '资料归档',
+      prompt: '按年份归档',
+    });
+  });
+
+  it('新建模式期间切换工作空间代际不会把旧草稿或模式应用到新目标', async () => {
+    const view = render(<App />);
+    await ready(view);
+    const click = (name: string) => fireEvent.click(view.getByRole('button', { name }));
+    click('新建任务');
+    click('代码模式');
+    click('新建模式');
+    const name = await view.findByRole('textbox', { name: '模式名称' });
+    fireEvent.change(name, { target: { value: '草稿模式' } });
+    act(() =>
+      useWorkspaceStore.setState({ current: { ...workspace, product_data_generation: 'a-v2' } })
+    );
+    expect(view.queryByRole('button', { name: '保存并使用' })).toBeNull();
+    click('新建模式');
+    expect((view.getByRole('textbox', { name: '模式名称' }) as HTMLInputElement).value).toBe('');
+    expect(view.getByRole('button', { name: '保存模式' })).toBeTruthy();
+    click('取消');
+    click('关闭设置');
+    click('代码模式');
+    expect(view.queryByText('草稿模式')).toBeNull();
+  });
+
   it('首页新建打开可输入的独立草稿，重复新建不会沿用未发送的旧内容', async () => {
     const view = render(<App />);
     await ready(view);
@@ -239,6 +463,8 @@ describe('real task and workbench navigation callbacks', () => {
     fireEvent.change(editor(), { target: { value: '旧草稿' } });
     fireEvent.click(button);
     expect(editor().value).toBe('');
+    fireEvent.click(view.getByRole('button', { name: '恢复上一份未发送的草稿' }));
+    expect(editor().value).toBe('旧草稿');
     expect(document.activeElement === editor()).toBe(true);
     expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.reset).not.toHaveBeenCalled();

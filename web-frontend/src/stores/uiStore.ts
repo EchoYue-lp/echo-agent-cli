@@ -1,12 +1,15 @@
 import { create } from 'zustand';
+import type { TaskMode } from '../generated/TaskMode';
+import type { ModeTarget } from '../lib/taskModes';
 import { extensionRequestScope, pluginApi, type PluginThemeDefinition } from '../api/endpoints';
 import { useWorkspaceStore } from './workspaceStore';
 
-/** 当前设置导航的 14 个入口；旧入口只通过兼容映射进入这些页面。 */
+/** 当前设置导航入口；旧入口只通过兼容映射进入这些页面。 */
 export type SettingsTabId =
   | 'providers'
   | 'config'
   | 'channels'
+  | 'modes'
   | 'tools'
   | 'mcp'
   | 'skills'
@@ -40,6 +43,7 @@ const settingsTabIds: readonly SettingsTabId[] = [
   'providers',
   'config',
   'channels',
+  'modes',
   'tools',
   'mcp',
   'skills',
@@ -89,6 +93,10 @@ interface UiState {
   leftSidebarOpen: boolean;
   settingsOpen: boolean;
   activeSettingsTab: SettingsTabId;
+  /** 模式只供对应草稿的后续发送使用，不修改工作空间默认值。 */
+  taskModeSelection: { target: ModeTarget; mode: TaskMode } | null;
+  modeCreationTarget: ModeTarget | null;
+  openModeCreator: (target: ModeTarget) => void;
   /** 合并页的初始/指定内部 tab；普通点击新入口时为 null。 */
   activeSettingsSection: SettingsSection | null;
   theme: Theme;
@@ -174,6 +182,15 @@ export function applyPluginTheme(pluginTheme: PluginThemeDefinition | null) {
 export const useUiStore = create<UiState>((set, get) => ({
   leftSidebarOpen: typeof window !== 'undefined' && window.innerWidth >= 768,
   settingsOpen: false,
+  taskModeSelection: null,
+  modeCreationTarget: null,
+  openModeCreator: (target) =>
+    set({
+      settingsOpen: true,
+      activeSettingsTab: 'modes',
+      activeSettingsSection: null,
+      modeCreationTarget: target,
+    }),
   activeSettingsTab: 'providers',
   activeSettingsSection: null,
   theme: getInitialTheme(),
@@ -199,12 +216,18 @@ export const useUiStore = create<UiState>((set, get) => ({
 
   toggleLeftSidebar: () => set((s) => ({ leftSidebarOpen: !s.leftSidebarOpen })),
   openSettings: () =>
-    set({ settingsOpen: true, activeSettingsTab: 'providers', activeSettingsSection: null }),
-  closeSettings: () => set({ settingsOpen: false }),
+    set({
+      settingsOpen: true,
+      activeSettingsTab: 'providers',
+      activeSettingsSection: null,
+      modeCreationTarget: null,
+    }),
+  closeSettings: () => set({ settingsOpen: false, modeCreationTarget: null }),
   setActiveSettingsTab: (tab) =>
     set({
       activeSettingsTab: resolveSettingsTabId(tab) ?? 'providers',
       activeSettingsSection: legacySettingsSection(tab),
+      modeCreationTarget: null,
       settingsOpen: true,
     }),
   toggleTheme: async () => {

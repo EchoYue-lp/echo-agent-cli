@@ -168,6 +168,8 @@ export * from './ConversationInputFrontier';
 export * from './ConversationInputIdentity';
 export * from './ConversationInputOutcome';
 export * from './ConversationInputPayload';
+export * from './BuiltinTaskMode';
+export * from './TaskMode';
 export * from './ConversationInputPhase';
 export * from './ConversationInputProjection';
 export * from './ConversationInputReceipt';

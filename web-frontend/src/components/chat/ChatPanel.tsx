@@ -1,3 +1,5 @@
+import type { TaskMode } from '../../generated/TaskMode';
+import { modeStorageKey, sameModeTarget } from '../../lib/taskModes';
 import { prepareHistoryResend } from '../../lib/prepareHistoryResend';
 import {
   agentInputMessages,
@@ -100,6 +102,7 @@ function useChatTransport() {
 const EMPTY_AGENT_INPUTS: AgentCommunicationInput[] = [];
 
 type GoalCommandSource = Omit<SideConversationSource, 'conversationId'> & {
+  taskMode?: TaskMode;
   conversationId: string | null;
   requestId: string;
   text: string;
@@ -160,6 +163,24 @@ export function ChatPanel() {
   const loadingConversationId = useConversationStore((state) => state.loadingId);
   const failedHistoryId = useConversationStore((state) => state.failedHistoryId);
   const conversationEpoch = useConversationStore((state) => state.newConversationEpoch);
+  const selection = useUiStore((state) => state.taskModeSelection);
+  const modeTarget = {
+    storageKey: modeStorageKey(currentWorkspace),
+    conversationId: activeConversationId,
+    epoch: conversationEpoch,
+  };
+  const selectedMode =
+    !childHistoryOpen && sameModeTarget(selection?.target, modeTarget)
+      ? selection?.mode
+      : undefined;
+  const bindCreatedMode = (id: string) => {
+    const current = useUiStore.getState().taskModeSelection;
+    if (current && sameModeTarget(current.target, modeTarget)) {
+      useUiStore.setState({
+        taskModeSelection: { ...current, target: { ...modeTarget, conversationId: id } },
+      });
+    }
+  };
   const taskDraftEpoch = useConversationStore((state) => state.taskDraftEpoch);
   const newTask =
     !activeConversationId &&
@@ -664,6 +685,7 @@ export function ChatPanel() {
             if (useWorkspaceStore.getState().isLoading || conversation.isLoading)
               throw new Error('请等待当前会话加载完成');
             const source: GoalCommandSource = {
+              taskMode: submission?.payload.taskMode,
               scope: workspace,
               conversationId: sourceConversationId,
               conversationEpoch: sourceEpoch,
@@ -854,6 +876,13 @@ export function ChatPanel() {
                 key={subagentHistoryKey}
                 workspace={currentWorkspace}
                 switching={workspaceSwitching}
+                mode={selectedMode}
+                onSelectMode={(mode) =>
+                  useUiStore.setState({
+                    taskModeSelection: mode ? { target: modeTarget, mode } : null,
+                  })
+                }
+                onCreateMode={() => useUiStore.getState().openModeCreator(modeTarget)}
                 summary={subagentSummary}
                 runs={scopedSubagentRuns}
                 onOpenSubagent={openSubagentHistory}
@@ -1007,6 +1036,8 @@ export function ChatPanel() {
               )}
             {!childHistoryOpen && (
               <ChatInput
+                taskMode={activeSide ? undefined : selectedMode}
+                onTaskCreated={bindCreatedMode}
                 onSend={handleSend}
                 isStreaming={isStreaming}
                 onCancel={cancel}
@@ -1121,9 +1152,10 @@ export function ChatPanel() {
           onClose={() =>
             setGoalDraft((current) => (current?.requestId === goalDraft.requestId ? null : current))
           }
-          onBind={(bound) =>
-            setGoalDraft((current) => (current?.requestId === bound.requestId ? bound : current))
-          }
+          onBind={(bound) => {
+            if (bound.conversationId) bindCreatedMode(bound.conversationId);
+            setGoalDraft((current) => (current?.requestId === bound.requestId ? bound : current));
+          }}
           onSend={sendMessage}
         />
       )}
@@ -1226,7 +1258,10 @@ function GoalCreationDialog({
         conversationId: currentSource.conversationId,
         newConversationEpoch: currentSource.conversationEpoch,
         externalId: intent.externalId,
-        payload: { text: goal },
+        payload: {
+          text: goal,
+          ...(currentSource.taskMode && { taskMode: currentSource.taskMode }),
+        },
         onDirectAccepted: confirm,
         onPersisted: (_receipt, canProject) => confirm(canProject),
         onConversationCreated: (address) => {

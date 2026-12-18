@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
+use crate::conversation_input::TaskMode;
+
 const SCHEMA_VERSION: u32 = 1;
 
 // 领域声明中的工作类别仅选择角色建议，不代表应用节点或调度状态。
@@ -103,6 +105,9 @@ pub struct DomainOutputStyleBinding {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainRuleSnapshot {
+    // 旧领域快照没有此字段，省略 None 保留其原始摘要。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_mode: Option<TaskMode>,
     pub schema_version: u32,
     pub plugin: DomainPluginIdentity,
     pub dependency_closure: Vec<DomainPluginIdentity>,
@@ -152,6 +157,14 @@ impl DomainBinding {
                 "domain binding has an invalid identity, schema or rule digest".to_string(),
             );
         }
+        if let Some(mode) = &self.snapshot.task_mode {
+            mode.validate()?;
+            if self.snapshot.allowed_tools != mode.tools
+                || self.snapshot.plugin.content_sha256 != content_digest(mode)?
+            {
+                return Err("任务模式与原始配置不一致".into());
+            }
+        }
         reject_graph_requirement(&self.snapshot.allowed_tools)?;
         if !self
             .snapshot
@@ -164,6 +177,18 @@ impl DomainBinding {
     }
 
     pub(crate) fn prompt_instructions(&self) -> String {
+        if let Some(mode) = &self.snapshot.task_mode {
+            if let Some(builtin) = mode.builtin {
+                return format!(
+                    "[任务模式 {}] 遵守本回合的专业配置、权限和审批要求。",
+                    builtin.label()
+                );
+            }
+            return format!(
+                "[任务模式 {}]\n{}\n已选择技能 {:?}，MCP 服务 {:?}，插件 {:?}，Hook 来源 {:?}。仅使用实际可用的能力，遵守原有权限和审批。\n[/任务模式]",
+                mode.name, mode.prompt, mode.skills, mode.mcp, mode.plugins, mode.hooks
+            );
+        }
         let version = self
             .snapshot
             .plugin
@@ -415,7 +440,7 @@ impl PreparedDomainComponents {
         active_style: Option<&str>,
         definitions: &[SubagentDefinition],
     ) -> Result<DomainBinding, String> {
-        self.bind_with_roles(plugin_id, active_style, definitions, None)
+        self.bind_with_roles(plugin_id, active_style, definitions, None, None)
     }
 
     fn bind_with_roles(
@@ -424,19 +449,55 @@ impl PreparedDomainComponents {
         active_style: Option<&str>,
         definitions: &[SubagentDefinition],
         fixed_roles: Option<&BTreeMap<String, DomainRoleBinding>>,
+        mode: Option<&TaskMode>,
     ) -> Result<DomainBinding, String> {
-        let plugin = self
-            .plugins
-            .get(plugin_id)
-            .ok_or_else(|| format!("domain plugin '{plugin_id}' is not enabled or published"))?;
-        if let Some(error) = &plugin.binding_error {
-            return Err(error.clone());
-        }
-        let declaration = plugin
-            .declaration
-            .as_ref()
-            .ok_or_else(|| format!("plugin '{plugin_id}' does not declare domain.yaml"))?;
-        let dependency_closure = self.closure(plugin_id)?;
+        // 自定义模式复用已有的任务绑定、工具限制及恢复校验。插件仅从当前已发布的目录解析。
+        let custom;
+        let (identity, declaration, dependency_closure) = if let Some(mode) = mode {
+            mode.validate()?;
+            let digest = content_digest(mode)?;
+            let identity = DomainPluginIdentity {
+                plugin_id: format!("echo:task-mode:{digest}"),
+                version: None,
+                content_sha256: digest,
+            };
+            let mut closure = vec![identity.clone()];
+            for name in &mode.plugins {
+                for source in self.closure(name)? {
+                    if !closure.contains(&source) {
+                        closure.push(source);
+                    }
+                }
+            }
+            custom = DomainDeclaration {
+                schema_version: SCHEMA_VERSION,
+                method: mode.name.clone(),
+                default_subagent_roles: BTreeMap::new(),
+                allowed_tools: mode.tools.clone(),
+                required_artifacts: vec![],
+                execution_checks: vec![],
+                acceptance_criteria: vec![],
+                review_checklist: vec![],
+                inputs: vec![],
+            };
+            (identity, &custom, closure)
+        } else {
+            let plugin = self.plugins.get(plugin_id).ok_or_else(|| {
+                format!("domain plugin '{plugin_id}' is not enabled or published")
+            })?;
+            if let Some(error) = &plugin.binding_error {
+                return Err(error.clone());
+            }
+            let declaration = plugin
+                .declaration
+                .as_ref()
+                .ok_or_else(|| format!("plugin '{plugin_id}' does not declare domain.yaml"))?;
+            (
+                plugin.identity.clone(),
+                declaration,
+                self.closure(plugin_id)?,
+            )
+        };
         let (output_style, output_style_closure) = match active_style {
             None => (None, Vec::new()),
             Some(name) => {
@@ -474,6 +535,12 @@ impl PreparedDomainComponents {
                     .get(*category)
                     .map(String::as_str)
                     .unwrap_or(default_role);
+                // 普通工作区不要求安装所有专业角色。没有匹配的角色时由主 Agent 处理。
+                let role = if mode.is_some() && !definitions.iter().any(|d| d.name == role) {
+                    "primary"
+                } else {
+                    role
+                };
                 roles.insert(
                     (*category).to_string(),
                     resolve_role(role, &dependency_closure, definitions)?,
@@ -483,6 +550,9 @@ impl PreparedDomainComponents {
         let mut inputs = Vec::new();
         let mut checked = BTreeSet::new();
         for source in dependency_closure.iter().chain(output_style_closure.iter()) {
+            if mode.is_some() && source == &identity {
+                continue;
+            }
             if checked.insert(source.plugin_id.clone()) {
                 let package = self
                     .plugins
@@ -494,7 +564,8 @@ impl PreparedDomainComponents {
         }
         DomainBinding::new(DomainRuleSnapshot {
             schema_version: SCHEMA_VERSION,
-            plugin: plugin.identity.clone(),
+            task_mode: mode.cloned(),
+            plugin: identity,
             dependency_closure,
             method: declaration.method.clone(),
             default_subagent_roles: roles,
@@ -507,6 +578,15 @@ impl PreparedDomainComponents {
             output_style,
             output_style_closure,
         })
+    }
+
+    pub(crate) fn bind_task_mode(
+        &self,
+        mode: &TaskMode,
+        style: Option<&str>,
+        definitions: &[SubagentDefinition],
+    ) -> Result<DomainBinding, String> {
+        self.bind_with_roles("", style, definitions, None, Some(mode))
     }
 
     pub(crate) fn record_prepared_role(
@@ -544,6 +624,7 @@ impl PreparedDomainComponents {
             active_style,
             &[],
             Some(&binding.snapshot.default_subagent_roles),
+            binding.snapshot.task_mode.as_ref(),
         )?;
         if actual_sources != *binding {
             return Err(
@@ -592,10 +673,12 @@ impl PreparedDomainComponents {
         definitions: &[SubagentDefinition],
     ) -> Result<(), String> {
         binding.validate()?;
-        let actual = self.bind(
+        let actual = self.bind_with_roles(
             &binding.snapshot.plugin.plugin_id,
             active_style,
             definitions,
+            None,
+            binding.snapshot.task_mode.as_ref(),
         )?;
         if actual != *binding {
             return Err(format!(
@@ -796,6 +879,7 @@ pub(crate) fn test_binding(formal: bool) -> Result<DomainBinding, String> {
         );
     }
     DomainBinding::new(DomainRuleSnapshot {
+        task_mode: None,
         schema_version: 1,
         plugin: plugin.clone(),
         dependency_closure: vec![plugin],

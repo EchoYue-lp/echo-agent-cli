@@ -81,7 +81,7 @@ describe('optional settings screens', () => {
     expect(basic.getByRole('button', { name: 'IM 渠道' })).toBeTruthy();
 
     const capabilities = within(screen.getByRole('group', { name: '能力与扩展' }));
-    for (const name of ['工具与权限', 'MCP', '技能', '插件']) {
+    for (const name of ['模式', '工具与权限', 'MCP', '技能', '插件']) {
       expect(capabilities.getByRole('button', { name })).toBeTruthy();
     }
     const automation = within(screen.getByRole('group', { name: '智能与自动化' }));
@@ -98,7 +98,7 @@ describe('optional settings screens', () => {
     const visibleEntries = within(nav)
       .getAllByRole('button')
       .filter((button) => button.textContent?.trim() !== '高级');
-    expect(visibleEntries).toHaveLength(10);
+    expect(visibleEntries).toHaveLength(11);
     expect(screen.getByRole('button', { name: '高级' }).getAttribute('aria-expanded')).toBe(
       'false'
     );

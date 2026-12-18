@@ -12,5 +12,5 @@
     "zvariant_derive": "新增的通知 DTO 使用 serde 派生，未增加 zvariant 派生类型或修改 D-Bus 序列化约定。",
     "chrono": "本次确认的使用范围增加了定时任务的一次性日期解析、预览和时区计算。支持 RFC3339 或固定模板，时区限制为本机、UTC 和校验后的固定偏移，非法输入在调度前拒绝。保留 0.4.41 的维护风险。"
   },
-  "exposure_sha256": "dbef91d99ec701de3fa9eff5885d432dd04c16abf7a92d53c1efa3c4c0e54229"
+  "exposure_sha256": "a881b0e41aaed5f72de765962b0ad5ad16b52487cdeab264573deef28e2d6a96"
 }

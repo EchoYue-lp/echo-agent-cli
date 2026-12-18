@@ -6,7 +6,12 @@ use tokio::time::{Duration, timeout};
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dingtalk_managed_stream_dispatches_once_and_settles() -> anyhow::Result<()> {
     for group in [false, true] {
-        exercise_stream(group).await?;
+        // 还要覆盖初始化和等待关闭回执。未收到真实结算时明确失败，避免整批测试无限挂起。
+        timeout(Duration::from_secs(90), exercise_stream(group))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("钉钉本地测试未在限时内完成初始化、收发及关闭，group={group}")
+            })??;
     }
     Ok(())
 }
