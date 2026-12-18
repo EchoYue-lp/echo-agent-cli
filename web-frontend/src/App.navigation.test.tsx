@@ -228,6 +228,58 @@ async function ready(view: ReturnType<typeof render>) {
 }
 
 describe('real task and workbench navigation callbacks', () => {
+  it('首页新建打开可输入的独立草稿，重复新建不会沿用未发送的旧内容', async () => {
+    const view = render(<App />);
+    await ready(view);
+    const button = view.getByRole('button', { name: '新建任务' });
+    const editor = () => view.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement;
+    fireEvent.click(button);
+    expect(document.activeElement === editor()).toBe(true);
+    expect(view.getByRole('heading', { name: '这次想完成什么？' })).toBeTruthy();
+    fireEvent.change(editor(), { target: { value: '旧草稿' } });
+    fireEvent.click(button);
+    expect(editor().value).toBe('');
+    expect(document.activeElement === editor()).toBe(true);
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.reset).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(view.getByRole('button', { name: '选择模型' }).textContent).toContain('Model')
+    );
+    fireEvent.change(editor(), { target: { value: '创建后的第一条消息' } });
+    fireEvent.keyDown(editor(), { key: 'Enter' });
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[3]).toMatchObject({
+      conversationId: null,
+      workspaceId: 'a',
+      newConversationEpoch: 2,
+      payload: { text: '创建后的第一条消息' },
+    });
+  });
+
+  it('从工作台用大写快捷键新建时立即切到输入框，不等待旧任务刷新', async () => {
+    useConversationStore.setState({ activeId: 'a-task' });
+    useChatStore.setState({
+      messages: [{ id: 'old', role: 'user', content: '原任务', timestamp: 1 }],
+    });
+    useWorkspaceViewStore.setState({ activeView: 'analysis' });
+    const view = render(<App />);
+    await ready(view);
+    const refreshed = deferred<{
+      items: ReturnType<typeof row>[];
+      sideConversations: never[];
+      nextOffset: null;
+    }>();
+    mocks.list.mockReturnValueOnce(refreshed.promise);
+    fireEvent.keyDown(window, { key: 'O', shiftKey: true, ctrlKey: true });
+    expect(useWorkspaceViewStore.getState().activeView).toBe('chat');
+    expect(document.activeElement === view.getByRole('textbox', { name: '消息' })).toBe(true);
+    expect(useConversationStore.getState().activeId).toBeNull();
+    await act(async () =>
+      refreshed.resolve({ items: [row('a')], sideConversations: [], nextOffset: null })
+    );
+    expect(mocks.reset).not.toHaveBeenCalled();
+  });
+
   it('preserves the later App command workbench after the new-task list refresh finishes', async () => {
     useConversationStore.setState({ activeId: 'a-task' });
     useChatStore.setState({

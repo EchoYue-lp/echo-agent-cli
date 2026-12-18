@@ -1,4 +1,14 @@
-import { lazy, Suspense, useState, useRef, useEffect, useCallback, useMemo, useId } from 'react';
+import {
+  lazy,
+  Suspense,
+  useState,
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useMemo,
+  useId,
+} from 'react';
 import {
   ArrowUp,
   Square,
@@ -536,6 +546,52 @@ export function ChatInput({
   const thinkingPublicationRef = useRef<string | null>(null);
   const thinkingModelRef = useRef<string | undefined>(undefined);
   const controlsRef = useRef<HTMLDivElement>(null);
+  const draftStart = useConversationStore((state) => state.taskDraftEpoch);
+  const lastStart = useRef<number | null>(null);
+  const [previousDraft, setPreviousDraft] = useState<{
+    text: string;
+    files: PendingFile[];
+    target: string;
+  } | null>(null);
+  useEffect(
+    () => () => {
+      for (const file of previousDraft?.files ?? [])
+        if (file.previewUrl) URL.revokeObjectURL(file.previewUrl);
+    },
+    [previousDraft]
+  );
+  useLayoutEffect(() => {
+    if (
+      draftStart == null ||
+      draftStart !== selectedConversationEpoch ||
+      lastStart.current === draftStart ||
+      selectedConversationId
+    )
+      return;
+    lastStart.current = draftStart;
+    if (textRef.current || filesRef.current.length) {
+      setPreviousDraft({
+        text: textRef.current,
+        files: filesRef.current,
+        target: currentDraftTargetKey,
+      });
+    }
+    updateDraftText('');
+    filesRef.current = [];
+    setPendingFiles([]);
+    submissionRef.current = null;
+    setPendingSubmissionId(null);
+    if (textareaRef.current) {
+      textareaRef.current.style.height = 'auto';
+      textareaRef.current.focus();
+    }
+  }, [
+    draftStart,
+    currentDraftTargetKey,
+    selectedConversationEpoch,
+    selectedConversationId,
+    updateDraftText,
+  ]);
   const controlLabelId = useId();
   useEffect(() => {
     if (!modelMenuOpen && !permissionMenuOpen && !thinkingMenuOpen) return;
@@ -1151,6 +1207,27 @@ export function ChatInput({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
+      {previousDraft &&
+        previousDraft.target === currentDraftTargetKey &&
+        !text &&
+        !pendingFiles.length && (
+          <button
+            type="button"
+            className="mb-2 text-xs text-[var(--accent)] hover:underline"
+            onClick={() => {
+              updateDraftText(previousDraft.text);
+              filesRef.current = previousDraft.files.map((file) => ({
+                ...file,
+                previewUrl: file.previewUrl ? URL.createObjectURL(file.file) : '',
+              }));
+              setPendingFiles(filesRef.current);
+              setPreviousDraft(null);
+              textareaRef.current?.focus();
+            }}
+          >
+            恢复上一份未发送的草稿
+          </button>
+        )}
       {/* Relative container so the absolute-positioned palette anchors here */}
       <div className="relative w-full">
         {/* ── Slash Command Palette ── */}

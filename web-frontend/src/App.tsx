@@ -88,15 +88,15 @@ function App() {
       useToastStore.getState().addToast('info', '工作空间正在切换，请稍候');
       return;
     }
-    const epoch = useUiStore.getState().beginNavigation();
+    const ui = useUiStore.getState();
+    ui.beginNavigation();
+    if (window.innerWidth < 768 && ui.leftSidebarOpen) ui.toggleLeftSidebar();
+    useContextPaneStore.getState().reset();
+    useWorkspaceViewStore.getState().openChat();
+    // 切到新草稿的操作同步完成，旧会话的元数据刷新可以稍后结束。
     void useConversationStore
       .getState()
       .startNew()
-      .then(() => {
-        if (useUiStore.getState().navigationEpoch === epoch) {
-          useWorkspaceViewStore.getState().openChat();
-        }
-      })
       .catch(() => useToastStore.getState().addToast('error', '新建任务失败，请重试'));
   }, []);
 

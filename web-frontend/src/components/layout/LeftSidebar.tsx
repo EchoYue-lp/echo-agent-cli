@@ -788,10 +788,9 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
         actual.product_data_generation !== ws.product_data_generation
       )
         return;
-      await startNewConversation();
-      if (useUiStore.getState().navigationEpoch !== epoch) return;
       useWorkspaceViewStore.getState().openChat();
       setExpandedId(ws.id);
+      await startNewConversation();
     } catch (err) {
       if (useUiStore.getState().navigationEpoch === epoch) reportWorkspaceSwitchFailure(ws, err);
     }
@@ -922,12 +921,13 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
       <div className="space-y-2 px-3 pb-4">
         <button
           type="button"
-          onClick={() => onNewTask()}
+          onClick={onNewTask}
+          aria-keyshortcuts="Control+Shift+O Meta+Shift+O"
           disabled={isWorkspaceLoading}
           title={isWorkspaceLoading ? '工作空间正在切换，请稍候' : '在当前工作空间新建任务'}
           className="disabled:cursor-wait disabled:opacity-60 flex h-10 w-full items-center justify-start gap-2.5 rounded-xl bg-[var(--bg-sidebar-active)] px-3 text-sm font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-sidebar-hover)]"
         >
-          <Plus size={16} />
+          {isWorkspaceLoading ? <Loader2 size={16} className="animate-spin" /> : <Plus size={16} />}
           新建任务
         </button>
 

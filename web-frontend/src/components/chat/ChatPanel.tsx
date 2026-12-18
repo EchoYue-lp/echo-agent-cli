@@ -160,6 +160,12 @@ export function ChatPanel() {
   const loadingConversationId = useConversationStore((state) => state.loadingId);
   const failedHistoryId = useConversationStore((state) => state.failedHistoryId);
   const conversationEpoch = useConversationStore((state) => state.newConversationEpoch);
+  const taskDraftEpoch = useConversationStore((state) => state.taskDraftEpoch);
+  const newTask =
+    !activeConversationId &&
+    !historyLoading &&
+    taskDraftEpoch != null &&
+    taskDraftEpoch === conversationEpoch;
   const conversations = useConversationStore((state) => state.conversations);
   const sideConversations = useConversationStore((state) => state.sideConversations);
   const updateSideConversationModel = useConversationStore(
@@ -803,21 +809,33 @@ export function ChatPanel() {
         onBodyScroll={handleScroll}
         header={
           <>
-            <div className="min-w-0 pl-9">
-              <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                {activeSide
-                  ? activeSide.title
-                  : activeConversation?.title || currentWorkspace?.name || 'Echo'}
-              </div>
-              <div className="truncate text-[10px] text-[var(--text-tertiary)]">
-                {activeSide
-                  ? activeSide.launch_error
+            <div className="flex min-w-0 flex-1 items-center gap-2 pl-9 pr-3">
+              {currentWorkspace && (activeConversation || newTask || activeSide) && (
+                <span
+                  className="hidden max-w-[38%] truncate text-xs text-[var(--text-tertiary)] @min-[560px]:block"
+                  title={workspaceLocationLabel(currentWorkspace)}
+                >
+                  {currentWorkspace.name}
+                  <span className="ml-2 opacity-60" aria-hidden="true">
+                    /
+                  </span>
+                </span>
+              )}
+              <span
+                className="truncate text-sm font-semibold text-[var(--text-primary)]"
+                title={currentWorkspace ? workspaceLocationLabel(currentWorkspace) : undefined}
+              >
+                {activeSide?.title ||
+                  activeConversation?.title ||
+                  (newTask ? '新任务' : currentWorkspace?.name || 'Echo')}
+              </span>
+              {activeSide && (
+                <span className="truncate text-xs text-[var(--text-tertiary)]">
+                  {activeSide.launch_error
                     ? 'Side Conversation · 首轮待重试'
-                    : `Side Conversation · 已提交快照 ${activeSide.snapshot_message_count} 条`
-                  : currentWorkspace
-                    ? workspaceLocationLabel(currentWorkspace)
-                    : '新建任务，或选择一个工作空间'}
-              </div>
+                    : `Side Conversation · 已提交快照 ${activeSide.snapshot_message_count} 条`}
+                </span>
+              )}
             </div>
             {childHistoryOpen && parentHistoryId && (
               <button
@@ -850,7 +868,7 @@ export function ChatPanel() {
                 }
               />
             )}
-            <div className="ml-auto flex items-center gap-2 text-xs text-[var(--text-tertiary)]">
+            <div className="ml-2 flex shrink-0 items-center gap-2 text-xs text-[var(--text-tertiary)]">
               {activeSide && (
                 <label
                   className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-within:ring-1 focus-within:ring-[var(--accent)] sm:w-auto sm:bg-transparent sm:hover:bg-transparent"
@@ -1034,7 +1052,7 @@ export function ChatPanel() {
           </div>
         )}
         {timelineMessages.length === 0 ? (
-          <WelcomeScreen />
+          <WelcomeScreen newTask={newTask} />
         ) : (
           <div className={`w-full ${CHAT_GUTTER}`}>
             <div className="space-y-1 pb-3 pt-2">
