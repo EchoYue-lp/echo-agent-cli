@@ -3,6 +3,7 @@
 //! Framework 独立 DAG 不由此组件初始化；旧应用图组件明确拒绝，不升级或重放。
 
 pub(crate) mod authority;
+pub(crate) mod result_notice;
 pub(crate) mod shadow;
 pub(crate) mod state;
 mod store;
@@ -13,8 +14,8 @@ pub(crate) use store::RunOwnerHeader;
 pub(crate) use store::load_run_owner_header;
 #[cfg(test)]
 pub(crate) use store::validate_restore_record;
-pub(crate) use store::validate_restore_run;
 pub(crate) use store::{load_run_state_in_connection, terminal_runs_with_unsettled_owners};
+pub(crate) use store::{runs_for_conversation_deletion, validate_restore_run};
 pub(crate) use store::{
     visit_snapshot_attachments, visit_snapshot_run_artifact_paths, visit_snapshot_run_command_cells,
 };

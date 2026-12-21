@@ -210,3 +210,127 @@ describe('ChatEventSequencer', () => {
     ]);
   });
 });
+
+describe('durable journal generations', () => {
+  beforeEach(resetChatEventCursorsForTest);
+
+  it('resets an old cursor and rejects delayed events and replay from the retired generation', () => {
+    const sequencer = new ChatEventSequencer();
+    const seen: string[] = [];
+    const apply = (event: ChatEventEnvelope) =>
+      seen.push(`${event.journal_generation}:${event.sequence}`);
+    sequencer.ingest({ ...envelope(1), journal_generation: 'old' }, apply);
+    sequencer.ingest({ ...envelope(2), journal_generation: 'old' }, apply);
+    sequencer.ingestReplay(
+      {
+        stream_id: 'conversation:one',
+        journal_generation: 'new',
+        cursor_reset: true,
+        events: [{ ...envelope(1), journal_generation: 'new' }],
+        retained_earliest_cursor: 1,
+        returned_earliest_cursor: 1,
+        latest_cursor: 1,
+        truncated: false,
+      },
+      apply
+    );
+    sequencer.ingest({ ...envelope(3), journal_generation: 'old' }, apply);
+    sequencer.ingestReplay(
+      {
+        stream_id: 'conversation:one',
+        journal_generation: 'old',
+        cursor_reset: false,
+        events: [{ ...envelope(3), journal_generation: 'old' }],
+        retained_earliest_cursor: 1,
+        returned_earliest_cursor: 3,
+        latest_cursor: 3,
+        truncated: false,
+      },
+      apply
+    );
+    expect(seen).toEqual(['old:1', 'old:2', 'new:1']);
+    expect(sequencer.cursor('conversation:one')).toBe(1);
+    expect(sequencer.generation('conversation:one')).toBe('new');
+  });
+
+  it('requests replay for an unseen generation whose live prefix is missing', () => {
+    const sequencer = new ChatEventSequencer();
+    const applied: number[] = [];
+    const event = { ...envelope(5), journal_generation: 'new' };
+    expect(sequencer.needsGenerationReplay(event)).toBe(true);
+    sequencer.ingest(event, (item) => applied.push(item.sequence));
+    expect(applied).toEqual([]);
+  });
+});
+
+describe('deleted journal generation', () => {
+  beforeEach(resetChatEventCursorsForTest);
+  it('ignores a delayed first event after deletion', () => {
+    const sequencer = new ChatEventSequencer();
+    const applied: number[] = [];
+    const event = { ...envelope(1), journal_generation: 'deleted' };
+    sequencer.ingest(event, (item) => applied.push(item.sequence));
+    forgetChatEventStream(event.stream_id);
+    sequencer.ingest(event, (item) => applied.push(item.sequence));
+    expect(applied).toEqual([1]);
+    expect(sequencer.cursor(event.stream_id)).toBe(0);
+  });
+});
+
+describe('重放请求的代次和流归属', () => {
+  beforeEach(resetChatEventCursorsForTest);
+  const streamId = 'conversation:one';
+  const page = (generation: string | null) => ({
+    stream_id: streamId,
+    journal_generation: generation,
+    cursor_reset: true,
+    events: generation ? [envelope(1)] : [],
+    retained_earliest_cursor: generation ? 1 : null,
+    returned_earliest_cursor: generation ? 1 : null,
+    latest_cursor: generation ? 1 : 0,
+    truncated: false,
+  });
+
+  it('拒绝晚到的空重置、跨流页面及旧投影，换代实时首包等待权威读回', () => {
+    const sequencer = new ChatEventSequencer();
+    const applied: string[] = [];
+    const apply = (evt: ChatEventEnvelope) => applied.push(evt.journal_generation ?? 'missing');
+    sequencer.ingest({ ...envelope(1), journal_generation: 'current' }, apply);
+    const before = sequencer.beginReplay(streamId);
+    sequencer.ingest({ ...envelope(1), journal_generation: 'unseen-old' }, apply);
+    expect(applied).toEqual(['current']);
+    expect(sequencer.ingestReplay({ ...page('wrong'), stream_id: 'another' }, apply, before)).toBe(
+      false
+    );
+    expect(
+      sequencer.ingestReplay(
+        { ...page('wrong'), events: [{ ...envelope(1), stream_id: 'another' }] },
+        apply,
+        before
+      )
+    ).toBe(false);
+    expect(sequencer.ingestReplay(page('next'), apply, before)).toBe(true);
+    expect(sequencer.ingestReplay(page(null), apply, before)).toBe(false);
+    expect(sequencer.acceptsReplay(page('current'), before, true)).toBe(false);
+    expect(sequencer.acceptsReplay(page('unseen-old'), sequencer.beginReplay(streamId), true)).toBe(
+      false
+    );
+    expect(sequencer.generation(streamId)).toBe('next');
+    expect(applied).toEqual(['current', 'next']);
+  });
+
+  it('删除前已发出的查询不能覆盖重建后的会话，也不能恢复未知首包', () => {
+    const sequencer = new ChatEventSequencer();
+    const before = sequencer.beginReplay(streamId);
+    const applied: number[] = [];
+    const apply = (evt: ChatEventEnvelope) => applied.push(evt.sequence);
+    forgetChatEventStream(streamId);
+    sequencer.ingest({ ...envelope(1), journal_generation: 'stale' }, apply);
+    expect(sequencer.ingestReplay(page('stale'), apply, before)).toBe(false);
+    expect(applied).toEqual([]);
+    expect(sequencer.ingestReplay(page('rebuilt'), apply, sequencer.beginReplay(streamId))).toBe(
+      true
+    );
+    expect(applied).toEqual([1]);
+  });
+});

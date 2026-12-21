@@ -59,6 +59,12 @@ pub struct AgentPool {
     /// Shared EKO user policy for tool visibility. Workspace forks retain the
     /// same service; each pool projects its generation into live/future Agents.
     tool_control: Arc<crate::tool_control::ToolControlService>,
+    /// Process-wide scheduler-tool program bound by
+    /// `AppState::register_scheduler_tools`; inherited by workspace forks.
+    primary_tool_program: RwLock<Option<Arc<crate::tool_assembly::PrimaryToolProgram>>>,
+    /// Publication state for the six scheduler tools of this pool's primary
+    /// catalog. One slot per pool, never a process-wide "installed" flag.
+    primary_tool_binding: crate::tool_assembly::PrimaryToolBindingSlot,
     /// Explicit Mock transport used only by integration tests that must fork
     /// real workspace pools without contacting an external model provider.
     #[cfg(test)]
@@ -415,6 +421,48 @@ impl AgentPool {
         self.shared.review_integration.clone()
     }
 
+    /// Bind the process-wide scheduler-tool program to this pool generation,
+    /// then ensure the global primary has the six scheduler tools once.
+    pub(crate) async fn bind_primary_tool_program(
+        &self,
+        program: Arc<crate::tool_assembly::PrimaryToolProgram>,
+    ) -> Option<crate::tool_assembly::PrimaryToolInstallReceipt> {
+        *self.primary_tool_program.write().await = Some(program);
+        self.ensure_primary_tool_assembly(crate::tool_assembly::PrimaryToolOwner::Global)
+            .await
+    }
+
+    /// Ensure this pool's own primary catalog has the inherited scheduler tools.
+    pub(crate) async fn ensure_primary_tool_assembly(
+        &self,
+        owner: crate::tool_assembly::PrimaryToolOwner,
+    ) -> Option<crate::tool_assembly::PrimaryToolInstallReceipt> {
+        let program = self.primary_tool_program.read().await.clone()?;
+        self.ensure_primary_tool_assembly_with(owner, program).await
+    }
+
+    /// Ensure one primary catalog with an explicit program. Startup catch-up
+    /// uses this for workspace executions opened before the global program was
+    /// published; the program is stored for this pool as well.
+    pub(crate) async fn ensure_primary_tool_assembly_with(
+        &self,
+        owner: crate::tool_assembly::PrimaryToolOwner,
+        program: Arc<crate::tool_assembly::PrimaryToolProgram>,
+    ) -> Option<crate::tool_assembly::PrimaryToolInstallReceipt> {
+        *self.primary_tool_program.write().await = Some(program.clone());
+        let primary = self.primary_agent.read().await.clone()?;
+        Some(
+            crate::tool_assembly::install_primary_tools(
+                &primary,
+                owner,
+                &program,
+                self.shared.task_runtime_store.as_ref(),
+                &self.primary_tool_binding,
+            )
+            .await,
+        )
+    }
+
     pub(crate) fn retain_for_supervised_run(
         self: &Arc<Self>,
         key: String,
@@ -489,6 +537,8 @@ impl AgentPool {
             workspace_kind: RwLock::new(WorkspaceKind::General),
             instruction_projection: RwLock::new(None),
             tool_control: Arc::new(crate::tool_control::ToolControlService::default()),
+            primary_tool_program: RwLock::new(None),
+            primary_tool_binding: crate::tool_assembly::PrimaryToolBindingSlot::new(),
             #[cfg(test)]
             llm_client_override: RwLock::new(None),
         };
@@ -629,6 +679,8 @@ impl AgentPool {
             workspace_kind: RwLock::new(kind),
             instruction_projection: RwLock::new(self.instruction_projection.read().await.clone()),
             tool_control: Arc::clone(&self.tool_control),
+            primary_tool_program: RwLock::new(self.primary_tool_program.read().await.clone()),
+            primary_tool_binding: crate::tool_assembly::PrimaryToolBindingSlot::new(),
             #[cfg(test)]
             llm_client_override: RwLock::new(self.llm_client_override.read().await.clone()),
         };
@@ -641,6 +693,9 @@ impl AgentPool {
         let product_data_io = pool.shared.product_data_io.clone().ok_or_else(|| {
             anyhow::anyhow!("workspace business pool lost its original product-data owner")
         })?;
+        let primary_tool_owner = crate::tool_assembly::PrimaryToolOwner::Workspace {
+            workspace_id: execution_scope.workspace_id().to_string(),
+        };
         pool.bind_business_runtime(
             task_runtime_store.clone(),
             command_cells,
@@ -694,6 +749,15 @@ impl AgentPool {
         pool_mut.shared.hook_registry = Some(primary_hook_registry);
         *pool.primary_agent.write().await = Some(primary.handle.clone());
         *pool.primary_model_consumers.write().await = Some(primary.model_consumers.clone());
+        if let Some(receipt) = pool.ensure_primary_tool_assembly(primary_tool_owner).await {
+            tracing::info!(
+                owner = ?receipt.owner,
+                outcome = ?receipt.outcome,
+                schema_bytes = receipt.schema_stats.schema_bytes,
+                estimated_tokens = receipt.schema_stats.estimated_tokens,
+                "workspace primary scheduler tools assembled"
+            );
+        }
         // A workspace fork starts from the seed generation only as a source of
         // process-safe resources. Remove its previous project/user descriptors
         // before loading the linked project's own Skills, so project scope wins
@@ -889,6 +953,8 @@ impl AgentPool {
             workspace_kind: RwLock::new(WorkspaceKind::General),
             instruction_projection: RwLock::new(None),
             tool_control: Arc::new(crate::tool_control::ToolControlService::default()),
+            primary_tool_program: RwLock::new(None),
+            primary_tool_binding: crate::tool_assembly::PrimaryToolBindingSlot::new(),
             #[cfg(test)]
             llm_client_override: RwLock::new(None),
         }

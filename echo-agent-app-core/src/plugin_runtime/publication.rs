@@ -336,7 +336,7 @@ async fn replace_plugin_monitors(
 ) -> anyhow::Result<()> {
     let mut removed = Vec::new();
     for task in previous {
-        match scheduler.remove_task_exact(&task.id).await {
+        match crate::scheduler::apply_plugin_monitor_retire(scheduler, &task.id).await {
             Ok(true) => removed.push(task.clone()),
             Ok(false) => {}
             Err(error) => {
@@ -350,7 +350,9 @@ async fn replace_plugin_monitors(
     }
     let mut added: Vec<CronTask> = Vec::new();
     for task in candidate {
-        if let Err(error) = scheduler.add_task(task.clone()).await {
+        if let Err(error) =
+            crate::scheduler::apply_plugin_monitor_create(scheduler, task.clone()).await
+        {
             let rollback_errors = rollback_plugin_monitors(scheduler, &added, &removed).await;
             return Err(monitor_replacement_error(
                 format!("Failed to register plugin monitor '{}': {error}", task.name),
@@ -368,7 +370,9 @@ async fn remove_plugin_monitors_best_effort(
 ) -> Vec<String> {
     let mut errors = Vec::new();
     for monitor in monitors {
-        if let Err(error) = scheduler.remove_task_exact(&monitor.id).await {
+        if let Err(error) =
+            crate::scheduler::apply_plugin_monitor_retire(scheduler, &monitor.id).await
+        {
             errors.push(format!(
                 "Failed to remove plugin monitor '{}': {error}",
                 monitor.name
@@ -385,7 +389,8 @@ async fn rollback_plugin_monitors(
 ) -> Vec<String> {
     let mut errors = Vec::new();
     for task in added.iter().rev() {
-        if let Err(error) = scheduler.remove_task_exact(&task.id).await {
+        if let Err(error) = crate::scheduler::apply_plugin_monitor_retire(scheduler, &task.id).await
+        {
             errors.push(format!(
                 "failed to remove candidate monitor '{}': {error}",
                 task.name
@@ -393,7 +398,9 @@ async fn rollback_plugin_monitors(
         }
     }
     for task in removed {
-        if let Err(error) = scheduler.add_task(task.clone()).await {
+        if let Err(error) =
+            crate::scheduler::apply_plugin_monitor_create(scheduler, task.clone()).await
+        {
             errors.push(format!(
                 "failed to restore previous monitor '{}': {error}",
                 task.name

@@ -31,6 +31,12 @@ vi.mock('../diagnostics/RunDiagnosticsPanel', () => ({
 vi.mock('../sessions/ApplicationBackupPanel', () => ({
   ApplicationBackupPanel: () => <div>备份页内容</div>,
 }));
+vi.mock('../sessions/ArchivedConversationsPanel', () => ({
+  ArchivedConversationsPanel: () => <div>归档数据页内容</div>,
+}));
+vi.mock('../sessions/EchoDataPanel', () => ({
+  EchoDataPanel: () => <div>Echo数据页内容</div>,
+}));
 const configApi = vi.hoisted(() => ({ get: vi.fn(), getFull: vi.fn(), updateFull: vi.fn() }));
 const channelApi = vi.hoisted(() => ({
   configuration: vi.fn(),
@@ -95,10 +101,15 @@ describe('optional settings screens', () => {
       expect(within(nav).queryByRole('button', { name: oldEntry })).toBeNull();
     }
 
+    const data = within(screen.getByRole('group', { name: '数据' }));
+    for (const name of ['归档数据管理', 'Echo数据管理']) {
+      expect(data.getByRole('button', { name })).toBeTruthy();
+    }
+
     const visibleEntries = within(nav)
       .getAllByRole('button')
       .filter((button) => button.textContent?.trim() !== '高级');
-    expect(visibleEntries).toHaveLength(11);
+    expect(visibleEntries).toHaveLength(13);
     expect(screen.getByRole('button', { name: '高级' }).getAttribute('aria-expanded')).toBe(
       'false'
     );
@@ -351,6 +362,23 @@ describe('optional settings screens', () => {
     fireEvent.click(screen.getByRole('button', { name: '运行诊断' }));
     expect(await screen.findByText('诊断页:observability')).toBeTruthy();
     expect(screen.getByRole('button', { name: '运行诊断' }).getAttribute('aria-current')).toBe(
+      'page'
+    );
+  });
+
+  it('从数据二级菜单打开归档数据和 Echo 数据管理页面', async () => {
+    useUiStore.getState().openSettings();
+    render(<SettingsDialog />);
+
+    fireEvent.click(screen.getByRole('button', { name: '归档数据管理' }));
+    expect(await screen.findByText('归档数据页内容')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '归档数据管理' }).getAttribute('aria-current')).toBe(
+      'page'
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Echo数据管理' }));
+    expect(await screen.findByText('Echo数据页内容')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Echo数据管理' }).getAttribute('aria-current')).toBe(
       'page'
     );
   });

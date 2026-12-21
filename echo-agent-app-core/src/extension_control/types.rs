@@ -135,15 +135,24 @@ pub struct CuratedSkillPublicationReceipt {
     pub active_path: PathBuf,
     pub durable_committed: bool,
     pub idempotent: bool,
+    /// Runtime projection outcome (`Settled`/`Degraded`). Kept equal to
+    /// `status` for compatibility; `projection_state` is the C09 name.
     pub status: SkillSettlementStatus,
     pub loaded_entries: Vec<String>,
     pub runtime_error: Option<String>,
-}
-
-struct CuratedSkillArtifactCommit {
-    active_path: PathBuf,
-    load_root: PathBuf,
-    idempotent: bool,
+    /// Application-level durable mutation state. `Unchanged` covers an
+    /// idempotent retry whose state already matched (no second Skill batch).
+    pub mutation_state: crate::evolution::skill_lifecycle::SkillMutationState,
+    /// Framework `SkillMutationReceipt` (`request_id`, `batch_id`,
+    /// `generation`, `change_ids`, `approval_id`) when one was observed.
+    /// `None` only for a state-based `Unchanged` replay whose original receipt
+    /// is not recoverable through the framework's public API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<echo_agent::evolution::SkillMutationReceipt>,
+    /// Prompt/runtime projection state, separate from the durable mutation.
+    /// `Degraded` means the Skill artifact is committed but not loaded yet:
+    /// retry loading, never re-apply the activation.
+    pub projection_state: SkillSettlementStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]

@@ -596,6 +596,7 @@ mod tests {
             },
         )?;
         Ok(ChatEventEnvelope {
+            journal_generation: None,
             schema_version: crate::chat_event_log::CHAT_EVENT_SCHEMA_VERSION,
             event_id: native.event_id.as_str().into(),
             content_hash: native.content_hash.clone(),

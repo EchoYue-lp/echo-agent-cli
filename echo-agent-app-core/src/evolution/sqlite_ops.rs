@@ -323,6 +323,22 @@ impl EvolutionStore {
         let Some(row) = rows.into_iter().next() else {
             return Ok(None);
         };
+        Self::checked_candidate(row).map(Some)
+    }
+
+    fn checked_candidate(
+        row: StoredEvolutionRow<StoredEvidenceCandidate>,
+    ) -> Result<StoredEvidenceCandidate, String> {
+        let candidate_id = &row.id;
+        if row.payload.candidate.candidate_id != *candidate_id
+            || row
+                .payload
+                .interactions
+                .iter()
+                .any(|event| event.candidate_id != *candidate_id)
+        {
+            return Err("evidence row does not belong to the requested candidate".into());
+        }
         let stored_status = evidence_status_from_str(&row.status)?;
         if stored_status != row.payload.candidate.status {
             return Err(format!(
@@ -341,7 +357,58 @@ impl EvolutionStore {
                 row.revision, row.payload.candidate.revision
             ));
         }
-        Ok(Some(row.payload))
+        Ok(row.payload)
+    }
+
+    /// 先在格式 11 的收件箱索引定位，再解码本批载荷。额外一行仅判断是否还有下一批。
+    pub(crate) fn evidence_window(
+        &self,
+        status: EvidenceCandidateStatus,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<(Vec<StoredEvidenceCandidate>, bool), String> {
+        if !(1..=100).contains(&limit) {
+            return Err("invalid evidence page size".into());
+        }
+        self.database
+            .read_blocking(None, |conn| {
+                let mut sql =
+                    "SELECT candidate_id, status, revision, payload_content_id, updated_at
+                  FROM echo_agent_evidence_candidate
+                 WHERE scope_id = ?1 AND status = ?2"
+                        .to_string();
+                if after.is_some() {
+                    sql.push_str(" AND (updated_at,candidate_id)<(?4,?5)");
+                }
+                sql.push_str(" ORDER BY updated_at DESC,candidate_id DESC LIMIT ?3");
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|err| evolution_error(err.to_string()))?;
+                let count = i64::try_from(limit.saturating_add(1))
+                    .map_err(|err| evolution_error(err.to_string()))?;
+                let status = evidence_status_str(status);
+                let mut rows = match after {
+                    Some((at, id)) => {
+                        stmt.query(rusqlite::params![self.scope_id, status, count, at, id])
+                    }
+                    None => stmt.query(rusqlite::params![self.scope_id, status, count]),
+                }
+                .map_err(|err| evolution_error(err.to_string()))?;
+                let mut result = Vec::with_capacity(limit);
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|err| evolution_error(err.to_string()))?
+                {
+                    if result.len() == limit {
+                        return Ok((result, true));
+                    }
+                    result.push(
+                        Self::checked_candidate(decode_row(conn, row)?).map_err(evolution_error)?,
+                    );
+                }
+                Ok((result, false))
+            })
+            .map_err(|err| err.to_string())
     }
 
     /// Every current candidate row, oldest `updated_at` first.
@@ -770,6 +837,48 @@ fn write_evidence_row(
     )
 }
 
+fn decode_row<T: DeserializeOwned>(
+    connection: &Connection,
+    row: &rusqlite::Row<'_>,
+) -> echo_agent::error::Result<StoredEvolutionRow<T>> {
+    let id: String = row
+        .get(0)
+        .map_err(|error| evolution_error(format!("read evolution row id: {error}")))?;
+    let status: String = row
+        .get(1)
+        .map_err(|error| evolution_error(format!("read evolution row status: {error}")))?;
+    let revision: Vec<u8> = row
+        .get(2)
+        .map_err(|error| evolution_error(format!("read evolution row revision: {error}")))?;
+    let content_id: String = row
+        .get(3)
+        .map_err(|error| evolution_error(format!("read evolution row content: {error}")))?;
+    let updated_at: String = row
+        .get(4)
+        .map_err(|error| evolution_error(format!("read evolution row timestamp: {error}")))?;
+    let revision = echo_agent::sqlite::decode_sequence(&revision)?;
+    let (codec, bytes) =
+        echo_agent::sqlite::get_content(connection, &content_id)?.ok_or_else(|| {
+            evolution_error(format!(
+                "evolution row {id} references missing content {content_id}"
+            ))
+        })?;
+    if codec != echo_agent::sqlite::CODEC_JSON {
+        return Err(evolution_error(format!(
+            "evolution row {id} payload has unexpected codec {codec}"
+        )));
+    }
+    let payload: T = serde_json::from_slice(&bytes)
+        .map_err(|error| evolution_error(format!("decode evolution row {id} payload: {error}")))?;
+    Ok(StoredEvolutionRow {
+        id,
+        status,
+        revision,
+        updated_at: parse_timestamp(&updated_at).map_err(evolution_error)?,
+        payload,
+    })
+}
+
 fn collect_rows<T: DeserializeOwned>(
     connection: &Connection,
     scope_id: &str,
@@ -818,43 +927,7 @@ fn collect_rows<T: DeserializeOwned>(
         .next()
         .map_err(|error| evolution_error(format!("read evolution row: {error}")))?
     {
-        let id: String = row
-            .get(0)
-            .map_err(|error| evolution_error(format!("read evolution row id: {error}")))?;
-        let status: String = row
-            .get(1)
-            .map_err(|error| evolution_error(format!("read evolution row status: {error}")))?;
-        let revision: Vec<u8> = row
-            .get(2)
-            .map_err(|error| evolution_error(format!("read evolution row revision: {error}")))?;
-        let content_id: String = row
-            .get(3)
-            .map_err(|error| evolution_error(format!("read evolution row content: {error}")))?;
-        let updated_at: String = row
-            .get(4)
-            .map_err(|error| evolution_error(format!("read evolution row timestamp: {error}")))?;
-        let revision = echo_agent::sqlite::decode_sequence(&revision)?;
-        let (codec, bytes) =
-            echo_agent::sqlite::get_content(connection, &content_id)?.ok_or_else(|| {
-                evolution_error(format!(
-                    "evolution row {id} references missing content {content_id}"
-                ))
-            })?;
-        if codec != echo_agent::sqlite::CODEC_JSON {
-            return Err(evolution_error(format!(
-                "evolution row {id} payload has unexpected codec {codec}"
-            )));
-        }
-        let payload: T = serde_json::from_slice(&bytes).map_err(|error| {
-            evolution_error(format!("decode evolution row {id} payload: {error}"))
-        })?;
-        collected.push(StoredEvolutionRow {
-            id,
-            status,
-            revision,
-            updated_at: parse_timestamp(&updated_at).map_err(evolution_error)?,
-            payload,
-        });
+        collected.push(decode_row(connection, row)?);
     }
     Ok(collected)
 }

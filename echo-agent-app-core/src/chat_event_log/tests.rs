@@ -84,7 +84,7 @@ mod tests {
         let change_id = stable_event_id(&stream, position, &content_hash);
         write_business(&database, |transaction| {
             let stored=PersistedChatChange{schema_version:CHAT_EVENT_SCHEMA_VERSION,content_hash:content_hash.clone(),event:persisted.clone()};
-            let fixture=ChatEventEnvelope{schema_version:CHAT_EVENT_SCHEMA_VERSION,event_id:change_id.clone(),content_hash:content_hash.clone(),sequence:position,
+            let fixture=ChatEventEnvelope{journal_generation: None,schema_version:CHAT_EVENT_SCHEMA_VERSION,event_id:change_id.clone(),content_hash:content_hash.clone(),sequence:position,
                 stream_id:stream.clone(),workspace_id:payload_workspace.into(),conversation_id:Some(payload_conversation.into()),root_turn_id:payload_conversation.into(),turn_id:payload_conversation.into(),message_id:payload_conversation.into(),timestamp:persisted.timestamp,payload:persisted.payload.clone()};
             let content_id=native_source_refs::put_source(transaction,&chat_event_scope(workspace_id,conversation_id),&fixture,&stored)?;
             transaction

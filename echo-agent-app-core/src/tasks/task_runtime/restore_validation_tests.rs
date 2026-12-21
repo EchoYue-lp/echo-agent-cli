@@ -1,3 +1,8 @@
+use super::super::agent_invocation_store::{
+    AgentInvocationCommandInput, AgentInvocationCommandOperation, AgentInvocationCommandPhase,
+    AgentInvocationInput, AgentInvocationOutcome, AgentInvocationResultInput,
+    AgentInvocationStatus, AgentInvocationStore, AgentSessionInput,
+};
 use super::super::work_arrangement::{WorkArrangementStore, WorkTodoInput, WorkTodoStatus};
 use super::super::{AttendedMode, DomainProfile, TaskRuntimeStore};
 use echo_agent::sqlite::rusqlite::Connection;
@@ -14,6 +19,19 @@ pub(crate) fn evidence_root(name: &str) -> anyhow::Result<PathBuf> {
         .join(format!("{name}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root)?;
     Ok(root)
+}
+
+fn invocation_input(execution: &str, parent: &str) -> AgentInvocationInput {
+    AgentInvocationInput {
+        execution_id: execution.into(),
+        session_id: "session".into(),
+        parent_run_id: parent.into(),
+        parent_execution_id: None,
+        turn_id: "turn".into(),
+        status: AgentInvocationStatus::Accepted,
+        outcome: None,
+        result: None,
+    }
 }
 
 #[test]
@@ -121,5 +139,265 @@ fn corrupted_sqlite_is_rejected_without_modifying_the_input() -> anyhow::Result<
     let before = std::fs::read(&bad)?;
     assert!(crate::state::inspect_run_component_file(&bad).is_err());
     assert_eq!(std::fs::read(&bad)?, before);
+    Ok(())
+}
+
+#[test]
+fn restore_validation_rejects_tampered_invocation_identity_without_rewriting_snapshot()
+-> anyhow::Result<()> {
+    let root = evidence_root("invocation-identity")?;
+    let database = crate::state::sqlite::open_workspace_database(
+        &root.join("source.sqlite"),
+        "restore-invocation-generation",
+        "workspace-test",
+    )?;
+    crate::tool_execution::ensure_tool_execution_schema(&database)?;
+    let runtime = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+        database.clone(),
+        "workspace-test",
+    )?);
+    runtime.create_run(
+        "owner-run",
+        "workspace-test",
+        "owner-conversation",
+        "message",
+        DomainProfile::General,
+        "ordinary task",
+        "restore-test",
+        AttendedMode::Attended,
+    )?;
+    runtime.create_run(
+        "other-run",
+        "workspace-test",
+        "other-conversation",
+        "message",
+        DomainProfile::General,
+        "other task",
+        "restore-test",
+        AttendedMode::Attended,
+    )?;
+    let calls = AgentInvocationStore::bind(
+        runtime.clone(),
+        "owner-run",
+        database.product_data_generation(),
+    )?;
+    calls.register_session(AgentSessionInput {
+        session_id: "session".into(),
+        agent_id: "agent".into(),
+        agent_role: "researcher".into(),
+        conversation_id: "child-conversation".into(),
+    })?;
+    let accepted = calls.record_call(invocation_input("execution", "owner-run"), 0)?;
+    let running = calls.record_call(
+        AgentInvocationInput {
+            status: AgentInvocationStatus::Running,
+            ..invocation_input("execution", "owner-run")
+        },
+        accepted.revision,
+    )?;
+    calls.record_call(
+        AgentInvocationInput {
+            status: AgentInvocationStatus::Settled,
+            outcome: Some(AgentInvocationOutcome::Completed),
+            result: Some(AgentInvocationResultInput {
+                source_execution_id: "execution".into(),
+                source_event_id: None,
+                value: serde_json::json!({"ok": true}),
+            }),
+            ..invocation_input("execution", "owner-run")
+        },
+        running.revision,
+    )?;
+    calls.record_command(
+        AgentInvocationCommandInput {
+            command_id: "command".into(),
+            execution_id: "execution".into(),
+            session_id: "session".into(),
+            operation: AgentInvocationCommandOperation::Interrupt,
+            message_sha256: None,
+            phase: AgentInvocationCommandPhase::Persisted,
+            observation: None,
+            detail: None,
+        },
+        0,
+    )?;
+
+    let backup_path = root.join("backup.sqlite");
+    database.backup_to(&backup_path)?;
+    // 真实有效夹具必须先通过；新增的六类调用只读校验不得误拒正常快照。
+    let valid = crate::state::inspect_run_component_file(&backup_path)?;
+    assert_eq!(valid.validated_records.get("agent_session"), Some(&1));
+    assert_eq!(
+        valid.validated_records.get("session_active_invocation"),
+        Some(&1)
+    );
+    assert_eq!(valid.validated_records.get("agent_invocation"), Some(&1));
+    assert_eq!(
+        valid.validated_records.get("agent_invocation_result"),
+        Some(&1)
+    );
+    assert_eq!(
+        valid.validated_records.get("agent_invocation_link"),
+        Some(&1)
+    );
+    assert_eq!(
+        valid.validated_records.get("agent_invocation_command"),
+        Some(&1)
+    );
+
+    let tamper: [(&str, &str); 6] = [
+        (
+            "missing-link",
+            "DELETE FROM echo_agent_task_record WHERE record_kind='agent_invocation_link'",
+        ),
+        (
+            "missing-head",
+            "DELETE FROM echo_agent_task_record WHERE record_kind='session_active_invocation'",
+        ),
+        (
+            "missing-result-pin",
+            "DELETE FROM echo_agent_task_record WHERE record_kind='agent_invocation_result'",
+        ),
+        (
+            "forged-status",
+            "UPDATE echo_agent_task_record SET status='forged' WHERE record_kind='agent_invocation'",
+        ),
+        (
+            "duplicate-session-owner",
+            "INSERT INTO echo_agent_task_record(run_id,record_kind,record_id,status,position,payload_content_id) \
+             SELECT 'other-run',record_kind,record_id,status,position,payload_content_id \
+             FROM echo_agent_task_record WHERE run_id='owner-run' AND record_kind='agent_session'",
+        ),
+        (
+            "duplicate-execution-owner",
+            "INSERT INTO echo_agent_task_record(run_id,record_kind,record_id,status,position,payload_content_id) \
+             SELECT 'other-run',record_kind,record_id,status,position,payload_content_id \
+             FROM echo_agent_task_record WHERE run_id='owner-run' AND record_kind='agent_invocation'",
+        ),
+    ];
+    for (label, statement) in tamper {
+        let path = root.join(format!("{label}.sqlite"));
+        std::fs::copy(&backup_path, &path)?;
+        {
+            let connection = Connection::open(&path)?;
+            connection.execute_batch(statement)?;
+        }
+        let before = std::fs::read(&path)?;
+        assert!(
+            crate::state::inspect_run_component_file(&path).is_err(),
+            "{label} snapshot was accepted"
+        );
+        assert_eq!(
+            std::fs::read(&path)?,
+            before,
+            "{label} inspection rewrote the snapshot"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn restore_validation_accepts_consistent_result_notice_and_rejects_tampered_obligation()
+-> anyhow::Result<()> {
+    use super::super::weixin_delivery::{WeixinDeliveryTarget, notification_id};
+    use super::super::{
+        OccurrenceIdentity, OccurrenceRunRequest, TaskRunExecutionProfile, TaskRunStatus,
+    };
+
+    let root = evidence_root("result-notice-obligation")?;
+    let database = crate::state::sqlite::open_workspace_database(
+        &root.join("source.sqlite"),
+        "restore-result-notice-generation",
+        "workspace-test",
+    )?;
+    crate::tool_execution::ensure_tool_execution_schema(&database)?;
+    let runtime = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+        database.clone(),
+        "workspace-test",
+    )?);
+    let identity = OccurrenceIdentity {
+        workspace_id: "workspace-test".to_string(),
+        occurrence_id: "scheduled:notice-validation".to_string(),
+        scheduler_task_id: "notice-task".to_string(),
+        scheduled_at: chrono::Utc::now(),
+    };
+    let run_id = identity.run_id();
+    let target = WeixinDeliveryTarget {
+        source_im: None,
+        wecom: None,
+        account_id: "original-account".to_string(),
+        credential_generation: "generation-uuid".to_string(),
+        peer_id: "original-peer".to_string(),
+        context_ref: "opaque-original-context-reference".to_string(),
+        workspace_id: "workspace-test".to_string(),
+        channel_conversation: "original-conversation".to_string(),
+        definition_id: "original-definition".to_string(),
+    };
+    let request = OccurrenceRunRequest {
+        identity: identity.clone(),
+        conversation_id: "cron-notice-validation-conversation".to_string(),
+        root_message_id: String::new(),
+        domain_profile: DomainProfile::General,
+        goal: "record a result notice obligation".to_string(),
+        route: "cron".to_string(),
+        attended_mode: AttendedMode::Unattended,
+        execution_profile: TaskRunExecutionProfile::long_running(),
+    };
+    runtime.get_or_create_occurrence_run_with_weixin(&request, Some(&target))?;
+    runtime.transition_run(&run_id, TaskRunStatus::Running)?;
+    runtime.transition_run(&run_id, TaskRunStatus::Failed)?;
+    let notice_id = notification_id(&run_id, &target)?;
+    let notice_count: i64 = database.read_blocking(None, |connection| {
+        connection
+            .query_row(
+                "SELECT count(*) FROM echo_agent_task_record \
+                 WHERE run_id=?1 AND record_kind='result_notice_v1' AND record_id=?2",
+                echo_agent::sqlite::rusqlite::params![run_id, notice_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+    })?;
+    assert_eq!(
+        notice_count, 1,
+        "terminal settlement must record exactly one result notice obligation"
+    );
+
+    let backup_path = root.join("backup.sqlite");
+    database.backup_to(&backup_path)?;
+    let valid = crate::state::inspect_run_component_file(&backup_path)?;
+    assert_eq!(valid.validated_records.get("result_notice_v1"), Some(&1));
+
+    let tamper: [(&str, &str); 3] = [
+        (
+            "forged-state",
+            "UPDATE echo_agent_task_record SET status='forged' WHERE record_kind='result_notice_v1'",
+        ),
+        (
+            "forged-identity",
+            "UPDATE echo_agent_task_record SET record_id='forged-notice-identity' WHERE record_kind='result_notice_v1'",
+        ),
+        (
+            "missing-admission",
+            "DELETE FROM echo_agent_task_record WHERE record_kind='admission'",
+        ),
+    ];
+    for (label, statement) in tamper {
+        let path = root.join(format!("{label}.sqlite"));
+        std::fs::copy(&backup_path, &path)?;
+        {
+            let connection = Connection::open(&path)?;
+            connection.execute_batch(statement)?;
+        }
+        let before = std::fs::read(&path)?;
+        assert!(
+            crate::state::inspect_run_component_file(&path).is_err(),
+            "{label} snapshot was accepted"
+        );
+        assert_eq!(
+            std::fs::read(&path)?,
+            before,
+            "{label} inspection rewrote the snapshot"
+        );
+    }
     Ok(())
 }

@@ -151,11 +151,13 @@ export const notifications = {
 // ── System Info ──
 
 export const system = {
-  async getInfo(): Promise<{ os: string; arch: string; home_dir: string }> {
+  async getInfo(): Promise<{ os: string; arch: string; home_dir: string; data_root: string }> {
     if (isTauri()) {
-      return invoke<{ os: string; arch: string; home_dir: string }>('get_system_info');
+      return invoke<{ os: string; arch: string; home_dir: string; data_root: string }>(
+        'get_system_info'
+      );
     }
-    return { os: 'web', arch: 'web', home_dir: '' };
+    return { os: 'web', arch: 'web', home_dir: '', data_root: '' };
   },
 };
 

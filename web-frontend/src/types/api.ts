@@ -680,6 +680,7 @@ export interface CommandCellWatchAcknowledgement {
 }
 
 export interface ChatEventEnvelope {
+  journal_generation?: string | null;
   schema_version: number;
   workspace_id: string;
   event_id: string;
@@ -695,6 +696,9 @@ export interface ChatEventEnvelope {
 }
 
 export interface ChatEventReplay {
+  stream_id?: string;
+  journal_generation?: string | null;
+  cursor_reset?: boolean;
   events: ChatEventEnvelope[];
   retained_earliest_cursor: number | null;
   returned_earliest_cursor: number | null;
@@ -1628,6 +1632,44 @@ export interface RuleProposal {
   reason: string;
 }
 
+export interface RuleReviewScope {
+  workspace_id: string;
+  workspace_generation: string;
+  database_id: string;
+  product_data_generation: string;
+  review_generation: string;
+  rules_path_sha256: string;
+}
+
+export interface ReviewedRuleProposal {
+  scope: RuleReviewScope;
+  proposal: RuleProposal;
+  expected_revision: string;
+  source_sha256: string;
+  rule_sha256: string;
+  file: { state: 'absent' } | { state: 'present'; sha256: string };
+  promotion_id: string;
+}
+
+export interface RuleProposalPage {
+  observed_scope: RuleReviewScope;
+  items: ReviewedRuleProposal[];
+  /** 原工作区未决回执，不受候选过滤或分页影响。旧版本未返回此字段。 */
+  pending?: RulePromotionReceipt[];
+  next: string | null;
+}
+
+export interface RulePromotionReceipt {
+  version: number;
+  promotion_id: string;
+  namespace: string[];
+  memory_key: string;
+  source_sha256: string;
+  rule_sha256: string;
+  prepared_at: string;
+  phase: 'prepared' | 'effects_applied' | 'committed' | 'not_applied';
+}
+
 /** 技能候选(SkillCandidateDetector 从重复模式/调试经验中检测出)。 */
 export interface SkillCandidateInfo {
   name: string;
@@ -1704,6 +1746,125 @@ export interface EvidenceCandidate {
   created_at: string;
   updated_at: string;
   expired?: boolean;
+}
+
+// ── 07d：reviewed 技能 / 投影 / 候选见证（镜像 app-core 的 C09 形状）─────
+
+export type SkillMutationState = 'applied' | 'unchanged' | 'conflict' | 'rejected' | 'unknown';
+export type SkillLifecycle = 'candidate' | 'draft' | 'active' | 'stale' | 'deprecated' | 'archived';
+export type SkillFileState = { state: 'absent' } | { state: 'present'; sha256: string };
+
+export interface SkillReviewScope {
+  workspace_id: string;
+  workspace_generation: string;
+  database_id: string;
+  product_data_generation: string;
+  review_generation: string;
+  skills_path_sha256: string;
+}
+
+/** 08a 的页面见证：候选、草稿、激活文件摘要与生命周期都来自用户看到的那一页。 */
+export interface ReviewedSkillDraft {
+  scope: SkillReviewScope;
+  name: string;
+  candidate_sha256: string;
+  draft: SkillFileState;
+  active: SkillFileState;
+  lifecycle: SkillLifecycle;
+}
+
+/** `list_skill_drafts` 的展示行：ReviewedSkillDraft + 旧 SkillCandidateInfo 的展示字段。 */
+export interface ReviewedSkillCandidate extends ReviewedSkillDraft {
+  description: string;
+  sample_count: number;
+  source_type: string;
+  confidence: number;
+}
+
+export interface SkillDraftPage {
+  observed_scope: SkillReviewScope;
+  items: ReviewedSkillCandidate[];
+}
+
+export interface SkillMutationReceipt {
+  request_id: string;
+  batch_id: string;
+  generation: number;
+  change_ids: string[];
+  approval_id: string;
+}
+
+export interface EvolutionConflict {
+  code: string;
+  reason: string;
+}
+
+export interface SkillActivationOutcome {
+  success: boolean;
+  name: string;
+  active_path?: string;
+  durable_committed?: boolean;
+  idempotent?: boolean;
+  mutation_state: SkillMutationState;
+  projection_state?: 'settled' | 'degraded' | null;
+  status?: 'settled' | 'degraded' | null;
+  receipt?: SkillMutationReceipt | null;
+  loaded_entries?: string[];
+  runtime_error?: string | null;
+  conflict?: EvolutionConflict | null;
+  error?: string | null;
+}
+
+export interface SkillDraftGenerationOutcome {
+  success: boolean;
+  name: string;
+  path?: string;
+  mutation_state?: SkillMutationState;
+  receipt?: SkillMutationReceipt | null;
+  conflict?: EvolutionConflict | null;
+  error?: string | null;
+}
+
+export interface EvidenceObservedScope {
+  workspace_id: string;
+  workspace_generation: string;
+}
+
+export interface EvidenceActionWitness {
+  expectedRevision: string;
+  expectedFingerprint: string;
+}
+
+export type EvidenceMutationState = 'applied' | 'unchanged' | 'conflict' | 'rejected' | 'unknown';
+
+export interface EvidenceActionOutcome {
+  success: boolean;
+  mutation_state: EvidenceMutationState;
+  candidate: EvidenceCandidate | null;
+  projection_settlement: MemoryProjectionSettlementReceipt | null;
+  conflict: EvolutionConflict | null;
+  error: string | null;
+}
+
+export interface EvolutionReviewCandidate {
+  kind: 'user_preference' | 'project_fact' | 'debugging_lesson' | 'skill';
+  content: string;
+  evidence: string;
+  confidence: number;
+  persisted: boolean | null;
+}
+
+export interface EvolutionReviewResult {
+  observed_scope?: { workspace_id: string; workspace_generation: string };
+  success: boolean;
+  review_operation_id?: string;
+  run_id: string;
+  actions: string[];
+  nothing_to_save: boolean;
+  candidate?: EvolutionReviewCandidate | null;
+  evidence_candidate?: EvidenceCandidate | null;
+  error?: string | null;
+  projection_settlement?: MemoryProjectionSettlementReceipt | null;
 }
 
 export interface TestConnectionResponse {

@@ -1441,6 +1441,56 @@ mod resolve_subagent_model_tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn subagent_factories_never_register_primary_schedule_tools() -> anyhow::Result<()> {
+        for readonly in [true, false] {
+            let subagent = iteration_test_subagent(readonly, 0)?;
+            let names = subagent.tool_names();
+            for required in crate::tool_assembly::PRIMARY_SCHEDULER_TOOL_NAMES {
+                assert!(
+                    !names.iter().any(|name| name == required),
+                    "readonly={readonly} subagent catalog contains {required}"
+                );
+            }
+            let visible = crate::tool_exposure::initial_visible_tools(&names);
+            for required in crate::tool_assembly::PRIMARY_SCHEDULER_TOOL_NAMES {
+                assert!(
+                    !visible.contains(*required),
+                    "readonly={readonly} subagent first-turn surface contains {required}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn readonly_subagent_refuses_primary_schedule_installation() -> anyhow::Result<()> {
+        let subagent = iteration_test_subagent(true, 0)?;
+        let handle = crate::agent_handle::AgentHandle::new(subagent);
+        let slot = crate::tool_assembly::PrimaryToolBindingSlot::new();
+        let program = crate::tool_assembly::test_primary_tool_program();
+        let receipt = crate::tool_assembly::install_primary_tools(
+            &handle,
+            crate::tool_assembly::PrimaryToolOwner::Workspace {
+                workspace_id: "subagent-ceiling".to_string(),
+            },
+            &program,
+            None,
+            &slot,
+        )
+        .await;
+        assert!(matches!(
+            receipt.outcome,
+            crate::tool_assembly::PrimaryToolInstallOutcome::Failed { .. }
+        ));
+        assert_eq!(slot.install_count(), 0);
+        let names = handle.read(|agent| agent.tool_names()).await;
+        for required in crate::tool_assembly::PRIMARY_SCHEDULER_TOOL_NAMES {
+            assert!(!names.iter().any(|name| name == required));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

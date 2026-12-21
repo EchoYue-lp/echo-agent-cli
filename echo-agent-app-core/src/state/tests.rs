@@ -2212,8 +2212,9 @@ pub(crate) mod workspace_transition_tests {
                 })
                 .await
                 .map_err(|error| error.to_string())?;
-            let sqlite = echo_agent::memory::SqliteConversationTransaction::for_store(store.as_ref())
-                .ok_or_else(|| "workspace did not bind a SQLite store".to_string())?;
+            let sqlite =
+                echo_agent::memory::SqliteConversationTransaction::for_store(store.as_ref())
+                    .ok_or_else(|| "workspace did not bind a SQLite store".to_string())?;
             sqlite.database().database_id().to_string()
         };
         let state_root = crate::workspace::layout::WorkspaceLayout::state_dir(&root);
@@ -2261,8 +2262,9 @@ pub(crate) mod workspace_transition_tests {
                 .map_err(|error| error.to_string())?
                 .is_none()
         );
-        let sqlite = echo_agent::memory::SqliteConversationTransaction::for_store(store.as_ref())
-            .ok_or_else(|| "recreated workspace did not bind a SQLite store".to_string())?;
+        let sqlite =
+            echo_agent::memory::SqliteConversationTransaction::for_store(store.as_ref())
+                .ok_or_else(|| "recreated workspace did not bind a SQLite store".to_string())?;
         assert_ne!(sqlite.database().database_id(), old_identity);
         Ok(())
     }
@@ -3166,11 +3168,11 @@ pub(crate) mod workspace_transition_tests {
             .map_err(|error| error.to_string())?;
         let active_agent = execution.agent();
         let active_model = Arc::new(ParkedReplyClient {
-            inner: MockLlmClient::new()
-                .with_responses([
-                    r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
-                    "active turn draft", "active turn after steer",
-                ]),
+            inner: MockLlmClient::new().with_responses([
+                r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#,
+                "active turn draft",
+                "active turn after steer",
+            ]),
             entered: tokio::sync::Notify::new(),
             release: CancellationToken::new(),
         });
@@ -3320,7 +3322,13 @@ pub(crate) mod workspace_transition_tests {
                 })),
             "the next original model request must consume the live mailbox payload"
         );
-        assert!(active_model.inner.all_response_formats().iter().all(Option::is_none));
+        assert!(
+            active_model
+                .inner
+                .all_response_formats()
+                .iter()
+                .all(Option::is_none)
+        );
 
         let busy_execution = runtime
             .agent_for(&target.conversation_id)
@@ -3420,7 +3428,12 @@ pub(crate) mod workspace_transition_tests {
         );
         assert_eq!(busy_model.call_count(), 2);
         assert_eq!(busy_model.remaining(), 0);
-        assert!(busy_model.all_response_formats().iter().all(Option::is_none));
+        assert!(
+            busy_model
+                .all_response_formats()
+                .iter()
+                .all(Option::is_none)
+        );
 
         state
             .shutdown_agent_deliveries()
@@ -3507,12 +3520,18 @@ pub(crate) mod workspace_transition_tests {
             let critique = matches!(request.response_format.as_ref(),
                 Some(echo_agent::llm::ResponseFormat::JsonSchema {json_schema}) if json_schema.name=="critique_output");
             if critique {
-                self.probe.critique_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.probe
+                    .critique_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 return Box::pin(async {
-                    Err(echo_agent::error::ReactError::Other("ordinary Echo turn attempted an automatic critique".into()))
+                    Err(echo_agent::error::ReactError::Other(
+                        "ordinary Echo turn attempted an automatic critique".into(),
+                    ))
                 });
             }
-            self.probe.classifier_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.probe
+                .classifier_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let response = r#"{"intent":"FALLBACK","skill":null,"confidence":1.0}"#;
             let model = self.model.clone();
             Box::pin(async move {
@@ -3554,18 +3573,17 @@ pub(crate) mod workspace_transition_tests {
     async fn bind_scenario_primary_model(
         handle: &AgentHandle,
     ) -> Result<Arc<ScenarioModelProbe>, String> {
-        let (config, temperature, max_tokens, thinking, token_limit) =
-            handle
-                .read(|agent| {
-                    (
-                        agent.llm_config().cloned(),
-                        agent.config().get_temperature(),
-                        agent.config().get_max_tokens(),
-                        agent.thinking().cloned(),
-                        agent.config().get_token_limit(),
-                    )
-                })
-                .await;
+        let (config, temperature, max_tokens, thinking, token_limit) = handle
+            .read(|agent| {
+                (
+                    agent.llm_config().cloned(),
+                    agent.config().get_temperature(),
+                    agent.config().get_max_tokens(),
+                    agent.thinking().cloned(),
+                    agent.config().get_token_limit(),
+                )
+            })
+            .await;
         let config = config.ok_or_else(|| {
             "production scenario primary lost its original configured model".to_string()
         })?;
@@ -3781,9 +3799,13 @@ pub(crate) mod workspace_transition_tests {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|error| error.to_string())?;
-        let epoch = connection.query_row(
-            "SELECT epoch FROM echo_agent_conversation WHERE conversation_id='imported-cut'",
-            [], |row| row.get::<_, i64>(0)).map_err(|error| error.to_string())?;
+        let epoch = connection
+            .query_row(
+                "SELECT epoch FROM echo_agent_conversation WHERE conversation_id='imported-cut'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| error.to_string())?;
         // Match TranscriptStore::get_conversation: a retained deleted
         // row is not visible, while its original tombstone remains available.
         let visible = connection.query_row(
@@ -3963,9 +3985,7 @@ pub(crate) mod workspace_transition_tests {
         Ok(state)
     }
 
-    pub(crate) fn production_scenario_critic_calls(
-        state: &Arc<AppState>,
-    ) -> Result<usize, String> {
+    pub(crate) fn production_scenario_critic_calls(state: &Arc<AppState>) -> Result<usize, String> {
         let probe = EXTENSION_SCENARIO_OWNERS
             .try_with(|owners| {
                 owners
@@ -3978,7 +3998,9 @@ pub(crate) mod workspace_transition_tests {
                     })
             })
             .map_err(|error| error.to_string())??;
-        Ok(probe.critique_calls.load(std::sync::atomic::Ordering::SeqCst))
+        Ok(probe
+            .critique_calls
+            .load(std::sync::atomic::Ordering::SeqCst))
     }
 
     pub(crate) fn production_scenario_unscripted_main_calls(
@@ -8231,7 +8253,7 @@ pub(crate) mod workspace_transition_tests {
 mod service_bootstrap_tests {
     use super::*;
     use echo_agent::agent::ReactAgentBuilder;
-    use echo_agent::memory::{Store, StoreItem};
+
     use echo_agent::testing::MockLlmClient;
     use futures::future::BoxFuture;
 
@@ -8477,64 +8499,6 @@ mod service_bootstrap_tests {
         Ok(())
     }
 
-    struct SchedulerInitFailureStore;
-
-    fn scheduler_store_failure<T>() -> echo_agent::error::Result<T> {
-        Err(echo_agent::error::ReactError::Other(
-            "injected scheduler store failure".to_string(),
-        ))
-    }
-
-    impl Store for SchedulerInitFailureStore {
-        fn put<'a>(
-            &'a self,
-            _namespace: &'a [&'a str],
-            _key: &'a str,
-            _value: serde_json::Value,
-        ) -> BoxFuture<'a, echo_agent::error::Result<()>> {
-            Box::pin(async { scheduler_store_failure() })
-        }
-
-        fn get<'a>(
-            &'a self,
-            _namespace: &'a [&'a str],
-            _key: &'a str,
-        ) -> BoxFuture<'a, echo_agent::error::Result<Option<StoreItem>>> {
-            Box::pin(async { scheduler_store_failure() })
-        }
-
-        fn search<'a>(
-            &'a self,
-            _namespace: &'a [&'a str],
-            _query: &'a str,
-            _limit: usize,
-        ) -> BoxFuture<'a, echo_agent::error::Result<Vec<StoreItem>>> {
-            Box::pin(async { scheduler_store_failure() })
-        }
-
-        fn delete<'a>(
-            &'a self,
-            _namespace: &'a [&'a str],
-            _key: &'a str,
-        ) -> BoxFuture<'a, echo_agent::error::Result<bool>> {
-            Box::pin(async { scheduler_store_failure() })
-        }
-
-        fn list_namespaces<'a>(
-            &'a self,
-            _prefix: Option<&'a [&'a str]>,
-        ) -> BoxFuture<'a, echo_agent::error::Result<Vec<Vec<String>>>> {
-            Box::pin(async { scheduler_store_failure() })
-        }
-
-        fn list<'a>(
-            &'a self,
-            _namespace: &'a [&'a str],
-        ) -> BoxFuture<'a, echo_agent::error::Result<Vec<StoreItem>>> {
-            Box::pin(async { scheduler_store_failure() })
-        }
-    }
-
     #[tokio::test]
     async fn scheduler_init_failure_does_not_start_task_service_or_run_driver()
     -> std::result::Result<(), String> {
@@ -8564,9 +8528,24 @@ mod service_bootstrap_tests {
         );
         state.tasks.runtime = Some(runtime_store.clone());
 
-        let result = state
-            .start_scheduler_and_task_service(Some(Arc::new(SchedulerInitFailureStore)))
-            .await;
+        // 05b: the legacy aggregate definition backend is no longer read by the
+        // sqlite-definitions startup path, so that injected store can no longer
+        // fail it. Fail the definition schema load instead: the schedule table
+        // name exists with an incompatible shape, which the startup path must
+        // report without starting the task service or a run driver.
+        let schedule_database = state.global_chat_runtime().business_database();
+        schedule_database
+            .transaction_blocking(None, |connection| {
+                connection
+                    .execute_batch(
+                        "DROP TABLE IF EXISTS echo_agent_schedule; \
+                         CREATE TABLE echo_agent_schedule (incompatible INTEGER)",
+                    )
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
+        let result = state.start_scheduler_and_task_service().await;
 
         assert!(result.is_err());
         assert!(state.scheduler.runner.is_none());

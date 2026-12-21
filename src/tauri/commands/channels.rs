@@ -6,6 +6,16 @@ use echo_agent_app_core::api::channel_runtime::{
     ChannelConfigurationPatch, ChannelControlAction, ManagedChannel, WecomQrStatus, WeixinQrStatus,
 };
 
+use echo_agent_app_core::api::scheduler::{
+    CronTask, ScheduleService,
+    notifications::{
+        SchedulerNotificationRequest, SchedulerNotificationTarget, WecomTargetSelection,
+    },
+    task_workspace_id,
+};
+
+use super::scheduler::{SchedulerTaskVersion, require_expected_version};
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_channel_configuration(
     state: tauri::State<'_, TauriState>,
@@ -221,30 +231,32 @@ pub async fn abandon_channel_recovery_input(
         .map_err(IpcError::Validation)
 }
 
-/// Notification configuration belongs to EKO, not the framework CronTask.
-async fn notification_task_workspace(
+async fn notification_task(
     state: &TauriState,
     task_id: &str,
     definition_id: &str,
-) -> Result<String, IpcError> {
-    let runner = state
-        .app_state
-        .scheduler
-        .runner
-        .as_ref()
-        .ok_or_else(|| IpcError::Internal("Scheduler is unavailable".to_string()))?;
-    let task = runner
-        .list_tasks()
-        .await
-        .into_iter()
-        .find(|task| task.id == task_id)
-        .ok_or_else(|| IpcError::NotFound("Scheduled task no longer exists".to_string()))?;
+) -> Result<(CronTask, String), IpcError> {
+    let task = super::scheduler::managed_task(state, task_id).await?;
     if task.definition_id != definition_id || definition_id.trim().is_empty() {
         return Err(IpcError::Validation(
-            "Scheduled definition changed; reload before saving".to_string(),
+            "任务定义已变更，请刷新后再设置通知".into(),
         ));
     }
-    echo_agent_app_core::api::scheduler::task_workspace_id(&task).map_err(IpcError::Validation)
+    let workspace = task_workspace_id(&task).map_err(IpcError::Validation)?;
+    Ok((task, workspace))
+}
+
+async fn bind_notification(
+    state: &TauriState,
+    task: &CronTask,
+    request: SchedulerNotificationRequest,
+) -> Result<(), IpcError> {
+    ScheduleService::for_app(&state.app_state)
+        .map_err(IpcError::Validation)?
+        .configure_notification(task, request)
+        .await
+        .map_err(IpcError::Validation)?;
+    Ok(())
 }
 
 fn weixin_notification_configuration_json(
@@ -302,30 +314,29 @@ pub async fn configure_weixin_notification(
     definition_id: String,
     expected_revision: String,
     enabled: bool,
+    expected_version: Option<SchedulerTaskVersion>,
 ) -> Result<serde_json::Value, IpcError> {
-    let workspace_id = notification_task_workspace(&state, &task_id, &definition_id).await?;
+    let (task, workspace_id) = notification_task(&state, &task_id, &definition_id).await?;
+    require_expected_version(&task, expected_version.as_ref()).map_err(IpcError::Validation)?;
     let target = if enabled {
-        echo_agent_app_core::api::scheduler::notifications::SchedulerNotificationTarget::Channel(
-            "weixin".into(),
-        )
+        SchedulerNotificationTarget::Channel("weixin".into())
     } else {
-        echo_agent_app_core::api::scheduler::notifications::SchedulerNotificationTarget::None
+        SchedulerNotificationTarget::None
     };
-    state
-        .app_state
-        .configure_scheduler_notification(
-            echo_agent_app_core::api::scheduler::notifications::SchedulerNotificationRequest {
-                task_id: task_id.clone(),
-                definition_id: definition_id.clone(),
-                workspace_id,
-                expected_revision: Some(expected_revision),
-                target,
-                source: None,
-                wecom_target: None,
-            },
-        )
-        .await
-        .map_err(IpcError::Validation)?;
+    bind_notification(
+        &state,
+        &task,
+        SchedulerNotificationRequest {
+            task_id: task_id.clone(),
+            definition_id: definition_id.clone(),
+            workspace_id,
+            expected_revision: Some(expected_revision),
+            target,
+            source: None,
+            wecom_target: None,
+        },
+    )
+    .await?;
     let (config, revision) = state.app_state.config.configuration_snapshot().await;
     Ok(weixin_notification_configuration_json(
         &config,
@@ -378,6 +389,7 @@ pub async fn get_wecom_background_notification(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
 pub async fn configure_wecom_notification(
     state: tauri::State<'_, TauriState>,
@@ -387,6 +399,7 @@ pub async fn configure_wecom_notification(
     background: bool,
     peer: Option<String>,
     group: bool,
+    expected_version: Option<SchedulerTaskVersion>,
 ) -> Result<(), IpcError> {
     if background {
         if task_id.is_some() || definition_id.is_some() {
@@ -418,40 +431,29 @@ pub async fn configure_wecom_notification(
     let Some(definition_id) = definition_id else {
         return Err(IpcError::Validation("通知范围无效".into()));
     };
-    let workspace_id = notification_task_workspace(&state, &task_id, &definition_id).await?;
+    let (task, workspace_id) = notification_task(&state, &task_id, &definition_id).await?;
+    require_expected_version(&task, expected_version.as_ref()).map_err(IpcError::Validation)?;
     let (target, wecom_target) = match peer {
         Some(peer) => (
-            echo_agent_app_core::api::scheduler::notifications::SchedulerNotificationTarget::Channel(
-                "wecom".into(),
-            ),
-            Some(
-                echo_agent_app_core::api::scheduler::notifications::WecomTargetSelection {
-                    peer,
-                    group,
-                },
-            ),
+            SchedulerNotificationTarget::Channel("wecom".into()),
+            Some(WecomTargetSelection { peer, group }),
         ),
-        None => (
-            echo_agent_app_core::api::scheduler::notifications::SchedulerNotificationTarget::None,
-            None,
-        ),
+        None => (SchedulerNotificationTarget::None, None),
     };
-    state
-        .app_state
-        .configure_scheduler_notification(
-            echo_agent_app_core::api::scheduler::notifications::SchedulerNotificationRequest {
-                task_id,
-                definition_id,
-                workspace_id,
-                expected_revision: Some(expected_revision),
-                target,
-                source: None,
-                wecom_target,
-            },
-        )
-        .await
-        .map_err(|_| IpcError::Validation("通知配置变更，请重新载入".into()))?;
-    Ok(())
+    bind_notification(
+        &state,
+        &task,
+        SchedulerNotificationRequest {
+            task_id,
+            definition_id,
+            workspace_id,
+            expected_revision: Some(expected_revision),
+            target,
+            source: None,
+            wecom_target,
+        },
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -476,18 +478,16 @@ pub async fn configure_task_notification(
     task_id: String,
     definition_id: String,
     choice: echo_agent_app_core::api::channel_runtime::NotificationChoice,
+    expected_version: Option<SchedulerTaskVersion>,
 ) -> Result<serde_json::Value, IpcError> {
-    let workspace = notification_task_workspace(&state, &task_id, &definition_id).await?;
+    let (task, workspace) = notification_task(&state, &task_id, &definition_id).await?;
+    require_expected_version(&task, expected_version.as_ref()).map_err(IpcError::Validation)?;
     let request = state
         .channel_runtime
         .selected_notification(task_id.clone(), definition_id.clone(), workspace, choice)
         .await
         .map_err(IpcError::Validation)?;
-    state
-        .app_state
-        .configure_scheduler_notification(request)
-        .await
-        .map_err(IpcError::Validation)?;
+    bind_notification(&state, &task, request).await?;
     let (config, revision) = state.app_state.config.configuration_snapshot().await;
     Ok(weixin_notification_configuration_json(
         &config,

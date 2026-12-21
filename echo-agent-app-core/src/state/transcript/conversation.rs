@@ -1443,3 +1443,243 @@ mod search_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod slice_tests {
+    use anyhow::Result;
+    use echo_agent::{
+        agent::{AssistantMessageBlock, AssistantPhase},
+        llm::types::Message,
+        memory::ConversationStore,
+    };
+
+    use super::*;
+
+    fn split_chunks(text: &str, parts: usize) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut chunks = Vec::with_capacity(parts);
+        let mut start = 0_usize;
+        for index in 0..parts {
+            let remaining = chars.len() - start;
+            let take = if index + 1 == parts {
+                remaining
+            } else {
+                remaining / (parts - index)
+            };
+            chunks.push(chars[start..start + take].iter().collect());
+            start += take;
+        }
+        chunks
+    }
+
+    fn sliced_blocks(text: &str, thinking: &str, parts: usize) -> Vec<AssistantMessageBlock> {
+        let mut blocks = Vec::with_capacity(parts.saturating_mul(2));
+        for (index, delta) in split_chunks(text, parts).into_iter().enumerate() {
+            blocks.push(AssistantMessageBlock {
+                provider_source: None,
+                block_id: format!("slice-text-{index}"),
+                request_id: "slice-request".to_string(),
+                sequence: u64::try_from(index).unwrap_or(u64::MAX),
+                phase: AssistantPhase::FinalAnswer,
+                delta,
+                complete: true,
+                provider: Some("fixture".to_string()),
+                reasoning: None,
+            });
+        }
+        for (index, delta) in split_chunks(thinking, parts).into_iter().enumerate() {
+            blocks.push(AssistantMessageBlock {
+                provider_source: None,
+                block_id: format!("slice-thinking-{index}"),
+                request_id: "slice-request".to_string(),
+                sequence: u64::try_from(parts.saturating_add(index)).unwrap_or(u64::MAX),
+                phase: AssistantPhase::Reasoning,
+                delta,
+                complete: true,
+                provider: Some("fixture".to_string()),
+                reasoning: None,
+            });
+        }
+        blocks
+    }
+
+    /// V12 slice check at the 07b persistence boundary: the same fixed body and
+    /// reasoning text, split into 1/100/1000/10000 native blocks, stores one
+    /// canonical message whose reconstructed bytes are identical to the
+    /// unsplit input. Slicing changes only the native block facts, never the
+    /// visible body bytes or the number of transcript rows.
+    #[tokio::test]
+    async fn slice_equivalence_keeps_one_body_for_1_100_1000_10000_blocks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store =
+            TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
+        store.create_conversation("slice", 1)?;
+        let body = "正文🙂abc".repeat(2_000);
+        let thinking = "思考ok".repeat(2_500);
+
+        for (index, parts) in [1_usize, 100, 1_000, 10_000].into_iter().enumerate() {
+            let blocks = sliced_blocks(&body, &thinking, parts);
+            let mut message = Message::assistant(body.clone());
+            message.assistant_blocks = Some(blocks.clone());
+            message.approved_assistant_blocks = Some(blocks);
+            let key = format!("slice-{parts}");
+            store.append("slice", 1, &key, message.clone())?;
+
+            let restored = store
+                .load("slice", 1, &key)?
+                .ok_or_else(|| anyhow::anyhow!("sliced message missing after append"))?;
+            assert_eq!(
+                serde_json::to_value(&restored)?,
+                serde_json::to_value(&message)?,
+                "{parts} block slices must round-trip to the exact same canonical message"
+            );
+            let restored_blocks = restored
+                .assistant_blocks
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("native blocks missing"))?;
+            let text = restored_blocks
+                .iter()
+                .filter(|block| block.phase == AssistantPhase::FinalAnswer)
+                .map(|block| block.delta.as_str())
+                .collect::<String>();
+            let reasoning = restored_blocks
+                .iter()
+                .filter(|block| block.phase == AssistantPhase::Reasoning)
+                .map(|block| block.delta.as_str())
+                .collect::<String>();
+            assert_eq!(
+                text, body,
+                "visible body bytes must equal the unsplit input"
+            );
+            assert_eq!(
+                reasoning, thinking,
+                "reasoning bytes must equal the unsplit input"
+            );
+            assert_eq!(
+                restored_blocks
+                    .iter()
+                    .filter(|block| block.phase == AssistantPhase::FinalAnswer)
+                    .count(),
+                parts
+            );
+            assert_eq!(
+                restored_blocks
+                    .iter()
+                    .filter(|block| block.phase == AssistantPhase::Reasoning)
+                    .count(),
+                parts
+            );
+
+            // Slice count must not create extra transcript rows: one canonical
+            // message per fixed input (the earlier slice fixtures remain).
+            let messages = store.get_messages("slice").await?;
+            assert_eq!(messages.len(), index.saturating_add(1));
+            assert_eq!(
+                messages.last().and_then(|row| row.content.as_deref()),
+                Some(body.as_str())
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use std::time::Duration;
+
+    use anyhow::Result;
+    use echo_agent::{
+        agent::{
+            AgentEvent, AgentPhase, EventEnvelope, EventIdentity, ExecutionStatus,
+            ExecutionStatusKind,
+        },
+        llm::types::Message,
+        memory::{ConversationStore, PersistenceCallContext, StoreHistoryPageRequest},
+    };
+
+    use super::*;
+    use crate::chat_driver::ChatDriverEvent;
+    use crate::chat_event_log::ChatEventLog;
+
+    /// A completed-looking candidate whose turn ends `cancelled` must stay
+    /// unconfirmed: its body is withheld from the history page and no
+    /// `confirmed_answer` is exposed. This is the 07b "取消与未确认内容不会
+    /// 显示成功" persistence-side assertion.
+    #[tokio::test]
+    async fn cancelled_turn_does_not_confirm_candidate_body_in_history() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store =
+            TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
+        store.create_conversation("chat", 1)?;
+        let log = ChatEventLog::from_database(store.database().clone())?;
+        let settled = ExecutionStatus {
+            adapter_generated: false,
+            execution_id: "cancelled-execution".into(),
+            request_id: Some("cancelled-request".into()),
+            sequence: 2,
+            phase: AgentPhase::Terminal,
+            status: ExecutionStatusKind::Settled,
+            reason: None,
+        };
+        let mut candidate = Message::assistant("取消的候选正文".into());
+        candidate.execution_status = Some(ExecutionStatus {
+            status: ExecutionStatusKind::Candidate,
+            ..settled.clone()
+        });
+        let id = store.append("chat", 1, "assistant", candidate)?;
+        let identity = EventIdentity::new("cancelled-source", "turn")?
+            .with_conversation_id("chat")?
+            .with_message_id("turn")?
+            .with_execution_id("cancelled-execution")?;
+        let append = |sequence, payload| -> Result<()> {
+            let event = EventEnvelope::new(&identity, sequence, None, payload)?;
+            log.append(
+                "workspace",
+                Some("chat"),
+                "turn",
+                ChatDriverEvent::Agent(Box::new(event)),
+            )?;
+            Ok(())
+        };
+        append(1, AgentEvent::FinalAnswer("取消的候选正文".into()))?;
+        append(2, AgentEvent::ExecutionStatus(settled))?;
+        log.append(
+            "workspace",
+            Some("chat"),
+            "turn",
+            ChatDriverEvent::TurnStatus {
+                status: "cancelled".into(),
+            },
+        )?;
+
+        let context = PersistenceCallContext::with_timeout(Duration::from_secs(10))?;
+        let request = StoreHistoryPageRequest {
+            conversation_id: "chat".into(),
+            snapshot: None,
+            before: None,
+            limit: 10,
+            byte_budget: 32 * 1024,
+        };
+        let full = store.get_history_page(context, request.clone()).await?;
+        assert_eq!(full.messages.len(), 1);
+        assert_eq!(full.messages[0].id, Some(id));
+        assert!(
+            full.messages[0].content.is_none(),
+            "a cancelled candidate body must not be shown as confirmed content"
+        );
+        assert!(
+            full.message_info
+                .values()
+                .all(|info| info.confirmed_answer.is_none()),
+            "a cancelled turn must not expose confirmed_answer coordinates"
+        );
+        let dialogue = store
+            .get_dialogue_history_page(context, request, false)
+            .await?;
+        assert!(
+            dialogue.messages.is_empty(),
+            "a cancelled candidate must not enter the confirmed dialogue view"
+        );
+        Ok(())
+    }
+}

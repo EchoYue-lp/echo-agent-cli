@@ -278,6 +278,7 @@ impl PreModelContextProjector for TaskRuntimeContextProjector {
             let Some(store) = self.registry.store(run_id) else {
                 return Ok(());
             };
+            crate::tool_assembly::validate_model_tool_schema(request)?;
             let run_id = run_id.to_string();
             let model_tools = request
                 .tools

@@ -37,12 +37,16 @@ const notifications = vi.hoisted(() => ({
   configure: vi.fn(),
   result: vi.fn(),
 }));
-vi.mock('../../api/endpoints', () => ({
-  schedulerApi: api,
-  channelApi: { status: async () => ({ channels: [], configuration_revision: 'current' }) },
-  weixinNotificationApi: notifications,
-  wecomNotificationApi: background,
-}));
+vi.mock('../../api/endpoints', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../api/endpoints')>();
+  return {
+    ...actual,
+    schedulerApi: api,
+    channelApi: { status: async () => ({ channels: [], configuration_revision: 'current' }) },
+    weixinNotificationApi: notifications,
+    wecomNotificationApi: background,
+  };
+});
 const task = {
   id: 'task-a',
   definition_id: 'definition-old',
@@ -59,7 +63,13 @@ const task = {
   next_run_local: null,
   timezone_label: '本机时区（UTC+08:00）',
   workspace_id: 'global',
+  metadata: { workspace_id: 'global', schedule_kind: 'cron' },
+  schedule_kind: 'cron',
+  binding: { state: 'bound', description: '个人微信', problem: null },
+  expired: false,
+  version: { task_id: 'task-a', definition_id: 'definition-old', control_revision: '7' },
 };
+const taskBVersion = { task_id: 'task-b', definition_id: 'definition-old', control_revision: '7' };
 
 afterEach(cleanup);
 beforeEach(() => {
@@ -89,7 +99,9 @@ describe('original scheduler management receipts', () => {
     render(<SchedulerPanel />);
     fireEvent.click(await screen.findByRole('button', { name: '编辑任务 A' }));
     fireEvent.change(screen.getByPlaceholderText('任务名称'), { target: { value: '新名称' } });
-    await waitFor(() => expect(api.preview).toHaveBeenCalledWith('* * * * *', 'local'));
+    await waitFor(() =>
+      expect(api.preview).toHaveBeenCalledWith({ cron_expr: '* * * * *', timezone: 'local' })
+    );
     await waitFor(() =>
       expect((screen.getByRole('button', { name: '保存修改' }) as HTMLButtonElement).disabled).toBe(
         false
@@ -97,11 +109,36 @@ describe('original scheduler management receipts', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: '保存修改' }));
     await waitFor(() =>
-      expect(api.edit).toHaveBeenCalledWith(task, expect.objectContaining({ name: '新名称' }))
+      expect(api.edit).toHaveBeenCalledWith(
+        task.version,
+        expect.objectContaining({ name: '新名称' })
+      )
     );
     expect(screen.getByDisplayValue('新名称')).toBeTruthy();
     expect(await screen.findByText(/定义已变化/)).toBeTruthy();
     expect(api.create).not.toHaveBeenCalled();
+  });
+
+  it('编辑回执丢失后只回读列表，保留表单并提醒核实原任务', async () => {
+    api.edit.mockResolvedValue({
+      success: false,
+      cause: 'commit_outcome_unknown',
+      outcome_unknown: true,
+      error: '写入结果未确认，原任务版本已变化',
+    });
+    render(<SchedulerPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: '编辑任务 A' }));
+    fireEvent.change(screen.getByPlaceholderText('任务名称'), { target: { value: '待核对' } });
+    const save = screen.getByRole('button', { name: '保存修改' }) as HTMLButtonElement;
+    await waitFor(() => expect(save.disabled).toBe(false));
+    const before = api.list.mock.calls.length;
+    fireEvent.click(save);
+    expect(await screen.findByText(/原任务版本已变化/)).toBeTruthy();
+    await waitFor(() => expect(api.list.mock.calls.length).toBeGreaterThan(before));
+    expect(api.edit).toHaveBeenCalledTimes(1);
+    expect(api.create).not.toHaveBeenCalled();
+    expect(screen.getByDisplayValue('待核对')).toBeTruthy();
+    expect(addToast).toHaveBeenCalledWith('warning', expect.stringContaining('写入结果未确认'));
   });
 
   it('keeps an unknown physical/commit result distinct from completed execution', async () => {
@@ -172,7 +209,10 @@ describe('manual occurrence observations stay with their original task', () => {
   it('keeps concurrent pending/result panels and never unlocks another pending task', async () => {
     const first = deferred<{ success: boolean; result: string }>();
     const second = deferred<{ success: boolean; result: string }>();
-    api.list.mockResolvedValue([task, { ...task, id: 'task-b', name: '任务 B' }]);
+    api.list.mockResolvedValue([
+      task,
+      { ...task, id: 'task-b', name: '任务 B', version: taskBVersion },
+    ]);
     api.run.mockImplementation((id: string) => (id === 'task-a' ? first.promise : second.promise));
     render(<SchedulerPanel />);
     const buttons = await screen.findAllByRole('button', { name: '手动运行' });
@@ -186,7 +226,10 @@ describe('manual occurrence observations stay with their original task', () => {
     expect(screen.getByText('运行中...')).toBeTruthy();
     expect((buttons[1] as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(buttons[1]);
-    expect(api.run.mock.calls).toEqual([['task-a'], ['task-b']]);
+    expect(api.run.mock.calls).toEqual([
+      ['task-a', task.version],
+      ['task-b', taskBVersion],
+    ]);
     await act(async () => second.resolve({ success: true, result: 'B 的原始回执' }));
     expect(screen.getByText('A 的原始回执')).toBeTruthy();
     expect(screen.getByText('B 的原始回执')).toBeTruthy();
@@ -195,7 +238,10 @@ describe('manual occurrence observations stay with their original task', () => {
 
   it('does not replace B with a late A failure and permits a fresh manual A after settlement', async () => {
     const first = deferred<{ success: boolean; outcome_unknown?: boolean; error?: string }>();
-    api.list.mockResolvedValue([task, { ...task, id: 'task-b', name: '任务 B' }]);
+    api.list.mockResolvedValue([
+      task,
+      { ...task, id: 'task-b', name: '任务 B', version: taskBVersion },
+    ]);
     api.run.mockImplementation((id: string) =>
       id === 'task-a'
         ? first.promise
@@ -219,7 +265,11 @@ describe('manual occurrence observations stay with their original task', () => {
     fireEvent.click(buttons[0]);
     expect(await screen.findByText('A 的第二个独立 occurrence')).toBeTruthy();
     expect(screen.getByText('B 独立 occurrence')).toBeTruthy();
-    expect(api.run.mock.calls).toEqual([['task-a'], ['task-b'], ['task-a']]);
+    expect(api.run.mock.calls).toEqual([
+      ['task-a', task.version],
+      ['task-b', taskBVersion],
+      ['task-a', task.version],
+    ]);
   });
 
   it('retains an IPC rejection as unconfirmed execution without automatically rerunning', async () => {
@@ -237,7 +287,7 @@ describe('manual occurrence observations stay with their original task', () => {
     const first = deferred<{ success: boolean; result: string }>();
     const second = deferred<{ success: boolean; result: string }>();
     const oldList = deferred<Array<typeof task>>();
-    const tasks = [task, { ...task, id: 'task-b', name: '任务 B' }];
+    const tasks = [task, { ...task, id: 'task-b', name: '任务 B', version: taskBVersion }];
     api.list.mockResolvedValue(tasks);
     api.run.mockImplementation((id: string) => (id === 'task-a' ? first.promise : second.promise));
     render(<SchedulerPanel />);
@@ -281,10 +331,14 @@ it('previews once and interval choices in the selected timezone using the backen
   fireEvent.change(screen.getByLabelText('执行日期和时间'), {
     target: { value: '2099-01-12T15:30' },
   });
-  await waitFor(() => expect(api.preview).toHaveBeenCalledWith('0 30 15 12 1 * 2099', '+08:00'));
+  await waitFor(() =>
+    expect(api.preview).toHaveBeenCalledWith({ at: '2099-01-12T15:30', timezone: '+08:00' })
+  );
   fireEvent.change(screen.getByLabelText('执行方式'), { target: { value: 'interval' } });
   fireEvent.change(screen.getByLabelText('间隔'), { target: { value: '0 */2 * * *' } });
-  await waitFor(() => expect(api.preview).toHaveBeenCalledWith('0 */2 * * *', '+08:00'));
+  await waitFor(() =>
+    expect(api.preview).toHaveBeenCalledWith({ every_minutes: 120, timezone: '+08:00' })
+  );
 });
 
 it('新建时明确选择钉钉会话，选择未完成时不能提交为默认渠道', async () => {
@@ -378,13 +432,200 @@ it('新建任务可以明确稍后设置，不默选微信或企微，也不请�
   expect(background.configure).not.toHaveBeenCalled();
   expect(addToast).toHaveBeenCalledWith('warning', '待设置通知');
 });
-it('两个任务各自读取对应定义，浏览不修改接收会话', async () => {
-  api.list.mockResolvedValue([task, { ...task, id: 't2', definition_id: 'd2', name: '日报' }]);
+it('renders the batch binding summary without per-task configuration reads', async () => {
+  api.list.mockResolvedValue([
+    task,
+    {
+      ...task,
+      id: 't2',
+      definition_id: 'd2',
+      name: '日报',
+      binding: { state: 'unbound', description: null, problem: null },
+      version: { task_id: 't2', definition_id: 'd2', control_revision: '7' },
+    },
+  ]);
   render(<SchedulerPanel />);
-  await waitFor(() =>
-    expect(notifications.configuration).toHaveBeenCalledWith('task-a', 'definition-old')
-  );
-  expect(notifications.configuration).toHaveBeenCalledWith('t2', 'd2');
+  expect(await screen.findByText('日报')).toBeTruthy();
+  expect(screen.getByText('个人微信')).toBeTruthy();
+  expect(screen.getByText('待设置')).toBeTruthy();
+  expect(notifications.configuration).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: '设置推送' }));
+  await waitFor(() => expect(notifications.configuration).toHaveBeenCalledWith('t2', 'd2'));
   expect(notifications.configure).not.toHaveBeenCalled();
   expect(background.configure).not.toHaveBeenCalled();
+});
+
+it('separates pending binding, expired, disabled and unknown delivery states', async () => {
+  api.list.mockResolvedValue([
+    {
+      ...task,
+      id: 'pending',
+      name: '待绑定任务',
+      status: 'disabled',
+      binding: { state: 'unbound', description: null, problem: null },
+      version: { ...task.version, task_id: 'pending' },
+    },
+    {
+      ...task,
+      id: 'expired',
+      name: '过期任务',
+      status: 'disabled',
+      expired: true,
+      next_run: null,
+      next_run_local: null,
+      version: { ...task.version, task_id: 'expired' },
+    },
+    {
+      ...task,
+      id: 'unknown',
+      name: '发送未知任务',
+      status: 'disabled',
+      recent_notification_run: { run_id: 'run-unknown', workspace_id: 'global' },
+      version: { ...task.version, task_id: 'unknown' },
+    },
+    {
+      ...task,
+      id: 'idle',
+      name: '计划未启用任务',
+      status: 'disabled',
+      version: { ...task.version, task_id: 'idle' },
+    },
+  ]);
+  notifications.result.mockImplementation(async (runId: string) => ({
+    configured: true,
+    run_id: runId,
+    phase: 'effect_started',
+    outcome: 'outcome_unknown',
+  }));
+  render(<SchedulerPanel />);
+  expect(await screen.findByText('待绑定任务')).toBeTruthy();
+  expect(screen.getByText('待绑定')).toBeTruthy();
+  expect(screen.getByText('已过期')).toBeTruthy();
+  expect(await screen.findByText('发送结果未知')).toBeTruthy();
+  expect(screen.getAllByText('未启用')).toHaveLength(4);
+  expect(notifications.result).toHaveBeenCalledWith('run-unknown', 'global');
+});
+
+it('opens a once task in once mode and saves a typed at with the exact version', async () => {
+  api.list.mockResolvedValue([
+    {
+      ...task,
+      id: 'once-task',
+      name: '一次任务',
+      schedule_kind: 'once',
+      cron_expr: '0 30 15 12 1 * 2099',
+      timezone: '+08:00',
+      next_run: '2099-01-12T07:30:00Z',
+      next_run_local: '2099-01-12T15:30:00+08:00',
+      version: { task_id: 'once-task', definition_id: 'definition-old', control_revision: '7' },
+    },
+  ]);
+  api.edit.mockResolvedValue({ success: true });
+  render(<SchedulerPanel />);
+  fireEvent.click(await screen.findByRole('button', { name: '编辑一次任务' }));
+  expect((screen.getByLabelText('执行方式') as HTMLSelectElement).value).toBe('once');
+  expect((screen.getByLabelText('执行日期和时间') as HTMLInputElement).value).toBe(
+    '2099-01-12T15:30'
+  );
+  expect((screen.getByLabelText('任务时区') as HTMLInputElement).value).toBe('+08:00');
+  fireEvent.change(screen.getByLabelText('执行日期和时间'), {
+    target: { value: '2099-02-01T09:00' },
+  });
+  await waitFor(() =>
+    expect(api.preview).toHaveBeenCalledWith({ at: '2099-02-01T09:00', timezone: '+08:00' })
+  );
+  fireEvent.change(screen.getByLabelText('任务时区'), { target: { value: '+09:00' } });
+  await waitFor(() =>
+    expect(api.preview).toHaveBeenCalledWith({ at: '2099-02-01T09:00', timezone: '+09:00' })
+  );
+  const save = screen.getByRole('button', { name: '保存修改' }) as HTMLButtonElement;
+  await waitFor(() => expect(save.disabled).toBe(false));
+  fireEvent.click(save);
+  await waitFor(() =>
+    expect(api.edit).toHaveBeenCalledWith(
+      { task_id: 'once-task', definition_id: 'definition-old', control_revision: '7' },
+      expect.objectContaining({
+        name: '一次任务',
+        prompt: '检查结果',
+        timezone: '+09:00',
+        at: '2099-02-01T09:00',
+      })
+    )
+  );
+  const update = api.edit.mock.calls[0][1];
+  expect(update).not.toHaveProperty('metadata');
+  expect(update).not.toHaveProperty('cron_expr');
+});
+
+it('edits an expired once task prompt without re-sending timezone or schedule', async () => {
+  api.list.mockResolvedValue([
+    {
+      ...task,
+      id: 'expired-once',
+      name: '过期一次',
+      schedule_kind: 'once',
+      cron_expr: '0 0 9 1 1 * 2020',
+      timezone: '+08:00',
+      expired: true,
+      next_run: null,
+      next_run_local: null,
+      version: { task_id: 'expired-once', definition_id: 'definition-old', control_revision: '7' },
+    },
+  ]);
+  api.edit.mockResolvedValue({ success: true });
+  render(<SchedulerPanel />);
+  fireEvent.click(await screen.findByRole('button', { name: '编辑过期一次' }));
+  fireEvent.change(screen.getByPlaceholderText('执行的提示词 / Prompt'), {
+    target: { value: '新提示' },
+  });
+  const save = screen.getByRole('button', { name: '保存修改' }) as HTMLButtonElement;
+  await waitFor(() => expect(save.disabled).toBe(false));
+  fireEvent.click(save);
+  await waitFor(() => expect(api.edit).toHaveBeenCalled());
+  const update = api.edit.mock.calls[0][1];
+  expect(update).toMatchObject({ name: '过期一次', prompt: '新提示' });
+  expect(update).not.toHaveProperty('timezone');
+  expect(update).not.toHaveProperty('at');
+  expect(update).not.toHaveProperty('cron_expr');
+});
+
+it('saves a changed interval as every_minutes instead of a cron string', async () => {
+  api.list.mockResolvedValue([
+    {
+      ...task,
+      id: 'interval-task',
+      name: '间隔任务',
+      schedule_kind: 'interval',
+      cron_expr: '*/5 * * * *',
+      version: { task_id: 'interval-task', definition_id: 'definition-old', control_revision: '7' },
+    },
+  ]);
+  api.edit.mockResolvedValue({ success: true });
+  render(<SchedulerPanel />);
+  fireEvent.click(await screen.findByRole('button', { name: '编辑间隔任务' }));
+  expect((screen.getByLabelText('执行方式') as HTMLSelectElement).value).toBe('interval');
+  fireEvent.change(screen.getByLabelText('间隔'), { target: { value: '*/10 * * * *' } });
+  await waitFor(() =>
+    expect(api.preview).toHaveBeenCalledWith({ every_minutes: 10, timezone: 'local' })
+  );
+  const save = screen.getByRole('button', { name: '保存修改' }) as HTMLButtonElement;
+  await waitFor(() => expect(save.disabled).toBe(false));
+  fireEvent.click(save);
+  await waitFor(() =>
+    expect(api.edit).toHaveBeenCalledWith(
+      { task_id: 'interval-task', definition_id: 'definition-old', control_revision: '7' },
+      expect.objectContaining({ every_minutes: 10 })
+    )
+  );
+  expect(api.edit.mock.calls[0][1]).not.toHaveProperty('cron_expr');
+});
+
+it('refuses to write a row without an exact version and refreshes instead', async () => {
+  api.list.mockResolvedValue([{ ...task, version: undefined }]);
+  render(<SchedulerPanel />);
+  fireEvent.click(await screen.findByRole('button', { name: '手动运行' }));
+  await waitFor(() =>
+    expect(addToast).toHaveBeenCalledWith('warning', '任务版本未知，请刷新后重试')
+  );
+  expect(api.run).not.toHaveBeenCalled();
 });

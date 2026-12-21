@@ -7,6 +7,7 @@ use echo_agent::tools::{DelegationScope, ExternalRunContext, ToolExecutionScope}
 use futures::future::BoxFuture;
 use serde_json::Value;
 
+use crate::chat_driver::settlement::FrozenInvocation;
 use crate::chat_resources::{ChatResources, ChatToolExecutionScope};
 use crate::tasks::task_runtime::agent_invocation_store::{
     AgentInvocationInput, AgentInvocationOutcome, AgentInvocationResultInput,
@@ -25,6 +26,9 @@ pub(crate) struct AppDelegationScope {
     root_identity: Option<EventIdentity>,
     root_executor: Option<Arc<echo_agent::subagent::SubagentExecutor>>,
     turns: Option<Arc<crate::turn_context::TurnPromptContextRegistry>>,
+    /// 04c：接纳时冻结的调用合同（scope/身份/授权/TaskMode）。`None` 保留旧
+    /// `capture` / `capture_for_turn` 调用方的 legacy 行为。
+    frozen: Option<Arc<FrozenInvocation>>,
     hitl_origin: crate::hitl::HitlRequestScope,
     // 一次物理执行只拥有一份HITL路由。inner tool scope重建task-local时
     // 复用它；Weak只观察该已捕获provider，不用于查找业务owner。
@@ -81,14 +85,42 @@ impl AdmittedCall {
 
 impl AppDelegationScope {
     pub(crate) fn capture(resources: Arc<ChatResources>) -> Result<Arc<dyn DelegationScope>> {
-        Self::capture_with_turns(resources, None, None, None)
+        Self::capture_with_turns(resources, None, None, None, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn capture_for_turn(
         resources: Arc<ChatResources>,
         turns: Arc<crate::turn_context::TurnPromptContextRegistry>,
         identity: EventIdentity,
         executor: Option<Arc<echo_agent::subagent::SubagentExecutor>>,
+    ) -> Result<Arc<dyn DelegationScope>> {
+        Self::capture_for_turn_with_contract_impl(resources, turns, identity, executor, None)
+    }
+
+    /// 04c：带冻结调用合同的 root 委派绑定（`chat_driver` / `executor::events` 使用）。
+    pub(crate) fn capture_for_turn_with_contract(
+        resources: Arc<ChatResources>,
+        turns: Arc<crate::turn_context::TurnPromptContextRegistry>,
+        identity: EventIdentity,
+        executor: Option<Arc<echo_agent::subagent::SubagentExecutor>>,
+        frozen: Arc<FrozenInvocation>,
+    ) -> Result<Arc<dyn DelegationScope>> {
+        Self::capture_for_turn_with_contract_impl(
+            resources,
+            turns,
+            identity,
+            executor,
+            Some(frozen),
+        )
+    }
+
+    fn capture_for_turn_with_contract_impl(
+        resources: Arc<ChatResources>,
+        turns: Arc<crate::turn_context::TurnPromptContextRegistry>,
+        identity: EventIdentity,
+        executor: Option<Arc<echo_agent::subagent::SubagentExecutor>>,
+        frozen: Option<Arc<FrozenInvocation>>,
     ) -> Result<Arc<dyn DelegationScope>> {
         identity.validate()?;
         if identity.run_id.is_none()
@@ -104,7 +136,7 @@ impl AppDelegationScope {
                 "Root invocation capture has incomplete or foreign original coordinates".into(),
             ));
         }
-        Self::capture_with_turns(resources, Some(turns), Some(identity), executor)
+        Self::capture_with_turns(resources, Some(turns), Some(identity), executor, frozen)
     }
 
     fn capture_with_turns(
@@ -112,6 +144,7 @@ impl AppDelegationScope {
         turns: Option<Arc<crate::turn_context::TurnPromptContextRegistry>>,
         root_identity: Option<EventIdentity>,
         root_executor: Option<Arc<echo_agent::subagent::SubagentExecutor>>,
+        frozen: Option<Arc<FrozenInvocation>>,
     ) -> Result<Arc<dyn DelegationScope>> {
         let store = resources.store.as_ref().ok_or_else(|| {
             ReactError::Other("delegation requires its original runtime owner".into())
@@ -138,6 +171,7 @@ impl AppDelegationScope {
             root_identity,
             root_executor,
             turns,
+            frozen,
         }))
     }
 }
@@ -212,6 +246,15 @@ impl DelegationScope for AppDelegationScope {
                 }
                 return Ok(Arc::new(self.clone()) as Arc<dyn DelegationScope>);
             }
+            // 04c：从父合同派生 child 合同（同 scope / TaskMode 摘要 / 授权上界）。
+            // 先于 register_session / record_call；失败零写、零模型副作用。
+            let child_frozen = match self.frozen.as_ref() {
+                Some(parent) => Some(Arc::new(
+                    FrozenInvocation::capture_child(parent, child, &definition)
+                        .map_err(|message| fail(&message))?,
+                )),
+                None => None,
+            };
             let parent_conversation = child.parent_conversation_id.as_deref();
             if parent_conversation != self.resources.conv_id.as_deref() {
                 return Err(fail(
@@ -316,9 +359,17 @@ impl DelegationScope for AppDelegationScope {
                 memory_generation: self.resources.memory_generation.clone(),
                 human_loop_provider: self.resources.human_loop_provider.clone(),
             });
-            let tool_scope =
-                ChatToolExecutionScope::capture_child(resources.clone(), identity, child)
-                    .map_err(ReactError::Other)?;
+            let tool_scope = match child_frozen.as_ref() {
+                Some(frozen) => ChatToolExecutionScope::capture_child_with_contract(
+                    resources.clone(),
+                    identity,
+                    child,
+                    frozen.clone(),
+                )
+                .map_err(ReactError::Other)?,
+                None => ChatToolExecutionScope::capture_child(resources.clone(), identity, child)
+                    .map_err(ReactError::Other)?,
+            };
             Ok(Arc::new(Self {
                 resources,
                 tool_scope: Some(tool_scope),
@@ -333,6 +384,7 @@ impl DelegationScope for AppDelegationScope {
                 turns: Some(Arc::new(
                     crate::turn_context::TurnPromptContextRegistry::new(),
                 )),
+                frozen: child_frozen,
                 hitl_origin: self.hitl_origin.clone(),
                 hitl_executions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             }) as Arc<dyn DelegationScope>)
@@ -659,38 +711,92 @@ impl AppDelegationScope {
             }
             return Ok(());
         }
-        calls
-            .record_call(
-                AgentInvocationInput {
-                    execution_id: execution.clone(),
-                    session_id: child
-                        .agent_session_id
-                        .clone()
-                        .ok_or_else(|| fail("child session is absent"))?,
-                    parent_run_id: child
-                        .run_id
-                        .clone()
-                        .ok_or_else(|| fail("child runtime is absent"))?,
-                    parent_execution_id: child
-                        .subagent_lineage
-                        .as_ref()
-                        .and_then(|lineage| lineage.parent_execution_id.clone()),
-                    turn_id: child
-                        .turn_id
-                        .clone()
-                        .ok_or_else(|| fail("child turn is absent"))?,
-                    status,
-                    outcome,
-                    result: result.map(|value| AgentInvocationResultInput {
-                        source_execution_id: execution.clone(),
-                        source_event_id: None,
-                        value,
-                    }),
-                },
-                previous.map(|record| record.revision).unwrap_or(0),
-            )
-            .map_err(|error| ReactError::Other(error.to_string()))?;
+        let input = AgentInvocationInput {
+            execution_id: execution.clone(),
+            session_id: child
+                .agent_session_id
+                .clone()
+                .ok_or_else(|| fail("child session is absent"))?,
+            parent_run_id: child
+                .run_id
+                .clone()
+                .ok_or_else(|| fail("child runtime is absent"))?,
+            parent_execution_id: child
+                .subagent_lineage
+                .as_ref()
+                .and_then(|lineage| lineage.parent_execution_id.clone()),
+            turn_id: child
+                .turn_id
+                .clone()
+                .ok_or_else(|| fail("child turn is absent"))?,
+            status,
+            outcome,
+            result: result.map(|value| AgentInvocationResultInput {
+                source_execution_id: execution.clone(),
+                source_event_id: None,
+                value,
+            }),
+        };
+        let expected_revision = previous.map(|record| record.revision).unwrap_or(0);
+        if let Err(error) = calls.record_call(input.clone(), expected_revision) {
+            // 04c：record_call 返回 Err 时只读回看原 execution 的当前行；绝不重新启动、
+            // 也不写第二次。同一 identity 已到目标状态即 duplicate；否则保留原错误。
+            let current = calls
+                .call(execution)
+                .map_err(|read_error| ReactError::Other(read_error.to_string()))?;
+            let Some(current) = current else {
+                return Err(ReactError::Other(error.to_string()));
+            };
+            return match classify_recorded_call(&input, &current) {
+                CallReadback::Duplicate => Ok(()),
+                CallReadback::ForeignOwner => Err(fail(
+                    "another invocation owner already admitted this execution identity",
+                )),
+                CallReadback::Conflict => Err(ReactError::Other(error.to_string())),
+            };
+        }
         Ok(())
+    }
+}
+
+/// 04c：`record_call` 出错后，只凭读回的同一 execution 当前行判断是否已是本次尝试的
+/// 目标状态。`Duplicate` 仅表示「由本次身份落库到目标状态」——不写第二次、不启动。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallReadback {
+    Duplicate,
+    ForeignOwner,
+    Conflict,
+}
+
+fn classify_recorded_call(
+    input: &AgentInvocationInput,
+    current: &crate::tasks::task_runtime::agent_invocation_store::AgentInvocation,
+) -> CallReadback {
+    let value = &current.invocation;
+    if value.session_id != input.session_id
+        || value.parent_run_id != input.parent_run_id
+        || value.turn_id != input.turn_id
+        || value.parent_execution_id != input.parent_execution_id
+    {
+        return CallReadback::ForeignOwner;
+    }
+    let duplicate = match (input.status, value.status) {
+        (AgentInvocationStatus::Accepted, AgentInvocationStatus::Accepted)
+        | (AgentInvocationStatus::Accepted, AgentInvocationStatus::Running)
+        | (AgentInvocationStatus::Accepted, AgentInvocationStatus::Paused)
+        | (AgentInvocationStatus::Running, AgentInvocationStatus::Running)
+        | (AgentInvocationStatus::Running, AgentInvocationStatus::Settled)
+        | (AgentInvocationStatus::Paused, AgentInvocationStatus::Paused)
+        | (AgentInvocationStatus::Paused, AgentInvocationStatus::Settled) => true,
+        (AgentInvocationStatus::Settled, AgentInvocationStatus::Settled) => {
+            value.outcome == input.outcome
+        }
+        _ => false,
+    };
+    if duplicate {
+        CallReadback::Duplicate
+    } else {
+        CallReadback::Conflict
     }
 }
 
@@ -1029,6 +1135,7 @@ mod tests {
             turns: Some(Arc::new(
                 crate::turn_context::TurnPromptContextRegistry::new(),
             )),
+            frozen: None,
             hitl_origin: crate::hitl::delegated::resources_scope(&fixture.resources),
             hitl_executions: Arc::new(std::sync::Mutex::new(Default::default())),
         };
@@ -1079,5 +1186,99 @@ mod tests {
         assert_eq!(after.invocation.status, AgentInvocationStatus::Accepted);
         assert_eq!(fixture.child_records()?, 2);
         Ok(())
+    }
+
+    fn readback_invocation(
+        execution: &str,
+        status: AgentInvocationStatus,
+        outcome: Option<AgentInvocationOutcome>,
+    ) -> crate::tasks::task_runtime::agent_invocation_store::AgentInvocation {
+        use crate::tasks::task_runtime::agent_invocation_store::{
+            AgentInvocation, AgentInvocationValue,
+        };
+        use crate::tasks::task_runtime::work_arrangement::WorkRecordIdentity;
+        AgentInvocation {
+            owner: WorkRecordIdentity {
+                database_id: "database".into(),
+                product_data_generation: "generation".into(),
+                scope_id: "scope".into(),
+                scope_generation: "generation".into(),
+                owner_run_id: "root-run".into(),
+                owner_conversation_id: "root-conversation".into(),
+            },
+            revision: 3,
+            invocation: AgentInvocationValue {
+                producer_epoch: "epoch".into(),
+                execution_id: execution.into(),
+                session_id: "child-session".into(),
+                agent_id: "child-session".into(),
+                agent_role: "explorer".into(),
+                conversation_id: "child-conversation".into(),
+                parent_run_id: "root-run".into(),
+                parent_execution_id: Some("root-execution".into()),
+                turn_id: "child-turn".into(),
+                status,
+                outcome,
+                result: None,
+            },
+        }
+    }
+
+    #[test]
+    fn admission_readback_classifies_duplicate_without_a_second_start() {
+        let accepted_input = AgentInvocationInput {
+            execution_id: "child-execution".into(),
+            session_id: "child-session".into(),
+            parent_run_id: "root-run".into(),
+            parent_execution_id: Some("root-execution".into()),
+            turn_id: "child-turn".into(),
+            status: AgentInvocationStatus::Accepted,
+            outcome: None,
+            result: None,
+        };
+        let accepted =
+            readback_invocation("child-execution", AgentInvocationStatus::Accepted, None);
+        assert_eq!(
+            classify_recorded_call(&accepted_input, &accepted),
+            CallReadback::Duplicate
+        );
+        let running = readback_invocation("child-execution", AgentInvocationStatus::Running, None);
+        assert_eq!(
+            classify_recorded_call(&accepted_input, &running),
+            CallReadback::Duplicate
+        );
+        let settled = readback_invocation(
+            "child-execution",
+            AgentInvocationStatus::Settled,
+            Some(AgentInvocationOutcome::Completed),
+        );
+        assert_eq!(
+            classify_recorded_call(&accepted_input, &settled),
+            CallReadback::Conflict
+        );
+
+        // 同一 execution 被另一个 session/parent 占用是 stale，不是 duplicate。
+        let mut foreign = accepted.clone();
+        foreign.invocation.session_id = "foreign-session".into();
+        assert_eq!(
+            classify_recorded_call(&accepted_input, &foreign),
+            CallReadback::ForeignOwner
+        );
+
+        let settled_input = AgentInvocationInput {
+            status: AgentInvocationStatus::Settled,
+            outcome: Some(AgentInvocationOutcome::Completed),
+            ..accepted_input.clone()
+        };
+        assert_eq!(
+            classify_recorded_call(&settled_input, &settled),
+            CallReadback::Duplicate
+        );
+        let mut other_outcome = settled.clone();
+        other_outcome.invocation.outcome = Some(AgentInvocationOutcome::Failed);
+        assert_eq!(
+            classify_recorded_call(&settled_input, &other_outcome),
+            CallReadback::Conflict
+        );
     }
 }

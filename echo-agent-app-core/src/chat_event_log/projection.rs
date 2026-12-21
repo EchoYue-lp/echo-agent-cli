@@ -1026,12 +1026,24 @@ impl ChatChangeAuthority {
         store: ChatEventStore,
         workspace_id: &str,
         conversation_id: &str,
+        may_create_generation: bool,
     ) -> Result<Self, ChatEventLogError> {
-        let head = store.latest_change_position(workspace_id, conversation_id)?;
-        let retained_floor = store
-            .earliest_change_position(workspace_id, conversation_id)?
+        // One read snapshot for head/floor/generation. A read-only caller
+        // (`may_create_generation == false`) must not repair a missing scope
+        // generation by writing a fresh identity row: that would turn
+        // corruption into a silent re-generation.
+        let snapshot = store.change_snapshot(workspace_id, conversation_id)?;
+        let head = snapshot.head;
+        let retained_floor = snapshot
+            .retained_floor
             .unwrap_or_else(|| head.saturating_add(1));
-        let identity = store.ensure_generation(workspace_id, conversation_id)?;
+        let identity = match snapshot.identity {
+            Some(identity) => identity,
+            None if may_create_generation => {
+                store.ensure_generation(workspace_id, conversation_id)?
+            }
+            None => return Err(ChatEventLogError::NativeHistoryReadChanged),
+        };
         Ok(Self {
             store,
             workspace_id: workspace_id.to_string(),
@@ -1074,20 +1086,15 @@ impl ChatChangeAuthority {
 
     /// Re-read the head/floor after a write outside this cached authority.
     fn refresh(&mut self) -> Result<(), ChatEventLogError> {
-        if self
+        let snapshot = self
             .store
-            .current_generation(&self.workspace_id, &self.conversation_id)?
-            .as_ref()
-            != Some(&self.identity)
-        {
+            .change_snapshot(&self.workspace_id, &self.conversation_id)?;
+        if snapshot.identity.as_ref() != Some(&self.identity) {
             return Err(ChatEventLogError::NativeHistoryReadChanged);
         }
-        self.head = self
-            .store
-            .latest_change_position(&self.workspace_id, &self.conversation_id)?;
-        self.retained_floor = self
-            .store
-            .earliest_change_position(&self.workspace_id, &self.conversation_id)?
+        self.head = snapshot.head;
+        self.retained_floor = snapshot
+            .retained_floor
             .unwrap_or_else(|| self.head.saturating_add(1));
         Ok(())
     }
@@ -2572,6 +2579,7 @@ fn envelope_from_validated_record(
         payload: &persisted.payload,
     })?;
     Ok(ChatEventEnvelope {
+        journal_generation: None,
         schema_version: CHAT_EVENT_SCHEMA_VERSION,
         event_id: stable_event_id(&persisted.stream_id, sequence, &content_hash),
         content_hash,
@@ -2585,16 +2593,6 @@ fn envelope_from_validated_record(
         timestamp: persisted.timestamp,
         payload: persisted.payload,
     })
-}
-
-fn empty_replay() -> ChatEventReplay {
-    ChatEventReplay {
-        events: Vec::new(),
-        retained_earliest_cursor: None,
-        returned_earliest_cursor: None,
-        latest_cursor: 0,
-        truncated: false,
-    }
 }
 
 /// Stored status label of one turn row.

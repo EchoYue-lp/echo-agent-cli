@@ -5,6 +5,7 @@ import type {
   SchedulerHistoryRecord,
   SchedulerRunLookup,
   SchedulerRunReference,
+  SchedulerTask,
 } from '../../api/endpoints';
 import { useToastStore } from '../../stores/toastStore';
 import { useConversationStore } from '../../stores/conversationStore';
@@ -84,6 +85,12 @@ export function SchedulerRunLink({ run }: { run: SchedulerRunReference }) {
   );
 }
 
+/** 05d: history is grouped by the ORIGINAL definition snapshot, never by the
+ * current task's id/definition. Two definitions of one task are two versions. */
+export function historyVersionKey(task: Pick<SchedulerTask, 'id' | 'definition_id'>): string {
+  return task.id + '\u0000' + task.definition_id;
+}
+
 /** A view of explicitly read original journal pages, never a completion reducer. */
 export function SchedulerHistory() {
   const [records, setRecords] = useState<SchedulerHistoryRecord[]>([]);
@@ -92,7 +99,7 @@ export function SchedulerHistory() {
   const [opened, setOpened] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [taskId, setTaskId] = useState('');
+  const [versionKey, setVersionKey] = useState('');
   const read = async (restart: boolean) => {
     setBusy(true);
     setError(null);
@@ -123,11 +130,20 @@ export function SchedulerHistory() {
         : []
     )
   );
-  const taskNames = new Map([...definitions.values()].map((task) => [task.id, task.name]));
+  // 只从已读记录的原快照建版本选项；不引用当前任务列表。
+  const versions = new Map<string, { id: string; definitionId: string; name: string }>();
+  for (const task of definitions.values()) {
+    const key = historyVersionKey(task);
+    if (!versions.has(key)) {
+      versions.set(key, { id: task.id, definitionId: task.definition_id, name: task.name });
+    }
+  }
   const groups = new Map<string, SchedulerHistoryRecord[]>();
   for (const record of records) {
     const id = record.event.envelope?.message_id ?? record.event.message_id;
-    if (!id || (taskId && definitions.get(id)?.id !== taskId)) continue;
+    const snapshot = record.event.envelope?.payload.task;
+    if (!id) continue;
+    if (versionKey && (!snapshot || historyVersionKey(snapshot) !== versionKey)) continue;
     groups.set(id, [...(groups.get(id) ?? []), record]);
   }
   return (
@@ -142,13 +158,13 @@ export function SchedulerHistory() {
         {opened && (
           <select
             aria-label="筛选历史任务"
-            value={taskId}
-            onChange={(event) => setTaskId(event.target.value)}
+            value={versionKey}
+            onChange={(event) => setVersionKey(event.target.value)}
           >
-            <option value="">所有已读任务</option>
-            {[...taskNames].map(([id, name]) => (
-              <option key={id} value={id}>
-                {name}
+            <option value="">所有已读版本</option>
+            {[...versions].map(([key, version]) => (
+              <option key={key} value={key}>
+                {version.name} · 定义 {version.definitionId.slice(0, 8)}
               </option>
             ))}
           </select>
@@ -170,7 +186,7 @@ export function SchedulerHistory() {
           <summary>
             {definitions.get(id)?.name ?? '任务归属未在已读页确认'} · {id}
           </summary>
-          <p>定义：{definitions.get(id)?.definition_id || '尚未读到原定义'}</p>
+          <p>原版本（定义）：{definitions.get(id)?.definition_id || '尚未读到原定义'}</p>
           <ol>
             {events.map((record) => (
               <li key={record.sequence}>

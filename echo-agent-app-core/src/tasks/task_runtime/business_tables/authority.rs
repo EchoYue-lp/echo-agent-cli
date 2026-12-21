@@ -102,7 +102,7 @@ impl From<rows::TaskRuntimeStoredReceipt> for TaskRuntimeCommitReceipt {
             #[cfg(test)]
             result_content_id: receipt.result_content_id,
             head_sequence: receipt.result.head_sequence,
-            applied_sequences: receipt.result.applied_sequences.clone(),
+            applied_sequences: receipt.result.applied_sequences,
             replayed: receipt.replayed,
             applied_events: Vec::new(),
         }
@@ -168,8 +168,12 @@ impl SqliteRunAuthority {
         self.lock().deletion.is_some()
     }
 
-    /// The recovered current state, cloned so a caller cannot mutate the
-    /// authority without a command.
+    /// 只在原锁内投影调用方需要的字段，不把锁带进后续数据库读取。
+    pub(super) fn inspect_current<T>(&self, read: impl FnOnce(&TaskRuntimeCurrentState) -> T) -> T {
+        read(&self.lock())
+    }
+
+    #[cfg(test)]
     pub(crate) fn current_state(&self) -> TaskRuntimeCurrentState {
         self.lock().clone()
     }
@@ -192,8 +196,7 @@ impl SqliteRunAuthority {
         command: TaskRuntimeCommand,
     ) -> Result<TaskRuntimeCommitReceipt, ShadowError> {
         let mut guard = self.lock();
-        let current = guard.clone();
-        if let Some(deletion) = current.deletion.as_ref() {
+        if let Some(deletion) = guard.deletion.as_ref() {
             return Err(ShadowError::AuthorityClosed(format!(
                 "TaskRuntime run {} was deleted by operation {}",
                 self.run_id, deletion.operation_id
@@ -222,15 +225,15 @@ impl SqliteRunAuthority {
             }
             return Ok(receipt.into());
         }
+        let expected_revision = guard.revision;
         let next_revision =
-            current
-                .revision
+            expected_revision
                 .checked_add(1)
                 .ok_or(ShadowError::SequenceCapacityExceeded {
-                    next_sequence: current.revision,
+                    next_sequence: expected_revision,
                 })?;
-        let mut next = current.clone();
-        let mut sequence = current.head_sequence;
+        let mut next = guard.clone();
+        let mut sequence = next.head_sequence;
         let mut records = Vec::new();
         let mut applied_sequences = Vec::with_capacity(command.events.len());
         let mut applied_events = Vec::with_capacity(command.events.len());
@@ -247,32 +250,13 @@ impl SqliteRunAuthority {
             })?);
             applied_sequences.push(sequence);
             next.fold.apply_committed_event((*projected).clone());
-            // The committed event is also stored as one bounded-history row.
-            //
-            // The design allows "necessary change history" for display,
-            // tracing and subscription catch-up, and `record_kind` names the
-            // purpose instead of giving every detail the right to rebuild the
-            // Run. The row keeps the original event value unchanged (identity,
-            // order, payload and timestamp) so the event stream can be paged by
-            // `position`; it is written in this same transaction, so a
-            // committed event and its history row never disagree. Recovery,
-            // scheduling and every current-state read still consult the current
-            // rows only.
-            records.push(TaskRuntimePendingRecord {
-                kind: super::state::TaskRecordKind::Event,
-                record_id: super::state::event_record_id(sequence),
-
-                // The column records which fact this row is; the queryable
-                // spelling is the event type, matching how artifact/review rows
-                // spell their own kind. The payload keeps the complete value.
-                status: Some(rows::event_status(&projected)),
+            // 同一份有序事件供当前事务和提交后的观察者使用，避免 JSON 往返。
+            records.push(TaskRuntimePendingRecord::Event {
+                event: Arc::clone(&projected),
                 position: sequence,
-                payload: serde_json::to_value(&*projected).map_err(|error| {
-                    ShadowError::Encode(format!("TaskRuntime event record: {error}"))
-                })?,
             });
             if let Some(artifact) = artifact_from_event(&projected)? {
-                records.push(TaskRuntimePendingRecord {
+                records.push(TaskRuntimePendingRecord::Fact {
                     kind: super::state::TaskRecordKind::Artifact,
                     record_id: artifact.id.clone(),
 
@@ -284,7 +268,7 @@ impl SqliteRunAuthority {
                 });
             }
             if let Some(review) = review_from_event(&projected)? {
-                records.push(TaskRuntimePendingRecord {
+                records.push(TaskRuntimePendingRecord::Fact {
                     kind: super::state::TaskRecordKind::Review,
                     record_id: review.id.clone(),
 
@@ -306,7 +290,7 @@ impl SqliteRunAuthority {
             // it already marks such an execution invalid. Only a well-formed
             // record is stored.
             match super::super::history_projection::raw_input_record_value(sequence, &projected) {
-                Ok(Some(payload)) => records.push(TaskRuntimePendingRecord {
+                Ok(Some(payload)) => records.push(TaskRuntimePendingRecord::Fact {
                     kind: super::state::TaskRecordKind::RawInput,
                     record_id: super::super::history_projection::raw_input_record_id(sequence),
 
@@ -340,7 +324,7 @@ impl SqliteRunAuthority {
 
         // 原纯领域转换负责运行/目标合法性；SQL不另建调度或完成判定。
         next.fold
-            .snapshot(next.head_sequence)
+            .validate_current()
             .map_err(|error| ShadowError::Rebuild(error.to_string()))?;
 
         let request = TaskRuntimeCommitRequest {
@@ -348,7 +332,7 @@ impl SqliteRunAuthority {
             operation_kind: &command.operation_kind,
             request_digest: command.request_digest.as_bytes(),
             durable_receipt,
-            expected_revision: current.revision,
+            expected_revision,
             next: &next,
             records: &records,
             applied_sequences: &applied_sequences,
@@ -382,17 +366,16 @@ impl SqliteRunAuthority {
     ) -> Result<TaskRuntimeCommitReceipt, ShadowError> {
         let operation_id = operation_id.into();
         let mut guard = self.lock();
-        let current = guard.clone();
         let operation_kind = "delete_run".to_string();
         let digest = RunOperationDigest::of_events(&operation_kind, &[])?;
+        let expected_revision = guard.revision;
         let next_revision =
-            current
-                .revision
+            expected_revision
                 .checked_add(1)
                 .ok_or(ShadowError::SequenceCapacityExceeded {
-                    next_sequence: current.revision,
+                    next_sequence: expected_revision,
                 })?;
-        let mut next = current.clone();
+        let mut next = guard.clone();
         next.revision = next_revision;
         let deletion = super::state::TaskRuntimeDeletion {
             operation_id: operation_id.clone(),
@@ -403,7 +386,7 @@ impl SqliteRunAuthority {
             operation_kind: &operation_kind,
             request_digest: digest.as_bytes(),
             durable_receipt: true,
-            expected_revision: current.revision,
+            expected_revision,
             next: &next,
             records: &[],
             applied_sequences: &[],

@@ -409,7 +409,7 @@ fn original_source(
         HitlRequestKind::Selection => "selection_request",
     };
     let bytes = native_source_refs::read_source(connection, &record.source.content_id)?;
-    let envelope = decode_change(
+    let mut envelope = decode_change(
         &record.source.event_id,
         record.source.sequence,
         kind,
@@ -425,6 +425,7 @@ fn original_source(
             "HITL source does not prove its original request receipt".into(),
         ));
     }
+    envelope.journal_generation = Some(record.generation.clone());
     Ok(envelope)
 }
 

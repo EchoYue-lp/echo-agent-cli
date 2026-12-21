@@ -86,6 +86,11 @@ function MemoryPage({
   const [feedback, setFeedback] = useState<{ message: string; error?: boolean } | null>(null);
   const [pendingChange, setPendingChange] = useState<PendingChange | null>(null);
   const [unanswered, setUnanswered] = useState<MemorySubmission | null>(null);
+  const [projectionNotice, setProjectionNotice] = useState<{
+    message: string;
+    degraded: boolean;
+  } | null>(null);
+  const [projectionRetrying, setProjectionRetrying] = useState(false);
   const cursor = cursors.at(-1);
 
   useLayoutEffect(() => {
@@ -150,6 +155,7 @@ function MemoryPage({
     mutationInFlight.current = true;
     setActing(true);
     setFeedback(null);
+    setProjectionNotice(null);
     const { memoryId, version, action, requestId, content } = submission;
     try {
       const result = await evolutionApi.mutateManagedMemory(
@@ -186,6 +192,16 @@ function MemoryPage({
         reload();
         return;
       }
+      if (result.projection) {
+        setProjectionNotice(
+          result.projection.status === 'degraded'
+            ? {
+                message: `已保存，但界面显示尚未更新：${result.projection.error ?? '投影待刷新'}`,
+                degraded: true,
+              }
+            : null
+        );
+      }
       const message =
         result.status === 'deleted'
           ? '已忘记这条记忆。'
@@ -203,6 +219,32 @@ function MemoryPage({
     } finally {
       mutationInFlight.current = false;
       if (current()) setActing(false);
+    }
+  }
+
+  async function retryProjection() {
+    if (projectionRetrying) return;
+    setProjectionRetrying(true);
+    try {
+      const receipt = await evolutionApi.settleMemoryProjection(scope);
+      if (!lifetime.current || selection !== currentSelection.current) return;
+      setProjectionNotice(
+        receipt.status === 'settled'
+          ? { message: '显示已刷新。', degraded: false }
+          : {
+              message: `显示尚未更新：${receipt.error ?? '投影待刷新'}`,
+              degraded: true,
+            }
+      );
+    } catch (error) {
+      if (lifetime.current && selection === currentSelection.current) {
+        setProjectionNotice({
+          message: `刷新显示失败：${errorMessage(error)}`,
+          degraded: true,
+        });
+      }
+    } finally {
+      if (lifetime.current && selection === currentSelection.current) setProjectionRetrying(false);
     }
   }
 
@@ -231,6 +273,21 @@ function MemoryPage({
         <p className="mb-2 text-xs" role={feedback.error ? 'alert' : 'status'}>
           {feedback.message}
         </p>
+      )}
+      {projectionNotice && (
+        <div className="mb-2 text-xs" role={projectionNotice.degraded ? 'alert' : 'status'}>
+          <p>{projectionNotice.message}</p>
+          {projectionNotice.degraded && (
+            <button
+              type="button"
+              className={actionClass}
+              disabled={busy || projectionRetrying}
+              onClick={() => void retryProjection()}
+            >
+              重试刷新显示
+            </button>
+          )}
+        </div>
       )}
       {unanswered && (
         <div className="mb-2 flex gap-2">

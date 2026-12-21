@@ -267,7 +267,7 @@ async fn drive_owned_agent_turn(
             let journal_guards = resource_guards.clone();
             let mut invocation = echo_agent::agent::AgentInvocationContext {
                 tool_execution_scope: None,
-                allowed_tools,
+                allowed_tools: allowed_tools.clone(),
                 tool_access: None,
                 history: None,
                 runtime_state_id,
@@ -305,13 +305,27 @@ async fn drive_owned_agent_turn(
                     ExecError::Other(format!("invalid run agent event identity: {error}"))
                 })?;
             if let Some(resources) = tool_resources.as_ref() {
-                let scope = crate::delegation_scope::AppDelegationScope::capture_for_turn(
-                    resources.clone(),
-                    turns.clone(),
-                    event_identity.clone(),
-                    Some(agent.subagent_executor().clone()),
-                )
-                .map_err(ExecError::from)?;
+                // 04c：后台 primary 也在接纳时一次冻结授权/TaskMode，注入原 scope。
+                let frozen = std::sync::Arc::new(
+                    crate::chat_driver::settlement::FrozenInvocation::capture_primary(
+                        resources.as_ref(),
+                        &event_identity,
+                        domain_binding.as_ref(),
+                        allowed_tools.as_ref(),
+                        delegation_policy,
+                        &cancel,
+                    )
+                    .map_err(ExecError::Other)?,
+                );
+                let scope =
+                    crate::delegation_scope::AppDelegationScope::capture_for_turn_with_contract(
+                        resources.clone(),
+                        turns.clone(),
+                        event_identity.clone(),
+                        Some(agent.subagent_executor().clone()),
+                        frozen.clone(),
+                    )
+                    .map_err(ExecError::from)?;
                 invocation
                     .runtime
                     .as_mut()
@@ -320,9 +334,10 @@ async fn drive_owned_agent_turn(
                     })?
                     .delegation_scope = Some(scope);
                 invocation.tool_execution_scope = Some(
-                    crate::chat_resources::ChatToolExecutionScope::capture_root(
+                    crate::chat_resources::ChatToolExecutionScope::capture_root_with_contract(
                         resources.clone(),
                         event_identity.clone(),
+                        frozen,
                     )
                     .map_err(ExecError::Other)?,
                 );
@@ -506,7 +521,7 @@ pub(crate) async fn drive_agent_run_with_resources(
                 )));
             }
         }
-        let (mut turn_receipt, turn_observation, publication) = drive_owned_agent_turn(
+        let driven = drive_owned_agent_turn(
             blocking.clone(),
             &primary_agent,
             &run_for_scope,
@@ -520,16 +535,41 @@ pub(crate) async fn drive_agent_run_with_resources(
             original.clone(),
             host_resources.clone(),
         )
-        .await?;
+        .await;
+        let (mut turn_receipt, turn_observation, publication, driver_error) = match driven {
+            Ok((receipt, observation, publication)) => {
+                (receipt, Some(observation), publication, None)
+            }
+            Err(error) => {
+                if matches!(
+                    &error,
+                    ExecError::Framework(echo_agent::error::ReactError::ExecutionNotSettled { .. })
+                ) {
+                    return Err(error);
+                }
+                // A claimed RunTurn must still settle through the one lifecycle:
+                // carry the original error out, but first persist a typed failed
+                // receipt instead of letting the outer caller guess Failed/Cancelled.
+                let detail = error.to_string();
+                let receipt = TurnReceipt::failed(
+                    turn_id.as_str(),
+                    echo_agent::error::AgentFailure::message("turn_driver", detail),
+                )
+                .map_err(|failure| ExecError::Other(failure.to_string()))?;
+                (receipt, None, None, Some(error))
+            }
+        };
         let settlement = async {
-            finalize_direct_agent_observation(
-                &store,
-                run_id,
-                &mut turn_receipt,
-                turn_observation,
-                &child_cancel,
-            )
-            .await?;
+            if let Some(turn_observation) = turn_observation {
+                finalize_direct_agent_observation(
+                    &store,
+                    run_id,
+                    &mut turn_receipt,
+                    turn_observation,
+                    &child_cancel,
+                )
+                .await?;
+            }
             let terminal = turn_receipt.outcome;
             if let TurnOutcome::Failed(failure) = &terminal {
                 tracing::warn!(
@@ -544,20 +584,25 @@ pub(crate) async fn drive_agent_run_with_resources(
                 );
             }
             turn_receipt.outcome = terminal;
-            let persisted =
-                super::turn_lifecycle::persist_run_turn_terminal(&blocking, run_id, &turn_receipt)
-                    .await
-                    .map_err(ExecError::Other)?;
-            let decision = super::turn_lifecycle::decide_after_persisted_run_turn(
+            let settled = super::turn_lifecycle::settle_driver_result(
                 &blocking,
                 &store,
                 run_id,
-                &turn_receipt,
-                persisted,
+                &turn_id,
+                Ok(turn_receipt.clone()),
                 trace_sink.as_ref(),
             )
             .await
             .map_err(ExecError::Other)?;
+            let decision = match settled {
+                super::turn_lifecycle::TurnSettlementOutcome::Settled { receipt, decision } => {
+                    turn_receipt = *receipt;
+                    decision
+                }
+                super::turn_lifecycle::TurnSettlementOutcome::Observation(error) => {
+                    return Err(ExecError::from(error.into_react_error()));
+                }
+            };
             if let Some(publication) = publication.as_ref() {
                 publication
                     .publish_terminal(&turn_receipt)
@@ -573,6 +618,9 @@ pub(crate) async fn drive_agent_run_with_resources(
         };
         let decision = settlement?;
         closed.map_err(ExecError::from)?;
+        if let Some(error) = driver_error {
+            return Err(error);
+        }
         if decision == super::turn_lifecycle::RunTurnDecision::Stop {
             break;
         }

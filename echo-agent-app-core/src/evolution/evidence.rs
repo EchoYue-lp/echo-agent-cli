@@ -198,6 +198,19 @@ pub struct EvidenceInteractionEvent {
     pub timestamp: DateTime<Utc>,
 }
 
+impl EvidenceInteractionEvent {
+    fn new(candidate_id: &str, action: EvidenceInteractionAction) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            record_type: "interaction".to_string(),
+            event_id: format!("ei_{}", uuid::Uuid::new_v4().simple()),
+            candidate_id: candidate_id.to_string(),
+            action,
+            timestamp: Utc::now(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EvidenceTarget {
@@ -248,6 +261,34 @@ pub enum EvidenceReviewFilter {
     Undoable,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewCursor {
+    database: String,
+    generation: String,
+    scope: String,
+    filter: String,
+    at: String,
+    id: String,
+}
+
+impl EvidenceReviewItem {
+    fn from_stored(row: super::sqlite_ops::StoredEvidenceCandidate) -> Self {
+        let candidate = row.candidate;
+        let expired = candidate.status == EvidenceCandidateStatus::Pending
+            && row.interactions.iter().any(|event| {
+                event.timestamp >= candidate.updated_at
+                    && matches!(
+                        event.action,
+                        EvidenceInteractionAction::AcceptFailed(
+                            EvidenceInteractionFailureKind::StaleProposal
+                        )
+                    )
+            });
+        Self { candidate, expired }
+    }
+}
+
 impl EvidenceReviewFilter {
     pub fn matches(self, item: &EvidenceReviewItem) -> bool {
         match self {
@@ -290,6 +331,7 @@ const UNWIRED_EVIDENCE_ERROR: &str = "evidence candidates require an injected Ev
 pub struct EvidenceStore {
     backend: EvidenceBackend,
     scope: EvidenceScope,
+    expected_candidate: Option<(String, u64, String)>,
 }
 
 async fn rollback_memory_merge(
@@ -399,6 +441,7 @@ impl EvidenceStore {
     /// instead of silently writing a JSONL inbox.
     pub(crate) fn unwired(echo_agent_dir: &Path) -> Self {
         Self {
+            expected_candidate: None,
             backend: EvidenceBackend::Unwired(echo_agent_dir.to_path_buf()),
             scope: EvidenceScope::Workspace(
                 evidence_scope_root(echo_agent_dir).display().to_string(),
@@ -413,6 +456,7 @@ impl EvidenceStore {
     /// file-backed store derived from the state directory.
     pub fn with_sqlite(store: Arc<EvolutionStore>, echo_agent_dir: &Path) -> Self {
         Self {
+            expected_candidate: None,
             backend: EvidenceBackend::Sqlite(store),
             scope: EvidenceScope::Workspace(
                 evidence_scope_root(echo_agent_dir).display().to_string(),
@@ -436,6 +480,32 @@ impl EvidenceStore {
         }
     }
 
+    /// 将页面观察值绑定到实际写入者，最终比较仍发生在原 SQLite 事务内。
+    pub fn with_expected_candidate(
+        &self,
+        candidate_id: &str,
+        revision: u64,
+        fingerprint: &str,
+    ) -> Self {
+        let mut store = self.clone();
+        store.expected_candidate =
+            Some((candidate_id.to_owned(), revision, fingerprint.to_owned()));
+        store
+    }
+
+    fn check_candidate_witness(&self, candidate: Option<&EvidenceCandidate>) -> Result<(), String> {
+        if let Some((id, revision, fingerprint)) = &self.expected_candidate
+            && candidate.is_none_or(|candidate| {
+                candidate.candidate_id != *id
+                    || candidate.revision != *revision
+                    || candidate.fingerprint != *fingerprint
+            })
+        {
+            return Err("evidence candidate changed since review; refresh before mutation".into());
+        }
+        Ok(())
+    }
+
     fn update_state<T, F>(&self, operation: F) -> Result<T, String>
     where
         F: FnOnce(
@@ -444,7 +514,12 @@ impl EvidenceStore {
         ) -> Result<(T, Option<EvidenceMutation>), String>,
     {
         match &self.backend {
-            EvidenceBackend::Sqlite(store) => store.update_evidence(operation),
+            EvidenceBackend::Sqlite(store) => store.update_evidence(|latest, interactions| {
+                if let Some((id, _, _)) = &self.expected_candidate {
+                    self.check_candidate_witness(latest.get(id))?;
+                }
+                operation(latest, interactions)
+            }),
             EvidenceBackend::Unwired(_) => Err(UNWIRED_EVIDENCE_ERROR.to_string()),
         }
     }
@@ -454,6 +529,9 @@ impl EvidenceStore {
     }
 
     pub fn upsert(&self, mut draft: EvidenceCandidateDraft) -> Result<EvidenceCandidate, String> {
+        if self.expected_candidate.is_some() {
+            return Err("reviewed candidate cannot be used for upsert".into());
+        }
         draft.content = normalize_content(&draft.content);
         if draft.content.is_empty() {
             return Err("evidence candidate content cannot be empty".to_string());
@@ -495,7 +573,7 @@ impl EvidenceStore {
                     changed = true;
                 }
                 if changed {
-                    updated.revision = updated.revision.saturating_add(1);
+                    updated.revision = updated.revision.checked_add(1).ok_or("candidate revision exhausted")?;
                     updated.updated_at = Utc::now();
                     return Ok((
                         updated.clone(),
@@ -552,17 +630,88 @@ impl EvidenceStore {
     }
 
     pub fn review_item(&self, candidate_id: &str) -> Result<Option<EvidenceReviewItem>, String> {
-        Ok(self
-            .review_items()?
-            .into_iter()
-            .find(|item| item.candidate.candidate_id == candidate_id))
+        let EvidenceBackend::Sqlite(store) = &self.backend else {
+            return Err(UNWIRED_EVIDENCE_ERROR.into());
+        };
+        let row = store.read_evidence_candidate(candidate_id)?;
+        self.check_candidate_witness(row.as_ref().map(|row| &row.candidate))?;
+        Ok(row.map(EvidenceReviewItem::from_stored))
+    }
+
+    /// 过期信息位于原交互记录中，因此本页可能为空但仍有后续游标。
+    pub fn review_page(
+        &self,
+        filter: EvidenceReviewFilter,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<EvidenceReviewItem>, Option<String>), String> {
+        let EvidenceBackend::Sqlite(store) = &self.backend else {
+            return Err(UNWIRED_EVIDENCE_ERROR.into());
+        };
+        let (name, status) = match filter {
+            EvidenceReviewFilter::Pending => ("pending", EvidenceCandidateStatus::Pending),
+            EvidenceReviewFilter::Expired => ("expired", EvidenceCandidateStatus::Pending),
+            EvidenceReviewFilter::Undoable => ("applied", EvidenceCandidateStatus::Applied),
+        };
+        let db = store.database();
+        let cursor = after
+            .map(|text| {
+                serde_json::from_str::<ReviewCursor>(text).map_err(|_| "invalid evidence cursor")
+            })
+            .transpose()?;
+        if let Some(value) = &cursor
+            && (value.database != db.database_id()
+                || value.generation != db.product_data_generation()
+                || value.scope != store.scope_id()
+                || value.filter != name
+                || value.id.is_empty()
+                || DateTime::parse_from_rfc3339(&value.at).is_err())
+        {
+            return Err("stale evidence cursor".into());
+        }
+        let (rows, more) = store.evidence_window(
+            status,
+            cursor
+                .as_ref()
+                .map(|value| (value.at.as_str(), value.id.as_str())),
+            limit,
+        )?;
+        let next = if more {
+            let candidate = &rows.last().ok_or("empty evidence cursor")?.candidate;
+            Some(
+                serde_json::to_string(&ReviewCursor {
+                    database: db.database_id().to_owned(),
+                    generation: db.product_data_generation().to_owned(),
+                    scope: store.scope_id().to_owned(),
+                    filter: name.into(),
+                    at: candidate
+                        .updated_at
+                        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+                    id: candidate.candidate_id.clone(),
+                })
+                .map_err(|err| err.to_string())?,
+            )
+        } else {
+            None
+        };
+        Ok((
+            rows.into_iter()
+                .map(EvidenceReviewItem::from_stored)
+                .filter(|item| filter.matches(item))
+                .collect(),
+            next,
+        ))
     }
 
     pub fn get(&self, candidate_id: &str) -> Result<Option<EvidenceCandidate>, String> {
         match &self.backend {
-            EvidenceBackend::Sqlite(store) => Ok(store
-                .read_evidence_candidate(candidate_id)?
-                .map(|row| row.candidate)),
+            EvidenceBackend::Sqlite(store) => {
+                let candidate = store
+                    .read_evidence_candidate(candidate_id)?
+                    .map(|row| row.candidate);
+                self.check_candidate_witness(candidate.as_ref())?;
+                Ok(candidate)
+            }
             EvidenceBackend::Unwired(_) => Err(UNWIRED_EVIDENCE_ERROR.to_string()),
         }
     }
@@ -585,7 +734,7 @@ impl EvidenceStore {
         if normalized.is_empty() {
             return Err("edited candidate content cannot be empty".to_string());
         }
-        self.update(candidate_id, |candidate, latest| {
+        self.update(candidate_id, None, |candidate, latest| {
             if candidate.status == EvidenceCandidateStatus::Applied {
                 return Err("undo an applied candidate before editing it".to_string());
             }
@@ -615,15 +764,17 @@ impl EvidenceStore {
             "candidate has an external memory action in progress; retry after it settles"
                 .to_string()
         })?;
-        let candidate = self.update(candidate_id, |candidate, _| {
-            if candidate.status == EvidenceCandidateStatus::Applied {
-                return Err("undo an applied candidate before rejecting it".to_string());
-            }
-            candidate.status = EvidenceCandidateStatus::Rejected;
-            Ok(())
-        })?;
-        self.record_interaction_best_effort(candidate_id, EvidenceInteractionAction::Rejected);
-        Ok(candidate)
+        self.update(
+            candidate_id,
+            Some(EvidenceInteractionAction::Rejected),
+            |candidate, _| {
+                if candidate.status == EvidenceCandidateStatus::Applied {
+                    return Err("undo an applied candidate before rejecting it".to_string());
+                }
+                candidate.status = EvidenceCandidateStatus::Rejected;
+                Ok(())
+            },
+        )
     }
 
     /// 仅跨后端外部效果路径使用进程内串行；SQL 原子路径依靠最终事务 CAS，
@@ -691,6 +842,9 @@ impl EvidenceStore {
                     .await
             }
             None => {
+                if self.expected_candidate.is_some() {
+                    return Err("evidence candidate changed: reviewed mutation requires the original atomic memory owner".into());
+                }
                 let serial = self.external_action_serial(candidate_id)?;
                 let _guard = serial.lock().await;
                 self.accept_external(candidate_id, edited_content, manager)
@@ -707,6 +861,9 @@ impl EvidenceStore {
         match self.atomic_memory_committer(manager)? {
             Some(committer) => self.undo_atomic(candidate_id, manager, &committer).await,
             None => {
+                if self.expected_candidate.is_some() {
+                    return Err("evidence candidate changed: reviewed mutation requires the original atomic memory owner".into());
+                }
                 let serial = self.external_action_serial(candidate_id)?;
                 let _guard = serial.lock().await;
                 self.undo_external(candidate_id, manager).await
@@ -990,7 +1147,7 @@ impl EvidenceStore {
                     return Err(format!("failed to apply evidence candidate: {error}"));
                 }
 
-                let update_result = self.update(candidate_id, |candidate, _| {
+                let update_result = self.update(candidate_id, None, |candidate, _| {
                     candidate.status = EvidenceCandidateStatus::Applied;
                     candidate.target = Some(EvidenceTarget::Memory {
                         key: key.clone(),
@@ -1058,7 +1215,7 @@ impl EvidenceStore {
                 })?;
                 let primary_key = applied.primary_key.clone();
                 let superseded_keys = applied.superseded_keys.clone();
-                let update_result = self.update(candidate_id, |candidate, _| {
+                let update_result = self.update(candidate_id, None, |candidate, _| {
                     candidate.status = EvidenceCandidateStatus::Applied;
                     candidate.target = Some(EvidenceTarget::MemoryMerge {
                         primary_key,
@@ -1241,27 +1398,39 @@ impl EvidenceStore {
     }
 
     fn mark_pending(&self, candidate_id: &str) -> Result<EvidenceCandidate, String> {
-        self.update(candidate_id, |candidate, _| {
+        self.update(candidate_id, None, |candidate, _| {
             candidate.status = EvidenceCandidateStatus::Pending;
             candidate.target = None;
             Ok(())
         })
     }
 
-    fn update<F>(&self, candidate_id: &str, mutate: F) -> Result<EvidenceCandidate, String>
+    fn update<F>(
+        &self,
+        candidate_id: &str,
+        interaction: Option<EvidenceInteractionAction>,
+        mutate: F,
+    ) -> Result<EvidenceCandidate, String>
     where
         F: FnOnce(
             &mut EvidenceCandidate,
             &HashMap<String, EvidenceCandidate>,
         ) -> Result<(), String>,
     {
-        self.update_state(|latest, _interactions| {
+        self.update_state(|latest, interactions| {
+            self.check_candidate_witness(latest.get(candidate_id))?;
             let mut candidate = latest
                 .get(candidate_id)
                 .cloned()
                 .ok_or_else(|| format!("evidence candidate '{candidate_id}' not found"))?;
             mutate(&mut candidate, latest)?;
-            candidate.revision = candidate.revision.saturating_add(1);
+            if let Some(action) = interaction {
+                interactions.push(EvidenceInteractionEvent::new(candidate_id, action));
+            }
+            candidate.revision = candidate
+                .revision
+                .checked_add(1)
+                .ok_or("candidate revision exhausted")?;
             candidate.updated_at = Utc::now();
             Ok((
                 candidate.clone(),
@@ -1308,19 +1477,15 @@ impl EvidenceStore {
         action: EvidenceInteractionAction,
     ) -> Result<(), String> {
         self.update_state(|latest, _interactions| {
+            self.check_candidate_witness(latest.get(candidate_id))?;
             if !latest.contains_key(candidate_id) {
                 return Err(format!("evidence candidate '{candidate_id}' not found"));
             }
             Ok((
                 (),
-                Some(EvidenceMutation::Interaction(EvidenceInteractionEvent {
-                    schema_version: SCHEMA_VERSION,
-                    record_type: "interaction".to_string(),
-                    event_id: format!("ei_{}", uuid::Uuid::new_v4().simple()),
-                    candidate_id: candidate_id.to_string(),
-                    action,
-                    timestamp: Utc::now(),
-                })),
+                Some(EvidenceMutation::Interaction(
+                    EvidenceInteractionEvent::new(candidate_id, action),
+                )),
             ))
         })
     }
@@ -1612,6 +1777,68 @@ mod tests {
         assert!(
             reopened
                 .record_interaction("absent", EvidenceInteractionAction::Rejected)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_pages_bind_filters_and_only_decode_selected_rows() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let store = test_store(&temp.path().join(".echo"))?;
+        let old = store.upsert(draft("old candidate", "first"))?;
+        let newest = store.upsert(draft("new candidate", "last"))?;
+        let (first, next) = store.review_page(EvidenceReviewFilter::Pending, None, 1)?;
+        assert_eq!(
+            first.first().map(|i| &i.candidate.candidate_id),
+            Some(&newest.candidate_id)
+        );
+        let next = next.ok_or("missing next page")?;
+        assert!(
+            store
+                .review_page(EvidenceReviewFilter::Expired, Some(&next), 1)
+                .is_err()
+        );
+        assert!(
+            store
+                .review_page(EvidenceReviewFilter::Pending, None, 0)
+                .is_err()
+        );
+        let (second, end) = store.review_page(EvidenceReviewFilter::Pending, Some(&next), 1)?;
+        assert_eq!(
+            second.first().map(|i| &i.candidate.candidate_id),
+            Some(&old.candidate_id)
+        );
+        assert!(end.is_none());
+        store.record_interaction(
+            &newest.candidate_id,
+            EvidenceInteractionAction::AcceptFailed(EvidenceInteractionFailureKind::StaleProposal),
+        )?;
+        let (filtered, more) = store.review_page(EvidenceReviewFilter::Pending, None, 1)?;
+        assert!(filtered.is_empty() && more.is_some());
+        assert_eq!(
+            store
+                .review_page(EvidenceReviewFilter::Expired, None, 1)?
+                .0
+                .len(),
+            1
+        );
+        let EvidenceBackend::Sqlite(owner) = &store.backend else {
+            return Err("missing owner".into());
+        };
+        owner.database().transaction_blocking(None,|tx|{
+            tx.execute("UPDATE echo_agent_evidence_candidate SET payload_content_id=(SELECT payload_content_id FROM echo_agent_evidence_candidate WHERE candidate_id=?1) WHERE candidate_id=?2",[&newest.candidate_id,&old.candidate_id]).map_err(|err|echo_agent::error::ReactError::Other(err.to_string()))?;
+            Ok(())
+        }).map_err(|err|err.to_string())?;
+        assert!(
+            store
+                .review_page(EvidenceReviewFilter::Expired, None, 1)
+                .is_ok()
+        );
+        assert!(store.review_item(&old.candidate_id).is_err());
+        assert!(
+            store
+                .review_page(EvidenceReviewFilter::Pending, Some(&next), 1)
                 .is_err()
         );
         Ok(())
@@ -2406,6 +2633,83 @@ mod tests {
             .1;
         assert_eq!(current.content, "approved existing fact");
         assert_eq!(current.meta, meta);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn reviewed_candidate_witness_is_checked_by_each_mutation_owner() -> Result<(), String> {
+        let fixture = atomic_evidence_fixture()?;
+        let first = fixture.store.upsert(draft("reviewed original", "source"))?;
+        let reviewed = fixture.store.with_expected_candidate(
+            &first.candidate_id,
+            first.revision,
+            &first.fingerprint,
+        );
+        let other = fixture.store.upsert(draft("different target", "source"))?;
+        assert!(reviewed.reject(&other.candidate_id).is_err());
+        assert!(
+            reviewed
+                .edit(&other.candidate_id, "wrong mutation")
+                .is_err()
+        );
+        assert_eq!(
+            fixture
+                .store
+                .get(&other.candidate_id)?
+                .ok_or("missing other")?
+                .revision,
+            other.revision
+        );
+        assert!(fixture.store.read_interactions()?.is_empty());
+        let current = fixture.store.with_expected_candidate(
+            &other.candidate_id,
+            other.revision,
+            &other.fingerprint,
+        );
+        current.reject(&other.candidate_id)?;
+        assert!(current.reject(&other.candidate_id).is_err());
+        let events = fixture.store.read_interactions()?;
+        assert!(
+            matches!(events.as_slice(), [event] if event.candidate_id==other.candidate_id && event.action==EvidenceInteractionAction::Rejected)
+        );
+        let changed = fixture
+            .store
+            .edit(&first.candidate_id, "updated after page read")?;
+        assert!(
+            reviewed
+                .edit(&first.candidate_id, "stale edit")
+                .is_err_and(|error| error.contains("candidate changed"))
+        );
+        assert!(
+            reviewed
+                .reject(&first.candidate_id)
+                .is_err_and(|error| error.contains("candidate changed"))
+        );
+        assert!(
+            reviewed
+                .accept(&first.candidate_id, None, &fixture.manager)
+                .await
+                .is_err_and(|error| error.contains("candidate changed"))
+        );
+        assert!(
+            reviewed
+                .undo(&first.candidate_id, &fixture.manager)
+                .await
+                .is_err_and(|error| error.contains("candidate changed"))
+        );
+        let actual = fixture
+            .store
+            .get(&first.candidate_id)?
+            .ok_or("candidate missing")?;
+        assert_eq!(actual.revision, changed.revision);
+        assert_eq!(actual.content, changed.content);
+        assert!(
+            fixture
+                .manager
+                .locate(&candidate_memory_key(&first))
+                .await
+                .map_err(|error| error.to_string())?
+                .is_none()
+        );
         Ok(())
     }
 }

@@ -1540,6 +1540,34 @@ describe('conversation message identity', () => {
     expect(useConversationStore.getState().conversations).toEqual([]);
   });
 
+  it('keeps the failed row and rethrows the native delete error', async () => {
+    selectWorkspaceOne();
+    const failure = new Error('conversation deletion database failed');
+    mocks.deleteConversation.mockRejectedValueOnce(failure);
+    useConversationStore.setState({
+      workspaceId: 'workspace-1',
+      activeId: null,
+      conversations: [
+        {
+          id: 'conversation-1',
+          title: 'First',
+          lastMessage: '',
+          createdAt: 1,
+          updatedAt: 2,
+          workspaceId: 'workspace-1',
+        },
+      ],
+    });
+
+    await expect(useConversationStore.getState().deleteConversation('conversation-1')).rejects.toBe(
+      failure
+    );
+    expect(useConversationStore.getState().conversations).toHaveLength(1);
+    expect(useToastStore.getState().toasts.at(-1)?.message).toContain(
+      'conversation deletion database failed'
+    );
+  });
+
   it.each(['workspace', 'same-id-generation', 'same-view-epoch'] as const)(
     'keeps a new same-ID conversation projection when the original delete returns after %s changes',
     async (transition) => {

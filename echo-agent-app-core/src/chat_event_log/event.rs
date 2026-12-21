@@ -85,6 +85,9 @@ impl ChatEventRetention {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatEventEnvelope {
+    /// 原 SQLite 会话代次。历史导入没有活动代次时保持空值。
+    #[serde(skip)]
+    pub journal_generation: Option<String>,
     pub schema_version: u16,
     pub event_id: String,
     pub content_hash: String,
@@ -101,6 +104,9 @@ pub struct ChatEventEnvelope {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ChatEventReplay {
+    pub stream_id: String,
+    pub journal_generation: Option<String>,
+    pub cursor_reset: bool,
     pub events: Vec<ChatEventEnvelope>,
     pub retained_earliest_cursor: Option<u64>,
     pub returned_earliest_cursor: Option<u64>,

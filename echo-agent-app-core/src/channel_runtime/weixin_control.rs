@@ -332,6 +332,7 @@ impl AppChannelMessageHandler {
             return Ok(());
         };
         let (_publication, original) = self
+            .admission
             .app_state
             .channel_control_for_generation(
                 &receipt.identity.address.workspace_id,
@@ -363,7 +364,7 @@ impl AppChannelMessageHandler {
             .clone()
             .ok_or("original IM service token unavailable")?;
         let control: futures::future::BoxFuture<'_, _> =
-            Box::pin(self.app_state.channel_control_for_generation(
+            Box::pin(self.admission.app_state.channel_control_for_generation(
                 &receipt.identity.address.workspace_id,
                 &binding.workspace_generation,
             ));
@@ -398,6 +399,7 @@ impl AppChannelMessageHandler {
             return Ok(());
         }
         let transport = self
+            .admission
             .weixin_delivery
             .clone()
             .ok_or("original Weixin delivery unavailable")?;
@@ -512,7 +514,7 @@ impl AppChannelMessageHandler {
         let deferred = input_pump::DeferredWeixinReply {
             scope: input_pump::WeixinReplyScope {
                 recovered: true,
-                state: self.app_state.clone(),
+                state: self.admission.app_state.clone(),
                 address: receipt.identity.address.clone(),
                 binding: binding.clone(),
                 service_cancel: cancel,
@@ -551,15 +553,17 @@ impl AppChannelMessageHandler {
                 ChannelExecutionIntent, ChannelInputBinding, FrozenChannelContext,
             };
             let fail = echo_agent::error::ReactError::Other;
-            let (account_id, generation) = self.weixin_identity.as_ref().ok_or_else(|| {
-                fail("original Weixin credential identity unavailable".to_string())
-            })?;
+            let (account_id, generation) =
+                self.admission.weixin_identity.as_ref().ok_or_else(|| {
+                    fail("original Weixin credential identity unavailable".to_string())
+                })?;
             let target = echo_agent::channels::weixin::decode_target(msg.reply_target())?;
             if &target.account_id != account_id || msg.sender_id != msg.chat_id {
                 receipt.publish(ChannelIngressDisposition::TerminalRejected);
                 return Ok(());
             }
             let delivery = self
+                .admission
                 .weixin_delivery
                 .as_ref()
                 .ok_or_else(|| fail("original Weixin delivery owner unavailable".to_string()))?
@@ -581,7 +585,7 @@ impl AppChannelMessageHandler {
             // Provider identity is resolved before any workspace-specific setup.
             // This full original query is not the GUI focus or the stream cache.
             let (saved, inventory_complete) = super::channel_provider_input(
-                &self.app_state,
+                &self.admission.app_state,
                 &self.captured_runtime(),
                 &conv,
                 account_id,
@@ -591,10 +595,13 @@ impl AppChannelMessageHandler {
             )
             .await
             .map_err(fail)?;
-            let (inventory, recovery_complete) =
-                super::channel_input_inventory(&self.app_state, &self.captured_runtime(), true)
-                    .await
-                    .map_err(fail)?;
+            let (inventory, recovery_complete) = super::channel_input_inventory(
+                &self.admission.app_state,
+                &self.captured_runtime(),
+                true,
+            )
+            .await
+            .map_err(fail)?;
             let inventory = inventory
                 .into_iter()
                 .map(|(_, input)| input)
@@ -667,16 +674,23 @@ impl AppChannelMessageHandler {
                 )
             } else {
                 let runtime = self
-                    .bound_control_runtime
+                    .admission
+                    .bound_scope
                     .as_ref()
+                    .map(|scope| &scope.runtime)
                     .ok_or_else(|| fail("default Weixin workspace unavailable".to_string()))?;
                 let control = self
+                    .admission
                     .app_state
                     .workspace_control_for_scope(runtime.execution_scope().workspace_id())
                     .await
                     .map_err(|error| fail(error.to_string()))?;
-                let original_generation =
-                    self.bound_workspace_generation.as_deref().ok_or_else(|| {
+                let original_generation = self
+                    .admission
+                    .bound_scope
+                    .as_ref()
+                    .map(|scope| scope.workspace_generation.as_str())
+                    .ok_or_else(|| {
                         fail("default Weixin workspace generation unavailable".to_string())
                     })?;
                 let mut selected_generation = original_generation.to_string();
@@ -693,7 +707,7 @@ impl AppChannelMessageHandler {
                             runtime,
                         }) => {
                             let (scopes, complete) = super::channel_input_scopes(
-                                &self.app_state,
+                                &self.admission.app_state,
                                 &self.captured_runtime(),
                             )
                             .await
@@ -732,6 +746,7 @@ impl AppChannelMessageHandler {
                     }
                 }
                 let control = self
+                    .admission
                     .app_state
                     .workspace_control_for_scope(&address.workspace_id)
                     .await
@@ -775,6 +790,7 @@ impl AppChannelMessageHandler {
                 (address, input_id, binding, None)
             };
             let (publication, control) = self
+                .admission
                 .app_state
                 .channel_control_for_generation(
                     &address.workspace_id,
@@ -873,7 +889,7 @@ impl AppChannelMessageHandler {
             route.deferred_weixin = Some(input_pump::DeferredWeixinReply {
                 scope: input_pump::WeixinReplyScope {
                     recovered: saved.is_some(),
-                    state: self.app_state.clone(),
+                    state: self.admission.app_state.clone(),
                     address: address.clone(),
                     binding,
                     service_cancel: service_cancel.clone(),
@@ -971,6 +987,7 @@ impl AppChannelMessageHandler {
             || service.is_cancelled()
             || self
                 .admission
+                .admission_gate
                 .as_ref()
                 .is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Acquire))
             || self.initialization_error.is_some()
@@ -1002,12 +1019,12 @@ impl AppChannelMessageHandler {
         if !token.starts_with('/') || token == "/steer" || is_resume_control(&msg.text) {
             return self.admit_weixin_data(msg, service, receipt).await;
         }
-        if let Some((account, generation)) = self.weixin_identity.as_ref() {
+        if let Some((account, generation)) = self.admission.weixin_identity.as_ref() {
             let target = echo_agent::channels::weixin::decode_target(msg.reply_target())?;
             let conversation =
                 Self::conversation_id("weixin", msg.conversation_id(), &msg.sender_id);
             let (saved, complete) = super::channel_provider_input(
-                &self.app_state,
+                &self.admission.app_state,
                 &self.captured_runtime(),
                 &conversation,
                 account,
@@ -1027,6 +1044,7 @@ impl AppChannelMessageHandler {
             }
         }
         let generation = self
+            .admission
             .weixin_identity
             .as_ref()
             .map(|(_, generation)| generation.as_str())
@@ -1043,8 +1061,9 @@ impl AppChannelMessageHandler {
             .control_runtime()
             .await
             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
-        let reply = if let Some(delivery) = self.weixin_delivery.as_ref() {
+        let reply = if let Some(delivery) = self.admission.weixin_delivery.as_ref() {
             let workspace = self
+                .admission
                 .app_state
                 .workspace_control_for_scope(runtime.execution_scope().workspace_id())
                 .await
@@ -1065,7 +1084,7 @@ impl AppChannelMessageHandler {
                 .with_reply_to(msg.message_id.clone()),
             );
             Some(WeixinControlReply {
-                state: self.app_state.clone(),
+                state: self.admission.app_state.clone(),
                 workspace_id: workspace.workspace_id().to_string(),
                 workspace_generation: workspace.generation(),
                 delivery: delivery.clone(),

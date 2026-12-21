@@ -605,9 +605,15 @@ impl ExtensionControlService {
                 let _mutation = service.mutation.lock().await;
                 let _control = control;
                 let artifact_name = name.clone();
-                let artifact = flow
+                let crate::evolution::skill_lifecycle::SkillActivationArtifact {
+                    active_path,
+                    load_root,
+                    idempotent,
+                    mutation_state,
+                    receipt: mutation_receipt,
+                } = flow
                     .run_async("promote curated skill artifact", async move {
-                        promote_curated_skill_artifact_with_authority(
+                        crate::evolution::skill_lifecycle::activate_curated_skill_artifact(
                             echo_agent_dir,
                             &artifact_name,
                             mutation_authority,
@@ -620,7 +626,7 @@ impl ExtensionControlService {
                 let runtime_publication = authority
                     .enable_application_skill(
                         name.clone(),
-                        artifact.load_root,
+                        load_root,
                         format!("eko:curated-skill:{name}"),
                     )
                     .await;
@@ -636,20 +642,144 @@ impl ExtensionControlService {
                         .await;
                         CuratedSkillPublicationReceipt {
                             name,
-                            active_path: artifact.active_path,
+                            active_path,
                             durable_committed: true,
-                            idempotent: artifact.idempotent,
+                            idempotent,
                             status: SkillSettlementStatus::Settled,
+                            projection_state: SkillSettlementStatus::Settled,
+                            mutation_state,
+                            receipt: mutation_receipt,
                             loaded_entries,
                             runtime_error: None,
                         }
                     }
                     Err(error) => CuratedSkillPublicationReceipt {
                         name,
-                        active_path: artifact.active_path,
+                        active_path,
                         durable_committed: true,
-                        idempotent: artifact.idempotent,
+                        idempotent,
                         status: SkillSettlementStatus::Degraded,
+                        projection_state: SkillSettlementStatus::Degraded,
+                        mutation_state,
+                        receipt: mutation_receipt,
+                        loaded_entries: Vec::new(),
+                        runtime_error: Some(error.to_string()),
+                    },
+                };
+                let _generation = generation;
+                Ok(receipt)
+            }
+            .await;
+            let failure = match &outcome {
+                Ok(receipt) if receipt.status == SkillSettlementStatus::Degraded => receipt
+                    .runtime_error
+                    .clone()
+                    .or_else(|| Some("curated Skill runtime publication degraded".to_string())),
+                Ok(_) => None,
+                Err(error) => Some(error.to_string()),
+            };
+            flow.settle(failure);
+            outcome
+        })
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("Curated skill publication settlement task failed: {error}")
+        })?
+    }
+
+    /// Activate one reviewed Skill draft and publish it to the runtime.
+    ///
+    /// New API for 07d: `ReviewedSkillDraft` is the page witness returned by
+    /// `ReviewGenerationLease::list_skill_drafts`. The durable activation
+    /// re-checks the pinned review scope, candidate digest, draft digest and
+    /// active artifact digest before any write. A conflict (stale page,
+    /// candidate/draft regeneration, hand-edited active file) never loads the
+    /// Skill. `mutation_state` separates a fresh apply from an idempotent
+    /// retry; `projection_state`/`status` report whether the runtime load
+    /// settled and `receipt` carries the framework approval/batch identity.
+    pub async fn publish_reviewed_curated_skill(
+        self: &Arc<Self>,
+        state: &Arc<AppState>,
+        runtime: Option<&ScopedChatRuntime>,
+        generation: crate::evolution::ReviewGenerationLease,
+        reviewed: crate::evolution::skill_lifecycle::ReviewedSkillDraft,
+    ) -> anyhow::Result<CuratedSkillPublicationReceipt> {
+        let control = self.scoped_context(state, runtime).await?;
+        let authority = control.plugin_runtime();
+        let agent = control.runtime().primary_agent();
+        let echo_agent_dir = generation.echo_agent_dir().to_path_buf();
+        let name = reviewed.name.clone();
+        let flow = state
+            .session
+            .product_data_io
+            .begin_owned_flow("promote and publish curated skill")
+            .map_err(anyhow::Error::new)?;
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let outcome: anyhow::Result<CuratedSkillPublicationReceipt> = async {
+                let _mutation = service.mutation.lock().await;
+                let _control = control;
+                let lifecycle = generation
+                    .activate_reviewed_skill(&reviewed, "eko:user-publish-curated-skill")
+                    .await;
+                if !matches!(
+                    lifecycle.mutation_state,
+                    crate::evolution::skill_lifecycle::SkillMutationState::Applied
+                        | crate::evolution::skill_lifecycle::SkillMutationState::Unchanged
+                ) {
+                    let code = lifecycle
+                        .conflict
+                        .as_ref()
+                        .map(|conflict| conflict.code.clone())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let reason = lifecycle
+                        .conflict
+                        .as_ref()
+                        .map(|conflict| conflict.reason.clone())
+                        .unwrap_or_else(|| "Skill activation is uncertain".to_string());
+                    anyhow::bail!("{code}: {reason}");
+                }
+                let load_root = echo_agent_dir.join("skills");
+                let active_path = echo_agent_dir.join("skills").join(&name).join("SKILL.md");
+                let runtime_publication = authority
+                    .enable_application_skill(
+                        name.clone(),
+                        load_root,
+                        format!("eko:curated-skill:{name}"),
+                    )
+                    .await;
+                let receipt = match runtime_publication {
+                    Ok(mut loaded_entries) => {
+                        loaded_entries.sort();
+                        loaded_entries.dedup();
+                        crate::evolution::fire_evolution_hook(
+                            &agent,
+                            echo_agent::hooks::HookEvent::SkillLifecycleTransition,
+                            &name,
+                        )
+                        .await;
+                        CuratedSkillPublicationReceipt {
+                            name,
+                            active_path,
+                            durable_committed: true,
+                            idempotent: lifecycle.idempotent,
+                            status: SkillSettlementStatus::Settled,
+                            projection_state: SkillSettlementStatus::Settled,
+                            mutation_state: lifecycle.mutation_state,
+                            receipt: lifecycle.receipt,
+                            loaded_entries,
+                            runtime_error: None,
+                        }
+                    }
+                    Err(error) => CuratedSkillPublicationReceipt {
+                        name,
+                        active_path,
+                        durable_committed: true,
+                        idempotent: lifecycle.idempotent,
+                        status: SkillSettlementStatus::Degraded,
+                        projection_state: SkillSettlementStatus::Degraded,
+                        mutation_state: lifecycle.mutation_state,
+                        receipt: lifecycle.receipt,
                         loaded_entries: Vec::new(),
                         runtime_error: Some(error.to_string()),
                     },

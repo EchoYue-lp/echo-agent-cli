@@ -868,6 +868,19 @@ async fn drive_background_run(
             return Err(error.into());
         }
         let message = error.to_string();
+        let status_run_id = run_id.clone();
+        let status = blocking
+            .run_store("read background run after turn settlement", move |store| {
+                Ok(store.get_run(&status_run_id)?.map(|run| run.status))
+            })
+            .await
+            .map_err(|settlement| settlement.to_string())?;
+        // A claimed turn has already gone through turn_lifecycle before this
+        // error returns; never overwrite a recorded pause/terminal with a
+        // second Failed write. Only pre-turn admission failures remain Running.
+        if status != Some(TaskRunStatus::Running) {
+            return Err(message.into());
+        }
         let failure_run_id = run_id.clone();
         let failure_store = store;
         let failure = message.clone();

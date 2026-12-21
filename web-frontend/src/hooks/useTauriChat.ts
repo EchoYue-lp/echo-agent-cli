@@ -172,7 +172,7 @@ export function useTauriChat() {
   const previousNewConversationEpochRef = useRef(newConversationEpoch);
   const thinkingIdRef = useRef<string | null>(null);
   const eventSequencerRef = useRef(new ChatEventSequencer());
-  const replayingGapStreamsRef = useRef(new Set<string>());
+  const replayingGapStreamsRef = useRef(new Map<string, ChatEventEnvelope>());
   const frontierRef = useRef<ConversationInputFrontier>(EMPTY_FRONTIER);
   const frontierRequestOrdinalRef = useRef(0);
   const frontierAppliedOrdinalRef = useRef(0);
@@ -665,24 +665,41 @@ export function useTauriChat() {
         if (envelope.sequence <= cursor && released && envelope.conversation_id)
           refreshCurrentGuiHitl(envelope.workspace_id, envelope.conversation_id);
         sequencer.ingest(envelope, handleEvent);
-        if (
-          envelope.sequence > cursor + 1 &&
-          !replayingGapStreamsRef.current.has(envelope.stream_id)
-        ) {
-          replayingGapStreamsRef.current.add(envelope.stream_id);
-          void apiInvoke<ChatEventReplay>('replay_chat_events', {
-            workspaceId: envelope.workspace_id,
-            conversationId: envelope.conversation_id ?? undefined,
-            messageKey: envelope.root_turn_id,
-            afterCursor: cursor,
-          })
-            .then((replay) => {
-              if (!aborted) sequencer.ingestReplay(replay, handleEvent);
-            })
+        if (envelope.sequence > cursor + 1 || sequencer.needsGenerationReplay(envelope)) {
+          const streamId = envelope.stream_id;
+          const waiting = replayingGapStreamsRef.current;
+          const busy = waiting.has(streamId);
+          waiting.set(streamId, envelope);
+          if (busy) return;
+          const recover = async () => {
+            while (!aborted) {
+              const trigger = waiting.get(streamId);
+              if (!trigger || !isCurrentStreamEvent(trigger)) break;
+              const request = sequencer.beginReplay(streamId);
+              const replay = await apiInvoke<ChatEventReplay>('replay_chat_events', {
+                workspaceId: trigger.workspace_id,
+                conversationId: trigger.conversation_id ?? undefined,
+                messageKey: trigger.root_turn_id,
+                afterCursor: sequencer.cursor(streamId),
+                journalGeneration: request.journalGeneration,
+              });
+              if (aborted) return;
+              sequencer.ingestReplay(replay, handleEvent, request);
+              const next = waiting.get(streamId);
+              if (
+                !next ||
+                next === trigger ||
+                (!sequencer.needsGenerationReplay(next) &&
+                  next.sequence <= sequencer.cursor(streamId))
+              )
+                break;
+            }
+          };
+          void recover()
             .catch((error) => {
               if (!aborted) console.warn('[TauriChat] Failed to recover live event gap:', error);
             })
-            .finally(() => replayingGapStreamsRef.current.delete(envelope.stream_id));
+            .finally(() => waiting.delete(streamId));
         }
       });
       // 卸载发生在两个 listen 之间: 立即注销刚注册的第一个, 不再注册第二个。
@@ -880,22 +897,30 @@ export function useTauriChat() {
           if ((conversationId || messageKey) && (!dialogueHistory || snapshot)) {
             const streamId = chatStreamId(currentWorkspaceId, conversationId, messageKey);
             const cursor = eventSequencerRef.current.cursor(streamId);
+            const request = eventSequencerRef.current.beginReplay(streamId);
             const replay = await apiInvoke<ChatEventReplay>('replay_chat_events', {
               workspaceId: currentWorkspaceId,
               conversationId,
               messageKey,
               afterCursor: cursor,
+              journalGeneration: request.journalGeneration,
             });
             if (!aborted && setupIdentityGeneration === identityGenerationRef.current) {
-              eventSequencerRef.current.ingestReplay(replay, handleEvent);
-              if (cursor > 0 && !dialogueHistory) {
+              const accepted = eventSequencerRef.current.ingestReplay(replay, handleEvent, request);
+              if (accepted && cursor > 0 && !dialogueHistory) {
+                const projectionRequest = eventSequencerRef.current.beginReplay(streamId);
                 const projectionReplay = await apiInvoke<ChatEventReplay>('replay_chat_events', {
                   workspaceId: currentWorkspaceId,
                   conversationId,
                   messageKey,
                   afterCursor: 0,
+                  journalGeneration: projectionRequest.journalGeneration,
                 });
-                if (!aborted && setupIdentityGeneration === identityGenerationRef.current) {
+                if (
+                  !aborted &&
+                  setupIdentityGeneration === identityGenerationRef.current &&
+                  eventSequencerRef.current.acceptsReplay(projectionReplay, projectionRequest, true)
+                ) {
                   for (const event of projectionReplay.events) {
                     if (
                       event.payload.source === 'execution' ||
@@ -1773,12 +1798,14 @@ export function useTauriChat() {
         if (activeConversation) {
           const workspaceId = currentWorkspaceIdRef.current;
           const streamId = chatStreamId(workspaceId, activeConversation);
+          const request = eventSequencerRef.current.beginReplay(streamId);
           const replay = await apiInvoke<ChatEventReplay>('replay_chat_events', {
             workspaceId,
             conversationId: activeConversation,
             afterCursor: eventSequencerRef.current.cursor(streamId),
+            journalGeneration: request.journalGeneration,
           });
-          if (replay?.events) eventSequencerRef.current.ingestReplay(replay, handleEvent);
+          if (replay?.events) eventSequencerRef.current.ingestReplay(replay, handleEvent, request);
         }
         if (useChatStore.getState().isStreaming) {
           useChatStore.getState().clearInactiveTurnProjection();
@@ -1801,13 +1828,15 @@ export function useTauriChat() {
         const workspaceId = currentWorkspaceIdRef.current;
         const streamId = chatStreamId(workspaceId, conversationId);
         try {
+          const request = eventSequencerRef.current.beginReplay(streamId);
           const replay = await apiInvoke<ChatEventReplay>('replay_chat_events', {
             workspaceId,
             conversationId,
             messageKey: rootTurnId,
             afterCursor: eventSequencerRef.current.cursor(streamId),
+            journalGeneration: request.journalGeneration,
           });
-          if (replay?.events) eventSequencerRef.current.ingestReplay(replay, handleEvent);
+          if (replay?.events) eventSequencerRef.current.ingestReplay(replay, handleEvent, request);
         } catch (error) {
           console.warn('[TauriChat] Failed to reconcile an already-settled turn:', error);
         }

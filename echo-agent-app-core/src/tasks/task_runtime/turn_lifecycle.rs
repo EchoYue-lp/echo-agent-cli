@@ -9,7 +9,9 @@ use std::sync::Arc;
 use echo_agent::runtime::{TurnOutcome, TurnReceipt};
 
 use super::executor::{ExecEvent, ExecSink, TaskRuntimeOperation};
-use super::store::{ProviderRetryDisposition, RunTurnCompletion, TaskRuntimeStore};
+use super::store::{
+    ProviderRetryDisposition, RunDriverFailure, RunTurnCompletion, TaskRuntimeStore,
+};
 use super::types::{RunPauseReason, RunTurnStatus, RuntimeEventKind, TaskRunStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,6 +321,51 @@ pub(crate) async fn finalize_run_turn(
 ) -> Result<RunTurnDecision, String> {
     let persisted = persist_run_turn_terminal(blocking, run_id, terminal).await?;
     decide_after_persisted_run_turn(blocking, store, run_id, terminal, persisted, trace_sink).await
+}
+
+/// 三条已主张 Turn 的入口共用的结算结果。`Observation` 不写任何持久事实，
+/// 调用方必须原样返回 observation；`Settled` 表示 terminal 已写且 decision 已算。
+#[derive(Debug)]
+pub(crate) enum TurnSettlementOutcome {
+    Settled {
+        receipt: Box<TurnReceipt>,
+        decision: RunTurnDecision,
+    },
+    Observation(RunDriverFailure),
+}
+
+/// `AgentTurnDriver` 返回值到唯一 `turn_lifecycle` 写入口的适配。
+///
+/// - `Ok(receipt)`：保留 typed `Completed/Cancelled/Failed`；
+/// - `Err(observation)`：`ExecutionNotSettled` 等未知尾流不落 terminal；
+/// - non-observation `Err`：只在已主张 RunTurn 上归一为一次 `Failed` receipt，
+///   不按取消 token 猜 `Cancelled`（取消请求不是取消终态）。
+///
+/// 内部只调用既有 `finalize_run_turn`，不复制 pause/retry/continuation 判定。
+pub(crate) async fn settle_driver_result(
+    blocking: &TaskRuntimeOperation,
+    store: &Arc<TaskRuntimeStore>,
+    run_id: &str,
+    turn_id: &str,
+    result: Result<TurnReceipt, RunDriverFailure>,
+    trace_sink: Option<&ExecSink>,
+) -> Result<TurnSettlementOutcome, String> {
+    let receipt = match result {
+        Ok(receipt) => receipt,
+        Err(error) if error.is_observation() => {
+            return Ok(TurnSettlementOutcome::Observation(error));
+        }
+        Err(error) => TurnReceipt::failed(
+            turn_id,
+            echo_agent::error::AgentFailure::message("turn_driver", error.to_string()),
+        )
+        .map_err(|failure| failure.to_string())?,
+    };
+    let decision = finalize_run_turn(blocking, store, run_id, &receipt, trace_sink).await?;
+    Ok(TurnSettlementOutcome::Settled {
+        receipt: Box::new(receipt),
+        decision,
+    })
 }
 
 pub(crate) async fn reject_before_driver_start(

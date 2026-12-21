@@ -306,3 +306,82 @@ it('企微会话口令只提交本机挑战和范围，不接收机器人密钥'
     ])
   );
 });
+
+it('更换接收人需要暂停时原样提示，不自动暂停或重发', async () => {
+  const { weixinNotificationApi } = await import('./endpoints');
+  native.invoke.mockRejectedValueOnce({ message: 'pause_required: 请先明确暂停任务' });
+  const choice = { channel: 'weixin', revision: 'v7' } as const;
+  await expect(weixinNotificationApi.select('task', 'original', choice)).rejects.toThrow(
+    'pause_required'
+  );
+  expect(native.invoke).toHaveBeenCalledExactlyOnceWith('configure_task_notification', {
+    task_id: 'task',
+    definition_id: 'original',
+    choice,
+  });
+});
+
+it('passes the exact task version to notification binds and omits it for legacy callers', async () => {
+  const { weixinNotificationApi, wecomNotificationApi } = await import('./endpoints');
+  const version = {
+    task_id: 'task-original',
+    definition_id: 'definition-original',
+    control_revision: '9007199254740993',
+  };
+  const choice = { channel: 'dingtalk', revision: 'v1', contact: 'key' } as const;
+  await weixinNotificationApi.select('task-original', 'definition-original', choice, version);
+  await weixinNotificationApi.configure(
+    'task-original',
+    'definition-original',
+    'revision-2',
+    true,
+    version
+  );
+  await wecomNotificationApi.configure(
+    'revision-2',
+    { id: 'task-original', definition_id: 'definition-original' },
+    'g',
+    true,
+    version
+  );
+  expect(native.invoke.mock.calls).toEqual([
+    [
+      'configure_task_notification',
+      {
+        task_id: 'task-original',
+        definition_id: 'definition-original',
+        choice,
+        expected_version: version,
+      },
+    ],
+    [
+      'configure_weixin_notification',
+      {
+        task_id: 'task-original',
+        definition_id: 'definition-original',
+        expected_revision: 'revision-2',
+        enabled: true,
+        expected_version: version,
+      },
+    ],
+    [
+      'configure_wecom_notification',
+      {
+        expected_revision: 'revision-2',
+        task_id: 'task-original',
+        definition_id: 'definition-original',
+        background: false,
+        peer: 'g',
+        group: true,
+        expected_version: version,
+      },
+    ],
+  ]);
+  native.invoke.mockClear();
+  await weixinNotificationApi.select('task-original', 'definition-original', choice);
+  expect(native.invoke).toHaveBeenCalledExactlyOnceWith('configure_task_notification', {
+    task_id: 'task-original',
+    definition_id: 'definition-original',
+    choice,
+  });
+});

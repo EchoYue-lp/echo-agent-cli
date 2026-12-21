@@ -1,5 +1,6 @@
 pub(crate) mod business_authority;
 pub(crate) mod business_schema;
+pub(crate) mod content_inventory;
 mod runtime;
 pub(crate) mod transcript;
 pub use business_schema::{
@@ -7,7 +8,11 @@ pub use business_schema::{
 };
 pub use runtime::{Checkpoint, CheckpointOutcome, CheckpointWrite, RuntimeStore};
 pub use transcript::{HistoryPage, HistoryRow, TextChunk, TranscriptStore};
+pub(crate) mod agent_control;
+pub(crate) mod composition;
+pub(crate) mod shutdown;
 pub(crate) mod sqlite;
+pub(crate) mod workspace_service;
 
 include!("config.rs");
 include!("workspace.rs");

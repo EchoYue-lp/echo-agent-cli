@@ -277,6 +277,10 @@ fn prepare_history(
             let (_,bytes) = echo_agent::sqlite::get_content(connection,&payload_id)?.ok_or_else(||error("template TaskRun record missing"))?;
             decoded_records.push((kind,id,status,position,serde_json::from_slice::<Value>(&bytes).map_err(error)?));
         }
+        // 同一事务内模板不变。复制前读取一次，避免按 scope 反复扫描已生成的历史。
+        // The occurrence is a valid definition snapshot from the same
+        // production constructor; it is not a made-up JSON payload.
+        let occurrence_payload: String = connection.query_row("SELECT payload_content_id FROM echo_agent_schedule_occurrence WHERE scope_id=?1 AND delivery_id=?2",echo_agent::sqlite::rusqlite::params![scope,delivery_id],|row|row.get(0)).map_err(error)?;
         for i in 0..count {
             let id = format!("historical-{i:08}");
             let mut run = template.clone();
@@ -305,9 +309,6 @@ fn prepare_history(
                     echo_agent::sqlite::rusqlite::params![scope,id,attempt_id,attempt,status,payload_id]).map_err(error)?;
             }
             let timestamp = scheduled_at.checked_sub_signed(chrono::Duration::seconds(i64::try_from(i).map_err(error)?.saturating_add(1))).ok_or_else(||error("timestamp overflow"))?;
-            // The occurrence is a valid definition snapshot from the same
-            // production constructor; it is not a made-up JSON payload.
-            let occurrence_payload: String = connection.query_row("SELECT payload_content_id FROM echo_agent_schedule_occurrence WHERE scope_id=?1 AND delivery_id=?2",echo_agent::sqlite::rusqlite::params![scope,delivery_id],|row|row.get(0)).map_err(error)?;
             connection.execute("INSERT INTO echo_agent_schedule_occurrence(scope_id,occurrence_id,schedule_id,schedule_generation,scheduled_at,status,delivery_id,payload_content_id) VALUES(?1,?2,?3,?4,?5,'settled',?2,?6)",
                 echo_agent::sqlite::rusqlite::params![scope,id,schedule_id,generation,timestamp.to_rfc3339(),occurrence_payload]).map_err(error)?;
         }

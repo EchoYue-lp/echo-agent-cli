@@ -733,6 +733,12 @@
       "kind": "adr",
       "sourceLanguage": "zh",
       "translationStatus": "not_required"
+    },
+    {
+      "targetPath": "adr/0082-architecture-boundaries.md",
+      "kind": "adr",
+      "sourceLanguage": "zh",
+      "translationStatus": "not_required"
     }
   ],
   "engineeringEntries": [

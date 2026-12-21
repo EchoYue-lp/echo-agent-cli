@@ -44,6 +44,9 @@ pub(crate) enum TaskRecordKind {
     DirectBody,
     /// Original primary-turn terminal/result, retaining its terminal blob.
     DirectResult,
+    /// 05e: 终态结算同事务写下的显式通知义务资格。只表示「待登记义务」；
+    /// 发送阶段与回执仍唯一归 `echo_agent_delivery*` / DeliveryStore。
+    ResultNotice,
     /// Run deletion tombstone: the rows stay, every later write fails.
     Deletion,
 }
@@ -62,6 +65,7 @@ impl TaskRecordKind {
             Self::NativeBody => "native_body",
             Self::DirectBody => "direct_body",
             Self::DirectResult => "direct_result",
+            Self::ResultNotice => "result_notice_v1",
             Self::Deletion => "deletion",
         }
     }

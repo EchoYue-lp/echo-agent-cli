@@ -43,6 +43,19 @@ use tauri::Emitter;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+fn canonical_chat_wire(envelope: &ChatEventEnvelope) -> serde_json::Result<serde_json::Value> {
+    let mut wire = serde_json::to_value(envelope)?;
+    if let Some(generation) = &envelope.journal_generation
+        && let Some(object) = wire.as_object_mut()
+    {
+        object.insert(
+            "journal_generation".into(),
+            serde_json::Value::String(generation.clone()),
+        );
+    }
+    Ok(wire)
+}
+
 pub(crate) fn emit_chat_envelope(app: &tauri::AppHandle, envelope: &ChatEventEnvelope) -> bool {
     // This is a backend durability fact, not a user conversation event.
     if matches!(
@@ -51,7 +64,14 @@ pub(crate) fn emit_chat_envelope(app: &tauri::AppHandle, envelope: &ChatEventEnv
     ) {
         return true;
     }
-    if let Err(error) = app.emit("chat://event", envelope) {
+    let wire = match canonical_chat_wire(envelope) {
+        Ok(wire) => wire,
+        Err(error) => {
+            tracing::warn!(%error, "failed to encode canonical chat event");
+            return false;
+        }
+    };
+    if let Err(error) = app.emit("chat://event", &wire) {
         tracing::warn!(%error, "failed to emit canonical chat journal event");
         return false;
     }
@@ -1963,6 +1983,7 @@ pub async fn replay_chat_events(
     conversation_id: Option<String>,
     message_key: Option<String>,
     after_cursor: Option<u64>,
+    journal_generation: Option<String>,
 ) -> Result<echo_agent_app_core::api::chat_event_log::ChatEventReplay, IpcError> {
     let turn_id = message_key
         .or_else(|| conversation_id.clone())
@@ -1981,11 +2002,12 @@ pub async fn replay_chat_events(
     // history query and must never rebuild or overwrite them from old events.
     runtime
         .chat_events()
-        .replay(
+        .replay_for_generation(
             &workspace_id,
             conversation_id.as_deref(),
             &turn_id,
             after_cursor.unwrap_or(0),
+            journal_generation.as_deref(),
         )
         .map_err(|error| IpcError::Internal(error.to_string()))
 }

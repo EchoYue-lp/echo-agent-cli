@@ -436,6 +436,36 @@ impl std::fmt::Debug for ChatEventStore {
     }
 }
 
+/// One read snapshot of the chat-change boundary of one conversation.
+///
+/// `head` and `retained_floor` come from the same SQLite read snapshot as the
+/// scope generation, so a caller never pairs a head from before a prune with a
+/// floor from after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChatChangeSnapshot {
+    /// Current scope generation (`None` before the first write / after removal).
+    pub identity: Option<JournalIdentity>,
+    /// Authoritative head from the coverage publication (same source as append).
+    pub head: u64,
+    /// Lowest retained change position (`None` when no change row remains).
+    pub retained_floor: Option<u64>,
+}
+
+/// Result of one bounded replay read taken from a single frozen snapshot.
+#[derive(Debug)]
+pub(crate) struct ChatReplayWindow {
+    /// Present so callers/tests can compare the scope generation of the
+    /// snapshot. The public `ChatEventReplay` JSON stays unchanged.
+    #[allow(dead_code)]
+    pub journal_identity: Option<JournalIdentity>,
+    /// The frozen head used as the upper bound of `events`.
+    pub latest_cursor: u64,
+    pub retained_earliest_cursor: Option<u64>,
+    pub returned_earliest_cursor: Option<u64>,
+    pub truncated: bool,
+    pub events: Vec<ChatEventEnvelope>,
+}
+
 impl ChatEventStore {
     pub(crate) fn new(database: echo_agent::sqlite::SqliteDatabase) -> Self {
         let signal = shared_chat_change_signal(database.database_id());
@@ -606,13 +636,145 @@ impl ChatEventStore {
         limit: usize,
     ) -> Result<Vec<ChatEventEnvelope>, ChatEventLogError> {
         read_business(&self.database, |connection| {
-            read_changes_in_connection(
+            read_changes_in_range(
                 connection,
                 workspace_id,
                 conversation_id,
                 after_position,
+                None,
                 limit,
             )
+        })
+    }
+
+    /// One read snapshot of the conversation's current change boundary.
+    pub(crate) fn change_snapshot(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+    ) -> Result<ChatChangeSnapshot, ChatEventLogError> {
+        read_business(&self.database, |connection| {
+            let snapshot = connection
+                .unchecked_transaction()
+                .map_err(|error| storage_error("start chat change snapshot", error))?;
+            read_change_snapshot_in(&snapshot, workspace_id, conversation_id)
+        })
+    }
+
+    /// Bounded replay read from one snapshot with a frozen upper bound.
+    ///
+    /// The returned `latest_cursor` is the `head` used to bound `events`
+    /// (`position <= head`); the retained floor and `truncated` flag come from
+    /// the same snapshot. A concurrent append can only change a later read; it
+    /// can never leak an event past the cursor reported here.
+    #[cfg(test)]
+    pub(crate) fn replay_window(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+        after_cursor: u64,
+        max_replay_events: usize,
+    ) -> Result<ChatReplayWindow, ChatEventLogError> {
+        self.replay_window_bound(
+            workspace_id,
+            conversation_id,
+            after_cursor,
+            max_replay_events,
+            None,
+            false,
+        )
+    }
+
+    fn replay_window_bound(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+        after_cursor: u64,
+        max_replay_events: usize,
+        expected_generation: Option<&str>,
+        require_generation: bool,
+    ) -> Result<ChatReplayWindow, ChatEventLogError> {
+        if max_replay_events == 0 {
+            return Err(ChatEventLogError::InvalidIdentity(
+                "chat replay requires a positive event limit".to_string(),
+            ));
+        }
+        read_business(&self.database, |connection| {
+            let snapshot = connection
+                .unchecked_transaction()
+                .map_err(|error| storage_error("start chat replay snapshot", error))?;
+            let boundary = read_change_snapshot_in(&snapshot, workspace_id, conversation_id)?;
+            let latest_cursor = boundary.head;
+            let generation_matches =
+                boundary.identity.as_ref().map(|identity| identity.as_str()) == expected_generation;
+            let after_cursor = if require_generation && !generation_matches {
+                0
+            } else {
+                after_cursor
+            };
+            if latest_cursor == 0 {
+                return Ok(ChatReplayWindow {
+                    journal_identity: boundary.identity,
+                    latest_cursor: 0,
+                    retained_earliest_cursor: None,
+                    returned_earliest_cursor: None,
+                    truncated: false,
+                    events: Vec::new(),
+                });
+            }
+            // The coverage publication is the authoritative head. A change row
+            // after it cannot belong to the frozen window; the old unbounded
+            // replay decoded such rows and rejected a selected-address identity
+            // mismatch. Refuse the inconsistent snapshot instead of silently
+            // skipping the tail, so both the frozen head and the selected
+            // stream/address validation stay enforced.
+            let tail = read_position(
+                &snapshot,
+                "SELECT position FROM echo_agent_chat_change
+                 WHERE workspace_id = ?1 AND conversation_id = ?2
+                 ORDER BY position DESC LIMIT 1",
+                workspace_id,
+                conversation_id,
+            )?;
+            if let Some(tail) = tail
+                && tail > latest_cursor
+            {
+                return Err(ChatEventLogError::Storage(format!(
+                    "chat change position {tail} lies beyond authoritative head {latest_cursor}; selected-address identity cannot be validated"
+                )));
+            }
+            let retained_earliest_cursor = boundary
+                .retained_floor
+                .unwrap_or_else(|| latest_cursor.saturating_add(1));
+            let floor_cursor = retained_earliest_cursor.saturating_sub(1);
+            let requested_after = after_cursor.max(floor_cursor);
+            let replay_limit = u64::try_from(max_replay_events).unwrap_or(u64::MAX);
+            let cap_after = latest_cursor.saturating_sub(replay_limit);
+            let effective_after = requested_after.max(cap_after);
+            let mut events = read_changes_in_range(
+                &snapshot,
+                workspace_id,
+                conversation_id,
+                effective_after,
+                Some(latest_cursor),
+                max_replay_events,
+            )?;
+            for event in &mut events {
+                event.journal_generation = boundary
+                    .identity
+                    .as_ref()
+                    .map(|identity| identity.as_str().to_owned());
+            }
+            let returned_earliest_cursor = events.first().map(|event| event.sequence);
+            let truncated = after_cursor < floor_cursor || requested_after < cap_after;
+            Ok(ChatReplayWindow {
+                journal_identity: boundary.identity,
+                latest_cursor,
+                retained_earliest_cursor: Some(retained_earliest_cursor),
+                returned_earliest_cursor,
+                truncated,
+                events,
+            })
         })
     }
 
@@ -749,6 +911,7 @@ impl ChatEventStore {
         let content_hash = change_content_hash(position, &persisted)?;
         let change_id = stable_event_id(&stream, position, &content_hash);
         let envelope = ChatEventEnvelope {
+            journal_generation: Some(generation.as_str().to_owned()),
             schema_version: CHAT_EVENT_SCHEMA_VERSION,
             event_id: change_id.clone(),
             content_hash: content_hash.clone(),
@@ -1379,252 +1542,6 @@ impl ChatEventStore {
         })
     }
 
-    /// Bound the retained change log of one conversation to its newest rows.
-    ///
-    /// This replaces the segment/byte retention of the file journal: the old
-    /// policy kept `max_segments` segments of `segment_rollover_bytes`; the table
-    /// policy keeps the newest `max_rows` changes (see
-    /// [`ChatEventRetention::retained_change_rows`]). Pruning is a bounded
-    /// deletion by position, never a whole-table rewrite.
-    pub(crate) fn retain_recent_changes(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-        max_rows: usize,
-    ) -> Result<usize, ChatEventLogError> {
-        if max_rows == 0 {
-            return Err(ChatEventLogError::InvalidIdentity(
-                "chat change retention must keep at least one row".to_string(),
-            ));
-        }
-        let keep_from = read_business(&self.database, |connection| {
-            let total: i64 = connection
-                .query_row(
-                    "SELECT COUNT(*) FROM echo_agent_chat_change
-                     WHERE workspace_id = ?1 AND conversation_id = ?2",
-                    echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
-                    |row| row.get(0),
-                )
-                .map_err(|error| storage_error("count chat changes", error))?;
-            let max_rows = i64::try_from(max_rows).unwrap_or(i64::MAX);
-            if total <= max_rows {
-                return Ok(None);
-            }
-            let offset = total - max_rows;
-            let mut statement = connection
-                .prepare(
-                    "SELECT position FROM echo_agent_chat_change
-                     WHERE workspace_id = ?1 AND conversation_id = ?2
-                     ORDER BY position ASC LIMIT 1 OFFSET ?3",
-                )
-                .map_err(|error| storage_error("prepare change floor read", error))?;
-            let mut rows = statement
-                .query(echo_agent::sqlite::rusqlite::params![
-                    workspace_id,
-                    conversation_id,
-                    offset
-                ])
-                .map_err(|error| storage_error("query change floor", error))?;
-            match rows
-                .next()
-                .map_err(|error| storage_error("read change floor row", error))?
-            {
-                Some(row) => {
-                    let bytes: Vec<u8> = row
-                        .get(0)
-                        .map_err(|error| storage_error("read change floor", error))?;
-                    Ok(Some(decode_sequence_bytes(&bytes)?))
-                }
-                None => Ok(None),
-            }
-        })?;
-        let Some(keep_from) = keep_from else {
-            return Ok(0);
-        };
-        write_business(&self.database, |transaction| {
-            let deleted = transaction
-                .execute(
-                    "DELETE FROM echo_agent_chat_change
-                     WHERE workspace_id = ?1 AND conversation_id = ?2 AND position < ?3",
-                    echo_agent::sqlite::rusqlite::params![
-                        workspace_id,
-                        conversation_id,
-                        echo_agent::sqlite::encode_sequence(keep_from).to_vec(),
-                    ],
-                )
-                .map_err(|error| storage_error("prune chat changes", error))?;
-            Ok(deleted)
-        })
-    }
-
-    /// Delete every current row of one conversation in a single transaction.
-    ///
-    /// Order is forced by the foreign keys: usage and publication reference the
-    /// turn, controls reference the turn, and changes stand alone. Content blobs
-    /// are shared and reference-counted, so they are left to the owning garbage
-    /// collection pass.
-    pub(crate) fn delete_conversation(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-    ) -> Result<usize, ChatEventLogError> {
-        write_business(&self.database, |transaction| {
-            let mut deleted = 0_usize;
-            if self
-                .database
-                .uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT)
-            {
-                deleted += transaction
-                    .execute(
-                        "DELETE FROM echo_agent_im_output
-                         WHERE workspace_id = ?1 AND conversation_id = ?2",
-                        echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
-                    )
-                    .map_err(|error| storage_error("delete conversation IM output", error))?;
-            }
-            deleted += transaction
-                .execute(
-                    "DELETE FROM echo_agent_chat_usage WHERE turn_id IN (
-                         SELECT turn_id FROM echo_agent_chat_turn
-                         WHERE workspace_id = ?1 AND conversation_id = ?2)",
-                    echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
-                )
-                .map_err(|error| storage_error("delete chat usage", error))?;
-            deleted += transaction
-                .execute(
-                    "DELETE FROM echo_agent_chat_publication
-                     WHERE workspace_id = ?1 AND conversation_id = ?2",
-                    echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
-                )
-                .map_err(|error| storage_error("delete chat publication", error))?;
-            deleted += transaction
-                .execute(
-                    "DELETE FROM echo_agent_chat_control
-                     WHERE workspace_id = ?1 AND conversation_id = ?2",
-                    echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
-                )
-                .map_err(|error| storage_error("delete chat control", error))?;
-            deleted += transaction
-                .execute(
-                    "DELETE FROM echo_agent_chat_change
-                     WHERE workspace_id = ?1 AND conversation_id = ?2",
-                    echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
-                )
-                .map_err(|error| storage_error("delete chat change", error))?;
-            deleted += transaction
-                .execute(
-                    "DELETE FROM echo_agent_chat_turn
-                     WHERE workspace_id = ?1 AND conversation_id = ?2",
-                    echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
-                )
-                .map_err(|error| storage_error("delete chat turn", error))?;
-            Ok(deleted)
-        })
-    }
-
-    /// Delete every current row of one workspace in a single transaction.
-    pub(crate) fn delete_workspace(&self, workspace_id: &str) -> Result<usize, ChatEventLogError> {
-        write_business(&self.database, |transaction| {
-            let mut deleted = 0_usize;
-            if self
-                .database
-                .uses_application_schema(&crate::state::transcript::TRANSCRIPT_FORMAT)
-            {
-                deleted += transaction
-                    .execute(
-                        "DELETE FROM echo_agent_im_output WHERE workspace_id = ?1",
-                        [workspace_id],
-                    )
-                    .map_err(|error| storage_error("delete workspace IM output", error))?;
-            }
-            deleted += transaction
-                .execute(
-                    "DELETE FROM echo_agent_chat_usage WHERE turn_id IN (
-                         SELECT turn_id FROM echo_agent_chat_turn WHERE workspace_id = ?1)",
-                    echo_agent::sqlite::rusqlite::params![workspace_id],
-                )
-                .map_err(|error| storage_error("delete chat usage", error))?;
-            for statement in [
-                "DELETE FROM echo_agent_chat_publication WHERE workspace_id = ?1",
-                "DELETE FROM echo_agent_chat_control WHERE workspace_id = ?1",
-                "DELETE FROM echo_agent_chat_change WHERE workspace_id = ?1",
-                "DELETE FROM echo_agent_chat_turn WHERE workspace_id = ?1",
-            ] {
-                deleted += transaction
-                    .execute(
-                        statement,
-                        echo_agent::sqlite::rusqlite::params![workspace_id],
-                    )
-                    .map_err(|error| storage_error("delete chat workspace rows", error))?;
-            }
-            Ok(deleted)
-        })
-    }
-
-    /// Retained usage rows of one conversation, oldest turn first.
-    ///
-    /// The join is against the current turn rows, so a usage fact whose turn was
-    /// deleted with its conversation cannot be served as a live total.
-    pub(crate) fn usage_rows_for_conversation(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-    ) -> Result<Vec<(String, ChatUsageSnapshot)>, ChatEventLogError> {
-        let turn_ids = self.turn_ids_for_conversation(workspace_id, conversation_id)?;
-        let mut rows = Vec::new();
-        for turn_id in turn_ids {
-            for usage in self.usage_for_turn(&turn_id)? {
-                rows.push((turn_id.clone(), usage));
-            }
-        }
-        Ok(rows)
-    }
-
-    /// Bound the retained usage rows of one conversation.
-    ///
-    /// `chat_usage` has no position column of its own; its rowid is the admission
-    /// order, which is the same order the change positions were assigned in.
-    pub(crate) fn retain_recent_usage(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-        max_rows: usize,
-    ) -> Result<usize, ChatEventLogError> {
-        if max_rows == 0 {
-            return Ok(0);
-        }
-        write_business(&self.database, |transaction| {
-            let total: i64 = transaction
-                .query_row(
-                    "SELECT COUNT(*) FROM echo_agent_chat_usage WHERE turn_id IN (
-                         SELECT turn_id FROM echo_agent_chat_turn
-                         WHERE workspace_id = ?1 AND conversation_id = ?2)",
-                    echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
-                    |row| row.get(0),
-                )
-                .map_err(|error| storage_error("count chat usage", error))?;
-            let max_rows = i64::try_from(max_rows).unwrap_or(i64::MAX);
-            if total <= max_rows {
-                return Ok(0);
-            }
-            let deleted = transaction
-                .execute(
-                    "DELETE FROM echo_agent_chat_usage WHERE rowid IN (
-                         SELECT rowid FROM echo_agent_chat_usage WHERE turn_id IN (
-                             SELECT turn_id FROM echo_agent_chat_turn
-                             WHERE workspace_id = ?1 AND conversation_id = ?2)
-                         ORDER BY rowid ASC LIMIT ?3)",
-                    echo_agent::sqlite::rusqlite::params![
-                        workspace_id,
-                        conversation_id,
-                        total - max_rows
-                    ],
-                )
-                .map_err(|error| storage_error("prune chat usage", error))?;
-            Ok(deleted)
-        })
-    }
-
     /// Current control rows of one conversation for a set of kinds.
     /// Does any current row still describe this conversation?
     ///
@@ -2167,6 +2084,7 @@ fn decode_change(
         )));
     }
     Ok(ChatEventEnvelope {
+        journal_generation: None,
         schema_version: persisted.schema_version,
         event_id: change_id.to_string(),
         content_hash: recomputed,
@@ -3153,14 +3071,25 @@ pub(crate) fn visit_snapshot_command_cells(
     Ok(())
 }
 
-fn read_changes_in_connection(
+/// Read one change range inside the caller's snapshot.
+///
+/// `through_position = None` keeps the old unbounded read. A `Some(through)`
+/// read never returns a change after that position, so a replay snapshot cannot
+/// leak a concurrently appended tail past its reported head.
+fn read_changes_in_range(
     connection: &echo_agent::sqlite::rusqlite::Connection,
     workspace_id: &str,
     conversation_id: &str,
     after_position: u64,
+    through_position: Option<u64>,
     limit: usize,
 ) -> Result<Vec<ChatEventEnvelope>, ChatEventLogError> {
+    if through_position.is_some_and(|through| after_position >= through) {
+        return Ok(Vec::new());
+    }
     let after = echo_agent::sqlite::encode_sequence(after_position).to_vec();
+    let through =
+        through_position.map(|position| echo_agent::sqlite::encode_sequence(position).to_vec());
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let rows = {
         let mut statement = connection
@@ -3168,6 +3097,7 @@ fn read_changes_in_connection(
                 "SELECT change_id, position, change_kind, payload_content_id
                      FROM echo_agent_chat_change
                      WHERE workspace_id = ?1 AND conversation_id = ?2 AND position > ?3
+                       AND (?5 IS NULL OR position <= ?5)
                      ORDER BY position ASC LIMIT ?4",
             )
             .map_err(|error| storage_error("prepare change read", error))?;
@@ -3176,7 +3106,8 @@ fn read_changes_in_connection(
                 workspace_id,
                 conversation_id,
                 after,
-                limit
+                limit,
+                through
             ])
             .map_err(|error| storage_error("query changes", error))?;
         let mut collected = Vec::new();
@@ -3202,16 +3133,341 @@ fn read_changes_in_connection(
         }
         collected
     };
+    let generation =
+        read_chat_generation(connection, &chat_event_scope(workspace_id, conversation_id))?
+            .map(|generation| generation.as_str().to_owned());
     let mut events = Vec::with_capacity(rows.len());
     for (change_id, position, change_kind, bytes) in rows {
-        events.push(decode_change(
+        let mut event = decode_change(
             &change_id,
             position,
             &change_kind,
             &bytes,
             workspace_id,
             conversation_id,
-        )?);
+        )?;
+        event.journal_generation = generation.clone();
+        events.push(event);
     }
     Ok(events)
+}
+
+/// Read the change boundary of one conversation from the caller's snapshot.
+fn read_change_snapshot_in(
+    connection: &echo_agent::sqlite::rusqlite::Connection,
+    workspace_id: &str,
+    conversation_id: &str,
+) -> Result<ChatChangeSnapshot, ChatEventLogError> {
+    let scope = chat_event_scope(workspace_id, conversation_id);
+    let head = current_chat_position(connection, &scope)?;
+    let retained_floor = read_position(
+        connection,
+        "SELECT position FROM echo_agent_chat_change
+         WHERE workspace_id = ?1 AND conversation_id = ?2
+         ORDER BY position ASC LIMIT 1",
+        workspace_id,
+        conversation_id,
+    )?;
+    let identity = read_chat_generation(connection, &scope)?;
+    Ok(ChatChangeSnapshot {
+        identity,
+        head,
+        retained_floor,
+    })
+}
+
+#[cfg(test)]
+mod range_snapshot_tests {
+    use super::*;
+
+    const WORKSPACE: &str = "snapshot-workspace";
+    const CONVERSATION: &str = "snapshot-conversation";
+    const TURN: &str = "snapshot-turn";
+
+    fn append_status(log: &ChatEventLog) -> Result<ChatEventEnvelope, String> {
+        log.append(
+            WORKSPACE,
+            Some(CONVERSATION),
+            TURN,
+            ChatDriverEvent::TurnStatus {
+                status: "running".to_string(),
+            },
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn replay_window_reports_frozen_head_and_uses_it_as_upper_bound() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
+            .map_err(|error| error.to_string())?;
+        for _ in 0..5 {
+            append_status(&log)?;
+        }
+        let store = log.store.get().map_err(|error| error.to_string())?;
+        let window = store
+            .replay_window(WORKSPACE, CONVERSATION, 0, 2)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(window.latest_cursor, 5);
+        assert_eq!(window.retained_earliest_cursor, Some(1));
+        assert_eq!(window.returned_earliest_cursor, Some(4));
+        assert!(window.truncated, "the read is capped at the replay budget");
+        assert!(
+            window
+                .events
+                .iter()
+                .all(|event| event.sequence <= window.latest_cursor),
+            "a replay snapshot must never serve an event past its reported head"
+        );
+        assert_eq!(
+            window
+                .events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert!(
+            window.journal_identity.is_some(),
+            "the window carries the scope generation it was read under"
+        );
+
+        // An absent scope reports an empty window without inventing a generation.
+        let empty = store
+            .replay_window(WORKSPACE, "snapshot-absent", 0, 10)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(empty.latest_cursor, 0);
+        assert!(empty.events.is_empty());
+        assert!(!empty.truncated);
+        assert!(empty.journal_identity.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn change_snapshot_matches_head_floor_and_generation_after_prune() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
+            .map_err(|error| error.to_string())?;
+        for _ in 0..5 {
+            append_status(&log)?;
+        }
+        let store = log.store.get().map_err(|error| error.to_string())?;
+        let snapshot = store
+            .change_snapshot(WORKSPACE, CONVERSATION)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(snapshot.head, 5);
+        assert_eq!(snapshot.retained_floor, Some(1));
+        assert_eq!(
+            snapshot.head,
+            store
+                .latest_change_position(WORKSPACE, CONVERSATION)
+                .map_err(|error| error.to_string())?
+        );
+        assert_eq!(
+            snapshot.retained_floor,
+            store
+                .earliest_change_position(WORKSPACE, CONVERSATION)
+                .map_err(|error| error.to_string())?
+        );
+        let identity = snapshot
+            .identity
+            .clone()
+            .ok_or("snapshot identity missing")?;
+
+        store
+            .prune_conversation_retention(WORKSPACE, CONVERSATION, 2, 0)
+            .map_err(|error| error.to_string())?;
+        let pruned = store
+            .change_snapshot(WORKSPACE, CONVERSATION)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(pruned.head, 5, "pruning must not move the coverage head");
+        assert_eq!(pruned.retained_floor, Some(4));
+        assert_eq!(pruned.identity, Some(identity));
+        let window = store
+            .replay_window(WORKSPACE, CONVERSATION, 0, 10)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(window.retained_earliest_cursor, Some(4));
+        assert_eq!(window.returned_earliest_cursor, Some(4));
+        assert_eq!(window.latest_cursor, 5);
+        assert!(
+            window.truncated,
+            "reading from cursor 0 crosses the new floor"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_change_read_never_crosses_through_position() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
+            .map_err(|error| error.to_string())?;
+        for _ in 0..5 {
+            append_status(&log)?;
+        }
+        let database = log
+            .store
+            .get()
+            .map_err(|error| error.to_string())?
+            .database()
+            .clone();
+        let seqs = read_business(&database, |connection| {
+            let events =
+                read_changes_in_range(connection, WORKSPACE, CONVERSATION, 0, Some(3), 10)?;
+            Ok(events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>())
+        })
+        .map_err(|error| error.to_string())?;
+        assert_eq!(seqs, vec![1, 2, 3], "through bound bounds the SQL range");
+        let none = read_business(&database, |connection| {
+            let events =
+                read_changes_in_range(connection, WORKSPACE, CONVERSATION, 3, Some(3), 10)?;
+            Ok(events.len())
+        })
+        .map_err(|error| error.to_string())?;
+        assert_eq!(none, 0);
+        // The legacy unbounded helper keeps its old behaviour.
+        let store = log.store.get().map_err(|error| error.to_string())?;
+        assert_eq!(
+            store
+                .read_changes(WORKSPACE, CONVERSATION, 0, 10)
+                .map_err(|error| error.to_string())?
+                .len(),
+            5
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replay_cursor_does_not_bind_generation_after_delete_recreate() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
+            .map_err(|error| error.to_string())?;
+        for _ in 0..2 {
+            append_status(&log)?;
+        }
+        let store = log.store.get().map_err(|error| error.to_string())?;
+        let first = store
+            .replay_window(WORKSPACE, CONVERSATION, 0, 10)
+            .map_err(|error| error.to_string())?;
+        let first_identity = first
+            .journal_identity
+            .clone()
+            .ok_or("first identity missing")?;
+        log.remove_conversation(WORKSPACE, CONVERSATION)
+            .map_err(|error| error.to_string())?;
+        for _ in 0..2 {
+            append_status(&log)?;
+        }
+        let second = store
+            .replay_window(WORKSPACE, CONVERSATION, 0, 10)
+            .map_err(|error| error.to_string())?;
+        let second_identity = second
+            .journal_identity
+            .clone()
+            .ok_or("second identity missing")?;
+        assert_ne!(
+            first_identity, second_identity,
+            "delete + recreate starts a new chat scope generation"
+        );
+        assert_eq!(second.latest_cursor, 2, "positions restart at 1");
+        let rebound = log
+            .replay_for_generation(
+                WORKSPACE,
+                Some(CONVERSATION),
+                TURN,
+                2,
+                Some(first_identity.as_str()),
+            )
+            .map_err(|error| error.to_string())?;
+        assert!(rebound.cursor_reset);
+        assert_eq!(
+            rebound
+                .events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            rebound.journal_generation.as_deref(),
+            Some(second_identity.as_str())
+        );
+        assert!(
+            rebound
+                .events
+                .iter()
+                .all(|event| event.journal_generation == rebound.journal_generation)
+        );
+        let same = log
+            .replay_for_generation(
+                WORKSPACE,
+                Some(CONVERSATION),
+                TURN,
+                1,
+                Some(second_identity.as_str()),
+            )
+            .map_err(|error| error.to_string())?;
+        assert!(!same.cursor_reset);
+        assert_eq!(same.events.len(), 1);
+
+        // The old numeric cursor (1) is indistinguishable from a cursor of the
+        // new generation: replay reads the replacement event at position 2.
+        let replay = log
+            .replay(WORKSPACE, Some(CONVERSATION), TURN, 1)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            replay
+                .events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_change_rows_beyond_the_authoritative_head() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
+            .map_err(|error| error.to_string())?;
+        for _ in 0..2 {
+            append_status(&log)?;
+        }
+        let store = log.store.get().map_err(|error| error.to_string())?;
+        let database = store.database().clone();
+        // Move the last row to a position past the coverage head. A bounded
+        // replay would skip this row entirely (the old unbounded replay decoded
+        // it), so the head/tail consistency guard must reject it.
+        write_business(&database, |transaction| {
+            let changed = transaction
+                .execute(
+                    "UPDATE echo_agent_chat_change SET position = ?1
+                     WHERE workspace_id = ?2 AND conversation_id = ?3 AND position = ?4",
+                    echo_agent::sqlite::rusqlite::params![
+                        echo_agent::sqlite::encode_sequence(3).to_vec(),
+                        WORKSPACE,
+                        CONVERSATION,
+                        echo_agent::sqlite::encode_sequence(2).to_vec(),
+                    ],
+                )
+                .map_err(|error| storage_error("move a chat change row past its head", error))?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+        let replay = log.replay(WORKSPACE, Some(CONVERSATION), TURN, 0);
+        assert!(
+            matches!(&replay, Err(ChatEventLogError::Storage(_))),
+            "a change row beyond the authoritative head must be rejected, not skipped"
+        );
+        let window = store.replay_window(WORKSPACE, CONVERSATION, 0, 10);
+        assert!(
+            window.is_err(),
+            "the window read must reject the same inconsistent tail"
+        );
+        Ok(())
+    }
 }

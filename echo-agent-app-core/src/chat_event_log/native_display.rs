@@ -1708,6 +1708,7 @@ mod prepared_digest_tests {
             },
         )?;
         Ok(ChatEventEnvelope {
+            journal_generation: None,
             schema_version: CHAT_EVENT_SCHEMA_VERSION,
             event_id: "original-chat-event".into(),
             content_hash: "change-integrity-is-a-different-preimage".into(),

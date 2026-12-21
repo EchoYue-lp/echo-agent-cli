@@ -11,7 +11,9 @@ use futures::future::BoxFuture;
 
 use crate::channel_runtime::ChannelRuntime;
 use crate::config::{WecomDestination, WeixinChannelConfig};
-use crate::scheduler::notifications::{ChannelNotificationSource, SourceChannel};
+use crate::notifications::delivery::{AttemptReceipt, AttemptResult, SendEvidence};
+use crate::notifications::destination::{Destination, FrozenDestination};
+use crate::scheduler::notifications::ChannelNotificationSource;
 use crate::scheduler::notifications::{
     SchedulerNotificationOutcome, SchedulerNotificationRequest, SchedulerNotificationTarget,
 };
@@ -29,7 +31,7 @@ fn freeze_source(
     {
         return Err("原会话已失效或工作区不匹配".into());
     }
-    Ok(WeixinDeliveryTarget {
+    let target = WeixinDeliveryTarget {
         channel_conversation: route.conversation(&source.account_id, &source.peer_id),
         source_im: Some(route),
         wecom: None,
@@ -39,12 +41,19 @@ fn freeze_source(
         context_ref: String::new(),
         workspace_id: workspace.into(),
         definition_id: definition.into(),
-    })
+    };
+    FrozenDestination::from_legacy(&target).map_err(|error| error.to_string())?;
+    Ok(target)
 }
 
+use crate::channel_runtime::ManagedChannel;
 use crate::tasks::task_runtime::weixin_delivery::WecomRoute;
-use crate::tasks::task_runtime::weixin_delivery::{WeixinCronDelivery, WeixinDeliveryTarget};
-use echo_agent::channels::wecom::{SendResult, target as wecom_target};
+use crate::tasks::task_runtime::weixin_delivery::{
+    WeixinCompletionPayload, WeixinCronDelivery, WeixinDeliveryTarget,
+};
+use echo_agent::channels::OutboundSendOutcome;
+use echo_agent::channels::wecom::target as wecom_target;
+use echo_agent::delivery::DeliveryClaim;
 
 struct OriginalOwners {
     state: Weak<AppState>,
@@ -225,7 +234,9 @@ impl WeixinCronDelivery for WeixinCronBinding {
                 {
                     return Err("企微通知目标与任务工作区或原通知设置冲突".into());
                 }
-                return Ok(Some(freeze_wecom(dest, definition, false)));
+                let target = freeze_wecom(dest, definition, false);
+                FrozenDestination::from_legacy(&target).map_err(|error| error.to_string())?;
+                return Ok(Some(target));
             }
             let route =
                 freeze_configured_target(&config.channels.weixin, invocation, workspace_id)?;
@@ -251,23 +262,185 @@ impl WeixinCronDelivery for WeixinCronBinding {
         text: &'a str,
     ) -> BoxFuture<'a, Result<WeixinSendOutcome, String>> {
         Box::pin(async move {
-            let (state, channels) = self.original_owners().await?;
-            if let Some(route) = &target.source_im {
-                let source = ChannelNotificationSource {
-                    channel: route.channel.id().into(),
-                    account_id: target.account_id.clone(),
-                    credential_generation: target.credential_generation.clone(),
-                    peer_id: target.peer_id.clone(),
-                    group: route.group,
-                    workspace_id: target.workspace_id.clone(),
+            // 兼容直接调用方。账本走 send_attempt，保留原始四态证据。
+            let destination = FrozenDestination::from_legacy(target).map_err(|e| e.to_string())?;
+            match self
+                .send_destination(&destination, message_id, text)
+                .await?
+            {
+                None => Err("渠道正在切换，请稍后重试".into()),
+                Some(evidence) => Ok(legacy_weixin_outcome(message_id, evidence)),
+            }
+        })
+    }
+
+    fn send_attempt<'a>(
+        &'a self,
+        claim: &'a DeliveryClaim<WeixinDeliveryTarget, WeixinCompletionPayload>,
+    ) -> BoxFuture<'a, Result<AttemptResult, String>> {
+        Box::pin(async move {
+            // 旧记录找不到原 owner/地址时在这里失败关闭：不调用任何发送器。
+            let destination = FrozenDestination::from_legacy(&claim.route)
+                .map_err(|error| format!("冻结通知目标无法验证：{error}"))?;
+            match self
+                .send_destination(&destination, &claim.message_id, &claim.payload.text)
+                .await?
+            {
+                None => Ok(AttemptResult::Busy),
+                Some(evidence) => Ok(AttemptResult::Receipt(AttemptReceipt::for_claim(
+                    claim, evidence,
+                ))),
+            }
+        })
+    }
+
+    fn wait_after_busy<'a>(&'a self, target: &'a WeixinDeliveryTarget) -> BoxFuture<'a, bool> {
+        // 控制操作本身可能等待原会话退出。仅限制尚未发送的等待，不截断任何平台请求。
+        const CONTROL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        Box::pin(async move {
+            let Ok((_, channels)) = self.original_owners().await else {
+                return false;
+            };
+            let Ok(destination) = FrozenDestination::from_legacy(target) else {
+                return false;
+            };
+            let channel = destination.channel();
+            tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => false,
+                ready = tokio::time::timeout(CONTROL_WAIT, channels.wait_for_notification_control(channel)) => ready.unwrap_or(false),
+            }
+        })
+    }
+}
+
+/// 旧 `WeixinCronDelivery::send` 的兼容映射；账本不消费它。没有数值码的平台拒绝
+/// 仍只能报 NotSent（旧损失）；新证据只看 `send_attempt`。
+fn legacy_weixin_outcome(message_id: &str, evidence: SendEvidence) -> WeixinSendOutcome {
+    let client_id = message_id.to_owned();
+    match evidence.outcome {
+        OutboundSendOutcome::Accepted => WeixinSendOutcome::Accepted {
+            client_id,
+            message_id: evidence.platform_message_id,
+        },
+        OutboundSendOutcome::Rejected => match evidence
+            .platform_code
+            .as_deref()
+            .and_then(|code| code.parse::<i64>().ok())
+        {
+            Some(code) => WeixinSendOutcome::Rejected { code },
+            None => WeixinSendOutcome::NotSent {
+                client_id,
+                reason: evidence.reason,
+            },
+        },
+        OutboundSendOutcome::NotSent => WeixinSendOutcome::NotSent {
+            client_id,
+            reason: evidence
+                .reason
+                .or_else(|| Some("原渠道未接纳投递".to_string())),
+        },
+        OutboundSendOutcome::Unknown => WeixinSendOutcome::Unknown {
+            client_id,
+            reason: evidence
+                .reason
+                .unwrap_or_else(|| "未取得原渠道的成功回执，请核实消息，勿自动重发".to_string()),
+        },
+    }
+}
+
+impl WeixinCronBinding {
+    /// 五渠道统一发送：冻结目标已做互斥校验；每支仍按原顺序做租约/配置/账号/发送/观察。
+    async fn send_destination(
+        &self,
+        destination: &FrozenDestination,
+        message_id: &str,
+        text: &str,
+    ) -> Result<Option<SendEvidence>, String> {
+        let (state, channels) = match self.original_owners().await {
+            Err(_) if self.shutdown.is_cancelled() => return Ok(None),
+            owners => owners?,
+        };
+        match &destination.destination {
+            Destination::WeixinSelf { .. } => {
+                let legacy = destination.to_legacy();
+                let context = frozen_context(&legacy)?;
+                let Some(permit) = channels.try_notification_lease(ManagedChannel::Weixin) else {
+                    return Ok(None);
                 };
-                if &freeze_source(&source, &target.definition_id, &target.workspace_id)? != target {
+                let handle = {
+                    let config = state.config.app_config.read().await;
+                    validate_committed_account(&config.channels.weixin, &legacy)?;
+                    channels
+                        .weixin_delivery_handle(&legacy.account_id, &legacy.credential_generation)?
+                };
+                // 只保留原实例的读许可，配置读锁不跨入队和 HTTP。队列接管后许可随消息释放。
+                let mut message = OutboundMessage::new(
+                    "weixin",
+                    legacy.channel_conversation.clone(),
+                    ChatType::Direct,
+                    text,
+                );
+                message.send_observer = Some(channels.notification_observer(permit));
+                let outcome = handle
+                    .send(message, &context, message_id)
+                    .await
+                    .map_err(|error| format!("Weixin local delivery was not admitted: {error}"))?;
+                Ok(Some(SendEvidence::from_weixin(outcome)))
+            }
+            Destination::Wecom {
+                peer, chat_type, ..
+            } => {
+                let Some(permit) = channels.try_notification_lease(ManagedChannel::Wecom) else {
+                    return Ok(None);
+                };
+                let config = state.config.app_config.read().await;
+                let bot = &config.channels.wecom;
+                let account_id = destination.account.account_id();
+                let credential_generation = destination.account.credential_generation();
+                if !bot.enabled
+                    || bot.bot_id.as_str() != account_id
+                    || bot.generation.as_str() != credential_generation
+                    || !bot.protocol().allows(*chat_type, peer.as_str())
+                    || destination.legacy_conversation()
+                        != wecom_target(&bot.bot_id, *chat_type, peer.as_str()).as_str()
+                {
+                    return Err("原企业微信账号或会话已失效".into());
+                }
+                let sender = channels
+                    .current_wecom()?
+                    .filter(|s| s.matches(&bot.bot_id, &bot.generation))
+                    .ok_or("原企业微信连接不可用")?;
+                drop(config);
+                // sender 已固定原连接和取消令牌，停止时需能打断限流等待。
+                drop(permit);
+                if !sender.wait_connected().await {
+                    return Err("企业微信连接尚未就绪".into());
+                }
+                let result = sender
+                    .push(*chat_type, peer.as_str(), &wecom_text(text))
+                    .await
+                    .map_err(|_| "无法检查企业微信原会话")?;
+                Ok(Some(SendEvidence::from_wecom(result)))
+            }
+            Destination::DingTalk { .. }
+            | Destination::Feishu { .. }
+            | Destination::QqOriginal { .. } => {
+                let source = destination
+                    .source()
+                    .ok_or_else(|| "冻结的 IM 渠道无效".to_string())?;
+                let refrozen = freeze_source(
+                    &source,
+                    &destination.owner.definition_id,
+                    &destination.owner.workspace_id,
+                )?;
+                if refrozen != destination.to_legacy() {
                     return Err("冻结的 IM 会话不匹配".into());
                 }
-                let limit = match route.channel {
-                    SourceChannel::Dingtalk => 4000,
-                    SourceChannel::Feishu => 4000,
-                    SourceChannel::Qqbot => 1800,
+                let limit = match &destination.destination {
+                    Destination::DingTalk { .. } | Destination::Feishu { .. } => 4000,
+                    Destination::QqOriginal { .. } => 1800,
+                    _ => return Err("冻结的 IM 渠道无效".into()),
                 };
                 let parsed = serde_json::from_str::<serde_json::Value>(text).ok();
                 let text = parsed
@@ -280,98 +453,9 @@ impl WeixinCronDelivery for WeixinCronBinding {
                 } else {
                     text
                 };
-                use echo_agent::channels::integration::channels::dingtalk::NotificationReceipt;
-                let receipt = channels.deliver_source(&source, Some(content)).await?;
-                if receipt == NotificationReceipt::Rejected {
-                    return Ok(WeixinSendOutcome::NotSent {
-                        client_id: message_id.into(),
-                        reason: Some("钉钉拒绝通知，请检查机器人权限和接收会话".into()),
-                    });
-                }
-                return Ok(if receipt == NotificationReceipt::Accepted {
-                    WeixinSendOutcome::Accepted {
-                        client_id: message_id.into(),
-                        message_id: None,
-                    }
-                } else {
-                    WeixinSendOutcome::Unknown {
-                        client_id: message_id.into(),
-                        reason: "未取得原渠道的成功回执，请核实消息，勿自动重发".into(),
-                    }
-                });
+                channels.deliver_source(&source, content).await
             }
-            if let Some(route) = &target.wecom {
-                let kind = if route.group {
-                    ChatType::Group
-                } else {
-                    ChatType::Direct
-                };
-                let config = state.config.app_config.read().await;
-                let bot = &config.channels.wecom;
-                if !bot.enabled
-                    || bot.bot_id != target.account_id
-                    || bot.generation != target.credential_generation
-                    || !bot.protocol().allows(kind, &target.peer_id)
-                    || target.channel_conversation
-                        != wecom_target(&bot.bot_id, kind, &target.peer_id)
-                {
-                    return Err("原企业微信账号或会话已失效".into());
-                }
-                let sender = channels
-                    .current_wecom()?
-                    .filter(|s| s.matches(&bot.bot_id, &bot.generation))
-                    .ok_or("原企业微信连接不可用")?;
-                drop(config);
-                if !sender.wait_connected().await {
-                    return Err("企业微信连接尚未就绪".into());
-                }
-                let result = sender
-                    .push(kind, &target.peer_id, &wecom_text(text))
-                    .await
-                    .map_err(|_| "无法检查企业微信原会话")?;
-                return Ok(match result {
-                    SendResult::Accepted => WeixinSendOutcome::Accepted {
-                        client_id: message_id.into(),
-                        message_id: None,
-                    },
-                    SendResult::Rejected(code) => WeixinSendOutcome::Rejected { code },
-                    SendResult::Unknown => WeixinSendOutcome::Unknown {
-                        client_id: message_id.into(),
-                        reason: "企业微信回执未确认，禁止重复发送".into(),
-                    },
-                    SendResult::NotSent => WeixinSendOutcome::NotSent {
-                        client_id: message_id.into(),
-                        reason: Some("企业微信未接纳投递".into()),
-                    },
-                });
-            }
-            let context = frozen_context(target)?;
-            let config = state.config.app_config.read().await;
-            validate_committed_account(&config.channels.weixin, target)?;
-            let handle = channels
-                .weixin_delivery_handle(&target.account_id, &target.credential_generation)?;
-            // Keep this original config read guard until the producer's receipt:
-            // a concurrent account commit cannot publish another generation
-            // between the validation and the original network send effect.
-            // The provider producer does not acquire AppState/config locks.
-            let outcome = handle
-                .send(
-                    OutboundMessage::new(
-                        "weixin",
-                        target.channel_conversation.clone(),
-                        ChatType::Direct,
-                        text,
-                    ),
-                    &context,
-                    message_id,
-                )
-                .await
-                // The concrete producer returns Err only before HTTP admission;
-                // any effectful receipt loss is its typed Unknown outcome.
-                .map_err(|error| format!("Weixin local delivery was not admitted: {error}"));
-            drop(config);
-            outcome
-        })
+        }
     }
 }
 
@@ -775,6 +859,7 @@ fn freeze_configured_target(
         definition_id: definition_id.clone(),
     };
     frozen_context(&target)?;
+    FrozenDestination::from_legacy(&target).map_err(|error| error.to_string())?;
     // Being disconnected/disabled or replacing credentials cannot convert a
     // configured obligation into None or block the Agent task. The run freezes
     // the selected route; delivery reports its independent validation failure.
@@ -794,6 +879,7 @@ fn validate_committed_account(
         .ok_or_else(|| "Weixin notification account is no longer configured".to_owned())?;
     if account.account_id != target.account_id
         || account.generation != target.credential_generation
+        || account.user_id != target.peer_id
         || target.account_id.trim().is_empty()
         || target.credential_generation.trim().is_empty()
     {
@@ -975,6 +1061,13 @@ mod tests {
         let (mut config, invocation) = configured()?;
         let target = freeze_configured_target(&config, &invocation, "occurrence-workspace")?
             .ok_or("target absent")?;
+        let mut another_user = config.clone();
+        another_user
+            .account
+            .as_mut()
+            .ok_or("account absent")?
+            .user_id = "other-scanner".into();
+        assert!(validate_committed_account(&another_user, &target).is_err());
         let account = config.account.as_mut().ok_or("account absent")?;
         account.generation = "authorization-2".to_owned();
         assert!(validate_committed_account(&config, &target).is_err());

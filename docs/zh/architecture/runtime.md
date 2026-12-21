@@ -1,5 +1,13 @@
 # 共享运行时与原应用图适配历史
 
+## 当前模块归属
+
+2026-12-19 的专项拆分保留同一执行链。`state/composition.rs` 负责应用装配，`state/workspace_service.rs` 负责显式作用域访问，`state/agent_control.rs` 负责控制工具绑定，`state/shutdown.rs` 负责先停止接纳再等待原 owner。`AppState` 保留原兼容门面。
+
+`channel_runtime` 将命令、消息接纳、会话、执行、恢复和发送生命周期分开。`chat_driver/preparation.rs` 捕获执行准备信息，`settlement.rs` 复用原运行结算。`chat_event_log/retention.rs` 组织保留与维护，工具详情查询与诊断摘要沿各自权威读取。模块拆分没有新增执行循环、调度器或终态来源。
+
+真实组合根先安装定时任务与 Agent 控制能力，再开放 cron 绑定。持久作用域由工作区、数据库身份和产品数据代次组成，界面代次另行校验。`capture_scope` 当前接入渠道，其余入口继续使用显式作用域访问。已接纳操作不会随前台选择切换目标。统一验收状态与已知限制见 [ADR 0082](../adr/0082-architecture-boundaries.md)。下文保留既有合同及历史背景。
+
 2026-11-18 当前执行合同：Echo 采用已确认的个人桌面轻量设计。主 Agent 根据真实结果判断完成，取消通用 Goal/Review/产物证明门禁；原执行路径保存 Run/ToolCall/子调用结果，UI、Trace、异步通知不拥有终态。Todo 按 conversation 共享跨 Run，同一会话新 Run 可继续更新；失去 owner 的旧活动运行标 Interrupted，新 Run 接续，不重发未知写入。保权限、角色/深度、HITL、实际 EOF、原 scope/数据库/产品代际、raw/approved、opaque/native 与必要入口去重。默认备份只含 SQLite 和应用托管文件，外部项目/用户库/远端为依赖。包在恢复安装时完整校验；安装后普通可写根不对照旧快照 SHA、不新增全量启动扫描，历史文件按清单在读取时校验。Framework 独立可选 DAG/存储合同保留。源码与验收仍进行中，旧段落中的通用证明/精确续跑要求及旧通过数字仅保历史切点。详见[ADR 0072](../adr/0072-personal-desktop-lightweight-execution.md)。
 
 2026-11-16 当前方向：Echo 以主 Agent、普通 Todo、按需委派和目标验收运行，退出应用通用 DAG；Framework 原 DAG仅供独立消费者。当前退役实现尚在功能开发，最终功能/备份/性能未取得。见[ADR0071](../adr/0071-main-agent-without-app-dag.md)和[当前架构](overview.md)。

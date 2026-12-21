@@ -6,6 +6,8 @@ use super::ChannelSessionCoordinator;
 pub(super) mod destinations;
 #[cfg(test)]
 mod dingtalk_tests;
+#[path = "lifecycle.rs"]
+mod lifecycle;
 #[cfg(test)]
 mod setup_tests;
 pub use destinations::NotificationChoice;
@@ -157,6 +159,7 @@ pub struct ChannelRuntime {
     manager: Arc<Mutex<ChannelManager>>,
     coordinators: Coordinators,
     operation: Arc<tokio::sync::Mutex<()>>,
+    notification_gates: Arc<lifecycle::NotificationGates>,
     accepting: Arc<AtomicBool>,
     shutdown: Mutex<Option<ChannelShutdownObservation>>,
     retention: Mutex<Weak<crate::runtime::ApplicationLifecycleRetention>>,
@@ -200,6 +203,7 @@ impl ChannelRuntime {
             manager: Arc::new(Mutex::new(ChannelManager::new())),
             coordinators: Arc::default(),
             operation: Arc::default(),
+            notification_gates: Arc::default(),
             accepting: Arc::new(AtomicBool::new(true)),
             shutdown: Mutex::new(None),
             retention: Mutex::new(Weak::new()),
@@ -294,87 +298,6 @@ impl ChannelRuntime {
             .map_err(|_| "Original channel manager is unavailable".to_string())
             .map(|manager| manager.get_owned(id))
     }
-    /// 原会话授权、当前配置与已连接实例三者必须匹配。控制操作在途时拒绝接纳。
-    pub(crate) async fn source_notification(
-        &self,
-        source: &crate::scheduler::notifications::ChannelNotificationSource,
-        text: Option<&str>,
-    ) -> Result<bool, String> {
-        Ok(matches!(
-            self.deliver_source(source, text).await?,
-            echo_agent::channels::integration::channels::dingtalk::NotificationReceipt::Accepted
-        ))
-    }
-    pub(crate) async fn deliver_source(
-        &self,
-        source: &crate::scheduler::notifications::ChannelNotificationSource,
-        text: Option<&str>,
-    ) -> Result<echo_agent::channels::integration::channels::dingtalk::NotificationReceipt, String>
-    {
-        use echo_agent::channels::integration::channels::dingtalk::NotificationReceipt;
-        use echo_agent::channels::{ChatType, OutboundMessage};
-        let _guard = self
-            .operation
-            .try_lock()
-            .map_err(|_| "渠道正在切换，请稍后重试")?;
-        let route = source.route()?;
-        let id = route.channel.id();
-        let expected = (
-            source.account_id.clone(),
-            source.credential_generation.clone(),
-        );
-        let state = self.state()?;
-        let (config, _) = state.config.configuration_snapshot().await;
-        if !self.accepting.load(Ordering::Acquire)
-            || crate::scheduler::notifications::channel_identity(&config.channels, id).as_ref()
-                != Some(&expected)
-            || self
-                .notification_accounts
-                .lock()
-                .map_err(|_| "渠道实例不可用")?
-                .get(id)
-                != Some(&expected)
-        {
-            return Err("原会话授权已变更，请从原渠道重新绑定".into());
-        }
-        let handle = self.handle(id)?.ok_or("原渠道未连接")?;
-        if !handle.management_snapshot().await.handler_attached {
-            return Err("原渠道已停止".into());
-        }
-        let Some(text) = text else {
-            return Ok(NotificationReceipt::Accepted);
-        };
-        if id == "dingtalk" {
-            let bot = &config.channels.dingtalk;
-            let options = DingTalkConfig::new(bot.client_id.clone(), bot.client_secret.clone());
-            #[cfg(test)]
-            let options = if let Some(addr) = self.dingtalk_fixture_address {
-                options.with_api_domain(format!("http://{addr}"))
-            } else {
-                options
-            };
-            return Box::pin(options.notify_text(&source.peer_id, source.group, text))
-                .await
-                .map_err(|err| err.to_string());
-        }
-        let kind = if source.group {
-            ChatType::Group
-        } else {
-            ChatType::Direct
-        };
-        // send 等待适配器回执。提交到适配器后无法确认的错误不能据此重发。
-        Ok(
-            if handle
-                .send(OutboundMessage::new(id, &source.peer_id, kind, text))
-                .await
-                .is_ok()
-            {
-                NotificationReceipt::Accepted
-            } else {
-                NotificationReceipt::Unknown
-            },
-        )
-    }
     pub async fn configuration(&self) -> Result<Value, String> {
         let state = self.state()?;
         let (config, revision) = state.config.configuration_snapshot().await;
@@ -430,6 +353,11 @@ impl ChannelRuntime {
             groups,
             direct,
         } = patch;
+        // 换证只等本渠道的原发送，等待期间其他渠道仍可管理和投递。
+        let _exclusive = self.notification_gates.for_channel(channel).write().await;
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err("Channel management is shutting down".into());
+        }
         // 策略或凭据不可在旧接收者仍可执行时替换。先停止并结算该实例。
         let _scan_guard = if matches!(channel, ManagedChannel::Qqbot) {
             let lock = self.operation.lock().await;
@@ -844,6 +772,7 @@ impl ChannelRuntime {
         state: Arc<AppState>,
         id: &str,
         session: echo_agent::channels::SessionConfig,
+        notification_account: Option<(String, String)>,
     ) -> Result<
         (
             Arc<dyn MessageHandler>,
@@ -883,30 +812,30 @@ impl ChannelRuntime {
             .transpose()?;
         // Bind the original workspace/runtime once per transport instance.
         // GUI project selection must not retarget later messages or HITL.
-        let bound_product_data = if matches!(id, "weixin" | "wecom") {
+        let bound_scope = if matches!(id, "weixin" | "wecom") {
             let global_runtime = state.global_chat_runtime();
-            let global_generation = global_runtime
-                .workspace_io_receipt()
-                .host_generation()
-                .to_owned();
+            let workspace_id = global_runtime.execution_scope().workspace_id().to_owned();
+            let workspace_generation = global_runtime.workspace_generation().to_owned();
             Some(
-                state
-                    .product_data_for_scope(
-                        global_runtime.execution_scope().workspace_id(),
-                        &global_generation,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?,
+                super::ingress::ChannelBoundScope::capture(
+                    state.as_ref(),
+                    &workspace_id,
+                    &workspace_generation,
+                )
+                .await
+                .map_err(|error| error.to_string())?,
             )
         } else {
             None
         };
-        let bound_runtime = bound_product_data
-            .as_ref()
-            .map(|scope| scope.runtime().clone());
-        let bound_workspace_generation =
-            bound_product_data.as_ref().map(|scope| scope.generation());
-        let factory_runtime = bound_runtime.clone();
+        let bound_runtime = bound_scope.as_ref().map(|scope| scope.runtime.clone());
+        // 旧 `new()` 对非 weixin/wecom 通道也绑定 global runtime（Some(global)）：
+        // 保留这一默认，避免 `start_after_abandon`/stop 收集在非微信通道退化。
+        let factory_scope = bound_scope.clone().or_else(|| {
+            Some(super::ingress::ChannelBoundScope::from_runtime(
+                state.global_chat_runtime(),
+            ))
+        });
         let weixin_identity = weixin_account
             .as_ref()
             .map(|account| (account.account_id.clone(), account.generation.clone()));
@@ -917,37 +846,26 @@ impl ChannelRuntime {
         let foreground = state.session.foreground_turns.clone();
         let webhook = state.webhook.emitter.clone();
         let contacts = self.contacts.clone();
-        let notification_account = self
-            .notification_accounts
-            .lock()
-            .map_err(|_| "IM 账号不可用")?
-            .get(id)
-            .cloned()
-            .or_else(|| weixin_identity.clone());
+        let notification_account = notification_account.or_else(|| weixin_identity.clone());
         let handler = SessionHandler::new(
             session,
             move |instance: &echo_agent::channels::ChannelSessionInstance| {
-                let mut handler = super::AppChannelMessageHandler::new(
-                    state.clone(),
-                    webhook.clone(),
-                    foreground.clone(),
+                let handler = super::AppChannelMessageHandler::admit(
+                    super::ingress::ChannelAdmissionContext {
+                        app_state: state.clone(),
+                        webhook_emitter: webhook.clone(),
+                        foreground_turns: foreground.clone(),
+                        admission_gate: Some(admission.clone()),
+                        notification_contacts: contacts.clone(),
+                        notification_account: notification_account.clone(),
+                        gui_hitl_factory: Some(gui_hitl.clone()),
+                        bound_scope: factory_scope.clone(),
+                        weixin_identity: weixin_identity.clone(),
+                        weixin_delivery: weixin_delivery.clone(),
+                    },
                     instance.clone(),
                     coordinator.clone(),
-                )
-                .with_admission_gate(admission.clone());
-                handler.notification_contacts = contacts.clone();
-                handler.notification_account = notification_account.clone();
-                if let Some(runtime) = factory_runtime.as_ref() {
-                    handler = handler.with_bound_control_runtime(runtime.clone());
-                    handler.bound_workspace_generation = bound_workspace_generation.clone();
-                }
-                handler = handler.with_gui_hitl_factory(gui_hitl.clone());
-                if let Some(delivery) = weixin_delivery.as_ref() {
-                    handler = handler.with_weixin_delivery(delivery.clone());
-                    if let Some((account, generation)) = weixin_identity.as_ref() {
-                        handler = handler.with_weixin_credential_identity(account, generation);
-                    }
-                }
+                );
                 Box::new(handler) as Box<dyn MessageHandler>
             },
         )
@@ -1086,6 +1004,11 @@ impl ChannelRuntime {
             .await?
             .map_err(|error| error.to_string())?;
         }
+        // 退役后的 handler 可能因清理失败仍附着。撤销通知准入后只允许新启动重新发布。
+        self.notification_accounts
+            .lock()
+            .map_err(|_| "IM 账号不可用")?
+            .remove(handle.id());
         if let Err(error) = handle.stop().await {
             unknown.push(error.to_string());
         }
@@ -1219,6 +1142,8 @@ impl ChannelRuntime {
         expected_applied_revision: Option<String>,
         action: ChannelControlAction,
     ) -> Result<Value, String> {
+        // 先排空原实例，再进入原控制序列。不能反过来持全局锁等网络。
+        let _exclusive = self.notification_gates.for_channel(channel).write().await;
         let _operation = self.operation.lock().await;
         self.control_locked(
             channel,
@@ -1247,6 +1172,17 @@ impl ChannelRuntime {
         }
         let state = self.state()?;
         let (config, revision) = state.config.configuration_snapshot().await;
+        // 扫码提交已有 operation 且要求原实例停止。不可倒序等待另一个控制请求。
+        let _scan_exclusive = if from_scan {
+            Some(
+                self.notification_gates
+                    .for_channel(channel)
+                    .try_write()
+                    .map_err(|_| "渠道正在切换，请重新连接")?,
+            )
+        } else {
+            None
+        };
         let id = channel.id();
         let current = self.handle(id)?;
         let actual_epoch = if let Some(handle) = current.as_ref() {
@@ -1345,18 +1281,8 @@ impl ChannelRuntime {
                     Some(delivery);
             }
         }
-        {
-            let mut accounts = self
-                .notification_accounts
-                .lock()
-                .map_err(|_| "IM 账号不可用")?;
-            accounts.remove(id);
-            if let Some(identity) =
-                crate::scheduler::notifications::channel_identity(&config.channels, id)
-            {
-                accounts.insert(id.to_string(), identity);
-            }
-        }
+        let notification_account =
+            crate::scheduler::notifications::channel_identity(&config.channels, id);
         self.configured_revisions
             .lock()
             .map_err(|_| "Channel configuration receipt unavailable".to_string())?
@@ -1369,9 +1295,18 @@ impl ChannelRuntime {
                 state.clone(),
                 id,
                 session_for_channel(&config.channels.session),
+                notification_account.clone(),
             )
             .await?;
         let started = handle.start(handler.clone()).await;
+        if started.is_ok()
+            && let Some(account) = notification_account
+        {
+            self.notification_accounts
+                .lock()
+                .map_err(|_| "IM 账号不可用")?
+                .insert(id.to_owned(), account);
+        }
         if matches!(channel, ManagedChannel::Weixin) && started.is_ok() {
             *self
                 .weixin_workspace
@@ -1660,6 +1595,7 @@ impl ChannelRuntime {
         let manager = self.manager.clone();
         let coordinators = self.coordinators.clone();
         let operation = self.operation.clone();
+        let notification_gates = self.notification_gates.clone();
         let observers = self.transport_observers.clone();
         let observer_cancel = self.observer_cancel.clone();
         let root = self.root();
@@ -1669,6 +1605,8 @@ impl ChannelRuntime {
         let weixin_workspace = self.weixin_workspace.clone();
         let (sender, receiver) = tokio::sync::watch::channel(None);
         let producer = runtime.spawn(async move {
+            // close_admission 已关闭新入口，等各原发送退出才允许 stop_all 替换状态。
+            notification_gates.drain().await;
             let _operation = operation.lock().await;
             let mut failures = Vec::new();
             let mut physically_settled = true;
@@ -2624,6 +2562,7 @@ mod tests {
                     state.clone(),
                     "weixin",
                     super::super::channel_session_config(30),
+                    None,
                 )
                 .await
                 .map_err(anyhow::Error::msg)?;
@@ -2747,6 +2686,7 @@ mod tests {
                 fixture.state.clone(),
                 "weixin",
                 super::super::channel_session_config(30),
+                None,
             )
             .await
             .map_err(anyhow::Error::msg)?;
@@ -3401,7 +3341,7 @@ mod tests {
                 .map_err(anyhow::Error::msg)?
         );
         assert!(
-            runtime
+            !runtime
                 .source_notification(&source, Some("local fixture"))
                 .await
                 .map_err(anyhow::Error::msg)?

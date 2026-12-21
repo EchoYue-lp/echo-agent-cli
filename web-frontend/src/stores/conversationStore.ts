@@ -1,3 +1,4 @@
+import { forgetChatEventStream } from '../hooks/chatEventSequencer';
 import type { TaskRun } from '../generated';
 import { bindToolExecutionScope } from '../lib/toolExecutionScope';
 import { isSubagentSession } from '../lib/conversationIdentity';
@@ -3027,14 +3028,21 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current));
     try {
       const receipt = await conversationApi.delete(workspaceId, id);
+      for (const deletedId of [id, ...initialChildIds]) {
+        forgetChatEventStream(JSON.stringify([workspaceId, deletedId]));
+      }
       if (!ownsProjection()) return;
       if (receipt.cleanup_pending) {
         useToastStore.getState().addToast('warning', '会话已删除，剩余本地清理将在下次启动时继续');
       }
     } catch (e) {
       console.error('Failed to delete conversation:', e);
-      if (ownsProjection()) useToastStore.getState().addToast('error', '删除会话失败，请重试');
-      return;
+      if (ownsProjection())
+        useToastStore.getState().addToast('error', `删除会话失败：${errorMessage(e)}`);
+      // Callers such as the archive-management page must be able to keep the
+      // failed row and report the native failure instead of treating it as a
+      // successful local-only operation.
+      throw e;
     }
 
     const archivedIds = new Set(get().archivedConversationIds);

@@ -1841,4 +1841,159 @@ mod tests {
             result.map_err(|error| error.to_string())
         })).await.map_err(anyhow::Error::msg)
     }
+
+    #[tokio::test]
+    async fn primary_tool_detail_projection_failure_is_debt_not_turn_failure() -> anyhow::Result<()>
+    {
+        use echo_agent::agent::EventIdentity;
+        use echo_agent::tools::ToolResult;
+
+        fn tool_result_then_settled(execution_id: &str) -> Vec<AgentEvent> {
+            vec![
+                scripted_execution_status(
+                    execution_id,
+                    echo_agent::agent::ExecutionStatusKind::Started,
+                    0,
+                ),
+                AgentEvent::ToolResult {
+                    call_id: "detail-observation-failure".to_string(),
+                    name: "read_file".to_string(),
+                    result: ToolResult::success("original tool result"),
+                },
+                // 原生 Settled 需要已确认的最终正文（AgentOutputProjection::finish）；
+                // 缺这一条会被规范校验判为 "settled execution omitted its confirmed final payload"。
+                AgentEvent::FinalAnswer("original final answer".to_string()),
+                scripted_execution_status(
+                    execution_id,
+                    echo_agent::agent::ExecutionStatusKind::Settled,
+                    1,
+                ),
+            ]
+        }
+
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(TaskRuntimeStore::open_for_workspace(
+            directory.path(),
+            "projection-debt-workspace",
+        )?);
+        let _resources = store.test_resource_scope();
+        let run_id = seed_direct_run(&store).map_err(anyhow::Error::msg)?;
+        let run = store
+            .get_run(&run_id)?
+            .ok_or_else(|| anyhow::anyhow!("projection-debt run missing"))?;
+        let turn = "projection-debt-turn";
+        store.configure_run_continuation(&run_id, true, false, None, None)?;
+        assert!(
+            matches!(
+                store.claim_run_turn(
+                    &run_id,
+                    turn,
+                    RunTurnOrigin::User,
+                    TurnVisibility::Visible
+                )?,
+                super::super::store::RunTurnClaimOutcome::Started(_)
+            ),
+            "projection-debt fixture must enter its real RunTurn"
+        );
+        let execution = "projection-debt-execution";
+        // message_id 必须与 owned journal 的 root_turn_id 相同（append 校验）；
+        // run id 与 execution id 保持在原身份上。
+        let identity = EventIdentity::for_chat(
+            Some(run.conversation_id.clone()),
+            turn,
+            turn,
+            Some(run_id.clone()),
+        )?
+        .with_execution_id(execution)?;
+        let database = store
+            .sqlite_database()
+            .ok_or_else(|| anyhow::anyhow!("projection-debt original SQL owner missing"))?;
+        let chat_events = Arc::new(crate::chat_event_log::ChatEventLog::from_database(
+            database,
+        )?);
+        // 不可用的 tool detail repository：每次投影读都会 Err，真实工具结果未写。
+        let blocked = directory.path().join("blocked-tool-details");
+        std::fs::write(
+            &blocked,
+            b"file where a tool-detail repository directory is needed",
+        )?;
+        let unavailable = Arc::new(
+            crate::tool_execution::ToolExecutionRepository::without_initialization(blocked.clone()),
+        );
+        assert!(unavailable.database_id().is_err());
+        let projection_owner = crate::tool_execution_projection::ToolProjectionOwner::retained(
+            unavailable,
+            Some(store.clone()),
+            chat_events.clone(),
+            (),
+        );
+        let blocking = TaskRuntimeOperation::new(store.clone());
+        let native_source = store.bind_native_primary_source(&run.run_id, &identity)?;
+        let sink = EkoAgentTurnSink::for_run_scoped(
+            &run,
+            turn,
+            blocking.clone(),
+            HashSet::new(),
+            None,
+            (
+                None,
+                Some(projection_owner),
+                CancellationToken::new(),
+                Vec::new(),
+            ),
+            (native_source, identity.clone()),
+        );
+        let request = TurnRequest::new(identity, "projection debt fixture").mode(TurnMode::Execute);
+        let receipt = AgentTurnDriver
+            .drive(
+                &ScriptedTurnAgent::new(tool_result_then_settled, execution),
+                request,
+                &sink,
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert!(
+            matches!(&receipt.outcome, TurnOutcome::Completed),
+            "a tool-detail observation read failure must not change the original turn outcome: {receipt:?}"
+        );
+        // 已确认的最终正文仍由原 Settled 保留（不是观察失败改写的完成原因）。
+        assert_eq!(
+            receipt.final_answer.as_deref(),
+            Some("original final answer"),
+            "confirmed final payload missing from the completed receipt"
+        );
+        // 原 ToolResult 事件在投影读失败前已发布到原 chat journal。
+        let replay = chat_events.replay(&run.workspace_id, Some(&run.conversation_id), turn, 0)?;
+        assert!(
+            replay.events.iter().any(|envelope| matches!(
+                &envelope.payload,
+                crate::chat_driver::ChatDriverEvent::Agent(event)
+                    if matches!(
+                        &event.payload,
+                        AgentEvent::ToolResult { call_id, .. }
+                            if call_id == "detail-observation-failure"
+                    )
+            )),
+            "original tool result event was not published before the observation failure"
+        );
+        // 投影读失败单列为生命周期债务，不静默消失。
+        let supervisor = store.operation_supervisor();
+        let failures = {
+            let state = supervisor
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.orphan_failures.clone()
+        };
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.contains("observe original primary run tool detail")),
+            "tool-detail observation failure must be recorded as lifecycle debt: {failures:?}"
+        );
+        if let Some(publication) = sink.run_turn.as_ref() {
+            publication.close().await?;
+        }
+        Ok(())
+    }
 }

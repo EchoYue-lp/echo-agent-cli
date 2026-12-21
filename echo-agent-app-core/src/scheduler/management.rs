@@ -1,11 +1,11 @@
 //! Lossless GUI projections of original scheduler receipts. This module never
 //! admits/retries occurrences, parses callback result strings, or creates runs.
 
-use chrono::{DateTime, FixedOffset, Local, Offset, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use echo_agent::scheduler::{
-    SchedulerCommitOutcome, SchedulerEditError, SchedulerHistoryPage, SchedulerHistoryReadError,
-    SchedulerManualCause, SchedulerManualError, SchedulerManualReceipt, SchedulerOccurrenceRef,
-    SchedulerSettlementRecord,
+    PreviewError, ScheduleInput, SchedulerCommitOutcome, SchedulerEditError, SchedulerHistoryPage,
+    SchedulerHistoryReadError, SchedulerManualCause, SchedulerManualError, SchedulerManualReceipt,
+    SchedulerOccurrenceRef, SchedulerSettlementRecord, TaskTimezone, preview,
 };
 use serde_json::{Value, json};
 
@@ -25,6 +25,9 @@ pub struct SchedulerTaskView {
     pub next_run_local: Option<String>,
     pub timezone_label: String,
     pub workspace_id: Option<String>,
+    /// 05b: the schedule is valid but has no future occurrence (e.g. an expired
+    /// one-off). Kept separate from an invalid schedule.
+    pub expired: bool,
 }
 
 /// Backend-owned preview of a cron expression before creating a task.
@@ -35,91 +38,92 @@ pub struct SchedulerSchedulePreview {
     pub next_run: Option<String>,
     pub next_run_local: Option<String>,
     pub timezone_label: String,
+    /// 05b: framework preview facts for 05d (kind, normalized expression and
+    /// the stored timezone). `None` on rejection.
+    pub kind: Option<String>,
+    pub cron_expr: Option<String>,
+    pub timezone: Option<String>,
+    pub offset_seconds: Option<i32>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) enum TaskTimezone {
-    Local,
-    Utc,
-    Fixed(FixedOffset),
-}
-
-pub(super) fn parse_timezone(value: &str) -> Option<TaskTimezone> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed != value {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "local" {
-        return Some(TaskTimezone::Local);
-    }
-    if lower == "utc" || lower == "z" {
-        return Some(TaskTimezone::Utc);
-    }
-    let offset = trimmed
-        .strip_prefix("UTC")
-        .or_else(|| trimmed.strip_prefix("utc"))
-        .unwrap_or(trimmed);
-    let (sign, rest) = if let Some(rest) = offset.strip_prefix('+') {
-        (1, rest)
-    } else {
-        let rest = offset.strip_prefix('-')?;
-        (-1, rest)
-    };
-    let (hours, minutes) = rest.split_once(':')?;
-    if hours.len() != 2
-        || minutes.len() != 2
-        || !hours
-            .bytes()
-            .chain(minutes.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let hours: i32 = hours.parse().ok()?;
-    let minutes: i32 = minutes.parse().ok()?;
-    if hours > 23 || minutes > 59 {
-        return None;
-    }
-    let total_minutes = sign * (hours * 60 + minutes);
-    if !(-12 * 60..=14 * 60).contains(&total_minutes) {
-        return None;
-    }
-    FixedOffset::east_opt(total_minutes * 60).map(TaskTimezone::Fixed)
-}
-
-fn offset_label(offset: FixedOffset) -> String {
-    let seconds = offset.local_minus_utc();
-    let sign = if seconds < 0 { '-' } else { '+' };
-    let minutes = seconds.unsigned_abs() / 60;
+fn offset_label(offset_seconds: i32) -> String {
+    let sign = if offset_seconds < 0 { '-' } else { '+' };
+    let minutes = offset_seconds.unsigned_abs() / 60;
     format!("UTC{sign}{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
-fn timezone_label(zone: TaskTimezone, reference: DateTime<Utc>) -> String {
+fn timezone_label(zone: TaskTimezone, offset_seconds: i32) -> String {
     match zone {
-        TaskTimezone::Local => format!(
-            "本机时区（{}）",
-            offset_label(reference.with_timezone(&Local).offset().fix())
-        ),
+        TaskTimezone::Local => format!("本机时区（{}）", offset_label(offset_seconds)),
         TaskTimezone::Utc => "UTC".to_string(),
-        TaskTimezone::Fixed(offset) => offset_label(offset),
+        TaskTimezone::Fixed(_) => offset_label(offset_seconds),
     }
 }
 
-fn format_local_instant(zone: TaskTimezone, instant: DateTime<Utc>) -> String {
-    match zone {
-        TaskTimezone::Local => instant
-            .with_timezone(&Local)
-            .to_rfc3339_opts(SecondsFormat::Secs, false),
-        TaskTimezone::Utc => instant.to_rfc3339_opts(SecondsFormat::Secs, true),
-        TaskTimezone::Fixed(offset) => instant
-            .with_timezone(&offset)
-            .to_rfc3339_opts(SecondsFormat::Secs, false),
+fn task_timezone_label(task: &CronTask, now: DateTime<Utc>) -> String {
+    match TaskTimezone::parse(&task.timezone) {
+        Some(zone) => timezone_label(zone, zone.offset_seconds_at(now)),
+        None => task.timezone.clone(),
     }
 }
 
-fn format_utc_instant(instant: DateTime<Utc>) -> String {
-    instant.to_rfc3339_opts(SecondsFormat::Secs, true)
+fn preview_error_text(error: PreviewError) -> String {
+    match error {
+        PreviewError::InvalidCron => "无效的 Cron 表达式".to_string(),
+        PreviewError::InvalidTimezone => "无效的时区".to_string(),
+        PreviewError::Expired => "该计划没有下一次执行时间".to_string(),
+        other => format!("无效的定时设置：{other}"),
+    }
+}
+
+/// 05b: backend-owned preview of any schedule input using the framework
+/// `preview` contract (cron / one-off at / aligned interval).
+pub fn preview_input(
+    input: ScheduleInput<'_>,
+    timezone: &str,
+    now: DateTime<Utc>,
+) -> SchedulerSchedulePreview {
+    match preview(input, timezone, now) {
+        Ok(preview) => {
+            let zone = TaskTimezone::parse(timezone).unwrap_or(TaskTimezone::Utc);
+            SchedulerSchedulePreview {
+                valid: true,
+                error: None,
+                next_run: Some(preview.next_utc.to_rfc3339_opts(SecondsFormat::Secs, true)),
+                next_run_local: Some(
+                    preview
+                        .next_local
+                        .to_rfc3339_opts(SecondsFormat::Secs, false),
+                ),
+                timezone_label: timezone_label(zone, preview.offset_seconds),
+                kind: Some(preview.kind.as_str().to_string()),
+                cron_expr: Some(preview.cron_expr),
+                timezone: Some(preview.timezone),
+                offset_seconds: Some(preview.offset_seconds),
+            }
+        }
+        Err(error) => SchedulerSchedulePreview {
+            valid: false,
+            error: Some(preview_error_text(error)),
+            next_run: None,
+            next_run_local: None,
+            timezone_label: timezone.to_string(),
+            kind: None,
+            cron_expr: None,
+            timezone: None,
+            offset_seconds: None,
+        },
+    }
+}
+
+/// Compatibility wrapper kept for the existing Tauri preview command.
+pub fn preview_schedule(
+    cron_expr: &str,
+    timezone: Option<&str>,
+    now: DateTime<Utc>,
+) -> SchedulerSchedulePreview {
+    let timezone = timezone.unwrap_or(echo_agent::scheduler::DEFAULT_TIMEZONE);
+    preview_input(ScheduleInput::Cron(cron_expr), timezone, now)
 }
 
 fn view_fields(
@@ -130,70 +134,47 @@ fn view_fields(
     Option<String>,
     Option<String>,
     String,
+    bool,
 ) {
-    let zone = parse_timezone(&task.timezone);
-    let next = task.next_run_after(&now);
-    let label = zone
-        .map(|zone| timezone_label(zone, next.unwrap_or(now)))
-        .unwrap_or_else(|| task.timezone.clone());
-    let local = match (zone, next) {
-        (Some(zone), Some(instant)) => Some(format_local_instant(zone, instant)),
-        _ => None,
-    };
-    (next, local, next.map(format_utc_instant), label)
+    match preview(
+        ScheduleInput::Cron(task.cron_expr.as_str()),
+        &task.timezone,
+        now,
+    ) {
+        Ok(preview) => {
+            let zone = TaskTimezone::parse(&task.timezone).unwrap_or(TaskTimezone::Utc);
+            (
+                Some(preview.next_utc),
+                Some(
+                    preview
+                        .next_local
+                        .to_rfc3339_opts(SecondsFormat::Secs, false),
+                ),
+                Some(preview.next_utc.to_rfc3339_opts(SecondsFormat::Secs, true)),
+                timezone_label(zone, preview.offset_seconds),
+                false,
+            )
+        }
+        Err(error) => (
+            None,
+            None,
+            None,
+            task_timezone_label(task, now),
+            matches!(error, PreviewError::Expired),
+        ),
+    }
 }
 
 /// Project the current task with backend-calculated next execution facts.
 pub fn task_view(task: &CronTask, now: DateTime<Utc>) -> SchedulerTaskView {
-    let (_next, next_run_local, next_run, timezone_label) = view_fields(task, now);
+    let (_next, next_run_local, next_run, timezone_label, expired) = view_fields(task, now);
     SchedulerTaskView {
         task: task.clone(),
         next_run,
         next_run_local,
         timezone_label,
         workspace_id: super::task_workspace_id(task).ok(),
-    }
-}
-
-/// Validate a cron expression/timezone and calculate the real next occurrence.
-///
-/// This is the single preview used by the GUI form; it invokes the framework's
-/// standard-weekday and timezone semantics instead of duplicating them in TS.
-pub fn preview_schedule(
-    cron_expr: &str,
-    timezone: Option<&str>,
-    now: DateTime<Utc>,
-) -> SchedulerSchedulePreview {
-    let mut task = CronTask::new("", cron_expr, "");
-    if let Some(timezone) = timezone {
-        task.timezone = timezone.to_string();
-    }
-    let invalid = |error: String| SchedulerSchedulePreview {
-        valid: false,
-        error: Some(error),
-        next_run: None,
-        next_run_local: None,
-        timezone_label: task.timezone.clone(),
-    };
-    if !task.validate_cron() {
-        return invalid("无效的 Cron 表达式".to_string());
-    }
-    if !task.validate_timezone() {
-        return invalid(format!("无效的时区：{}", task.timezone));
-    }
-    let Some(next) = task.next_run_after(&now) else {
-        return invalid("该计划没有下一次执行时间".to_string());
-    };
-    let zone = parse_timezone(&task.timezone);
-    let label = zone
-        .map(|zone| timezone_label(zone, next))
-        .unwrap_or_else(|| task.timezone.clone());
-    SchedulerSchedulePreview {
-        valid: true,
-        error: None,
-        next_run: Some(format_utc_instant(next)),
-        next_run_local: zone.map(|zone| format_local_instant(zone, next)),
-        timezone_label: label,
+        expired,
     }
 }
 
@@ -248,6 +229,7 @@ pub fn manual_receipt_view(result: Result<SchedulerManualReceipt, SchedulerManua
                 SchedulerManualCause::NotFound => "not_found",
                 SchedulerManualCause::Disabled => "disabled",
                 SchedulerManualCause::Closed => "closed",
+                SchedulerManualCause::DefinitionConflict => "definition_conflict",
                 SchedulerManualCause::Authority(_) => "authority_unavailable",
                 SchedulerManualCause::Callback(_) => "callback_failed",
                 SchedulerManualCause::PhysicalSettlement(_) => "physical_settlement_unknown",
@@ -306,7 +288,7 @@ pub fn occurrence_run_view(
         return json!({"run":Value::Null,"lookup":"store_unavailable"});
     };
     let conversation = super::cron_conversation_id(&occurrence.task_id, &occurrence.occurrence_id);
-    match store.list_runs_for_conversation(&conversation) {
+    match store.occurrence_candidates(&conversation) {
         Ok(runs) if runs.len() == 1 => {
             let run = runs.into_iter().next();
             json!({"run":run.map(|run| json!({"run_id":run.run_id,"workspace_id":run.workspace_id,
@@ -478,6 +460,48 @@ mod tests {
                 .and_then(Value::as_str),
             Some(u64::MAX.to_string().as_str())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn occurrence_candidates_preserve_lookup_and_original_conversation() -> anyhow::Result<()> {
+        use crate::tasks::task_runtime::{AttendedMode, DomainProfile, TaskRuntimeStore};
+        let store = TaskRuntimeStore::new_in_memory()?;
+        let occurrence = SchedulerOccurrenceRef {
+            task_id: "report".into(),
+            occurrence_id: "slot-a".into(),
+            definition_id: "def-1".into(),
+            scheduled_at: Utc::now(),
+            trigger: echo_agent::scheduler::SchedulerTrigger::Manual,
+        };
+        let add = |id: &str, conversation: &str| {
+            store.create_run_for_active_workspace(
+                id,
+                conversation,
+                id,
+                DomainProfile::General,
+                "summary",
+                "cron",
+                AttendedMode::Unattended,
+            )
+        };
+        let view = || occurrence_run_view(Some(&store), &occurrence);
+        assert_eq!(
+            occurrence_run_view(None, &occurrence)["lookup"],
+            "store_unavailable"
+        );
+        add("other", "cron:report:slot-b")?;
+        assert_eq!(view(), json!({"lookup":"not_created","run":null}));
+        let conversation =
+            crate::scheduler::cron_conversation_id(&occurrence.task_id, &occurrence.occurrence_id);
+        add("one", &conversation)?;
+        assert_eq!(view()["lookup"], "found");
+        assert_eq!(view()["run"]["run_id"], "one");
+        for id in ["two", "three"] {
+            add(id, &conversation)?;
+            assert_eq!(view(), json!({"lookup":"ambiguous","run":null}));
+        }
+        assert_eq!(store.list_runs_for_conversation(&conversation)?.len(), 3);
         Ok(())
     }
 }

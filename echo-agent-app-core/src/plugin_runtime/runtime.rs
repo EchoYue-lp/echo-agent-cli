@@ -1103,7 +1103,9 @@ impl PluginRuntimeService {
                 let mut errors = Vec::new();
                 let mut remaining = Vec::new();
                 for task in snapshot {
-                    if let Err(error) = scheduler.remove_task_exact(&task.id).await {
+                    if let Err(error) =
+                        crate::scheduler::apply_plugin_monitor_retire(&scheduler, &task.id).await
+                    {
                         errors.push(format!(
                             "Failed to remove plugin monitor '{}': {error}",
                             task.name

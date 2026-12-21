@@ -126,6 +126,11 @@ pub struct ManagedMemoryMutation {
     pub entry: Option<ManagedMemoryRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Prompt-projection settlement for this mutation. `Some(Degraded)` means
+    /// the memory value was already written but the display snapshot still
+    /// needs a projection retry; callers must not re-apply the memory change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projection: Option<super::projection::MemoryProjectionSettlementReceipt>,
 }
 
 impl ManagedMemoryMutation {
@@ -134,6 +139,7 @@ impl ManagedMemoryMutation {
             status: ManagedMemoryMutationStatus::StaleScope,
             entry: None,
             message: Some("The workspace changed. Reload the memory list.".to_string()),
+            projection: None,
         }
     }
 }

@@ -5049,4 +5049,138 @@ mod tests {
         pool.shutdown().await.map_err(anyhow::Error::msg)?;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn workspace_primary_and_pool_inherit_scheduler_tools_once_per_catalog() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let events = Arc::new(
+            crate::chat_event_log::ChatEventLog::open(
+                temp.path().join("scheduler-tools-seed-events"),
+                Default::default(),
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let (seed, seed_cells, seed_io) =
+            bind_workspace_seed_services(create_test_pool(3, false).await?, events)?;
+        let seed = Arc::new(seed);
+        let program = crate::tool_assembly::test_primary_tool_program();
+        let global = seed
+            .bind_primary_tool_program(program.clone())
+            .await
+            .ok_or_else(|| "global scheduler tools were not assembled".to_string())?;
+        assert!(matches!(
+            global.outcome,
+            crate::tool_assembly::PrimaryToolInstallOutcome::Installed {
+                first: true,
+                added: 6,
+                replaced: 0
+            }
+        ));
+        let reused = seed
+            .bind_primary_tool_program(program.clone())
+            .await
+            .ok_or_else(|| "global scheduler tools unavailable on reuse".to_string())?;
+        assert_eq!(
+            reused.outcome,
+            crate::tool_assembly::PrimaryToolInstallOutcome::Reused
+        );
+
+        let root = temp.path().join("scheduler-tools-workspace");
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        let now = chrono::Utc::now();
+        let workspace = crate::workspace::Workspace {
+            id: crate::workspace::WorkspaceId::from_name("scheduler-tools"),
+            name: "Scheduler tools".to_string(),
+            root: root.clone(),
+            project_root: None,
+            kind: WorkspaceKind::General,
+            metadata: crate::workspace::WorkspaceMetadata::new(
+                crate::workspace::ProjectLocation::Local { path: root.clone() },
+            ),
+            product_data_generation: String::new(),
+            created_at: now,
+            last_active: now,
+        };
+        let registry = crate::workspace::runtime::WorkspaceRuntimeRegistry::new();
+        let host = registry
+            .get_or_open(workspace)
+            .await
+            .map_err(|error| error.to_string())?;
+        let runtime = host
+            .get_or_open_execution(&seed)
+            .await
+            .map_err(|error| error.to_string())?;
+        let seed_primary = seed
+            .primary_agent()
+            .await
+            .map_err(|error| error.to_string())?;
+        let workspace_primary = runtime.primary_agent();
+        let seed_names = seed_primary.read(|agent| agent.tool_names()).await;
+        let workspace_names = workspace_primary.read(|agent| agent.tool_names()).await;
+        for name in crate::tool_assembly::PRIMARY_SCHEDULER_TOOL_NAMES {
+            assert!(
+                seed_names.iter().any(|current| current == name),
+                "global primary missing {name}"
+            );
+            assert!(
+                workspace_names.iter().any(|current| current == name),
+                "workspace primary missing {name}"
+            );
+            assert_eq!(
+                workspace_names
+                    .iter()
+                    .filter(|current| current.as_str() == *name)
+                    .count(),
+                1,
+                "workspace primary duplicated {name}"
+            );
+        }
+        let workspace_visible = crate::tool_exposure::initial_visible_tools(&workspace_names);
+        for name in crate::tool_assembly::PRIMARY_SCHEDULER_TOOL_NAMES {
+            assert!(
+                workspace_visible.contains(*name),
+                "workspace first turn lacks {name}"
+            );
+        }
+
+        let lease = runtime
+            .pool()
+            .acquire("scheduler-tools-conversation")
+            .await
+            .map_err(|error| error.to_string())?;
+        let pooled_names = lease.agent().read(|agent| agent.tool_names()).await;
+        for name in crate::tool_assembly::PRIMARY_SCHEDULER_TOOL_NAMES {
+            assert!(
+                pooled_names.iter().any(|current| current == name),
+                "pooled agent missing {name}"
+            );
+        }
+        let seed_manager = seed_primary
+            .read(|agent| agent.tool_manager().clone())
+            .await;
+        let workspace_manager = workspace_primary
+            .read(|agent| agent.tool_manager().clone())
+            .await;
+        assert!(!Arc::ptr_eq(&seed_manager, &workspace_manager));
+        let pooled_manager = lease
+            .agent()
+            .read(|agent| agent.tool_manager().clone())
+            .await;
+        for name in crate::tool_assembly::PRIMARY_SCHEDULER_TOOL_NAMES {
+            let primary_tool = workspace_manager
+                .get_tool(name)
+                .ok_or_else(|| format!("workspace primary lost {name}"))?;
+            let pooled_tool = pooled_manager
+                .get_tool(name)
+                .ok_or_else(|| format!("pooled agent lost {name}"))?;
+            assert!(
+                Arc::ptr_eq(&primary_tool, &pooled_tool),
+                "pooled {name} is a second registration"
+            );
+        }
+        drop(lease);
+        seed_cells.shutdown().await?;
+        seed_io.join_shutdown().await?;
+        Ok(())
+    }
 }

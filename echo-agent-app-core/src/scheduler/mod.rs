@@ -5,14 +5,23 @@
 //! `runner` provides the CLI-specific [`runner::build_occurrence_fire_fn`]
 //! adapter；`schedule_sqlite` 是调度配置/触发实例业务表的 SQLite 后端。
 
+mod binding;
 mod definition_sqlite;
 pub mod management;
 pub mod notifications;
 pub mod runner;
 pub(crate) mod runtime_binding;
 pub mod schedule_sqlite;
+mod service;
+#[cfg(all(test, feature = "channels"))]
+mod service_tests;
 pub(crate) mod tools;
 pub use definition_sqlite::SqliteCronDefinitionStore;
+pub use service::{CommitQuery, ScheduleCaller, ScheduleService, TaskSnapshot};
+pub(crate) use service::{apply_plugin_monitor_create, apply_plugin_monitor_retire};
+pub use tools::schema::{
+    CreateInput, PauseInput, ScheduleSpec, SelectorInput, TaskSelector, UpdateInput,
+};
 
 pub use echo_agent::scheduler::{CronTask, CronTaskStatus, CronTaskStore};
 pub use runner::{
@@ -80,10 +89,7 @@ pub fn set_task_workspace_metadata(task: &mut CronTask, workspace_id: &str) -> R
 /// plugin lifecycle. Model-facing schedule tools must not list, edit, pause or
 /// delete them even though they share the original scheduler runner.
 pub fn is_plugin_monitor_task(task: &CronTask) -> bool {
-    task.id
-        .rsplit_once(':')
-        .map_or(task.id.as_str(), |(_, scoped_id)| scoped_id)
-        .starts_with("plugin-")
+    task.id.split(':').any(|part| part.starts_with("plugin-"))
 }
 
 /// Conversation-id prefix owned by the cron scheduler adapter.

@@ -23,7 +23,6 @@ import {
   History,
 } from 'lucide-react';
 import { BrandIcon } from '../common/BrandIcon';
-import { ArchivedConversationsDialog } from '../sessions/ArchivedConversationsDialog';
 import { CheckpointDialog } from '../sessions/CheckpointDialog';
 import { useUiStore } from '../../stores/uiStore';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
@@ -35,7 +34,7 @@ import type { TaskRun } from '../../generated';
 import { useTaskRuntimeStore } from '../../stores/taskRuntimeStore';
 import { useContextPaneStore } from '../../stores/contextPaneStore';
 import { taskRunSourceLabel } from '../../lib/taskRunPresentation';
-import { fileSystem } from '../../lib/tauri-bridge';
+import { errorMessage, fileSystem } from '../../lib/tauri-bridge';
 import { workspaceIdForView, GLOBAL_WORKSPACE_ID } from '../../lib/viewAddress';
 import { workspaceLocationLabel, workspaceIsRemote } from '../../lib/workspacePresentation';
 import { useToastStore } from '../../stores/toastStore';
@@ -51,6 +50,8 @@ function ConversationTitleButton({
   children,
   onOpen,
   onRename,
+  onArchive,
+  archiveLabel,
 }: {
   title: string;
   label: string;
@@ -59,11 +60,13 @@ function ConversationTitleButton({
   children: ReactNode;
   onOpen: () => void;
   onRename?: (title: string) => Promise<void>;
+  onArchive?: (event: React.MouseEvent) => void;
+  archiveLabel?: string;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ left: number; top: number } | null>(null);
   const [saving, setSaving] = useState(false);
-  const button = useRef<HTMLButtonElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
   const startEditing = () => {
     setMenu(null);
     setDraft(title);
@@ -115,44 +118,62 @@ function ConversationTitleButton({
       </form>
     );
   }
+  const button = (
+    <button
+      ref={buttonRef}
+      type="button"
+      className={className}
+      aria-label={label}
+      title={tooltip}
+      onClick={(event) => {
+        if (event.detail <= 1) onOpen();
+      }}
+      onDoubleClick={onRename ? startEditing : undefined}
+      onContextMenu={
+        onRename
+          ? (event) => {
+              event.preventDefault();
+              openMenu(event.clientX, event.clientY);
+            }
+          : undefined
+      }
+      onKeyDown={
+        onRename
+          ? (event) => {
+              if (event.key === 'F2') {
+                event.preventDefault();
+                startEditing();
+              }
+              if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                event.preventDefault();
+                const bounds = event.currentTarget.getBoundingClientRect();
+                openMenu(bounds.left, bounds.bottom);
+              }
+            }
+          : undefined
+      }
+    >
+      {children}
+    </button>
+  );
   return (
     <>
-      <button
-        ref={button}
-        type="button"
-        className={className}
-        aria-label={label}
-        title={tooltip}
-        onClick={(event) => {
-          if (event.detail <= 1) onOpen();
-        }}
-        onDoubleClick={onRename ? startEditing : undefined}
-        onContextMenu={
-          onRename
-            ? (event) => {
-                event.preventDefault();
-                openMenu(event.clientX, event.clientY);
-              }
-            : undefined
-        }
-        onKeyDown={
-          onRename
-            ? (event) => {
-                if (event.key === 'F2') {
-                  event.preventDefault();
-                  startEditing();
-                }
-                if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
-                  event.preventDefault();
-                  const bounds = event.currentTarget.getBoundingClientRect();
-                  openMenu(bounds.left, bounds.bottom);
-                }
-              }
-            : undefined
-        }
-      >
-        {children}
-      </button>
+      {onArchive ? (
+        <div className="group relative">
+          {button}
+          <button
+            type="button"
+            onClick={onArchive}
+            className="absolute right-1 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-[var(--text-tertiary)] opacity-0 transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+            aria-label={archiveLabel ?? '归档任务'}
+            title="归档任务"
+          >
+            <Archive size={12} />
+          </button>
+        </div>
+      ) : (
+        button
+      )}
       {menu && (
         <button
           type="button"
@@ -164,7 +185,7 @@ function ConversationTitleButton({
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
               setMenu(null);
-              button.current?.focus();
+              buttonRef.current?.focus();
             }
           }}
         >
@@ -261,7 +282,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
     conversationId: string;
     title: string;
   } | null>(null);
-  const [archivedConversationsOpen, setArchivedConversationsOpen] = useState(false);
   const recentScopes = useMemo(
     () => [
       {
@@ -835,6 +855,26 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
     }
   };
 
+  const handleArchiveRecentTask = async (task: RecentTask, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (task.hasConversation === false) return;
+    try {
+      const activeWorkspaceId = workspaceIdForView(useWorkspaceStore.getState().current?.id);
+      if (activeWorkspaceId === task.workspaceId) {
+        await archiveConversation(task.conversation.conversation_id);
+      } else {
+        await conversationApi.setArchived(
+          task.workspaceId,
+          task.conversation.conversation_id,
+          true
+        );
+      }
+      setRecentTitleRefresh((revision) => revision + 1);
+    } catch (error) {
+      useToastStore.getState().addToast('error', `归档会话失败：${errorMessage(error)}`);
+    }
+  };
+
   const handleDeleteSideConversation = async (
     id: string,
     title: string,
@@ -1078,7 +1118,13 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
                           setRecentTitleRefresh((revision) => revision + 1);
                         }
                   }
-                  className={`group flex min-h-8 w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--bg-sidebar-hover)] focus-visible:bg-[var(--bg-sidebar-hover)] ${activeConvId === task.conversation.conversation_id && (current?.id ?? GLOBAL_WORKSPACE_ID) === task.workspaceId ? 'font-medium text-[var(--text-primary)]' : ''}`}
+                  onArchive={
+                    task.hasConversation !== false
+                      ? (event) => void handleArchiveRecentTask(task, event)
+                      : undefined
+                  }
+                  archiveLabel={`归档任务 ${task.conversation.title || '新任务'}，${task.workspaceName}`}
+                  className={`group flex min-h-8 w-full items-center gap-2.5 rounded-lg px-3 py-1.5 pr-9 text-left text-[13px] transition-colors hover:bg-[var(--bg-sidebar-hover)] focus-visible:bg-[var(--bg-sidebar-hover)] ${activeConvId === task.conversation.conversation_id && (current?.id ?? GLOBAL_WORKSPACE_ID) === task.workspaceId ? 'font-medium text-[var(--text-primary)]' : ''}`}
                 >
                   <MessageSquare size={13} className="shrink-0 text-[var(--text-tertiary)]" />
                   <span className="min-w-0 flex-1">
@@ -1439,16 +1485,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
             </div>
           );
         })}
-        <button
-          type="button"
-          onClick={() => setArchivedConversationsOpen(true)}
-          className="mt-1 flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-[13px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]"
-          title="查看、恢复或永久删除已归档会话"
-          aria-label="已归档会话"
-        >
-          <Archive size={13} />
-          已归档会话
-        </button>
       </div>
 
       {/* Bottom actions */}
@@ -1468,9 +1504,6 @@ export function LeftSidebar({ onNewTask }: { onNewTask: () => void }) {
           设置
         </button>
       </div>
-      {archivedConversationsOpen && (
-        <ArchivedConversationsDialog onClose={() => setArchivedConversationsOpen(false)} />
-      )}
       {checkpointTarget && (
         <CheckpointDialog
           workspaceId={checkpointTarget.workspaceId}

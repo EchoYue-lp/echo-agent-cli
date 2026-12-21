@@ -3,6 +3,7 @@ import { Ellipsis, Bell } from 'lucide-react';
 import { Brand } from '../channels/ChannelCatalog';
 import { notificationNames, WeixinNotificationResult } from './NotificationReceipt';
 export { WeixinNotificationResult } from './NotificationReceipt';
+import type { NotificationObservation } from './NotificationReceipt';
 import {
   manualNotification,
   NotificationPicker,
@@ -10,6 +11,8 @@ import {
 } from './NotificationPicker';
 import {
   weixinNotificationApi,
+  type SchedulerBindingSummary,
+  type SchedulerTaskVersion,
   type WeixinNotificationConfiguration as Config,
 } from '../../api/endpoints';
 type Task = {
@@ -17,8 +20,15 @@ type Task = {
   definition_id: string;
   workspace_id?: string | null;
   recent_notification_run?: { run_id: string; workspace_id: string };
+  binding?: SchedulerBindingSummary;
+  version?: SchedulerTaskVersion;
 };
-type Props = { task: Task; onChanged?: () => void };
+type Props = {
+  task: Task;
+  binding?: SchedulerBindingSummary;
+  onChanged?: () => void;
+  onObservation?: (observation: NotificationObservation) => void;
+};
 
 function boundChannel(c: Config) {
   return c.source_im ?? (c.wecom ? 'wecom' : c.enabled ? 'weixin' : null);
@@ -36,6 +46,24 @@ function summary(c: Config) {
   );
 }
 
+/** 05d: the list row carries a batch binding summary; the detailed config is
+ * only read when the user actually opens the picker/clear flow. */
+function bindingSummary(binding: SchedulerBindingSummary | undefined) {
+  if (!binding) return '正在读取…';
+  switch (binding.state) {
+    case 'bound':
+      return binding.description ?? '已绑定';
+    case 'unbound':
+      return '待设置';
+    case 'legacy_reselect':
+      return binding.problem ?? '请重新选择通知目标';
+    case 'invalid':
+      return binding.problem ?? '通知目标失效';
+    default:
+      return '推送状态待确认';
+  }
+}
+
 export function WeixinNotificationConfiguration(props: Props) {
   const { task } = props;
   return (
@@ -46,7 +74,7 @@ export function WeixinNotificationConfiguration(props: Props) {
   );
 }
 
-function NotificationSettings({ task, onChanged }: Props) {
+function NotificationSettings({ task, binding: listedBinding, onChanged, onObservation }: Props) {
   const [configuration, setConfiguration] = useState<Config | null>(null);
   const [mode, show] = useState<'summary' | 'edit' | 'clear'>('summary');
   const [draft, change] = useState<NotificationDraft>(manualNotification);
@@ -64,6 +92,11 @@ function NotificationSettings({ task, onChanged }: Props) {
   const recent = task.recent_notification_run;
   const editing = mode === 'edit';
   const { id, definition_id: definition } = task;
+  const binding = listedBinding ?? task.binding;
+  const hasSummary = binding !== undefined;
+  const hasBinding = configuration
+    ? Boolean(boundChannel(configuration))
+    : binding?.state === 'bound';
 
   const read = useCallback(async () => {
     if (saving.current || refreshing.current) return;
@@ -81,14 +114,30 @@ function NotificationSettings({ task, onChanged }: Props) {
     }
   }, [id, definition]);
 
+  // 05d：详情只在打开编辑/解除确认时按需读取（summary 行不请求 configuration）。
+  const loadDetail = useCallback(async (): Promise<Config | null> => {
+    const gen = ++generation.current;
+    try {
+      const next = await weixinNotificationApi.configuration(id, definition);
+      if (gen !== generation.current) return null;
+      setConfiguration(next);
+      markUnknown(false);
+      return next;
+    } catch {
+      if (gen === generation.current) markUnknown(true);
+      return null;
+    }
+  }, [id, definition]);
+
   useEffect(() => {
     const invalidate = () => ++generation.current;
-    void read();
+    // 列表摘要足够时挂载不读；重试（attempt > 0）与旧路径仍读同一原配置。
+    if (!hasSummary || attempt > 0) void read();
     return () => {
       invalidate();
       refreshing.current = false;
     };
-  }, [read, attempt]);
+  }, [read, attempt, hasSummary]);
   useEffect(() => {
     if (!unconfirmed || busy) return;
     const timer = setTimeout(() => retry((n) => n + 1), 4000);
@@ -126,22 +175,37 @@ function NotificationSettings({ task, onChanged }: Props) {
   function begin() {
     report('');
     change(manualNotification);
-    show('edit');
+    if (configuration) {
+      show('edit');
+      return;
+    }
+    void loadDetail().then((next) => {
+      if (next) show('edit');
+    });
   }
   async function save(clear = false) {
-    if (!configuration || saving.current || unconfirmed) return;
+    if (saving.current || unconfirmed) return;
+    const config = configuration ?? (await loadDetail());
+    if (!config) return;
     const choice = draft.choice;
-    if (!clear && (!choice || choice.revision !== configuration.revision)) return;
+    if (!clear && (!choice || choice.revision !== config.revision)) return;
     const gen = ++generation.current;
     refreshing.current = false;
     saving.current = true;
     pending(true);
     report('');
     try {
-      const next =
-        clear || !choice || choice.channel === 'weixin'
-          ? await weixinNotificationApi.configure(id, definition, configuration.revision, !clear)
+      const version = task.version;
+      let next: Config;
+      if (clear || !choice || choice.channel === 'weixin') {
+        next = version
+          ? await weixinNotificationApi.configure(id, definition, config.revision, !clear, version)
+          : await weixinNotificationApi.configure(id, definition, config.revision, !clear);
+      } else {
+        next = version
+          ? await weixinNotificationApi.select(id, definition, choice, version)
           : await weixinNotificationApi.select(id, definition, choice);
+      }
       if (gen !== generation.current) return;
       setConfiguration(next);
       markUnknown(false);
@@ -160,8 +224,7 @@ function NotificationSettings({ task, onChanged }: Props) {
         if (gen !== generation.current) return;
         setConfiguration(fresh);
         markUnknown(false);
-        if (boundChannel(fresh) !== current || fresh.revision !== configuration.revision)
-          onChanged?.();
+        if (boundChannel(fresh) !== current || fresh.revision !== config.revision) onChanged?.();
       } catch {
         if (gen === generation.current) markUnknown(true);
       }
@@ -180,16 +243,22 @@ function NotificationSettings({ task, onChanged }: Props) {
           <div>
             <span>推送渠道</span>
             <strong>
-              {unconfirmed ? '正在确认配置…' : configuration ? summary(configuration) : '正在读取…'}
+              {unconfirmed
+                ? '正在确认配置…'
+                : configuration
+                  ? summary(configuration)
+                  : hasSummary
+                    ? bindingSummary(binding)
+                    : '正在读取…'}
             </strong>
           </div>
         </div>
-        {mode === 'summary' && configuration && !unconfirmed && (
+        {mode === 'summary' && (configuration !== null || hasSummary) && !unconfirmed && (
           <div className="notify-controls" ref={actions}>
             <button className="notify-secondary" type="button" onClick={begin}>
-              {current ? '更换' : '设置推送'}
+              {hasBinding ? '更换' : '设置推送'}
             </button>
-            {current && (
+            {hasBinding && (
               <button
                 ref={more}
                 type="button"
@@ -221,7 +290,11 @@ function NotificationSettings({ task, onChanged }: Props) {
       {recent && (
         <div className="notify-last">
           <span>最近投递</span>
-          <WeixinNotificationResult runId={recent.run_id} workspaceId={recent.workspace_id} />
+          <WeixinNotificationResult
+            runId={recent.run_id}
+            workspaceId={recent.workspace_id}
+            onObservation={onObservation}
+          />
         </div>
       )}
       {mode === 'clear' && (

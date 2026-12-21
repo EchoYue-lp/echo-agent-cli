@@ -9,11 +9,16 @@ pub mod dashboard;
 pub mod evidence;
 pub mod hook_fire;
 mod managed_memory;
+pub mod projection;
+pub mod recovery;
 pub mod review_integration;
 pub mod rule_promoter;
+pub mod skill_lifecycle;
 pub mod sqlite_ops;
 
-pub use background_review_owner::{BackgroundReviewReceipt, ReviewTerminal};
+pub use background_review_owner::{
+    BackgroundReviewPass, BackgroundReviewReceipt, BackgroundReviewSettlement, ReviewTerminal,
+};
 pub use dashboard::{ActivityEntry, Dashboard, DashboardMetrics, MemoryStats, ToolDiagnostics};
 pub use evidence::{
     EvidenceAction, EvidenceCandidate, EvidenceCandidateDraft, EvidenceCandidateStatus,
@@ -27,14 +32,17 @@ pub use managed_memory::{
     ManagedMemoryRow, ManagedRuleConflict,
 };
 pub use review_integration::{
-    BackgroundReviewPass, BackgroundReviewSettlement, MemoryProjectionSettlementReceipt,
-    MemoryProjectionSettlementStatus, ReviewGenerationError, ReviewGenerationLease,
-    ReviewIntegration, TriggerDeliveryStatus, discover_echo_agent_dir, format_review_report,
-    workspace_curator,
+    MemoryProjectionSettlementReceipt, MemoryProjectionSettlementStatus, ReviewGenerationError,
+    ReviewGenerationLease, ReviewIntegration, TriggerDeliveryStatus, discover_echo_agent_dir,
+    format_review_report, workspace_curator,
 };
 pub use rule_promoter::{
-    PromotionCriteria, RulePromoter, RulePromotionError, RulePromotionPhase, RulePromotionReceipt,
-    RuleProposal,
+    PromotionCriteria, ReviewedRuleProposal, RuleFileState, RulePromoter, RulePromotionError,
+    RulePromotionPhase, RulePromotionReceipt, RuleProposal, RuleProposalPage, RuleReviewScope,
+};
+pub use skill_lifecycle::{
+    ReviewedSkillDraft, SkillFileState, SkillLifecycleConflict, SkillLifecycleReceipt,
+    SkillMutationState, SkillReviewScope,
 };
 pub use sqlite_ops::{
     EVIDENCE_CANDIDATE_DDL, EvolutionStore, REVIEW_OPERATION_DDL, REVIEW_STATUS_PREPARED,

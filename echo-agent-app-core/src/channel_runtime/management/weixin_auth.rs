@@ -619,11 +619,30 @@ impl ChannelRuntime {
     }
 
     pub async fn weixin_forget(&self, expected_revision: String) -> Result<(), String> {
+        let state = self.state()?;
+        // 等原通知排空时，精确取消仍须能取得 action 并唤醒排在前面的 Confirmed。
+        // 扫码可在不修改配置修订的情况下换挑战，故还要记住原槽的身份。
+        let original_challenge = self
+            .weixin_auth
+            .lock_slot()
+            .as_ref()
+            .map(|slot| slot.id.clone());
+        if state.config.configuration_revision() != expected_revision {
+            return Err("Channel configuration changed; reload before forgetting".to_string());
+        }
+        let _exclusive = self
+            .notification_gates
+            .for_channel(ManagedChannel::Weixin)
+            .write()
+            .await;
         let _action = self.weixin_auth_action.lock().await;
         let _operation = self.operation.lock().await;
-        let state = self.state()?;
         if state.config.configuration_snapshot().await.1 != expected_revision {
             return Err("Channel configuration changed; reload before forgetting".to_string());
+        }
+        if self.weixin_auth.lock_slot().as_ref().map(|slot| &slot.id) != original_challenge.as_ref()
+        {
+            return Err("Weixin challenge changed; reload before forgetting".to_string());
         }
         self.weixin_auth.cancel();
         self.weixin_auth.wait().await?;
@@ -778,6 +797,12 @@ impl ChannelRuntime {
                     return Ok(());
                 }
                 QrStatus::Confirmed(account) => {
+                    // 原发送不持 operation。控制和遗忘可能已拿到写许可并等待本 producer 退出。
+                    let _exclusive = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok(()),
+                        guard = self.notification_gates.for_channel(ManagedChannel::Weixin).write() => guard,
+                    };
                     // Cancellation wins before lock acquisition. No network poll holds operation.
                     let _operation = tokio::select! {biased;_=cancel.cancelled()=>return Ok(()),guard=self.operation.lock()=>guard};
                     if cancel.is_cancelled()
@@ -1083,6 +1108,63 @@ mod tests {
             })
             .await
             .map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forget_waits_for_original_notification_outside_operation() -> anyhow::Result<()> {
+        const NAME: &str = "channel_runtime::management::weixin_auth::tests::forget_waits_for_original_notification_outside_operation";
+        if isolated_forget_process(NAME)? {
+            return Ok(());
+        }
+        let fixture = AuthHttpFixture::new(QrFixtureCase::TimeoutOnce).await?;
+        configure_forget_account(&fixture, account()).await?;
+        let permit = fixture
+            .runtime
+            .try_notification_lease(ManagedChannel::Weixin)
+            .ok_or_else(|| anyhow::anyhow!("missing notification lease"))?;
+        {
+            let forget = fixture
+                .runtime
+                .weixin_forget(fixture.state.config.configuration_revision());
+            tokio::pin!(forget);
+            anyhow::ensure!(futures::poll!(&mut forget).is_pending());
+            anyhow::ensure!(
+                fixture
+                    .runtime
+                    .try_notification_lease(ManagedChannel::Weixin)
+                    .is_none()
+            );
+            anyhow::ensure!(fixture.runtime.operation.try_lock().is_ok());
+            anyhow::ensure!(
+                fixture
+                    .state
+                    .config
+                    .app_config
+                    .read()
+                    .await
+                    .channels
+                    .weixin
+                    .account
+                    .is_some()
+            );
+            drop(permit);
+            tokio::time::timeout(Duration::from_secs(5), forget)
+                .await?
+                .map_err(anyhow::Error::msg)?;
+        }
+        let removed = fixture
+            .state
+            .config
+            .app_config
+            .read()
+            .await
+            .channels
+            .weixin
+            .account
+            .is_none();
+        fixture.close().await?;
+        anyhow::ensure!(removed);
         Ok(())
     }
 
@@ -1617,6 +1699,176 @@ mod tests {
             fixture.close().await?;
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn confirmed_auth_can_cancel_while_original_notification_is_running() -> anyhow::Result<()>
+    {
+        let fixture = AuthHttpFixture::new(QrFixtureCase::HeldConfirmation).await?;
+        let permit = fixture
+            .runtime
+            .try_notification_lease(ManagedChannel::Weixin)
+            .ok_or_else(|| anyhow::anyhow!("missing notification lease"))?;
+        let observed = tokio::time::timeout(Duration::from_secs(5), async {
+            let challenge = fixture.begin(Duration::from_secs(3)).await?;
+            fixture.provider.entered.notified().await;
+            fixture.provider.release.cancel();
+            // 读者已持有许可，只有确认分支排到写队列后，新的读许可才会被拒绝。
+            while fixture
+                .runtime
+                .try_notification_lease(ManagedChannel::Weixin)
+                .is_some()
+            {
+                tokio::task::yield_now().await;
+            }
+            anyhow::ensure!(fixture.runtime.operation.try_lock().is_ok());
+            let status = fixture
+                .runtime
+                .weixin_cancel(challenge)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(status.phase == "cancelled");
+            anyhow::ensure!(
+                fixture
+                    .state
+                    .config
+                    .app_config
+                    .read()
+                    .await
+                    .channels
+                    .weixin
+                    .account
+                    .is_none()
+            );
+            anyhow::ensure!(!fixture.config_path.exists());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        drop(permit);
+        fixture.close().await?;
+        observed?
+    }
+
+    #[tokio::test]
+    async fn queued_forget_does_not_block_cancellation_of_confirmed_challenge() -> anyhow::Result<()>
+    {
+        const NAME: &str = "channel_runtime::management::weixin_auth::tests::queued_forget_does_not_block_cancellation_of_confirmed_challenge";
+        if isolated_forget_process(NAME)? {
+            return Ok(());
+        }
+        let fixture = AuthHttpFixture::new(QrFixtureCase::HeldConfirmation).await?;
+        let observed = tokio::time::timeout(Duration::from_secs(8), async {
+            let permit = fixture
+                .runtime
+                .try_notification_lease(ManagedChannel::Weixin)
+                .ok_or_else(|| anyhow::anyhow!("missing original notification lease"))?;
+            let challenge = fixture.begin(Duration::from_secs(5)).await?;
+            fixture.provider.entered.notified().await;
+            fixture.provider.release.cancel();
+            // 持有读许可时，后继读者被挡住只可能是 Confirmed 已排入写队列。
+            while fixture
+                .runtime
+                .try_notification_lease(ManagedChannel::Weixin)
+                .is_some()
+            {
+                tokio::task::yield_now().await;
+            }
+            let revision = fixture.state.config.configuration_revision();
+            let forget = fixture.runtime.weixin_forget(revision.clone());
+            tokio::pin!(forget);
+            anyhow::ensure!(futures::poll!(&mut forget).is_pending());
+            anyhow::ensure!(fixture.runtime.operation.try_lock().is_ok());
+            let cancelled = fixture
+                .runtime
+                .weixin_cancel(challenge.clone())
+                .await
+                .map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(cancelled.phase == "cancelled");
+            anyhow::ensure!(fixture.settle(&challenge).await?.phase == "cancelled");
+            anyhow::ensure!(fixture.state.config.configuration_revision() == revision);
+            anyhow::ensure!(!fixture.config_path.exists());
+            // 取消及原认证 producer 的结算均已观察到，才允许遗忘继续。
+            drop(permit);
+            forget.await.map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                fixture
+                    .state
+                    .config
+                    .app_config
+                    .read()
+                    .await
+                    .channels
+                    .weixin
+                    .account
+                    .is_none()
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        fixture.close().await?;
+        observed?
+    }
+
+    #[tokio::test]
+    async fn stale_forget_cannot_cancel_a_new_challenge_or_erase_its_account() -> anyhow::Result<()>
+    {
+        const NAME: &str = "channel_runtime::management::weixin_auth::tests::stale_forget_cannot_cancel_a_new_challenge_or_erase_its_account";
+        if isolated_forget_process(NAME)? {
+            return Ok(());
+        }
+        let fixture = AuthHttpFixture::new(QrFixtureCase::HeldConfirmation).await?;
+        let observed = tokio::time::timeout(Duration::from_secs(8), async {
+            let permit = fixture
+                .runtime
+                .try_notification_lease(ManagedChannel::Weixin)
+                .ok_or_else(|| anyhow::anyhow!("missing original notification lease"))?;
+            let revision = fixture.state.config.configuration_revision();
+            let forget = fixture.runtime.weixin_forget(revision.clone());
+            tokio::pin!(forget);
+            anyhow::ensure!(futures::poll!(&mut forget).is_pending());
+            anyhow::ensure!(
+                fixture
+                    .runtime
+                    .try_notification_lease(ManagedChannel::Weixin)
+                    .is_none()
+            );
+            let challenge = fixture.begin(Duration::from_secs(5)).await?;
+            fixture.provider.entered.notified().await;
+            drop(permit);
+            anyhow::ensure!(forget.await.is_err());
+            anyhow::ensure!(fixture.state.config.configuration_revision() == revision);
+            anyhow::ensure!(
+                fixture
+                    .runtime
+                    .weixin_forget("stale-revision".into())
+                    .await
+                    .is_err()
+            );
+            anyhow::ensure!(
+                fixture
+                    .runtime
+                    .weixin_auth
+                    .lock_slot()
+                    .as_ref()
+                    .is_some_and(|slot| slot.id == challenge && !slot.cancel.is_cancelled())
+            );
+            fixture.provider.release.cancel();
+            anyhow::ensure!(fixture.settle(&challenge).await?.phase == "authorized");
+            anyhow::ensure!(fixture.runtime.weixin_forget(revision).await.is_err());
+            let cfg = fixture.state.config.configuration_snapshot().await.0;
+            anyhow::ensure!(
+                cfg.channels.weixin.enabled
+                    && cfg
+                        .channels
+                        .weixin
+                        .account
+                        .is_some_and(|a| a.account_id == "account-a")
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        fixture.close().await?;
+        observed?
     }
 
     #[tokio::test]

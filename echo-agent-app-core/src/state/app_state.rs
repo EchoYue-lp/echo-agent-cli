@@ -1,3 +1,5 @@
+use crate::state::workspace_service::WorkspaceAccess;
+
 /// 全局应用状态
 ///
 /// 按功能域拆分为子状态，通过 `Arc<AppState>` 共享。
@@ -71,27 +73,12 @@ pub struct AppState {
     _business_runtime_authority: crate::state::business_authority::BusinessRuntimeAuthority,
 }
 
-fn capture_verified_application_files(
-    product_data_root: &std::path::Path,
-    database: &echo_agent::sqlite::SqliteDatabase,
-    expected_scope: &str,
-) -> Result<Option<Arc<dyn crate::application_backup::VerifiedApplicationFileResolver>>, String> {
-    let Some(backup) = crate::application_backup::VerifiedApplicationBackup::capture_managed_files(
-        product_data_root,
-        database,
-    )
-    .map_err(|error| error.to_string())?
-    else {
-        return Ok(None);
-    };
-    if backup.scope_id().map_err(|error| error.to_string())? != expected_scope {
-        return Err("verified application file package belongs to another scope".into());
-    }
-    let resolver: Arc<dyn crate::application_backup::VerifiedApplicationFileResolver> = backup;
-    Ok(Some(resolver))
-}
-
 impl AppState {
+    /// 作用域访问的借用切片；只读原持有，不新建状态或注册表。
+    fn workspace_access(&self) -> WorkspaceAccess<'_> {
+        WorkspaceAccess::new(self)
+    }
+
     /// Global input authority for process-level services and explicit embeddings.
     /// Workspace turns use their captured `ScopedChatRuntime` input adapter.
     pub fn conversation_inputs(&self) -> crate::conversation_input::ConversationInputService {
@@ -123,260 +110,18 @@ impl AppState {
         mcp_config_runtime: Arc<crate::mcp_config_runtime::McpConfigRuntime>,
         product_data_io: crate::product_data_io::ProductDataIoService,
     ) -> anyhow::Result<Self> {
-        let subagent_depth_defaults = Arc::new(crate::subagent_policy::SubagentDepthDefaults::new(
-            app_config.max_subagent_depth,
-        ));
-        let config = agent
-            .try_write(|guard| WebConfig {
-                model: guard.model_name().to_string(),
-                system_prompt: guard.system_prompt().to_string(),
-                token_limit: 8000,
-                ..Default::default()
-            })
-            .unwrap_or_default();
-        let initial_tool_output_artifacts = agent
-            .try_write(|guard| guard.tool_output_artifacts())
-            .flatten()
-            .unwrap_or_else(|| crate::infra::tool_output_artifact_config(None));
-
-        let active_model_id = app_config
-            .model
-            .default_model_id
-            .as_deref()
-            .and_then(|id| {
-                app_config
-                    .configured_models
-                    .iter()
-                    .find(|model| model.id == id && model.enabled)
-            })
-            .or_else(|| {
-                app_config
-                    .configured_models
-                    .iter()
-                    .find(|model| model.enabled)
-            })
-            .map(|model| model.id.clone())
-            .unwrap_or_default();
-        let webhook_emitter = Arc::new(crate::webhook::WebhookEmitter::from_config(&app_config));
-        // Bootstrap/global stores share this exact conversation database.
-        // Workspace resources construct their own fixed stores; captured
-        // runtimes keep those owners after focus changes. Test compositions with
-        // a file/memory conversation store get a private in-memory core database
-        // instead of a file journal.
-        let business_database =
-            crate::state::business_schema::shared_business_database(conversation_store.as_ref())?;
-        let business_runtime_authority =
-            crate::state::business_authority::BusinessRuntimeAuthority::acquire(
-                &business_database,
-                &crate::state::business_schema::business_scope_id(&business_database),
-            )?;
-        let product_data_root = business_database
-            .path()
-            .parent()
-            .filter(|root| root.is_absolute())
-            .map(std::path::Path::to_path_buf)
-            .or_else(|| {
-                initial_tool_output_artifacts
-                    .root_dir
-                    .parent()
-                    .map(std::path::Path::to_path_buf)
-            })
-            .unwrap_or_else(crate::data_root::user_data_dir);
-        let verified_application_files =
-            capture_verified_application_files(&product_data_root, &business_database, "global");
-        let mut initial_tool_output_artifacts = initial_tool_output_artifacts;
-        initial_tool_output_artifacts.root_dir = product_data_root.join("artifacts");
-        initial_tool_output_artifacts.max_age_secs = None;
-        agent
-            .try_write(|guard| {
-                guard.set_tool_output_artifacts(Some(initial_tool_output_artifacts.clone()));
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!("initial Agent is busy while binding product storage")
-            })?;
-        let trace_store = agent
-            .try_write(|guard| guard.run_store().cloned())
-            .flatten()
-            .map(Ok)
-            .unwrap_or_else(|| {
-                echo_agent::trace::SqliteRunStore::for_database(business_database.clone())
-                    .map(|store| Arc::new(store) as Arc<dyn echo_agent::trace::RunStore>)
-            })?;
-        let task_runtime = Arc::new(
-            crate::tasks::task_runtime::TaskRuntimeStore::open_for_workspace_sqlite(
-                business_database.clone(),
-                crate::state::business_schema::business_scope_id(&business_database),
-            )?
-            .with_subagent_depth_defaults(subagent_depth_defaults.clone()),
-        );
-        let global_conversation = ConversationStorageBinding {
-            store: conversation_store,
-            runtime_state: runtime_state_store,
-            deletions: Arc::new(
-                crate::conversation_deletion::ConversationDeletionService::from_database(
-                    business_database.clone(),
-                    product_data_io.clone(),
-                )?,
-            ),
-        };
-        let conversation_binding = Arc::new(RwLock::new(global_conversation.clone()));
-        let conversation_archive = match global_conversation
-            .store
-            .as_deref()
-            .and_then(echo_agent::memory::SqliteConversationTransaction::for_store)
-            .filter(|participant| participant.database().workspace_id() == Some("global"))
-        {
-            Some(participant) => crate::conversation_archive::ConversationArchiveStore::from_database(
-                participant.database().clone(),
-            ),
-            None => crate::conversation_archive::ConversationArchiveStore::at_default_path(),
-        }
-        .map_err(anyhow::Error::msg)?;
-        let terminal = crate::terminal::TerminalService::new();
-        let scheduler_cancel_token = CancellationToken::new();
-        let cron_runtime = Arc::new(crate::scheduler::CronRuntimeBinding::new(
-            scheduler_cancel_token.clone(),
-        ));
-        #[cfg(feature = "channels")]
-        let weixin_notifications = Arc::new(crate::weixin_cron::WeixinCronBinding::new(
-            scheduler_cancel_token.clone(),
-        ));
-
-        Ok(Self {
-            _business_runtime_authority: business_runtime_authority,
-            connection: ConnectionState {
+        crate::state::composition::AppStateComposition::compose(
+            crate::state::composition::AppStateSharedInputs {
                 agent,
                 model_consumers,
                 hitl_dispatcher,
-                pool: None,
-                conversation_binding: conversation_binding.clone(),
+                conversation_store,
+                runtime_state_store,
+                app_config,
+                mcp_config_runtime,
+                product_data_io,
             },
-            config: ConfigState {
-                subagent_depth_defaults: subagent_depth_defaults.clone(),
-                app_config: RwLock::new(app_config),
-                app_config_revision: std::sync::Mutex::new(uuid::Uuid::new_v4().to_string()),
-                active_model_id: RwLock::new(active_model_id),
-                config_path: crate::config_watcher::resolve_config_save_path(None),
-                web_config: RwLock::new(config),
-                sandbox_config: RwLock::new(SandboxConfigData::default()),
-                permission_mode: RwLock::new(
-                    echo_agent::tools::permission::PermissionMode::Default,
-                ),
-                permission_rules: RwLock::new(Vec::new()),
-                model_mutations: Mutex::new(ModelMutationOwnerState::default()),
-                model_mutation_admission_open: std::sync::atomic::AtomicBool::new(true),
-            },
-            session: SessionState {
-                analysis_runs: Arc::new(crate::product_data_io::AnalysisRunSupervisor::default()),
-                product_data_io: product_data_io.clone(),
-                foreground_turns: crate::foreground_turn::ForegroundTurnControl::default(),
-            },
-            plugins: PluginState {
-                mcp_config: mcp_config_runtime,
-                mcp_health: RwLock::new(HashMap::new()),
-            },
-            storage: StorageState {
-                business_database: business_database.clone(),
-                product_data_root,
-                verified_application_files,
-                artifact_config: initial_tool_output_artifacts.clone(),
-                trace_store,
-                conversation: conversation_binding,
-                conversation_archive: Arc::new(conversation_archive),
-                tool_executions: {
-                    let repository = crate::tool_execution::ToolExecutionRepository::from_database(
-                        business_database.clone(),
-                    )
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                    repository.recover_running_after_owner_admission()
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                    repository.register_artifact_config(initial_tool_output_artifacts.clone());
-                    Arc::new(repository)
-                },
-                chat_events: Arc::new(
-                    crate::chat_event_log::ChatEventLog::from_database(business_database.clone())
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?,
-                ),
-            },
-            history: HistoryState {
-                audit_logs: RwLock::new(Vec::new()),
-                structured_extraction: Arc::new(
-                    crate::structured_extraction::StructuredExtractionService,
-                ),
-            },
-            scheduler: SchedulerState {
-                runner: None,
-                cancel_token: scheduler_cancel_token,
-                cron_runtime,
-                #[cfg(feature = "channels")]
-                weixin_notifications,
-                handle: Mutex::new(None),
-            },
-            tasks: TaskState {
-                service: None,
-                cancel_token: CancellationToken::new(),
-                runtime: Some(task_runtime),
-            },
-            webhook: WebhookState {
-                emitter: webhook_emitter,
-            },
-            observability: ObservabilityState {
-                prompt_assembly: RwLock::new(None),
-            },
-            workspace: WorkspaceState {
-                current: RwLock::new(None),
-                runtimes: Arc::new(
-                    crate::workspace::runtime::WorkspaceRuntimeRegistry::new_with_product_data_io(
-                        product_data_io,
-                    )
-                    .with_subagent_depth_defaults(subagent_depth_defaults)
-                    .with_terminal_service(terminal.clone()),
-                ),
-                global_conversation,
-                transition: Arc::new(RwLock::new(())),
-                transitioning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                #[cfg(test)]
-                transition_test_barrier: std::sync::Mutex::new(None),
-                settlement: Mutex::new(None),
-                last_transition: RwLock::new(None),
-                global_execution_root: std::env::current_dir()
-                    .unwrap_or_else(|_| std::path::PathBuf::from(".")),
-                registry: Arc::new(WorkspaceRegistry::new().unwrap_or_else(|e| {
-                    tracing::warn!("Failed to init workspace registry: {e}");
-                    let fallback_dir = std::env::temp_dir().join("echo-workspaces");
-                    WorkspaceRegistry::with_base_dir(fallback_dir.clone()).unwrap_or_else(
-                        |fallback_error| {
-                            tracing::warn!(
-                                error = %fallback_error,
-                                path = %fallback_dir.display(),
-                                "Failed to create fallback workspace directory; registry writes may fail"
-                            );
-                            WorkspaceRegistry::without_initialization(fallback_dir)
-                        },
-                    )
-                })),
-            },
-            skills_hub: Arc::new(RwLock::new(crate::skills_hub::SkillsHub::new())),
-            extension_control: Arc::new(
-                crate::extension_control::ExtensionControlService::default(),
-            ),
-            tool_control: Arc::new(crate::tool_control::ToolControlService::default()),
-            review_integration: None,
-            plugin_runtime: None,
-            config_watcher: None,
-            command_cell_runtime: None,
-            terminal,
-            agent_router: crate::agent_router::AgentRouter::at_default_root_with_database(
-                business_database.clone(),
-            )?,
-            agent_control_wake: Arc::new(std::sync::OnceLock::new()),
-            agent_control_ops: Arc::new(std::sync::OnceLock::new()),
-            agent_control_binding: crate::agent_control::AgentControlBindingSlot::new(),
-            agent_deliveries: Arc::new(crate::agent_router::AgentDeliverySupervisor::default()),
-            workspace_delete_hook: None,
-            #[cfg(test)]
-            side_snapshot_barrier: tokio::sync::Mutex::new(None),
-        })
+        )
     }
 
     /// Record the non-persistent model generation selected during bootstrap.
@@ -1089,6 +834,24 @@ impl AppState {
             .await
     }
 
+    /// Remove a visibility row without creating a replacement head. This is
+    /// used when an archive entry is already stale because its transcript was
+    /// deleted by an earlier aggregate cleanup attempt.
+    pub async fn remove_conversation_archive_marker(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+    ) -> Result<(), String> {
+        let runtime = self
+            .chat_runtime_for_scope(workspace_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        runtime
+            .conversation_visibility()?
+            .remove(workspace_id, conversation_id)
+            .await
+    }
+
     pub async fn list_side_conversations_scoped(
         &self,
         workspace_id: &str,
@@ -1122,10 +885,11 @@ impl AppState {
         let store = runtime
             .conversation_store()
             .ok_or_else(|| "conversation store is unavailable".to_string())?;
-        let mut entries = crate::side_conversation::SideConversationService::new(Arc::clone(&self.agent_router))
-            .list_for_parents(store, workspace_id, parent_conversation_ids)
-            .await
-            .map_err(|error| error.to_string())?;
+        let mut entries =
+            crate::side_conversation::SideConversationService::new(Arc::clone(&self.agent_router))
+                .list_for_parents(store, workspace_id, parent_conversation_ids)
+                .await
+                .map_err(|error| error.to_string())?;
         self.update_side_conversation_status(&runtime, workspace_id, &mut entries)
             .await?;
         Ok(entries)
@@ -1953,15 +1717,16 @@ impl AppState {
         self.connection.pool = Some(pool);
     }
 
-    /// 启动定时任务调度器，可选 Store 后端。
+    /// 启动定时任务调度器。
+    ///
+    /// 06d：唯一调度定义/occurrence 存储是全局库上的
+    /// `open_business_schedule_store`（05b 的唯一写入路径）；旧聚合
+    /// `backend` 参数已删除，不再接受第二份定义源。
     ///
     /// Deliberately private: the only startup entry is
     /// [`Self::start_scheduler_and_task_service`], so no surface can start the
     /// scheduler while skipping TaskRun boot recovery.
-    async fn start_scheduler_with_store(
-        &mut self,
-        backend: Option<Arc<dyn echo_agent::memory::Store>>,
-    ) -> echo_agent::error::Result<()> {
+    async fn start_scheduler_with_store(&mut self) -> echo_agent::error::Result<()> {
         if self.scheduler.runner.is_some() {
             return Ok(());
         }
@@ -1969,42 +1734,23 @@ impl AppState {
         // Each occurrence's captured workspace resolves its own TaskRuntime
         // owner when it fires; GUI focus never retargets an admitted task.
         let schedule_database = self.global_chat_runtime().business_database();
-        let schedule_store: Arc<dyn echo_agent::scheduler::ScheduleStore> = Arc::new(
-            crate::scheduler::open_business_schedule_store(&schedule_database)
-                .map(|store| store.with_authoritative_definitions())
-                .map_err(|error| {
-                    echo_agent::error::ReactError::Other(format!(
-                        "open scheduler business store: {error}"
-                    ))
-                })?,
-        );
-        let backend = match backend {
-            Some(backend) => backend,
-            None => Arc::new(crate::scheduler::SqliteCronDefinitionStore::for_database(
-                schedule_database.clone(),
-            )?) as Arc<dyn echo_agent::memory::Store>,
-        };
-        // Explicit new-format composition never invokes file migration. The
-        // database path is only the shared mutation-owner anchor, never a file backend.
-        let store = crate::scheduler::CronTaskStore::from_store(backend)
-            .with_path(schedule_database.path().to_path_buf());
-        // Phase C: pass the agent pool so each cron run acquires its OWN
-        // per-run agent (worktree working_dir binding is per-run, fixing the
-        // latent override bug where overlapping cron runs clobbered the shared
-        // agent's working_dir). Falls back to the shared primary agent when no
-        // pool is configured.
+        let schedule_store = crate::scheduler::open_business_schedule_store(&schedule_database)
+            .map_err(|error| {
+                echo_agent::error::ReactError::Other(format!(
+                    "open scheduler business store: {error}"
+                ))
+            })?;
         #[cfg(feature = "channels")]
         let notifications = Some(self.scheduler.weixin_notifications.clone()
             as Arc<dyn crate::tasks::task_runtime::weixin_delivery::WeixinCronDelivery>);
         #[cfg(not(feature = "channels"))]
         let notifications = None;
         let runner = crate::scheduler::runner::new_scheduler_runner_for_runtime(
-            store,
+            schedule_store,
             self.scheduler.cancel_token.clone(),
             self.scheduler.cron_runtime.clone(),
             Some(self.webhook.emitter.clone()),
             notifications,
-            schedule_store,
         )
         .await?;
         let runner = Arc::new(runner);
@@ -2058,9 +1804,8 @@ impl AppState {
     ) -> Result<crate::scheduler::notifications::SchedulerNotificationOutcome, String> {
         #[cfg(feature = "channels")]
         {
-            self.scheduler
-                .weixin_notifications
-                .configure_task_notification(&request)
+            crate::scheduler::ScheduleService::for_app(self)?
+                .configure_legacy_notification(request)
                 .await
         }
         #[cfg(not(feature = "channels"))]
@@ -2093,30 +1838,26 @@ impl AppState {
     /// Register the model-facing scheduled-task tools on the shared Agent
     /// ToolManager. The tools use only the existing scheduler runner,
     /// notification configuration owner and the current invocation resources.
-    pub async fn register_scheduler_tools(self: &Arc<Self>) {
-        let Some(runner) = self.scheduler.runner.clone() else {
-            tracing::warn!("scheduled task tools require a running scheduler");
-            return;
-        };
-        let notifications: Arc<dyn crate::scheduler::tools::SchedulerNotificationPort> =
-            Arc::new(Arc::downgrade(self));
-        let service = Arc::new(crate::scheduler::tools::SchedulerToolService::new(
-            runner,
-            notifications,
-        ));
-        let tools = crate::scheduler::tools::scheduler_tools(service);
-        let agent = self.connection.primary_agent();
-        agent
-            .write(move |agent| {
-                for tool in tools {
-                    agent.add_tool(tool);
-                }
-                crate::subagent_prompt::refresh_primary_system_prompt(
-                    agent,
-                    &crate::tool_exposure::disabled_tools(),
-                );
-            })
-            .await;
+    ///
+    /// 06d：返回安装结果。组合根在打开 `cron_runtime` 门之前调用；任何
+    /// `None` / `Failed` 都必须让启动失败并 rollback（不得 warn-only 静默过）。
+    pub async fn register_scheduler_tools(self: &Arc<Self>) -> Result<(), String> {
+        use crate::tool_assembly::PrimaryToolInstallOutcome;
+        match crate::tool_assembly::install_scheduler_tools_for_app(self).await {
+            Some(receipt)
+                if !matches!(receipt.outcome, PrimaryToolInstallOutcome::Failed { .. }) =>
+            {
+                Ok(())
+            }
+            Some(receipt) => Err(format!(
+                "scheduler tools were not installed before opening the scheduler gate: {:?}",
+                receipt.outcome
+            )),
+            None => Err(
+                "scheduler tools were not installed before opening the scheduler gate: scheduler runner or AgentPool is unavailable"
+                    .to_string(),
+            ),
+        }
     }
 
     /// Sole startup entry for the scheduler and TaskRun recovery.
@@ -2125,17 +1866,16 @@ impl AppState {
     /// the background task service and pool monitor start only after both
     /// owners exist. Cron delivery retains its original occurrence owner;
     /// boot reconciliation marks ownerless active runs interrupted and never
-    /// resumes their old calls. The startup order remains unchanged.
+    /// resumes their old calls. This entry keeps its internal order unchanged;
+    /// `ApplicationServices::compose` opens the cron gate only after the
+    /// capability installs that follow it (06d).
     ///
     /// TaskRun recovery converges on [`Self::reconcile_task_runs_at_boot`],
     /// which delegates to the per-store [`TaskRunBootReconciler`] singleflight —
     /// the same implementation used by lazy workspace open and by
     /// `BackgroundTaskService`. No second recovery path may be added here.
-    pub async fn start_scheduler_and_task_service(
-        &mut self,
-        backend: Option<Arc<dyn echo_agent::memory::Store>>,
-    ) -> echo_agent::error::Result<()> {
-        self.start_scheduler_with_store(backend).await?;
+    pub async fn start_scheduler_and_task_service(&mut self) -> echo_agent::error::Result<()> {
+        self.start_scheduler_with_store().await?;
         let report = self.reconcile_task_runs_at_boot().await;
         // `recovered` counts runs the recovery scan settled; it is never a
         // success gauge on its own (a fence-rejected run is not counted — R1).
@@ -2802,36 +2542,9 @@ impl AppState {
         workspace_generation: &str,
     ) -> std::result::Result<(tokio::sync::OwnedRwLockReadGuard<()>, ScopedChatRuntime), String>
     {
-        let publication = self
-            .workspace
-            .transition
-            .clone()
-            .try_read_owned()
-            .map_err(|_| "工作空间正在切换，请重新加载工具".to_string())?;
-        if self
-            .workspace
-            .transitioning
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err("工作空间正在切换，请重新加载工具".to_string());
-        }
-        let host = self.workspace.current.read().await.clone();
-        let matches = match host {
-            Some(host) => {
-                let workspace = host.workspace().await;
-                workspace.id.to_string() == workspace_id
-                    && workspace.opaque_product_data_generation() == workspace_generation
-            }
-            None => workspace_id == "global" && workspace_generation == "global",
-        };
-        if !matches {
-            return Err("工作空间或工程版本已变化，请重新加载工具".to_string());
-        }
-        let runtime = self
-            .current_chat_runtime_inner()
+        self.workspace_access()
+            .tool_control_runtime_for_scope(workspace_id, workspace_generation)
             .await
-            .map_err(|error| error.to_string())?;
-        Ok((publication, runtime))
     }
 
     /// Apply one direct-user tool visibility choice to every current pool.
@@ -3286,11 +2999,7 @@ impl AppState {
 
     /// 获取当前活跃工作区（None 表示使用全局默认路径）。
     pub async fn current_workspace(&self) -> Option<Workspace> {
-        let current = self.workspace.current.read().await.clone();
-        match current {
-            Some(host) => Some(host.workspace().await),
-            None => None,
-        }
+        self.workspace_access().current_workspace().await
     }
 
     /// Resolve a captured GUI project scope without creating an AgentPool or
@@ -3300,44 +3009,15 @@ impl AppState {
         workspace_id: &str,
         workspace_generation: &str,
     ) -> anyhow::Result<ScopedProjectResources> {
-        let _lifecycle = self.workspace.transition.read().await;
-        let registry = self.workspace.registry.clone();
-        let id = crate::workspace::WorkspaceId::from_raw(workspace_id.to_string());
-        let workspace = self
-            .session
-            .product_data_io
-            .run("resolve GUI project resources", move || {
-                registry.inspect(&id)
-            })
+        self.workspace_access()
+            .project_resources_for_workspace(workspace_id, workspace_generation)
             .await
-            .map_err(anyhow::Error::msg)??;
-        validate_workspace_product_data_generation(Some(&workspace), workspace_generation)
-            .map_err(anyhow::Error::msg)?;
-        let (host, lease) = self
-            .workspace
-            .runtimes
-            .get_or_open_control(workspace)
-            .await?;
-        Ok(ScopedProjectResources {
-            host: host.clone(),
-            workspace: host.workspace().await,
-            working_dir: host.execution_scope().root().to_path_buf(),
-            files: host.project_file_system(),
-            executor: host.project_executor(),
-            lifetime: lease.io_lifetime(),
-        })
     }
 
     /// Snapshot the immutable execution identity/root for a new turn.
     /// Existing turns retain their own snapshot across later focus changes.
     pub async fn current_execution_scope(&self) -> crate::workspace::WorkspaceExecutionScope {
-        let current = self.workspace.current.read().await.clone();
-        match current {
-            Some(host) => host.execution_scope(),
-            None => crate::workspace::WorkspaceExecutionScope::global(
-                self.workspace.global_execution_root.clone(),
-            ),
-        }
+        self.workspace_access().current_execution_scope().await
     }
 
     /// Reject workspace deletion while any application-owned execution is
@@ -3701,132 +3381,12 @@ impl AppState {
     /// shared router, workspace registry, and delivery supervisor. The
     /// ToolManager is shared with pooled agents, so binding after pool setup
     /// updates every surface without constructing a second authority.
-    pub async fn register_agent_control_tools(self: &Arc<Self>) {
-        let Some(task_runtime) = self.tasks.runtime.clone() else {
-            tracing::warn!("Agent control tools require a TaskRuntimeStore");
-            return;
-        };
-        let weak_state = Arc::downgrade(self);
-        // The wake and app-ops owners are process-stable: a repeated call must
-        // reuse the published closure, otherwise the binding identity would
-        // change on every call and defeat reuse.
-        self.agent_control_wake.get_or_init(|| {
-            Arc::new(move |target| {
-                let Some(state) = weak_state.upgrade() else {
-                    return Err("AppState is no longer available".to_string());
-                };
-                state
-                    .kick_agent_delivery(target)
-                    .map_err(|error| error.to_string())
-            }) as crate::agent_control::DeliveryWake
-        });
-        let _ = self.agent_control_ops.get_or_init(|| {
-            Arc::new(AppStateAgentControlOps::new(self))
-                as Arc<dyn crate::agent_control::AgentControlAppOps>
-        });
-        self.bind_agent_control_tools(
-            &self.agent_control_binding,
-            &self.connection.primary_agent(),
-            task_runtime,
-            self.workspace.global_conversation.store.clone(),
-            "global",
-            "global",
-        )
-        .await;
-    }
-
-    /// Bind the ten control tools for one execution owner, reusing the
-    /// published binding unless the owner's actual identity changed.
     ///
-    /// No service, Agent write lock or tool replacement happens on an
-    /// unchanged read. The resources are captured before the admission and
-    /// never re-resolved from focus, so an old owner cannot be retargeted at
-    /// the workspace that happens to be focused when it is next read.
-    #[allow(clippy::too_many_arguments)]
-    async fn bind_agent_control_tools(
-        &self,
-        slot: &crate::agent_control::AgentControlBindingSlot,
-        agent: &crate::agent_handle::AgentHandle,
-        task_runtime: Arc<crate::tasks::task_runtime::TaskRuntimeStore>,
-        conversation_store: Option<Arc<dyn ConversationStore>>,
-        workspace_id: &str,
-        workspace_generation: &str,
-    ) {
-        let delivery_wake = self.agent_control_wake.get().cloned();
-        let app_ops = self.agent_control_ops.get().cloned();
-        let identity = crate::agent_control::AgentControlBindingIdentity::capture(
-            workspace_id,
-            workspace_generation,
-            agent,
-            &task_runtime,
-            conversation_store.as_ref(),
-            app_ops.as_ref(),
-            delivery_wake.as_ref(),
-        )
-        .await;
-        let router = Arc::clone(&self.agent_router);
-        let registry = Arc::clone(&self.workspace.registry);
-        let service_workspace_id = workspace_id.to_string();
-        let outcome = slot
-            .ensure(identity, move || {
-                let task_runtime = task_runtime;
-                let conversation_store = conversation_store;
-                let delivery_wake = delivery_wake;
-                let app_ops = app_ops;
-                async move {
-                    let mut service = crate::agent_control::AgentControlService::new(
-                        router,
-                        task_runtime,
-                        registry,
-                    );
-                    if let Some(wake) = delivery_wake {
-                        service = service.with_delivery_wake(wake);
-                    }
-                    if let Some(store) = conversation_store {
-                        service = service.with_conversation_store(store, service_workspace_id);
-                    }
-                    if let Some(ops) = app_ops {
-                        service = service.with_app_ops(ops);
-                    }
-                    Ok(crate::agent_control::register_agent_control_tools_on_agent(
-                        agent,
-                        Arc::new(service),
-                    )
-                    .await)
-                }
-            })
-            .await;
-        match outcome {
-            crate::agent_control::AgentControlBindOutcome::Reused => {}
-            crate::agent_control::AgentControlBindOutcome::Installed {
-                first: true,
-                receipt,
-            } => {
-                tracing::info!(
-                    added = receipt.added,
-                    replaced = receipt.replaced,
-                    "Registered unified model Agent control tools"
-                );
-            }
-            crate::agent_control::AgentControlBindOutcome::Installed {
-                first: false,
-                receipt,
-            } => {
-                tracing::info!(
-                    added = receipt.added,
-                    replaced = receipt.replaced,
-                    "Updated unified model Agent control tool binding"
-                );
-            }
-            crate::agent_control::AgentControlBindOutcome::Failed { error, repeated } => {
-                if !repeated {
-                    tracing::warn!(
-                        %error,
-                        "Agent control tool binding failed; the next read retries"
-                    );
-                }
-            }
-        }
+    /// 06d：主体搬到 `state/agent_control.rs::install_agent_control_tools_for_app`；
+    /// 启动组合根直接调用该入口并校验 `is_installed()`（fail-closed）。此公开
+    /// 门面保留给既有测试/调用方，结果不参与启动门判定。
+    pub async fn register_agent_control_tools(self: &Arc<Self>) {
+        let _ = crate::state::agent_control::install_agent_control_tools_for_app(self).await;
     }
 
     async fn validate_agent_address(
@@ -3855,9 +3415,9 @@ impl AppState {
         &self,
         address: &crate::agent_router::AgentAddress,
     ) -> Result<ScopedChatRuntime, AgentMessageSendError> {
-        self.chat_runtime_for_scope(address.workspace_id.as_str())
+        self.workspace_access()
+            .chat_runtime_for_agent(address)
             .await
-            .map_err(|error| AgentMessageSendError::Workspace(error.to_string()))
     }
 
     /// Resolve one immutable execution runtime by explicit workspace identity.
@@ -3868,71 +3428,24 @@ impl AppState {
         &self,
         workspace_id: &str,
     ) -> anyhow::Result<ScopedChatRuntime> {
-        // Lock order: lifecycle admission -> metadata registry -> runtime
-        // registry/host lifecycle. Workspace deletion takes the write side and
-        // therefore cannot evict or remove metadata between lookup and pin.
-        let _lifecycle = self.workspace.transition.read().await;
-        self.chat_runtime_for_scope_locked(workspace_id).await
+        self.workspace_access()
+            .chat_runtime_for_scope(workspace_id)
+            .await
     }
 
     async fn conversation_control_for_scope(
         &self,
         workspace_id: &str,
     ) -> anyhow::Result<ScopedConversationControl> {
-        let _lifecycle = self.workspace.transition.read().await;
-        if workspace_id == "global" {
-            let binding = &self.workspace.global_conversation;
-            let store = binding
-                .store
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("global conversation store is unavailable"))?;
-            return Ok(ScopedConversationControl {
-                _lifetime: ScopedRuntimeLifetime::Global,
-                store,
-            });
-        }
-
-        let workspace = self
-            .workspace
-            .registry
-            .list()?
-            .into_iter()
-            .find(|workspace| workspace.id.as_str() == workspace_id)
-            .ok_or_else(|| anyhow::anyhow!("workspace '{workspace_id}' is not registered"))?;
-        let (host, control_lease) = self
-            .workspace
-            .runtimes
-            .get_or_open_control(workspace)
-            .await?;
-        Ok(ScopedConversationControl {
-            _lifetime: ScopedRuntimeLifetime::Workspace {
-                _lease: control_lease,
-            },
-            store: host.resources().conversation_store(),
-        })
+        self.workspace_access()
+            .conversation_control_for_scope(workspace_id)
+            .await
     }
 
     async fn current_conversation_control(
         &self,
     ) -> anyhow::Result<Option<(crate::workspace::WorkspaceId, ScopedConversationControl)>> {
-        let _lifecycle = self.workspace.transition.read().await;
-        let Some(host) = self.workspace.current.read().await.clone() else {
-            return Ok(None);
-        };
-        let control_lease = self
-            .workspace
-            .runtimes
-            .acquire_control_for_host(&host)
-            .await?;
-        Ok(Some((
-            host.id().clone(),
-            ScopedConversationControl {
-                _lifetime: ScopedRuntimeLifetime::Workspace {
-                    _lease: control_lease,
-                },
-                store: host.resources().conversation_store(),
-            },
-        )))
+        self.workspace_access().current_conversation_control().await
     }
 
     /// Read current local channel storage without loading project executors,
@@ -3944,84 +3457,9 @@ impl AppState {
         workspace_id: &str,
         expected_generation: &str,
     ) -> anyhow::Result<Option<Arc<crate::chat_event_log::ChatEventLog>>> {
-        let publication = self.workspace.transition.clone().read_owned().await;
-        if workspace_id == "global" {
-            validate_workspace_product_data_generation(None, expected_generation)
-                .map_err(anyhow::Error::msg)?;
-            drop(publication);
-            return Ok(Some(self.storage.chat_events.clone()));
-        }
-        let id = crate::workspace::WorkspaceId::from_raw(workspace_id.to_owned());
-        let registry = self.workspace.registry.clone();
-        let inspect_id = id.clone();
-        let workspace = self
-            .session
-            .product_data_io
-            .run("inspect original channel storage scope", move || {
-                registry.inspect(&inspect_id).map_err(anyhow::Error::msg)
-            })
+        self.workspace_access()
+            .channel_chat_events_for_generation(workspace_id, expected_generation)
             .await
-            .map_err(anyhow::Error::msg)??;
-        anyhow::ensure!(
-            workspace.id == id,
-            "channel storage manifest belongs to another registered identity"
-        );
-        validate_workspace_product_data_generation(Some(&workspace), expected_generation)
-            .map_err(anyhow::Error::msg)?;
-        if let Some(host) = self.workspace.runtimes.loaded_host(&id).await {
-            let lease = self
-                .workspace
-                .runtimes
-                .acquire_control_for_host(&host)
-                .await?;
-            let original = host.workspace().await;
-            anyhow::ensure!(
-                original.id == workspace.id
-                    && original.opaque_product_data_generation()
-                        == workspace.opaque_product_data_generation(),
-                "channel storage belongs to a replaced workspace generation"
-            );
-            let log = host
-                .resources()
-                .chat_events()
-                .retaining(lease.io_lifetime());
-            // Thin scope inventory later captures execution with a fresh
-            // generation check. Holding this read lock across that await (or
-            // the next scope) would deadlock behind a queued writer.
-            drop(publication);
-            return Ok(Some(Arc::new(log)));
-        }
-        // The local workspace root names product storage even when its project
-        // cwd is SSH. No remote adapter or host execution is involved here.
-        self.session
-            .product_data_io
-            .run("read existing local channel database", move || {
-                let root = workspace.root.canonicalize()?;
-                anyhow::ensure!(root.is_dir(), "channel workspace root is not a directory");
-                let identity = crate::workspace::WorkspaceIoIdentity::workspace(&workspace);
-                let path = crate::workspace::layout::WorkspaceLayout::state_dir(&root)
-                    .join("state.sqlite");
-                let Some(database) =
-                    crate::state::sqlite::open_existing_workspace_database(&path, &identity)?
-                else {
-                    return Ok(None);
-                };
-                let authority =
-                    crate::state::business_authority::BusinessRuntimeAuthority::acquire(
-                        &database,
-                        &crate::state::business_schema::business_scope_id(&database),
-                    )?;
-                // No business recovery runs in this discovery path. The original
-                // producer and publication lease only protect this accepted read.
-                let log = crate::chat_event_log::ChatEventLog::from_existing_database(
-                    database.retaining(authority),
-                )
-                .map_err(anyhow::Error::msg)?;
-                drop(publication);
-                Ok::<_, anyhow::Error>(Some(Arc::new(log)))
-            })
-            .await
-            .map_err(anyhow::Error::msg)?
     }
 
     /// Channel effects validate the current registry manifest under the same
@@ -4035,67 +3473,18 @@ impl AppState {
         tokio::sync::OwnedRwLockReadGuard<()>,
         ScopedWorkspaceControl,
     )> {
-        let publication = self.workspace.transition.clone().read_owned().await;
-        let control = if workspace_id == "global" {
-            ScopedWorkspaceControl {
-                runtime: self.global_chat_runtime(),
-                workspace: None,
-            }
-        } else {
-            let registry = Arc::clone(&self.workspace.registry);
-            let id = crate::workspace::WorkspaceId::from_raw(workspace_id.to_string());
-            let workspace = self
-                .session
-                .product_data_io
-                .run("validate channel workspace generation", move || {
-                    registry.inspect(&id).map_err(anyhow::Error::msg)
-                })
-                .await
-                .map_err(anyhow::Error::msg)??;
-            validate_workspace_product_data_generation(Some(&workspace), expected)
-                .map_err(anyhow::Error::msg)?;
-            let runtime = self
-                .chat_runtime_for_workspace_locked(workspace.clone())
-                .await?;
-            ScopedWorkspaceControl {
-                runtime,
-                workspace: Some(workspace),
-            }
-        };
-        control
-            .validate_generation(expected)
-            .map_err(anyhow::Error::msg)?;
-        Ok((publication, control))
+        self.workspace_access()
+            .channel_control_for_generation(workspace_id, expected)
+            .await
     }
 
     pub async fn workspace_control_for_scope(
         &self,
         workspace_id: &str,
     ) -> anyhow::Result<ScopedWorkspaceControl> {
-        let _lifecycle = self.workspace.transition.read().await;
-        if workspace_id == "global" {
-            return Ok(ScopedWorkspaceControl {
-                runtime: self.global_chat_runtime(),
-                workspace: None,
-            });
-        }
-        let registry = Arc::clone(&self.workspace.registry);
-        let id = crate::workspace::WorkspaceId::from_raw(workspace_id.to_string());
-        let workspace = self
-            .session
-            .product_data_io
-            .run("inspect workspace control scope", move || {
-                registry.inspect(&id).map_err(anyhow::Error::msg)
-            })
+        self.workspace_access()
+            .workspace_control_for_scope(workspace_id)
             .await
-            .map_err(anyhow::Error::msg)??;
-        let runtime = self
-            .chat_runtime_for_workspace_locked(workspace.clone())
-            .await?;
-        Ok(ScopedWorkspaceControl {
-            runtime,
-            workspace: Some(workspace),
-        })
     }
 
     /// Validate a captured product-data token against the very host/control lease returned.
@@ -4106,11 +3495,9 @@ impl AppState {
         workspace_id: &str,
         expected_generation: &str,
     ) -> anyhow::Result<ScopedWorkspaceControl> {
-        let control = self.workspace_control_for_scope(workspace_id).await?;
-        control
-            .validate_generation(expected_generation)
-            .map_err(anyhow::Error::new)?;
-        Ok(control)
+        self.workspace_access()
+            .workspace_control_for_generation(workspace_id, expected_generation)
+            .await
     }
 
     /// Resolve one exact product-data authority without running synchronous
@@ -4120,43 +3507,9 @@ impl AppState {
         workspace_id: &str,
         workspace_generation: &str,
     ) -> anyhow::Result<crate::product_data_io::ScopedProductData> {
-        let _lifecycle = self.workspace.transition.read().await;
-        let control = if workspace_id == "global" {
-            ScopedWorkspaceControl {
-                runtime: self.global_chat_runtime(),
-                workspace: None,
-            }
-        } else {
-            let registry = Arc::clone(&self.workspace.registry);
-            let id = crate::workspace::WorkspaceId::from_raw(workspace_id.to_string());
-            let workspace = self
-                .session
-                .product_data_io
-                .run("resolve product-data workspace", move || {
-                    registry.inspect(&id).map_err(anyhow::Error::msg)
-                })
-                .await
-                .map_err(anyhow::Error::msg)??;
-            validate_workspace_product_data_generation(Some(&workspace), workspace_generation)
-                .map_err(anyhow::Error::msg)?;
-            let runtime = self
-                .chat_runtime_for_workspace_locked(workspace.clone())
-                .await?;
-            ScopedWorkspaceControl {
-                runtime,
-                workspace: Some(workspace),
-            }
-        };
-        if workspace_id == "global" {
-            control
-                .validate_generation(workspace_generation)
-                .map_err(anyhow::Error::msg)?;
-        }
-        Ok(crate::product_data_io::ScopedProductData::new(
-            control,
-            Arc::clone(&self.session.analysis_runs),
-            self.session.product_data_io.clone(),
-        ))
+        self.workspace_access()
+            .product_data_for_scope(workspace_id, workspace_generation)
+            .await
     }
 
     /// Capture the currently focused product-data authority for an interactive
@@ -4165,175 +3518,20 @@ impl AppState {
     pub async fn current_product_data(
         &self,
     ) -> Result<crate::product_data_io::ScopedProductData, ScopedControlError> {
-        if self
-            .workspace
-            .transitioning
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(ScopedControlError::WorkspaceTransition);
-        }
-        let _lifecycle = self.workspace.transition.read().await;
-        if self
-            .workspace
-            .transitioning
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(ScopedControlError::WorkspaceTransition);
-        }
-        let control = match self.workspace.current.read().await.clone() {
-            Some(host) => {
-                let workspace = host.workspace().await;
-                let runtime = self
-                    .chat_runtime_for_workspace_locked(workspace.clone())
-                    .await
-                    .map_err(|error| ScopedControlError::Runtime(error.to_string()))?;
-                ScopedWorkspaceControl {
-                    runtime,
-                    workspace: Some(workspace),
-                }
-            }
-            None => ScopedWorkspaceControl {
-                runtime: self.global_chat_runtime(),
-                workspace: None,
-            },
-        };
-        Ok(crate::product_data_io::ScopedProductData::new(
-            control,
-            Arc::clone(&self.session.analysis_runs),
-            self.session.product_data_io.clone(),
-        ))
+        self.workspace_access().current_product_data().await
     }
 
     pub async fn product_data_for_runtime(
         &self,
         runtime: &ScopedChatRuntime,
     ) -> anyhow::Result<crate::product_data_io::ScopedProductData> {
-        let _lifecycle = self.workspace.transition.read().await;
-        let workspace_id = runtime.execution_scope().workspace_id();
-        let workspace = if workspace_id == "global" {
-            None
-        } else {
-            let registry = Arc::clone(&self.workspace.registry);
-            let id = crate::workspace::WorkspaceId::from_raw(workspace_id.to_string());
-            Some(
-                self.session
-                    .product_data_io
-                    .run("resolve runtime product-data workspace", move || {
-                        registry.inspect(&id).map_err(anyhow::Error::msg)
-                    })
-                    .await
-                    .map_err(anyhow::Error::msg)??,
-            )
-        };
-        let control = ScopedWorkspaceControl {
-            runtime: runtime.clone(),
-            workspace,
-        };
-        Ok(crate::product_data_io::ScopedProductData::new(
-            control,
-            Arc::clone(&self.session.analysis_runs),
-            self.session.product_data_io.clone(),
-        ))
-    }
-
-    async fn chat_runtime_for_scope_locked(
-        &self,
-        workspace_id: &str,
-    ) -> anyhow::Result<ScopedChatRuntime> {
-        if workspace_id == "global" {
-            return Ok(self.global_chat_runtime());
-        }
-
-        let workspace = self
-            .workspace
-            .registry
-            .list()?
-            .into_iter()
-            .find(|workspace| workspace.id.as_str() == workspace_id)
-            .ok_or_else(|| anyhow::anyhow!("workspace '{workspace_id}' is not registered"))?;
-        self.chat_runtime_for_workspace_locked(workspace).await
+        self.workspace_access()
+            .product_data_for_runtime(runtime)
+            .await
     }
 
     pub(crate) fn global_chat_runtime(&self) -> ScopedChatRuntime {
-        let binding = &self.workspace.global_conversation;
-        ScopedChatRuntime {
-            _lifetime: ScopedRuntimeLifetime::Global,
-            execution_scope: crate::workspace::WorkspaceExecutionScope::global(
-                self.workspace.global_execution_root.clone(),
-            ),
-            workspace_io_identity: crate::workspace::WorkspaceIoIdentity::global(
-                self.workspace.global_execution_root.clone(),
-            ),
-            workspace_generation: "global".to_string(),
-            primary_agent: self.connection.primary_agent(),
-            tool_executions: self.storage.tool_executions.clone(),
-            chat_events: self.storage.chat_events.clone(),
-            business_database: self.storage.business_database.clone(),
-            trace_store: self.storage.trace_store.clone(),
-            product_data_root: self.storage.product_data_root.clone(),
-            artifact_config: self.storage.artifact_config.clone(),
-            pool: self.connection.pool.clone(),
-            task_runtime: self.tasks.runtime.clone(),
-            review_integration: self.review_integration.clone(),
-            verified_application_files: self.storage.verified_application_files.clone(),
-            conversation_store: binding.store.clone(),
-            runtime_state_store: binding.runtime_state.clone(),
-            deletions: binding.deletions.clone(),
-            handoffs: Arc::clone(&self.storage.conversation_archive),
-        }
-    }
-
-    async fn chat_runtime_for_workspace_locked(
-        &self,
-        workspace: Workspace,
-    ) -> anyhow::Result<ScopedChatRuntime> {
-        let (host, control_lease) = self
-            .workspace
-            .runtimes
-            .get_or_open_control(workspace)
-            .await?;
-        let seed_pool = self.connection.pool.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "Workspace execution requires the application AgentPool to be initialized"
-            )
-        })?;
-        let execution = host.get_or_open_execution(seed_pool).await?;
-        let task_runtime = execution.task_runtime();
-        if self.agent_control_wake.get().is_some() {
-            let workspace = host.workspace().await;
-            self.bind_agent_control_tools(
-                execution.control_binding(),
-                &execution.primary_agent(),
-                task_runtime.clone(),
-                Some(host.resources().conversation_store()),
-                workspace.id.as_str(),
-                &workspace.opaque_product_data_generation(),
-            )
-            .await;
-        }
-        Ok(ScopedChatRuntime {
-            _lifetime: ScopedRuntimeLifetime::Workspace {
-                _lease: control_lease,
-            },
-            execution_scope: host.execution_scope(),
-            workspace_io_identity: host.workspace_io_identity(),
-            workspace_generation: host.workspace().await.opaque_product_data_generation(),
-            primary_agent: execution.primary_agent(),
-            tool_executions: host.resources().tool_executions(),
-            chat_events: host.resources().chat_events(),
-            business_database: host.resources().business_database(),
-            trace_store: host.resources().trace_store(),
-            product_data_root: host.resources().state_dir().to_path_buf(),
-            artifact_config: host.resources().artifact_config(),
-            pool: Some(execution.pool()),
-            task_runtime: Some(task_runtime),
-            review_integration: Some(execution.review_integration()),
-            verified_application_files: Ok(host.resources().verified_application_file_resolver()),
-            conversation_store: Some(host.resources().conversation_store()),
-            runtime_state_store: Some(host.resources().runtime_state_store()),
-            deletions: host.resources().deletion_service(),
-            handoffs: Arc::clone(&self.storage.conversation_archive),
-        })
+        self.workspace_access().global_chat_runtime()
     }
 
     fn kick_agent_delivery(
@@ -5928,8 +5126,7 @@ impl AppState {
 
     /// Capture all execution authorities for the currently focused workspace.
     pub async fn current_chat_runtime(&self) -> anyhow::Result<ScopedChatRuntime> {
-        let _lifecycle = self.workspace.transition.read().await;
-        self.current_chat_runtime_inner().await
+        self.workspace_access().current_chat_runtime().await
     }
 
     /// Pin the exact currently published runtime for one control operation.
@@ -5938,24 +5135,7 @@ impl AppState {
     /// workspace transition. Returning a typed transition error keeps a command
     /// issued against workspace A from silently landing in workspace B.
     pub async fn current_control_runtime(&self) -> Result<ScopedChatRuntime, ScopedControlError> {
-        if self
-            .workspace
-            .transitioning
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(ScopedControlError::WorkspaceTransition);
-        }
-        let _lifecycle = self.workspace.transition.read().await;
-        if self
-            .workspace
-            .transitioning
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(ScopedControlError::WorkspaceTransition);
-        }
-        self.current_chat_runtime_inner()
-            .await
-            .map_err(|error| ScopedControlError::Runtime(error.to_string()))
+        self.workspace_access().current_control_runtime().await
     }
 
     /// Capture the exact runtime and extension authorities for the focused host.
@@ -6271,76 +5451,7 @@ impl AppState {
     }
 
     async fn current_chat_runtime_inner(&self) -> anyhow::Result<ScopedChatRuntime> {
-        let current = self.workspace.current.read().await.clone();
-        match current {
-            Some(host) => {
-                let control_lease = self
-                    .workspace
-                    .runtimes
-                    .acquire_control_for_host(&host)
-                    .await?;
-                let seed_pool = self.connection.pool.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Workspace execution requires the application AgentPool to be initialized"
-                    )
-                })?;
-                let execution = host.get_or_open_execution(seed_pool).await?;
-                let task_runtime = execution.task_runtime();
-                Ok(ScopedChatRuntime {
-                    _lifetime: ScopedRuntimeLifetime::Workspace {
-                        _lease: control_lease,
-                    },
-                    execution_scope: host.execution_scope(),
-                    workspace_io_identity: host.workspace_io_identity(),
-                    workspace_generation: host.workspace().await.opaque_product_data_generation(),
-                    primary_agent: execution.primary_agent(),
-                    tool_executions: host.resources().tool_executions(),
-                    chat_events: host.resources().chat_events(),
-                    business_database: host.resources().business_database(),
-                    trace_store: host.resources().trace_store(),
-                    product_data_root: host.resources().state_dir().to_path_buf(),
-                    artifact_config: host.resources().artifact_config(),
-                    pool: Some(execution.pool()),
-                    task_runtime: Some(task_runtime),
-                    review_integration: Some(execution.review_integration()),
-                    verified_application_files: Ok(host
-                        .resources()
-                        .verified_application_file_resolver()),
-                    conversation_store: Some(host.resources().conversation_store()),
-                    runtime_state_store: Some(host.resources().runtime_state_store()),
-                    deletions: host.resources().deletion_service(),
-                    handoffs: Arc::clone(&self.storage.conversation_archive),
-                })
-            }
-            None => {
-                let binding = self.storage.conversation.read().await;
-                Ok(ScopedChatRuntime {
-                    _lifetime: ScopedRuntimeLifetime::Global,
-                    execution_scope: crate::workspace::WorkspaceExecutionScope::global(
-                        self.workspace.global_execution_root.clone(),
-                    ),
-                    workspace_io_identity: crate::workspace::WorkspaceIoIdentity::global(
-                        self.workspace.global_execution_root.clone(),
-                    ),
-                    workspace_generation: "global".to_string(),
-                    primary_agent: self.connection.primary_agent(),
-                    tool_executions: self.storage.tool_executions.clone(),
-                    chat_events: self.storage.chat_events.clone(),
-                    business_database: self.storage.business_database.clone(),
-                    trace_store: self.storage.trace_store.clone(),
-                    product_data_root: self.storage.product_data_root.clone(),
-                    artifact_config: self.storage.artifact_config.clone(),
-                    pool: self.connection.pool.clone(),
-                    task_runtime: self.tasks.runtime.clone(),
-                    review_integration: self.review_integration.clone(),
-                    verified_application_files: self.storage.verified_application_files.clone(),
-                    conversation_store: binding.store.clone(),
-                    runtime_state_store: binding.runtime_state.clone(),
-                    deletions: binding.deletions.clone(),
-                    handoffs: Arc::clone(&self.storage.conversation_archive),
-                })
-            }
-        }
+        self.workspace_access().current_chat_runtime_inner().await
     }
 
     /// Atomically capture the focused runtime and admit one foreground turn.
