@@ -834,6 +834,24 @@ impl AppState {
             .await
     }
 
+    /// Remove a visibility row without creating a replacement head. This is
+    /// used when an archive entry is already stale because its transcript was
+    /// deleted by an earlier aggregate cleanup attempt.
+    pub async fn remove_conversation_archive_marker(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+    ) -> Result<(), String> {
+        let runtime = self
+            .chat_runtime_for_scope(workspace_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        runtime
+            .conversation_visibility()?
+            .remove(workspace_id, conversation_id)
+            .await
+    }
+
     pub async fn list_side_conversations_scoped(
         &self,
         workspace_id: &str,

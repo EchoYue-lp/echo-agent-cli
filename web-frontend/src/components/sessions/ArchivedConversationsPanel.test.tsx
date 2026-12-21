@@ -95,6 +95,18 @@ describe('ArchivedConversationsPanel', () => {
     expect(mocks.delete).not.toHaveBeenCalled();
   });
 
+  it('sends the confirmed permanent delete to the active workspace', async () => {
+    vi.stubGlobal(
+      'confirm',
+      vi.fn(() => true)
+    );
+    const { findByText, getByRole } = render(<ArchivedConversationsPanel />);
+    await findByText('Archived task');
+
+    fireEvent.click(getByRole('button', { name: '永久删除' }));
+    await waitFor(() => expect(mocks.delete).toHaveBeenCalledWith('workspace-1', 'conversation-1'));
+  });
+
   it('wraps the archived panel in a closable sidebar dialog', async () => {
     const onClose = vi.fn();
     render(<ArchivedConversationsDialog onClose={onClose} />);

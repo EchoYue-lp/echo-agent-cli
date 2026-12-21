@@ -17,6 +17,8 @@ export type SettingsTabId =
   | 'memory'
   | 'scheduler'
   | 'hooks'
+  | 'archiveData'
+  | 'echoData'
   | 'backup'
   | 'diagnostics'
   | 'sandbox'
@@ -51,6 +53,8 @@ const settingsTabIds: readonly SettingsTabId[] = [
   'memory',
   'scheduler',
   'hooks',
+  'archiveData',
+  'echoData',
   'backup',
   'diagnostics',
   'sandbox',

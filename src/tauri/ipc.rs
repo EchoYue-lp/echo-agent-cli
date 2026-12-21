@@ -95,6 +95,9 @@ pub fn get_system_info() -> SystemInfo {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         home_dir: dirs_home(),
+        data_root: echo_agent_app_core::api::data_root::user_data_dir()
+            .to_string_lossy()
+            .into_owned(),
     }
 }
 
@@ -103,6 +106,7 @@ pub struct SystemInfo {
     pub os: String,
     pub arch: String,
     pub home_dir: String,
+    pub data_root: String,
 }
 
 fn dirs_home() -> String {

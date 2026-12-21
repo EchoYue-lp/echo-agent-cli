@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   switchTo: vi.fn(),
   load: vi.fn(),
   toast: vi.fn(),
+  setArchived: vi.fn(),
   openChat: vi.fn(),
   runtime: {
     taskScope: null as { workspaceId: string; workspaceGeneration: string } | null,
@@ -84,7 +85,7 @@ vi.mock('../../stores/workspaceViewStore', () => ({
   useWorkspaceViewStore: { getState: () => ({ openChat: mocks.openChat }) },
 }));
 vi.mock('../../api/endpoints', () => ({
-  conversationApi: { list: mocks.list, search: mocks.search },
+  conversationApi: { list: mocks.list, search: mocks.search, setArchived: mocks.setArchived },
   taskRuntimeApi: { listRuns: mocks.listRuns },
 }));
 vi.mock('../../stores/taskRuntimeStore', () => ({
@@ -115,15 +116,6 @@ vi.mock('../sessions/CheckpointDialog', () => ({
       <span>{conversationTitle}</span>
       <button type="button" onClick={onClose}>
         关闭检查点
-      </button>
-    </div>
-  ),
-}));
-vi.mock('../sessions/ArchivedConversationsDialog', () => ({
-  ArchivedConversationsDialog: ({ onClose }: { onClose: () => void }) => (
-    <div role="dialog" aria-label="已归档会话">
-      <button type="button" onClick={onClose}>
-        关闭归档
       </button>
     </div>
   ),
@@ -1083,7 +1075,7 @@ it('shows the chat while the selected conversation is loading so its approvals c
   expect(mocks.openChat).toHaveBeenCalledOnce();
 });
 
-it('opens session checkpoints and archived conversations from the sidebar', async () => {
+it('opens session checkpoints and keeps archived management out of the sidebar', async () => {
   mocks.workspace.current = workspace('a');
   mocks.workspace.workspaces = [workspace('a')];
   mocks.conversation.conversations = [
@@ -1099,8 +1091,15 @@ it('opens session checkpoints and archived conversations from the sidebar', asyn
   fireEvent.click(within(checkpoint).getByRole('button', { name: '关闭检查点' }));
   expect(view.queryByRole('dialog', { name: '会话检查点' })).toBeNull();
 
-  fireEvent.click(view.getByRole('button', { name: '已归档会话' }));
-  expect(view.getByRole('dialog', { name: '已归档会话' })).toBeTruthy();
-  fireEvent.click(view.getByRole('button', { name: '关闭归档' }));
-  expect(view.queryByRole('dialog', { name: '已归档会话' })).toBeNull();
+  expect(view.queryByRole('button', { name: '已归档会话' })).toBeNull();
+});
+
+it('archives a recent task in its captured workspace from the row action', async () => {
+  mocks.list.mockImplementation(async (id: string) => (id === 'b' ? [task('remote-task')] : []));
+  mocks.setArchived.mockResolvedValue({ success: true, archived: true });
+  const view = render(<LeftSidebar onNewTask={vi.fn()} />);
+  await view.findByRole('button', { name: '打开任务 remote-task，b' });
+
+  fireEvent.click(view.getByRole('button', { name: '归档任务 remote-task，b' }));
+  await waitFor(() => expect(mocks.setArchived).toHaveBeenCalledWith('b', 'remote-task', true));
 });

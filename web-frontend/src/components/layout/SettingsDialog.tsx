@@ -13,6 +13,7 @@ import {
   Cpu,
   Activity,
   Package,
+  HardDrive,
   Webhook,
   Timer,
   GitBranch,
@@ -75,6 +76,14 @@ const WorktreePanel = lazy(() =>
 );
 const SandboxPanel = lazy(() =>
   import('../sandbox/SandboxPanel').then((module) => ({ default: module.SandboxPanel }))
+);
+const ArchivedConversationsPanel = lazy(() =>
+  import('../sessions/ArchivedConversationsPanel').then((module) => ({
+    default: module.ArchivedConversationsPanel,
+  }))
+);
+const EchoDataPanel = lazy(() =>
+  import('../sessions/EchoDataPanel').then((module) => ({ default: module.EchoDataPanel }))
 );
 
 interface SettingsPanelProps {
@@ -191,6 +200,26 @@ const settingsGroups: SettingsGroup[] = [
     ],
   },
   {
+    label: '数据',
+    tier: 'core',
+    items: [
+      {
+        id: 'archiveData',
+        label: '归档数据管理',
+        icon: Archive,
+        maturity: 'core',
+        description: '恢复或永久删除已归档的会话数据',
+      },
+      {
+        id: 'echoData',
+        label: 'Echo数据管理',
+        icon: HardDrive,
+        maturity: 'core',
+        description: '管理 Echo 应用数据、备份与恢复',
+      },
+    ],
+  },
+  {
     label: '高级',
     tier: 'advanced',
     items: [
@@ -242,6 +271,8 @@ const panels: Record<SettingsTabId, React.ComponentType<SettingsPanelProps>> = {
   scheduler: SchedulerPanel,
   channels: ChannelsPanel,
   worktree: WorktreePanel,
+  archiveData: ArchivedConversationsPanel,
+  echoData: EchoDataPanel,
 };
 
 export function SettingsDialog() {

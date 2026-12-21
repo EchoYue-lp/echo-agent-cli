@@ -3037,8 +3037,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       }
     } catch (e) {
       console.error('Failed to delete conversation:', e);
-      if (ownsProjection()) useToastStore.getState().addToast('error', '删除会话失败，请重试');
-      return;
+      if (ownsProjection())
+        useToastStore.getState().addToast('error', `删除会话失败：${errorMessage(e)}`);
+      // Callers such as the archive-management page must be able to keep the
+      // failed row and report the native failure instead of treating it as a
+      // successful local-only operation.
+      throw e;
     }
 
     const archivedIds = new Set(get().archivedConversationIds);

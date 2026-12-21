@@ -4452,20 +4452,35 @@ pub async fn delete_conversation(
     workspace_id: String,
     id: String,
 ) -> Result<serde_json::Value, IpcError> {
-    let receipt = state
+    let receipt = match state
         .app_state
         .delete_conversation_scoped(&workspace_id, &id)
         .await
-        .map_err(|e| IpcError::Internal(e.to_string()))?;
-    if let Err(error) = state
-        .app_state
-        .set_conversation_archived(&workspace_id, &id, false)
-        .await
     {
-        // Transcript deletion already committed. A stale archive marker is
-        // harmless and will be ignored when the conversation is listed.
-        tracing::warn!(workspace_id, conversation_id = %id, %error, "failed to remove conversation archive marker after deletion");
-    }
+        Ok(receipt) => receipt,
+        Err(
+            echo_agent_app_core::api::conversation_deletion::ConversationDeletionError::NotFound(_),
+        ) => {
+            // A previous aggregate cleanup may have removed the transcript but
+            // left an archive marker. Clear only that stale visibility row so
+            // the archive page can settle without recreating the conversation.
+            state
+                .app_state
+                .remove_conversation_archive_marker(&workspace_id, &id)
+                .await
+                .map_err(IpcError::Internal)?;
+            return Ok(serde_json::json!({
+                "success": true,
+                "conversation_id": id,
+                "resumed": true,
+                "cleanup_pending": false,
+            }));
+        }
+        Err(error) => return Err(IpcError::Internal(error.to_string())),
+    };
+    // The aggregate deletion owner removes the visibility marker in the same
+    // scoped cleanup. Calling set_conversation_archived(false) here would
+    // recreate a marker for a transcript that has already been deleted.
     Ok(serde_json::json!({
         "success": true,
         "conversation_id": receipt.conversation_id,

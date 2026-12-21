@@ -52,9 +52,15 @@ export function ArchivedConversationsPanel() {
     setLoading(true);
     try {
       await deleteConversation(id);
+      // The store updates the current projection on success. Re-read the
+      // authoritative page as well so a settings panel opened during a
+      // workspace transition cannot keep a deleted row visible.
+      await init(workspaceId);
     } catch (error) {
       console.error('Delete conversation failed:', error);
-      addToast('error', '删除会话失败，请重试');
+      // The store already emits the native error and rethrows it so the row is
+      // retained. Keep this catch for the async UI boundary without creating a
+      // second duplicate toast.
     } finally {
       setLoading(false);
     }
@@ -64,7 +70,7 @@ export function ArchivedConversationsPanel() {
     <div className="space-y-4">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h3 className="text-sm font-semibold text-[var(--text-primary)]">归档会话</h3>
+          <h3 className="text-sm font-semibold text-[var(--text-primary)]">归档数据管理</h3>
           <p className="mt-1 text-xs text-[var(--text-tertiary)]">
             归档会话不会出现在侧边栏，可在这里恢复或永久删除。
           </p>
