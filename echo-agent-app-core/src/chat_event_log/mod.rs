@@ -4,6 +4,7 @@ include!("projection.rs");
 include!("usage.rs");
 include!("presentation.rs");
 include!("chat_event_store.rs");
+include!("retention.rs");
 mod hitl_current;
 pub use hitl_current::{
     HitlRequestAdmission, HitlRequestPage, HitlRequestReceipt, HitlRequestSnapshot,

@@ -312,6 +312,13 @@ describe.each([
       original.replay_final,
     ]) {
       expect(replay.truncated).toBe(false);
+      expect(replay.journal_generation).toEqual(expect.stringMatching(/\S/));
+      expect(replay.journal_generation).toBe(original.replay_final.journal_generation);
+      expect(replay.stream_id).toBe(original.replay_final.stream_id);
+      for (const event of replay.events) {
+        expect(event.stream_id).toBe(replay.stream_id);
+        expect(event).not.toHaveProperty('journal_generation');
+      }
       expect(replay.events.map((event) => event.sequence)).toEqual(
         Array.from({ length: replay.events.length }, (_, index) => index + 1)
       );
@@ -326,9 +333,13 @@ describe.each([
       ).toBe(false);
     }
     for (const packet of original.packets.filter((packet) => packet.channel === 'chat://event')) {
-      expect(
-        original.replay_final.events.find((event) => event.event_id === packet.payload.event_id)
-      ).toEqual(packet.payload);
+      // 原日志正文的摘要不含传输代次。回放整页与实时封包必须绑定同一个流和代次。
+      const page = original.replay_final;
+      const stored = page.events.find((event) => event.event_id === packet.payload.event_id);
+      expect(stored).toBeDefined();
+      expect(packet.payload.stream_id).toBe(page.stream_id);
+      expect(packet.payload.journal_generation).toBe(page.journal_generation);
+      expect({ ...stored, journal_generation: page.journal_generation }).toEqual(packet.payload);
     }
     for (const packet of original.packets.filter((packet) => packet.channel === 'chat://preview')) {
       expect(isChatPreviewEnvelope(packet.payload)).toBe(true);

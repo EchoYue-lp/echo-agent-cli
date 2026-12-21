@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::CronTask;
+
 /// Exact channel conversation that admitted the current turn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelNotificationSource {
@@ -76,6 +78,161 @@ impl SchedulerNotificationOutcome {
             configuration_revision: revision,
         }
     }
+}
+
+/// 05b: one task's notification binding summary for list/tool views.
+///
+/// Format 11 keeps bindings in the YAML channel configuration; there is no
+/// persistent binding revision. `state` is a view-level label only:
+/// `bound` | `unbound` | `legacy_reselect` | `invalid` | `unknown`.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct BindingSummary {
+    pub state: String,
+    pub description: Option<String>,
+    pub problem: Option<String>,
+}
+
+impl BindingSummary {
+    pub fn bound(description: impl Into<String>) -> Self {
+        Self {
+            state: "bound".to_string(),
+            description: Some(description.into()),
+            problem: None,
+        }
+    }
+
+    pub fn unbound() -> Self {
+        Self {
+            state: "unbound".to_string(),
+            description: None,
+            problem: None,
+        }
+    }
+
+    pub fn legacy_reselect() -> Self {
+        Self {
+            state: "legacy_reselect".to_string(),
+            description: None,
+            problem: Some("该任务按旧定义绑定通知，请重新选择通知目标".to_string()),
+        }
+    }
+
+    pub fn invalid(problem: impl Into<String>, description: Option<String>) -> Self {
+        Self {
+            state: "invalid".to_string(),
+            description,
+            problem: Some(problem.into()),
+        }
+    }
+
+    pub fn from_result(result: Result<Option<String>, String>) -> Self {
+        match result {
+            Ok(Some(description)) => Self::bound(description),
+            Ok(None) => Self::unbound(),
+            Err(problem) => Self::invalid(problem, None),
+        }
+    }
+
+    pub fn as_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "state": self.state,
+            "description": self.description,
+            "problem": self.problem,
+        })
+    }
+}
+
+fn legacy_definition_binding(config: &crate::config::ChannelsConfig, task: &CronTask) -> bool {
+    if task.definition_id.trim().is_empty() {
+        return false;
+    }
+    (config
+        .weixin
+        .notifications
+        .contains_key(&task.definition_id)
+        && !config.weixin.notifications.contains_key(&task.id))
+        || (config.wecom.notifications.contains_key(&task.definition_id)
+            && !config.wecom.notifications.contains_key(&task.id))
+}
+
+fn source_description(channel: &str) -> &'static str {
+    match channel {
+        "dingtalk" => "钉钉会话",
+        "feishu" => "飞书原会话",
+        _ => "QQ 原会话",
+    }
+}
+
+/// 05b: batch binding summaries from one configuration snapshot.
+///
+/// Read-only best-effort validation of the YAML binding entries. It mirrors the
+/// cheap checks in `weixin_cron::describe_task_notification` but never calls
+/// back into the runner (the old per-task `describe` did `list_tasks` per task,
+/// which made `schedule_list` N+1).
+pub(crate) fn summarize_bindings(
+    config: &crate::config::ChannelsConfig,
+    tasks: &[CronTask],
+) -> Vec<BindingSummary> {
+    tasks
+        .iter()
+        .map(|task| summarize_binding(config, task))
+        .collect()
+}
+
+pub(crate) fn summarize_binding(
+    config: &crate::config::ChannelsConfig,
+    task: &CronTask,
+) -> BindingSummary {
+    if legacy_definition_binding(config, task) {
+        return BindingSummary::legacy_reselect();
+    }
+    let workspace = super::task_workspace_id(task).unwrap_or_default();
+    if let Some(source) = config.scheduled_im.get(&task.id) {
+        let description = source_description(&source.channel);
+        let workspace_ok = source.workspace_id == workspace;
+        #[cfg(feature = "channels")]
+        let valid = source.route().is_ok()
+            && channel_identity(config, &source.channel).is_some_and(|(account, generation)| {
+                source.account_id == account && source.credential_generation == generation
+            });
+        #[cfg(not(feature = "channels"))]
+        let valid = false;
+        if workspace_ok && valid {
+            return BindingSummary::bound(description);
+        }
+        return BindingSummary::invalid(
+            "原会话通知目标已失效，请重新选择",
+            Some(description.to_string()),
+        );
+    }
+    if let Some(dest) = config.weixin.notifications.get(&task.id) {
+        let description = "个人微信";
+        let account = config.weixin.account.as_ref();
+        let valid = config.weixin.enabled
+            && account.is_some_and(|account| {
+                account.account_id == dest.account_id
+                    && account.generation == dest.credential_generation
+                    && dest.workspace_id == workspace
+                    && dest.peer_id == account.user_id
+            });
+        if valid {
+            return BindingSummary::bound(description);
+        }
+        return BindingSummary::invalid("原微信授权已失效", Some(description.to_string()));
+    }
+    if let Some(dest) = config.wecom.notifications.get(&task.id) {
+        let description = "企业微信";
+        let bot = &config.wecom;
+        let valid = bot.enabled
+            && bot.bot_id == dest.bot_id
+            && bot.generation == dest.generation
+            && dest.workspace_id == workspace;
+        if valid {
+            return BindingSummary::bound(description);
+        }
+        return BindingSummary::invalid("原企微授权已失效", Some(description.to_string()));
+    }
+    BindingSummary::unbound()
 }
 
 /// 仅支持由这些渠道的原始入站会话建立通知。

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Export the current Rust responses used by the four frontend replay suites.
 
-Run from this checkout with Python 3.11+. The last stdout line is an env file
+Run from this checkout with Python 3.9+. The last stdout line is an env file
 for the frontend test process. Keep the originals outside both repositories.
 """
 import hashlib
@@ -21,8 +21,11 @@ NOT_RUN = ["actual_OS_GUI", "real_provider", "AppHandle_command_invocation",
 
 
 def sha(path):
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def save(path, value):

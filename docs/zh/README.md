@@ -24,6 +24,7 @@ Task/Subagent／HITL／附件／记忆／恢复继续保留。包名、identifie
 
 ## 当前 SQLite 与执行合同
 
+- [专项架构治理边界](adr/0082-architecture-boundaries.md)记录当前模块拆分、格式 11 查询与写入、调度管理、内容盘点和备份的实现及限制。
 - [个人桌面轻量执行与应用备份](adr/0072-personal-desktop-lightweight-execution.md)：当前原 Goal 的执行与恢复边界。
 - [主 Agent 与应用 DAG 退役](adr/0071-main-agent-without-app-dag.md)：普通 Todo、子会话与独立 Framework 图能力的边界。
 - [移除内置 Web Search](adr/0074-remove-builtin-web-search.md)：已知 URL 抓取、MCP 搜索与 Provider 原生搜索边界。

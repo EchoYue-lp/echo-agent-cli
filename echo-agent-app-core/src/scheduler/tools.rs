@@ -1,29 +1,35 @@
-//! Model-facing scheduled-task tools.
+//! Model-facing scheduled-task tools — 05b thin adapter.
 //!
-//! These tools are an adapter over the original framework scheduler runner,
-//! the product notification owner and the current ChatResources. They never
-//! own a second scheduler, delivery queue or TaskRun.
+//! Tools only convert `ToolParameters` into typed input (`tools/schema.rs`),
+//! run the human-in-the-loop choice (`tools/selection.rs`) and call
+//! `ScheduleService`. Management rules (same-name resolution, timezone/interval
+//! normalization, binding and cancel rules) live in `service.rs`.
 
-mod selection;
-use super::notifications::NotificationRecipients;
+pub(super) mod schema;
+pub(super) mod selection;
+
 use std::sync::{Arc, Weak};
 
-use anyhow::{Result, anyhow, bail};
-use chrono::{DateTime, Datelike, Local, NaiveDateTime, Timelike, Utc};
-use echo_agent::scheduler::SchedulerEditError;
+use anyhow::Result;
+#[cfg(test)]
+use anyhow::anyhow;
 use echo_agent::tools::{Tool, ToolContext, ToolParameters, ToolResult};
 use futures::future::BoxFuture;
-use serde_json::{Map, Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
-use super::management::{self, SchedulerTaskView, TaskTimezone, parse_timezone};
+use self::schema::Operation;
+#[cfg(test)]
+use super::notifications::SchedulerNotificationTarget;
 use super::notifications::{
-    SchedulerNotificationOutcome, SchedulerNotificationRequest, SchedulerNotificationTarget,
+    BindingSummary, NotificationRecipients, SchedulerNotificationOutcome,
+    SchedulerNotificationRequest,
 };
-use super::{
-    CronTask, CronTaskStatus, SchedulerRunner, is_plugin_monitor_task, set_task_workspace_metadata,
-};
+pub(crate) use super::service::ScheduleService as SchedulerToolService;
+use super::service::{ScheduleCaller, ScheduleControls};
+use super::{CronTask, SchedulerRunner};
 use crate::chat_resources::{ChatResources, current_chat_resources};
-use crate::scheduler::task_workspace_id;
 use crate::state::AppState;
 
 /// Names included in Echo's first-turn scheduler tool surface.
@@ -41,6 +47,13 @@ pub(crate) const SCHEDULE_TOOL_NAMES: &[&str] = &[
 /// The production implementation is a weak AppState bridge; tests can provide
 /// an explicit in-memory implementation without constructing Channels.
 pub(crate) trait SchedulerNotificationPort: Send + Sync {
+    fn controls(
+        &self,
+        runner: &Arc<SchedulerRunner>,
+        workspace: &str,
+    ) -> Result<Arc<ScheduleControls>, String>;
+    fn revision(&self) -> Result<String, String>;
+
     fn recipients<'a>(
         &'a self,
         workspace: &'a str,
@@ -55,9 +68,52 @@ pub(crate) trait SchedulerNotificationPort: Send + Sync {
         task_id: &'a str,
         definition_id: &'a str,
     ) -> BoxFuture<'a, std::result::Result<Option<String>, String>>;
+
+    /// 05b: batch binding summaries for `schedule_list` (one config snapshot,
+    /// no per-task runner lookup). Test doubles fall back to per-task describe.
+    fn binding_summaries<'a>(
+        &'a self,
+        tasks: &'a [CronTask],
+    ) -> BoxFuture<'a, Vec<BindingSummary>> {
+        Box::pin(async move {
+            let mut summaries = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                let result = self.describe(&task.id, &task.definition_id).await;
+                summaries.push(BindingSummary::from_result(result));
+            }
+            summaries
+        })
+    }
 }
 
 impl SchedulerNotificationPort for Weak<AppState> {
+    fn controls(
+        &self,
+        runner: &Arc<SchedulerRunner>,
+        workspace: &str,
+    ) -> Result<Arc<ScheduleControls>, String> {
+        let state = self.upgrade().ok_or("应用不可用")?;
+        if state.scheduler.cancel_token.is_cancelled()
+            || !state
+                .scheduler
+                .runner
+                .as_ref()
+                .is_some_and(|original| Arc::ptr_eq(original, runner))
+        {
+            return Err("owner_unavailable: 原调度器不可用".into());
+        }
+        state.validate_scheduler_workspace_id(workspace)?;
+        Ok(state.scheduler.cron_runtime.controls.clone())
+    }
+
+    fn revision(&self) -> Result<String, String> {
+        Ok(self
+            .upgrade()
+            .ok_or("应用不可用")?
+            .config
+            .configuration_revision())
+    }
+
     fn recipients<'a>(
         &'a self,
         workspace: &'a str,
@@ -87,7 +143,20 @@ impl SchedulerNotificationPort for Weak<AppState> {
             let state = self
                 .upgrade()
                 .ok_or_else(|| "application owner is unavailable".to_string())?;
-            state.configure_scheduler_notification(request).await
+            // 已持有原任务的写入槽。AppState 的兼容入口会再次申请，不能重入。
+            #[cfg(feature = "channels")]
+            {
+                state
+                    .scheduler
+                    .weixin_notifications
+                    .configure_task_notification(&request)
+                    .await
+            }
+            #[cfg(not(feature = "channels"))]
+            {
+                let _ = (state, request);
+                Err("IM channels are not enabled in this build".into())
+            }
         })
     }
 
@@ -105,481 +174,21 @@ impl SchedulerNotificationPort for Weak<AppState> {
                 .await
         })
     }
-}
-
-pub(crate) struct SchedulerToolService {
-    runner: Arc<SchedulerRunner>,
-    notifications: Arc<dyn SchedulerNotificationPort>,
-}
-
-impl SchedulerToolService {
-    pub(crate) fn new(
-        runner: Arc<SchedulerRunner>,
-        notifications: Arc<dyn SchedulerNotificationPort>,
-    ) -> Self {
-        Self {
-            runner,
-            notifications,
-        }
-    }
-
-    async fn task_by_id(&self, id: &str) -> Result<CronTask> {
-        self.runner
-            .list_tasks()
-            .await
-            .into_iter()
-            .find(|task| task.id == id)
-            .ok_or_else(|| anyhow!("scheduled task '{id}' no longer exists"))
-    }
-
-    async fn find_task(
-        &self,
-        params: &ToolParameters,
-        resources: &ChatResources,
-    ) -> Result<CronTask> {
-        let id = optional_text(params, "id");
-        let name = optional_text(params, "task_name");
-        let tasks = self
-            .runner
-            .list_tasks()
-            .await
-            .into_iter()
-            .filter(|task| {
-                !is_plugin_monitor_task(task)
-                    && task_workspace_id(task).as_deref()
-                        == Ok(resources.execution_scope.workspace_id())
-            })
-            .collect::<Vec<_>>();
-        if let Some(id) = id {
-            return tasks
-                .into_iter()
-                .find(|task| task.id == id)
-                .ok_or_else(|| anyhow!("scheduled task '{id}' no longer exists"));
-        }
-        if let Some(name) = name {
-            let matches = tasks
-                .into_iter()
-                .filter(|task| task.name == name)
-                .collect::<Vec<_>>();
-            if matches.len() == 1 {
-                return matches
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| anyhow!("scheduled task '{name}' is unavailable"));
-            }
-            if matches.is_empty() {
-                bail!("no scheduled task is named '{name}'");
-            }
-            let ids = matches
-                .iter()
-                .map(|task| task.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            bail!("multiple scheduled tasks are named '{name}' ({ids}); use the task id");
-        }
-        bail!("task id or task_name is required")
-    }
-
-    async fn notification_request(
-        &self,
-        task: &CronTask,
-        resources: &ChatResources,
-        destination: selection::Destination,
-    ) -> Result<SchedulerNotificationRequest> {
-        if task.definition_id.trim().is_empty() {
-            bail!("scheduled task has no current definition identity");
-        }
-        let workspace_id = resources.execution_scope.workspace_id().to_owned();
-        let current = task_workspace_id(task).map_err(anyhow::Error::msg)?;
-        if current != workspace_id {
-            bail!(
-                "scheduled task belongs to workspace '{current}', not the current workspace '{workspace_id}'"
-            );
-        }
-        Ok(SchedulerNotificationRequest {
-            task_id: task.id.clone(),
-            definition_id: task.definition_id.clone(),
-            workspace_id,
-            expected_revision: destination.revision,
-            target: destination.target,
-            source: destination.source,
-            wecom_target: None,
+    fn binding_summaries<'a>(
+        &'a self,
+        tasks: &'a [CronTask],
+    ) -> BoxFuture<'a, Vec<BindingSummary>> {
+        Box::pin(async move {
+            let Some(state) = self.upgrade() else {
+                return tasks
+                    .iter()
+                    .map(|_| BindingSummary::invalid("application owner is unavailable", None))
+                    .collect();
+            };
+            let (config, _revision) = state.config.configuration_snapshot().await;
+            crate::scheduler::notifications::summarize_bindings(&config.channels, tasks)
         })
     }
-
-    async fn create(
-        &self,
-        params: ToolParameters,
-        resources: &ChatResources,
-    ) -> Result<ToolResult> {
-        let name = required_text(&params, "name")?;
-        let prompt = required_text(&params, "prompt")?;
-        let ScheduleSpec::Replace {
-            cron_expr,
-            timezone,
-            kind,
-        } = schedule_spec(&params, None)?
-        else {
-            bail!("provide exactly one of cron_expr, at, or every_minutes");
-        };
-        let target = parse_notify(&params)?;
-        let mut task = CronTask::new(&name, &cron_expr, &prompt);
-        task.timezone = timezone.clone();
-        task.status = CronTaskStatus::Disabled;
-        validate_schedule(&cron_expr, &timezone)?;
-        let workspace_id = resources.execution_scope.workspace_id().to_owned();
-        set_task_workspace_metadata(&mut task, &workspace_id).map_err(anyhow::Error::msg)?;
-        set_schedule_kind(&mut task, kind)?;
-        let selection = Box::pin(self.resolve_destination(&task, resources, &params, target)).await;
-        if resources.cancel.is_cancelled() {
-            bail!("任务操作已取消")
-        }
-        let task_id = task.id.clone();
-        self.runner
-            .add_task(task)
-            .await
-            .map_err(|error| anyhow!("create scheduled task: {error}"))?;
-        let stored = self.task_by_id(&task_id).await?;
-        let destination = match selection {
-            Ok(d) if d.target != SchedulerNotificationTarget::None => d,
-            other => {
-                let reason = other
-                    .err()
-                    .unwrap_or_else(|| "已选择稍后手动设置通知".into());
-                return Ok(tool_task_result(
-                    &stored,
-                    None,
-                    Some(reason),
-                    "任务已保存，尚未启用。请在设置 → 定时任务中选择通知渠道和接收人，再启用任务。不要重建任务或自行选择接收人。",
-                ));
-            }
-        };
-        let request = match self
-            .notification_request(&stored, resources, destination)
-            .await
-        {
-            Ok(request) => request,
-            Err(error) => {
-                return Ok(tool_task_result(
-                    &self.task_by_id(&task_id).await?,
-                    None,
-                    Some(error.to_string()),
-                    "任务已创建但保持未启用：无法解析通知目的地。",
-                ));
-            }
-        };
-        let notification = self.notifications.configure(request).await;
-        let (notification_value, notification_error) = match notification {
-            Ok(outcome) => {
-                if outcome.enabled {
-                    match self
-                        .runner
-                        .set_status(&task_id, CronTaskStatus::Enabled)
-                        .await
-                    {
-                        Ok(true) => (Some(outcome), None),
-                        Ok(false) => (
-                            Some(outcome),
-                            Some("scheduled task disappeared before enabling".to_string()),
-                        ),
-                        Err(error) => (
-                            Some(outcome),
-                            Some(format!("scheduled task could not be enabled: {error}")),
-                        ),
-                    }
-                } else {
-                    (
-                        Some(outcome),
-                        Some("未配置可用的 IM 通知目的地；任务保持未启用".to_string()),
-                    )
-                }
-            }
-            Err(error) => (None, Some(error)),
-        };
-        let current = self.task_by_id(&task_id).await?;
-        let message = if notification_error.is_none() {
-            "任务已创建并启用，已绑定 IM 通知。"
-        } else {
-            "任务已创建但保持未启用；请根据 notification_error 提示用户配置 IM 通知。"
-        };
-        Ok(tool_task_result(
-            &current,
-            notification_value,
-            notification_error,
-            message,
-        ))
-    }
-
-    async fn list(&self, resources: &ChatResources) -> Result<ToolResult> {
-        let tasks = self
-            .runner
-            .list_tasks()
-            .await
-            .into_iter()
-            .filter(|task| {
-                !is_plugin_monitor_task(task)
-                    && task_workspace_id(task).as_deref()
-                        == Ok(resources.execution_scope.workspace_id())
-            })
-            .collect::<Vec<_>>();
-        let now = Utc::now();
-        let mut items = Vec::with_capacity(tasks.len());
-        for task in &tasks {
-            let description = match self
-                .notifications
-                .describe(&task.id, &task.definition_id)
-                .await
-            {
-                Ok(description) => description,
-                Err(error) => {
-                    tracing::warn!(%error, task_id = %task.id, "scheduled task notification lookup failed");
-                    None
-                }
-            };
-            let view = management::task_view(task, now);
-            items.push(task_brief(&view, description));
-        }
-        let value = json!({
-            "now_local": Local::now().to_rfc3339(),
-            "workspace_id": resources.execution_scope.workspace_id(),
-            "tasks": items,
-            "note": "应用退出、关机或休眠期间错过的触发不会补执行；任务只在 Echo 运行时执行。",
-        });
-        Ok(ToolResult::success_json(value))
-    }
-
-    async fn update(
-        &self,
-        params: ToolParameters,
-        resources: &ChatResources,
-    ) -> Result<ToolResult> {
-        let task = self.find_task(&params, resources).await?;
-        let new_name = optional_text(&params, "name");
-        let new_prompt = optional_text(&params, "prompt");
-        let timezone = optional_text(&params, "timezone");
-        let spec = schedule_spec(&params, Some(&task))?;
-        let notify = parse_notify(&params)?;
-        let schedule_changed = spec.is_replace();
-        let timezone_changed = timezone.is_some();
-        if new_name.is_none()
-            && new_prompt.is_none()
-            && !schedule_changed
-            && !timezone_changed
-            && notify.is_none()
-        {
-            bail!("schedule_update needs at least one field to change");
-        }
-        if notify.is_none()
-            && (params.contains_key("notify_recipient") || params.contains_key("notify_group"))
-        {
-            bail!("修改接收人时请明确指定通知渠道")
-        }
-        let selected = if let Some(target) = notify {
-            match Box::pin(self.resolve_destination(&task, resources, &params, Some(target))).await
-            {
-                Ok(destination) => Some(destination),
-                Err(error) => {
-                    return Ok(tool_task_result(
-                        &task,
-                        None,
-                        Some(error),
-                        "接收人未确认，原计划和通知保持不变。",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
-        if resources.cancel.is_cancelled() {
-            bail!("任务操作已取消")
-        }
-        let mut updated = task.clone();
-        let mut definition_changed = false;
-        if new_name.is_some() || new_prompt.is_some() || schedule_changed || timezone_changed {
-            if task.status == CronTaskStatus::Enabled
-                && self
-                    .notifications
-                    .describe(&task.id, &task.definition_id)
-                    .await
-                    .map_err(anyhow::Error::msg)?
-                    .is_none()
-            {
-                bail!("请先暂停任务或重新配置 IM 通知");
-            }
-            let next_name = new_name.unwrap_or_else(|| task.name.clone());
-            let next_prompt = new_prompt.unwrap_or_else(|| task.prompt.clone());
-            let next_cron = match &spec {
-                ScheduleSpec::Replace { cron_expr, .. } => cron_expr.clone(),
-                ScheduleSpec::Keep => task.cron_expr.clone(),
-            };
-            let next_timezone = match &spec {
-                ScheduleSpec::Replace { timezone, .. } => timezone.clone(),
-                ScheduleSpec::Keep => timezone.clone().unwrap_or_else(|| task.timezone.clone()),
-            };
-            validate_schedule(&next_cron, &next_timezone)?;
-            let metadata = if schedule_changed {
-                let mut metadata = task
-                    .metadata
-                    .clone()
-                    .map(|value| match value {
-                        Value::Object(map) => Ok(map),
-                        _ => Err(anyhow!("scheduled task metadata must be a JSON object")),
-                    })
-                    .transpose()?
-                    .unwrap_or_else(Map::new);
-                metadata.insert(
-                    "schedule_kind".to_string(),
-                    Value::String(match &spec {
-                        ScheduleSpec::Replace { kind, .. } => (*kind).to_string(),
-                        ScheduleSpec::Keep => "cron".to_string(),
-                    }),
-                );
-                Some(Value::Object(metadata))
-            } else {
-                None
-            };
-            let edit = echo_agent::scheduler::CronTaskEdit {
-                name: next_name,
-                cron_expr: next_cron,
-                prompt: next_prompt,
-                timezone: Some(next_timezone),
-                metadata,
-            };
-            updated = self
-                .runner
-                .edit_task(task.clone(), edit)
-                .await
-                .map_err(edit_error)?;
-            definition_changed = true;
-        }
-        let mut notification_value = None;
-        let mut notification_error = None;
-        if let Some(destination) = selected {
-            match self
-                .notification_request(&updated, resources, destination)
-                .await
-            {
-                Ok(request) => match self.notifications.configure(request).await {
-                    Ok(outcome) => notification_value = Some(outcome),
-                    Err(error) => notification_error = Some(error),
-                },
-                Err(error) => notification_error = Some(error.to_string()),
-            }
-        }
-        let current = self.task_by_id(&updated.id).await?;
-        let message = if notification_error.is_some() {
-            if definition_changed {
-                "定时计划已更新，但通知目的地未确认；请根据 notification_error 提示用户。"
-            } else {
-                "通知目的地更新未确认，请读取现有配置。"
-            }
-        } else if definition_changed || notification_value.is_some() {
-            "定时任务已更新。"
-        } else {
-            "定时任务未发生变化。"
-        };
-        Ok(tool_task_result(
-            &current,
-            notification_value,
-            notification_error,
-            message,
-        ))
-    }
-
-    async fn pause(&self, params: ToolParameters, resources: &ChatResources) -> Result<ToolResult> {
-        let task = self.find_task(&params, resources).await?;
-        let paused = params
-            .get("paused")
-            .and_then(Value::as_bool)
-            .ok_or_else(|| anyhow!("paused is required (true to pause, false to resume)"))?;
-        if !paused && task.next_run().is_none() {
-            bail!("该计划已到期，请先更新执行时间");
-        }
-        let status = if paused {
-            CronTaskStatus::Disabled
-        } else {
-            match self
-                .notifications
-                .describe(&task.id, &task.definition_id)
-                .await
-            {
-                Ok(Some(_)) => CronTaskStatus::Enabled,
-                Ok(None) => bail!(
-                    "scheduled task has no verified IM notification destination; configure notification before enabling"
-                ),
-                Err(error) => bail!("cannot verify IM notification destination: {error}"),
-            }
-        };
-        let changed = self
-            .runner
-            .set_status(&task.id, status)
-            .await
-            .map_err(|error| anyhow!("update scheduled task status: {error}"))?;
-        if !changed {
-            bail!("scheduled task '{}' no longer exists", task.id);
-        }
-        let current = self.task_by_id(&task.id).await?;
-        Ok(tool_task_result(
-            &current,
-            None,
-            None,
-            if paused {
-                "定时任务已暂停。"
-            } else {
-                "定时任务已恢复。"
-            },
-        ))
-    }
-
-    async fn delete(
-        &self,
-        params: ToolParameters,
-        resources: &ChatResources,
-    ) -> Result<ToolResult> {
-        let task = self.find_task(&params, resources).await?;
-        let removed = self
-            .runner
-            .remove_task(&task.id)
-            .await
-            .map_err(|error| anyhow!("delete scheduled task: {error}"))?;
-        if !removed {
-            bail!("scheduled task '{}' no longer exists", task.id);
-        }
-        Ok(ToolResult::success_json(json!({
-            "deleted": true,
-            "task_id": task.id,
-            "message": "定时任务已删除。",
-        })))
-    }
-
-    async fn run(&self, params: ToolParameters, resources: &ChatResources) -> Result<ToolResult> {
-        let task = self.find_task(&params, resources).await?;
-        if self
-            .notifications
-            .describe(&task.id, &task.definition_id)
-            .await
-            .map_err(anyhow::Error::msg)?
-            .is_none()
-        {
-            bail!("请先配置 IM 通知目的地");
-        }
-        let result = self.runner.run_once_with_receipt(&task.id).await;
-        let view = management::manual_receipt_view(result);
-        Ok(ToolResult::success_json(json!({
-            "task_id": task.id,
-            "receipt": view,
-        })))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Operation {
-    Create,
-    List,
-    Update,
-    Pause,
-    Delete,
-    Run,
 }
 
 pub(crate) struct SchedulerTool {
@@ -621,77 +230,28 @@ impl SchedulerTool {
     fn tool_description(&self) -> &'static str {
         match self.operation {
             Operation::Create => {
-                "Create a persistent scheduled task in the current workspace. Provide exactly one of cron_expr (standard 5-field cron: minute hour day month weekday; 0/7=Sunday, 1=Monday, evaluated in the task timezone), at (ISO-8601 one-off local time or RFC3339), or every_minutes (whole minutes/hours intervals). Omit notify unless the user selected a channel. This tool asks the user for missing choices and offers manual setup. Use source only for explicit requests to send here and none for manual setup. Never infer a recipient or retry creation after a pending setup. A task is enabled only after a verified IM destination is bound; otherwise it stays disabled. Echo must be running; missed triggers are not replayed. For relative dates such as 'tomorrow', first call schedule_list to read now_local and compute an ISO time."
+                "Schedule work here. Ask for missing IM target. source requires send-here intent; none saves disabled. Verified binding enables. No retry on unknown. Echo must run; no missed-trigger replay. Read now_local for relative dates."
             }
             Operation::List => {
-                "List scheduled tasks with backend-calculated next execution times in each task's timezone, current local time (now_local), workspace and notification binding. Use this before creating or updating relative times when you do not know the current date or time."
+                "List schedules, next times, IM bindings and now_local for relative-date calculations."
             }
             Operation::Update => {
-                "Update a scheduled task by id (or exact task_name). Change name, prompt, schedule (cron_expr/at/every_minutes), timezone and/or the IM notification destination (notify). The schedule is validated by the backend and applied to future occurrences only. Omit notify to preserve the binding. Use notify=none only to explicitly pause and clear it. A disabled task is not automatically enabled."
+                "Edit by id/name. No notify keeps binding. Combined changes need confirmation, pause, clear, edit, rebind and explicit resume."
             }
             Operation::Pause => {
-                "Pause or resume a scheduled task by id (or exact task_name). Set paused=true to pause and paused=false to resume. Resuming requires a verified IM notification destination; without one the task stays disabled."
+                "Pause=true, resume=false by id/exact task_name. Resume requires verified IM binding."
             }
             Operation::Delete => {
-                "Delete a scheduled task by id (or exact task_name). The original run history remains available; future occurrences stop."
+                "Retire by id/exact task_name. Stop future triggers, keep history."
             }
             Operation::Run => {
-                "Execute a scheduled task immediately by id (or exact task_name). This returns the original manual-run receipt; execution success, TaskRun outcome and IM delivery are separate facts."
+                "Run now by id/exact task_name. Original receipt separates execution, Run outcome and IM delivery."
             }
         }
     }
 
     fn tool_parameters(&self) -> Value {
-        match self.operation {
-            Operation::Create => json!({
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "description": "Task name"},
-                    "prompt": {"type": "string", "description": "Instruction executed when the schedule fires"},
-                    "cron_expr": {"type": "string", "description": "Standard 5-field cron expression (minute hour day month weekday). Weekday 0/7=Sunday, 1=Monday. Mutually exclusive with at/every_minutes."},
-                    "at": {"type": "string", "description": "One-off ISO-8601 local date-time (YYYY-MM-DDTHH:MM[:SS]) in timezone, or RFC3339 with offset. Mutually exclusive with cron_expr/every_minutes."},
-                    "every_minutes": {"type": "integer", "minimum": 1, "description": "Interval in minutes. Supported values must divide 60 minutes or be 2/3/4/6/8/12/24 hours; otherwise use cron_expr."},
-                    "timezone": {"type": "string", "description": "Task timezone: local (default), UTC, or a fixed offset such as +08:00. IANA names are not supported."},
-                    "notify_recipient":{"type":"string","description":"Only an exact recipient ID explicitly given by the user for this channel. Omit to let the user pick a verified conversation."},
-                    "notify_group":{"type":"boolean","description":"True for an explicitly requested group, false for direct."},
-                    "notify": {"type": "string", "enum": ["source", "weixin", "wecom", "dingtalk", "feishu", "qq", "none"], "description": "Omit to ask. source means this IM conversation, none saves a paused task for manual setup."}
-                },
-                "required": ["name", "prompt"]
-            }),
-            Operation::List => json!({"type": "object", "properties": {}}),
-            Operation::Update => json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string", "description": "Task id"},
-                    "task_name": {"type": "string", "description": "Exact task name when id is unknown"},
-                    "name": {"type": "string", "description": "New task name"},
-                    "prompt": {"type": "string", "description": "New prompt"},
-                    "cron_expr": {"type": "string", "description": "New standard 5-field cron expression"},
-                    "at": {"type": "string", "description": "New one-off ISO-8601 time"},
-                    "every_minutes": {"type": "integer", "minimum": 1, "description": "New interval in minutes"},
-                    "timezone": {"type": "string", "description": "New task timezone: local, UTC or ±HH:MM"},
-                    "notify_recipient":{"type":"string","description":"Only an exact recipient ID explicitly given by the user for this channel. Omit to let the user pick a verified conversation."},
-                    "notify_group":{"type":"boolean","description":"True for an explicitly requested group, false for direct."},
-                    "notify": {"type": "string", "enum": ["source", "weixin", "wecom", "dingtalk", "feishu", "qq", "none"], "description": "New IM destination; none clears the binding"}
-                }
-            }),
-            Operation::Pause => json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string"},
-                    "task_name": {"type": "string"},
-                    "paused": {"type": "boolean", "description": "true to pause, false to resume"}
-                },
-                "required": ["paused"]
-            }),
-            Operation::Delete | Operation::Run => json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string"},
-                    "task_name": {"type": "string"}
-                }
-            }),
-        }
+        schema::tool_parameters(self.operation)
     }
 
     async fn dispatch(
@@ -699,13 +259,29 @@ impl SchedulerTool {
         params: ToolParameters,
         resources: &ChatResources,
     ) -> Result<ToolResult> {
+        let caller = ScheduleCaller::from_chat_resources(resources);
         match self.operation {
-            Operation::Create => self.service.create(params, resources).await,
-            Operation::List => self.service.list(resources).await,
-            Operation::Update => self.service.update(params, resources).await,
-            Operation::Pause => self.service.pause(params, resources).await,
-            Operation::Delete => self.service.delete(params, resources).await,
-            Operation::Run => self.service.run(params, resources).await,
+            Operation::Create => {
+                let input = schema::parse_create(&params)?;
+                self.service.create_schedule(input, &caller).await
+            }
+            Operation::List => self.service.list_schedules(&caller).await,
+            Operation::Update => {
+                let input = schema::parse_update(&params)?;
+                self.service.update_schedule(input, &caller).await
+            }
+            Operation::Pause => {
+                let input = schema::parse_pause(&params)?;
+                self.service.set_paused(input, &caller).await
+            }
+            Operation::Delete => {
+                let input = schema::parse_selector_input(&params)?;
+                self.service.delete_schedule(input, &caller).await
+            }
+            Operation::Run => {
+                let input = schema::parse_selector_input(&params)?;
+                self.service.run_schedule(input, &caller).await
+            }
         }
     }
 }
@@ -750,264 +326,15 @@ impl Tool for SchedulerTool {
     }
 }
 
-fn optional_text(params: &ToolParameters, key: &str) -> Option<String> {
-    params
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
-fn required_text(params: &ToolParameters, key: &str) -> Result<String> {
-    optional_text(params, key).ok_or_else(|| anyhow!("{key} is required"))
-}
-
-fn parse_notify(params: &ToolParameters) -> Result<Option<SchedulerNotificationTarget>> {
-    let Some(value) = params.get("notify") else {
-        return Ok(None);
-    };
-    let value = value
-        .as_str()
-        .ok_or_else(|| anyhow!("notify requires a channel name"))?;
-    let value = value.trim().to_ascii_lowercase();
-    let target = match value.as_str() {
-        "" | "default" => return Ok(None),
-        "source" => SchedulerNotificationTarget::Source,
-        "none" | "off" | "disabled" => SchedulerNotificationTarget::None,
-        "weixin" | "wechat" => SchedulerNotificationTarget::Channel("weixin".into()),
-        "wecom" | "wecom_bot" => SchedulerNotificationTarget::Channel("wecom".into()),
-        "dingtalk" => SchedulerNotificationTarget::Channel("dingtalk".into()),
-        "feishu" => SchedulerNotificationTarget::Channel("feishu".into()),
-        "qq" | "qqbot" => SchedulerNotificationTarget::Channel("qq".into()),
-        other => bail!("unknown notify channel '{other}'"),
-    };
-    Ok(Some(target))
-}
-
-enum ScheduleSpec {
-    Keep,
-    Replace {
-        cron_expr: String,
-        timezone: String,
-        kind: &'static str,
-    },
-}
-
-impl ScheduleSpec {
-    fn is_replace(&self) -> bool {
-        matches!(self, Self::Replace { .. })
-    }
-}
-
-fn schedule_spec(params: &ToolParameters, current: Option<&CronTask>) -> Result<ScheduleSpec> {
-    let cron = optional_text(params, "cron_expr");
-    let at = optional_text(params, "at");
-    let every = params
-        .get("every_minutes")
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value
-                .as_i64()
-                .ok_or_else(|| anyhow!("every_minutes must be an integer"))
-        })
-        .transpose()?;
-    let provided =
-        usize::from(cron.is_some()) + usize::from(at.is_some()) + usize::from(every.is_some());
-    if provided == 0 {
-        if current.is_some() {
-            return Ok(ScheduleSpec::Keep);
-        }
-        bail!("provide exactly one of cron_expr, at, or every_minutes");
-    }
-    if provided > 1 {
-        bail!("cron_expr, at, and every_minutes are mutually exclusive");
-    }
-    let timezone = optional_text(params, "timezone")
-        .or_else(|| current.map(|task| task.timezone.clone()))
-        .unwrap_or_else(|| "local".to_string());
-    let (cron_expr, kind) = if let Some(cron_expr) = cron {
-        (cron_expr, "cron")
-    } else if let Some(at) = at {
-        (one_off_cron(&at, &timezone)?, "once")
-    } else {
-        let minutes = every.ok_or_else(|| anyhow!("every_minutes is required"))?;
-        (interval_cron(minutes)?, "interval")
-    };
-    Ok(ScheduleSpec::Replace {
-        cron_expr,
-        timezone,
-        kind,
-    })
-}
-
-fn validate_schedule(cron_expr: &str, timezone: &str) -> Result<()> {
-    let mut task = CronTask::new("", cron_expr, "");
-    task.timezone = timezone.to_string();
-    if !task.validate_cron() {
-        bail!("invalid cron expression");
-    }
-    if !task.validate_timezone() {
-        bail!("invalid task timezone '{timezone}'");
-    }
-    if task.next_run_after(&Utc::now()).is_none() {
-        bail!("the schedule has no future execution time");
-    }
-    Ok(())
-}
-
-fn schedule_kind_map(task: &CronTask) -> Option<String> {
-    task.metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("schedule_kind"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-}
-
-fn set_schedule_kind(task: &mut CronTask, kind: &str) -> Result<()> {
-    let mut metadata = match task.metadata.take() {
-        None => Map::new(),
-        Some(Value::Object(metadata)) => metadata,
-        Some(_) => bail!("scheduled task metadata must be a JSON object"),
-    };
-    metadata.insert("schedule_kind".to_string(), Value::String(kind.to_string()));
-    task.metadata = Some(Value::Object(metadata));
-    Ok(())
-}
-
-fn one_off_cron(at: &str, timezone: &str) -> Result<String> {
-    let zone = parse_timezone(timezone).ok_or_else(|| anyhow!("invalid timezone '{timezone}'"))?;
-    let naive = if let Ok(parsed) = DateTime::parse_from_rfc3339(at.trim()) {
-        let utc = parsed.with_timezone(&Utc);
-        match zone {
-            TaskTimezone::Local => utc.with_timezone(&Local).naive_local(),
-            TaskTimezone::Utc => utc.naive_utc(),
-            TaskTimezone::Fixed(offset) => utc.with_timezone(&offset).naive_local(),
-        }
-    } else {
-        [
-            "%Y-%m-%dT%H:%M:%S",
-            "%Y-%m-%dT%H:%M",
-            "%Y-%m-%d %H:%M:%S",
-            "%Y-%m-%d %H:%M",
-        ]
-        .into_iter()
-        .find_map(|format| NaiveDateTime::parse_from_str(at.trim(), format).ok())
-        .ok_or_else(|| anyhow!("at must be ISO-8601 local time or RFC3339"))?
-    };
-    let year = u32::try_from(naive.year()).map_err(|_| anyhow!("invalid year"))?;
-    Ok(format!(
-        "{} {} {} {} {} * {}",
-        naive.second(),
-        naive.minute(),
-        naive.hour(),
-        naive.day(),
-        naive.month(),
-        year
-    ))
-}
-
-fn interval_cron(minutes: i64) -> Result<String> {
-    if minutes <= 0 {
-        bail!("every_minutes must be positive");
-    }
-    let minutes = u64::try_from(minutes).map_err(|_| anyhow!("every_minutes is too large"))?;
-    if minutes <= 60 && 60 % minutes == 0 {
-        return Ok(match minutes {
-            1 => "* * * * *".to_string(),
-            60 => "0 * * * *".to_string(),
-            value => format!("*/{value} * * * *"),
-        });
-    }
-    if minutes % 60 == 0 {
-        let hours = minutes / 60;
-        if hours <= 24 && 24 % hours == 0 {
-            return Ok(match hours {
-                1 => "0 * * * *".to_string(),
-                24 => "0 0 * * *".to_string(),
-                value => format!("0 */{value} * * *"),
-            });
-        }
-    }
-    bail!(
-        "every_minutes must divide 60 minutes or be 2/3/4/6/8/12/24 hours; use cron_expr for other intervals"
-    )
-}
-
-fn edit_error(error: SchedulerEditError) -> anyhow::Error {
-    match error {
-        SchedulerEditError::InvalidCron => anyhow!("invalid cron expression"),
-        SchedulerEditError::NotFound => anyhow!("scheduled task no longer exists"),
-        SchedulerEditError::DefinitionConflict => {
-            anyhow!("scheduled task changed; call schedule_list and retry")
-        }
-        other => anyhow!("update scheduled task: {other}"),
-    }
-}
-
-fn tool_task_result(
-    task: &CronTask,
-    notification: Option<SchedulerNotificationOutcome>,
-    notification_error: Option<String>,
-    message: &str,
-) -> ToolResult {
-    let view = management::task_view(task, Utc::now());
-    let notification = notification.map(|outcome| {
-        json!({
-            "enabled": outcome.enabled,
-            "channel": outcome.channel,
-            "description": outcome.description,
-        })
-    });
-    let notification_description = notification
-        .as_ref()
-        .and_then(|value| value.get("description"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let task = task_brief(&view, notification_description);
-    let mut value = json!({
-        "task": task,
-        "notification": notification,
-        "message": message,
-    });
-    if let Some(error) = notification_error {
-        value["notification_error"] = json!(error);
-    }
-    ToolResult::success_json(value)
-}
-
-fn task_brief(view: &SchedulerTaskView, notification: Option<String>) -> Value {
-    let prompt: String = view.task.prompt.chars().take(500).collect();
-    let last_result: Option<String> = view
-        .task
-        .last_result
-        .as_deref()
-        .map(|value| value.chars().take(500).collect());
-    json!({
-        "id": view.task.id,
-        "name": view.task.name,
-        "status": view.task.status,
-        "cron_expr": view.task.cron_expr,
-        "schedule_kind": schedule_kind_map(&view.task),
-        "timezone": view.task.timezone,
-        "timezone_label": view.timezone_label,
-        "next_run": view.next_run,
-        "next_run_local": view.next_run_local,
-        "workspace_id": view.workspace_id,
-        "notification": notification,
-        "prompt_preview": prompt,
-        "last_run_at": view.task.last_run_at,
-        "last_result_preview": last_result,
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use super::schema::{interval_cron, one_off_cron, parse_notify, schedule_spec};
     use super::*;
     use std::sync::Mutex;
 
     use crate::chat_driver::{ChatDriverEvent, ChatSink};
     use crate::chat_resources::ChatResources;
+    use crate::scheduler::{CronTaskStatus, set_task_workspace_metadata};
     use crate::workspace::WorkspaceExecutionScope;
     use echo_agent::agent::CancellationToken;
     use echo_agent::scheduler::{CronTaskStore, OccurrenceFireFn, SchedulerRunner};
@@ -1040,6 +367,12 @@ mod tests {
     }
 
     struct FakeNotifications {
+        controls: Arc<ScheduleControls>,
+        fail_configure: std::sync::atomic::AtomicBool,
+        wait_configure: std::sync::atomic::AtomicBool,
+        configuring: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        cancel_on_describe: Mutex<Option<CancellationToken>>,
         enabled: bool,
         description: Mutex<Option<String>>,
         requests: Mutex<Vec<SchedulerNotificationRequest>>,
@@ -1048,6 +381,12 @@ mod tests {
     impl FakeNotifications {
         fn new(enabled: bool, description: Option<&str>) -> Arc<Self> {
             Arc::new(Self {
+                controls: Arc::default(),
+                fail_configure: Default::default(),
+                wait_configure: Default::default(),
+                configuring: Default::default(),
+                release: Default::default(),
+                cancel_on_describe: Mutex::default(),
                 enabled,
                 description: Mutex::new(description.map(str::to_owned)),
                 requests: Mutex::new(Vec::new()),
@@ -1056,6 +395,17 @@ mod tests {
     }
 
     impl SchedulerNotificationPort for FakeNotifications {
+        fn controls(
+            &self,
+            _: &Arc<SchedulerRunner>,
+            _: &str,
+        ) -> Result<Arc<ScheduleControls>, String> {
+            Ok(self.controls.clone())
+        }
+        fn revision(&self) -> Result<String, String> {
+            Ok("verified-revision".into())
+        }
+
         fn recipients<'a>(
             &'a self,
             workspace: &'a str,
@@ -1096,11 +446,24 @@ mod tests {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .push(request);
+                if self
+                    .wait_configure
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.configuring.notify_one();
+                    self.release.notified().await;
+                }
+                if self
+                    .fail_configure
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err("injected notification failure".into());
+                }
                 Ok(SchedulerNotificationOutcome {
                     enabled: self.enabled,
                     channel: self.enabled.then(|| "weixin".to_string()),
                     description: self.enabled.then(|| "个人微信".to_string()),
-                    configuration_revision: Some("test-revision".to_string()),
+                    configuration_revision: Some("verified-revision".to_string()),
                 })
             })
         }
@@ -1111,6 +474,14 @@ mod tests {
             _definition_id: &'a str,
         ) -> BoxFuture<'a, std::result::Result<Option<String>, String>> {
             Box::pin(async move {
+                if let Some(cancel) = self
+                    .cancel_on_describe
+                    .lock()
+                    .map_err(|_| "cancel lock")?
+                    .take()
+                {
+                    cancel.cancel();
+                }
                 Ok(self
                     .description
                     .lock()
@@ -1622,6 +993,214 @@ mod tests {
                 .await
                 .iter()
                 .any(|task| task.id == monitor.id)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_compound_update_rejected_before_writing_either_owner() -> Result<()> {
+        let (service, fake, runner) = service(true, Some("old-X")).await?;
+        let ctx = resources();
+        let task = CronTask::new("report", "0 9 * * *", "old-A");
+        let id = task.id.clone();
+        runner.add_task(task).await?;
+        fake.fail_configure
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for paused in [false, true] {
+            if paused {
+                runner.set_status(&id, CronTaskStatus::Disabled).await?;
+            }
+            let original = service.task_by_id(&id).await?;
+            for (field, value) in [
+                ("prompt", json!("new-B")),
+                ("cron_expr", json!("0 10 * * *")),
+                ("name", json!("new report")),
+                ("timezone", json!("UTC")),
+            ] {
+                for target in ["none", "weixin"] {
+                    let params = ToolParameters::from([
+                        ("id".into(), json!(id)),
+                        (field.into(), value.clone()),
+                        ("notify".into(), json!(target)),
+                    ]);
+                    let result = service.update(params, &ctx).await;
+                    assert!(
+                        result.is_err_and(|error| error.to_string().contains("non_atomic_update"))
+                    );
+                    assert_eq!(service.task_by_id(&id).await?, original);
+                }
+            }
+        }
+        assert!(
+            fake.requests
+                .lock()
+                .map_err(|_| anyhow!("requests lock"))?
+                .is_empty()
+        );
+        // 单独改绑确实命中故障注入。只能保留暂停和原正文，不能声称已成功。
+        let params =
+            ToolParameters::from([("id".into(), json!(id)), ("notify".into(), json!("weixin"))]);
+        assert!(
+            service
+                .update(params, &ctx)
+                .await
+                .is_err_and(|e| e.to_string().contains("injected notification failure"))
+        );
+        assert_eq!(
+            fake.requests
+                .lock()
+                .map_err(|_| anyhow!("requests lock"))?
+                .len(),
+            1
+        );
+        let after = service.task_by_id(&id).await?;
+        assert_eq!(after.status, CronTaskStatus::Disabled);
+        assert_eq!(after.prompt, "old-A");
+        assert_eq!(
+            fake.describe(&id, &after.definition_id)
+                .await
+                .map_err(anyhow::Error::msg)?
+                .as_deref(),
+            Some("old-X")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_verification_does_not_commit_definition() -> Result<()> {
+        let (service, fake, runner) = service(true, Some("old-X")).await?;
+        let ctx = resources();
+        let task = CronTask::new("report", "0 9 * * *", "old-A");
+        let id = task.id.clone();
+        runner.add_task(task).await?;
+        let before = service.task_by_id(&id).await?;
+        *fake
+            .cancel_on_describe
+            .lock()
+            .map_err(|_| anyhow!("cancel lock"))? = Some(ctx.cancel.clone());
+        let params =
+            ToolParameters::from([("id".into(), json!(id)), ("prompt".into(), json!("new-B"))]);
+        assert!(service.update(params, &ctx).await.is_err());
+        assert!(ctx.cancel.is_cancelled());
+        assert_eq!(service.task_by_id(&id).await?, before);
+        assert!(
+            service
+                .delete(ToolParameters::from([("id".into(), json!(id))]), &ctx)
+                .await
+                .is_err()
+        );
+        assert_eq!(service.task_by_id(&id).await?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn monitor_with_colons_cannot_be_selected_by_name_or_id() -> Result<()> {
+        let (service, fake, runner) = service(true, Some("old-X")).await?;
+        let ctx = resources();
+        let mut task = CronTask::new("report", "0 9 * * *", "plugin");
+        task.id = "global:plugin-check:monitor".into();
+        runner.add_task(task.clone()).await?;
+        let original = runner.list_tasks().await;
+        for (key, value) in [("id", task.id), ("task_name", task.name)] {
+            let params = ToolParameters::from([
+                (key.into(), json!(value)),
+                ("notify".into(), json!("none")),
+                ("paused".into(), json!(true)),
+            ]);
+            assert!(service.update(params.clone(), &ctx).await.is_err());
+            assert!(service.pause(params.clone(), &ctx).await.is_err());
+            assert!(service.delete(params.clone(), &ctx).await.is_err());
+            assert!(service.run(params, &ctx).await.is_err());
+        }
+        assert_eq!(runner.list_tasks().await, original);
+        assert!(
+            fake.requests
+                .lock()
+                .map_err(|_| anyhow!("requests lock"))?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn binding_guards_stale_configuration_and_concurrent_resume() -> Result<()> {
+        let (service, fake, runner) = service(true, Some("旧目标")).await?;
+        let mut task = CronTask::new("report", "0 9 * * *", "A");
+        task.status = CronTaskStatus::Disabled;
+        let id = task.id.clone();
+        runner.add_task(task).await?;
+        let original = service.task_by_id(&id).await?;
+        let mut request = SchedulerNotificationRequest {
+            task_id: id.clone(),
+            definition_id: original.definition_id.clone(),
+            workspace_id: "global".into(),
+            expected_revision: Some("stale".into()),
+            target: SchedulerNotificationTarget::Channel("weixin".into()),
+            source: None,
+            wecom_target: None,
+        };
+        assert!(
+            service
+                .configure_notification(&original, request.clone())
+                .await
+                .is_err_and(|e| e.contains("configuration_conflict"))
+        );
+        assert_eq!(service.task_by_id(&id).await?, original);
+        assert!(
+            fake.requests
+                .lock()
+                .map_err(|_| anyhow!("requests lock"))?
+                .is_empty()
+        );
+
+        let other = SchedulerToolService::new(runner, fake.clone());
+        fake.wait_configure
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        request.expected_revision = Some("verified-revision".into());
+        let before = original.clone();
+        let operation =
+            tokio::spawn(async move { other.configure_notification(&before, request).await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fake.configuring.notified(),
+        )
+        .await?;
+        let paused = service.task_by_id(&id).await?;
+        assert_eq!(paused.status, CronTaskStatus::Disabled);
+        assert_eq!(paused.control_revision, original.control_revision + 1);
+        assert!(
+            service
+                .set_enabled(&paused, true)
+                .await
+                .is_err_and(|e| e.contains("control_conflict"))
+        );
+        assert!(
+            service
+                .remove_definition(&paused)
+                .await
+                .is_err_and(|e| e.contains("control_conflict"))
+        );
+        fake.release.notify_one();
+        let updated = operation.await?.map_err(anyhow::Error::msg)?;
+        assert!(updated.enabled);
+        assert_eq!(service.task_by_id(&id).await?, paused);
+        assert!(
+            service
+                .set_enabled(&original, true)
+                .await
+                .is_err_and(|e| e.contains("definition_conflict"))
+        );
+        let enabled = service
+            .set_enabled(&paused, true)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(enabled.status, CronTaskStatus::Enabled);
+        assert_eq!(
+            fake.requests
+                .lock()
+                .map_err(|_| anyhow!("requests lock"))?
+                .len(),
+            1
         );
         Ok(())
     }

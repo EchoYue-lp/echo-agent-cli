@@ -575,18 +575,24 @@ impl EventSink for EkoAgentTurnSink {
             if let Some(projector) = self.tool_projection.clone() {
                 let source = envelope.clone();
                 let workspace = owner.workspace_id.clone();
-                owner
+                if let Err(error) = owner
                     .blocking
-                    .run_owned("project original primary run tool fact", move || {
+                    .run_owned("observe original primary run tool detail", move || {
                         projector
                             .project_agent_envelope(&workspace, &source)
                             .map(|_| ())
                             .map_err(|error| StoreError::InvalidPlan(error.to_string()))
                     })
                     .await
-                    .map_err(|error| {
-                        Self::persistence_error("primary run tool projection failed", error)
-                    })?;
+                {
+                    // 工具明细是已保存工具结果的次要观察。投影读失败只记生命周期
+                    // 债务，不把已发布的工具事件变成 Turn 的失败原因（原执行结果
+                    // 和 save_terminal_result 的写失败分别由自己的 owner 结算）。
+                    tracing::warn!(%error, "primary run tool detail observation failed");
+                    owner
+                        .blocking
+                        .record_lifecycle_debt("observe original primary run tool detail", &error);
+                }
             }
             owner.flush().await?;
         }

@@ -1522,22 +1522,20 @@ impl Tool for AgentControlTool {
     fn description(&self) -> &str {
         match self.operation {
             AgentControlOperation::List => {
-                "List bounded Conversation and ordinary AgentInvocation targets with complete control identities."
+                "List bounded conversation/invocation targets with complete control IDs."
             }
-            AgentControlOperation::Inspect => {
-                "Inspect one exact discriminated Agent target without returning full history."
-            }
+            AgentControlOperation::Inspect => "Inspect exact target, without full history.",
             AgentControlOperation::Message => {
-                "Send one idempotent message to a Conversation or ordinary AgentInvocation. Mailbox acceptance does not mean read or completed."
+                "Send once to conversation/invocation. Acceptance does not prove read/completion."
             }
             AgentControlOperation::Followup => {
-                "Queue one Conversation follow-up; ordinary AgentInvocation targets are rejected."
+                "Queue conversation follow-up. Reject invocation targets."
             }
             AgentControlOperation::Wait => {
-                "Wait on existing event cursors for mailbox, Subagent terminal, or needs-attention events."
+                "Wait on original cursors for mailbox/terminal/attention events."
             }
             AgentControlOperation::Interrupt => {
-                "Interrupt one exact active ordinary AgentInvocation; queue acceptance is not physical settlement."
+                "Interrupt exact invocation. Accepted request does not prove physical settlement."
             }
             AgentControlOperation::Spawn => {
                 "Create a new conversation Agent in the current or any registered workspace, with an optional first message and cold-start first turn."
@@ -1571,7 +1569,7 @@ impl Tool for AgentControlTool {
     fn parameters(&self) -> Value {
         let target_schema = json!({
             "type": "object",
-            "description": "Use the complete target returned by agent_list. Ordinary invocation targets have type='agent_invocation', workspace_id, parent_run_id, session_id, execution_id and scope_generation; they have no PlanTask/claim fields.",
+            "description": "Exact agent_list target.",
             "required": ["type"],
             "properties": {
                 "type": {"type":"string", "enum":["conversation","agent_invocation"]},
@@ -1587,7 +1585,7 @@ impl Tool for AgentControlTool {
         });
         let conversation_target_schema = json!({
             "type": "object",
-            "description": "Conversation source target.",
+            "description": "Source conversation.",
             "required": ["workspace_id", "conversation_id"],
             "properties": {
                 "workspace_id": {"type":"string"},
@@ -1602,7 +1600,7 @@ impl Tool for AgentControlTool {
                 "properties": {
                     "scope":{"type":"string","enum":["all","conversation","agent_invocation"]},
                     "workspace_id":{"type":"string"},
-                    "group_id":{"type":"string","description":"Only conversations in this collaboration group."},
+                    "group_id":{"type":"string","description":"Filter group."},
                     "status":{"type":"string"},
                     "limit":{"type":"integer","minimum":1,"maximum":32}
                 },
@@ -1666,7 +1664,7 @@ impl Tool for AgentControlTool {
                     "workspace_id":{"type":"string"},
                     "conversation_id":{"type":"string"},
                     "resume_policy":{"type":"string","enum":["followup","task_run"]},
-                    "run_id":{"type":"string","description":"Paused TaskRun id; required when resume_policy is task_run."},
+                    "run_id":{"type":"string","description":"Required for task_run resume."},
                     "text":{"type":"string","minLength":1,"maxLength":MAX_TEXT_CHARS}
                 },
                 "required":["workspace_id","conversation_id"],

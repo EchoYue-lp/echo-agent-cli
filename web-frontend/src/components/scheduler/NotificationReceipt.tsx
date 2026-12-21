@@ -1,8 +1,17 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   weixinNotificationApi,
   type WeixinNotificationResult as NotificationResult,
 } from '../../api/endpoints';
+
+/** 05d: one observation of the original run's notification state, lifted to the
+ * task row so "发送结果未知" is a distinct row state (not a task status). */
+export interface NotificationObservation {
+  runId: string;
+  outcome: string | null;
+  phase: string | null;
+  configured: boolean;
+}
 export const notificationNames = {
   dingtalk: '钉钉',
   weixin: '微信',
@@ -50,14 +59,18 @@ export function WeixinNotificationResult({
   runId,
   hideUnconfigured = false,
   workspaceId,
+  onObservation,
 }: {
   runId: string;
   hideUnconfigured?: boolean;
   workspaceId?: string;
+  onObservation?: (observation: NotificationObservation) => void;
 }) {
   const [result, setResult] = useState<NotificationResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
+  const observation = useRef(onObservation);
+  observation.current = onObservation;
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -74,6 +87,12 @@ export function WeixinNotificationResult({
           return;
         }
         setResult(next);
+        observation.current?.({
+          runId: next.run_id,
+          outcome: next.outcome ?? null,
+          phase: next.phase ?? null,
+          configured: next.configured,
+        });
         if (next.configured && !next.outcome && canonical(next.phase) !== 'turn_settled')
           timer = setTimeout(() => void read(), 2000);
       } catch {

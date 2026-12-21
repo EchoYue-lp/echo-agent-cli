@@ -1,3 +1,11 @@
+use std::time::Instant;
+
+use futures::StreamExt;
+use futures::stream::BoxStream;
+
+use echo_agent::error::{AgentError, ReactError};
+use echo_agent::llm::{ChatChunk, ChatRequest, ChatResponse};
+
 /// Build an [`LlmConfig`] from the EkoConfig's model section.
 ///
 /// Maps the provider string to the appropriate factory method and optionally
@@ -48,6 +56,134 @@ pub struct PreparedRuntimeLlm {
     pub config: LlmConfig,
     pub client: Arc<dyn LlmClient>,
     pub thinking: Option<echo_agent::llm::ThinkingConfig>,
+}
+
+/// Process-wide admission wrapper for every configured model client.
+///
+/// The wrapper acquires once for each physical provider request. A streaming
+/// permit is retained in the returned stream state until the provider reaches
+/// EOF or the stream is dropped, so cancellation and observer loss cannot
+/// report a false zero while the original request remains live.
+struct GovernedLlmClient {
+    inner: Arc<dyn LlmClient>,
+    governor: Arc<crate::tasks::task_runtime::executor::ProcessExecutionGovernor>,
+}
+
+impl GovernedLlmClient {
+    fn new(
+        inner: Arc<dyn LlmClient>,
+        governor: Arc<crate::tasks::task_runtime::executor::ProcessExecutionGovernor>,
+    ) -> Self {
+        Self { inner, governor }
+    }
+
+    fn cancel_for(request: &ChatRequest) -> echo_agent::agent::CancellationToken {
+        request.cancel_token.clone().unwrap_or_default()
+    }
+
+    fn deadline_for(request: &ChatRequest) -> Option<Instant> {
+        request
+            .timeouts
+            .and_then(|timeouts| timeouts.request_timeout())
+            .and_then(|timeout| Instant::now().checked_add(timeout))
+    }
+
+    async fn acquire(
+        &self,
+        request: &ChatRequest,
+    ) -> echo_agent::error::Result<echo_agent::tools::InvocationResourceGuard> {
+        let cancel = Self::cancel_for(request);
+        self.governor
+            .acquire_llm(&cancel, Self::deadline_for(request))
+            .await
+            .map_err(|error| match error {
+                echo_agent::tools::NativeExecutionAdmissionError::Cancelled => {
+                    ReactError::Agent(Box::new(AgentError::Cancelled(
+                        "model request admission cancelled".into(),
+                    )))
+                }
+                echo_agent::tools::NativeExecutionAdmissionError::Deadline => {
+                    ReactError::Agent(Box::new(AgentError::Timeout(
+                        "model request admission deadline elapsed".into(),
+                    )))
+                }
+                echo_agent::tools::NativeExecutionAdmissionError::Closed => {
+                    ReactError::Other("model request admission is closed".into())
+                }
+            })
+    }
+}
+
+impl LlmClient for GovernedLlmClient {
+    fn chat(&self, request: ChatRequest) -> BoxFuture<'_, echo_agent::error::Result<ChatResponse>> {
+        Box::pin(async move {
+            let _permit = self.acquire(&request).await?;
+            self.inner.chat(request).await
+        })
+    }
+
+    fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> BoxFuture<
+        '_,
+        echo_agent::error::Result<BoxStream<'static, echo_agent::error::Result<ChatChunk>>>,
+    > {
+        Box::pin(async move {
+            let permit = self.acquire(&request).await?;
+            let stream = self.inner.chat_stream(request).await?;
+            let retained = futures::stream::unfold(
+                (stream, Some(permit)),
+                |(mut stream, permit)| async move {
+                    let item = stream.next().await;
+                    item.map(|item| (item, (stream, permit)))
+                },
+            );
+            Ok(Box::pin(retained) as BoxStream<'static, _>)
+        })
+    }
+
+    fn model_name(&self) -> &str {
+        self.inner.model_name()
+    }
+
+    fn provider_name(&self) -> Option<&str> {
+        self.inner.provider_name()
+    }
+
+    fn reported_usage(
+        &self,
+        observation: &echo_agent::llm::types::ProviderResponseMetadata,
+        previous: Option<&echo_agent::llm::types::Usage>,
+    ) -> echo_agent::error::Result<Option<echo_agent::llm::types::Usage>> {
+        self.inner.reported_usage(observation, previous)
+    }
+
+    fn protocol_capabilities(&self) -> ProviderCapabilityOverride {
+        self.inner.protocol_capabilities()
+    }
+
+    fn model_profile_resolution(&self) -> ModelProfileResolution {
+        self.inner.model_profile_resolution()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.inner.capabilities()
+    }
+}
+
+fn governed_llm_client(inner: Arc<dyn LlmClient>) -> Arc<dyn LlmClient> {
+    governed_llm_client_with_governor(
+        inner,
+        crate::tasks::task_runtime::executor::process_execution_governor(),
+    )
+}
+
+fn governed_llm_client_with_governor(
+    inner: Arc<dyn LlmClient>,
+    governor: Arc<crate::tasks::task_runtime::executor::ProcessExecutionGovernor>,
+) -> Arc<dyn LlmClient> {
+    Arc::new(GovernedLlmClient::new(inner, governor))
 }
 
 /// Exact admission receipt for publishing one prepared model generation to a
@@ -144,6 +280,7 @@ pub fn prepare_runtime_llm(
         .build_client_with_http_client(Arc::new(http_client))
         .map(Arc::from)
         .map_err(|error| format!("Failed to create client: {error}"))?;
+    let client = governed_llm_client(client);
     let mut config = config;
     config.thinking_protocol = client.model_profile_resolution().profile.thinking_protocol;
     Ok(PreparedRuntimeLlm {
@@ -237,6 +374,117 @@ pub(crate) async fn prepare_agent_model_publication(
         prepared: prepared.clone(),
         token_limit,
     })
+}
+
+#[cfg(test)]
+mod governed_client_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BlockingLlmClient {
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+        release: echo_agent::agent::CancellationToken,
+    }
+
+    impl LlmClient for BlockingLlmClient {
+        fn chat(
+            &self,
+            _request: ChatRequest,
+        ) -> BoxFuture<'_, echo_agent::error::Result<ChatResponse>> {
+            let active = self.active.clone();
+            let max_active = self.max_active.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                release.cancelled().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Err(echo_agent::error::ReactError::from(
+                    echo_agent::error::LlmError::EmptyResponse,
+                ))
+            })
+        }
+
+        fn chat_stream(
+            &self,
+            request: ChatRequest,
+        ) -> BoxFuture<
+            '_,
+            echo_agent::error::Result<BoxStream<'static, echo_agent::error::Result<ChatChunk>>>,
+        > {
+            Box::pin(async move {
+                self.chat(request).await?;
+                Ok(Box::pin(futures::stream::empty()) as BoxStream<'static, _>)
+            })
+        }
+
+        fn model_name(&self) -> &str {
+            "governed-test-model"
+        }
+    }
+
+    #[tokio::test]
+    async fn governed_production_client_saturates_five_requests_cancels_waiter_and_drains() {
+        let governor =
+            crate::tasks::task_runtime::executor::ProcessExecutionGovernor::isolated_for_test();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let release = echo_agent::agent::CancellationToken::new();
+        let client = Arc::new(BlockingLlmClient {
+            active: active.clone(),
+            max_active: max_active.clone(),
+            release: release.clone(),
+        });
+        let governed = governed_llm_client_with_governor(client, governor.clone());
+
+        let mut calls = Vec::new();
+        for _ in 0..4 {
+            let client = governed.clone();
+            calls.push(tokio::spawn(async move {
+                client.chat(ChatRequest::default()).await
+            }));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while active.load(Ordering::SeqCst) < 4 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("four provider calls reached the physical client");
+        assert_eq!(max_active.load(Ordering::SeqCst), 4);
+        assert_eq!(governor.snapshot_for_test().llm_active, 4);
+
+        let cancel = echo_agent::agent::CancellationToken::new();
+        let fifth_cancel = cancel.clone();
+        let fifth = {
+            let client = governed.clone();
+            tokio::spawn(async move {
+                client
+                    .chat(ChatRequest {
+                        cancel_token: Some(fifth_cancel),
+                        ..Default::default()
+                    })
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        let fifth_result = fifth.await.expect("fifth model request task joined");
+        assert!(matches!(
+            fifth_result,
+            Err(ReactError::Agent(error))
+                if matches!(error.as_ref(), AgentError::Cancelled(_))
+        ));
+        assert_eq!(governor.snapshot_for_test().llm_active, 4);
+
+        release.cancel();
+        for call in calls {
+            let _ = call.await;
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(governor.snapshot_for_test().llm_active, 0);
+    }
 }
 
 /// Lock every model consumer so deleting the final configured model can be

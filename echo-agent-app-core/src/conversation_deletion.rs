@@ -1940,7 +1940,8 @@ async fn quiesce_task_runs(
     let conversation_id = conversation_id.to_string();
     let runs = crate::tasks::task_runtime::TaskRuntimeOperation::new(store.clone())
         .run_store("cancel conversation TaskRuns", move |store| {
-            let runs = store.list_runs_for_conversation(&conversation_id)?;
+            // 首次取消前核对全部归属。实际删除会在排空后重新读取，不沿用本次快照。
+            let runs = store.runs_for_conversation_deletion(&conversation_id)?;
             for run in &runs {
                 store.request_cancel(&run.run_id)?;
             }
@@ -3019,6 +3020,67 @@ mod tests {
             assert!(store.get_conversation(runtime_id).await?.is_none());
             assert!(pool.lease_existing(runtime_id).await?.is_none());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn misplaced_run_blocks_quiescence_before_cancelling_its_sibling() -> anyhow::Result<()> {
+        use crate::tasks::task_runtime::TaskRunStatus;
+
+        let store = Arc::new(TaskRuntimeStore::new_in_memory()?);
+        let scope = store.active_workspace_id();
+        for run in ["visible", "misplaced"] {
+            store.create_run(
+                run,
+                &scope,
+                "original",
+                run,
+                DomainProfile::General,
+                "keep original ownership",
+                "chat",
+                AttendedMode::Attended,
+            )?;
+        }
+        let db = store
+            .sqlite_database()
+            .ok_or_else(|| anyhow::anyhow!("missing task database"))?;
+        let set_header = |conversation: &str| -> anyhow::Result<()> {
+            db.transaction_blocking(None, |tx| {
+                let changed = tx.execute(
+                    "UPDATE echo_agent_task_run SET conversation_id=?1 WHERE run_id='misplaced'",
+                    [conversation],
+                ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+                assert_eq!(changed, 1);
+                Ok(())
+            })?;
+            Ok(())
+        };
+        set_header("wrong")?;
+        assert!(matches!(
+            quiesce_task_runs(&store, "original").await,
+            Err(ConversationDeletionError::TaskRuntime(_))
+        ));
+        assert_eq!(
+            store.get_run("visible")?.map(|r| r.status),
+            Some(TaskRunStatus::Pending)
+        );
+
+        set_header("original")?;
+        quiesce_task_runs(&store, "original").await?;
+        for run in ["visible", "misplaced"] {
+            assert_eq!(
+                store.get_run(run)?.map(|r| r.status),
+                Some(TaskRunStatus::Cancelled)
+            );
+        }
+        // 排空完成后、真正删除前再损坏，旧预检结果不能作为删除凭据。
+        set_header("wrong")?;
+        assert!(store.remove_conversation("original").is_err());
+        assert!(store.get_run("visible")?.is_some());
+        set_header("original")?;
+        store.remove_conversation("original")?;
+        assert!(store.get_run("visible")?.is_none());
+        assert!(store.get_run("misplaced")?.is_none());
         Ok(())
     }
 

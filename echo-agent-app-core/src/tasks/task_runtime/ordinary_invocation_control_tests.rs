@@ -297,10 +297,10 @@ async fn ordinary_control_scenario(cancel: bool) -> anyhow::Result<()> {
             .map_err(|_| {
                 anyhow::anyhow!("ordinary background control scenario did not physically settle")
             })??;
-        assert!(matches!(
-            receipt.outcome,
-            echo_agent::runtime::TurnOutcome::Completed
-        ));
+        assert!(
+            matches!(receipt.outcome, echo_agent::runtime::TurnOutcome::Completed),
+            "{receipt:?}"
+        );
         fixture.seen.require_success("agent_list")?;
         let list: Value =
             serde_json::from_str(&fixture.seen.require_success("agent_list")?.output)?;

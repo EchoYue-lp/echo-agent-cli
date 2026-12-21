@@ -5224,6 +5224,556 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn multibyte_utf8_and_control_bytes_survive_chunk_and_page_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let repository = ToolExecutionRepository::open(temp.path())?;
+        let owner = chat_owner();
+        // 1..4 字节 UTF-8、组合字符、NUL、CRLF 与 DEL 都在原字节里；
+        // 约 120 KiB 必须跨过 16 KiB chunk 行边界与 64 KiB 默认页边界。
+        let unit = "中🙂e\u{301}\u{0}\r\nA\u{7f}";
+        let body = unit.repeat(8192);
+        assert!(body.len() > 2 * INLINE_RESULT_CHUNK_BYTES);
+        assert!(body.len() > DEFAULT_DETAIL_PAGE_BYTES);
+
+        let started = repository.project_start(
+            "workspace-1",
+            owner.clone(),
+            Some("conversation-1"),
+            Some("run-1"),
+            "call-utf8-paged",
+            &invocation("shell", serde_json::json!({"command": "printf bytes"})),
+        )?;
+        repository.project_finish(
+            "workspace-1",
+            &owner,
+            "call-utf8-paged",
+            &ToolResult::success(body.clone()),
+        )?;
+        let detail_ref = started.summary.detail_ref.clone();
+
+        for limit in [1000_usize, DEFAULT_DETAIL_PAGE_BYTES] {
+            let mut collected = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut pages = 0_usize;
+            loop {
+                let page =
+                    repository.read_output("workspace-1", &detail_ref, cursor.as_deref(), limit)?;
+                assert!(
+                    page.chunks
+                        .iter()
+                        .map(|chunk| chunk.text.len())
+                        .sum::<usize>()
+                        <= limit,
+                    "page {pages} exceeded the {limit}-byte budget"
+                );
+                for chunk in page.chunks {
+                    collected.extend_from_slice(chunk.text.as_bytes());
+                }
+                pages = pages.saturating_add(1);
+                if page.complete {
+                    assert!(page.next_cursor.is_none());
+                    break;
+                }
+                let next = page.next_cursor.ok_or("unfinished page lost its cursor")?;
+                assert_ne!(
+                    cursor.as_deref(),
+                    Some(next.as_str()),
+                    "cursor did not advance"
+                );
+                cursor = Some(next);
+                assert!(pages < 1_000_000, "page loop did not terminate");
+            }
+            assert!(pages > 1, "a {}-byte body must page", body.len());
+            assert_eq!(
+                collected,
+                body.as_bytes(),
+                "page limit {limit} changed the original bytes"
+            );
+        }
+        let manifest = repository.detail_manifest("workspace-1", &detail_ref)?;
+        assert_eq!(manifest.output_bytes, u64::try_from(body.len())?);
+        assert_eq!(
+            manifest
+                .result
+                .as_ref()
+                .map(|result| result.output.as_bytes()),
+            Some(body.as_bytes())
+        );
+
+        // 流式输出同样经 16 KiB UTF-8 安全分块落盘，分页读取逐字节一致。
+        repository.project_start(
+            "workspace-1",
+            owner.clone(),
+            Some("conversation-1"),
+            Some("run-1"),
+            "call-utf8-stream",
+            &invocation("shell", serde_json::json!({"command": "printf stream"})),
+        )?;
+        repository.project_stream(
+            "workspace-1",
+            &owner,
+            "call-utf8-stream",
+            ToolExecutionDetailChannel::Stdout,
+            &body,
+        )?;
+        repository.project_finish(
+            "workspace-1",
+            &owner,
+            "call-utf8-stream",
+            &ToolResult::success(body.clone()),
+        )?;
+        let streamed = repository
+            .checked_summary_for("workspace-1", &owner, "call-utf8-stream")?
+            .ok_or("streamed tool execution missing")?;
+        let mut streamed_bytes = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = repository.read_output(
+                "workspace-1",
+                &streamed.detail_ref,
+                cursor.as_deref(),
+                9,
+            )?;
+            assert!(
+                page.chunks
+                    .iter()
+                    .map(|chunk| chunk.text.len())
+                    .sum::<usize>()
+                    <= 9
+            );
+            for chunk in page.chunks {
+                streamed_bytes.extend_from_slice(chunk.text.as_bytes());
+            }
+            if page.complete {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        assert_eq!(streamed_bytes, body.as_bytes());
+
+        // 小页紧贴 clamp 下限：页边界必然落在多字节字符中间和 chunk 行中间。
+        let small_body = unit.repeat(23);
+        repository.project_start(
+            "workspace-1",
+            owner.clone(),
+            Some("conversation-1"),
+            Some("run-1"),
+            "call-utf8-small",
+            &invocation("shell", serde_json::json!({"command": "printf small"})),
+        )?;
+        repository.project_finish(
+            "workspace-1",
+            &owner,
+            "call-utf8-small",
+            &ToolResult::success(small_body.clone()),
+        )?;
+        let small = repository
+            .checked_summary_for("workspace-1", &owner, "call-utf8-small")?
+            .ok_or("small tool execution missing")?;
+        for limit in [5_usize, 7, 64] {
+            let mut collected = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let page = repository.read_output(
+                    "workspace-1",
+                    &small.detail_ref,
+                    cursor.as_deref(),
+                    limit,
+                )?;
+                assert!(
+                    page.chunks
+                        .iter()
+                        .map(|chunk| chunk.text.len())
+                        .sum::<usize>()
+                        <= limit
+                );
+                for chunk in page.chunks {
+                    collected.extend_from_slice(chunk.text.as_bytes());
+                }
+                if page.complete {
+                    assert!(page.next_cursor.is_none());
+                    break;
+                }
+                let next = page.next_cursor.ok_or("small page lost its cursor")?;
+                assert_ne!(cursor.as_deref(), Some(next.as_str()));
+                cursor = Some(next);
+            }
+            assert_eq!(collected, small_body.as_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_exit_and_unknown_status_are_readable_without_fabricated_success()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use echo_agent::tools::ToolSideEffect;
+
+        let temp = tempfile::tempdir()?;
+        let repository = ToolExecutionRepository::open(temp.path())?;
+        let owner = chat_owner();
+
+        // 失败退出：exit_code 在 metadata，side_effect=possible，output 与 error 并存。
+        let failed_call = "call-failed-exit";
+        let started = repository.project_start(
+            "workspace-1",
+            owner.clone(),
+            Some("conversation-1"),
+            Some("run-1"),
+            failed_call,
+            &invocation("shell", serde_json::json!({"command": "exit 7"})),
+        )?;
+        let mut failed = ToolResult::failure(
+            ToolFailureCategory::Permanent,
+            "Command execution failed, exit code: 7",
+        )
+        .with_failure(
+            ToolFailure::new(ToolFailureCategory::Permanent)
+                .with_side_effect(ToolSideEffect::Possible),
+        )
+        .with_output("stdout tail\n");
+        failed.metadata.insert("exit_code".into(), "7".into());
+        let finished = repository.project_finish("workspace-1", &owner, failed_call, &failed)?;
+        assert_eq!(finished.summary.status, ToolExecutionStatus::Failed);
+        let detail = repository.detail_manifest("workspace-1", &started.summary.detail_ref)?;
+        assert_eq!(detail.status, ToolExecutionStatus::Failed);
+        assert_eq!(
+            serde_json::to_value(&detail.result)?,
+            serde_json::to_value(Some(&failed))?
+        );
+        let display = repository.display_manifest("workspace-1", &started.summary.detail_ref)?;
+        let shown = display.result.ok_or("failed display descriptor missing")?;
+        assert!(!shown.success);
+        assert_eq!(
+            shown.failure.as_ref().map(|failure| failure.side_effect),
+            Some(ToolSideEffect::Possible)
+        );
+        assert_eq!(
+            shown
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("exit_code"))
+                .map(String::as_str),
+            Some("7")
+        );
+        let page = repository.read_output(
+            "workspace-1",
+            &started.summary.detail_ref,
+            None,
+            DEFAULT_DETAIL_PAGE_BYTES,
+        )?;
+        assert!(page.complete);
+        assert_eq!(
+            page.chunks
+                .iter()
+                .map(|chunk| chunk.text.as_str())
+                .collect::<String>(),
+            "stdout tail\n"
+        );
+        let mut envelope_text = String::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = repository.read_metadata(
+                "workspace-1",
+                &started.summary.detail_ref,
+                ToolExecutionMetadataPart::ResultEnvelope,
+                cursor.as_deref(),
+                DEFAULT_DETAIL_PAGE_BYTES,
+            )?;
+            envelope_text.extend(page.chunks.into_iter().map(|chunk| chunk.text));
+            if page.complete {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        let envelope: serde_json::Value = serde_json::from_str(&envelope_text)?;
+        assert_eq!(envelope["metadata"]["exit_code"], "7");
+        assert_eq!(envelope["failure"]["side_effect"], "possible");
+        assert_eq!(envelope["success"], false);
+
+        // output 为空时，error 正文按 error stream 分块回查。
+        let error_only_call = "call-failed-error-only";
+        let error_only_started = repository.project_start(
+            "workspace-1",
+            owner.clone(),
+            Some("conversation-1"),
+            Some("run-1"),
+            error_only_call,
+            &invocation("read_file", serde_json::json!({"path": "missing.txt"})),
+        )?;
+        repository.project_finish(
+            "workspace-1",
+            &owner,
+            error_only_call,
+            &ToolResult::failure(ToolFailureCategory::Permanent, "only the failure body"),
+        )?;
+        let error_page = repository.read_output(
+            "workspace-1",
+            &error_only_started.summary.detail_ref,
+            None,
+            DEFAULT_DETAIL_PAGE_BYTES,
+        )?;
+        assert!(error_page.complete);
+        assert_eq!(
+            error_page
+                .chunks
+                .iter()
+                .map(|chunk| chunk.text.as_str())
+                .collect::<String>(),
+            "only the failure body"
+        );
+        assert_eq!(
+            error_page.chunks.first().map(|chunk| chunk.channel.clone()),
+            Some(ToolExecutionDetailChannel::Result)
+        );
+
+        // 未知：孤儿终止只给 Unknown；不伪造 result/success。
+        let unknown_call = "call-unknown";
+        let unknown_started = repository.project_start(
+            "workspace-1",
+            owner.clone(),
+            Some("conversation-1"),
+            Some("run-1"),
+            unknown_call,
+            &invocation("shell", serde_json::json!({"command": "unfinished"})),
+        )?;
+        repository.terminate_orphan(
+            "workspace-1",
+            &owner,
+            unknown_call,
+            ToolExecutionStatus::Unknown,
+        )?;
+        let unknown_summary = repository
+            .checked_summary_for("workspace-1", &owner, unknown_call)?
+            .ok_or("unknown summary missing")?;
+        assert_eq!(unknown_summary.status, ToolExecutionStatus::Unknown);
+        let unknown =
+            repository.detail_manifest("workspace-1", &unknown_started.summary.detail_ref)?;
+        assert_eq!(unknown.status, ToolExecutionStatus::Unknown);
+        assert!(unknown.result.is_none());
+        let unknown_page = repository.read_output(
+            "workspace-1",
+            &unknown_started.summary.detail_ref,
+            None,
+            DEFAULT_DETAIL_PAGE_BYTES,
+        )?;
+        assert!(unknown_page.chunks.is_empty());
+        assert!(unknown_page.complete);
+        assert!(unknown_page.next_cursor.is_none());
+        let unknown_display =
+            repository.display_manifest("workspace-1", &unknown_started.summary.detail_ref)?;
+        assert!(unknown_display.result.is_none());
+        assert_eq!(unknown_display.output_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn summary_reads_never_hydrate_or_substitute_the_detail_body()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let database = workspace_database(&temp.path().join("state.sqlite"))?;
+        let repository = ToolExecutionRepository::from_database(database.clone())?;
+        let owner = chat_owner();
+        let body = "ORIGINAL-ONLY-BODY: 中文🙂\r\n".repeat(512);
+        let started = repository.project_start(
+            "workspace-1",
+            owner.clone(),
+            Some("conversation-1"),
+            Some("run-1"),
+            "call-summary-only",
+            &invocation("shell", serde_json::json!({"command": "echo body"})),
+        )?;
+        repository.project_finish(
+            "workspace-1",
+            &owner,
+            "call-summary-only",
+            &ToolResult::success(body.clone()),
+        )?;
+        let detail_ref = started.summary.detail_ref.clone();
+        // 先确认正文确实可读（chunk 行在场）。
+        let first_page =
+            repository.read_output("workspace-1", &detail_ref, None, DEFAULT_DETAIL_PAGE_BYTES)?;
+        assert!(first_page.complete);
+        assert_eq!(
+            first_page
+                .chunks
+                .iter()
+                .map(|chunk| chunk.text.as_str())
+                .collect::<String>(),
+            body
+        );
+        // 只删 output 正文行，保留 head / invocation / envelope。
+        let deleted = database.transaction_blocking(None, |transaction| {
+            transaction
+                .execute(
+                    "DELETE FROM echo_agent_tool_output_chunk WHERE detail_ref=?1 AND stream_kind='output'",
+                    [&detail_ref],
+                )
+                .map_err(|error| ReactError::Other(error.to_string()))
+        })?;
+        assert!(deleted > 0, "fixture produced no output chunk rows");
+
+        // 摘要与 display 只读 head：仍可读，且不携带正文。
+        let summary = repository
+            .checked_summary_for("workspace-1", &owner, "call-summary-only")?
+            .ok_or("head-only summary disappeared")?;
+        assert_eq!(summary.detail_ref, detail_ref);
+        assert_eq!(summary.status, ToolExecutionStatus::Succeeded);
+        assert_eq!(
+            summary.args_preview,
+            preview_args(&serde_json::json!({"command": "echo body"}))
+        );
+        let listed =
+            repository.checked_summaries_for_conversation("workspace-1", "conversation-1")?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].detail_ref, detail_ref);
+        let summary_json = serde_json::to_string(&summary)?;
+        assert!(!summary_json.contains("ORIGINAL-ONLY-BODY"));
+        assert!(!summary_json.contains("中文🙂"));
+        let display = repository.display_manifest("workspace-1", &detail_ref)?;
+        assert_eq!(display.status, ToolExecutionStatus::Succeeded);
+        assert_eq!(display.id, detail_ref);
+
+        // 正文读必须失败，且不回退到摘要/预览。
+        assert!(
+            repository
+                .read_output("workspace-1", &detail_ref, None, DEFAULT_DETAIL_PAGE_BYTES)
+                .is_err()
+        );
+        assert!(
+            repository
+                .detail_manifest("workspace-1", &detail_ref)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn observation_reads_cannot_create_or_complete_a_tool_execution()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let database = workspace_database(&temp.path().join("state.sqlite"))?;
+        let repository = ToolExecutionRepository::from_database(database.clone())?;
+        let owner = chat_owner();
+        let call_invocation = invocation("shell", serde_json::json!({"command": "true"}));
+        fn start<'a>(
+            owner: &'a ToolExecutionOwner,
+            invocation: &'a ToolInvocation,
+            call_id: &'a str,
+        ) -> ToolExecutionStart<'a> {
+            ToolExecutionStart {
+                workspace_id: "workspace-1",
+                owner: owner.clone(),
+                conversation_id: Some("conversation-1"),
+                run_id: Some("run-1"),
+                call_id,
+                invocation,
+            }
+        }
+
+        // 无行：观察起点不创建；观察终态也不能创建。
+        assert!(
+            repository
+                .observe_start(start(&owner, &call_invocation, "observed-only"))?
+                .is_none()
+        );
+        assert_eq!(
+            count_rows(&database, "SELECT COUNT(*) FROM echo_agent_tool_execution")?,
+            0
+        );
+        assert!(
+            repository
+                .observe_result(
+                    "workspace-1",
+                    &owner,
+                    "observed-only",
+                    &ToolResult::success("observed")
+                )
+                .is_err()
+        );
+        assert_eq!(
+            count_rows(&database, "SELECT COUNT(*) FROM echo_agent_tool_execution")?,
+            0
+        );
+
+        // 真实 owner 写 Running 后，观察只读回 summary，不写终态。
+        let started = repository.project_start(
+            "workspace-1",
+            owner.clone(),
+            Some("conversation-1"),
+            Some("run-1"),
+            "observed-running",
+            &call_invocation,
+        )?;
+        let observed =
+            repository.observe_start(start(&owner, &call_invocation, "observed-running"))?;
+        assert_eq!(
+            observed.as_ref().map(|summary| summary.detail_ref.clone()),
+            Some(started.summary.detail_ref.clone())
+        );
+        assert!(
+            repository
+                .observe_result(
+                    "workspace-1",
+                    &owner,
+                    "observed-running",
+                    &ToolResult::success("premature")
+                )
+                .is_err()
+        );
+        let still = repository
+            .checked_summary_for("workspace-1", &owner, "observed-running")?
+            .ok_or("running summary disappeared")?;
+        assert_eq!(still.status, ToolExecutionStatus::Running);
+        assert!(
+            repository
+                .settled_for_owner("workspace-1", &owner)?
+                .is_empty()
+        );
+        let still = repository
+            .checked_summary_for("workspace-1", &owner, "observed-running")?
+            .ok_or("running summary disappeared after observation")?;
+        assert_eq!(still.status, ToolExecutionStatus::Running);
+
+        // 真实 project_finish 才写终态；之后观察不回归、不重写。
+        let result = ToolResult::success("real result");
+        let finished =
+            repository.project_finish("workspace-1", &owner, "observed-running", &result)?;
+        assert_eq!(finished.summary.status, ToolExecutionStatus::Succeeded);
+        assert!(
+            repository
+                .observe_start(start(&owner, &call_invocation, "observed-running"))?
+                .is_none()
+        );
+        let observed_result =
+            repository.observe_result("workspace-1", &owner, "observed-running", &result)?;
+        assert_eq!(observed_result.status, ToolExecutionStatus::Succeeded);
+        assert_eq!(observed_result.detail_ref, started.summary.detail_ref);
+        assert!(
+            repository
+                .observe_result(
+                    "workspace-1",
+                    &owner,
+                    "observed-running",
+                    &ToolResult::success("different")
+                )
+                .is_err()
+        );
+        let after = repository
+            .checked_summary_for("workspace-1", &owner, "observed-running")?
+            .ok_or("terminal summary disappeared")?;
+        assert_eq!(after.status, ToolExecutionStatus::Succeeded);
+        let detail = repository.detail_manifest("workspace-1", &started.summary.detail_ref)?;
+        assert_eq!(
+            detail.result.as_ref().map(|result| result.output.as_str()),
+            Some("real result")
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

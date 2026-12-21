@@ -10,7 +10,7 @@ use echo_agent::sqlite::{
 };
 use serde::Serialize;
 
-use super::super::event_rebuild::EventFoldState;
+use super::super::event_rebuild::{EventFoldResidual, EventFoldState};
 use super::super::file_shadow::ShadowError;
 use super::super::types::{BackgroundCellState, RuntimeTaskEvent, TaskRun};
 use super::state::{
@@ -18,12 +18,18 @@ use super::state::{
 };
 
 /// One finite history record that belongs to the commit being written.
-pub(crate) struct TaskRuntimePendingRecord {
-    pub(crate) kind: TaskRecordKind,
-    pub(crate) record_id: String,
-    pub(crate) status: Option<String>,
-    pub(crate) position: u64,
-    pub(crate) payload: serde_json::Value,
+pub(super) enum TaskRuntimePendingRecord {
+    Event {
+        event: std::sync::Arc<RuntimeTaskEvent>,
+        position: u64,
+    },
+    Fact {
+        kind: TaskRecordKind,
+        record_id: String,
+        status: Option<String>,
+        position: u64,
+        payload: serde_json::Value,
+    },
 }
 
 /// The result value an operation receipt points at.
@@ -38,7 +44,7 @@ pub(crate) struct TaskRuntimeOperationResult {
 }
 
 /// What a commit asks the store to persist.
-pub(crate) struct TaskRuntimeCommitRequest<'a> {
+pub(super) struct TaskRuntimeCommitRequest<'a> {
     pub(crate) operation_id: &'a str,
     pub(crate) operation_kind: &'a str,
     pub(crate) request_digest: [u8; 32],
@@ -106,7 +112,14 @@ fn decode_content<T: serde::de::DeserializeOwned>(
             "TaskRuntime content {content_id} has codec '{codec}', expected '{CODEC_JSON}'"
         )));
     }
-    serde_json::from_slice(&bytes).map_err(|error| {
+    decode_json(content_id, &bytes)
+}
+
+fn decode_json<T: serde::de::DeserializeOwned>(
+    content_id: &str,
+    bytes: &[u8],
+) -> Result<T, ShadowError> {
+    serde_json::from_slice(bytes).map_err(|error| {
         ShadowError::Decode(format!(
             "TaskRuntime content {content_id} is invalid: {error}"
         ))
@@ -293,6 +306,21 @@ impl RunHeader {
 
     fn decode_run(&self, connection: &Connection) -> Result<TaskRun, ShadowError> {
         let run: TaskRun = decode_content(connection, &self.payload_content_id)?;
+        self.validate_run(&run)?;
+        let goal_reference: String = connection
+            .query_row(
+                "SELECT goal_content_id FROM echo_agent_task_run WHERE run_id=?1 AND workspace_id=?2",
+                params![self.run_id, self.workspace_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| sql_error("read current Goal reference", error))?;
+        let (codec, bytes) = get_content(connection, &goal_reference)
+            .map_err(|error| ShadowError::Decode(error.to_string()))?
+            .ok_or_else(|| ShadowError::Decode("current Goal content is missing".into()))?;
+        Self::validate_goal(run, &codec, &bytes)
+    }
+
+    fn validate_run(&self, run: &TaskRun) -> Result<(), ShadowError> {
         if run.run_id != self.run_id
             || run.workspace_id != self.workspace_id
             || run.conversation_id != self.conversation_id
@@ -312,11 +340,10 @@ impl RunHeader {
                 self.run_id
             )));
         }
-        let goal_reference:String=connection.query_row("SELECT goal_content_id FROM echo_agent_task_run WHERE run_id=?1 AND workspace_id=?2",params![self.run_id,self.workspace_id],|row|row.get(0))
-            .map_err(|error|sql_error("read current Goal reference",error))?;
-        let (codec, bytes) = get_content(connection, &goal_reference)
-            .map_err(|error| ShadowError::Decode(error.to_string()))?
-            .ok_or_else(|| ShadowError::Decode("current Goal content is missing".into()))?;
+        Ok(())
+    }
+
+    fn validate_goal(run: TaskRun, codec: &str, bytes: &[u8]) -> Result<TaskRun, ShadowError> {
         if codec != echo_agent::sqlite::CODEC_TEXT || bytes != run.goal.as_bytes() {
             return Err(ShadowError::Decode(
                 "current Goal FK differs from its typed original text".into(),
@@ -458,11 +485,6 @@ fn load_authority_record(
         .map_err(|error| sql_error("read authority content", error))?;
     let authority: TaskRuntimeAuthorityRecord = decode_content(connection, &content_id)?;
     if id != "current"
-        || authority.run_id != header.run_id
-        || authority.conversation_id != header.conversation_id
-        || authority.revision != header.revision()?
-        || authority.scope_id != header.workspace_id
-        || authority.head_sequence != position
         || rows
             .next()
             .map_err(|error| sql_error("read authority cardinality", error))?
@@ -473,7 +495,27 @@ fn load_authority_record(
             header.run_id
         )));
     }
+    validate_authority(header, position, &authority)?;
     Ok(authority)
+}
+
+fn validate_authority(
+    header: &RunHeader,
+    position: u64,
+    authority: &TaskRuntimeAuthorityRecord,
+) -> Result<(), ShadowError> {
+    if authority.run_id != header.run_id
+        || authority.conversation_id != header.conversation_id
+        || authority.revision != header.revision()?
+        || authority.scope_id != header.workspace_id
+        || authority.head_sequence != position
+    {
+        return Err(ShadowError::Decode(format!(
+            "TaskRuntime run {} authority disagrees with its current row scope/revision/head",
+            header.run_id
+        )));
+    }
+    Ok(())
 }
 
 fn sequence_blob(value: u64) -> Vec<u8> {
@@ -668,7 +710,7 @@ fn load_current_in_connection(
             "unsupported no-graph runtime authority payload schema".into(),
         ));
     }
-    fold.snapshot(authority.head_sequence)
+    fold.validate_current()
         .map_err(|error| ShadowError::Decode(error.to_string()))?;
     Ok(Some(TaskRuntimeCurrentState {
         fold,
@@ -829,6 +871,7 @@ pub(crate) fn validate_restore_record(
             | "native_body"
             | "direct_body"
             | "direct_result"
+            | "result_notice_v1"
     ) {
         return Ok(false);
     }
@@ -948,6 +991,29 @@ pub(crate) fn validate_restore_record(
             )?
             .ok_or_else(|| anyhow::anyhow!("restored direct result disappeared"))?;
             validate_direct_result_source(connection, owner, id, &event)?;
+        }
+        "result_notice_v1" => {
+            let value: super::result_notice::ResultNoticeObligationV1 =
+                decode_content(connection, &reference)?;
+            anyhow::ensure!(
+                value.v == 1
+                    && value.run_id == owner.owner_run_id
+                    && value.notification_id == id
+                    && value.admission_record_id == id
+                    && status.as_deref() == Some(super::result_notice::RESULT_NOTICE_PENDING)
+                    && position == value.recorded_head_sequence,
+                "restored result notice changed its original identity/status/head"
+            );
+            let admission: i64 = connection.query_row(
+                "SELECT count(*) FROM echo_agent_task_record \
+                 WHERE run_id=?1 AND record_kind='admission' AND record_id=?2 AND status='notification'",
+                params![owner.owner_run_id, id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                admission == 1,
+                "restored result notice lost its original frozen admission"
+            );
         }
         "native_body" | "direct_body" => validate_restore_body_pin(
             connection,
@@ -1265,9 +1331,16 @@ fn assert_not_deleted(connection: &Connection, run_id: &str) -> Result<(), Shado
     }
 }
 
+/// 与修订一起从原事务取回比较所需的标量，不读取旧正文或凭事件名推测变化。
+struct StoredRunColumns {
+    header: RunHeader,
+    goal_content_id: String,
+    visible: i64,
+}
+
 /// Persist one committed command: current rows, content references and the
 /// original operation receipt, in one transaction, with a revision CAS.
-pub(crate) fn commit(
+pub(super) fn commit(
     database: &SqliteDatabase,
     run_id: &str,
     request: &TaskRuntimeCommitRequest<'_>,
@@ -1279,7 +1352,27 @@ pub(crate) fn commit(
             return Ok(replayed);
         }
         assert_not_deleted(connection, run_id)?;
-        let observed = current_revision(connection, run_id)?;
+        let previous = connection
+            .query_row(
+                &format!(
+                    "SELECT {RUN_HEADER_COLUMNS},r.goal_content_id,r.visible_in_task_ui
+                          FROM echo_agent_task_run r WHERE r.run_id=?1"
+                ),
+                [run_id],
+                |row| {
+                    Ok(StoredRunColumns {
+                        header: RunHeader::from_row(row)?,
+                        goal_content_id: row.get(9)?,
+                        visible: row.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|error| sql_error("read TaskRuntime commit header", error))?;
+        let observed = previous
+            .as_ref()
+            .map(|row| row.header.revision())
+            .transpose()?;
         if observed.unwrap_or_default() != request.expected_revision {
             return Err(ShadowError::BatchIdentityConflict {
                 batch_id: request.operation_id.to_string(),
@@ -1295,7 +1388,7 @@ pub(crate) fn commit(
                 ),
             });
         }
-        persist_state(connection, run_id, request)
+        persist_state(connection, run_id, request, previous.as_ref())
     })
 }
 
@@ -1303,6 +1396,7 @@ fn persist_state(
     connection: &Connection,
     run_id: &str,
     request: &TaskRuntimeCommitRequest<'_>,
+    previous: Option<&StoredRunColumns>,
 ) -> Result<TaskRuntimeStoredReceipt, ShadowError> {
     let next = request.next;
     let run = next
@@ -1313,7 +1407,6 @@ fn persist_state(
             "run operation changed original identity".into(),
         ));
     }
-    let parts = next.fold.clone().split_authority();
     let goal_content_id = echo_agent::sqlite::put_text(connection, &run.goal)
         .map_err(|error| ShadowError::Encode(error.to_string()))?;
     let run_content_id = content(connection, run)?;
@@ -1324,10 +1417,38 @@ fn persist_state(
     let updated = run
         .updated_at
         .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-    if current_revision(connection, run_id)?.is_some() {
-        let changed=connection.execute("UPDATE echo_agent_task_run SET workspace_id=?2,conversation_id=?3,status=?4,visible_in_task_ui=?5,revision=?6,goal_content_id=?7,goal_revision=?8,payload_content_id=?9,created_at=?10,updated_at=?11 WHERE run_id=?1 AND revision=?12",
-            params![run_id,run.workspace_id,run.conversation_id,run.status.as_str(),visible,sequence_blob(next.revision),goal_content_id,sequence_blob(run.goal_revision),run_content_id,created,updated,sequence_blob(request.expected_revision)])
-            .map_err(|error|sql_error("update current Run header",error))?;
+    if let Some(previous) = previous {
+        let old = &previous.header;
+        if old.run_id != run_id
+            || old.workspace_id != run.workspace_id
+            || old.conversation_id != run.conversation_id
+        {
+            return Err(ShadowError::Rebuild(
+                "Run commit lost its original scope or conversation".into(),
+            ));
+        }
+        // 先沿原内容池取得真实引用，只有每个非修订列都相同才执行窄更新。
+        let same = old.status == run.status.as_str()
+            && previous.visible == i64::from(visible)
+            && previous.goal_content_id == goal_content_id
+            && old.goal_revision == sequence_blob(run.goal_revision)
+            && old.payload_content_id == run_content_id
+            && old.created_at == created
+            && old.updated_at == updated;
+        let changed = if same {
+            connection.execute(
+                "UPDATE echo_agent_task_run SET revision=?2 WHERE run_id=?1 AND revision=?3",
+                params![run_id, sequence_blob(next.revision), sequence_blob(request.expected_revision)],
+            )
+        } else {
+            connection.execute(
+                "UPDATE echo_agent_task_run SET status=?2,visible_in_task_ui=?3,revision=?4,
+                 goal_content_id=?5,goal_revision=?6,payload_content_id=?7,created_at=?8,updated_at=?9
+                 WHERE run_id=?1 AND revision=?10",
+                params![run_id, run.status.as_str(), visible, sequence_blob(next.revision), goal_content_id,
+                        sequence_blob(run.goal_revision), run_content_id, created, updated, sequence_blob(request.expected_revision)],
+            )
+        }.map_err(|error| sql_error("update current Run header",error))?;
         if changed != 1 {
             return Err(ShadowError::Decode(
                 "current Run revision changed during commit".into(),
@@ -1342,15 +1463,19 @@ fn persist_state(
         run_id: run_id.to_string(),
         scope_id: run.workspace_id.clone(),
         head_sequence: next.head_sequence,
-        value: parts.residual,
+        value: next.fold.residual_ref(),
     };
+    let owner_status = residual_owner_status(
+        residual_record.value.physical_owner_intents.is_empty(),
+        residual_record.value.physical_owner_intent_error.is_none(),
+    );
     let residual_content = content(connection, &residual_record)?;
     insert_record(
         connection,
         run_id,
         TaskRecordKind::FoldResidual,
         "current",
-        Some(residual_record.owner_status()),
+        Some(owner_status),
         next.head_sequence,
         &residual_content,
     )?;
@@ -1372,17 +1497,34 @@ fn persist_state(
         &authority_content,
     )?;
     for record in request.records {
-        let event = if record.kind == TaskRecordKind::Event {
-            Some(
-                serde_json::from_value::<RuntimeTaskEvent>(record.payload.clone())
-                    .map_err(|error| ShadowError::Decode(error.to_string()))?,
-            )
-        } else {
-            None
+        let (event, position) = match record {
+            TaskRuntimePendingRecord::Fact {
+                kind,
+                record_id,
+                status,
+                position,
+                payload,
+            } => {
+                let id = content(connection, payload)?;
+                insert_record(
+                    connection,
+                    run_id,
+                    *kind,
+                    record_id,
+                    status.as_deref(),
+                    *position,
+                    &id,
+                )?;
+                continue;
+            }
+            TaskRuntimePendingRecord::Event { event, position } => (event.as_ref(), *position),
         };
-        if let Some(event) = &event
-            && event.event_type == super::super::types::RuntimeEventKind::RunCreated
-        {
+        if event.run_id != run_id || u64::try_from(event.seq).ok() != Some(position) {
+            return Err(ShadowError::Encode(
+                "event identity differs from its Run or position".into(),
+            ));
+        }
+        if event.event_type == super::super::types::RuntimeEventKind::RunCreated {
             let admission = super::super::weixin_delivery::FrozenWeixinAdmission::from_run_created(
                 run_id,
                 &event.payload,
@@ -1415,126 +1557,133 @@ fn persist_state(
                     } else {
                         "none"
                     }),
-                    record.position,
+                    position,
                     &body,
                 )?;
             }
         }
-        let content_id = match event.as_ref() {
-            Some(event) => {
-                match super::super::terminal_records::encode_runtime_text(connection, event)? {
-                    Some((metadata, pins)) => {
-                        for (id, body, direct) in pins {
-                            insert_record(
-                                connection,
-                                run_id,
-                                if direct {
-                                    TaskRecordKind::DirectBody
-                                } else {
-                                    TaskRecordKind::NativeBody
-                                },
-                                &id,
-                                Some("content"),
-                                record.position,
-                                &body,
-                            )?;
-                        }
-                        metadata
+        let content_id =
+            match super::super::terminal_records::encode_runtime_text(connection, event)? {
+                Some((metadata, pins)) => {
+                    for (id, body, direct) in pins {
+                        insert_record(
+                            connection,
+                            run_id,
+                            if direct {
+                                TaskRecordKind::DirectBody
+                            } else {
+                                TaskRecordKind::NativeBody
+                            },
+                            &id,
+                            Some("content"),
+                            position,
+                            &body,
+                        )?;
                     }
-                    None => content(connection, &record.payload)?,
+                    metadata
                 }
-            }
-            None => content(connection, &record.payload)?,
-        };
-        if let Some(event) = &event {
-            if event.event_type == super::super::types::RuntimeEventKind::Note
-                && event
-                    .payload
-                    .get("kind")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("native_agent_event")
-            {
-                let envelope = super::super::terminal_records::native_envelope(event)?;
-                let id = envelope.event_id.as_str();
-                if load_current_record::<RuntimeTaskEvent>(
-                    connection,
-                    run_id,
-                    TaskRecordKind::NativeFact,
-                    id,
-                )?
-                .is_some()
-                {
-                    return Err(ShadowError::Decode(
-                        "native identity already has its original committed fact".into(),
-                    ));
-                }
-                let status = match &envelope.payload {
-                    echo_agent::agent::AgentEvent::FinalAnswer(answer) => {
-                        Some(super::super::terminal_records::native_final_status(
-                            envelope.turn_id.as_str(),
-                            envelope.message_id.as_ref().map(|id| id.as_str()),
-                            answer,
-                        )?)
-                    }
-                    _ => None,
-                };
-                insert_record(
-                    connection,
-                    run_id,
-                    TaskRecordKind::NativeFact,
-                    id,
-                    status.as_deref(),
-                    record.position,
-                    &content_id,
-                )?;
-            }
-            if event.event_type == super::super::types::RuntimeEventKind::RunTurnFinished
-                && event.payload.get("direct_result").is_some()
-            {
-                let id = event
-                    .payload
-                    .get("turn_id")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| {
-                        ShadowError::Decode("direct result has no original turn".into())
+                None => {
+                    // 保持格式 11 先投影为原事件 JSON 的编码方式。
+                    let value = serde_json::to_value(event).map_err(|error| {
+                        ShadowError::Encode(format!("TaskRuntime event record: {error}"))
                     })?;
-                if load_current_record::<RuntimeTaskEvent>(
-                    connection,
-                    run_id,
-                    TaskRecordKind::DirectResult,
-                    id,
-                )?
-                .is_some()
-                {
-                    return Err(ShadowError::Decode(
-                        "direct result already has its original terminal".into(),
-                    ));
+                    content(connection, &value)?
                 }
-                insert_record(
-                    connection,
-                    run_id,
-                    TaskRecordKind::DirectResult,
-                    id,
-                    event
-                        .payload
-                        .get("status")
-                        .and_then(serde_json::Value::as_str),
-                    record.position,
-                    &content_id,
-                )?;
+            };
+        if event.event_type == super::super::types::RuntimeEventKind::Note
+            && event
+                .payload
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                == Some("native_agent_event")
+        {
+            let envelope = super::super::terminal_records::native_envelope(event)?;
+            let id = envelope.event_id.as_str();
+            if load_current_record::<RuntimeTaskEvent>(
+                connection,
+                run_id,
+                TaskRecordKind::NativeFact,
+                id,
+            )?
+            .is_some()
+            {
+                return Err(ShadowError::Decode(
+                    "native identity already has its original committed fact".into(),
+                ));
             }
+            let status = match &envelope.payload {
+                echo_agent::agent::AgentEvent::FinalAnswer(answer) => {
+                    Some(super::super::terminal_records::native_final_status(
+                        envelope.turn_id.as_str(),
+                        envelope.message_id.as_ref().map(|id| id.as_str()),
+                        answer,
+                    )?)
+                }
+                _ => None,
+            };
+            insert_record(
+                connection,
+                run_id,
+                TaskRecordKind::NativeFact,
+                id,
+                status.as_deref(),
+                position,
+                &content_id,
+            )?;
+        }
+        if event.event_type == super::super::types::RuntimeEventKind::RunTurnFinished
+            && event.payload.get("direct_result").is_some()
+        {
+            let id = event
+                .payload
+                .get("turn_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| ShadowError::Decode("direct result has no original turn".into()))?;
+            if load_current_record::<RuntimeTaskEvent>(
+                connection,
+                run_id,
+                TaskRecordKind::DirectResult,
+                id,
+            )?
+            .is_some()
+            {
+                return Err(ShadowError::Decode(
+                    "direct result already has its original terminal".into(),
+                ));
+            }
+            insert_record(
+                connection,
+                run_id,
+                TaskRecordKind::DirectResult,
+                id,
+                event
+                    .payload
+                    .get("status")
+                    .and_then(serde_json::Value::as_str),
+                position,
+                &content_id,
+            )?;
         }
         insert_record(
             connection,
             run_id,
-            record.kind,
-            &record.record_id,
-            record.status.as_deref(),
-            record.position,
+            TaskRecordKind::Event,
+            &super::state::event_record_id(position),
+            Some(&event_status(event)),
+            position,
             &content_id,
         )?;
     }
+    // 05e：终态结算的同一个短事务里记录「本次明确取得的新通知义务」。
+    // 只在首次进入 completed/failed 且存在冻结 notification admission 时写；
+    // 只表示待登记资格（不发送、不写回执）。旧 failed 无此行，不会被补发。
+    super::result_notice::record_terminal_obligation(
+        connection,
+        run_id,
+        previous.map(|row| row.header.status.as_str()),
+        next,
+    )?;
     let result = TaskRuntimeOperationResult {
         run_id: run_id.to_string(),
         operation_id: request.operation_id.to_string(),
@@ -1703,16 +1852,21 @@ pub(crate) fn unsettled_weixin_notification_runs(
 ) -> Result<Vec<TaskRun>, ShadowError> {
     read_with(database, |connection| {
         // Completed runs keep their original obligation even before the
-        // delivery record exists. Failed runs become eligible only after the
-        // failure result was explicitly admitted to the delivery lane, so an
-        // upgrade never backfills historical failures that were never intended
-        // to be notified.
+        // delivery record exists (the 05e result_notice_v1 row makes the new
+        // runs' eligibility explicit, while legacy completed runs stay
+        // eligible through their frozen admission). Failed runs become
+        // eligible when the terminal settlement wrote the explicit
+        // result_notice_v1 obligation **or** when a delivery row was already
+        // admitted for them; a legacy failed run with neither never matches,
+        // so an upgrade never backfills historical failures that were never
+        // intended to be notified.
         let mut statement=connection.prepare(&format!("SELECT {RUN_HEADER_COLUMNS} FROM echo_agent_task_record a
             JOIN echo_agent_task_run r ON r.run_id=a.run_id
             LEFT JOIN echo_agent_delivery d ON d.scope_id=r.workspace_id AND d.delivery_id=a.record_id
+            LEFT JOIN echo_agent_task_record o ON o.run_id=r.run_id AND o.record_kind='result_notice_v1' AND o.record_id=a.record_id
             WHERE a.record_kind='admission' AND a.status='notification'
               AND r.workspace_id=?1
-              AND (r.status='completed' OR (r.status='failed' AND d.delivery_id IS NOT NULL))
+              AND (r.status='completed' OR (r.status='failed' AND (d.delivery_id IS NOT NULL OR o.record_id IS NOT NULL)))
               AND (d.delivery_id IS NULL OR d.status<>'turn_settled')
               AND NOT EXISTS(SELECT 1 FROM echo_agent_task_record t WHERE t.run_id=r.run_id AND t.record_kind='deletion')
             ORDER BY r.created_at,r.run_id")).map_err(|error|sql_error("prepare pending notification inventory",error))?;
@@ -1726,6 +1880,19 @@ pub(crate) fn unsettled_weixin_notification_runs(
             runs.push(header.decode_run(connection)?);
         }
         Ok(runs)
+    })
+}
+
+/// 05e：只读某 Run 的终态通知义务资格（`result_notice_v1`）。
+///
+/// 恢复路径用它判断 failed Run 是否「本次明确取得资格」；无行即无资格。
+#[cfg(any(feature = "channels", test))]
+pub(crate) fn result_notice_obligation(
+    database: &SqliteDatabase,
+    run_id: &str,
+) -> Result<Option<super::result_notice::ResultNoticeObligationV1>, ShadowError> {
+    read_with(database, |connection| {
+        super::result_notice::read_result_notice_obligation(connection, run_id)
     })
 }
 
@@ -1788,7 +1955,7 @@ pub(crate) fn read_weixin_admission(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_record(
+pub(super) fn insert_record(
     connection: &Connection,
     run_id: &str,
     kind: TaskRecordKind,
@@ -1797,14 +1964,23 @@ fn insert_record(
     position: u64,
     payload_content_id: &str,
 ) -> Result<(), ShadowError> {
-    connection.execute("INSERT INTO echo_agent_task_record(run_id,record_kind,record_id,status,position,payload_content_id) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(run_id,record_kind,record_id) DO UPDATE SET status=excluded.status,position=excluded.position,payload_content_id=excluded.payload_content_id",
-        params![run_id,kind.as_str(),record_id,status,sequence_blob(position),payload_content_id]).map_err(|error|sql_error("upsert current Run record",error))?;
+    // 仅三个可变列均相同时跳过更新。NULL 与空状态不同，位置推进仍必须落盘。
+    connection.execute(
+        "INSERT INTO echo_agent_task_record(run_id,record_kind,record_id,status,position,payload_content_id)
+         VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(run_id,record_kind,record_id) DO UPDATE SET
+             status=excluded.status,position=excluded.position,payload_content_id=excluded.payload_content_id
+         WHERE echo_agent_task_record.status IS NOT excluded.status
+            OR echo_agent_task_record.position IS NOT excluded.position
+            OR echo_agent_task_record.payload_content_id IS NOT excluded.payload_content_id",
+        params![run_id, kind.as_str(), record_id, status, sequence_blob(position), payload_content_id],
+    ).map_err(|error|sql_error("upsert current Run record",error))?;
     Ok(())
 }
 
 /// Delete one run: keep its evidence rows and write a tombstone that rejects
 /// every later write, so a late append cannot resurrect the run.
-pub(crate) fn delete(
+pub(super) fn delete(
     database: &SqliteDatabase,
     run_id: &str,
     request: &TaskRuntimeCommitRequest<'_>,
@@ -2160,6 +2336,116 @@ pub(crate) fn load_events_after(
     })
 }
 
+/// 删除不能只相信会话索引。格式 11 没有第二个可按会话查找的归属键，
+/// 因而仅在删除前遍历原作用域的存活 Run，核对独立的 authority/current。
+/// 同一快照内仅为目标会话读取完整 TaskRun 和 Goal，全部验证后才交给调用者。
+pub(crate) fn runs_for_conversation_deletion(
+    database: &SqliteDatabase,
+    scope_id: &str,
+    conversation_id: &str,
+) -> Result<Vec<TaskRun>, ShadowError> {
+    use echo_agent::sqlite::CONTENT_HASH_WINDOW_BYTES;
+
+    read_with(database, |connection| {
+        // 不在 WHERE 过滤归属行。缺行、额外的非 current 行和大块均须由原读者核验。
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT {RUN_HEADER_COLUMNS},a.position,a.payload_content_id,b.payload,b.sha256
+                 FROM echo_agent_task_run r
+                 LEFT JOIN echo_agent_task_record a ON a.run_id=r.run_id AND a.record_kind='authority'
+                 LEFT JOIN echo_agent_content_blob b ON a.record_id='current' AND b.content_id=a.payload_content_id
+                   AND b.codec=?2 AND b.byte_length<={CONTENT_HASH_WINDOW_BYTES}
+                   AND typeof(b.byte_length)='integer' AND b.byte_length=length(b.payload)
+                   AND NOT EXISTS (SELECT 1 FROM echo_agent_content_hash_window w WHERE w.content_id=b.content_id)
+                 WHERE r.workspace_id=?1 AND NOT EXISTS (
+                     SELECT 1 FROM echo_agent_task_record d
+                     WHERE d.run_id=r.run_id AND d.record_kind='deletion')"
+            ))
+            .map_err(|error| sql_error("prepare Run deletion inventory", error))?;
+        let mut rows = statement
+            .query(params![scope_id, CODEC_JSON])
+            .map_err(|error| sql_error("query Run deletion inventory", error))?;
+        let mut runs = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| sql_error("read Run deletion inventory", error))?
+        {
+            let header = RunHeader::from_row(row)
+                .map_err(|error| sql_error("read deletion header", error))?;
+            if let Some(bytes) = checked_short_content(row, 11, 12)? {
+                let position = read_sequence(
+                    row.get(9)
+                        .map_err(|error| sql_error("read authority position", error))?,
+                )?;
+                let id: String = row
+                    .get(10)
+                    .map_err(|error| sql_error("read authority content", error))?;
+                validate_authority(&header, position, &decode_json(&id, &bytes)?)?;
+            } else {
+                load_authority_record(connection, &header)?;
+            }
+            if header.conversation_id == conversation_id {
+                runs.push(header.decode_run(connection)?);
+            }
+        }
+        runs.sort_by(|a, b| (b.created_at, &b.run_id).cmp(&(a.created_at, &a.run_id)));
+        Ok(runs)
+    })
+}
+
+/// 会话查询在一条语句里读取短正文和 Goal。只接纳按格式 11 无窗口的块。
+/// 大块、缺块、异常元数据和其他 codec 仍交给原读者完整验证，不能过滤掉 Run。
+fn conversation_run_select() -> String {
+    use echo_agent::sqlite::CONTENT_HASH_WINDOW_BYTES;
+    format!(
+        "SELECT {RUN_HEADER_COLUMNS},b.payload,b.sha256,g.payload,g.sha256
+         FROM echo_agent_task_run r
+         LEFT JOIN echo_agent_content_blob b ON b.content_id=r.payload_content_id
+           AND b.codec=? AND b.byte_length<={CONTENT_HASH_WINDOW_BYTES}
+           AND typeof(b.byte_length)='integer' AND b.byte_length=length(b.payload)
+           AND NOT EXISTS (SELECT 1 FROM echo_agent_content_hash_window w WHERE w.content_id=b.content_id)
+         LEFT JOIN echo_agent_content_blob g ON g.content_id=r.goal_content_id
+           AND g.codec=? AND g.byte_length<={CONTENT_HASH_WINDOW_BYTES}
+           AND typeof(g.byte_length)='integer' AND g.byte_length=length(g.payload)
+           AND NOT EXISTS (SELECT 1 FROM echo_agent_content_hash_window w WHERE w.content_id=g.content_id)"
+    )
+}
+
+/// SQL 已限定短块的类型、长度和无窗口条件，摘要异常则交给原内容读者报告原错误。
+fn checked_short_content(
+    row: &echo_agent::sqlite::rusqlite::Row<'_>,
+    payload_column: usize,
+    digest_column: usize,
+) -> Result<Option<Vec<u8>>, ShadowError> {
+    use sha2::{Digest, Sha256};
+
+    let bytes = |column: usize| {
+        row.get::<_, Option<Vec<u8>>>(column)
+            .map_err(|error| sql_error("read conversation Run content", error))
+    };
+    let (Some(payload), Some(digest)) = (bytes(payload_column)?, bytes(digest_column)?) else {
+        return Ok(None);
+    };
+    let actual: [u8; 32] = Sha256::digest(&payload).into();
+    Ok((digest.as_slice() == actual.as_slice()).then_some(payload))
+}
+
+fn decode_conversation_run(
+    connection: &Connection,
+    header: &RunHeader,
+    row: &echo_agent::sqlite::rusqlite::Row<'_>,
+) -> Result<TaskRun, ShadowError> {
+    let (Some(payload), Some(goal)) = (
+        checked_short_content(row, 9, 10)?,
+        checked_short_content(row, 11, 12)?,
+    ) else {
+        return header.decode_run(connection);
+    };
+    let run = decode_json(&header.payload_content_id, &payload)?;
+    header.validate_run(&run)?;
+    RunHeader::validate_goal(run, echo_agent::sqlite::CODEC_TEXT, &goal)
+}
+
 /// Indexed current-header query, including keyset limits before content
 /// decoding. In particular boot's status filter never hydrates completed runs.
 pub(crate) fn query_run_headers(
@@ -2176,10 +2462,18 @@ pub(crate) fn query_run_headers(
             "TaskRuntime query belongs to another workspace scope".into(),
         ));
     }
-    let mut sql = format!(
-        "SELECT {RUN_HEADER_COLUMNS} FROM echo_agent_task_run r WHERE r.workspace_id=? AND NOT EXISTS (SELECT 1 FROM echo_agent_task_record d WHERE d.run_id=r.run_id AND d.record_kind='deletion')"
+    let mut parameters: Vec<Value> = Vec::new();
+    let mut sql = if query.conversation_id.is_some() {
+        parameters.push(CODEC_JSON.to_string().into());
+        parameters.push(echo_agent::sqlite::CODEC_TEXT.to_string().into());
+        conversation_run_select()
+    } else {
+        format!("SELECT {RUN_HEADER_COLUMNS} FROM echo_agent_task_run r")
+    };
+    sql.push_str(
+        " WHERE r.workspace_id=? AND NOT EXISTS (SELECT 1 FROM echo_agent_task_record d WHERE d.run_id=r.run_id AND d.record_kind='deletion')",
     );
-    let mut parameters: Vec<Value> = vec![scope_id.to_string().into()];
+    parameters.push(scope_id.to_string().into());
     if let Some(conversation) = query.conversation_id {
         sql.push_str(" AND r.conversation_id=?");
         parameters.push(conversation.to_string().into());
@@ -2224,38 +2518,62 @@ pub(crate) fn query_run_headers(
         let mut statement = connection
             .prepare(&sql)
             .map_err(|error| sql_error("prepare TaskRuntime header query", error))?;
-        let rows = statement
-            .query_map(
-                echo_agent::sqlite::rusqlite::params_from_iter(parameters.iter()),
-                RunHeader::from_row,
-            )
+        let mut rows = statement
+            .query(echo_agent::sqlite::rusqlite::params_from_iter(
+                parameters.iter(),
+            ))
             .map_err(|error| sql_error("query TaskRuntime headers", error))?;
         let mut result = Vec::new();
-        for row in rows {
-            let header = row.map_err(|error| sql_error("read TaskRuntime header", error))?;
-            result.push(header.decode_run(connection)?);
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| sql_error("read TaskRuntime header", error))?
+        {
+            let header = RunHeader::from_row(row)
+                .map_err(|error| sql_error("decode TaskRuntime header", error))?;
+            let run = if query.conversation_id.is_some() {
+                decode_conversation_run(connection, &header, row)?
+            } else {
+                header.decode_run(connection)?
+            };
+            result.push(run);
         }
         Ok(result)
     })
 }
 
+/// The four-field summary keeps the exact header query and every current-row
+/// validation: only the already validated full values are projected afterwards.
+pub(crate) fn query_run_summaries(
+    database: &SqliteDatabase,
+    scope_id: &str,
+    query: &super::super::file_store::RunHeaderQuery<'_>,
+) -> Result<Vec<super::super::store::RunSummary>, ShadowError> {
+    query_run_headers(database, scope_id, query)
+        .map(|runs| runs.into_iter().map(Into::into).collect())
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RunResidualRecord {
+struct RunResidualRecord<V = EventFoldResidual> {
     run_id: String,
     scope_id: String,
     head_sequence: u64,
-    value: super::super::event_rebuild::EventFoldResidual,
+    value: V,
 }
 
 impl RunResidualRecord {
     fn owner_status(&self) -> &'static str {
-        if self.value.physical_owner_intents.is_empty()
-            && self.value.physical_owner_intent_error.is_none()
-        {
-            "settled"
-        } else {
-            "pending"
-        }
+        residual_owner_status(
+            self.value.physical_owner_intents.is_empty(),
+            self.value.physical_owner_intent_error.is_none(),
+        )
+    }
+}
+
+fn residual_owner_status(no_intents: bool, no_error: bool) -> &'static str {
+    if no_intents && no_error {
+        "settled"
+    } else {
+        "pending"
     }
 }

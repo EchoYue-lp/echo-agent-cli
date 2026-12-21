@@ -460,13 +460,14 @@ impl ChatEventLog {
         event: ChatDriverEvent,
     ) -> Result<ChatEventEnvelope, ChatEventLogError> {
         let label = conversation_label(&authority.workspace_id, &authority.conversation_id);
-        if let Some(original) = hitl_current::existing_request(
+        if let Some(mut original) = hitl_current::existing_request(
             self.store.get()?,
             authority.journal.journal_identity(),
             &event,
         )? {
-            // Another paired surface observes the same original request. Return
-            // its proof before assigning a new cursor or touching any projection.
+            // 原代次在持有 authority 时绑定，迟到传输不能采用后继代次。
+            original.journal_generation =
+                Some(authority.journal.journal_identity().as_str().to_owned());
             return Ok(original);
         }
         // A provider may replay a control fact after ACK loss. The stored fact is
@@ -485,8 +486,8 @@ impl ChatEventLog {
                         "command fact receipt has another control kind",
                     ));
                 }
-                let original: ChatEventEnvelope =
-                    serde_json::from_value(current.payload).map_err(|error| {
+                let mut original: ChatEventEnvelope = serde_json::from_value(current.payload)
+                    .map_err(|error| {
                         corrupt(&label, format!("command fact receipt is invalid: {error}"))
                     })?;
                 let expected = echo_agent::utils::canonical_json::canonical_json_bytes(&event)
@@ -499,6 +500,8 @@ impl ChatEventLog {
                         "conflicting durable fact for {fact_key}"
                     )));
                 }
+                original.journal_generation =
+                    Some(authority.journal.journal_identity().as_str().to_owned());
                 return Ok(original);
             }
         }
@@ -535,6 +538,7 @@ impl ChatEventLog {
             })
             .collect();
         let provisional = ChatEventEnvelope {
+            journal_generation: None,
             schema_version: CHAT_EVENT_SCHEMA_VERSION,
             event_id: String::new(),
             content_hash: String::new(),
@@ -625,32 +629,67 @@ impl ChatEventLog {
         turn_id: &str,
         after_cursor: u64,
     ) -> Result<ChatEventReplay, ChatEventLogError> {
+        self.replay_internal(
+            workspace_id,
+            conversation_id,
+            turn_id,
+            after_cursor,
+            None,
+            false,
+        )
+    }
+
+    /// 只有原持久代次匹配时才使用客户端游标。代次改变时从当前保留边界重读。
+    pub fn replay_for_generation(
+        &self,
+        workspace_id: &str,
+        conversation_id: Option<&str>,
+        turn_id: &str,
+        after_cursor: u64,
+        expected_generation: Option<&str>,
+    ) -> Result<ChatEventReplay, ChatEventLogError> {
+        self.replay_internal(
+            workspace_id,
+            conversation_id,
+            turn_id,
+            after_cursor,
+            expected_generation,
+            true,
+        )
+    }
+
+    fn replay_internal(
+        &self,
+        workspace_id: &str,
+        conversation_id: Option<&str>,
+        turn_id: &str,
+        after_cursor: u64,
+        expected_generation: Option<&str>,
+        require_generation: bool,
+    ) -> Result<ChatEventReplay, ChatEventLogError> {
         let address = conversation_address(conversation_id, turn_id);
-        let store = self.store.get()?;
-        let latest_cursor = store.latest_change_position(workspace_id, address)?;
-        if latest_cursor == 0 {
-            return Ok(empty_replay());
-        }
-        let retained_floor = store
-            .earliest_change_position(workspace_id, address)?
-            .unwrap_or_else(|| latest_cursor.saturating_add(1));
-        let floor_cursor = retained_floor.saturating_sub(1);
-        let requested_after = after_cursor.max(floor_cursor);
-        let replay_limit = u64::try_from(self.retention.max_replay_events).unwrap_or(u64::MAX);
-        let cap_after = latest_cursor.saturating_sub(replay_limit);
-        let effective_after = requested_after.max(cap_after);
-        let events = store.read_changes(
+        let window = self.store.get()?.replay_window_bound(
             workspace_id,
             address,
-            effective_after,
+            after_cursor,
             self.retention.max_replay_events,
+            expected_generation,
+            require_generation,
         )?;
+        let journal_generation = window
+            .journal_identity
+            .as_ref()
+            .map(|identity| identity.as_str().to_owned());
         Ok(ChatEventReplay {
-            retained_earliest_cursor: Some(retained_floor),
-            returned_earliest_cursor: events.first().map(|event| event.sequence),
-            latest_cursor,
-            truncated: after_cursor < floor_cursor || requested_after < cap_after,
-            events,
+            stream_id: stream_id(workspace_id, conversation_id, turn_id)?,
+            cursor_reset: require_generation
+                && journal_generation.as_deref() != expected_generation,
+            journal_generation,
+            retained_earliest_cursor: window.retained_earliest_cursor,
+            returned_earliest_cursor: window.returned_earliest_cursor,
+            latest_cursor: window.latest_cursor,
+            truncated: window.truncated,
+            events: window.events,
         })
     }
 
@@ -2652,123 +2691,6 @@ impl ChatEventLog {
         }
     }
 
-    pub fn remove_conversation(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-    ) -> Result<(), ChatEventLogError> {
-        if workspace_id.trim().is_empty() || conversation_id.trim().is_empty() {
-            return Err(ChatEventLogError::InvalidIdentity(
-                "workspace_id and conversation_id must not be empty".to_string(),
-            ));
-        }
-        let selected_stream_id = stream_id(workspace_id, Some(conversation_id), conversation_id)?;
-        let write_gate = self.conversation_write_gate(&selected_stream_id)?;
-        let _write = write_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.forget_stream(&selected_stream_id);
-        self.store
-            .get()?
-            .delete_conversation(workspace_id, conversation_id)?;
-        Ok(())
-    }
-
-    pub fn remove_workspace(&self, workspace_id: &str) -> Result<(), ChatEventLogError> {
-        if workspace_id.trim().is_empty() {
-            return Err(ChatEventLogError::InvalidIdentity(
-                "workspace_id must not be empty".to_string(),
-            ));
-        }
-        self.store.get()?.delete_workspace(workspace_id)?;
-        let mut access = self
-            .stream_access
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        access.clear();
-        drop(access);
-        let cached_streams = self
-            .streams
-            .iter()
-            .map(|entry| Arc::clone(entry.value()))
-            .collect::<Vec<_>>();
-        for cached in cached_streams {
-            *lock_cached_stream(&cached) = None;
-        }
-        self.streams.clear();
-        Ok(())
-    }
-
-    /// Table retention: bound the retained change and usage rows per conversation.
-    ///
-    /// The derived native-history anchors are materialised for the current head
-    /// *before* any change row is deleted. A conversation whose history was never
-    /// read therefore still has a current `chat_control` checkpoint when the
-    /// oldest rows go away, so a later cold read serves the bounded retained
-    /// prefix instead of reporting an unexplained `NativeHistoryGap`. If the
-    /// checkpoint cannot be written, nothing is pruned: rows may not be dropped
-    /// without the derived coverage that explains the gap.
-    fn maintain_retention(&self, authority: &mut StreamAuthority, stream_id: &str) {
-        let Ok(store) = self.store.get() else {
-            return;
-        };
-        let head = authority.journal.last_sequence();
-        let floor = authority.journal.retained_floor();
-        let retained_rows = head.saturating_sub(floor).saturating_add(1);
-        let budget = u64::try_from(self.retention.retained_change_rows()).unwrap_or(u64::MAX);
-        if retained_rows <= budget {
-            return;
-        }
-        // A live channel reader pins the prefix it has not consumed yet: pruning
-        // (and the derived checkpoint that explains the gap) waits until every
-        // reader is past the boundary that would be deleted.
-        #[cfg(any(feature = "channels", test))]
-        {
-            let next_floor = head.saturating_sub(budget).saturating_add(1);
-            let earliest_reader = authority
-                .channel_readers
-                .earliest()
-                .map(|after| after.saturating_add(1));
-            if earliest_reader.is_some_and(|pinned| pinned < next_floor) {
-                return;
-            }
-        }
-        if let Err(error) = advance_native_publication_projection_with_coverage(authority, head) {
-            tracing::warn!(
-                %error,
-                %stream_id,
-                "chat native publication anchor could not be written; keeping change rows"
-            );
-            return;
-        }
-        if let Err(error) = store.retain_recent_changes(
-            &authority.workspace_id,
-            &authority.conversation_id,
-            self.retention.retained_change_rows(),
-        ) {
-            tracing::warn!(%error, %stream_id, "chat change retention failed");
-            return;
-        }
-        if let Err(error) = store.retain_recent_usage(
-            &authority.workspace_id,
-            &authority.conversation_id,
-            self.retention.retained_usage_rows(),
-        ) {
-            tracing::warn!(%error, %stream_id, "chat usage retention failed");
-            return;
-        }
-        match store.earliest_change_position(&authority.workspace_id, &authority.conversation_id) {
-            Ok(Some(floor)) => {
-                authority.journal.set_retained_floor(floor);
-                authority.pins.discard_before(floor);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%error, %stream_id, "chat retention floor read failed");
-            }
-        }
-    }
-
     fn touch_stream(&self, stream_id: &str) {
         let mut access = self
             .stream_access
@@ -2892,6 +2814,7 @@ impl ChatEventLog {
                         &workspace_id,
                         &conversation_id,
                         self.retention,
+                        create,
                     )?);
                 }
             }
@@ -2909,6 +2832,7 @@ impl ChatEventLog {
             &workspace_id,
             &conversation_id,
             self.retention,
+            create,
         )?)));
         self.streams
             .insert(stream_id.to_string(), Arc::clone(&cached));
@@ -2985,8 +2909,14 @@ fn open_stream_authority(
     workspace_id: &str,
     conversation_id: &str,
     _retention: ChatEventRetention,
+    may_create_generation: bool,
 ) -> Result<StreamAuthority, ChatEventLogError> {
-    let journal = ChatChangeAuthority::open(store.clone(), workspace_id, conversation_id)?;
+    let journal = ChatChangeAuthority::open(
+        store.clone(),
+        workspace_id,
+        conversation_id,
+        may_create_generation,
+    )?;
     let pins = RetentionPins::recover(&journal)?;
     #[cfg(any(test, feature = "channels"))]
     let channel_readers = shared_channel_reader_pins(store, stream_id, journal.journal_identity());
@@ -3018,18 +2948,6 @@ fn address_from_stream_id(stream_id: &str) -> Result<(String, String), ChatEvent
 /// same key the former `(workspace, root_turn)` stream used.
 fn conversation_address<'a>(conversation_id: Option<&'a str>, root_turn_id: &'a str) -> &'a str {
     conversation_id.unwrap_or(root_turn_id)
-}
-
-fn validate_retention(retention: ChatEventRetention) -> Result<(), ChatEventLogError> {
-    if retention.segment_rollover_bytes == 0
-        || retention.max_segments == 0
-        || retention.max_replay_events == 0
-    {
-        return Err(ChatEventLogError::InvalidIdentity(
-            "retention limits must be positive".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 // Weixin control admissions are ordinary delivery rows: the business state is
@@ -4177,6 +4095,164 @@ mod channel_recovery_tests {
                 .receipt
                 .attempt,
             None
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod read_generation_tests {
+    use super::*;
+
+    const WORKSPACE: &str = "read-generation-workspace";
+    const CONVERSATION: &str = "read-generation-conversation";
+
+    fn generation_row_count(
+        database: &echo_agent::sqlite::SqliteDatabase,
+    ) -> Result<usize, String> {
+        read_business(database, |connection| {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM echo_agent_chat_control WHERE control_kind = 'scope_generation'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|error| storage_error("count scope generation rows", error))
+        })
+        .map(|count| usize::try_from(count).unwrap_or(0))
+        .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn read_only_authority_open_does_not_create_a_missing_scope_generation() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let first = ChatEventLog::open(temp.path(), ChatEventRetention::default())
+            .map_err(|error| error.to_string())?;
+        first
+            .append(
+                WORKSPACE,
+                Some(CONVERSATION),
+                "root",
+                ChatDriverEvent::TurnStatus {
+                    status: "running".to_string(),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let database = first
+            .store
+            .get()
+            .map_err(|error| error.to_string())?
+            .database()
+            .clone();
+        let old_generation = first
+            .store
+            .get()
+            .map_err(|error| error.to_string())?
+            .current_generation(WORKSPACE, CONVERSATION)
+            .map_err(|error| error.to_string())?;
+        assert!(old_generation.is_some());
+        assert_eq!(generation_row_count(&database)?, 1);
+
+        // Simulate an incomplete scope: the generation row is gone while the
+        // committed change/control rows remain.
+        write_business(&database, |transaction| {
+            let deleted = transaction
+                .execute(
+                    "DELETE FROM echo_agent_chat_control WHERE control_kind = 'scope_generation'",
+                    [],
+                )
+                .map_err(|error| storage_error("remove scope generation row", error))?;
+            assert_eq!(deleted, 1);
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+        assert_eq!(generation_row_count(&database)?, 0);
+
+        let reader = ChatEventLog::from_database(database.clone()).map_err(|e| e.to_string())?;
+        let result = reader.channel_existing_origin(WORKSPACE, CONVERSATION, "root");
+        assert!(
+            matches!(&result, Err(ChatEventLogError::NativeHistoryReadChanged)),
+            "a read-only authority open must reject a missing scope generation"
+        );
+        assert_eq!(
+            generation_row_count(&database)?,
+            0,
+            "the read path must not write a new generation row"
+        );
+
+        // A write attempt against this incomplete state may materialise a fresh
+        // generation, but the retained coverage publication still names the old
+        // generation. The append must therefore reject the inconsistent witness
+        // instead of silently re-basing it; the original change row stays.
+        let write = reader.append(
+            WORKSPACE,
+            Some(CONVERSATION),
+            "root",
+            ChatDriverEvent::TurnStatus {
+                status: "running".to_string(),
+            },
+        );
+        assert!(
+            write.is_err(),
+            "coverage from another generation must not authorise an append"
+        );
+        assert_eq!(
+            generation_row_count(&database)?,
+            1,
+            "the write path materialises a generation before the coverage check"
+        );
+        let new_generation = reader
+            .store
+            .get()
+            .map_err(|error| error.to_string())?
+            .current_generation(WORKSPACE, CONVERSATION)
+            .map_err(|error| error.to_string())?;
+        assert!(new_generation.is_some());
+        assert_ne!(new_generation, old_generation);
+        let store = reader.store.get().map_err(|error| error.to_string())?;
+        assert_eq!(
+            store
+                .read_changes(WORKSPACE, CONVERSATION, 0, 10)
+                .map_err(|error| error.to_string())?
+                .len(),
+            1,
+            "the rejected append must not add a change row"
+        );
+        assert_eq!(
+            store
+                .latest_change_position(WORKSPACE, CONVERSATION)
+                .map_err(|error| error.to_string())?,
+            1,
+            "the rejected append must not advance the coverage head"
+        );
+
+        // A clean, empty scope still lets the normal write path create its
+        // generation and append from position 1 (the first append in this test
+        // already proved this for the original generation).
+        // `echo_agent_chat_turn.turn_id` is a global PRIMARY KEY (not part of
+        // the workspace/conversation key), so the fresh scope needs its own
+        // root turn id; reusing "root" would collide with the original turn
+        // row and is correctly rejected as another scope's turn.
+        let fresh_workspace = "read-generation-fresh-workspace";
+        reader
+            .append(
+                fresh_workspace,
+                Some("fresh-conversation"),
+                "fresh-root",
+                ChatDriverEvent::TurnStatus {
+                    status: "running".to_string(),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        assert!(
+            reader
+                .store
+                .get()
+                .map_err(|error| error.to_string())?
+                .current_generation(fresh_workspace, "fresh-conversation")
+                .map_err(|error| error.to_string())?
+                .is_some(),
+            "a fresh scope still creates its generation on the write path"
         );
         Ok(())
     }

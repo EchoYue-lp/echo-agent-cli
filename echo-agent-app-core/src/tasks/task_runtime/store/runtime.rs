@@ -34,7 +34,6 @@ use echo_agent::state::journal::ApplyReceipt;
 use super::file_shadow::ShadowError;
 use super::history_projection::RawInputHistorySnapshot;
 
-#[cfg(test)]
 pub(crate) fn validate_restore_native_source(
     connection: &echo_agent::sqlite::rusqlite::Connection,
     owner: &super::work_arrangement::WorkRecordIdentity,
@@ -94,6 +93,124 @@ pub(crate) fn validate_restore_native_source(
     );
     Ok(())
 }
+
+/// 恢复只读核验：`native_primary_source` 的原坐标与 `native_fact` 的原来源。
+/// 逐条沿用 `validate_restore_native_source`，不取得 producer、不结算、不写回。
+pub(crate) fn validate_restore_native_source_records(
+    connection: &echo_agent::sqlite::rusqlite::Connection,
+    database_id: &str,
+    generation: &str,
+) -> anyhow::Result<u64> {
+    use std::collections::BTreeMap;
+
+    let mut owners: BTreeMap<String, super::work_arrangement::WorkRecordIdentity> = BTreeMap::new();
+    let mut validated = 0_u64;
+
+    // 1) native_primary_source: original turn hash, conversation and epoch witness.
+    let mut binding_statement = connection.prepare(
+        "SELECT run_id,record_id FROM echo_agent_task_record \
+         WHERE record_kind='native_primary_source' ORDER BY run_id,record_id",
+    )?;
+    let bindings = binding_statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (run_id, record_id) in bindings {
+        let owner = match owners.entry(run_id.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(super::business_tables::validate_restore_run(
+                    connection,
+                    database_id,
+                    generation,
+                    &run_id,
+                )?)
+            }
+        };
+        let record = super::work_arrangement::read_record::<NativePrimaryBinding>(
+            connection,
+            owner,
+            "native_primary_source",
+            &record_id,
+        )?
+        .ok_or_else(|| {
+            anyhow::anyhow!("restored native primary source disappeared inside its read")
+        })?;
+        anyhow::ensure!(
+            record.value.id.as_str() == record_id.as_str()
+                && record.value.id.as_str()
+                    == native_primary_binding_id(record.value.turn_id.as_str()).as_str()
+                && record.value.conversation_id.as_str() == owner.owner_conversation_id.as_str(),
+            "restored native primary source changed its original turn/conversation identity"
+        );
+        validated = validated
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("restored native source count overflow"))?;
+    }
+
+    // 2) native_fact: original event identity/status and its unique primary/child source.
+    let mut fact_statement = connection.prepare(
+        "SELECT run_id,record_id,status,position,payload_content_id FROM echo_agent_task_record \
+         WHERE record_kind='native_fact' ORDER BY run_id,record_id",
+    )?;
+    let facts = fact_statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (run_id, record_id, status, position, content_id) in facts {
+        let owner = match owners.entry(run_id.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(super::business_tables::validate_restore_run(
+                    connection,
+                    database_id,
+                    generation,
+                    &run_id,
+                )?)
+            }
+        };
+        let event: RuntimeTaskEvent =
+            super::work_arrangement::decode_value(connection, &content_id)?;
+        anyhow::ensure!(
+            event.run_id == run_id
+                && u64::try_from(event.seq).ok()
+                    == Some(echo_agent::sqlite::decode_sequence(&position)?),
+            "restored native fact row disagrees with its original event identity/position"
+        );
+        let envelope = super::terminal_records::native_envelope(&event)?;
+        anyhow::ensure!(
+            envelope.event_id.as_str() == record_id.as_str(),
+            "restored native fact changed its original event identity"
+        );
+        let expected_status = match &envelope.payload {
+            echo_agent::agent::AgentEvent::FinalAnswer(answer) => {
+                Some(super::terminal_records::native_final_status(
+                    envelope.turn_id.as_str(),
+                    envelope.message_id.as_ref().map(|id| id.as_str()),
+                    answer,
+                )?)
+            }
+            _ => None,
+        };
+        anyhow::ensure!(
+            status.as_deref() == expected_status.as_deref(),
+            "restored native fact status disagrees with its original source"
+        );
+        validate_restore_native_source(connection, owner, &event)?;
+        validated = validated
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("restored native source count overflow"))?;
+    }
+    Ok(validated)
+}
 use super::run_authority::RunBatchAppendReceipt;
 
 /// The persistence port behind [`TaskRuntimeStore`].
@@ -145,6 +262,17 @@ pub(crate) trait TaskRuntimeShadow: Send + Sync {
     /// notification admissions. Other explicit backends retain their own query.
     #[cfg(any(feature = "channels", test))]
     fn unsettled_weixin_notification_runs(&self) -> Result<Option<Vec<TaskRun>>, ShadowError> {
+        Ok(None)
+    }
+
+    /// 05e: 某 Run 的终态通知义务资格（`result_notice_v1`）。SQL 后端提供；
+    /// 其他显式后端没有该资格概念，默认 `None`（无资格 → 不补发失败通知）。
+    #[cfg(any(feature = "channels", test))]
+    fn result_notice_obligation(
+        &self,
+        _run_id: &str,
+    ) -> Result<Option<super::business_tables::result_notice::ResultNoticeObligationV1>, ShadowError>
+    {
         Ok(None)
     }
 
@@ -273,6 +401,36 @@ pub(crate) trait TaskRuntimeShadow: Send + Sync {
         _query: &super::file_store::RunHeaderQuery<'_>,
     ) -> Result<Option<Vec<TaskRun>>, ShadowError> {
         Ok(None)
+    }
+
+    /// Project the same validated current-header rows to the four-field summary.
+    /// The default keeps adapters without a summary query on the full read path.
+    fn query_run_summaries(
+        &self,
+        _query: &super::file_store::RunHeaderQuery<'_>,
+    ) -> Result<Option<Vec<RunSummary>>, ShadowError> {
+        Ok(None)
+    }
+}
+
+/// Minimal projection of a fully validated current Run row. Callers that choose
+/// a run or status still read the complete state under the original lock.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RunSummary {
+    pub(crate) run_id: String,
+    pub(crate) workspace_id: String,
+    pub(crate) conversation_id: String,
+    pub(crate) status: TaskRunStatus,
+}
+
+impl From<TaskRun> for RunSummary {
+    fn from(run: TaskRun) -> Self {
+        Self {
+            run_id: run.run_id,
+            workspace_id: run.workspace_id,
+            conversation_id: run.conversation_id,
+            status: run.status,
+        }
     }
 }
 
@@ -4324,27 +4482,56 @@ impl TaskRuntimeStore {
         conversation_id: &str,
     ) -> Result<Vec<TaskRun>, StoreError> {
         self.file_store()?
-            .list_runs()
+            .runs_in_conversation(&self.active_workspace_id(), conversation_id, None)
             .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))
-            .map(|runs| {
-                runs.into_iter()
-                    .filter(|run| run.conversation_id == conversation_id)
-                    .collect()
-            })
+    }
+
+    /// 调度方传入原触发会话。两条足以判定歧义，读取失败由调用方保留为不可用。
+    pub(crate) fn occurrence_candidates(
+        &self,
+        conversation: &str,
+    ) -> Result<Vec<RunSummary>, StoreError> {
+        self.file_store()?
+            .run_summaries_in_conversation(&self.active_workspace_id(), conversation, Some(2))
+            .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))
+    }
+
+    fn list_run_summaries_in(
+        &self,
+        statuses: &[TaskRunStatus],
+    ) -> Result<Vec<RunSummary>, StoreError> {
+        self.file_store()?
+            .list_run_summaries_in(statuses)
+            .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))
+    }
+
+    /// 聚合删除在请求取消前使用，实际删除前还需在新的读快照里再次核对。
+    pub(crate) fn runs_for_conversation_deletion(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<TaskRun>, StoreError> {
+        let store = self.file_store()?;
+        let scope = self.active_workspace_id();
+        if let Some(database) = self.sqlite_database() {
+            return super::business_tables::runs_for_conversation_deletion(
+                &database,
+                &scope,
+                conversation_id,
+            )
+            .map_err(Into::into);
+        }
+        store
+            .runs_in_conversation(&scope, conversation_id, None)
+            .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))
     }
 
     /// Remove every TaskRun owned by one conversation after its drivers have
     /// settled. The outer conversation deletion transaction owns retries; this
     /// primitive owns only TaskRuntime files and process-local projections.
     pub fn remove_conversation(&self, conversation_id: &str) -> Result<(), StoreError> {
+        // 保持原代次的操作租约直到所有 Run 删除并完成本地清理。
         let _operation = self.shadow_operation()?;
-        let runs =
-            super::file_store::FileTaskStore::from_shadow(std::sync::Arc::clone(&self.shadow))
-                .list_runs()
-                .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))?
-                .into_iter()
-                .filter(|run| run.conversation_id == conversation_id)
-                .collect::<Vec<_>>();
+        let runs = self.runs_for_conversation_deletion(conversation_id)?;
         let active_run_ids = runs
             .iter()
             .filter(|run| self.is_run_active(&run.run_id))
@@ -4584,7 +4771,7 @@ impl TaskRuntimeStore {
             super::agent_invocation_store::AgentInvocationStore::recover_interrupted_calls(self)
                 .map_err(|error| StoreError::InvalidPlan(error.to_string()))?;
         tracing::debug!(recovered_calls, "closed calls whose producer process ended");
-        let runs = self.list_runs_in(&[
+        let runs = self.list_run_summaries_in(&[
             TaskRunStatus::Pending,
             TaskRunStatus::Running,
             TaskRunStatus::Paused,
@@ -4660,7 +4847,7 @@ impl TaskRuntimeStore {
         Ok(Some(events))
     }
 
-    fn recover_interrupted_run(&self, run: &TaskRun) -> Result<bool, StoreError> {
+    fn recover_interrupted_run(&self, run: &RunSummary) -> Result<bool, StoreError> {
         self.with_run_lock(&run.run_id, || {
             let state = self.get_run_state(&run.run_id)?
                 .ok_or_else(|| StoreError::RunNotFound(run.run_id.clone()))?;

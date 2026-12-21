@@ -1,7 +1,5 @@
 use super::*;
-use echo_agent::sqlite::rusqlite::{
-    Connection as ImConnection, OptionalExtension as _, params as im_params,
-};
+use echo_agent::sqlite::rusqlite::{Connection as ImConnection, params as im_params};
 use std::collections::BTreeMap;
 
 struct ImRoot<'a> {

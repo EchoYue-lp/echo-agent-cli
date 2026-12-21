@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SchedulerTask } from './endpoints';
+import type { SchedulerTask, SchedulerTaskVersion } from './endpoints';
 
 const native = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: native.invoke }));
@@ -66,6 +66,12 @@ const task: SchedulerTask = {
   workspace_id: 'global',
 };
 const edit = { name: task.name, cron_expr: task.cron_expr, prompt: task.prompt };
+// 精确版本：字符串控制修订高于 2^53，绝不能变成 JS number。
+const version: SchedulerTaskVersion = {
+  task_id: task.id,
+  definition_id: task.definition_id,
+  control_revision: '9007199254740993',
+};
 const cursor =
   '{"after_sequence":18446744073709551614,"snapshot_end_sequence":18446744073709551615}';
 
@@ -102,49 +108,178 @@ describe('scheduler endpoints at the actual bridge boundary', () => {
     });
   });
 
-  it('rejects the original snake_case top-level key before the native handler body', () => {
-    expect(() => decodeNativeArguments('add_scheduler_task', edit)).toThrow(
-      'missing required key cronExpr'
+  it('keeps the captured choice and paused creation receipt without a second enable', async () => {
+    const { schedulerApi } = await import('./endpoints');
+    const choice = { channel: 'wecom', revision: 'c7', peer: 'group-a', group: true } as const;
+    const saved = { success: true, task, notification_error: 'configuration_conflict' };
+    native.invoke.mockResolvedValueOnce(saved);
+    await expect(
+      schedulerApi.create({ ...edit, workspace_id: 'global', notification_choice: choice })
+    ).resolves.toEqual(saved);
+    expect(native.invoke).toHaveBeenCalledExactlyOnceWith('add_scheduler_task', {
+      name: task.name,
+      cronExpr: task.cron_expr,
+      prompt: task.prompt,
+      workspaceId: 'global',
+      notificationChoice: choice,
+    });
+  });
+
+  it('keeps the enabled revision returned by creation without another status write', async () => {
+    const { schedulerApi } = await import('./endpoints');
+    const choice = { channel: 'weixin', revision: 'c7' } as const;
+    const saved = {
+      success: true,
+      task: { ...task, status: 'enabled', control_revision: 2 },
+      notification: { enabled: true, channel: 'weixin', configuration_revision: 'c8' },
+      notification_error: null,
+    };
+    native.invoke.mockResolvedValueOnce(saved);
+    await expect(schedulerApi.create({ ...edit, notification_choice: choice })).resolves.toEqual(
+      saved
+    );
+    expect(native.invoke).toHaveBeenCalledExactlyOnceWith('add_scheduler_task', {
+      name: task.name,
+      cronExpr: task.cron_expr,
+      prompt: task.prompt,
+      notificationChoice: choice,
+    });
+  });
+
+  it('preserves the task and warning when the notification commit is uncertain', async () => {
+    const { schedulerApi } = await import('./endpoints');
+    const saved = {
+      success: true,
+      task: { ...task, control_revision: 1 },
+      notification: null,
+      notification_error: 'commit_outcome_unknown: 写入结果未确认，请读取原任务，勿重复操作',
+    };
+    native.invoke.mockResolvedValueOnce(saved);
+    await expect(
+      schedulerApi.create({ ...edit, notification_choice: { channel: 'weixin', revision: 'c7' } })
+    ).resolves.toEqual(saved);
+    expect(native.invoke.mock.calls.map(([command]) => command)).toEqual(['add_scheduler_task']);
+  });
+
+  it('rejects a call that omits a required top-level key before the native handler body', () => {
+    expect(() => decodeNativeArguments('add_scheduler_task', { prompt: 'x' })).toThrow(
+      'missing required key name'
+    );
+    expect(() => decodeNativeArguments('set_scheduler_task_status', { id: 't' })).toThrow(
+      'missing required key status'
     );
   });
 
-  it('previews cron and timezone through the actual native command', async () => {
+  it('previews cron, at and every_minutes through the actual native command', async () => {
     const { schedulerApi } = await import('./endpoints');
-    await expect(schedulerApi.preview('0 9 * * 1', 'local')).resolves.toEqual({
-      original_native_receipt: 'preview_scheduler_task',
-    });
+    await expect(
+      schedulerApi.preview({ cron_expr: '0 9 * * 1', timezone: 'local' })
+    ).resolves.toEqual({ original_native_receipt: 'preview_scheduler_task' });
     expect(native.invoke).toHaveBeenCalledExactlyOnceWith('preview_scheduler_task', {
       cronExpr: '0 9 * * 1',
       timezone: 'local',
     });
+    await schedulerApi.preview({ at: '2099-01-12T15:30', timezone: '+08:00' });
+    await schedulerApi.preview({ every_minutes: 30 });
+    expect(native.invoke.mock.calls.slice(1)).toEqual([
+      ['preview_scheduler_task', { at: '2099-01-12T15:30', timezone: '+08:00' }],
+      ['preview_scheduler_task', { everyMinutes: 30, timezone: 'local' }],
+    ]);
   });
 
-  it('keeps edit payloads in their original serde shape under unchanged top-level arguments', async () => {
+  it('returns the exact version, batch binding, expiry and schedule kind from the native list', async () => {
+    const { schedulerApi, taskVersion, isExactControlRevision } = await import('./endpoints');
+    const listed: SchedulerTask = {
+      ...task,
+      expired: true,
+      schedule_kind: 'once',
+      binding: { state: 'legacy_reselect', description: null, problem: '请重新选择' },
+      version,
+    };
+    native.invoke.mockResolvedValueOnce([listed]);
+    const rows = await schedulerApi.list();
+    expect(rows[0].version?.control_revision).toBe('9007199254740993');
+    expect(taskVersion(rows[0])).toEqual(version);
+    expect(rows[0].expired).toBe(true);
+    expect(rows[0].schedule_kind).toBe('once');
+    expect(rows[0].binding?.state).toBe('legacy_reselect');
+    expect(isExactControlRevision('9007199254740993')).toBe(true);
+    expect(isExactControlRevision(Number.MAX_SAFE_INTEGER)).toBe(false);
+    expect(isExactControlRevision('18446744073709551616')).toBe(false);
+    expect(isExactControlRevision('01')).toBe(false);
+    // 旧列表行没有 version → 必须刷新后才能写。
+    expect(taskVersion(task)).toBeNull();
+  });
+
+  it('sends exact decimal versions for status, run and delete without JS rounding', async () => {
     const { schedulerApi } = await import('./endpoints');
-    await schedulerApi.edit(task, edit);
-    expect(native.invoke).toHaveBeenCalledExactlyOnceWith('edit_scheduler_task', {
-      expected: task,
-      edit,
+    await schedulerApi.updateStatus(task.id, false, version);
+    await schedulerApi.run(task.id, version);
+    await schedulerApi.delete(task.id, version);
+    expect(native.invoke.mock.calls).toEqual([
+      ['set_scheduler_task_status', { id: task.id, status: 'disabled', expectedVersion: version }],
+      ['run_scheduler_task', { id: task.id, expectedVersion: version }],
+      ['remove_scheduler_task', { id: task.id, expectedVersion: version }],
+    ]);
+  });
+
+  it('sends typed edit fields and the exact version without metadata', async () => {
+    const { schedulerApi } = await import('./endpoints');
+    await schedulerApi.edit(version, {
+      name: '新名称',
+      prompt: '新提示',
+      timezone: '+08:00',
+      at: '2099-01-12T15:30',
     });
-    expect(task.cron_expr).toBe('0 0 1 1 *');
-    expect(edit).not.toHaveProperty('cronExpr');
+    await schedulerApi.edit(version, { every_minutes: 30 });
+    expect(native.invoke.mock.calls).toEqual([
+      [
+        'edit_scheduler_task',
+        {
+          expectedVersion: version,
+          update: {
+            name: '新名称',
+            prompt: '新提示',
+            timezone: '+08:00',
+            at: '2099-01-12T15:30',
+          },
+        },
+      ],
+      ['edit_scheduler_task', { expectedVersion: version, update: { every_minutes: 30 } }],
+    ]);
+  });
+
+  it('keeps the legacy expected+edit route argument shape accepted for old clients', () => {
+    expect(() =>
+      decodeNativeArguments('edit_scheduler_task', { expected: task, edit })
+    ).not.toThrow();
+    expect(() =>
+      decodeNativeArguments('edit_scheduler_task', {
+        expectedVersion: version,
+        update: { name: '新名称' },
+      })
+    ).not.toThrow();
+    // 旧 expected/edit 与新 expectedVersion/update 都只是可选参数，由 Rust 校验二选一。
+    const producer = commands.get('edit_scheduler_task');
+    expect(producer?.signature).toContain('expected_version: Option<SchedulerTaskVersion>');
+    expect(producer?.signature).toContain('update: Option<SchedulerEditInput>');
   });
 
   it('preserves list, status, run and delete argument names and original receipts', async () => {
     const { schedulerApi } = await import('./endpoints');
     await schedulerApi.list();
-    await schedulerApi.updateStatus(task.id, false);
-    await schedulerApi.updateStatus(task.id, true);
-    await expect(schedulerApi.run(task.id)).resolves.toEqual({
+    await schedulerApi.updateStatus(task.id, false, version);
+    await schedulerApi.updateStatus(task.id, true, version);
+    await expect(schedulerApi.run(task.id, version)).resolves.toEqual({
       original_native_receipt: 'run_scheduler_task',
     });
-    await schedulerApi.delete(task.id);
+    await schedulerApi.delete(task.id, version);
     expect(native.invoke.mock.calls).toEqual([
       ['list_scheduler_tasks', undefined],
-      ['set_scheduler_task_status', { id: task.id, status: 'disabled' }],
-      ['set_scheduler_task_status', { id: task.id, status: 'enabled' }],
-      ['run_scheduler_task', { id: task.id }],
-      ['remove_scheduler_task', { id: task.id }],
+      ['set_scheduler_task_status', { id: task.id, status: 'disabled', expectedVersion: version }],
+      ['set_scheduler_task_status', { id: task.id, status: 'enabled', expectedVersion: version }],
+      ['run_scheduler_task', { id: task.id, expectedVersion: version }],
+      ['remove_scheduler_task', { id: task.id, expectedVersion: version }],
     ]);
   });
 
@@ -186,9 +321,9 @@ describe('scheduler REST serialization remains independent of Tauri naming', () 
     expect(native.invoke).not.toHaveBeenCalled();
   });
 
-  it('preserves nested edit and opaque cursor serialization on REST', async () => {
+  it('preserves the snake_case edit body and opaque cursor serialization on REST', async () => {
     const { schedulerApi } = await import('./endpoints');
-    await schedulerApi.edit(task, edit);
+    await schedulerApi.edit(version, { name: '新名称' });
     await schedulerApi.history(cursor, 9);
     expect(fetch.mock.calls).toEqual([
       [
@@ -196,7 +331,7 @@ describe('scheduler REST serialization remains independent of Tauri naming', () 
         {
           headers: { 'Content-Type': 'application/json' },
           method: 'PUT',
-          body: JSON.stringify({ expected: task, edit }),
+          body: JSON.stringify({ expected_version: version, update: { name: '新名称' } }),
           signal: undefined,
         },
       ],

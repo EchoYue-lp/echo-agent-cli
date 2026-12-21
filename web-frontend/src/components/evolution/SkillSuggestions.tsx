@@ -1,19 +1,36 @@
 import { CheckCircle, RefreshCw, Wand2, Zap } from 'lucide-react';
-import type { SkillCandidateInfo } from '../../types/api';
+import type { ReviewedSkillCandidate } from '../../types/api';
+
+type SkillActionState = 'generate' | 'activate' | 'active' | 'readonly';
+
+function skillActionState(candidate: ReviewedSkillCandidate): SkillActionState {
+  if (candidate.lifecycle === 'active' || candidate.active.state === 'present') return 'active';
+  if (candidate.draft.state === 'present') {
+    return candidate.lifecycle === 'draft' || candidate.lifecycle === 'candidate'
+      ? 'activate'
+      : 'readonly';
+  }
+  if (candidate.lifecycle === 'candidate' || candidate.lifecycle === 'draft') return 'generate';
+  return 'readonly';
+}
 
 export function SkillSuggestions({
   skillCandidates,
   loadingCandidates,
   actingOnSkill,
+  skillRecoveryName,
   handleActivateSkill,
   handleGenerateDraft,
+  handleRetrySkillLoad,
   loadSkillCandidates,
 }: {
-  skillCandidates: SkillCandidateInfo[];
+  skillCandidates: ReviewedSkillCandidate[];
   loadingCandidates: boolean;
   actingOnSkill: string | null;
-  handleActivateSkill: (name: string) => Promise<void>;
-  handleGenerateDraft: (name: string) => Promise<void>;
+  skillRecoveryName: string | null;
+  handleActivateSkill: (reviewed: ReviewedSkillCandidate) => Promise<void>;
+  handleGenerateDraft: (reviewed: ReviewedSkillCandidate) => Promise<void>;
+  handleRetrySkillLoad: () => Promise<void>;
   loadSkillCandidates: () => Promise<void>;
 }) {
   return (
@@ -51,98 +68,105 @@ export function SkillSuggestions({
 
       {skillCandidates.length > 0 ? (
         <div className="space-y-2">
-          {skillCandidates.map((c) => (
-            <div
-              key={c.name}
-              className="rounded-lg border p-3"
-              style={{ borderColor: 'var(--border-primary)' }}
-            >
-              <div className="flex items-center justify-between mb-1.5">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span
-                    className="text-xs font-medium truncate"
-                    style={{ color: 'var(--text-primary)' }}
-                  >
-                    {c.name}
-                  </span>
-                  {c.activated && (
+          {skillCandidates.map((c) => {
+            const state = skillActionState(c);
+            const busy = actingOnSkill === c.name;
+            const recovering = skillRecoveryName === c.name;
+            return (
+              <div
+                key={c.name}
+                className="rounded-lg border p-3"
+                style={{ borderColor: 'var(--border-primary)' }}
+              >
+                <div className="flex items-center justify-between mb-1.5">
+                  <div className="flex items-center gap-2 min-w-0">
                     <span
-                      className="flex items-center gap-0.5 rounded-md px-1 py-0.5 text-[9px] shrink-0"
+                      className="text-xs font-medium truncate"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      {c.name}
+                    </span>
+                    {state === 'active' && (
+                      <span
+                        className="flex items-center gap-0.5 rounded-md px-1 py-0.5 text-[9px] shrink-0"
+                        style={{
+                          background: 'var(--color-success-bg, rgba(34,197,94,0.1))',
+                          color: 'var(--color-success)',
+                        }}
+                      >
+                        <CheckCircle size={8} /> 已激活
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    className="flex items-center gap-2 shrink-0 text-[10px]"
+                    style={{ color: 'var(--text-tertiary)' }}
+                  >
+                    <span title="观测样本数">{c.sample_count} 次</span>
+                    <span
+                      className="rounded-md px-1 py-0.5"
+                      style={{ background: 'var(--bg-hover)' }}
+                    >
+                      {c.source_type}
+                    </span>
+                  </div>
+                </div>
+                <p className="text-xs mb-2" style={{ color: 'var(--text-secondary)' }}>
+                  {c.description}
+                </p>
+                <div className="flex items-center justify-end gap-2">
+                  {recovering ? (
+                    <button
+                      onClick={() => void handleRetrySkillLoad()}
+                      disabled={actingOnSkill !== null}
+                      className="flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-medium transition-colors"
                       style={{
-                        background: 'var(--color-success-bg, rgba(34,197,94,0.1))',
-                        color: 'var(--color-success)',
+                        background: busy ? 'var(--border-primary)' : 'var(--action-run)',
+                        color: busy ? 'var(--text-tertiary)' : 'var(--text-on-run)',
                       }}
                     >
-                      <CheckCircle size={8} /> 已激活
+                      {busy ? <RefreshCw size={9} className="animate-spin" /> : <Zap size={9} />}
+                      重试加载
+                    </button>
+                  ) : state === 'generate' ? (
+                    <button
+                      onClick={() => void handleGenerateDraft(c)}
+                      disabled={actingOnSkill !== null}
+                      className="flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-medium transition-colors"
+                      style={{
+                        background: busy ? 'var(--border-primary)' : 'var(--bg-hover)',
+                        color: busy ? 'var(--text-tertiary)' : 'var(--text-primary)',
+                      }}
+                    >
+                      {busy ? <RefreshCw size={9} className="animate-spin" /> : <Wand2 size={9} />}
+                      生成草稿
+                    </button>
+                  ) : state === 'activate' ? (
+                    <button
+                      onClick={() => void handleActivateSkill(c)}
+                      disabled={actingOnSkill !== null}
+                      className="flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-medium transition-colors"
+                      style={{
+                        background: busy ? 'var(--border-primary)' : 'var(--action-run)',
+                        color: busy ? 'var(--text-tertiary)' : 'var(--text-on-run)',
+                      }}
+                    >
+                      {busy ? <RefreshCw size={9} className="animate-spin" /> : <Zap size={9} />}
+                      激活
+                    </button>
+                  ) : state === 'active' ? (
+                    <span className="text-[10px]" style={{ color: 'var(--text-tertiary)' }}>
+                      下次加载生效
+                    </span>
+                  ) : (
+                    <span className="text-[10px]" style={{ color: 'var(--text-tertiary)' }}>
+                      {c.lifecycle} · 仅查看
                     </span>
                   )}
                 </div>
-                <div
-                  className="flex items-center gap-2 shrink-0 text-[10px]"
-                  style={{ color: 'var(--text-tertiary)' }}
-                >
-                  <span title="观测样本数">{c.sample_count} 次</span>
-                  <span
-                    className="rounded-md px-1 py-0.5"
-                    style={{ background: 'var(--bg-hover)' }}
-                  >
-                    {c.source_type}
-                  </span>
-                </div>
               </div>
-              <p className="text-xs mb-2" style={{ color: 'var(--text-secondary)' }}>
-                {c.description}
-              </p>
-              <div className="flex items-center justify-end gap-2">
-                {/* 草稿状态决定按钮:未生成→生成草稿;已生成未激活→激活;已激活→禁用 */}
-                {!c.has_draft && !c.activated && (
-                  <button
-                    onClick={() => handleGenerateDraft(c.name)}
-                    disabled={actingOnSkill !== null}
-                    className="flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-medium transition-colors"
-                    style={{
-                      background:
-                        actingOnSkill === c.name ? 'var(--border-primary)' : 'var(--bg-hover)',
-                      color:
-                        actingOnSkill === c.name ? 'var(--text-tertiary)' : 'var(--text-primary)',
-                    }}
-                  >
-                    {actingOnSkill === c.name ? (
-                      <RefreshCw size={9} className="animate-spin" />
-                    ) : (
-                      <Wand2 size={9} />
-                    )}
-                    生成草稿
-                  </button>
-                )}
-                {c.has_draft && !c.activated && (
-                  <button
-                    onClick={() => handleActivateSkill(c.name)}
-                    disabled={actingOnSkill !== null}
-                    className="flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-medium transition-colors"
-                    style={{
-                      background:
-                        actingOnSkill === c.name ? 'var(--border-primary)' : 'var(--action-run)',
-                      color:
-                        actingOnSkill === c.name ? 'var(--text-tertiary)' : 'var(--text-on-run)',
-                    }}
-                  >
-                    {actingOnSkill === c.name ? (
-                      <RefreshCw size={9} className="animate-spin" />
-                    ) : (
-                      <Zap size={9} />
-                    )}
-                    激活
-                  </button>
-                )}
-                {c.activated && (
-                  <span className="text-[10px]" style={{ color: 'var(--text-tertiary)' }}>
-                    下次加载生效
-                  </span>
-                )}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       ) : (
         <div className="py-4 text-center text-xs" style={{ color: 'var(--text-tertiary)' }}>

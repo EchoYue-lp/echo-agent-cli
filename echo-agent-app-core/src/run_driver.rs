@@ -286,6 +286,21 @@ async fn settle_driver_error(
     error: &str,
     cancelled: bool,
 ) -> Result<(), String> {
+    let status_run_id = run_id.to_string();
+    let status = TaskRuntimeOperation::new(store.clone())
+        .run_store(
+            "inspect supervised run before error settlement",
+            move |store| Ok(store.get_run(&status_run_id)?.map(|run| run.status)),
+        )
+        .await
+        .map_err(|settlement_error| settlement_error.to_string())?;
+    // A claimed turn has already settled through turn_lifecycle before its
+    // error is returned. Only a pre-turn admission error can still leave the
+    // Run Running here; never overwrite a recorded pause or terminal by a
+    // second token-based Failed/Cancelled write.
+    if status != Some(TaskRunStatus::Running) {
+        return Ok(());
+    }
     let target = if cancelled {
         TaskRunStatus::Cancelled
     } else {

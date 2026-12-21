@@ -15,166 +15,68 @@
 use echo_agent::evolution::{
     Curator, CuratorConfig, EvolutionObserver, MemoryLayerManager, MemoryReviewer,
     MemoryRuntimeIntegrationBuilder, ReviewChange, ReviewConfig, ReviewReport,
-    SkillApprovalArtifact, SkillCandidateDetector, SkillDraftGenerator, SkillMutationAuthority,
+    SkillCandidateDetector,
 };
 use echo_agent::memory::Store;
 use echo_agent::memory::TypedMemoryStore;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::background_review_owner::{
-    BackgroundReviewReceipt, ReviewReceiptStore, ReviewRecoveryReceipt, evidence_terminal,
-    memory_fingerprint,
+    BackgroundReviewReceipt, BackgroundReviewRegistry, ReviewReceiptStore,
 };
 use super::evidence::{
-    EvidenceCandidate, EvidenceCandidateDraft, EvidenceKind, EvidenceRef, EvidenceSource,
-    EvidenceStore, capture_memory_conflict, capture_review_outcome,
-};
-use super::managed_memory::{
-    ManagedMemoryAction, ManagedMemoryMutation, ManagedMemoryMutationStatus, ManagedMemoryPage,
-    ManagedMemoryRow, RuleEdit, list_managed_rule_conflicts, memory_approval,
-    validate_memory_content,
+    EvidenceCandidateDraft, EvidenceKind, EvidenceRef, EvidenceSource, EvidenceStore,
+    capture_memory_conflict,
 };
 #[cfg(test)]
-use super::rule_promoter::RulePromotionPhase;
+use super::managed_memory::ManagedMemoryMutationStatus;
+use super::managed_memory::{
+    ManagedMemoryAction, ManagedMemoryMutation, ManagedMemoryPage, ManagedMemoryRow, RuleEdit,
+    list_managed_rule_conflicts, memory_approval, validate_memory_content,
+};
+use super::projection::{
+    HotMemoryProjectionControl, HotMemoryProjectionRepair, MemoryProjectionObserver,
+    RuleProjectionTargets,
+};
+pub use super::projection::{MemoryProjectionSettlementReceipt, MemoryProjectionSettlementStatus};
+#[cfg(test)]
+use super::projection::{
+    RuleProjectionFault, projection_target_bindings, settle_hot_memory_projection_for_binding,
+};
+use super::rule_promoter::{
+    ReviewedRuleProposal, RulePromotionPhase, RuleProposalPage, RuleReviewScope,
+};
 use super::rule_promoter::{RulePromoter, RulePromotionError, RulePromotionReceipt, RuleProposal};
+#[cfg(test)]
+pub(crate) use super::skill_lifecycle::skill_mutation_authority_with_database;
 use super::sqlite_ops::EvolutionStore;
 
-#[derive(Default)]
-struct RuleProjectionTargets {
-    // Runtime/pool owners keep Agents alive. Review tools can point back to
-    // this owner, so retaining strong targets here would create ownership
-    // cycles and preserve every retired workspace Agent indefinitely.
-    primaries: Vec<RuleProjectionTarget<Weak<tokio::sync::RwLock<echo_agent::agent::ReactAgent>>>>,
-    pools: Vec<RuleProjectionTarget<Weak<crate::agent_pool::AgentPool>>>,
-}
-
-struct RuleProjectionTarget<T> {
-    target: T,
-    // A bootstrap --project can differ from the workspace's linked project.
-    // This is instruction context only; the Review binding still owns the
-    // single state directory, Store and durable generation.
-    project_root: Option<PathBuf>,
-}
-
-impl RuleProjectionTargets {
-    fn clear_expired(&mut self) {
-        self.primaries
-            .retain(|primary| primary.target.strong_count() > 0);
-        self.pools.retain(|pool| pool.target.strong_count() > 0);
-    }
-
-    fn bind_primary(
-        &mut self,
-        primary: &crate::agent_handle::AgentHandle,
-        project_root: Option<PathBuf>,
-    ) {
-        self.clear_expired();
-        let primary = Arc::downgrade(primary.inner());
-        self.primaries
-            .retain(|bound| !Weak::ptr_eq(&bound.target, &primary));
-        // Preserve the most recently bound primary for the one promotion
-        // lifecycle hook, without making it the sole publication target.
-        self.primaries.push(RuleProjectionTarget {
-            target: primary,
-            project_root,
-        });
-    }
-
-    fn bind_pool(
-        &mut self,
-        pool: &Arc<crate::agent_pool::AgentPool>,
-        project_root: Option<PathBuf>,
-    ) {
-        self.clear_expired();
-        let pool = Arc::downgrade(pool);
-        self.pools
-            .retain(|bound| !Weak::ptr_eq(&bound.target, &pool));
-        self.pools.push(RuleProjectionTarget {
-            target: pool,
-            project_root,
-        });
-    }
-
-    fn live_targets(
-        &mut self,
-    ) -> (
-        Vec<RuleProjectionTarget<crate::agent_handle::AgentHandle>>,
-        Vec<RuleProjectionTarget<Arc<crate::agent_pool::AgentPool>>>,
-    ) {
-        self.clear_expired();
-        (
-            self.primaries
-                .iter()
-                .filter_map(|bound| {
-                    bound.target.upgrade().map(|target| RuleProjectionTarget {
-                        target: crate::agent_handle::AgentHandle::from_arc(target),
-                        project_root: bound.project_root.clone(),
-                    })
-                })
-                .collect(),
-            self.pools
-                .iter()
-                .filter_map(|bound| {
-                    bound.target.upgrade().map(|target| RuleProjectionTarget {
-                        target,
-                        project_root: bound.project_root.clone(),
-                    })
-                })
-                .collect(),
-        )
-    }
-}
-
-struct HotMemoryProjectionControl {
-    gate: Arc<tokio::sync::Mutex<()>>,
-    repair: tokio::sync::Mutex<HotMemoryProjectionRepair>,
-    snapshot: RwLock<Option<crate::unified_memory::HotMemoryProjectionSnapshot>>,
-    targets: Arc<RwLock<RuleProjectionTargets>>,
-    source: Arc<crate::unified_memory::HotMemoryProjectionSource>,
-    active_generation: AtomicU64,
-    settled_dirty_epoch: AtomicU64,
-    #[cfg(test)]
-    projection_reads: AtomicU64,
-}
-
-struct HotMemoryProjectionRepair {
-    accepting: bool,
-    task: Option<tokio::task::JoinHandle<()>>,
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RuleProjectionFault {
-    Primary,
-    Pool,
-}
-
 #[derive(Clone)]
-struct ReviewBinding {
-    authority_scope: String,
-    workspace_generation: String,
-    echo_agent_dir: PathBuf,
+pub(crate) struct ReviewBinding {
+    pub(crate) authority_scope: String,
+    pub(crate) workspace_generation: String,
+    pub(crate) echo_agent_dir: PathBuf,
     /// Optional linked repository root. Its `AGENTS.md` chain and
     /// `.echo/skills/` are project-owned inputs, distinct from EKO state.
-    project_root: Option<PathBuf>,
+    pub(crate) project_root: Option<PathBuf>,
     store: Arc<dyn Store>,
-    generation: u64,
+    pub(crate) generation: u64,
     layer_manager: Arc<Mutex<Option<Arc<MemoryLayerManager>>>>,
-    projection_observer: Arc<MemoryProjectionObserver>,
+    pub(crate) projection_observer: Arc<MemoryProjectionObserver>,
     /// Shared SQLite evolution owner.
     ///
     /// `None` means no owner was injected: receipts, inboxes, change audits and
     /// memory layer managers fail explicitly without opening file backends.
     /// Echo production injects the owner in
     /// [`ReviewIntegration::with_evolution_store`].
-    evolution: Option<Arc<EvolutionStore>>,
+    pub(crate) evolution: Option<Arc<EvolutionStore>>,
 }
 
 impl ReviewBinding {
-    fn curator(&self) -> Curator {
+    pub(crate) fn curator(&self) -> Curator {
         match &self.evolution {
             Some(store) => curator_with_database(store.database(), store.scope_id()),
             None => failed_curator("curator requires an injected EvolutionStore".into()),
@@ -182,7 +84,7 @@ impl ReviewBinding {
     }
 
     /// Shared mutation-operation owner of this binding.
-    fn operations(
+    pub(crate) fn operations(
         &self,
     ) -> Result<Arc<echo_agent::evolution::SqliteMutationOperations>, echo_agent::error::ReactError>
     {
@@ -200,7 +102,7 @@ impl ReviewBinding {
     ///
     /// Without an injected owner the store is owner-less and every operation
     /// fails explicitly; there is no JSONL inbox fallback.
-    fn evidence_store(&self) -> EvidenceStore {
+    pub(crate) fn evidence_store(&self) -> EvidenceStore {
         match &self.evolution {
             Some(store) => EvidenceStore::with_sqlite(Arc::clone(store), &self.echo_agent_dir),
             None => EvidenceStore::unwired(&self.echo_agent_dir),
@@ -208,7 +110,7 @@ impl ReviewBinding {
     }
 
     /// Background review receipt owner pinned to this binding.
-    fn receipt_store(&self) -> Result<ReviewReceiptStore, String> {
+    pub(crate) fn receipt_store(&self) -> Result<ReviewReceiptStore, String> {
         let store = self.evolution.as_ref().ok_or_else(|| {
             "background review receipts require an injected EvolutionStore (shared SQLite \
              database owner); the retired background-review.jsonl file journal no longer exists"
@@ -221,7 +123,7 @@ impl ReviewBinding {
     ///
     /// The log is the shared SQLite change log of the injected owner. Without
     /// one this fails explicitly instead of opening `change-log.jsonl`.
-    fn change_log(
+    pub(crate) fn change_log(
         &self,
     ) -> Result<Arc<dyn echo_agent::evolution::ChangeLog>, echo_agent::error::ReactError> {
         let store = self.evolution.as_ref().ok_or_else(|| {
@@ -235,99 +137,6 @@ impl ReviewBinding {
     }
 }
 
-struct MemoryProjectionObserver {
-    revision: AtomicU64,
-    downstream: Arc<RwLock<Option<Arc<dyn EvolutionObserver>>>>,
-    projection_gate: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl MemoryProjectionObserver {
-    fn new(
-        downstream: Arc<RwLock<Option<Arc<dyn EvolutionObserver>>>>,
-        projection_gate: Arc<tokio::sync::Mutex<()>>,
-    ) -> Self {
-        Self {
-            revision: AtomicU64::new(0),
-            downstream,
-            projection_gate,
-        }
-    }
-
-    fn revision(&self) -> u64 {
-        self.revision.load(Ordering::Acquire)
-    }
-
-    fn mark_dirty(&self) {
-        let _ = self
-            .revision
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
-                revision.checked_add(1)
-            });
-    }
-
-    fn downstream(&self) -> Option<Arc<dyn EvolutionObserver>> {
-        self.downstream
-            .read()
-            .map(|observer| observer.clone())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
-    }
-}
-
-impl EvolutionObserver for MemoryProjectionObserver {
-    fn on_memory_write<'a>(
-        &'a self,
-        key: &'a str,
-        source: &'a str,
-    ) -> futures::future::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            if let Some(observer) = self.downstream() {
-                observer.on_memory_write(key, source).await;
-            }
-        })
-    }
-
-    fn on_memory_layer_change<'a>(
-        &'a self,
-        key: &'a str,
-        from_layer: &'a str,
-        to_layer: &'a str,
-    ) -> futures::future::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            if from_layer == "hot" || to_layer == "hot" {
-                let _gate = self.projection_gate.lock().await;
-                self.mark_dirty();
-            }
-            if let Some(observer) = self.downstream() {
-                observer
-                    .on_memory_layer_change(key, from_layer, to_layer)
-                    .await;
-            }
-        })
-    }
-
-    fn on_skill_candidate_detected<'a>(
-        &'a self,
-        skill_name: &'a str,
-    ) -> futures::future::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            if let Some(observer) = self.downstream() {
-                observer.on_skill_candidate_detected(skill_name).await;
-            }
-        })
-    }
-
-    fn on_skill_health_check<'a>(
-        &'a self,
-        skill_name: &'a str,
-    ) -> futures::future::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            if let Some(observer) = self.downstream() {
-                observer.on_skill_health_check(skill_name).await;
-            }
-        })
-    }
-}
-
 struct ReviewBindingState {
     current: ReviewBinding,
     active_passes: usize,
@@ -337,22 +146,10 @@ struct ReviewBindingState {
     last_trigger_delivery_error: Option<String>,
 }
 
-struct ReviewBindingControl {
+pub(crate) struct ReviewBindingControl {
     state: Mutex<ReviewBindingState>,
-    background_review_admission: tokio::sync::Mutex<()>,
-    background_reviews: Mutex<BackgroundReviewRegistry>,
-}
-
-struct BackgroundReviewRegistry {
-    accepting: bool,
-    tasks: Vec<OwnedBackgroundReview>,
-}
-
-struct OwnedBackgroundReview {
-    identity: echo_agent::evolution::ReviewIdentity,
-    abort_handle: tokio::task::AbortHandle,
-    release: echo_agent::agent::CancellationToken,
-    supervisor: tokio::task::JoinHandle<Result<(), String>>,
+    pub(crate) background_review_admission: tokio::sync::Mutex<()>,
+    pub(crate) background_reviews: Mutex<BackgroundReviewRegistry>,
 }
 
 #[derive(Clone)]
@@ -371,27 +168,6 @@ pub struct TriggerDeliveryStatus {
     pub failures: u64,
     pub rejected: u64,
     pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryProjectionSettlementStatus {
-    Settled,
-    Degraded,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct MemoryProjectionSettlementReceipt {
-    pub authority_scope: String,
-    pub workspace_generation: String,
-    pub revision: String,
-    pub changed: bool,
-    pub status: MemoryProjectionSettlementStatus,
-    pub primary_bound: bool,
-    pub pool_bound: bool,
-    pub future_bound: bool,
-    pub pending_revision: Option<String>,
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,7 +201,7 @@ impl std::error::Error for ReviewGenerationError {}
 #[must_use]
 #[derive(Clone)]
 pub struct ReviewGenerationLease {
-    receipt: Arc<ReviewGenerationReceipt>,
+    pub(crate) receipt: Arc<ReviewGenerationReceipt>,
 }
 
 pub(crate) struct MemoryBackupGuard {
@@ -434,11 +210,11 @@ pub(crate) struct MemoryBackupGuard {
     _lease: ReviewGenerationLease,
 }
 
-struct ReviewGenerationReceipt {
-    control: Arc<ReviewBindingControl>,
-    binding: ReviewBinding,
-    projection_observer: Arc<MemoryProjectionObserver>,
-    hot_memory_projection: Arc<HotMemoryProjectionControl>,
+pub(crate) struct ReviewGenerationReceipt {
+    pub(crate) control: Arc<ReviewBindingControl>,
+    pub(crate) binding: ReviewBinding,
+    pub(crate) projection_observer: Arc<MemoryProjectionObserver>,
+    pub(crate) hot_memory_projection: Arc<HotMemoryProjectionControl>,
 }
 
 impl ReviewGenerationLease {
@@ -482,286 +258,8 @@ impl ReviewGenerationLease {
         Ok(matches)
     }
 
-    fn receipt_store(&self) -> Result<ReviewReceiptStore, String> {
+    pub(crate) fn receipt_store(&self) -> Result<ReviewReceiptStore, String> {
         self.receipt.binding.receipt_store()
-    }
-
-    pub fn skill_mutation_authority(
-        &self,
-    ) -> echo_agent::error::Result<Arc<SkillMutationAuthority>> {
-        let change_log = self.receipt.binding.change_log()?;
-        let operations = self.receipt.binding.operations()?;
-        Ok(Arc::new(SkillMutationAuthority::open_with_operations(
-            self.receipt.binding.curator(),
-            change_log,
-            operations,
-        )?))
-    }
-
-    pub async fn generate_skill_draft(
-        &self,
-        name: &str,
-        approver: &str,
-    ) -> Result<echo_agent::evolution::DraftResult, String> {
-        let typed_store = TypedMemoryStore::new(self.memory_store());
-        let entry = typed_store
-            .get_typed(echo_agent::evolution::candidate::CANDIDATE_NAMESPACE, name)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("Skill candidate '{name}' not found"))?;
-        let candidate: echo_agent::evolution::SkillCandidate =
-            serde_json::from_str(&entry.content).map_err(|error| error.to_string())?;
-        if candidate.name != name {
-            return Err("Skill candidate name does not match its store key".to_string());
-        }
-        let authority = self
-            .skill_mutation_authority()
-            .map_err(|error| error.to_string())?;
-        let generator = SkillDraftGenerator::new(self.echo_agent_dir().to_path_buf(), authority);
-        let preview = generator
-            .preview_generate_from_candidate(&candidate, uuid::Uuid::new_v4().to_string())
-            .await
-            .map_err(|error| error.to_string())?;
-        let approval = SkillApprovalArtifact::new(
-            uuid::Uuid::new_v4().to_string(),
-            &preview.preview.operation_digest,
-            approver,
-            chrono::Utc::now(),
-        );
-        generator
-            .generate_from_preview(preview, approval)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn apply_skill_state(
-        authority: &SkillMutationAuthority,
-        name: &str,
-        kind: echo_agent::evolution::SkillMutationKind,
-        reason: &str,
-        approver: &str,
-        before: echo_agent::evolution::CuratorState,
-        after: echo_agent::evolution::CuratorState,
-    ) -> Result<(), String> {
-        let request = echo_agent::evolution::SkillMutationRequest {
-            request_id: uuid::Uuid::new_v4().to_string(),
-            entity_key: name.to_string(),
-            kind,
-            reason: reason.to_string(),
-            files: Vec::new(),
-            curator_before: before,
-            curator_after: after,
-            rollback_of: None,
-        };
-        let preview = authority
-            .preview(&request)
-            .map_err(|error| error.to_string())?;
-        let approval = SkillApprovalArtifact::new(
-            uuid::Uuid::new_v4().to_string(),
-            preview.operation_digest,
-            approver,
-            chrono::Utc::now(),
-        );
-        match authority
-            .apply(request, approval)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            echo_agent::evolution::SkillMutationOutcome::Applied(_)
-            | echo_agent::evolution::SkillMutationOutcome::AlreadyApplied(_) => Ok(()),
-            outcome => Err(format!("Skill mutation did not settle: {outcome:?}")),
-        }
-    }
-
-    pub async fn set_skill_pinned(
-        &self,
-        name: &str,
-        pinned: bool,
-        approver: &str,
-    ) -> Result<(), String> {
-        let authority = self
-            .skill_mutation_authority()
-            .map_err(|error| error.to_string())?;
-        let before = authority
-            .curator()
-            .load_state()
-            .map_err(|error| error.to_string())?;
-        let mut after = before.clone();
-        let meta = after
-            .skills
-            .get_mut(name)
-            .ok_or_else(|| format!("Skill '{name}' was not found"))?;
-        if meta.pinned == pinned {
-            return Ok(());
-        }
-        meta.pinned = pinned;
-        meta.last_modified_at = chrono::Utc::now();
-        Self::apply_skill_state(
-            &authority,
-            name,
-            echo_agent::evolution::SkillMutationKind::Touch,
-            if pinned { "pin Skill" } else { "unpin Skill" },
-            approver,
-            before,
-            after,
-        )
-        .await
-    }
-
-    pub async fn register_user_skill(
-        &self,
-        name: &str,
-        path: &std::path::Path,
-        approver: &str,
-    ) -> Result<(), String> {
-        if name.trim().is_empty()
-            || std::path::Path::new(name)
-                .file_name()
-                .is_none_or(|component| component != std::ffi::OsStr::new(name))
-        {
-            return Err("Skill name must be one non-empty path component".to_string());
-        }
-        if !path.is_file() {
-            return Err(format!("Skill file does not exist: {}", path.display()));
-        }
-        let canonical_path = echo_agent::evolution::SkillFileMutation::canonical_path(path)
-            .map_err(|error| error.to_string())?;
-        let expected = echo_agent::evolution::SkillFileMutation::canonical_path(
-            self.echo_agent_dir()
-                .join("skills")
-                .join(name)
-                .join("SKILL.md"),
-        )
-        .map_err(|error| error.to_string())?;
-        if canonical_path != expected {
-            return Err("Skill path does not match the selected workspace and name".to_string());
-        }
-        let authority = self
-            .skill_mutation_authority()
-            .map_err(|error| error.to_string())?;
-        let before = authority
-            .curator()
-            .load_state()
-            .map_err(|error| error.to_string())?;
-        let mut after = before.clone();
-        let now = chrono::Utc::now();
-        if let Some(meta) = after.skills.get_mut(name) {
-            meta.last_used_at = now;
-            meta.path = Some(canonical_path);
-            meta.last_modified_at = now;
-        } else {
-            after.skills.insert(
-                name.to_string(),
-                echo_agent::evolution::SkillMeta {
-                    name: name.to_string(),
-                    path: Some(canonical_path),
-                    lifecycle: echo_agent::evolution::SkillLifecycle::Active,
-                    created_at: now,
-                    last_used_at: now,
-                    last_modified_at: now,
-                    pinned: false,
-                    agent_created: false,
-                    superseded_by: None,
-                },
-            );
-        }
-        Self::apply_skill_state(
-            &authority,
-            name,
-            echo_agent::evolution::SkillMutationKind::Promote,
-            "register user Skill",
-            approver,
-            before,
-            after,
-        )
-        .await
-    }
-
-    pub async fn run_skill_transitions(
-        &self,
-        approver: &str,
-    ) -> Result<
-        Vec<(
-            String,
-            echo_agent::evolution::SkillLifecycle,
-            echo_agent::evolution::SkillLifecycle,
-        )>,
-        String,
-    > {
-        use echo_agent::evolution::SkillLifecycle;
-
-        let authority = self
-            .skill_mutation_authority()
-            .map_err(|error| error.to_string())?;
-        let state = authority
-            .curator()
-            .load_state()
-            .map_err(|error| error.to_string())?;
-        let config = echo_agent::evolution::CuratorConfig::default();
-        if !config.enabled {
-            return Ok(Vec::new());
-        }
-        let now = chrono::Utc::now();
-        let mut planned = Vec::new();
-        for meta in state.skills.values() {
-            if meta.pinned || !meta.agent_created {
-                continue;
-            }
-            let idle_days = (now - meta.last_used_at).num_days().max(0) as u64;
-            let next = match meta.lifecycle {
-                SkillLifecycle::Active if idle_days >= config.stale_days => {
-                    Some(SkillLifecycle::Stale)
-                }
-                SkillLifecycle::Stale if idle_days >= config.deprecate_days => {
-                    Some(SkillLifecycle::Deprecated)
-                }
-                SkillLifecycle::Deprecated if idle_days >= config.archive_days => {
-                    Some(SkillLifecycle::Archived)
-                }
-                _ => None,
-            };
-            if let Some(next) = next {
-                planned.push((meta.name.clone(), meta.lifecycle, next));
-            }
-        }
-        planned.sort_by(|left, right| left.0.cmp(&right.0));
-        for (name, _, next) in &planned {
-            let before = authority
-                .curator()
-                .load_state()
-                .map_err(|error| error.to_string())?;
-            let mut after = before.clone();
-            let meta = after
-                .skills
-                .get_mut(name)
-                .ok_or_else(|| format!("Skill '{name}' disappeared during maintenance"))?;
-            meta.lifecycle = *next;
-            meta.last_modified_at = now;
-            Self::apply_skill_state(
-                &authority,
-                name,
-                echo_agent::evolution::SkillMutationKind::Deprecate,
-                "run Skill inactivity transition",
-                approver,
-                before,
-                after,
-            )
-            .await?;
-        }
-        Ok(planned)
-    }
-
-    pub async fn recover_background_reviews(&self) -> Result<Vec<ReviewRecoveryReceipt>, String> {
-        let store = self.receipt_store()?;
-        let layer_manager = self.layer_manager().map_err(|error| error.to_string())?;
-        store
-            .recover(
-                &layer_manager,
-                &self.evidence_store(),
-                &self.receipt.binding.authority_scope,
-                &self.receipt.binding.workspace_generation,
-            )
-            .await
     }
 
     pub fn background_review_receipt(
@@ -771,216 +269,13 @@ impl ReviewGenerationLease {
         self.receipt_store()?.receipt(operation_id)
     }
 
-    pub async fn settle_hot_memory_projection(&self) -> MemoryProjectionSettlementReceipt {
-        let receipt = settle_hot_memory_projection_for_binding(
-            &self.receipt.binding,
-            &self.receipt.hot_memory_projection,
-        )
-        .await;
-        if receipt.status == MemoryProjectionSettlementStatus::Degraded {
-            self.schedule_hot_memory_projection_repair().await;
-        }
-        receipt
-    }
-
-    async fn schedule_hot_memory_projection_repair(&self) {
-        let mut repair = self.receipt.hot_memory_projection.repair.lock().await;
-        if !repair.accepting {
-            return;
-        }
-        if let Some(existing) = repair.task.take() {
-            if !existing.is_finished() {
-                repair.task = Some(existing);
-                return;
-            }
-            if let Err(error) = existing.await {
-                tracing::error!(%error, "hot-memory projection repair task failed to join");
-            }
-        }
-        let binding = self.receipt.binding.clone();
-        let control = self.receipt.hot_memory_projection.clone();
-        repair.task = Some(tokio::spawn(async move {
-            let mut last_receipt = None;
-            for delay_ms in [25_u64, 50, 100] {
-                if control.active_generation.load(Ordering::Acquire) != binding.generation {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                let receipt = settle_hot_memory_projection_for_binding(&binding, &control).await;
-                if receipt.status == MemoryProjectionSettlementStatus::Settled {
-                    return;
-                }
-                last_receipt = Some(receipt);
-            }
-            if let Some(receipt) = last_receipt {
-                tracing::warn!(
-                    authority_scope = %receipt.authority_scope,
-                    workspace_generation = %receipt.workspace_generation,
-                    revision = %receipt.revision,
-                    pending_revision = ?receipt.pending_revision,
-                    error = ?receipt.error,
-                    "bounded hot-memory projection repair remains degraded"
-                );
-            }
-        }));
-    }
-
-    /// Admit a lazy framework review before its first poll and retain its
-    /// generation through durable outcome and evidence settlement.
-    pub async fn track_background_review(
-        self,
-        handle: echo_agent::evolution::BackgroundReviewHandle,
-    ) -> Result<BackgroundReviewPass, String> {
-        let identity = handle.identity().clone();
-        self.track_review_operation(identity, handle).await
-    }
-
-    async fn track_review_operation<F>(
-        self,
-        identity: echo_agent::evolution::ReviewIdentity,
-        handle: F,
-    ) -> Result<BackgroundReviewPass, String>
-    where
-        F: std::future::Future<Output = echo_agent::evolution::ReviewOutcome> + Send + 'static,
-    {
-        let operation_id = uuid::Uuid::new_v4().to_string();
-        let admission_control = self.receipt.control.clone();
-        let _admission_gate = admission_control.background_review_admission.lock().await;
-        let receipt_store = self.receipt_store()?;
-        if let Some(pending_operation_id) = receipt_store.pending_for_identity(&identity)? {
-            return Err(format!(
-                "background review for run '{}' has unsettled operation {pending_operation_id}",
-                identity.run_id
-            ));
-        }
-        let layer_manager = self.layer_manager().map_err(|error| error.to_string())?;
-        let memory_before = memory_fingerprint(&layer_manager, &identity.persistence_key).await?;
-        let evidence_store = self.evidence_store();
-        let control = self.receipt.control.clone();
-        let admission = {
-            let mut registry = control
-                .background_reviews
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !registry.accepting {
-                Err("background review admission is closed".to_string())
-            } else {
-                if registry
-                    .tasks
-                    .iter()
-                    .any(|task| !task.supervisor.is_finished() && task.identity == identity)
-                {
-                    return Err(format!(
-                        "background review for run '{}' is already active",
-                        identity.run_id
-                    ));
-                }
-                receipt_store.admit(
-                    operation_id.clone(),
-                    identity.clone(),
-                    &self.receipt.binding.authority_scope,
-                    &self.receipt.binding.workspace_generation,
-                    memory_before.clone(),
-                )?;
-                let (completed, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut registry.tasks)
-                    .into_iter()
-                    .partition(|task| task.supervisor.is_finished());
-                registry.tasks = pending;
-                let child = tokio::spawn(handle);
-                let abort_handle = child.abort_handle();
-                let (outcome_sender, outcome_receiver) = tokio::sync::oneshot::channel();
-                let release = echo_agent::agent::CancellationToken::new();
-                let supervisor_release = release.clone();
-                let supervisor_identity = identity.clone();
-                let supervisor_memory_before = memory_before.clone();
-                let supervisor_operation_id = operation_id.clone();
-                let supervisor = tokio::spawn(async move {
-                    let (settlement, owner_error) = match child.await {
-                        Ok(outcome) => {
-                            let result = (|| {
-                                if outcome.run_id != supervisor_identity.run_id {
-                                    return Err(
-                                        "review outcome run ID differs from admission".to_string()
-                                    );
-                                }
-                                receipt_store
-                                    .record_outcome(&supervisor_operation_id, outcome.clone())?;
-                                let evidence_candidate =
-                                    capture_review_outcome(&evidence_store, &outcome)?;
-                                receipt_store.settle(
-                                    &supervisor_operation_id,
-                                    evidence_terminal(&evidence_candidate),
-                                )?;
-                                Ok(BackgroundReviewSettlement {
-                                    operation_id: supervisor_operation_id.clone(),
-                                    outcome,
-                                    evidence_candidate,
-                                })
-                            })();
-                            let error = result.as_ref().err().cloned();
-                            (result, error)
-                        }
-                        Err(error) => {
-                            let was_cancelled = error.is_cancelled();
-                            let message = format!("Background review task failed to join: {error}");
-                            let owner_error = receipt_store
-                                .settle_interrupted(
-                                    &supervisor_operation_id,
-                                    &supervisor_identity,
-                                    supervisor_memory_before.as_deref(),
-                                    &layer_manager,
-                                    message.clone(),
-                                )
-                                .await
-                                .err()
-                                .or_else(|| (!was_cancelled).then(|| message.clone()));
-                            (Err(message), owner_error)
-                        }
-                    };
-                    if let Some(error) = owner_error.as_ref() {
-                        tracing::error!(%error, "integration-owned background review settlement failed");
-                    }
-                    let _delivered = outcome_sender.send(settlement);
-                    supervisor_release.cancelled().await;
-                    drop(self);
-                    match owner_error {
-                        Some(error) => Err(error),
-                        None => Ok(()),
-                    }
-                });
-                registry.tasks.push(OwnedBackgroundReview {
-                    identity: identity.clone(),
-                    abort_handle: abort_handle.clone(),
-                    release: release.clone(),
-                    supervisor,
-                });
-                Ok((completed, outcome_receiver, abort_handle, release))
-            }
-        };
-        let (completed, outcome_receiver, abort_handle, release) = match admission {
-            Ok(accepted) => accepted,
-            Err(error) => return Err(error),
-        };
-        // Finished supervisors logged their own settlement errors. Removing
-        // their handles keeps the registry bounded; no await is allowed after
-        // admitting the new child and before returning its observer pass.
-        drop(completed);
-        Ok(BackgroundReviewPass {
-            operation_id,
-            outcome: Some(outcome_receiver),
-            abort_handle,
-            release,
-            settled: false,
-        })
-    }
-
     /// Workspace-local `.echo` root pinned by this generation.
     pub fn echo_agent_dir(&self) -> &std::path::Path {
         &self.receipt.binding.echo_agent_dir
     }
 }
 
-fn layer_manager_for_binding(
+pub(crate) fn layer_manager_for_binding(
     binding: &ReviewBinding,
     observer: &Arc<MemoryProjectionObserver>,
 ) -> echo_agent::error::Result<Arc<MemoryLayerManager>> {
@@ -1015,175 +310,6 @@ fn layer_manager_for_binding(
     Ok(created)
 }
 
-/// Skill mutation authority on the shared workspace/user database owner.
-///
-/// The audit destination identity is `(physical database path, business scope)`,
-/// so a later authority opened on the same database and scope reuses the exact
-/// same audit authority marker instead of binding a second one.
-#[cfg(test)]
-pub(crate) fn skill_mutation_authority_with_database(
-    database: &echo_agent::sqlite::SqliteDatabase,
-    _echo_agent_dir: &std::path::Path,
-) -> echo_agent::error::Result<Arc<SkillMutationAuthority>> {
-    let scope = crate::state::business_schema::business_scope_id(database);
-    let store = crate::evolution::sqlite_ops::EvolutionStore::new(database.clone(), scope.clone())
-        .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
-    let change_log: Arc<dyn echo_agent::evolution::ChangeLog> = Arc::new(
-        echo_agent::evolution::SqliteChangeLog::new(database.clone(), scope)?,
-    );
-    Ok(Arc::new(SkillMutationAuthority::open_with_operations(
-        curator_with_database(
-            database,
-            &crate::state::business_schema::business_scope_id(database),
-        ),
-        change_log,
-        store.operations_arc(),
-    )?))
-}
-
-fn projection_target_bindings(control: &HotMemoryProjectionControl) -> (bool, bool, bool) {
-    let (primaries, pools) = control
-        .targets
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .live_targets();
-    let pool_bound = !pools.is_empty();
-    (!primaries.is_empty(), pool_bound, pool_bound)
-}
-
-async fn settle_hot_memory_projection_for_binding(
-    binding: &ReviewBinding,
-    control: &HotMemoryProjectionControl,
-) -> MemoryProjectionSettlementReceipt {
-    let _gate = control.gate.lock().await;
-    let dirty_epoch = binding.projection_observer.revision();
-    let previous = control
-        .snapshot
-        .read()
-        .map(|snapshot| snapshot.clone())
-        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-    let previous_revision = previous
-        .as_ref()
-        .map(|snapshot| snapshot.revision().to_string())
-        .unwrap_or_else(|| "unpublished".to_string());
-    let degraded = |error: String,
-                    pending_revision: Option<String>,
-                    changed: bool|
-     -> MemoryProjectionSettlementReceipt {
-        let (primary_bound, pool_bound, future_bound) = projection_target_bindings(control);
-        MemoryProjectionSettlementReceipt {
-            authority_scope: binding.authority_scope.clone(),
-            workspace_generation: binding.workspace_generation.clone(),
-            revision: previous_revision.clone(),
-            changed,
-            status: MemoryProjectionSettlementStatus::Degraded,
-            primary_bound,
-            pool_bound,
-            future_bound,
-            pending_revision,
-            error: Some(error),
-        }
-    };
-    if control.active_generation.load(Ordering::Acquire) != binding.generation {
-        return degraded(
-            "stale memory generation cannot publish projection".to_string(),
-            Some(format!("dirty:{dirty_epoch}")),
-            false,
-        );
-    }
-    if previous.is_some() && control.settled_dirty_epoch.load(Ordering::Acquire) == dirty_epoch {
-        let (primary_bound, pool_bound, future_bound) = projection_target_bindings(control);
-        return MemoryProjectionSettlementReceipt {
-            authority_scope: binding.authority_scope.clone(),
-            workspace_generation: binding.workspace_generation.clone(),
-            revision: previous_revision,
-            changed: false,
-            status: MemoryProjectionSettlementStatus::Settled,
-            primary_bound,
-            pool_bound,
-            future_bound,
-            pending_revision: None,
-            error: None,
-        };
-    }
-    if let Err(error) = layer_manager_for_binding(binding, &binding.projection_observer) {
-        return degraded(
-            format!("memory layer manager unavailable: {error}"),
-            Some(format!("dirty:{dirty_epoch}")),
-            false,
-        );
-    }
-    #[cfg(test)]
-    control.projection_reads.fetch_add(1, Ordering::AcqRel);
-    let snapshot = match crate::unified_memory::load_hot_memory_projection_snapshot(
-        binding.echo_agent_dir.clone(),
-    )
-    .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            return degraded(error, Some(format!("dirty:{dirty_epoch}")), false);
-        }
-    };
-    let changed = previous
-        .as_ref()
-        .is_none_or(|previous| !previous.same_content(&snapshot));
-    if control.active_generation.load(Ordering::Acquire) != binding.generation {
-        return degraded(
-            "memory generation retired during projection read".to_string(),
-            Some(snapshot.revision().to_string()),
-            changed,
-        );
-    }
-    let latest_dirty_epoch = binding.projection_observer.revision();
-    if latest_dirty_epoch != dirty_epoch {
-        return degraded(
-            "hot memory changed during projection read".to_string(),
-            Some(format!("dirty:{latest_dirty_epoch}")),
-            false,
-        );
-    }
-    let (primary_bound, pool_bound, future_bound) = projection_target_bindings(control);
-    if !primary_bound {
-        return degraded(
-            "primary hot-memory projection target is not bound".to_string(),
-            Some(snapshot.revision().to_string()),
-            changed,
-        );
-    }
-    let revision = snapshot.revision().to_string();
-    control.source.publish(snapshot.clone());
-    let final_dirty_epoch = binding.projection_observer.revision();
-    if control.active_generation.load(Ordering::Acquire) != binding.generation
-        || final_dirty_epoch != dirty_epoch
-    {
-        return degraded(
-            "hot-memory projection changed before settlement commit".to_string(),
-            Some(format!("dirty:{final_dirty_epoch}")),
-            false,
-        );
-    }
-    *control
-        .snapshot
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot);
-    control
-        .settled_dirty_epoch
-        .store(dirty_epoch, Ordering::Release);
-    MemoryProjectionSettlementReceipt {
-        authority_scope: binding.authority_scope.clone(),
-        workspace_generation: binding.workspace_generation.clone(),
-        revision,
-        changed,
-        status: MemoryProjectionSettlementStatus::Settled,
-        primary_bound: true,
-        pool_bound,
-        future_bound,
-        pending_revision: None,
-        error: None,
-    }
-}
-
 impl crate::tasks::task_runtime::store::RunDriverExecutionReceipt for ReviewGenerationLease {
     fn release(self: Box<Self>) -> futures::future::BoxFuture<'static, ()> {
         Box::pin(async move {
@@ -1214,73 +340,6 @@ impl Drop for ReviewGenerationReceipt {
     }
 }
 
-/// Completed application settlement for one framework background review.
-pub struct BackgroundReviewSettlement {
-    pub operation_id: String,
-    pub outcome: echo_agent::evolution::ReviewOutcome,
-    pub evidence_candidate: Option<EvidenceCandidate>,
-}
-
-/// Observes one integration-owned background review settlement. A dropped
-/// caller aborts the framework task; the registry still awaits the owner that
-/// retains the generation through evidence persistence.
-#[must_use]
-pub struct BackgroundReviewPass {
-    operation_id: String,
-    outcome: Option<tokio::sync::oneshot::Receiver<Result<BackgroundReviewSettlement, String>>>,
-    abort_handle: tokio::task::AbortHandle,
-    release: echo_agent::agent::CancellationToken,
-    settled: bool,
-}
-
-impl BackgroundReviewPass {
-    pub fn operation_id(&self) -> &str {
-        &self.operation_id
-    }
-
-    pub async fn settle(&mut self) -> Result<BackgroundReviewSettlement, String> {
-        let outcome = self
-            .outcome
-            .take()
-            .ok_or_else(|| "background review pass was already settled".to_string())?;
-        let settlement = outcome
-            .await
-            .map_err(|_| "background review supervisor dropped its outcome".to_string())?;
-        self.settled = true;
-        self.release.cancel();
-        settlement
-    }
-}
-
-impl Drop for BackgroundReviewPass {
-    fn drop(&mut self) {
-        if !self.settled {
-            self.abort_handle.abort();
-        }
-        self.release.cancel();
-    }
-}
-
-async fn await_owned_background_reviews(tasks: Vec<OwnedBackgroundReview>) -> Option<String> {
-    let mut first_error = None;
-    for task in tasks {
-        let error = match task.supervisor.await {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(error),
-            Err(error) => Some(format!(
-                "background review supervisor failed to join: {error}"
-            )),
-        };
-        if let Some(error) = error {
-            tracing::error!(%error, "owned background review settlement failed");
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
-        }
-    }
-    first_error
-}
-
 fn flush_queued_triggers_locked(state: &mut ReviewBindingState) {
     while let Some(queued) = state.pending_triggers.front().cloned() {
         match queued.evidence_store.upsert(queued.draft) {
@@ -1308,25 +367,26 @@ pub struct ReviewIntegration {
     config: ReviewConfig,
     /// Immutable project I/O of this original host. Learned rules and review
     /// receipts remain in the local binding's EKO data directory.
-    project_file_system: Option<Arc<dyn echo_agent::tools::filesystem::FileSystem>>,
+    pub(crate) project_file_system: Option<Arc<dyn echo_agent::tools::filesystem::FileSystem>>,
     /// Single authority for workspace directory, Store and generation. The
     /// pair must never be read or published through independent locks.
-    binding: Arc<ReviewBindingControl>,
+    pub(crate) binding: Arc<ReviewBindingControl>,
     /// One observer shared by the generation-bound layer manager. It marks the
     /// latest hot-memory revision dirty and forwards framework hook events.
-    forwarding_evolution_observer: Arc<RwLock<Option<Arc<dyn EvolutionObserver>>>>,
+    pub(crate) forwarding_evolution_observer: Arc<RwLock<Option<Arc<dyn EvolutionObserver>>>>,
     /// Serializes promotion recovery, publication, and projection settlement.
-    promotion_gate: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) promotion_gate: Arc<tokio::sync::Mutex<()>>,
     /// Every live primary/pool sharing this binding belongs to one target set.
     /// Workspace host reuse adds targets rather than replacing bootstrap ones.
-    rule_projection_targets: Arc<RwLock<RuleProjectionTargets>>,
+    pub(crate) rule_projection_targets: Arc<RwLock<RuleProjectionTargets>>,
     /// Canonical binding snapshot acknowledged after publishing every target's
     /// project context. Instruction files remain the content authority; this
     /// is only a runtime publication receipt, not a second rule authority.
-    rule_projection_snapshot: RwLock<Option<crate::unified_memory::InstructionProjectionSnapshot>>,
-    hot_memory_projection: Arc<HotMemoryProjectionControl>,
+    pub(crate) rule_projection_snapshot:
+        RwLock<Option<crate::unified_memory::InstructionProjectionSnapshot>>,
+    pub(crate) hot_memory_projection: Arc<HotMemoryProjectionControl>,
     #[cfg(test)]
-    rule_projection_fault: Mutex<Option<RuleProjectionFault>>,
+    pub(crate) rule_projection_fault: Mutex<Option<RuleProjectionFault>>,
 }
 
 impl ReviewIntegration {
@@ -1533,8 +593,12 @@ impl ReviewIntegration {
         } else {
             Conflict
         };
+        // Mutation state and projection state are separately observable: a
+        // committed memory value must not be reported as a failed write just
+        // because the prompt snapshot could not be refreshed.
+        let mut projection = None;
         if matches!(status, Applied | AlreadyConfirmed | Deleted) {
-            self.publish_managed_hot_memory(&lease).await?;
+            projection = Some(lease.settle_hot_memory_projection().await);
         }
         let entry = if status == Deleted {
             None
@@ -1563,14 +627,29 @@ impl ReviewIntegration {
             }
             _ => None,
         };
+        let mut message = message;
+        if message.is_none()
+            && projection.as_ref().is_some_and(|settlement| {
+                settlement.status != MemoryProjectionSettlementStatus::Settled
+            })
+        {
+            let reason = projection
+                .as_ref()
+                .and_then(|settlement| settlement.error.as_deref())
+                .unwrap_or("unknown error");
+            message = Some(format!(
+                "已保存，但界面显示尚未更新：{reason}。只需重试投影，不要重写记忆。"
+            ));
+        }
         Ok(ManagedMemoryMutation {
             status,
             entry,
             message,
+            projection,
         })
     }
 
-    async fn publish_managed_hot_memory(
+    pub(crate) async fn publish_managed_hot_memory(
         &self,
         lease: &ReviewGenerationLease,
     ) -> anyhow::Result<()> {
@@ -1580,55 +659,6 @@ impl ReviewIntegration {
             "memory was updated but context publication is pending: {}",
             projection.error.as_deref().unwrap_or("unknown error")
         );
-        Ok(())
-    }
-
-    async fn settle_managed_rule_edit(
-        &self,
-        lease: &ReviewGenerationLease,
-        record: &echo_agent::evolution::MutationOperationRecord,
-    ) -> anyhow::Result<ManagedMemoryMutationStatus> {
-        use echo_agent::evolution::MutationPhase;
-        let operations = lease.receipt.binding.operations()?;
-        let record = operations
-            .record(&record.operation_id)?
-            .ok_or_else(|| anyhow::anyhow!("learned-rule edit no longer exists"))?;
-        let edit = RuleEdit::from_record(&record)?;
-        let manager = lease.layer_manager()?;
-        let audit = self.rule_promotion_change_log(lease)?;
-        manager.reconcile_pending().await?;
-        let status = edit
-            .settle_effects(
-                &record,
-                operations.as_ref(),
-                &manager,
-                &lease.echo_agent_dir().join("learned-rules.md"),
-                audit.as_ref(),
-            )
-            .await?;
-        if status != ManagedMemoryMutationStatus::Conflict
-            && record.phase != MutationPhase::Committed
-        {
-            let snapshot = self.current_or_load_rule_projection(lease)?;
-            self.publish_rule_projection(snapshot).await?;
-            self.publish_managed_hot_memory(lease).await?;
-            anyhow::ensure!(
-                operations.advance_phase(
-                    &record.operation_id,
-                    MutationPhase::EffectsApplied,
-                    MutationPhase::Committed
-                )?,
-                "learned-rule edit phase changed"
-            );
-        }
-        Ok(status)
-    }
-
-    async fn settle_managed_rule_edits(&self, lease: &ReviewGenerationLease) -> anyhow::Result<()> {
-        let operations = lease.receipt.binding.operations()?;
-        for record in operations.incomplete(super::rule_promoter::RULE_EDIT_KIND)? {
-            self.settle_managed_rule_edit(lease, &record).await?;
-        }
         Ok(())
     }
 
@@ -1656,36 +686,6 @@ impl ReviewIntegration {
             state.current.evolution = Some(evolution);
         }
         self
-    }
-
-    fn load_project_projection(
-        &self,
-        project_root: Option<&std::path::Path>,
-        state_dir: Option<&std::path::Path>,
-    ) -> Result<crate::unified_memory::InstructionProjectionSnapshot, String> {
-        let Some(files) = self.project_file_system.as_ref() else {
-            return crate::unified_memory::load_instruction_projection_strict_with_state(
-                project_root,
-                state_dir,
-            )
-            .map_err(|error| error.to_string());
-        };
-        // Review's existing projection pipeline is synchronous. A joined
-        // bridge lets its original loader use synchronous remote I/O without
-        // entering Tokio on a runtime thread or publishing a partial snapshot.
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    crate::unified_memory::load_instruction_projection_with_file_system(
-                        project_root,
-                        state_dir,
-                        files.as_ref(),
-                    )
-                })
-                .join()
-        })
-        .map_err(|_| "project rule projection bridge failed".to_string())?
-        .map_err(|error| error.to_string())
     }
 
     /// Create a new review integration with the given config.
@@ -1847,118 +847,194 @@ impl ReviewIntegration {
             .evolution = None;
     }
 
-    pub fn bind_rule_projection_primary(&self, primary: crate::agent_handle::AgentHandle) {
-        self.bind_rule_projection_primary_for_project(
-            primary,
-            self.binding_snapshot().project_root,
-        );
-    }
-
-    pub(crate) fn bind_rule_projection_primary_for_project(
+    /// 仅给隔离测试的已有记忆构造历史时间，候选仍经真实的分页、资格和写入检查。
+    #[cfg(test)]
+    pub(crate) async fn historical_rule_for_test(
         &self,
-        primary: crate::agent_handle::AgentHandle,
-        project_root: Option<PathBuf>,
-    ) {
-        self.rule_projection_targets
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .bind_primary(&primary, project_root);
-    }
-
-    pub async fn bind_rule_projection_pool(
-        &self,
-        pool: &Arc<crate::agent_pool::AgentPool>,
-    ) -> Result<(), RulePromotionError> {
-        self.bind_rule_projection_pool_for_project(pool, self.binding_snapshot().project_root)
-            .await
-    }
-
-    pub(crate) async fn bind_rule_projection_pool_for_project(
-        &self,
-        pool: &Arc<crate::agent_pool::AgentPool>,
-        project_root: Option<PathBuf>,
-    ) -> Result<(), RulePromotionError> {
-        let _gate = self.promotion_gate.lock().await;
-        self.rule_projection_targets
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .bind_pool(pool, project_root);
-        let lease = self
-            .lease_generation()
-            .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
-        let snapshot = self.current_or_load_rule_projection(&lease)?;
-        self.publish_rule_projection(snapshot).await
-    }
-
-    /// Reconcile prepared rule promotions for the bootstrap binding before any
-    /// review or promotion admission is published.
-    pub async fn initialize_rule_promotions(&self) -> Result<(), RulePromotionError> {
-        let _gate = self.promotion_gate.lock().await;
-        let lease = self
-            .lease_generation()
-            .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
-        let pending = self.reconcile_rule_promotions_for_lease(&lease).await?;
-        self.settle_managed_rule_edits(&lease)
-            .await
-            .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
-        if !pending.is_empty() || self.has_rule_projection_primary() {
-            let snapshot = self.current_or_load_rule_projection(&lease)?;
-            self.publish_rule_projection(snapshot).await?;
-            self.commit_rule_projection_receipts(&lease, &pending)
-                .await?;
+        key: &str,
+    ) -> anyhow::Result<ReviewedRuleProposal> {
+        use echo_agent::sqlite::{CODEC_JSON, put_json, rusqlite::params};
+        let lease = self.rule_lease()?;
+        let (promoter, _) = Self::rule_context(&lease, None)?;
+        let kv = promoter.sqlite_memory()?;
+        let storage_key =
+            serde_json::to_string(&(echo_agent::evolution::layer::WARM_NAMESPACE, key))?;
+        kv.database().transaction_blocking(None, |tx| {
+            let sql_error = |e: echo_agent::sqlite::rusqlite::Error| echo_agent::error::ReactError::Other(e.to_string());
+            let bytes: Vec<u8> = tx.query_row(
+                "SELECT b.payload FROM echo_agent_memory_kv k JOIN echo_agent_content_blob b
+                   ON b.content_id=k.value_content_id WHERE k.scope_id=?1 AND k.key=?2",
+                params![kv.scope_id(), storage_key], |row| row.get(0)
+            ).map_err(sql_error)?;
+            let mut entry: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| echo_agent::error::ReactError::Other(e.to_string()))?;
+            let then = chrono::Utc::now() - chrono::Duration::days(8);
+            entry["created_at"] = serde_json::json!(then.timestamp());
+            entry["updated_at"] = serde_json::json!(then.timestamp());
+            let id = put_json(tx, CODEC_JSON, &entry)?;
+            tx.execute("UPDATE echo_agent_memory_kv SET value_content_id=?3,updated_at=?4 WHERE scope_id=?1 AND key=?2",
+                params![kv.scope_id(), storage_key, id, then.to_rfc3339()]).map_err(sql_error)?;
+            tx.execute("UPDATE echo_agent_memory_kv_fts SET value_content_id=?3 WHERE scope_id=?1 AND storage_key=?2",
+                params![kv.scope_id(), storage_key, id]).map_err(sql_error)?;
+            Ok(())
+        })?;
+        let mut after = None;
+        loop {
+            let page = self.list_rule_proposals(after.as_deref(), 25).await?;
+            if let Some(item) = page
+                .items
+                .into_iter()
+                .find(|row| row.proposal.memory_key == key)
+            {
+                return Ok(item);
+            }
+            after = page.next;
+            anyhow::ensure!(after.is_some(), "missing eligible rule {key}");
         }
-        Ok(())
     }
 
+    // 读列表、查回执、过期点击均不能触发队列写入或待办恢复。
+    fn rule_lease(&self) -> Result<ReviewGenerationLease, RulePromotionError> {
+        self.lease_generation_inner(false)
+            .map_err(|error| RulePromotionError::Memory(error.to_string()))
+    }
+
+    fn rule_context(
+        lease: &ReviewGenerationLease,
+        expected: Option<&RuleReviewScope>,
+    ) -> Result<(RulePromoter, RuleReviewScope), RulePromotionError> {
+        use sha2::{Digest, Sha256};
+        let binding = &lease.receipt.binding;
+        let owner = binding
+            .evolution
+            .as_ref()
+            .ok_or(RulePromotionError::ScopeMismatch)?;
+        let database = owner.database();
+        let path = binding.echo_agent_dir.join("learned-rules.md");
+        let scope = RuleReviewScope {
+            workspace_id: binding.authority_scope.clone(),
+            workspace_generation: binding.workspace_generation.clone(),
+            database_id: database.database_id().to_owned(),
+            product_data_generation: database.product_data_generation().to_owned(),
+            review_generation: binding.generation.to_string(),
+            rules_path_sha256: hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes())),
+        };
+        if expected.is_some_and(|original| original != &scope)
+            || database.workspace_id() != Some(scope.workspace_id.as_str())
+            || owner.scope_id() != scope.workspace_id.as_str()
+            || !lease
+                .matches_workspace_binding(
+                    &binding.echo_agent_dir,
+                    &scope.workspace_id,
+                    &scope.workspace_generation,
+                )
+                .map_err(RulePromotionError::Memory)?
+        {
+            return Err(RulePromotionError::ScopeMismatch);
+        }
+        let promoter = RulePromoter::new(lease.memory_store())
+            .with_rules_path(path)
+            .with_promotion_operations(owner.operations_arc());
+        let kv = promoter.sqlite_memory()?;
+        if kv.scope_id() != owner.scope_id() || !kv.database().same_owner(database) {
+            return Err(RulePromotionError::ScopeMismatch);
+        }
+        Ok((promoter, scope))
+    }
+
+    /// 旧端仅允许读取原展示结构。
     pub async fn scan_rule_proposals(&self) -> Result<Vec<RuleProposal>, RulePromotionError> {
         let _gate = self.promotion_gate.lock().await;
-        let lease = self
-            .lease_generation()
-            .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
-        let pending = self.reconcile_rule_promotions_for_lease(&lease).await?;
-        self.settle_managed_rule_edits(&lease)
-            .await
-            .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
-        let snapshot = self.current_or_load_rule_projection(&lease)?;
-        self.publish_rule_projection(snapshot).await?;
-        self.commit_rule_projection_receipts(&lease, &pending)
-            .await?;
-        Ok(RulePromoter::new(lease.memory_store())
-            .with_rules_path(lease.echo_agent_dir().join("learned-rules.md"))
+        let lease = self.rule_lease()?;
+        RulePromoter::new(lease.memory_store())
             .scan_for_proposals()
-            .await)
+            .await
     }
 
+    pub async fn list_rule_proposals(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<RuleProposalPage, RulePromotionError> {
+        let _gate = self.promotion_gate.lock().await;
+        let lease = self.rule_lease()?;
+        let (promoter, scope) = Self::rule_context(&lease, None)?;
+        promoter.page(scope, after, limit).await
+    }
+
+    /// 没有原始展示版本时不能在当前作用域重选同名项。
     pub async fn promote_rule(
         &self,
-        proposal: &RuleProposal,
+        _proposal: &RuleProposal,
+    ) -> Result<RulePromotionReceipt, RulePromotionError> {
+        Err(RulePromotionError::RefreshRequired)
+    }
+
+    pub async fn rule_promotion_receipt(
+        &self,
+        scope: &RuleReviewScope,
+        promotion_id: &str,
+    ) -> Result<Option<RulePromotionReceipt>, RulePromotionError> {
+        let _gate = self.promotion_gate.lock().await;
+        let lease = self.rule_lease()?;
+        let (promoter, _) = Self::rule_context(&lease, Some(scope))?;
+        promoter.read_receipt(promotion_id)
+    }
+
+    /// 只发布已完成文件、标记和审计的原操作，不重新应用候选或触发晋升事件。
+    pub async fn refresh_rule_projection(
+        &self,
+        scope: &RuleReviewScope,
+        promotion_id: &str,
+    ) -> Result<RulePromotionReceipt, RulePromotionError> {
+        let _gate = self.promotion_gate.lock().await;
+        let lease = self.rule_lease()?;
+        let (promoter, _) = Self::rule_context(&lease, Some(scope))?;
+        let receipt = promoter
+            .read_receipt(promotion_id)?
+            .ok_or(RulePromotionError::RefreshRequired)?;
+        match receipt.phase {
+            RulePromotionPhase::NotApplied => return Err(RulePromotionError::NotApplied),
+            RulePromotionPhase::Committed => return Ok(receipt),
+            RulePromotionPhase::Prepared => return Err(RulePromotionError::RefreshRequired),
+            RulePromotionPhase::EffectsApplied => {}
+        }
+        promoter.verify_rule_file(&receipt)?;
+        if !self.has_rule_projection_primary() {
+            return Err(RulePromotionError::Projection(
+                "primary rule projection target is not bound".into(),
+            ));
+        }
+        let snapshot = self.current_or_load_rule_projection(&lease)?;
+        self.publish_reviewed_projection(snapshot, std::slice::from_ref(&receipt))
+            .await?;
+        promoter.commit_projection(&receipt).await
+    }
+
+    pub async fn promote_reviewed_rule(
+        &self,
+        reviewed: &ReviewedRuleProposal,
     ) -> Result<RulePromotionReceipt, RulePromotionError> {
         let _gate = self.promotion_gate.lock().await;
         let lease = self
-            .lease_generation()
-            .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
-        self.preflight_rule_projection(&lease)?;
-        self.settle_managed_rule_edits(&lease)
-            .await
-            .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
-        let promoter = RulePromoter::new(lease.memory_store())
-            .with_rules_path(lease.echo_agent_dir().join("learned-rules.md"))
-            .with_promotion_operations(
-                lease
-                    .receipt
-                    .binding
-                    .operations()
-                    .map_err(|e| RulePromotionError::Memory(e.to_string()))?,
-            );
-        let change_log = self.rule_promotion_change_log(&lease)?;
-        let recovered = promoter.reconcile_pending(&change_log).await?;
-        if !recovered.is_empty() {
-            let recovered_snapshot = self.current_or_load_rule_projection(&lease)?;
-            self.publish_rule_projection(recovered_snapshot).await?;
-            self.commit_rule_projection_receipts(&lease, &recovered)
-                .await?;
+            .rule_lease()
+            .map_err(RulePromotionError::before_admission)?;
+        let (promoter, _) = Self::rule_context(&lease, Some(&reviewed.scope))
+            .map_err(RulePromotionError::before_admission)?;
+        self.preflight_rule_projection(&lease)
+            .map_err(RulePromotionError::before_admission)?;
+        if !self.has_rule_projection_primary() {
+            return Err(RulePromotionError::Preflight(
+                "primary rule projection target is not bound".into(),
+            ));
         }
-        let effects = promoter.promote_rule(proposal, &change_log).await?;
+        let owner = lease
+            .receipt
+            .binding
+            .evolution
+            .as_ref()
+            .ok_or(RulePromotionError::ScopeMismatch)?;
+        let effects = promoter.promote_reviewed(reviewed, owner).await?;
         let binding = self.binding_snapshot();
         let snapshot = self
             .load_project_projection(
@@ -1978,7 +1054,8 @@ impl ReviewIntegration {
         })?;
         // Pin the selected hook target across publication and durable commit;
         // runtime owners may release a weakly registered Agent concurrently.
-        self.publish_rule_projection(snapshot).await?;
+        self.publish_reviewed_projection(snapshot, std::slice::from_ref(&effects))
+            .await?;
         let receipt = promoter.commit_projection(&effects).await?;
         super::fire_evolution_hook(
             &primary.target,
@@ -1989,48 +1066,7 @@ impl ReviewIntegration {
         Ok(receipt)
     }
 
-    async fn reconcile_rule_promotions_for_lease(
-        &self,
-        lease: &ReviewGenerationLease,
-    ) -> Result<Vec<RulePromotionReceipt>, RulePromotionError> {
-        self.preflight_rule_projection(lease)?;
-        let promoter = RulePromoter::new(lease.memory_store())
-            .with_rules_path(lease.echo_agent_dir().join("learned-rules.md"))
-            .with_promotion_operations(
-                lease
-                    .receipt
-                    .binding
-                    .operations()
-                    .map_err(|e| RulePromotionError::Memory(e.to_string()))?,
-            );
-        let change_log = self.rule_promotion_change_log(lease)?;
-        promoter.reconcile_pending(&change_log).await
-    }
-
-    async fn commit_rule_projection_receipts(
-        &self,
-        lease: &ReviewGenerationLease,
-        receipts: &[RulePromotionReceipt],
-    ) -> Result<(), RulePromotionError> {
-        if receipts.is_empty() {
-            return Ok(());
-        }
-        let promoter = RulePromoter::new(lease.memory_store())
-            .with_rules_path(lease.echo_agent_dir().join("learned-rules.md"))
-            .with_promotion_operations(
-                lease
-                    .receipt
-                    .binding
-                    .operations()
-                    .map_err(|e| RulePromotionError::Memory(e.to_string()))?,
-            );
-        for receipt in receipts {
-            promoter.commit_projection(receipt).await?;
-        }
-        Ok(())
-    }
-
-    fn rule_promotion_change_log(
+    pub(crate) fn rule_promotion_change_log(
         &self,
         lease: &ReviewGenerationLease,
     ) -> Result<Arc<dyn echo_agent::evolution::ChangeLog>, RulePromotionError> {
@@ -2039,243 +1075,6 @@ impl ReviewIntegration {
             .binding
             .change_log()
             .map_err(|error| RulePromotionError::Audit(error.to_string()))
-    }
-
-    fn current_or_load_rule_projection(
-        &self,
-        _lease: &ReviewGenerationLease,
-    ) -> Result<crate::unified_memory::InstructionProjectionSnapshot, RulePromotionError> {
-        let binding = self.binding_snapshot();
-        self.load_project_projection(
-            binding.project_root.as_deref(),
-            Some(&binding.echo_agent_dir),
-        )
-        .map_err(|error| RulePromotionError::Projection(error.to_string()))
-    }
-
-    fn has_rule_projection_primary(&self) -> bool {
-        !self
-            .rule_projection_targets
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .live_targets()
-            .0
-            .is_empty()
-    }
-
-    fn preflight_rule_projection(
-        &self,
-        lease: &ReviewGenerationLease,
-    ) -> Result<(), RulePromotionError> {
-        let snapshot = self.current_or_load_rule_projection(lease)?;
-        let (primaries, pools) = self
-            .rule_projection_targets
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .live_targets();
-        self.load_rule_projection_target_snapshots(&snapshot, &primaries, &pools)?;
-        Ok(())
-    }
-
-    fn load_rule_projection_target_snapshots(
-        &self,
-        canonical: &crate::unified_memory::InstructionProjectionSnapshot,
-        primaries: &[RuleProjectionTarget<crate::agent_handle::AgentHandle>],
-        pools: &[RuleProjectionTarget<Arc<crate::agent_pool::AgentPool>>],
-    ) -> Result<
-        (
-            Vec<crate::unified_memory::InstructionProjectionSnapshot>,
-            Vec<crate::unified_memory::InstructionProjectionSnapshot>,
-        ),
-        RulePromotionError,
-    > {
-        let binding = self.binding_snapshot();
-        // Cache only for this publication: targets with the same project get
-        // byte-identical instructions, while every project reads learned rules
-        // from the owner's one state directory.
-        let mut snapshots = BTreeMap::from([(binding.project_root, canonical.clone())]);
-        let mut load = |project_root: &Option<PathBuf>| {
-            if let Some(snapshot) = snapshots.get(project_root) {
-                return Ok(snapshot.clone());
-            }
-            let snapshot = self
-                .load_project_projection(project_root.as_deref(), Some(&binding.echo_agent_dir))
-                .map_err(|error| RulePromotionError::Projection(error.to_string()))?;
-            snapshots.insert(project_root.clone(), snapshot.clone());
-            Ok(snapshot)
-        };
-        let primary_snapshots = primaries
-            .iter()
-            .map(|primary| load(&primary.project_root))
-            .collect::<Result<Vec<_>, RulePromotionError>>()?;
-        let pool_snapshots = pools
-            .iter()
-            .map(|pool| load(&pool.project_root))
-            .collect::<Result<Vec<_>, RulePromotionError>>()?;
-        Ok((primary_snapshots, pool_snapshots))
-    }
-
-    async fn publish_rule_projection(
-        &self,
-        snapshot: crate::unified_memory::InstructionProjectionSnapshot,
-    ) -> Result<(), RulePromotionError> {
-        let (mut primaries, mut pools) = self
-            .rule_projection_targets
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .live_targets();
-        if primaries.is_empty() {
-            return Err(RulePromotionError::Projection(
-                "primary rule projection target is not bound during bootstrap".to_string(),
-            ));
-        }
-        // Distinct owners may reference the same live Agent. Pointer order is
-        // stable for the upgraded lifetime and prevents opposite lock orders.
-        primaries.sort_by_key(|primary| Arc::as_ptr(primary.target.inner()) as usize);
-        pools.sort_by_key(|pool| Arc::as_ptr(&pool.target) as usize);
-        let (primary_snapshots, pool_snapshots) =
-            self.load_rule_projection_target_snapshots(&snapshot, &primaries, &pools)?;
-        let mut primary_execution_guards = Vec::with_capacity(primaries.len());
-        for primary in &primaries {
-            let execution = primary
-                .target
-                .read(|agent| Arc::clone(agent.execution_mutex()))
-                .await;
-            primary_execution_guards.push(execution.lock_owned().await);
-        }
-        let mut primary_agents = Vec::with_capacity(primaries.len());
-        for primary in &primaries {
-            primary_agents.push(Arc::clone(primary.target.inner()).write_owned().await);
-        }
-        let mut pool_publications = Vec::with_capacity(pools.len());
-        for pool in &pools {
-            // Acquire every pool's admission before preparing any Agent. A
-            // later pool failure must not partially apply the new snapshot.
-            pool_publications.push(
-                pool.target
-                    .begin_instruction_publication()
-                    .await
-                    .map_err(RulePromotionError::Projection)?,
-            );
-        }
-        #[cfg(test)]
-        if self.take_rule_projection_fault(RuleProjectionFault::Primary) {
-            return Err(RulePromotionError::Projection(
-                "injected primary instruction projection failure".to_string(),
-            ));
-        }
-        #[cfg(test)]
-        if self.take_rule_projection_fault(RuleProjectionFault::Pool) {
-            return Err(RulePromotionError::Projection(
-                "injected pool instruction projection failure".to_string(),
-            ));
-        }
-        for (publication, snapshot) in pool_publications.iter_mut().zip(&pool_snapshots) {
-            publication
-                .prepare(snapshot.clone())
-                .await
-                .map_err(RulePromotionError::Projection)?;
-        }
-        for (primary_agent, snapshot) in primary_agents.iter_mut().zip(&primary_snapshots) {
-            crate::unified_memory::apply_instruction_projection_snapshot(primary_agent, snapshot)
-                .await;
-        }
-        for publication in pool_publications {
-            publication
-                .commit()
-                .await
-                .map_err(RulePromotionError::Projection)?;
-        }
-        *self
-            .rule_projection_snapshot
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot);
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn take_rule_projection_fault(&self, expected: RuleProjectionFault) -> bool {
-        let mut fault = self
-            .rule_projection_fault
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *fault == Some(expected) {
-            *fault = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Attach the runtime observer used by memory, candidate and health paths.
-    pub fn set_evolution_observer(&self, observer: Arc<dyn EvolutionObserver>) {
-        *self
-            .forwarding_evolution_observer
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
-    }
-
-    fn current_evolution_observer(&self) -> Option<Arc<dyn EvolutionObserver>> {
-        self.forwarding_evolution_observer
-            .read()
-            .map(|observer| observer.clone())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
-    }
-
-    pub(crate) fn hot_memory_projection_source(
-        &self,
-    ) -> Arc<crate::unified_memory::HotMemoryProjectionSource> {
-        self.hot_memory_projection.source.clone()
-    }
-
-    #[cfg(test)]
-    fn hot_memory_projection_read_count(&self) -> u64 {
-        self.hot_memory_projection
-            .projection_reads
-            .load(Ordering::Acquire)
-    }
-
-    pub async fn settle_hot_memory_projection(&self) -> MemoryProjectionSettlementReceipt {
-        match self.lease_generation() {
-            Ok(lease) => lease.settle_hot_memory_projection().await,
-            Err(error) => {
-                let binding = self.binding_snapshot();
-                let (primary_bound, pool_bound, future_bound) =
-                    projection_target_bindings(&self.hot_memory_projection);
-                let revision = self
-                    .hot_memory_projection
-                    .snapshot
-                    .read()
-                    .map(|snapshot| {
-                        snapshot
-                            .as_ref()
-                            .map(|snapshot| snapshot.revision().to_string())
-                            .unwrap_or_else(|| "unpublished".to_string())
-                    })
-                    .unwrap_or_else(|poisoned| {
-                        poisoned
-                            .into_inner()
-                            .as_ref()
-                            .map(|snapshot| snapshot.revision().to_string())
-                            .unwrap_or_else(|| "unpublished".to_string())
-                    });
-                MemoryProjectionSettlementReceipt {
-                    authority_scope: binding.authority_scope,
-                    workspace_generation: binding.workspace_generation,
-                    revision,
-                    changed: false,
-                    status: MemoryProjectionSettlementStatus::Degraded,
-                    primary_bound,
-                    pool_bound,
-                    future_bound,
-                    pending_revision: Some(format!(
-                        "dirty:{}",
-                        binding.projection_observer.revision()
-                    )),
-                    error: Some(error.to_string()),
-                }
-            }
-        }
     }
 
     /// Get the current review config.
@@ -2315,88 +1114,6 @@ impl ReviewIntegration {
         }
     }
 
-    /// Close background-review admission, cancel every accepted inner task,
-    /// and await the owned supervisors that retain generation leases until the
-    /// inner framework JoinHandle and evidence settlement have both ended.
-    pub fn begin_background_review_shutdown(&self) {
-        let mut registry = self
-            .binding
-            .background_reviews
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        registry.accepting = false;
-        for task in &registry.tasks {
-            task.abort_handle.abort();
-            task.release.cancel();
-        }
-    }
-
-    pub async fn shutdown_background_reviews(&self) -> Result<(), String> {
-        self.begin_background_review_shutdown();
-        {
-            let _projection_gate = self.hot_memory_projection.gate.lock().await;
-            let mut targets = self
-                .rule_projection_targets
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            targets.primaries.clear();
-            targets.pools.clear();
-            let _advanced = self.hot_memory_projection.active_generation.try_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |generation| generation.checked_add(1),
-            );
-        }
-        let tasks = {
-            let mut registry = self
-                .binding
-                .background_reviews
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            std::mem::take(&mut registry.tasks)
-        };
-        for task in &tasks {
-            task.abort_handle.abort();
-            task.release.cancel();
-        }
-        let projection_repair = {
-            let mut repair = self.hot_memory_projection.repair.lock().await;
-            repair.accepting = false;
-            repair.task.take()
-        };
-        let mut errors = Vec::new();
-        if let Some(error) = await_owned_background_reviews(tasks).await {
-            errors.push(error);
-        }
-        if let Some(repair) = projection_repair
-            && let Err(error) = repair.await
-        {
-            errors.push(format!(
-                "hot-memory projection repair failed to join: {error}"
-            ));
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; "))
-        }
-    }
-
-    #[cfg(test)]
-    fn background_review_registry_counts(&self) -> (usize, usize) {
-        let registry = self
-            .binding
-            .background_reviews
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let completed = registry
-            .tasks
-            .iter()
-            .filter(|task| task.supervisor.is_finished())
-            .count();
-        (registry.tasks.len(), completed)
-    }
-
     /// Workspace-scoped curator bound to the current memory root.
     pub fn curator(&self) -> Curator {
         self.binding_snapshot().curator()
@@ -2434,7 +1151,7 @@ impl ReviewIntegration {
             let snapshot = self
                 .current_or_load_rule_projection(&lease)
                 .map_err(|error| error.to_string())?;
-            self.publish_rule_projection(snapshot)
+            self.publish_reviewed_projection(snapshot, &pending)
                 .await
                 .map_err(|error| error.to_string())?;
             self.commit_rule_projection_receipts(&lease, &pending)
@@ -2501,25 +1218,14 @@ impl ReviewIntegration {
                         let authority = lease.skill_mutation_authority().map_err(|error| {
                             format!("Skill mutation authority unavailable: {error}")
                         })?;
-                        let generator = SkillDraftGenerator::new(echo_agent_dir.clone(), authority);
                         for candidate in &candidate_report.new_candidates {
-                            let generated = async {
-                                let preview = generator
-                                    .preview_generate_from_candidate(
-                                        candidate,
-                                        uuid::Uuid::new_v4().to_string(),
-                                    )
-                                    .await?;
-                                let approval = SkillApprovalArtifact::new(
-                                    uuid::Uuid::new_v4().to_string(),
-                                    &preview.preview.operation_digest,
-                                    "eko:configured-auto-draft",
-                                    chrono::Utc::now(),
-                                );
-                                generator.generate_from_preview(preview, approval).await
-                            }
-                            .await;
-                            match generated {
+                            match super::skill_lifecycle::auto_generate_draft(
+                                echo_agent_dir.as_path(),
+                                authority.clone(),
+                                candidate,
+                            )
+                            .await
+                            {
                                 Ok(draft_result) => {
                                     report.drafts_generated += 1;
                                     report.changes.push(ReviewChange::DraftGenerated {
@@ -2554,7 +1260,7 @@ impl ReviewIntegration {
         self.binding_snapshot().echo_agent_dir
     }
 
-    fn binding_snapshot(&self) -> ReviewBinding {
+    pub(crate) fn binding_snapshot(&self) -> ReviewBinding {
         self.binding
             .state
             .lock()
@@ -2564,13 +1270,22 @@ impl ReviewIntegration {
     }
 
     pub fn lease_generation(&self) -> Result<ReviewGenerationLease, ReviewGenerationError> {
+        self.lease_generation_inner(true)
+    }
+
+    fn lease_generation_inner(
+        &self,
+        flush_triggers: bool,
+    ) -> Result<ReviewGenerationLease, ReviewGenerationError> {
         let binding = {
             let mut state = self
                 .binding
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            flush_queued_triggers_locked(&mut state);
+            if flush_triggers {
+                flush_queued_triggers_locked(&mut state);
+            }
             state.active_passes = state
                 .active_passes
                 .checked_add(1)
@@ -2696,67 +1411,6 @@ impl echo_agent::evolution::MemoryTriggerSink for ReviewIntegration {
     }
 }
 
-impl echo_agent::skills::external::SkillLoadPolicy for ReviewIntegration {
-    fn allows<'a>(
-        &'a self,
-        descriptor: &'a echo_agent::skills::external::SkillDescriptor,
-    ) -> futures::future::BoxFuture<'a, bool> {
-        Box::pin(async move {
-            if descriptor.location.ancestors().any(|ancestor| {
-                ancestor.file_name().and_then(|name| name.to_str()) == Some("_drafts")
-            }) {
-                return false;
-            }
-            // One snapshot keeps the policy root and curator state on the same
-            // generation even if a workspace transition publishes next.
-            let binding = self.binding_snapshot();
-            let current_root = binding.echo_agent_dir.join("skills");
-            if let Some(skill_root) = workspace_skill_root(&descriptor.location)
-                && normalize_path(&skill_root) != normalize_path(&current_root)
-                && binding
-                    .project_root
-                    .as_ref()
-                    .map(|root| normalize_path(&root.join(".echo").join("skills")))
-                    .is_none_or(|project_root| normalize_path(&skill_root) != project_root)
-            {
-                return false;
-            }
-            match binding.curator().skill_for_path(&descriptor.location) {
-                Ok(Some(meta)) => matches!(
-                    meta.lifecycle,
-                    echo_agent::evolution::SkillLifecycle::Active
-                        | echo_agent::evolution::SkillLifecycle::Stale
-                ),
-                Ok(None) => true,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        path = %descriptor.location.display(),
-                        "refusing to load skill because curator state is unreadable"
-                    );
-                    false
-                }
-            }
-        })
-    }
-}
-
-fn workspace_skill_root(path: &std::path::Path) -> Option<PathBuf> {
-    path.ancestors().find_map(|ancestor| {
-        let is_skills = ancestor.file_name().and_then(|name| name.to_str()) == Some("skills");
-        let parent_is_echo = ancestor
-            .parent()
-            .and_then(|parent| parent.file_name())
-            .and_then(|name| name.to_str())
-            == Some(".echo");
-        (is_skills && parent_is_echo).then(|| ancestor.to_path_buf())
-    })
-}
-
-fn normalize_path(path: &std::path::Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
 /// Fixture-only SQLite owner for a test's state root.
 ///
 /// Every test case that needs receipts, the Review Inbox or the change audit
@@ -2789,7 +1443,10 @@ pub fn workspace_curator(echo_agent_dir: &std::path::Path) -> Curator {
     }
 }
 
-fn curator_with_database(database: &echo_agent::sqlite::SqliteDatabase, scope: &str) -> Curator {
+pub(crate) fn curator_with_database(
+    database: &echo_agent::sqlite::SqliteDatabase,
+    scope: &str,
+) -> Curator {
     match echo_agent::evolution::SqliteCuratorStateStore::new(database.clone(), scope) {
         Ok(store) => Curator::with_store(CuratorConfig::default(), Arc::new(store)),
         Err(error) => failed_curator(error.to_string()),
@@ -3007,6 +1664,23 @@ mod tests {
     use futures::future::BoxFuture;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn rule_test_owner(
+        root: &std::path::Path,
+        scope: &str,
+    ) -> anyhow::Result<(Arc<dyn Store>, Arc<EvolutionStore>)> {
+        std::fs::create_dir_all(root)?;
+        let database = crate::state::sqlite::open_workspace_database(
+            &root.join("rule-fixture.sqlite"),
+            "rule-test-generation",
+            scope,
+        )?;
+        let store = echo_agent::memory::SqliteMemoryKv::new(database.clone(), scope)?;
+        Ok((
+            Arc::new(store),
+            Arc::new(EvolutionStore::new(database, scope)?),
+        ))
+    }
+
     fn projection_test_agent() -> Result<crate::agent_handle::AgentHandle, String> {
         use echo_agent::agent::ReactAgentBuilder;
         use echo_agent::testing::MockLlmClient;
@@ -3054,6 +1728,589 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fault);
     }
 
+    async fn seed_rule_for_review(
+        integration: &ReviewIntegration,
+        content: &str,
+    ) -> anyhow::Result<ReviewedRuleProposal> {
+        use echo_agent::memory::{MemoryMeta, MemorySource, MemoryType};
+        TypedMemoryStore::new(integration.rule_lease()?.memory_store())
+            .put_typed(
+                echo_agent::evolution::layer::WARM_NAMESPACE,
+                "rule-x",
+                content,
+                MemoryMeta::new(
+                    MemoryType::ProjectFact,
+                    MemorySource::ExplicitSave,
+                    "rule-test",
+                ),
+            )
+            .await?;
+        integration.historical_rule_for_test("rule-x").await
+    }
+
+    // 对照所有操作、审计、记忆内容与池中块数，防止错误返回掩盖部分写入。
+    fn rule_footprint(owner: &EvolutionStore) -> anyhow::Result<(i64, i64, String, i64)> {
+        Ok(owner.database().read_blocking(None, |db| {
+            db.query_row(
+                "SELECT (SELECT count(*) FROM echo_agent_mutation_operation),
+                        (SELECT count(*) FROM echo_agent_change_entry),
+                        (SELECT value_content_id FROM echo_agent_memory_kv WHERE scope_id=?1 AND key=?2),
+                        (SELECT count(*) FROM echo_agent_content_blob)",
+                echo_agent::sqlite::rusqlite::params![owner.scope_id(), r#"[["agent","memories"],"rule-x"]"#],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).map_err(|e| echo_agent::error::ReactError::Other(e.to_string()))
+        })?)
+    }
+
+    #[tokio::test]
+    async fn prepared_review_conflicts_stay_terminated_after_reopen() -> anyhow::Result<()> {
+        for change_file in [true, false] {
+            let root = tempfile::tempdir()?;
+            let path = root.path().join("learned-rules.md");
+            std::fs::write(&path, "original file")?;
+            let reviewed = {
+                let (store, owner) = rule_test_owner(root.path(), "global")?;
+                let integration =
+                    ReviewIntegration::new(ReviewConfig::default(), root.path().into(), store)
+                        .with_evolution_store(owner.clone());
+                let reviewed =
+                    seed_rule_for_review(&integration, "Do not replay a stale approval").await?;
+                let lease = integration.rule_lease()?;
+                let (mut promoter, _) =
+                    ReviewIntegration::rule_context(&lease, Some(&reviewed.scope))?;
+                let id = reviewed.promotion_id.clone();
+                let fixture = path.clone();
+                let observed = owner.clone();
+                let memory = lease.memory_store();
+                let before = rule_footprint(&owner)?;
+                // 在真实 Prepared 持久化与第一次文件写入之间变更原件或同值重写原键。
+                promoter.after_prepared = Some(Box::new(move || {
+                    let record = observed
+                        .operations()
+                        .record(&id)?
+                        .ok_or_else(|| anyhow::anyhow!("missing admission at barrier"))?;
+                    assert_eq!(record.phase, echo_agent::evolution::MutationPhase::Prepared);
+                    if change_file {
+                        std::fs::write(&fixture, "external edit")?;
+                    } else {
+                        let kv = memory
+                            .as_any()
+                            .and_then(|m| m.downcast_ref::<echo_agent::memory::SqliteMemoryKv>())
+                            .ok_or_else(|| anyhow::anyhow!("missing fixture memory"))?;
+                        kv.database().transaction_blocking(None, |tx| {
+                            let ns = echo_agent::evolution::layer::WARM_NAMESPACE;
+                            let item =
+                                kv.read_in_transaction(tx, ns, "rule-x")?.ok_or_else(|| {
+                                    echo_agent::error::ReactError::Other(
+                                        "missing fixture entry".into(),
+                                    )
+                                })?;
+                            kv.put_in_transaction(tx, ns, "rule-x", item.value)
+                        })?;
+                    }
+                    Ok(())
+                }));
+                assert!(matches!(
+                    promoter.promote_reviewed(&reviewed, &owner).await,
+                    Err(RulePromotionError::NotApplied)
+                ));
+                let receipt = integration
+                    .rule_promotion_receipt(&reviewed.scope, &reviewed.promotion_id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("lost stopped operation"))?;
+                let stopped = owner
+                    .operations()
+                    .record(&reviewed.promotion_id)?
+                    .ok_or_else(|| anyhow::anyhow!("lost terminated row"))?;
+                assert_eq!(stopped.phase, echo_agent::evolution::MutationPhase::Settled);
+                let stored: RulePromotionReceipt = serde_json::from_value(stopped.payload)?;
+                assert_eq!(stored.version, 1);
+                assert_eq!(stored.phase, RulePromotionPhase::Prepared);
+                assert_eq!(stored.promotion_id, receipt.promotion_id);
+                assert_eq!(receipt.phase, RulePromotionPhase::NotApplied);
+                let after = rule_footprint(&owner)?;
+                assert_eq!(before.1, after.1);
+                if change_file {
+                    assert_eq!(before.2, after.2);
+                }
+                reviewed
+            };
+            let (store, owner) = rule_test_owner(root.path(), "global")?;
+            let restarted =
+                ReviewIntegration::new(ReviewConfig::default(), root.path().into(), store.clone())
+                    .with_evolution_store(owner.clone());
+            let primary = projection_test_agent().map_err(anyhow::Error::msg)?;
+            restarted.bind_rule_projection_primary(primary.clone());
+            let before = rule_footprint(&owner)?;
+            restarted.initialize_rule_promotions().await?;
+            assert_eq!(
+                std::fs::read_to_string(&path)?,
+                if change_file {
+                    "external edit"
+                } else {
+                    "original file"
+                }
+            );
+            assert_eq!(rule_footprint(&owner)?, before);
+            assert!(
+                restarted
+                    .list_rule_proposals(None, 10)
+                    .await?
+                    .pending
+                    .is_empty()
+            );
+            assert!(
+                !projected_instruction_text(&primary)
+                    .await
+                    .contains("Do not replay a stale approval")
+            );
+            let entry = TypedMemoryStore::new(store)
+                .get_typed(echo_agent::evolution::layer::WARM_NAMESPACE, "rule-x")
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing source after restart"))?;
+            assert_eq!(entry.content, "Do not replay a stale approval");
+            let original = restarted
+                .rule_promotion_receipt(&reviewed.scope, &reviewed.promotion_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing terminal receipt"))?;
+            assert_eq!(original.phase, RulePromotionPhase::NotApplied);
+            assert!(
+                restarted
+                    .refresh_rule_projection(&reviewed.scope, &reviewed.promotion_id)
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_reviewed_file_write_keeps_prepared_until_recovery() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("learned-rules.md");
+        let (reviewed, written, before) = {
+            let (store, owner) = rule_test_owner(root.path(), "global")?;
+            let integration =
+                ReviewIntegration::new(ReviewConfig::default(), root.path().into(), store)
+                    .with_evolution_store(owner.clone());
+            let reviewed =
+                seed_rule_for_review(&integration, "Preserve interrupted writes").await?;
+            let lease = integration.rule_lease()?;
+            let (promoter, _) = ReviewIntegration::rule_context(&lease, Some(&reviewed.scope))?;
+            let interrupted =
+                promoter.with_fault(super::super::rule_promoter::PromotionFault::Rule);
+            let before = rule_footprint(&owner)?;
+            assert!(matches!(
+                interrupted.promote_reviewed(&reviewed, &owner).await,
+                Err(RulePromotionError::Injected("rule write"))
+            ));
+            let written = std::fs::read_to_string(&path)?;
+            assert_eq!(written.matches("Preserve interrupted writes").count(), 1);
+            let after = rule_footprint(&owner)?;
+            assert_eq!(after.0, before.0 + 1);
+            assert_eq!(after.1, before.1);
+            assert_eq!(after.2, before.2);
+            let page = integration.list_rule_proposals(None, 20).await?;
+            let [pending] = page.pending.as_slice() else {
+                anyhow::bail!("expected prepared operation")
+            };
+            assert_eq!(pending.phase, RulePromotionPhase::Prepared);
+            assert_eq!(pending.promotion_id, reviewed.promotion_id);
+            assert!(
+                integration
+                    .refresh_rule_projection(&reviewed.scope, &reviewed.promotion_id)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(after, rule_footprint(&owner)?);
+            (reviewed, written, after)
+        };
+        let (store, owner) = rule_test_owner(root.path(), "global")?;
+        let restarted = ReviewIntegration::new(ReviewConfig::default(), root.path().into(), store)
+            .with_evolution_store(owner.clone());
+        let primary = projection_test_agent().map_err(anyhow::Error::msg)?;
+        restarted.bind_rule_projection_primary(primary.clone());
+        restarted.initialize_rule_promotions().await?;
+        let receipt = restarted
+            .rule_promotion_receipt(&reviewed.scope, &reviewed.promotion_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing original receipt after restart"))?;
+        assert_eq!(receipt.phase, RulePromotionPhase::Committed);
+        let after = rule_footprint(&owner)?;
+        assert_eq!(before.0, after.0);
+        assert_eq!(before.1 + 1, after.1);
+        assert_ne!(before.2, after.2);
+        restarted.initialize_rule_promotions().await?;
+        assert_eq!(rule_footprint(&owner)?, after);
+        assert_eq!(std::fs::read_to_string(path)?, written);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_rule_survives_empty_page_and_blocks_only_by_original_identity()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (store, owner) = rule_test_owner(root.path(), "global")?;
+        let integration =
+            ReviewIntegration::new(ReviewConfig::default(), root.path().into(), store.clone())
+                .with_evolution_store(owner.clone());
+        let primary = projection_test_agent().map_err(anyhow::Error::msg)?;
+        integration.bind_rule_projection_primary(primary.clone());
+        let first = seed_rule_for_review(&integration, "Pending first rule").await?;
+        inject_projection_fault(&integration, RuleProjectionFault::Primary);
+        assert!(matches!(
+            integration.promote_reviewed_rule(&first).await,
+            Err(RulePromotionError::Projection(_))
+        ));
+        let path = root.path().join("learned-rules.md");
+        let file = std::fs::read(&path)?;
+        let before = rule_footprint(&owner)?;
+        let page = integration.list_rule_proposals(None, 1).await?;
+        assert_eq!(page.observed_scope, first.scope);
+        assert!(page.items.is_empty());
+        let [pending] = page.pending.as_slice() else {
+            anyhow::bail!("missing original pending receipt")
+        };
+        assert_eq!(pending.promotion_id, first.promotion_id);
+        assert_eq!(pending.phase, RulePromotionPhase::EffectsApplied);
+        assert_eq!(rule_footprint(&owner)?, before);
+        use echo_agent::memory::{MemoryMeta, MemorySource, MemoryType};
+        TypedMemoryStore::new(store)
+            .put_typed(
+                echo_agent::evolution::layer::WARM_NAMESPACE,
+                "rule-y",
+                "Next rule",
+                MemoryMeta::new(MemoryType::ProjectFact, MemorySource::ExplicitSave, "test"),
+            )
+            .await?;
+        let second = integration.historical_rule_for_test("rule-y").await?;
+        let before = rule_footprint(&owner)?;
+        assert!(matches!(
+            integration.promote_reviewed_rule(&second).await,
+            Err(RulePromotionError::Blocked)
+        ));
+        assert!(
+            integration
+                .rule_promotion_receipt(&second.scope, &second.promotion_id)
+                .await?
+                .is_none()
+        );
+        let reloaded = integration.list_rule_proposals(None, 10).await?;
+        assert_eq!(reloaded.pending, page.pending);
+        assert_eq!(rule_footprint(&owner)?, before);
+        let committed = integration
+            .refresh_rule_projection(&page.observed_scope, &pending.promotion_id)
+            .await?;
+        assert_eq!(committed.phase, RulePromotionPhase::Committed);
+        assert_eq!(committed.prepared_at, pending.prepared_at);
+        assert_eq!(rule_footprint(&owner)?, before);
+        assert_eq!(std::fs::read(&path)?, file);
+        assert!(
+            integration
+                .list_rule_proposals(None, 10)
+                .await?
+                .pending
+                .is_empty()
+        );
+        assert!(
+            projected_instruction_text(&primary)
+                .await
+                .contains("Pending first rule")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_or_changed_rule_cannot_commit_during_projection_recovery() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("learned-rules.md");
+        let (reviewed, original_file) = {
+            let (store, owner) = rule_test_owner(root.path(), "global")?;
+            let integration =
+                ReviewIntegration::new(ReviewConfig::default(), root.path().into(), store)
+                    .with_evolution_store(owner);
+            let primary = projection_test_agent().map_err(anyhow::Error::msg)?;
+            integration.bind_rule_projection_primary(primary.clone());
+            let reviewed = seed_rule_for_review(&integration, "Verify this original rule").await?;
+            inject_projection_fault(&integration, RuleProjectionFault::Primary);
+            assert!(matches!(
+                integration.promote_reviewed_rule(&reviewed).await,
+                Err(RulePromotionError::Projection(_))
+            ));
+            (reviewed, std::fs::read_to_string(&path)?)
+        };
+        let (store, owner) = rule_test_owner(root.path(), "global")?;
+        let restarted = ReviewIntegration::new(ReviewConfig::default(), root.path().into(), store)
+            .with_evolution_store(owner.clone());
+        let primary = projection_test_agent().map_err(anyhow::Error::msg)?;
+        restarted.bind_rule_projection_primary(primary.clone());
+        let pending = restarted
+            .rule_promotion_receipt(&reviewed.scope, &reviewed.promotion_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing pending receipt"))?;
+        assert_eq!(pending.phase, RulePromotionPhase::EffectsApplied);
+        let before = rule_footprint(&owner)?;
+        for replacement in [
+            None,
+            Some("unrelated text".to_string()),
+            Some(original_file.replace("Verify this original rule", "Different content")),
+        ] {
+            if let Some(text) = &replacement {
+                std::fs::write(&path, text)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+            assert!(
+                restarted
+                    .refresh_rule_projection(&reviewed.scope, &reviewed.promotion_id)
+                    .await
+                    .is_err()
+            );
+            assert!(restarted.initialize_rule_promotions().await.is_err());
+            assert!(restarted.run_review_inner().await.is_err());
+            assert!(
+                restarted
+                    .commit_rule_projection_receipts(
+                        &restarted.rule_lease()?,
+                        std::slice::from_ref(&pending)
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                restarted
+                    .rule_promotion_receipt(&reviewed.scope, &reviewed.promotion_id)
+                    .await?,
+                Some(pending.clone())
+            );
+            assert_eq!(rule_footprint(&owner)?, before);
+            assert_eq!(std::fs::read_to_string(&path).ok(), replacement);
+            assert!(
+                !projected_instruction_text(&primary)
+                    .await
+                    .contains("Different content")
+            );
+        }
+        // 原件含完整块，但经过 YAML 头剥离后实际投影已不含规则。
+        let hidden = format!("---\n{original_file}\n---\nVisible unrelated content");
+        std::fs::write(&path, &hidden)?;
+        pending.verify_block(&hidden)?;
+        assert!(restarted.initialize_rule_promotions().await.is_err());
+        assert_eq!(
+            restarted
+                .rule_promotion_receipt(&reviewed.scope, &reviewed.promotion_id)
+                .await?,
+            Some(pending.clone())
+        );
+        assert_eq!(rule_footprint(&owner)?, before);
+        std::fs::write(&path, &original_file)?;
+        restarted.initialize_rule_promotions().await?;
+        let committed = restarted
+            .rule_promotion_receipt(&reviewed.scope, &reviewed.promotion_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing confirmed receipt"))?;
+        assert_eq!(committed.phase, RulePromotionPhase::Committed);
+        assert_eq!(pending.prepared_at, committed.prepared_at);
+        assert_eq!(rule_footprint(&owner)?, before);
+        assert_eq!(std::fs::read_to_string(path)?, original_file);
+        assert!(
+            projected_instruction_text(&primary)
+                .await
+                .contains("Verify this original rule")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rule_scan_propagates_storage_failure_instead_of_empty_success() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (store, owner) = rule_test_owner(root.path(), "global")?;
+        let integration =
+            ReviewIntegration::new(ReviewConfig::default(), root.path().into(), store)
+                .with_evolution_store(owner.clone());
+        assert!(integration.scan_rule_proposals().await?.is_empty());
+        assert!(
+            integration
+                .list_rule_proposals(None, 20)
+                .await?
+                .items
+                .is_empty()
+        );
+        seed_rule_for_review(&integration, "Release process").await?;
+        assert_eq!(integration.scan_rule_proposals().await?.len(), 1);
+        owner.database().transaction_blocking(None, |tx| {
+            let invalid = echo_agent::sqlite::put_text(tx, "invalid memory codec")?;
+            let changed = tx
+                .execute(
+                    "UPDATE echo_agent_memory_kv SET value_content_id=?1 WHERE key=?2",
+                    echo_agent::sqlite::rusqlite::params![
+                        invalid,
+                        r#"[["agent","memories"],"rule-x"]"#
+                    ],
+                )
+                .map_err(|e| echo_agent::error::ReactError::Other(e.to_string()))?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })?;
+        let before = rule_footprint(&owner)?;
+        assert!(matches!(integration.scan_rule_proposals().await,
+            Err(RulePromotionError::Memory(e)) if e.contains("unexpected codec")));
+        assert!(matches!(integration.list_rule_proposals(None, 20).await,
+            Err(RulePromotionError::Memory(e)) if e.contains("unexpected codec")));
+        assert_eq!(rule_footprint(&owner)?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rule_review_rejects_foreign_owner_generation_and_legacy_click_without_writes()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        let (store_a, owner_a) = rule_test_owner(&a, "A")?;
+        let (store_b, owner_b) = rule_test_owner(&b, "B")?;
+        let first = ReviewIntegration::new_scoped(
+            ReviewConfig::default(),
+            a.clone(),
+            store_a,
+            "A".into(),
+            "g1".into(),
+        )
+        .with_evolution_store(owner_a.clone());
+        let second = ReviewIntegration::new_scoped(
+            ReviewConfig::default(),
+            b.clone(),
+            store_b,
+            "B".into(),
+            "g1".into(),
+        )
+        .with_evolution_store(owner_b.clone());
+        let reviewed = seed_rule_for_review(&first, "Require approval").await?;
+        let other = seed_rule_for_review(&second, "Require approval").await?;
+        assert_eq!(other.promotion_id, reviewed.promotion_id);
+        let before_a = rule_footprint(&owner_a)?;
+        let before_b = rule_footprint(&owner_b)?;
+        assert!(matches!(
+            second.promote_reviewed_rule(&reviewed).await,
+            Err(RulePromotionError::ScopeMismatch)
+        ));
+        assert!(matches!(
+            second
+                .rule_promotion_receipt(&reviewed.scope, &reviewed.promotion_id)
+                .await,
+            Err(RulePromotionError::ScopeMismatch)
+        ));
+        let mut stale = reviewed.clone();
+        stale.scope.workspace_generation = "g0".into();
+        assert!(matches!(
+            first.promote_reviewed_rule(&stale).await,
+            Err(RulePromotionError::ScopeMismatch)
+        ));
+        stale.scope = reviewed.scope.clone();
+        stale.scope.database_id = other.scope.database_id;
+        assert!(matches!(
+            first.promote_reviewed_rule(&stale).await,
+            Err(RulePromotionError::ScopeMismatch)
+        ));
+        stale.scope = reviewed.scope.clone();
+        stale.scope.product_data_generation = "other-generation".into();
+        assert!(matches!(
+            first.promote_reviewed_rule(&stale).await,
+            Err(RulePromotionError::ScopeMismatch)
+        ));
+        let legacy = first
+            .scan_rule_proposals()
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing legacy candidate"))?;
+        assert!(matches!(
+            first.promote_rule(&legacy).await,
+            Err(RulePromotionError::RefreshRequired)
+        ));
+        assert!(matches!(
+            second.promote_rule(&legacy).await,
+            Err(RulePromotionError::RefreshRequired)
+        ));
+        assert_eq!(rule_footprint(&owner_a)?, before_a);
+        assert_eq!(rule_footprint(&owner_b)?, before_b);
+        assert!(!a.join("learned-rules.md").exists() && !b.join("learned-rules.md").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rule_review_rechecks_revision_digests_and_file_before_admission() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let (store, owner) = rule_test_owner(root.path(), "global")?;
+        let integration =
+            ReviewIntegration::new(ReviewConfig::default(), root.path().into(), store)
+                .with_evolution_store(owner.clone());
+        let primary = projection_test_agent().map_err(anyhow::Error::msg)?;
+        integration.bind_rule_projection_primary(primary.clone());
+        let original = seed_rule_for_review(&integration, "Review all builds  \n").await?;
+        let changed = seed_rule_for_review(&integration, "Review new builds").await?;
+        let current = seed_rule_for_review(&integration, "Review all builds  \n").await?;
+        assert_ne!(original.expected_revision, current.expected_revision);
+        assert_eq!(original.promotion_id, current.promotion_id);
+        let mut wrong_source = current.clone();
+        wrong_source.source_sha256 = changed.source_sha256.clone();
+        let mut wrong_rule = current.clone();
+        wrong_rule.rule_sha256 = changed.rule_sha256.clone();
+        let mut wrong_namespace = current.clone();
+        wrong_namespace.proposal.namespace = vec!["other".into()];
+        let mut wrong_text = current.clone();
+        wrong_text.proposal.rule_text = changed.proposal.rule_text.clone();
+        let before = rule_footprint(&owner)?;
+        let rules = root.path().join("learned-rules.md");
+        for stale in [
+            original,
+            changed,
+            wrong_source,
+            wrong_rule,
+            wrong_namespace,
+            wrong_text,
+        ] {
+            assert!(matches!(integration.promote_reviewed_rule(&stale).await,
+                Err(RulePromotionError::Conflict {reason,..}) if reason=="source_changed"));
+            assert_eq!(rule_footprint(&owner)?, before);
+            assert!(!rules.exists());
+        }
+        for external in ["", "Hand edited"] {
+            std::fs::write(&rules, external)?;
+            assert!(matches!(integration.promote_reviewed_rule(&current).await,
+                Err(RulePromotionError::Conflict {reason,..}) if reason=="file_changed"));
+            assert_eq!(std::fs::read_to_string(&rules)?, external);
+            assert_eq!(rule_footprint(&owner)?, before);
+        }
+        let refreshed = integration
+            .list_rule_proposals(None, 1)
+            .await?
+            .items
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing refreshed candidate"))?;
+        let roundtrip: ReviewedRuleProposal =
+            serde_json::from_slice(&serde_json::to_vec(&refreshed)?)?;
+        let receipt = integration.promote_reviewed_rule(&roundtrip).await?;
+        assert_eq!(receipt.phase, RulePromotionPhase::Committed);
+        assert_eq!(receipt.promotion_id, current.promotion_id);
+        let after = rule_footprint(&owner)?;
+        assert_eq!(after.0, before.0 + 1);
+        assert_eq!(after.1, before.1 + 1);
+        assert!(std::fs::read_to_string(&rules)?.starts_with("Hand edited"));
+        assert_eq!(
+            integration
+                .rule_promotion_receipt(&current.scope, &current.promotion_id)
+                .await?,
+            Some(receipt)
+        );
+        assert!(integration.promote_reviewed_rule(&roundtrip).await.is_err());
+        assert_eq!(rule_footprint(&owner)?, after);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn linked_memory_revision_and_forget_recover_into_live_rule_context() -> anyhow::Result<()>
     {
@@ -3061,11 +2318,7 @@ mod tests {
 
         let temp = tempfile::tempdir()?;
         let root = temp.path().join(".echo");
-        let evolution = test_evolution_store(&root).map_err(anyhow::Error::msg)?;
-        let store: Arc<dyn Store> = Arc::new(echo_agent::memory::SqliteMemoryKv::new(
-            evolution.database().clone(),
-            evolution.scope_id(),
-        )?);
+        let (store, evolution) = rule_test_owner(&root, "global")?;
         let integration =
             ReviewIntegration::new(ReviewConfig::default(), root.clone(), store.clone())
                 .with_evolution_store(evolution);
@@ -3082,17 +2335,8 @@ mod tests {
                 MemoryMeta::new(MemoryType::ProjectFact, MemorySource::ExplicitSave, key),
             )
             .await?;
-        let promoted = integration
-            .promote_rule(&RuleProposal {
-                memory_key: key.to_string(),
-                namespace: namespace.iter().map(|part| part.to_string()).collect(),
-                rule_text: "- **Project fact**: Require review for each release".to_string(),
-                confidence: 0.99,
-                memory_type: MemoryType::ProjectFact,
-                proposed_at: chrono::Utc::now(),
-                reason: "Explicit approval in the fixture".to_string(),
-            })
-            .await?;
+        let reviewed = integration.historical_rule_for_test(key).await?;
+        let promoted = integration.promote_reviewed_rule(&reviewed).await?;
         assert!(
             projected_instruction_text(&primary)
                 .await
@@ -3214,11 +2458,7 @@ mod tests {
 
         let temp = tempfile::tempdir()?;
         let root = temp.path().join(".echo");
-        let evolution = test_evolution_store(&root).map_err(anyhow::Error::msg)?;
-        let store: Arc<dyn Store> = Arc::new(echo_agent::memory::SqliteMemoryKv::new(
-            evolution.database().clone(),
-            evolution.scope_id(),
-        )?);
+        let (store, evolution) = rule_test_owner(&root, "global")?;
         let integration =
             ReviewIntegration::new(ReviewConfig::default(), root.clone(), store.clone())
                 .with_evolution_store(evolution);
@@ -3235,17 +2475,8 @@ mod tests {
                 MemoryMeta::new(MemoryType::ProjectFact, MemorySource::ExplicitSave, key),
             )
             .await?;
-        let promoted = integration
-            .promote_rule(&RuleProposal {
-                memory_key: key.to_string(),
-                namespace: namespace.iter().map(|part| part.to_string()).collect(),
-                rule_text: "- **Project fact**: Review each deployment".to_string(),
-                confidence: 0.99,
-                memory_type: MemoryType::ProjectFact,
-                proposed_at: chrono::Utc::now(),
-                reason: "Explicit approval in the fixture".to_string(),
-            })
-            .await?;
+        let reviewed = integration.historical_rule_for_test(key).await?;
+        let promoted = integration.promote_reviewed_rule(&reviewed).await?;
         let manager = lease.layer_manager()?;
         let operations = lease.receipt.binding.operations()?;
         let rules_path = root.join("learned-rules.md");
@@ -3610,7 +2841,7 @@ mod tests {
         use crate::agent_pool::AgentPool;
         use crate::workspace::runtime::WorkspaceRuntimeRegistry;
         use crate::workspace::{Workspace, WorkspaceId, WorkspaceKind, WorkspaceMetadata};
-        use echo_agent::memory::{InMemoryStore, MemoryMeta, MemorySource, MemoryType};
+        use echo_agent::memory::{MemoryMeta, MemorySource, MemoryType};
 
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let root = temp.path().join("shared-rule-projection");
@@ -3672,15 +2903,19 @@ mod tests {
         let echo_dir = root.join(".echo");
         std::fs::write(echo_dir.join("learned-rules.md"), "ORIGINAL_SHARED_RULE")
             .map_err(|error| error.to_string())?;
-        let store = Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
-        let integration = Arc::new(ReviewIntegration::new_scoped_with_project_root(
-            ReviewConfig::default(),
-            echo_dir.clone(),
-            store.clone(),
-            workspace.id.to_string(),
-            workspace.opaque_product_data_generation(),
-            None,
-        ));
+        let (store, owner) =
+            rule_test_owner(&echo_dir, workspace.id.as_str()).map_err(|e| e.to_string())?;
+        let integration = Arc::new(
+            ReviewIntegration::new_scoped_with_project_root(
+                ReviewConfig::default(),
+                echo_dir.clone(),
+                store.clone(),
+                workspace.id.to_string(),
+                workspace.opaque_product_data_generation(),
+                None,
+            )
+            .with_evolution_store(owner),
+        );
         let seed_primary = projection_test_agent()?;
         integration.bind_rule_projection_primary(seed_primary.clone());
         integration
@@ -3760,18 +2995,10 @@ mod tests {
             )
             .await
             .map_err(|error| error.to_string())?;
-        let proposal = RuleProposal {
-            memory_key: "shared-rule-promotion".to_string(),
-            namespace: echo_agent::evolution::layer::WARM_NAMESPACE
-                .iter()
-                .map(|part| (*part).to_string())
-                .collect(),
-            rule_text: "- **Project fact**: PROMOTED_SHARED_RULE".to_string(),
-            confidence: 0.99,
-            memory_type: MemoryType::ProjectFact,
-            proposed_at: chrono::Utc::now(),
-            reason: "one owner must publish to seed and workspace".to_string(),
-        };
+        let proposal = integration
+            .historical_rule_for_test("shared-rule-promotion")
+            .await
+            .map_err(|e| e.to_string())?;
         // A malformed instruction source belonging to another live target is
         // rejected before rule files or the source Memory acquire new effects.
         let broken_project = temp.path().join("broken-explicit-project");
@@ -3784,7 +3011,17 @@ mod tests {
             .bind_rule_projection_primary_for_project(broken_primary.clone(), Some(broken_project));
         let previous_rules =
             std::fs::read(echo_dir.join("learned-rules.md")).map_err(|error| error.to_string())?;
-        assert!(integration.promote_rule(&proposal).await.is_err());
+        assert!(matches!(
+            integration.promote_reviewed_rule(&proposal).await,
+            Err(RulePromotionError::Preflight(_))
+        ));
+        assert!(
+            integration
+                .rule_promotion_receipt(&proposal.scope, &proposal.promotion_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none()
+        );
         assert_eq!(
             std::fs::read(echo_dir.join("learned-rules.md")).map_err(|error| error.to_string())?,
             previous_rules
@@ -3799,6 +3036,16 @@ mod tests {
             .ok_or_else(|| "failed projection discarded source Memory".to_string())?;
         assert_eq!(unpromoted.content, "PROMOTED_SHARED_RULE");
         drop(broken_primary);
+        let reloaded = integration
+            .list_rule_proposals(None, 10)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(reloaded.pending.is_empty());
+        let proposal = reloaded
+            .items
+            .into_iter()
+            .find(|item| item.promotion_id == proposal.promotion_id)
+            .ok_or("preflight failure lost the original candidate")?;
 
         // A later pool's admission failure must leave every previous runtime
         // projection unchanged, while the durable effects remain retryable.
@@ -3812,7 +3059,7 @@ mod tests {
             .preflight_workspace_transition()
             .await
             .map_err(|error| error.to_string())?;
-        assert!(integration.promote_rule(&proposal).await.is_err());
+        assert!(integration.promote_reviewed_rule(&proposal).await.is_err());
         for target in [
             &seed_primary,
             &seed_existing_agent,
@@ -3832,7 +3079,7 @@ mod tests {
         drop(held_transition);
 
         let receipt = integration
-            .promote_rule(&proposal)
+            .refresh_rule_projection(&proposal.scope, &proposal.promotion_id)
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(receipt.phase, RulePromotionPhase::Committed);
@@ -3984,7 +3231,7 @@ mod tests {
         let root = temp.path().join("workspace");
         let echo_dir = root.join(".echo");
         std::fs::create_dir_all(root.join(".git")).map_err(|error| error.to_string())?;
-        let store = Arc::new(echo_agent::memory::InMemoryStore::new()) as Arc<dyn Store>;
+        let (store, owner) = rule_test_owner(&echo_dir, "global").map_err(|e| e.to_string())?;
         TypedMemoryStore::new(store.clone())
             .put_typed(
                 echo_agent::evolution::layer::WARM_NAMESPACE,
@@ -4000,7 +3247,8 @@ mod tests {
             .await
             .map_err(|error| error.to_string())?;
         let integration =
-            ReviewIntegration::new(ReviewConfig::default(), echo_dir.clone(), store.clone());
+            ReviewIntegration::new(ReviewConfig::default(), echo_dir.clone(), store.clone())
+                .with_evolution_store(owner.clone());
         let primary = projection_test_agent()?;
         integration.bind_rule_projection_primary(primary.clone());
         integration
@@ -4021,21 +3269,12 @@ mod tests {
             .bind_rule_projection_pool(&pool)
             .await
             .map_err(|error| error.to_string())?;
-        let proposal = RuleProposal {
-            memory_key: "promotion-projection".to_string(),
-            namespace: echo_agent::evolution::layer::WARM_NAMESPACE
-                .iter()
-                .map(|part| (*part).to_string())
-                .collect(),
-            rule_text: "- **Project fact**: Run the canonical projection transaction".to_string(),
-            confidence: 0.99,
-            memory_type: MemoryType::ProjectFact,
-            proposed_at: chrono::Utc::now(),
-            reason: "projection transaction test".to_string(),
-        };
-
+        let proposal = integration
+            .historical_rule_for_test("promotion-projection")
+            .await
+            .map_err(|e| e.to_string())?;
         inject_projection_fault(&integration, RuleProjectionFault::Pool);
-        assert!(integration.promote_rule(&proposal).await.is_err());
+        assert!(integration.promote_reviewed_rule(&proposal).await.is_err());
         let operations = integration
             .binding_snapshot()
             .operations()
@@ -4050,13 +3289,36 @@ mod tests {
         );
         assert!(!echo_dir.join("evolution/rule-promotions").exists());
 
+        let original = integration
+            .rule_promotion_receipt(&proposal.scope, &proposal.promotion_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("missing original receipt")?;
+        assert_eq!(original.phase, RulePromotionPhase::EffectsApplied);
+        assert!(
+            integration
+                .scan_rule_proposals()
+                .await
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+        assert_eq!(
+            integration
+                .rule_promotion_receipt(&proposal.scope, &proposal.promotion_id)
+                .await
+                .map_err(|e| e.to_string())?,
+            Some(original.clone())
+        );
         let committed = integration
-            .promote_rule(&proposal)
+            .refresh_rule_projection(&proposal.scope, &proposal.promotion_id)
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(committed.phase, RulePromotionPhase::Committed);
+        assert_eq!(original.promotion_id, committed.promotion_id);
+        assert_eq!(original.prepared_at, committed.prepared_at);
 
-        let restarted = ReviewIntegration::new(ReviewConfig::default(), echo_dir, store);
+        let restarted = ReviewIntegration::new(ReviewConfig::default(), echo_dir, store)
+            .with_evolution_store(owner);
         let restarted_primary = projection_test_agent()?;
         restarted.bind_rule_projection_primary(restarted_primary.clone());
         restarted

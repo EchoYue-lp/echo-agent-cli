@@ -132,7 +132,9 @@ enum CronRuntimeSource {
         review_integration: Option<Arc<crate::evolution::ReviewIntegration>>,
         original: Option<Arc<crate::state::ScopedChatRuntime>>,
     },
-    Workspace(Arc<crate::scheduler::CronRuntimeBinding>),
+    Workspace {
+        binding: Arc<crate::scheduler::CronRuntimeBinding>,
+    },
 }
 
 async fn resolve_cron_runtime(
@@ -153,7 +155,7 @@ async fn resolve_cron_runtime(
             review_integration: review_integration.clone(),
             original: original.clone(),
         }),
-        CronRuntimeSource::Workspace(binding) => {
+        CronRuntimeSource::Workspace { binding, .. } => {
             let workspace_id = crate::scheduler::task_workspace_id(&invocation.task)
                 .map_err(echo_agent::error::ReactError::Other)?;
             let runtime = binding.resolve(&workspace_id).await?;
@@ -256,12 +258,27 @@ fn build_occurrence_fire_fn_with_source(
                 .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?
                 .is_none()
             {
-                match notifications.as_ref() {
-                    Some(sender) => sender
+                match (&runtime_source, notifications.as_deref()) {
+                    (_, None) => None,
+                    (CronRuntimeSource::Workspace { .. }, _)
+                        if super::is_plugin_monitor_task(&task) =>
+                    {
+                        None
+                    }
+                    (CronRuntimeSource::Workspace { binding }, Some(sender)) => {
+                        super::binding::freeze_from_host_snapshot(
+                            binding,
+                            sender,
+                            &invocation,
+                            &identity.workspace_id,
+                        )
+                        .await
+                        .map_err(echo_agent::error::ReactError::Other)?
+                    }
+                    (CronRuntimeSource::Fixed { .. }, Some(sender)) => sender
                         .freeze_target(&invocation, &identity.workspace_id)
                         .await
                         .map_err(echo_agent::error::ReactError::Other)?,
-                    None => None,
                 }
             } else {
                 None
@@ -504,7 +521,7 @@ fn build_occurrence_fire_fn_with_workspace_runtime(
     notifications: Option<Arc<dyn WeixinCronDelivery>>,
 ) -> OccurrenceFireFn {
     build_occurrence_fire_fn_with_source(
-        CronRuntimeSource::Workspace(runtime),
+        CronRuntimeSource::Workspace { binding: runtime },
         webhook_emitter,
         scheduler_cancel,
         notifications,
@@ -626,20 +643,25 @@ fn cron_execution_error(error: ExecError) -> RunDriverFailure {
 /// that workspace, never the currently focused GUI workspace.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn new_scheduler_runner_for_runtime(
-    store: CronTaskStore,
+    store: echo_agent::scheduler::SqliteScheduleStore,
     cancel: CancellationToken,
     runtime: Arc<crate::scheduler::CronRuntimeBinding>,
     webhook_emitter: Option<Arc<crate::webhook::WebhookEmitter>>,
     notifications: Option<Arc<dyn WeixinCronDelivery>>,
-    schedule_store: Arc<dyn echo_agent::scheduler::ScheduleStore>,
 ) -> echo_agent::error::Result<SchedulerRunner> {
     let fire_fn = build_occurrence_fire_fn_with_workspace_runtime(
-        runtime,
+        runtime.clone(),
         webhook_emitter,
         cancel.clone(),
         notifications,
     );
-    SchedulerRunner::new_with_schedule_store(store, cancel, fire_fn, schedule_store).await
+    // 05b: format 11 has no persistent binding table. The admission host stores
+    // a configuration proof in the occurrence `host_snapshot`; the fire path
+    // re-checks it before freezing the target. This is not a same-transaction
+    // binding commit (see 05b handoff).
+    let host: Arc<dyn echo_agent::scheduler::ScheduleAdmissionHost> =
+        Arc::new(super::binding::BindingAdmissionHost::new(runtime));
+    SchedulerRunner::new_with_sqlite_definitions(store, cancel, fire_fn, Some(host)).await
 }
 
 /// Convenience constructor: build a `SchedulerRunner` with the CLI's
@@ -3118,6 +3140,182 @@ mod tests {
                 .map_err(anyhow::Error::msg)?,
             0
         );
+        Ok(())
+    }
+
+    /// 05e：真实 cron 失败终态的崩溃窗口 e2e——终态已提交、失败通知的投递行
+    /// 尚未建立时中断 → 重开只补登记原失败通知一次，不重跑模型、不再冻结目标。
+    #[cfg(feature = "channels")]
+    #[tokio::test]
+    async fn failed_cron_run_recovers_its_original_notification_after_terminal_commit_crash()
+    -> Result<(), String> {
+        use echo_agent::sqlite::{DatabaseKind, SqliteDatabase};
+        use std::sync::atomic::Ordering;
+
+        const SCOPE: &str = "runner-failed-notice-scope";
+        let database = SqliteDatabase::open_in_memory_core(
+            DatabaseKind::Workspace,
+            "runner-failed-notice",
+            Some(SCOPE),
+        )
+        .map_err(|error| error.to_string())?;
+        let sender = Arc::new(RecordingWeixin {
+            freeze_calls: std::sync::atomic::AtomicUsize::new(0),
+            sends: std::sync::Mutex::new(Vec::new()),
+        });
+        let run_id;
+        {
+            let store = Arc::new(
+                TaskRuntimeStore::open_for_workspace_sqlite(database.clone(), SCOPE)
+                    .map_err(|error| error.to_string())?,
+            );
+            let _resource_scope = store.test_resource_scope();
+            // 投递建行被中断：模拟「终态已落盘、投递行尚未建立」的窗口。
+            database
+                .transaction_blocking(None, |transaction| {
+                    transaction
+                        .execute_batch(
+                            "CREATE TRIGGER failed_notice_delivery_block BEFORE INSERT ON echo_agent_delivery \
+                             BEGIN SELECT RAISE(ABORT, 'injected failed-notice delivery refusal'); END;",
+                        )
+                        .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+                })
+                .map_err(|error| error.to_string())?;
+            let agent = ReactAgentBuilder::new()
+                .llm_client(Arc::new(MockLlmClient::new().with_error(
+                    echo_agent::error::ReactError::Other("provider unavailable".to_string()),
+                )))
+                .system_prompt("test")
+                .build()
+                .map_err(|error| error.to_string())?;
+            let fire = build_occurrence_fire_fn_with_weixin(
+                AgentHandle::new(agent),
+                Some(store.clone()),
+                None,
+                None,
+                None,
+                Some(sender.clone()),
+            );
+            let mut task = CronTask::new("failing notify", "*/5 * * * *", "run this");
+            task.definition_id = "failed-notification-definition".to_string();
+            let scheduled = invocation("cron-scheduled:failed-notice", task);
+            let identity = OccurrenceIdentity::from_scheduler_invocation(SCOPE, &scheduled);
+            run_id = identity.run_id();
+            assert!(
+                fire(scheduled).await.is_err(),
+                "failed cron run must report an error"
+            );
+            let run = store
+                .get_run(&run_id)
+                .map_err(|error| error.to_string())?
+                .ok_or("failed cron run missing")?;
+            assert_eq!(run.status, TaskRunStatus::Failed);
+            assert!(
+                store
+                    .weixin_notification_status(&run_id)
+                    .map_err(|error| error.to_string())?
+                    .is_none(),
+                "the delivery row must be missing inside the crash window"
+            );
+            assert!(
+                store
+                    .result_notice_obligation(&run_id)
+                    .map_err(|error| error.to_string())?
+                    .is_some(),
+                "the terminal settlement must record the result notice obligation"
+            );
+            assert!(
+                sender
+                    .sends
+                    .lock()
+                    .map_err(|_| "test send observer poisoned".to_string())?
+                    .is_empty()
+            );
+            drop(fire);
+            store
+                .shutdown_run_drivers()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        database
+            .transaction_blocking(None, |transaction| {
+                transaction
+                    .execute_batch("DROP TRIGGER IF EXISTS failed_notice_delivery_block;")
+                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
+            })
+            .map_err(|error| error.to_string())?;
+
+        let reopened = Arc::new(
+            TaskRuntimeStore::open_for_workspace_sqlite(database.clone(), SCOPE)
+                .map_err(|error| error.to_string())?,
+        );
+        // 重开的新 store 还没有生命周期资源根；恢复要登记 run driver 资源，
+        // 与生产 AppState/workspace 运行时一样先绑定 resources（测试夹具）。
+        let _lifecycle = reopened.test_resource_scope();
+        let report = reopened
+            .recover_weixin_notifications(sender.clone(), &CancellationToken::new())
+            .await;
+        assert!(
+            report.pending.is_empty(),
+            "recovery pending: {:?}",
+            report.pending
+        );
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.recovered, 1);
+        assert_eq!(
+            sender.freeze_calls.load(Ordering::SeqCst),
+            1,
+            "recovery must use the frozen admission, not freeze again"
+        );
+        let receipt = reopened
+            .weixin_notification_status(&run_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("recovered failure notification receipt missing")?;
+        assert_eq!(
+            receipt.outcome,
+            Some(echo_agent::delivery::DeliveryOutcome::Completed)
+        );
+        assert_eq!(
+            receipt.reply_message_id.as_deref(),
+            Some("fixture-server-message")
+        );
+        {
+            let sends = sender
+                .sends
+                .lock()
+                .map_err(|_| "test send observer poisoned".to_string())?;
+            assert_eq!(
+                sends.len(),
+                1,
+                "the original failed notice is registered and sent once"
+            );
+            assert_eq!(sends[0].0, receipt.message_id);
+        }
+        assert_eq!(
+            reopened
+                .get_run(&run_id)
+                .map_err(|error| error.to_string())?
+                .ok_or("failed cron run missing after recovery")?
+                .status,
+            TaskRunStatus::Failed
+        );
+        let again = reopened
+            .recover_weixin_notifications(sender.clone(), &CancellationToken::new())
+            .await;
+        assert!(again.pending.is_empty());
+        assert_eq!(again.scanned, 0);
+        assert_eq!(
+            sender
+                .sends
+                .lock()
+                .map_err(|_| "test send observer poisoned".to_string())?
+                .len(),
+            1
+        );
+        reopened
+            .shutdown_run_drivers()
+            .await
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 }

@@ -429,3 +429,57 @@ describe('original run navigation with real stores and mocked API IO', () => {
     expect(useTaskRuntimeStore.getState().activeRun).toEqual(live);
   });
 });
+
+it('keeps old and new definitions of the same task as separate history versions', async () => {
+  history.mockResolvedValue({
+    success: true,
+    page: {
+      store_identity: 'store',
+      retained_floor: '0',
+      snapshot_end_sequence: '2',
+      next_cursor: null,
+      events: [
+        {
+          sequence: '1',
+          batch_id: 'batch-old',
+          event: {
+            kind: 'persisted',
+            envelope: {
+              message_id: 'occurrence-old',
+              payload: {
+                task: { id: 'task-a', name: '旧名字', definition_id: 'old-definition' },
+              },
+            },
+          },
+        },
+        {
+          sequence: '2',
+          batch_id: 'batch-new',
+          event: {
+            kind: 'persisted',
+            envelope: {
+              message_id: 'occurrence-new',
+              payload: {
+                task: { id: 'task-a', name: '新名字', definition_id: 'new-definition' },
+              },
+            },
+          },
+        },
+      ],
+    },
+    runs: {},
+  });
+  render(<SchedulerHistory />);
+  fireEvent.click(screen.getByRole('button', { name: '读取运行历史' }));
+  expect(await screen.findByText(/occurrence-old/)).toBeTruthy();
+  expect(screen.getByText(/occurrence-new/)).toBeTruthy();
+  const select = screen.getByLabelText('筛选历史任务') as HTMLSelectElement;
+  const options = [...select.options].map((option) => option.textContent);
+  expect(options).toEqual(['所有已读版本', '旧名字 · 定义 old-defi', '新名字 · 定义 new-defi']);
+  fireEvent.change(select, { target: { value: select.options[1].value } });
+  expect(screen.getByText(/occurrence-old/)).toBeTruthy();
+  expect(screen.queryByText(/occurrence-new/)).toBeNull();
+  fireEvent.change(select, { target: { value: select.options[2].value } });
+  expect(screen.getByText(/occurrence-new/)).toBeTruthy();
+  expect(screen.queryByText(/occurrence-old/)).toBeNull();
+});

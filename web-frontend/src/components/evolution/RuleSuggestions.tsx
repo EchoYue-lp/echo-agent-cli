@@ -1,17 +1,19 @@
 import { CheckCircle, Gift, RefreshCw } from 'lucide-react';
-import type { RuleProposal } from '../../types/api';
+import type { ReviewedRuleProposal, RuleProposal } from '../../types/api';
 
 export function RuleSuggestions({
   proposals,
   loadingProposals,
   promotingKey,
+  blocked,
   handlePromote,
   loadProposals,
 }: {
-  proposals: RuleProposal[];
+  proposals: (ReviewedRuleProposal | RuleProposal)[];
   loadingProposals: boolean;
   promotingKey: string | null;
-  handlePromote: (key: string) => Promise<void>;
+  blocked: boolean;
+  handlePromote: (item: ReviewedRuleProposal) => Promise<void>;
   loadProposals: () => Promise<void>;
 }) {
   return (
@@ -33,7 +35,7 @@ export function RuleSuggestions({
         </div>
         <button
           onClick={loadProposals}
-          disabled={loadingProposals}
+          disabled={loadingProposals || promotingKey !== null}
           className="flex items-center gap-1 text-[10px] font-medium transition-colors"
           style={{ color: 'var(--accent)' }}
         >
@@ -48,68 +50,75 @@ export function RuleSuggestions({
 
       {proposals.length > 0 ? (
         <div className="space-y-2">
-          {proposals.map((p) => (
-            <div
-              key={p.memory_key}
-              className="rounded-lg border p-3"
-              style={{ borderColor: 'var(--border-primary)' }}
-            >
-              <div className="flex items-center justify-between mb-1.5">
-                <div className="flex items-center gap-2 min-w-0">
+          {proposals.map((item) => {
+            const p = 'proposal' in item ? item.proposal : item;
+            const reviewed = 'proposal' in item ? item : null;
+            const busy = promotingKey === reviewed?.promotion_id;
+            return (
+              <div
+                key={reviewed?.promotion_id ?? p.memory_key}
+                className="rounded-lg border p-3"
+                style={{ borderColor: 'var(--border-primary)' }}
+              >
+                <div className="flex items-center justify-between mb-1.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="rounded-md px-1.5 py-0.5 text-[9px] shrink-0"
+                      style={{ background: 'var(--bg-hover)', color: 'var(--text-tertiary)' }}
+                    >
+                      {p.memory_type}
+                    </span>
+                    <span
+                      className="font-mono text-[10px] truncate"
+                      style={{ color: 'var(--text-tertiary)' }}
+                    >
+                      {p.memory_key}
+                    </span>
+                  </div>
                   <span
-                    className="rounded-md px-1.5 py-0.5 text-[9px] shrink-0"
-                    style={{ background: 'var(--bg-hover)', color: 'var(--text-tertiary)' }}
+                    className="font-mono text-[10px] shrink-0"
+                    style={{ color: 'var(--accent)' }}
+                    title="置信度"
                   >
-                    {p.memory_type}
-                  </span>
-                  <span
-                    className="font-mono text-[10px] truncate"
-                    style={{ color: 'var(--text-tertiary)' }}
-                  >
-                    {p.memory_key}
+                    {p.confidence.toFixed(2)}
                   </span>
                 </div>
-                <span
-                  className="font-mono text-[10px] shrink-0"
-                  style={{ color: 'var(--accent)' }}
-                  title="置信度"
-                >
-                  {p.confidence.toFixed(2)}
-                </span>
-              </div>
-              <p className="text-xs mb-2" style={{ color: 'var(--text-primary)' }}>
-                {p.rule_text}
-              </p>
-              <div className="flex items-center justify-between">
-                <span className="text-[10px]" style={{ color: 'var(--text-tertiary)' }}>
-                  {p.reason}
-                </span>
-                <button
-                  onClick={() => handlePromote(p.memory_key)}
-                  disabled={promotingKey !== null}
-                  className="flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-medium transition-colors shrink-0"
-                  style={{
-                    background:
-                      promotingKey === p.memory_key ? 'var(--border-primary)' : 'var(--action-run)',
-                    color:
-                      promotingKey === p.memory_key ? 'var(--text-tertiary)' : 'var(--text-on-run)',
-                  }}
-                >
-                  {promotingKey === p.memory_key ? (
-                    <>
-                      <RefreshCw size={9} className="animate-spin" /> 采纳中...
-                    </>
+                <p className="text-xs mb-2" style={{ color: 'var(--text-primary)' }}>
+                  {p.rule_text}
+                </p>
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px]" style={{ color: 'var(--text-tertiary)' }}>
+                    {p.reason}
+                  </span>
+                  {reviewed ? (
+                    <button
+                      onClick={() => void handlePromote(reviewed)}
+                      disabled={blocked || loadingProposals || promotingKey !== null}
+                      className="flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-medium transition-colors shrink-0"
+                      style={{
+                        background: busy ? 'var(--border-primary)' : 'var(--action-run)',
+                        color: busy ? 'var(--text-tertiary)' : 'var(--text-on-run)',
+                      }}
+                    >
+                      {busy ? (
+                        <>
+                          <RefreshCw size={9} className="animate-spin" /> 采纳中...
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle size={9} /> 采纳
+                        </>
+                      )}
+                    </button>
                   ) : (
-                    <>
-                      <CheckCircle size={9} /> 采纳
-                    </>
+                    <span className="text-xs">仅供查看，请在桌面端刷新后采纳</span>
                   )}
-                </button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
-      ) : (
+      ) : blocked ? null : (
         <div className="py-4 text-center text-xs" style={{ color: 'var(--text-tertiary)' }}>
           {loadingProposals ? (
             <RefreshCw size={16} className="mx-auto mb-1 animate-spin" />

@@ -1,12 +1,85 @@
 import { AlertTriangle, Archive, CheckCircle, RefreshCw, Search } from 'lucide-react';
-import type { evolutionApi } from '../../api/endpoints';
+import { useState } from 'react';
+import { evolutionApi, type ProductDataScope } from '../../api/endpoints';
+
+function ReviewReceipt({
+  scope,
+  operationId,
+  runId,
+}: {
+  scope: ProductDataScope;
+  operationId: string;
+  runId: string;
+}) {
+  const [loading, setLoading] = useState(false);
+  const [notice, setNotice] = useState('');
+  async function lookup() {
+    setLoading(true);
+    setNotice('');
+    try {
+      const receipt = await evolutionApi.reviewReceipt(scope, operationId);
+      if (
+        !receipt ||
+        receipt.operation_id !== operationId ||
+        receipt.identity?.run_id !== runId ||
+        receipt.authority_scope !== scope.workspaceId ||
+        receipt.workspace_generation !== scope.workspaceGeneration
+      ) {
+        setNotice('没有匹配原工作区和运行的回执，请稍后再查。');
+        return;
+      }
+      const terminal = receipt.terminal;
+      if (terminal?.kind === 'settled') {
+        setNotice(
+          terminal.evidence_candidate_id
+            ? '审查已结束，已生成待审核建议。'
+            : '审查已结束，未生成待审核建议。'
+        );
+      } else if (terminal?.kind === 'interrupted') {
+        setNotice(
+          terminal.memory_persisted === true
+            ? '审查中断，记忆已保存。'
+            : terminal.memory_persisted === false
+              ? '审查中断，记忆未保存。'
+              : '审查中断，记忆保存状态待确认。'
+        );
+      } else {
+        setNotice('审查尚未确认结束，请稍后再查。');
+      }
+    } catch {
+      setNotice('暂时无法读取原回执，请稍后再查。');
+    } finally {
+      setLoading(false);
+    }
+  }
+  return (
+    <div className="mb-2 text-xs" style={{ color: 'var(--text-tertiary)' }}>
+      <span className="break-all">审查编号 {operationId}</span>
+      <button
+        type="button"
+        className="ml-2 underline"
+        disabled={loading}
+        onClick={() => void lookup()}
+      >
+        {loading ? '查询中…' : '查询回执'}
+      </button>
+      {notice && (
+        <p role="status" className="mt-1">
+          {notice}
+        </p>
+      )}
+    </div>
+  );
+}
 
 export function RunReview({
+  scope,
   reviewing,
   reviewError,
   runReview,
   reviewResult,
 }: {
+  scope: ProductDataScope;
   reviewing: boolean;
   reviewError: string | null;
   runReview: () => Promise<void>;
@@ -75,9 +148,12 @@ export function RunReview({
             </span>
           </div>
           {reviewResult.review_operation_id && (
-            <div className="mb-2 text-[10px]" style={{ color: 'var(--text-tertiary)' }}>
-              Review {reviewResult.review_operation_id}
-            </div>
+            <ReviewReceipt
+              key={reviewResult.review_operation_id}
+              scope={scope}
+              operationId={reviewResult.review_operation_id}
+              runId={reviewResult.run_id}
+            />
           )}
           {reviewResult.nothing_to_save && !reviewResult.error ? (
             <p className="text-xs" style={{ color: 'var(--text-tertiary)' }}>

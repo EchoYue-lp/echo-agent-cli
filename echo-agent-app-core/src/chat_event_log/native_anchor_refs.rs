@@ -421,6 +421,7 @@ mod prepared_digest_tests {
     fn prepared_source_slot_matches_fresh_digest_and_rejects_equal_event_rebinding()
     -> anyhow::Result<()> {
         let event = ChatEventEnvelope {
+            journal_generation: None,
             schema_version: CHAT_EVENT_SCHEMA_VERSION,
             event_id: "original-event".into(),
             content_hash: "original-change-integrity-remains-separate".into(),

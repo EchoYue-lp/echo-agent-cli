@@ -15,6 +15,7 @@ use crate::state::{AppState, ScopedChatRuntime};
 
 pub(crate) struct CronRuntimeBinding {
     state: OnceLock<Weak<AppState>>,
+    pub(super) controls: Arc<super::service::ScheduleControls>,
     ready: tokio::sync::Notify,
     shutdown: CancellationToken,
 }
@@ -23,6 +24,7 @@ impl CronRuntimeBinding {
     pub(crate) fn new(shutdown: CancellationToken) -> Self {
         Self {
             state: OnceLock::new(),
+            controls: Arc::default(),
             ready: tokio::sync::Notify::new(),
             shutdown,
         }
@@ -42,6 +44,16 @@ impl CronRuntimeBinding {
         }
         self.ready.notify_waiters();
         Ok(())
+    }
+
+    pub(super) fn owner(&self) -> Result<Arc<AppState>, String> {
+        if self.shutdown.is_cancelled() {
+            return Err("原调度器已关闭".into());
+        }
+        self.state
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| "原调度器尚未就绪".into())
     }
 
     /// Resolve the original runtime for one task workspace.

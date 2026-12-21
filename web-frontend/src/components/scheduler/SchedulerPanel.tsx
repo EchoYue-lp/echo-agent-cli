@@ -2,10 +2,14 @@ import { WecomBackgroundNotification } from '../channels/WecomNotification';
 import { useEffect, useState, useCallback, useRef } from 'react';
 import {
   schedulerApi,
+  taskVersion,
+  type SchedulerEditInput,
+  type SchedulerScheduleInput,
+  type SchedulerSchedulePreview,
   type SchedulerTask,
   type SchedulerManualResponse,
-  type SchedulerSchedulePreview,
 } from '../../api/endpoints';
+import type { NotificationObservation } from './NotificationReceipt';
 import {
   Plus,
   Play,
@@ -34,6 +38,94 @@ import { WeixinNotificationConfiguration } from './WeixinNotification';
 
 const CRON_FIELDS = ['分', '时', '日', '月', '周'];
 
+/** 05d：固定间隔仍用原下拉的 cron 选项展示，但提交给后端的是 typed every_minutes。 */
+const INTERVAL_MINUTES: Record<string, number> = {
+  '*/5 * * * *': 5,
+  '*/10 * * * *': 10,
+  '*/15 * * * *': 15,
+  '*/20 * * * *': 20,
+  '*/30 * * * *': 30,
+  '0 * * * *': 60,
+  '0 */2 * * *': 120,
+  '0 */3 * * *': 180,
+  '0 */4 * * *': 240,
+  '0 */6 * * *': 360,
+  '0 */8 * * *': 480,
+  '0 */12 * * *': 720,
+};
+
+export function intervalMinutes(cron: string): number | null {
+  return INTERVAL_MINUTES[cron] ?? null;
+}
+
+function scheduleSpecFor(
+  mode: 'cron' | 'once' | 'interval',
+  cronExpr: string,
+  at: string
+): SchedulerScheduleInput | null {
+  if (mode === 'once') return at ? { at } : null;
+  if (mode === 'interval') {
+    const minutes = intervalMinutes(cronExpr);
+    if (minutes != null) return { every_minutes: minutes };
+    return cronExpr.trim() ? { cron_expr: cronExpr } : null;
+  }
+  return cronExpr.trim() ? { cron_expr: cronExpr } : null;
+}
+
+function previewInput(
+  mode: 'cron' | 'once' | 'interval',
+  cronExpr: string,
+  at: string,
+  timezone: string
+): (SchedulerScheduleInput & { timezone: string }) | null {
+  const spec = scheduleSpecFor(mode, cronExpr, at);
+  return spec ? { ...spec, timezone } : null;
+}
+
+/** 05d：once 任务的 datetime-local 初始值来自原时区的下一次执行时刻。 */
+export function originalAtValue(task: SchedulerTask): string {
+  if ((task.schedule_kind ?? 'cron') !== 'once') return '';
+  return task.next_run_local ? task.next_run_local.slice(0, 16) : '';
+}
+
+/** 05d：只发变化字段，timezone 仅在实际改变时发送（避免 timezone-only
+ * 重新归一化挡住过期 once 任务的 name/prompt 编辑）。 */
+export function editUpdateFor(
+  task: SchedulerTask,
+  mode: 'cron' | 'once' | 'interval',
+  at: string,
+  form: { name: string; cron_expr: string; prompt: string; timezone: string }
+): SchedulerEditInput | null {
+  const originalMode = task.schedule_kind ?? 'cron';
+  const update: SchedulerEditInput = { name: form.name, prompt: form.prompt };
+  if (form.timezone !== (task.timezone || 'local')) update.timezone = form.timezone;
+  let spec: SchedulerScheduleInput | null = null;
+  if (mode !== originalMode) {
+    spec = scheduleSpecFor(mode, form.cron_expr, at);
+    if (!spec) return null;
+  } else if (mode === 'cron' && form.cron_expr !== task.cron_expr) {
+    spec = form.cron_expr.trim() ? { cron_expr: form.cron_expr } : null;
+  } else if (mode === 'once' && at !== originalAtValue(task)) {
+    if (!at) return null;
+    spec = { at };
+  } else if (mode === 'interval' && form.cron_expr !== task.cron_expr) {
+    spec = scheduleSpecFor('interval', form.cron_expr, '');
+  }
+  if (spec) Object.assign(update, spec);
+  return update;
+}
+
+/** 05d：四类状态彼此独立：待绑定/重新选择/失效、已过期、未启用、发送结果未知。 */
+export function schedulerTaskBadges(task: SchedulerTask, notificationUnknown = false): string[] {
+  const badges: string[] = [];
+  if (task.expired === true) badges.push('已过期');
+  if (task.binding?.state === 'unbound') badges.push('待绑定');
+  if (task.binding?.state === 'legacy_reselect') badges.push('重新选择通知');
+  if (task.binding?.state === 'invalid') badges.push('通知目标失效');
+  if (notificationUnknown) badges.push('发送结果未知');
+  return badges;
+}
+
 // ── Component ──────────────────────────────────────────────────────
 
 export function SchedulerPanel() {
@@ -61,6 +153,7 @@ export function SchedulerPanel() {
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [busyTasks, setBusyTasks] = useState<Set<string>>(() => new Set());
+  const [unknownRuns, setUnknownRuns] = useState<Record<string, string>>({});
   const pendingTasks = useRef(new Set<string>());
   const observer = useRef({ active: true });
   const listRequest = useRef(0);
@@ -86,12 +179,19 @@ export function SchedulerPanel() {
     return workspaces.find((workspace) => workspace.id === workspaceId)?.name ?? workspaceId;
   };
   const createWorkspaceId = currentWorkspace?.id ?? GLOBAL_WORKSPACE_ID;
+  const editDraft = editing ? editUpdateFor(editing, mode, at, form) : null;
+  const createSpec = editing ? null : scheduleSpecFor(mode, form.cron_expr, at);
+  const needsPreview = editing
+    ? editDraft !== null &&
+      ('cron_expr' in editDraft || 'at' in editDraft || 'every_minutes' in editDraft)
+    : true;
   useEffect(() => {
     setNotification(manualNotification);
   }, [createWorkspaceId]);
 
   useEffect(() => {
-    if (!showAdd || !form.cron_expr.trim()) {
+    const input = showAdd ? previewInput(mode, form.cron_expr, at, form.timezone) : null;
+    if (!input) {
       setPreview(null);
       setPreviewing(false);
       previewRequest.current += 1;
@@ -102,7 +202,7 @@ export function SchedulerPanel() {
     setPreviewing(true);
     const timer = window.setTimeout(() => {
       void schedulerApi
-        .preview(form.cron_expr, form.timezone)
+        .preview(input)
         .then((result) => {
           if (request === previewRequest.current) setPreview(result);
         })
@@ -124,7 +224,7 @@ export function SchedulerPanel() {
       window.clearTimeout(timer);
       if (request === previewRequest.current) previewRequest.current += 1;
     };
-  }, [showAdd, form.cron_expr, form.timezone]);
+  }, [showAdd, mode, form.cron_expr, form.timezone, at]);
 
   const fetchTasks = useCallback(async () => {
     const current = observer.current;
@@ -172,10 +272,44 @@ export function SchedulerPanel() {
       });
   };
 
+  const observeNotification = useCallback(
+    (taskId: string, observation: NotificationObservation) => {
+      setUnknownRuns((previous) => {
+        const unknown = observation.configured && observation.outcome === 'outcome_unknown';
+        if (unknown) {
+          if (previous[taskId] === observation.runId) return previous;
+          return { ...previous, [taskId]: observation.runId };
+        }
+        if (!(taskId in previous)) return previous;
+        const next = { ...previous };
+        delete next[taskId];
+        return next;
+      });
+    },
+    []
+  );
+
   const handleCreate = async () => {
-    if (!form.name.trim() || !form.cron_expr.trim() || !form.prompt.trim()) return;
+    if (!form.name.trim() || !form.prompt.trim()) return;
     if (!editing && notification.channel !== 'manual' && !notification.choice) return;
-    if (!preview?.valid) {
+    let update: SchedulerEditInput | null = null;
+    let spec: SchedulerScheduleInput | null = null;
+    if (editing) {
+      update = editUpdateFor(editing, mode, at, form);
+      if (!update) {
+        addToast('warning', mode === 'once' ? '请选择执行时间' : '请填写有效的定时计划');
+        return;
+      }
+    } else {
+      spec = scheduleSpecFor(mode, form.cron_expr, at);
+      if (!spec) {
+        addToast('warning', mode === 'once' ? '请选择执行时间' : '请填写有效的定时计划');
+        return;
+      }
+    }
+    const scheduleChange =
+      update !== null && ('cron_expr' in update || 'at' in update || 'every_minutes' in update);
+    if ((!editing || scheduleChange) && !preview?.valid) {
       addToast('warning', preview?.error ?? '请等待定时计划校验完成');
       return;
     }
@@ -185,8 +319,15 @@ export function SchedulerPanel() {
     let createdDisabled = false;
     let createError: string | null = null;
     try {
-      if (editing) {
-        const response = await schedulerApi.edit(editing, form);
+      if (editing && update) {
+        const version = taskVersion(editing);
+        if (!version) {
+          const message = '任务版本未知，请刷新后重试';
+          setSaveError(message);
+          addToast('warning', message);
+          return;
+        }
+        const response = await schedulerApi.edit(version, update);
         if (!current.active) return;
         if (!response.success) {
           setSaveError(response.error ?? response.cause ?? '修改未确认');
@@ -194,12 +335,22 @@ export function SchedulerPanel() {
             response.outcome_unknown ? 'warning' : 'error',
             response.error ?? response.cause ?? '修改未确认'
           );
+          if (
+            response.outcome_unknown ||
+            response.cause === 'definition_conflict' ||
+            response.cause === 'refresh_required'
+          ) {
+            await fetchTasks();
+          }
           return;
         }
-      } else {
+      } else if (spec) {
         const response = await schedulerApi.create({
-          ...form,
+          name: form.name,
+          prompt: form.prompt,
+          timezone: form.timezone,
           workspace_id: createWorkspaceId,
+          ...spec,
           ...(notification.channel === 'manual'
             ? {}
             : { notification_choice: notification.choice }),
@@ -232,11 +383,27 @@ export function SchedulerPanel() {
 
   const handleToggle = async (task: SchedulerTask) => {
     if (!beginTask(task.id)) return;
+    const version = taskVersion(task);
+    if (!version) {
+      addToast('warning', '任务版本未知，请刷新后重试');
+      void fetchTasks();
+      return;
+    }
     const current = observer.current;
     const nextEnabled = task.status !== 'enabled';
     try {
-      await schedulerApi.updateStatus(task.id, nextEnabled);
+      const response = await schedulerApi.updateStatus(task.id, nextEnabled, version);
       if (!current.active) return;
+      if (!response.success) {
+        addToast(
+          response.outcome_unknown ? 'warning' : 'error',
+          response.error ?? response.cause ?? '状态更新未确认'
+        );
+        if (response.cause === 'definition_conflict' || response.cause === 'refresh_required') {
+          await fetchTasks();
+        }
+        return;
+      }
       addToast('success', nextEnabled ? '定时任务已启用' : '定时任务已禁用');
       await fetchTasks();
     } catch (e) {
@@ -248,12 +415,19 @@ export function SchedulerPanel() {
     }
   };
 
-  const handleRun = async (id: string) => {
+  const handleRun = async (task: SchedulerTask) => {
+    const id = task.id;
     if (!beginTask(id)) return;
+    const version = taskVersion(task);
+    if (!version) {
+      addToast('warning', '任务版本未知，请刷新后重试');
+      void fetchTasks();
+      return;
+    }
     const current = observer.current;
     setRunResults((previous) => ({ ...previous, [id]: { pending: true } }));
     try {
-      const res = await schedulerApi.run(id);
+      const res = await schedulerApi.run(id, version);
       if (!current.active) return;
       setRunResults((previous) => ({ ...previous, [id]: { ...res, pending: false } }));
       if (!res.success) {
@@ -278,12 +452,28 @@ export function SchedulerPanel() {
     }
   };
 
-  const handleDelete = async (id: string) => {
-    if (!beginTask(id)) return;
+  const handleDelete = async (task: SchedulerTask) => {
+    if (!beginTask(task.id)) return;
+    const version = taskVersion(task);
+    if (!version) {
+      addToast('warning', '任务版本未知，请刷新后重试');
+      void fetchTasks();
+      return;
+    }
     const current = observer.current;
     try {
-      await schedulerApi.delete(id);
+      const response = await schedulerApi.delete(task.id, version);
       if (!current.active) return;
+      if (!response.success) {
+        addToast(
+          response.outcome_unknown ? 'warning' : 'error',
+          response.error ?? response.cause ?? '删除未确认'
+        );
+        if (response.cause === 'definition_conflict' || response.cause === 'refresh_required') {
+          await fetchTasks();
+        }
+        return;
+      }
       addToast('success', '定时任务已删除');
       setConfirmDelete(null);
       await fetchTasks();
@@ -292,7 +482,7 @@ export function SchedulerPanel() {
       console.error('Failed to delete task:', e);
       addToast('error', `删除定时任务失败: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      finishTask(id, current);
+      finishTask(task.id, current);
     }
   };
 
@@ -469,7 +659,7 @@ export function SchedulerPanel() {
               </>
             )}
             {/* The backend owns cron weekday/timezone semantics and preview. */}
-            {form.cron_expr.trim() && (
+            {previewInput(mode, form.cron_expr, at, form.timezone) && (
               <div
                 className="flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px]"
                 style={{
@@ -524,10 +714,10 @@ export function SchedulerPanel() {
               submitting ||
               (!editing && notification.channel !== 'manual' && !notification.choice) ||
               previewing ||
-              !preview?.valid ||
+              (needsPreview && !preview?.valid) ||
               !form.name.trim() ||
-              !form.cron_expr.trim() ||
-              !form.prompt.trim()
+              !form.prompt.trim() ||
+              (editing ? editDraft === null : createSpec === null)
             }
             className="flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-white transition-colors disabled:opacity-50"
             style={{ background: s.accent }}
@@ -554,6 +744,10 @@ export function SchedulerPanel() {
           {tasks.map((task) => {
             const enabled = task.status === 'enabled';
             const runResult = runResults[task.id];
+            const receiptUnknown =
+              task.recent_notification_run?.run_id !== undefined &&
+              unknownRuns[task.id] === task.recent_notification_run.run_id;
+            const badges = schedulerTaskBadges(task, receiptUnknown);
             return (
               <div
                 key={task.id}
@@ -572,8 +766,21 @@ export function SchedulerPanel() {
                       color: enabled ? 'var(--color-success, #22c55e)' : s.textTer,
                     }}
                   >
-                    {enabled ? '启用' : '禁用'}
+                    {enabled ? '启用' : '未启用'}
                   </span>
+                  {badges.map((badge) => (
+                    <span
+                      key={badge}
+                      data-scheduler-state={badge}
+                      className="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                      style={{
+                        background: 'rgba(245,158,11,0.14)',
+                        color: 'var(--color-warning, #f59e0b)',
+                      }}
+                    >
+                      {badge}
+                    </span>
+                  ))}
                   <button
                     onClick={() => handleToggle(task)}
                     disabled={busyTasks.has(task.id)}
@@ -595,9 +802,6 @@ export function SchedulerPanel() {
                   </code>
                   <span style={{ color: s.textTer }}>→</span>
                   <span>{task.timezone_label}</span>
-                  {enabled && !task.next_run && !task.next_run_local && (
-                    <span>没有后续执行时间</span>
-                  )}
                 </div>
 
                 {/* Row 3: ID + times */}
@@ -635,8 +839,8 @@ export function SchedulerPanel() {
                     aria-label={`编辑${task.name}`}
                     onClick={() => {
                       setEditing(task);
-                      setMode('cron');
-                      setAt('');
+                      setMode(task.schedule_kind ?? 'cron');
+                      setAt(originalAtValue(task));
                       setForm({
                         name: task.name,
                         cron_expr: task.cron_expr,
@@ -650,7 +854,7 @@ export function SchedulerPanel() {
                     编辑
                   </button>
                   <button
-                    onClick={() => handleRun(task.id)}
+                    onClick={() => handleRun(task)}
                     disabled={busyTasks.has(task.id)}
                     className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors"
                     style={{
@@ -674,7 +878,7 @@ export function SchedulerPanel() {
                         确认删除?
                       </span>
                       <button
-                        onClick={() => handleDelete(task.id)}
+                        onClick={() => handleDelete(task)}
                         disabled={busyTasks.has(task.id)}
                         className="rounded-md p-1 transition-colors"
                         style={{ color: 'var(--color-error, #ef4444)' }}
@@ -701,7 +905,12 @@ export function SchedulerPanel() {
                   )}
                 </div>
 
-                <WeixinNotificationConfiguration task={task} onChanged={() => void fetchTasks()} />
+                <WeixinNotificationConfiguration
+                  task={task}
+                  binding={task.binding}
+                  onChanged={() => void fetchTasks()}
+                  onObservation={(observation) => observeNotification(task.id, observation)}
+                />
 
                 {/* Run result */}
                 {runResult && (

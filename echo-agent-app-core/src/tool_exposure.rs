@@ -53,6 +53,7 @@ pub(crate) fn record_schema_budget(
 
 const CONTROL_TOOLS: &[&str] = &["tool_search"];
 const FILE_TOOLS: &[&str] = &["read_file", "read_artifact", "apply_patch", "grep", "glob"];
+#[cfg(test)]
 const DIRECTORY_TOOLS: &[&str] = &["list_dir"];
 const EXECUTION_TOOLS: &[&str] = &["shell"];
 const CODE_EXECUTION_TOOLS: &[&str] = &["run_code"];
@@ -64,30 +65,25 @@ const SCHEDULE_TOOLS: &[&str] = crate::scheduler::tools::SCHEDULE_TOOL_NAMES;
 // Background command cells: long-poll primitives for commands started with
 // shell(background=true). They share the foreground shell safety classifier
 // and are not a second task API.
-const CELL_TOOLS: &[&str] = &[
-    "wait",
-    "stop_cell",
-    "list_cells",
-    "watch_cell",
-    "interrupt_command_cell_watch",
-];
+const CELL_TOOLS: &[&str] = &["wait", "stop_cell"];
+#[cfg(test)]
+const DEFERRED_CELL_TOOLS: &[&str] = &["list_cells", "watch_cell", "interrupt_command_cell_watch"];
 const WEB_FETCH_TOOLS: &[&str] = &["web_fetch"];
+#[cfg(test)]
 const REPOSITORY_INSPECTION_TOOLS: &[&str] = &["diff"];
+#[cfg(test)]
 const MEMORY_TOOLS: &[&str] = &["recall", "search_memory"];
 
 fn initial_groups() -> &'static [&'static [&'static str]] {
     const INITIAL: &[&[&str]] = &[
         CONTROL_TOOLS,
         FILE_TOOLS,
-        DIRECTORY_TOOLS,
         EXECUTION_TOOLS,
         CELL_TOOLS,
         WORK_ARRANGEMENT_TOOLS,
         RUN_CONTROL_TOOLS,
         SCHEDULE_TOOLS,
         WEB_FETCH_TOOLS,
-        REPOSITORY_INSPECTION_TOOLS,
-        MEMORY_TOOLS,
     ];
     INITIAL
 }
@@ -102,7 +98,6 @@ fn task_run_groups() -> &'static [&'static [&'static str]] {
         WORK_ARRANGEMENT_TOOLS,
         RUN_CONTROL_TOOLS,
         SCHEDULE_TOOLS,
-        REPOSITORY_INSPECTION_TOOLS,
     ];
     TASK_RUN
 }
@@ -164,6 +159,7 @@ mod tests {
             DIRECTORY_TOOLS,
             EXECUTION_TOOLS,
             CELL_TOOLS,
+            DEFERRED_CELL_TOOLS,
             WORK_ARRANGEMENT_TOOLS,
             RUN_CONTROL_TOOLS,
             SCHEDULE_TOOLS,
@@ -193,29 +189,22 @@ mod tests {
                 "apply_patch",
                 "cancel_run",
                 "check_run_status",
-                "diff",
                 "glob",
                 "grep",
-                "interrupt_command_cell_watch",
-                "list_cells",
-                "list_dir",
                 "read_artifact",
                 "read_file",
-                "recall",
                 "schedule_create",
                 "schedule_delete",
                 "schedule_list",
                 "schedule_pause",
                 "schedule_run",
                 "schedule_update",
-                "search_memory",
                 "shell",
                 "stop_cell",
                 "todo_list",
                 "todo_update",
                 "tool_search",
                 "wait",
-                "watch_cell",
                 "web_fetch",
             ]
         );
@@ -360,8 +349,8 @@ mod tests {
             .collect::<Vec<_>>();
         let stats = ToolManager::schema_stats_for(&selected)?;
         eprintln!("invocation tool schema baseline: {stats:?}");
-        // 内置 web_search 移除后，同一 bare 装配的首轮首屏为 14 项；上限保持不变。
-        assert!((14..=27).contains(&stats.tool_count));
+        // 精确核对策略选出的全部定义，没有注册项被预算检查静默丢弃。
+        assert_eq!(stats.tool_count, visible.len());
         assert!(stats.schema_bytes <= 16_000);
         assert!(stats.estimated_tokens <= 4_000);
         let task_visible = initial_visible_tools_for_task_run(&registered);
@@ -413,6 +402,26 @@ mod tests {
         let visible = initial_visible_tools(&registered);
         for tool in echo_agent::mcp::MCP_RESOURCE_TOOL_NAMES {
             assert!(!visible.contains(tool));
+        }
+    }
+    #[test]
+    fn deferred_diagnostics_remain_in_the_discovery_catalog() {
+        let registered = policy_tool_names();
+        let visible = initial_visible_tools(&registered);
+        for name in [
+            "list_dir",
+            "diff",
+            "recall",
+            "search_memory",
+            "list_cells",
+            "watch_cell",
+            "interrupt_command_cell_watch",
+        ] {
+            assert!(registered.iter().any(|registered| registered == name));
+            assert!(!visible.contains(name));
+        }
+        for name in ["wait", "stop_cell", "tool_search"] {
+            assert!(visible.contains(name));
         }
     }
 }

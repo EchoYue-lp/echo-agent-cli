@@ -83,6 +83,7 @@ the same command authority are shared across GUI, TUI, CLI/JSONL, and channels.
   prompt text is passed unchanged to the canonical TaskRuntime driver.
 - Memory and self-improvement use generation-bound layered memory, safe-point
   projection, `/reflect`, Review Inbox, Curator, and rule/Skill promotion.
+  In the desktop review panel, use the receipt lookup to check the original workspace, operation and run without starting another review. A settled review can still leave a suggestion awaiting approval.
 
 ## Command-Cell Observation
 

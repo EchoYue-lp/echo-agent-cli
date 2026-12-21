@@ -1,3 +1,4 @@
+import { forgetChatEventStream } from '../hooks/chatEventSequencer';
 import type { TaskRun } from '../generated';
 import { bindToolExecutionScope } from '../lib/toolExecutionScope';
 import { isSubagentSession } from '../lib/conversationIdentity';
@@ -3027,6 +3028,9 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       sameProductDataScope(scope, productDataScope(useWorkspaceStore.getState().current));
     try {
       const receipt = await conversationApi.delete(workspaceId, id);
+      for (const deletedId of [id, ...initialChildIds]) {
+        forgetChatEventStream(JSON.stringify([workspaceId, deletedId]));
+      }
       if (!ownsProjection()) return;
       if (receipt.cleanup_pending) {
         useToastStore.getState().addToast('warning', '会话已删除，剩余本地清理将在下次启动时继续');

@@ -120,7 +120,16 @@ enum WirePacket {
     #[serde(rename = "chat://preview")]
     Preview(ChatPreviewEnvelope),
     #[serde(rename = "chat://event")]
-    Canonical(ChatEventEnvelope),
+    Canonical(#[serde(serialize_with = "serialize_canonical_packet")] ChatEventEnvelope),
+}
+
+fn serialize_canonical_packet<S: serde::Serializer>(
+    envelope: &ChatEventEnvelope,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    canonical_chat_wire(envelope)
+        .map_err(serde::ser::Error::custom)?
+        .serialize(serializer)
 }
 
 #[derive(Default)]

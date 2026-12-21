@@ -204,42 +204,22 @@ impl SqliteTaskShadow {
         }
     }
 
-    fn cached_state(
+    fn require_current<T>(
         &self,
         run_id: &str,
-    ) -> Result<super::state::TaskRuntimeCurrentState, ShadowError> {
-        Ok(self.current_authority(run_id)?.current_state())
-    }
-
-    /// Read-side view of a run: a deleted run reads as absent, matching the
-    /// retired file authority where the run directory no longer exists.
-    fn readable_state(
-        &self,
-        run_id: &str,
-    ) -> Result<Option<super::state::TaskRuntimeCurrentState>, ShadowError> {
-        let state = self.cached_state(run_id)?;
-        if state.deletion.is_some() {
-            return Ok(None);
-        }
-        Ok(Some(state))
-    }
-
-    fn require_state(
-        &self,
-        run_id: &str,
-    ) -> Result<super::state::TaskRuntimeCurrentState, ShadowError> {
-        let state = self.cached_state(run_id)?;
-        if state.deletion.is_some() {
-            return Err(ShadowError::AuthorityClosed(format!(
-                "TaskRuntime run {run_id} was deleted"
-            )));
-        }
-        if state.run().is_none() {
-            return Err(ShadowError::Io(format!(
-                "TaskRuntime run not found: {run_id}"
-            )));
-        }
-        Ok(state)
+        read: impl FnOnce(&super::state::TaskRuntimeCurrentState, &super::super::types::TaskRun) -> T,
+    ) -> Result<T, ShadowError> {
+        self.current_authority(run_id)?.inspect_current(|state| {
+            if state.deletion.is_some() {
+                return Err(ShadowError::AuthorityClosed(format!(
+                    "TaskRuntime run {run_id} was deleted"
+                )));
+            }
+            let run = state
+                .run()
+                .ok_or_else(|| ShadowError::Io(format!("TaskRuntime run not found: {run_id}")))?;
+            Ok(read(state, run))
+        })
     }
 
     /// Stable operation identity of one command.
@@ -374,13 +354,22 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         rows::unsettled_weixin_notification_runs(&self.database, &self.scope_id).map(Some)
     }
 
+    /// 05e：终态通知义务资格（`result_notice_v1`）；无资格行返回 `None`。
+    #[cfg(any(feature = "channels", test))]
+    fn result_notice_obligation(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<super::result_notice::ResultNoticeObligationV1>, ShadowError> {
+        rows::result_notice_obligation(&self.database, run_id)
+    }
+
     #[cfg(test)]
     fn try_attach_event_hook(&self, hook: Arc<dyn Fn(&RuntimeTaskEvent) + Send + Sync>) -> bool {
         self.event_hook.set(hook).is_ok()
     }
 
     fn current_progress(&self, run_id: &str) -> Result<Option<(String, bool)>, ShadowError> {
-        Ok(Some(self.require_state(run_id)?.fold.current_progress()))
+        self.require_current(run_id, |state, _| Some(state.fold.current_progress()))
     }
 
     fn current_native_fact(
@@ -545,7 +534,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
     ) -> Result<(JournalDurabilityStatus, HistoryProjectionApplyStatus), ShadowError> {
         // One SQLite transaction already committed the rows and the receipt, so
         // settlement is the in-table reconcile of this run's current rows.
-        self.require_state(run_id)?;
+        self.require_current(run_id, |_, _| ())?;
         Ok((
             JournalDurabilityStatus::Confirmed,
             HistoryProjectionApplyStatus::Current,
@@ -555,22 +544,21 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
     fn ensure_projections_current(&self, run_id: &str) -> Result<(), ShadowError> {
         // There are no derived files to refresh; reopening the rows when another
         // store moved the run on is the whole reconcile.
-        self.cached_state(run_id)?;
+        self.current_authority(run_id)?;
         Ok(())
     }
 
     fn read_run_state(&self, run_id: &str) -> Result<Option<RunStateSnapshot>, ShadowError> {
-        let Some(state) = self.readable_state(run_id)? else {
-            return Ok(None);
-        };
-        if state.run().is_none() {
-            return Ok(None);
-        }
-        state.run_state().map(Some).map_err(ShadowError::Rebuild)
+        self.current_authority(run_id)?.inspect_current(|state| {
+            if state.deletion.is_some() || state.run().is_none() {
+                return Ok(None);
+            }
+            state.run_state().map(Some).map_err(ShadowError::Rebuild)
+        })
     }
 
     fn read_artifacts_projection(&self, run_id: &str) -> Result<Vec<Artifact>, ShadowError> {
-        if self.readable_state(run_id)?.is_none() {
+        if self.current_authority(run_id)?.is_deleted() {
             return Ok(Vec::new());
         }
         rows::load_artifacts(&self.database, run_id)
@@ -594,7 +582,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         // A deleted run reads as absent, exactly like the retired run directory
         // that no longer existed; history rows stay for evidence but leave the
         // live stream.
-        if self.readable_state(run_id)?.is_none() {
+        if self.current_authority(run_id)?.is_deleted() {
             return Ok(Vec::new());
         }
         rows::load_events_after(&self.database, run_id, after_sequence, None)
@@ -609,7 +597,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        if self.readable_state(run_id)?.is_none() {
+        if self.current_authority(run_id)?.is_deleted() {
             return Ok(Vec::new());
         }
         rows::load_events_after(&self.database, run_id, after_sequence, Some(limit))
@@ -622,17 +610,28 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         rows::query_run_headers(&self.database, &self.scope_id, query).map(Some)
     }
 
+    fn query_run_summaries(
+        &self,
+        query: &super::super::file_store::RunHeaderQuery<'_>,
+    ) -> Result<Option<Vec<super::super::store::RunSummary>>, ShadowError> {
+        rows::query_run_summaries(&self.database, &self.scope_id, query).map(Some)
+    }
+
     fn raw_input_history_snapshot(
         &self,
         run_id: &str,
         requested_cut: Option<u64>,
     ) -> Result<RawInputHistorySnapshot, ShadowError> {
-        let state = self.require_state(run_id)?;
-        let run = state
-            .run()
-            .ok_or_else(|| ShadowError::Io(format!("raw input Run not found: {run_id}")))?;
-        let through_sequence = requested_cut.unwrap_or(state.head_sequence);
-        if through_sequence > state.head_sequence {
+        let (workspace_id, conversation_id, head) =
+            self.require_current(run_id, |state, run| {
+                (
+                    run.workspace_id.clone(),
+                    run.conversation_id.clone(),
+                    state.head_sequence,
+                )
+            })?;
+        let through_sequence = requested_cut.unwrap_or(head);
+        if through_sequence > head {
             return Err(ShadowError::Io(
                 "raw input history is not qualified through this original journal cut".to_string(),
             ));
@@ -646,8 +645,8 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
             let (sequence, line, event) =
                 parse_stored_raw_input_record(value, run_id).map_err(ShadowError::Decode)?;
             if let Some(input) = stored_raw_input_snapshot(&event) {
-                if input.identity.address.workspace_id != run.workspace_id
-                    || input.identity.address.conversation_id != run.conversation_id
+                if input.identity.address.workspace_id != workspace_id
+                    || input.identity.address.conversation_id != conversation_id
                 {
                     return Err(ShadowError::Decode(
                         "raw input address does not belong to the original Run".to_string(),
@@ -673,8 +672,8 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         let mut text = serde_json::to_string(&serde_json::json!({
             "kind": "original_input_history",
             "run_id": run_id,
-            "workspace_id": run.workspace_id,
-            "conversation_id": run.conversation_id,
+            "workspace_id": workspace_id,
+            "conversation_id": conversation_id,
             "journal_identity": journal_identity,
             "last_source_sequence": last_source_sequence,
             "source_records": source_records,

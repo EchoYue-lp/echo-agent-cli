@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ManagedMemoryEntry, ManagedMemoryPage, Workspace } from '../../api/endpoints';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
@@ -246,5 +246,58 @@ describe('ManagedMemorySection', () => {
     expect(screen.queryByRole('textbox', { name: '修订后的记忆' })).toBeNull();
     expect(screen.queryByText('迟到的修改结果')).toBeNull();
     expect(invoke).toHaveBeenCalledTimes(4);
+  });
+
+  it('shows a saved memory whose projection is degraded and retries only the projection', async () => {
+    const initial = page();
+    const active = page({ status: 'active' });
+    const degradedProjection = {
+      authority_scope: 'workspace-a',
+      workspace_generation: 'workspace-a-generation',
+      revision: '7',
+      changed: true,
+      status: 'degraded',
+      primary_bound: true,
+      pool_bound: false,
+      future_bound: false,
+      pending_revision: '8',
+      error: '投影暂不可用',
+    };
+    invoke
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce({
+        status: 'applied',
+        entry: active.entries[0],
+        projection: degradedProjection,
+      })
+      .mockResolvedValueOnce(active)
+      .mockResolvedValueOnce({
+        ...degradedProjection,
+        status: 'settled',
+        changed: true,
+        error: null,
+        pending_revision: null,
+      });
+    render(<ManagedMemorySection />);
+
+    fireEvent.click(await screen.findByRole('button', { name: '确认草稿' }));
+    expect(await screen.findByText(/已保存，但界面显示尚未更新/)).toBeTruthy();
+    const retryButton = await screen.findByRole('button', { name: '重试刷新显示' });
+    await waitFor(() => expect((retryButton as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(retryButton);
+    expect(await screen.findByText('显示已刷新。', {}, { timeout: 3000 })).toBeTruthy();
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+      'list_managed_memories',
+      'mutate_managed_memory',
+      'list_managed_memories',
+      'settle_evolution_memory_projection',
+    ]);
+    expect(invoke.mock.calls[3]?.[1]).toEqual({
+      workspaceId: 'workspace-a',
+      workspaceGeneration: 'workspace-a-generation',
+    });
+    expect(
+      invoke.mock.calls.filter(([command]) => command === 'mutate_managed_memory')
+    ).toHaveLength(1);
   });
 });

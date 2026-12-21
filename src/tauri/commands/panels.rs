@@ -10,9 +10,12 @@ use echo_agent::sandbox::{IsolationLevel, SandboxCommand, SandboxExecutor};
 use echo_agent::tools::permission::{PermissionRule, RuleBehavior, RuleMatcher, RuleSource};
 use echo_agent_app_core::api::auto_memory::AUTO_MEMORY_ENABLED;
 use echo_agent_app_core::api::evolution::{
-    ManagedMemoryAction, ManagedMemoryMutation, ManagedMemoryPage,
+    EvidenceCandidate, ManagedMemoryAction, ManagedMemoryMutation, ManagedMemoryPage,
+    MemoryProjectionSettlementReceipt, ReviewIntegration, ReviewedRuleProposal, ReviewedSkillDraft,
+    RulePromotionError, RulePromotionReceipt, RuleProposalPage, RuleReviewScope,
+    SkillMutationState,
 };
-use echo_agent_app_core::api::state::AuditDecision;
+use echo_agent_app_core::api::state::{AuditDecision, ScopedChatRuntime};
 use echo_agent_app_core::api::structured_extraction::{
     StructuredExtractionError, StructuredExtractionExample, StructuredExtractionOutcome,
     StructuredExtractionRequest, StructuredExtractionValidation,
@@ -23,7 +26,6 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use tauri::Emitter;
 
 struct ScopedEvolutionControl {
     runtime: echo_agent_app_core::api::state::ScopedChatRuntime,
@@ -62,6 +64,199 @@ async fn current_managed_memory_runtime(
     (runtime.execution_scope().workspace_id() == workspace_id
         && runtime.workspace_generation() == workspace_generation)
         .then_some(runtime)
+}
+
+fn non_empty_scope(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn require_evolution_scope<'a>(
+    workspace_id: Option<&'a str>,
+    workspace_generation: Option<&'a str>,
+) -> Result<(&'a str, &'a str), IpcError> {
+    match (
+        non_empty_scope(workspace_id),
+        non_empty_scope(workspace_generation),
+    ) {
+        (Some(workspace_id), Some(workspace_generation)) => {
+            Ok((workspace_id, workspace_generation))
+        }
+        _ => Err(IpcError::Validation(
+            "refresh_required: 缺少原工作区或数据代次，请刷新界面后重试".into(),
+        )),
+    }
+}
+
+fn optional_evolution_scope<'a>(
+    workspace_id: Option<&'a str>,
+    workspace_generation: Option<&'a str>,
+) -> Result<Option<(&'a str, &'a str)>, IpcError> {
+    match (
+        non_empty_scope(workspace_id),
+        non_empty_scope(workspace_generation),
+    ) {
+        (None, None) => Ok(None),
+        (Some(workspace_id), Some(workspace_generation)) => {
+            Ok(Some((workspace_id, workspace_generation)))
+        }
+        _ => Err(IpcError::Validation(
+            "refresh_required: 原工作区或数据代次不完整，请刷新界面后重试".into(),
+        )),
+    }
+}
+
+/// Resolve the original workspace runtime from the request scope instead of the
+/// current GUI focus. A missing scope is a legacy write and must refresh first;
+/// a stale scope never falls back to whatever workspace is focused now.
+async fn scoped_evolution_control(
+    state: &TauriState,
+    workspace_id: Option<&str>,
+    workspace_generation: Option<&str>,
+) -> Result<ScopedEvolutionControl, IpcError> {
+    let (workspace_id, workspace_generation) =
+        require_evolution_scope(workspace_id, workspace_generation)?;
+    let runtime = current_managed_memory_runtime(state, workspace_id, workspace_generation)
+        .await
+        .ok_or_else(|| {
+            IpcError::Validation("scope_mismatch: 原工作区或代次已变更，请刷新".into())
+        })?;
+    let integration = runtime.review_integration().ok_or_else(|| {
+        IpcError::Internal(format!(
+            "Review integration is not configured for workspace '{}'",
+            runtime.execution_scope().workspace_id()
+        ))
+    })?;
+    let generation = integration
+        .lease_generation()
+        .map_err(|error| IpcError::Validation(format!("scope_mismatch: {error}")))?;
+    Ok(ScopedEvolutionControl {
+        runtime,
+        integration,
+        generation,
+    })
+}
+
+/// Legacy read-only fallback for older clients that do not send a scope.
+/// Writes always use `scoped_evolution_control` instead.
+async fn optional_scope_evolution_control(
+    state: &TauriState,
+    workspace_id: Option<&str>,
+    workspace_generation: Option<&str>,
+) -> Result<ScopedEvolutionControl, IpcError> {
+    match optional_evolution_scope(workspace_id, workspace_generation)? {
+        Some((workspace_id, workspace_generation)) => {
+            scoped_evolution_control(state, Some(workspace_id), Some(workspace_generation)).await
+        }
+        None => current_evolution_control(state).await,
+    }
+}
+
+fn parse_expected_evidence_revision(value: &str) -> Result<u64, IpcError> {
+    if value.is_empty()
+        || value.len() > 20
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return Err(IpcError::Validation(
+            "invalid_evidence_witness: expectedRevision 必须是规范 u64 十进制串".into(),
+        ));
+    }
+    value.parse::<u64>().map_err(|_| {
+        IpcError::Validation("invalid_evidence_witness: expectedRevision 超出 u64".into())
+    })
+}
+
+fn parse_evidence_witness<'a>(
+    expected_revision: Option<&str>,
+    expected_fingerprint: Option<&'a str>,
+) -> Result<(u64, &'a str), IpcError> {
+    let expected_revision = expected_revision
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            IpcError::Validation("refresh_required: 缺少候选版次，请刷新后重新审阅".into())
+        })?;
+    let expected_fingerprint = expected_fingerprint
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            IpcError::Validation("refresh_required: 缺少候选摘要，请刷新后重新审阅".into())
+        })?;
+    Ok((
+        parse_expected_evidence_revision(expected_revision)?,
+        expected_fingerprint,
+    ))
+}
+
+fn classify_evidence_action_error(message: &str) -> (&'static str, &'static str) {
+    if message.contains("evidence candidate changed")
+        || message.contains("evidence candidate disappeared before commit")
+    {
+        ("conflict", "stale_candidate")
+    } else if message.contains("not found") {
+        ("conflict", "candidate_gone")
+    } else if message.contains("no applied action to undo")
+        || message.contains("before editing it")
+        || message.contains("cannot edit")
+        || message.contains("cannot be edited")
+        || message.contains("edited content duplicates")
+        || message.contains("edited candidate content cannot be empty")
+    {
+        ("rejected", "invalid_state")
+    } else if message.contains("external memory action in progress") {
+        ("unknown", "busy")
+    } else {
+        ("unknown", "unknown")
+    }
+}
+
+fn evidence_outcome_json(
+    mutation_state: &str,
+    candidate: Option<&EvidenceCandidate>,
+    projection_settlement: Option<&MemoryProjectionSettlementReceipt>,
+    conflict: Option<(&str, &str)>,
+    error: Option<&str>,
+) -> serde_json::Value {
+    json!({
+        "success": matches!(mutation_state, "applied" | "unchanged"),
+        "mutation_state": mutation_state,
+        "candidate": candidate,
+        "projection_settlement": projection_settlement,
+        "conflict": conflict.map(|(code, reason)| json!({"code": code, "reason": reason})),
+        "error": error,
+    })
+}
+
+fn skill_mutation_state_label(state: SkillMutationState) -> &'static str {
+    match state {
+        SkillMutationState::Applied => "applied",
+        SkillMutationState::Unchanged => "unchanged",
+        SkillMutationState::Conflict => "conflict",
+        SkillMutationState::Rejected => "rejected",
+        SkillMutationState::Unknown => "unknown",
+    }
+}
+
+fn skill_conflict_outcome_json(
+    name: &str,
+    mutation_state: &str,
+    code: &str,
+    reason: &str,
+) -> serde_json::Value {
+    json!({
+        "success": false,
+        "name": name,
+        "mutation_state": mutation_state,
+        "projection_state": serde_json::Value::Null,
+        "status": serde_json::Value::Null,
+        "durable_committed": false,
+        "idempotent": false,
+        "loaded_entries": [],
+        "runtime_error": serde_json::Value::Null,
+        "receipt": serde_json::Value::Null,
+        "conflict": {"code": code, "reason": reason},
+        "error": format!("{code}: {reason}"),
+    })
 }
 
 #[tauri::command]
@@ -772,10 +967,11 @@ pub async fn compress_context(
         )
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
-    app.emit("chat://event", &receipt.envelope)
-        .map_err(|error| {
-            IpcError::Internal(format!("compression event delivery failed: {error}"))
-        })?;
+    if !super::chat::emit_chat_envelope(&app, &receipt.envelope) {
+        return Err(IpcError::Internal(
+            "compression event delivery failed".into(),
+        ));
+    }
     Ok(serde_json::json!({
         "success": true,
         "message": format!(
@@ -1095,9 +1291,16 @@ fn curator_status_json(status: echo_agent::evolution::CuratorStatus) -> serde_js
 #[tauri::command]
 pub async fn review_run(
     state: tauri::State<'_, TauriState>,
+    workspace_id: Option<String>,
+    workspace_generation: Option<String>,
     run_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
-    let control = current_evolution_control(&state).await?;
+    let control = scoped_evolution_control(
+        &state,
+        workspace_id.as_deref(),
+        workspace_generation.as_deref(),
+    )
+    .await?;
     let review_lease = control.generation;
     let agent = control.runtime.primary_agent();
     let (llm_client, run_store) = agent
@@ -1144,16 +1347,17 @@ pub async fn review_run(
         Ok(settlement) => settlement,
         Err(error) => {
             return Ok(json!({
-                "success": false,
-                "review_operation_id": operation_id,
-                "run_id": run_id,
-                "actions": [],
-                "nothing_to_save": false,
-                "candidate": null,
-                "evidence_candidate": null,
-                "error": error,
-                "projection_settlement": null,
-            }));
+                    "success": false,
+                    "review_operation_id": operation_id,
+            "observed_scope":{"workspace_id":control.runtime.execution_scope().workspace_id(),"workspace_generation":control.runtime.workspace_generation()},
+                    "run_id": run_id,
+                    "actions": [],
+                    "nothing_to_save": false,
+                    "candidate": null,
+                    "evidence_candidate": null,
+                    "error": error,
+                    "projection_settlement": null,
+                }));
         }
     };
     let projection_settlement = if settlement.evidence_candidate.is_some() {
@@ -1166,6 +1370,7 @@ pub async fn review_run(
     Ok(json!({
         "success": outcome.error.is_none(),
         "review_operation_id": settlement.operation_id,
+        "observed_scope":{"workspace_id":control.runtime.execution_scope().workspace_id(),"workspace_generation":control.runtime.workspace_generation()},
         "run_id": outcome.run_id,
         "actions": outcome.actions,
         "nothing_to_save": outcome.nothing_to_save,
@@ -1179,6 +1384,8 @@ pub async fn review_run(
 #[tauri::command]
 pub async fn get_review_receipt(
     state: tauri::State<'_, TauriState>,
+    workspace_id: Option<String>,
+    workspace_generation: Option<String>,
     operation_id: String,
 ) -> Result<serde_json::Value, IpcError> {
     if operation_id.trim().is_empty() {
@@ -1186,18 +1393,36 @@ pub async fn get_review_receipt(
             "review operation_id is required".into(),
         ));
     }
-    let control = current_evolution_control(&state).await?;
+    let control = scoped_evolution_control(
+        &state,
+        workspace_id.as_deref(),
+        workspace_generation.as_deref(),
+    )
+    .await?;
     let receipt = control
         .generation
         .background_review_receipt(&operation_id)
         .map_err(IpcError::Internal)?
         .ok_or_else(|| IpcError::NotFound("Review receipt not found".into()))?;
+    if receipt.operation_id != operation_id
+        || receipt.authority_scope != control.runtime.execution_scope().workspace_id()
+        || receipt.workspace_generation != control.runtime.workspace_generation()
+    {
+        return Err(IpcError::Validation(
+            "scope_mismatch: 审查回执的原身份已变化".into(),
+        ));
+    }
     Ok(json!(receipt))
 }
 
 #[tauri::command]
 pub async fn list_evidence_candidates(
     state: tauri::State<'_, TauriState>,
+    workspace_id: Option<String>,
+    workspace_generation: Option<String>,
+    after: Option<String>,
+    limit: Option<usize>,
+    candidate_id: Option<String>,
     status: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     use echo_agent_app_core::api::evolution::EvidenceReviewFilter;
@@ -1212,50 +1437,120 @@ pub async fn list_evidence_candidates(
             )));
         }
     };
-    let control = current_evolution_control(&state).await?;
+    if candidate_id.is_some() || after.is_some() || limit.is_some() {
+        require_evolution_scope(workspace_id.as_deref(), workspace_generation.as_deref())?;
+    }
+    let control = optional_scope_evolution_control(
+        &state,
+        workspace_id.as_deref(),
+        workspace_generation.as_deref(),
+    )
+    .await?;
+    let observed_scope = json!({
+        "workspace_id": control.runtime.execution_scope().workspace_id(),
+        "workspace_generation": control.runtime.workspace_generation(),
+    });
     let store = control.generation.evidence_store();
-    let candidates: Vec<_> = store
-        .review_items()
-        .map_err(IpcError::Internal)?
-        .into_iter()
-        .filter(|candidate| filter.matches(candidate))
-        .collect();
+    let (candidates, next) = if let Some(id) = candidate_id {
+        if id.trim().is_empty() || after.is_some() || limit.is_some() {
+            return Err(IpcError::Validation("invalid candidate lookup".into()));
+        }
+        (
+            store
+                .review_item(&id)
+                .map_err(IpcError::Internal)?
+                .into_iter()
+                .collect::<Vec<_>>(),
+            None,
+        )
+    } else if limit.is_some() || after.is_some() {
+        store
+            .review_page(filter, after.as_deref(), limit.unwrap_or(32))
+            .map_err(IpcError::Internal)?
+    } else {
+        (
+            store
+                .review_items()
+                .map_err(IpcError::Internal)?
+                .into_iter()
+                .filter(|candidate| filter.matches(candidate))
+                .collect::<Vec<_>>(),
+            None,
+        )
+    };
     Ok(json!({
         "candidates": candidates,
+        "next":next,
         "count": candidates.len(),
         "path": store.path().display().to_string(),
+        "observed_scope": observed_scope,
     }))
 }
 
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the existing Tauri IPC fields plus the original scope and candidate witness"
+)]
 pub async fn evidence_candidate_action(
     state: tauri::State<'_, TauriState>,
+    workspace_id: Option<String>,
+    workspace_generation: Option<String>,
     action: String,
     candidate_id: String,
+    expected_revision: Option<String>,
+    expected_fingerprint: Option<String>,
     content: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
-    let control = current_evolution_control(&state).await?;
-    let evidence_lease = control.generation;
-    let store = evidence_lease.evidence_store();
-    let candidate = match action.as_str() {
-        "edit" => store
-            .edit(&candidate_id, content.as_deref().unwrap_or_default())
-            .map_err(IpcError::Internal)?,
-        "reject" => store.reject(&candidate_id).map_err(IpcError::Internal)?,
+    let control = scoped_evolution_control(
+        &state,
+        workspace_id.as_deref(),
+        workspace_generation.as_deref(),
+    )
+    .await?;
+    let (witness_revision, witness_fingerprint) = parse_evidence_witness(
+        expected_revision.as_deref(),
+        expected_fingerprint.as_deref(),
+    )?;
+    let store = control.generation.evidence_store();
+    let before = store
+        .review_item(&candidate_id)
+        .map_err(|error| IpcError::Internal(format!("read_failed: {error}")))?;
+    let Some(before) = before else {
+        return Ok(evidence_outcome_json(
+            "conflict",
+            None,
+            None,
+            Some(("candidate_gone", "原候选已不存在，请刷新后重新审阅")),
+            None,
+        ));
+    };
+    if before.candidate.revision != witness_revision
+        || before.candidate.fingerprint != witness_fingerprint
+    {
+        return Ok(evidence_outcome_json(
+            "conflict",
+            Some(&before.candidate),
+            None,
+            Some(("stale_candidate", "原候选已更新，请刷新并重新审阅后再操作")),
+            None,
+        ));
+    }
+    let store = store.with_expected_candidate(&candidate_id, witness_revision, witness_fingerprint);
+    let candidate_result: Result<EvidenceCandidate, String> = match action.as_str() {
+        "edit" => store.edit(&candidate_id, content.as_deref().unwrap_or_default()),
+        "reject" => store.reject(&candidate_id),
         "accept" | "undo" => {
-            let layer_manager = evidence_lease
+            let layer_manager = control
+                .generation
                 .layer_manager()
                 .map_err(|error| IpcError::Internal(error.to_string()))?;
             if action == "accept" {
                 store
                     .accept(&candidate_id, content.as_deref(), &layer_manager)
                     .await
-                    .map_err(IpcError::Internal)?
             } else {
-                store
-                    .undo(&candidate_id, &layer_manager)
-                    .await
-                    .map_err(IpcError::Internal)?
+                store.undo(&candidate_id, &layer_manager).await
             }
         }
         other => {
@@ -1264,21 +1559,56 @@ pub async fn evidence_candidate_action(
             )));
         }
     };
-    let projection_settlement = evidence_lease.settle_hot_memory_projection().await;
-    Ok(json!({
-        "success": true,
-        "candidate": candidate,
-        "projection_settlement": projection_settlement,
-    }))
+    match candidate_result {
+        Ok(candidate) => {
+            let projection_settlement = control.generation.settle_hot_memory_projection().await;
+            let mutation_state = if candidate.revision == before.candidate.revision {
+                "unchanged"
+            } else {
+                "applied"
+            };
+            Ok(evidence_outcome_json(
+                mutation_state,
+                Some(&candidate),
+                Some(&projection_settlement),
+                None,
+                None,
+            ))
+        }
+        Err(error) => {
+            let (mutation_state, code) = classify_evidence_action_error(&error);
+            Ok(evidence_outcome_json(
+                mutation_state,
+                None,
+                None,
+                Some((code, error.as_str())),
+                Some(error.as_str()),
+            ))
+        }
+    }
 }
 
 #[tauri::command]
 pub async fn curator_action(
     state: tauri::State<'_, TauriState>,
+    workspace_id: Option<String>,
+    workspace_generation: Option<String>,
     action: String,
     skill_name: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
-    let control = current_evolution_control(&state).await?;
+    let scoped =
+        optional_evolution_scope(workspace_id.as_deref(), workspace_generation.as_deref())?;
+    if scoped.is_none() && action != "status" {
+        return Err(IpcError::Validation(
+            "refresh_required: 请刷新后带原工作区重试技能操作".into(),
+        ));
+    }
+    let control = match scoped {
+        Some((workspace_id, workspace_generation)) => {
+            scoped_evolution_control(&state, Some(workspace_id), Some(workspace_generation)).await?
+        }
+        None => current_evolution_control(&state).await?,
+    };
     let curator = control.integration.curator();
     match action.as_str() {
         "status" => Ok(json!({
@@ -1362,8 +1692,15 @@ pub async fn curator_action(
 #[tauri::command]
 pub async fn get_evolution_dashboard(
     state: tauri::State<'_, TauriState>,
+    workspace_id: Option<String>,
+    workspace_generation: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
-    let control = current_evolution_control(&state).await?;
+    let control = optional_scope_evolution_control(
+        &state,
+        workspace_id.as_deref(),
+        workspace_generation.as_deref(),
+    )
+    .await?;
     let run_store = control
         .runtime
         .primary_agent()
@@ -1389,65 +1726,339 @@ pub async fn get_evolution_dashboard(
     }))
 }
 
-/// 返回「记忆 → AGENTS.md 规则」的晋升候选列表(高置信 + 满足 age/type 门槛)。
-///
-/// 这是 review gate 的「展示」侧:用户在 EvolutionPanel 看到候选(置信度/
-/// 类型/规则文本),决定是否采纳。采纳走 `promote_rule` —— 只有用户点按钮
-/// 才会写 AGENTS.md,agent 不会静默改规则。复刻 CLI 的两步式
-/// (src/cli/cmd_impls/evolution.rs:1297 scan)。
+/// 旧页面只读兼容。无版本的展示结果不具备采纳资格。
 #[tauri::command]
 pub async fn scan_rule_proposals(
     state: tauri::State<'_, TauriState>,
 ) -> Result<serde_json::Value, IpcError> {
-    let control = current_evolution_control(&state).await?;
-    let proposals = control
-        .integration
+    let runtime = state
+        .app_state
+        .current_control_runtime()
+        .await
+        .map_err(|_| rule_error(RulePromotionError::ScopeMismatch))?;
+    let integration = runtime
+        .review_integration()
+        .ok_or_else(|| IpcError::Internal("原工作区的审核服务不可用".into()))?;
+    let proposals = integration
         .scan_rule_proposals()
         .await
-        .map_err(|error| IpcError::Internal(error.to_string()))?;
+        .map_err(rule_read_error)?;
 
     Ok(json!({ "proposals": proposals, "count": proposals.len() }))
 }
 
-/// 采纳一条规则候选:按 memory_key 找到候选,写 AGENTS.md `## Rules` 段,
-/// 并在原记忆打 `<!-- PROMOTED_TO_RULE -->` 标记防重复。
-///
-/// review gate 的「执行」侧 —— 由用户在前端点「采纳」触发,不经此路径
-/// 不会改 AGENTS.md。复刻 CLI (evolution.rs:1338 promote_rule)。
+/// 旧客户端只传键名。直接拒绝，不能先扫描当前工作区再替用户选中同名项。
 #[tauri::command]
-pub async fn promote_rule(
+pub async fn promote_rule() -> Result<(), IpcError> {
+    Err(rule_error(RulePromotionError::RefreshRequired))
+}
+
+fn rule_error(error: RulePromotionError) -> IpcError {
+    let reason = match error {
+        RulePromotionError::RefreshRequired => "refresh_required: 请刷新规则候选后重新审阅",
+        RulePromotionError::ScopeMismatch => "scope_mismatch: 工作区或审核代次已变更，请刷新",
+        RulePromotionError::Conflict { reason, .. }
+            if matches!(reason.as_str(), "source_changed" | "file_changed") =>
+        {
+            "conflict: 记忆或规则文件已变更，请刷新核对"
+        }
+        RulePromotionError::Security(_) => "rejected: 规则未通过安全检查",
+        RulePromotionError::Preflight(_) => "preflight_failed: 规则预检未通过，请修复后刷新",
+        RulePromotionError::Blocked => "review_blocked: 请重新加载并核对原有未完成操作",
+        RulePromotionError::NotApplied => "not_applied: 原文件或记忆已变化，规则未写入，请重新审阅",
+        // 准备后也可能发生冲突，此时不能声称没有写入。
+        RulePromotionError::Conflict { .. } => "receipt_required: 操作状态冲突，请核对原回执",
+        _ => return IpcError::Internal("无法确认规则操作结果，请核对原回执".into()),
+    };
+    IpcError::Validation(reason.into())
+}
+
+fn rule_read_error(error: RulePromotionError) -> IpcError {
+    match error {
+        RulePromotionError::ScopeMismatch | RulePromotionError::RefreshRequired => {
+            rule_error(error)
+        }
+        _ => IpcError::Internal("read_failed: 无法读取原工作区的规则候选".into()),
+    }
+}
+
+// 保留原运行时到调用结算。规则接口自取不触发待办刷新的审核租约。
+async fn rule_owner(
+    state: &TauriState,
+    workspace_id: &str,
+    workspace_generation: &str,
+) -> Result<(ScopedChatRuntime, Arc<ReviewIntegration>), IpcError> {
+    let runtime = current_managed_memory_runtime(state, workspace_id, workspace_generation)
+        .await
+        .ok_or_else(|| rule_error(RulePromotionError::ScopeMismatch))?;
+    let integration = runtime
+        .review_integration()
+        .ok_or_else(|| IpcError::Internal("原工作区的审核服务不可用".into()))?;
+    Ok((runtime, integration))
+}
+
+#[tauri::command]
+pub async fn list_rule_proposals(
     state: tauri::State<'_, TauriState>,
-    memory_key: String,
-) -> Result<serde_json::Value, IpcError> {
-    let control = current_evolution_control(&state).await?;
-    // 找到对应候选(scan 已过置信度/age/type 门槛)
-    let proposal = control
-        .integration
-        .scan_rule_proposals()
+    workspace_id: String,
+    workspace_generation: String,
+    after: Option<String>,
+) -> Result<RuleProposalPage, IpcError> {
+    let (_runtime, integration) = rule_owner(&state, &workspace_id, &workspace_generation).await?;
+    let page = integration
+        .list_rule_proposals(after.as_deref(), 50)
         .await
-        .map_err(|error| IpcError::Internal(error.to_string()))?
-        .into_iter()
-        .find(|p| p.memory_key == memory_key)
-        .ok_or_else(|| {
-            IpcError::NotFound(format!(
-                "Memory '{memory_key}' not found or does not meet promotion criteria"
-            ))
-        })?;
+        .map_err(rule_read_error)?;
+    if page.observed_scope.workspace_id != workspace_id
+        || page.observed_scope.workspace_generation != workspace_generation
+    {
+        return Err(rule_error(RulePromotionError::ScopeMismatch));
+    }
+    Ok(page)
+}
 
-    let receipt = control
-        .integration
-        .promote_rule(&proposal)
+#[tauri::command]
+pub async fn promote_reviewed_rule(
+    state: tauri::State<'_, TauriState>,
+    reviewed: ReviewedRuleProposal,
+) -> Result<RulePromotionReceipt, IpcError> {
+    let scope = &reviewed.scope;
+    let (_runtime, integration) =
+        rule_owner(&state, &scope.workspace_id, &scope.workspace_generation)
+            .await
+            .map_err(|error| match error {
+                IpcError::Internal(_) => IpcError::Validation(
+                    "preflight_failed: 原工作区的审核服务不可用，请刷新".into(),
+                ),
+                other => other,
+            })?;
+    integration
+        .promote_reviewed_rule(&reviewed)
         .await
-        .map_err(|error| IpcError::Internal(format!("Failed to promote rule: {error}")))?;
-    let projection_settlement = control.generation.settle_hot_memory_projection().await;
+        .map_err(rule_error)
+}
 
-    Ok(json!({
-        "success": true,
-        "memory_key": memory_key,
-        "rule_text": proposal.rule_text,
-        "promotion_id": receipt.promotion_id,
-        "projection_settlement": projection_settlement,
-    }))
+#[tauri::command]
+pub async fn rule_promotion_receipt(
+    state: tauri::State<'_, TauriState>,
+    scope: RuleReviewScope,
+    promotion_id: String,
+) -> Result<Option<RulePromotionReceipt>, IpcError> {
+    let (_runtime, integration) =
+        rule_owner(&state, &scope.workspace_id, &scope.workspace_generation).await?;
+    integration
+        .rule_promotion_receipt(&scope, &promotion_id)
+        .await
+        .map_err(rule_error)
+}
+
+#[tauri::command]
+pub async fn refresh_rule_projection(
+    state: tauri::State<'_, TauriState>,
+    scope: RuleReviewScope,
+    promotion_id: String,
+) -> Result<RulePromotionReceipt, IpcError> {
+    let (_runtime, integration) =
+        rule_owner(&state, &scope.workspace_id, &scope.workspace_generation).await?;
+    integration
+        .refresh_rule_projection(&scope, &promotion_id)
+        .await
+        .map_err(rule_error)
+}
+
+#[cfg(test)]
+#[test]
+fn rule_errors_distinguish_non_admission_from_uncertain_projection() {
+    for (error, code) in [
+        (
+            RulePromotionError::Preflight("private-path".into()),
+            "preflight_failed:",
+        ),
+        (RulePromotionError::Blocked, "review_blocked:"),
+        (RulePromotionError::NotApplied, "not_applied:"),
+    ] {
+        let message = rule_error(error).to_string();
+        assert!(message.starts_with(code));
+        assert!(!message.contains("private-path"));
+    }
+    assert!(matches!(
+        rule_error(RulePromotionError::Projection("private-path".into())),
+        IpcError::Internal(reason) if !reason.contains("private-path")
+    ));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unversioned_rule_click_requires_refresh_without_a_runtime() {
+    assert!(
+        matches!(promote_rule().await, Err(IpcError::Validation(reason)) if reason.starts_with("refresh_required"))
+    );
+}
+
+#[cfg(test)]
+mod evolution_scope_tests {
+    use super::*;
+
+    #[test]
+    fn evolution_scope_requires_workspace_and_generation() {
+        assert!(
+            matches!(require_evolution_scope(None, None), Err(IpcError::Validation(reason)) if reason.starts_with("refresh_required"))
+        );
+        assert!(require_evolution_scope(Some(" "), Some("g")).is_err());
+        assert!(require_evolution_scope(Some("w"), None).is_err());
+        assert_eq!(
+            require_evolution_scope(Some(" w "), Some(" g ")).unwrap_or(("", "")),
+            ("w", "g")
+        );
+    }
+
+    #[test]
+    fn optional_evolution_scope_allows_legacy_reads_and_rejects_half_scope() {
+        assert!(matches!(optional_evolution_scope(None, None), Ok(None)));
+        assert_eq!(
+            optional_evolution_scope(Some("w"), Some("g"))
+                .ok()
+                .flatten(),
+            Some(("w", "g"))
+        );
+        assert!(optional_evolution_scope(Some("w"), None).is_err());
+    }
+
+    #[test]
+    fn evidence_expected_revision_accepts_only_canonical_decimal() {
+        for value in ["0", "3", "9007199254740993", "18446744073709551615"] {
+            assert!(parse_expected_evidence_revision(value).is_ok(), "{value}");
+        }
+        for value in [
+            "",
+            "01",
+            "+1",
+            "-1",
+            "1e2",
+            "1.0",
+            " 3",
+            "18446744073709551616",
+            "abc",
+        ] {
+            assert!(parse_expected_evidence_revision(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn evidence_witness_requires_revision_and_fingerprint() {
+        assert!(
+            matches!(parse_evidence_witness(None, Some("fp")), Err(IpcError::Validation(reason)) if reason.starts_with("refresh_required"))
+        );
+        assert!(
+            matches!(parse_evidence_witness(Some("3"), None), Err(IpcError::Validation(reason)) if reason.starts_with("refresh_required"))
+        );
+        assert!(matches!(
+            parse_evidence_witness(Some("3"), Some("  ")),
+            Err(IpcError::Validation(reason)) if reason.starts_with("refresh_required")
+        ));
+        assert_eq!(
+            parse_evidence_witness(Some("3"), Some("fp-1")).ok(),
+            Some((3, "fp-1"))
+        );
+    }
+
+    #[test]
+    fn evidence_conflict_classifier_preserves_original_reason() {
+        assert_eq!(
+            classify_evidence_action_error("evidence candidate changed; refresh before applying"),
+            ("conflict", "stale_candidate")
+        );
+        assert_eq!(
+            classify_evidence_action_error("evidence candidate 'ec_1' not found"),
+            ("conflict", "candidate_gone")
+        );
+        assert_eq!(
+            classify_evidence_action_error("candidate has no applied action to undo"),
+            ("rejected", "invalid_state")
+        );
+        assert_eq!(
+            classify_evidence_action_error(
+                "candidate has an external memory action in progress; retry after it settles"
+            ),
+            ("unknown", "busy")
+        );
+        assert_eq!(
+            classify_evidence_action_error("unexpected store failure"),
+            ("unknown", "unknown")
+        );
+    }
+
+    #[test]
+    fn evidence_outcome_keeps_original_conflict_and_projection_state() {
+        let reason = "evidence candidate changed; refresh before applying";
+        let outcome = evidence_outcome_json(
+            "conflict",
+            None,
+            None,
+            Some(("stale_candidate", reason)),
+            Some(reason),
+        );
+        assert_eq!(outcome["success"].as_bool(), Some(false));
+        assert_eq!(outcome["mutation_state"].as_str(), Some("conflict"));
+        assert_eq!(
+            outcome["conflict"]["code"].as_str(),
+            Some("stale_candidate")
+        );
+        assert_eq!(outcome["conflict"]["reason"].as_str(), Some(reason));
+        assert_eq!(outcome["error"].as_str(), Some(reason));
+        assert!(outcome["candidate"].is_null());
+    }
+
+    #[test]
+    fn skill_mutation_states_map_to_the_shared_vocabulary() {
+        assert_eq!(
+            skill_mutation_state_label(SkillMutationState::Applied),
+            "applied"
+        );
+        assert_eq!(
+            skill_mutation_state_label(SkillMutationState::Unchanged),
+            "unchanged"
+        );
+        assert_eq!(
+            skill_mutation_state_label(SkillMutationState::Conflict),
+            "conflict"
+        );
+        assert_eq!(
+            skill_mutation_state_label(SkillMutationState::Rejected),
+            "rejected"
+        );
+        assert_eq!(
+            skill_mutation_state_label(SkillMutationState::Unknown),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn skill_conflict_outcome_keeps_the_original_code_and_reason() {
+        let reason = "Skill candidate changed since it was shown";
+        let outcome =
+            skill_conflict_outcome_json("draft-x", "conflict", "candidate_changed", reason);
+        assert_eq!(outcome["success"].as_bool(), Some(false));
+        assert_eq!(outcome["mutation_state"].as_str(), Some("conflict"));
+        assert!(outcome["projection_state"].is_null());
+        assert_eq!(
+            outcome["conflict"]["code"].as_str(),
+            Some("candidate_changed")
+        );
+        assert_eq!(outcome["conflict"]["reason"].as_str(), Some(reason));
+        assert!(
+            outcome["error"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("candidate_changed: "))
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_skill_activation_requires_refresh_without_a_runtime() {
+        assert!(
+            matches!(activate_skill_draft("draft-x".into()).await, Err(IpcError::Validation(reason)) if reason.starts_with("refresh_required"))
+        );
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1525,23 +2136,180 @@ pub async fn scan_skill_candidates(
     Ok(json!({ "candidates": candidates, "count": candidates.len() }))
 }
 
-/// 为一个候选生成草稿 SKILL.md(review gate:用户触发才生成)。
+/// 只重试热记忆提示词投影，不重写已经确认的记忆/规则/候选。
+#[tauri::command]
+pub async fn settle_evolution_memory_projection(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+) -> Result<serde_json::Value, IpcError> {
+    let control =
+        scoped_evolution_control(&state, Some(&workspace_id), Some(&workspace_generation)).await?;
+    let receipt = control.generation.settle_hot_memory_projection().await;
+    serde_json::to_value(receipt).map_err(|error| IpcError::Internal(error.to_string()))
+}
+
+/// 列出技能候选及用户所见的文件摘要（`ReviewedSkillDraft`）。
 ///
-/// ReviewConfig.auto_generate_drafts 默认 false —— 草稿不会自动生成。本 command
-/// 让用户显式触发:点「生成草稿」→ SkillDraftGenerator 写 _drafts/<name>/SKILL.md
-/// + curator 状态 Candidate→Draft。
+/// 08a 的 `list_skill_drafts` 只给摘要，不给旧 `scan_skill_candidates` 的
+/// 展示字段；这里在同一原 scope 的 lease 上补读 candidate memory 的展示值。
+/// 展示字段不参与写入身份；读错不吞成空列表。
+#[tauri::command]
+pub async fn list_skill_drafts(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+) -> Result<serde_json::Value, IpcError> {
+    let control =
+        scoped_evolution_control(&state, Some(&workspace_id), Some(&workspace_generation)).await?;
+    let observed_scope = control
+        .generation
+        .skill_review_scope()
+        .map_err(|error| IpcError::Internal(format!("read_failed: {error}")))?;
+    let drafts = control
+        .generation
+        .list_skill_drafts()
+        .await
+        .map_err(|error| IpcError::Internal(format!("read_failed: {error}")))?;
+    if drafts.iter().any(|draft| draft.scope != observed_scope) {
+        return Err(IpcError::Validation(
+            "scope_mismatch: 技能候选范围不一致，请刷新".into(),
+        ));
+    }
+    let typed = echo_agent::memory::TypedMemoryStore::new(control.generation.memory_store());
+    let entries = typed
+        .list_typed(
+            echo_agent::evolution::candidate::CANDIDATE_NAMESPACE,
+            &echo_agent::memory::MemoryFilter::new(),
+        )
+        .await
+        .map_err(|error| IpcError::Internal(format!("read_failed: {error}")))?;
+    let mut display: std::collections::HashMap<String, (String, usize, String, f32)> =
+        std::collections::HashMap::new();
+    for entry in entries {
+        let (description, sample_count, source_type) =
+            serde_json::from_str::<echo_agent::evolution::SkillCandidate>(&entry.content)
+                .map(|candidate| {
+                    (
+                        candidate.description,
+                        candidate.sample_count,
+                        format!("{:?}", candidate.source_type),
+                    )
+                })
+                .unwrap_or_else(|_| {
+                    (
+                        entry.content.chars().take(80).collect::<String>(),
+                        0,
+                        "unknown".to_string(),
+                    )
+                });
+        display.insert(
+            entry.key,
+            (
+                description,
+                sample_count,
+                source_type,
+                entry.meta.confidence,
+            ),
+        );
+    }
+    let items: Vec<serde_json::Value> = drafts
+        .into_iter()
+        .map(|draft| {
+            let (description, sample_count, source_type, confidence) = display
+                .get(&draft.name)
+                .cloned()
+                .unwrap_or_else(|| (String::new(), 0, "unknown".to_string(), 0.0));
+            json!({
+                "scope": draft.scope,
+                "name": draft.name,
+                "candidate_sha256": draft.candidate_sha256,
+                "draft": draft.draft,
+                "active": draft.active,
+                "lifecycle": draft.lifecycle,
+                "description": description,
+                "sample_count": sample_count,
+                "source_type": source_type,
+                "confidence": confidence,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "observed_scope": observed_scope,
+        "items": items,
+    }))
+}
+
+/// 只为用户看到的原候选生成草稿。`candidateSha256` 必须与当前列表一致。
 #[tauri::command]
 pub async fn generate_skill_draft(
     state: tauri::State<'_, TauriState>,
+    workspace_id: Option<String>,
+    workspace_generation: Option<String>,
     name: String,
+    candidate_sha256: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
-    let control = current_evolution_control(&state).await?;
-    let generation = control.generation;
-    let agent = control.runtime.primary_agent();
-    let result = generation
-        .generate_skill_draft(&name, "eko:gui-user")
+    let control = scoped_evolution_control(
+        &state,
+        workspace_id.as_deref(),
+        workspace_generation.as_deref(),
+    )
+    .await?;
+    let candidate_sha256 = candidate_sha256
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            IpcError::Validation("refresh_required: 缺少技能候选摘要，请刷新后重新审阅".into())
+        })?;
+    let drafts = control
+        .generation
+        .list_skill_drafts()
         .await
-        .map_err(|e| IpcError::Internal(format!("Failed to generate draft: {e}")))?;
+        .map_err(|error| IpcError::Internal(format!("read_failed: {error}")))?;
+    let Some(reviewed) = drafts
+        .iter()
+        .find(|draft| draft.name.as_str() == name.as_str())
+    else {
+        return Ok(skill_conflict_outcome_json(
+            &name,
+            "conflict",
+            "candidate_gone",
+            "Skill candidate no longer exists; reload the skill list",
+        ));
+    };
+    if reviewed.candidate_sha256 != candidate_sha256 {
+        return Ok(skill_conflict_outcome_json(
+            &name,
+            "conflict",
+            "candidate_changed",
+            "Skill candidate changed since it was shown; reload the skill list",
+        ));
+    }
+    let agent = control.runtime.primary_agent();
+    let (result, receipt) = match control
+        .generation
+        .generate_reviewed_skill_draft(reviewed, "eko:gui-user")
+        .await
+    {
+        Ok(done) => done,
+        Err(error)
+            if ["candidate_changed:", "draft_changed:", "state_changed:"]
+                .iter()
+                .any(|prefix| error.starts_with(prefix)) =>
+        {
+            return Ok(skill_conflict_outcome_json(
+                &name,
+                "conflict",
+                "state_changed",
+                "Skill changed since review; reload the skill list",
+            ));
+        }
+        Err(error) => {
+            return Err(IpcError::Internal(format!(
+                "Failed to generate draft: {error}"
+            )));
+        }
+    };
 
     echo_agent_app_core::api::evolution::fire_evolution_hook(
         &agent,
@@ -1554,51 +2322,116 @@ pub async fn generate_skill_draft(
         "success": true,
         "name": result.name,
         "path": result.skill_md_path.to_string_lossy(),
+        "mutation_state": skill_mutation_state_label(receipt.mutation_state),
+        "receipt": receipt.receipt,
+        "conflict": null,
+        "error": null,
     }))
 }
 
-/// 激活一个草稿技能:复制 _drafts/<name>/ → skills/<name>/,并 curator
-/// 状态 Draft→Active。激活后技能进入 DiscoveryScope::Project 扫描路径,下次
-/// agent 启动/技能重载时自动加载。review gate:用户显式触发才激活。
+/// 激活用户看到的那个 reviewed 技能草稿（原 scope + 候选/草稿/激活摘要）。
+///
+/// 先直接调用 08a 的 `activate_reviewed_skill` 取得 typed conflict；成功后
+/// 再调 `publish_reviewed_curated_skill` 做运行时加载（其内部重放同一
+/// request_id 得到 Unchanged，不写第二批）。投影失败是可观察的 degraded，
+/// 不退回成“未激活”。
 #[tauri::command]
-pub async fn activate_skill_draft(
+pub async fn activate_reviewed_skill_draft(
     state: tauri::State<'_, TauriState>,
-    name: String,
+    workspace_id: String,
+    workspace_generation: String,
+    reviewed: ReviewedSkillDraft,
 ) -> Result<serde_json::Value, IpcError> {
-    let runtime = state
-        .app_state
-        .current_control_runtime()
-        .await
-        .map_err(|error| IpcError::Validation(error.to_string()))?;
-    let generation = runtime
-        .review_integration()
-        .ok_or_else(|| {
-            IpcError::Internal(format!(
-                "Review integration is not configured for workspace '{}'",
-                runtime.execution_scope().workspace_id()
-            ))
-        })?
-        .lease_generation()
-        .map_err(|error| IpcError::Validation(error.to_string()))?;
-    let receipt = state
+    let control =
+        scoped_evolution_control(&state, Some(&workspace_id), Some(&workspace_generation)).await?;
+    let observed_scope = control
+        .generation
+        .skill_review_scope()
+        .map_err(|error| IpcError::Internal(format!("read_failed: {error}")))?;
+    if reviewed.scope != observed_scope {
+        return Err(IpcError::Validation(
+            "scope_mismatch: 原技能审核范围已变更，请刷新".into(),
+        ));
+    }
+    let name = reviewed.name.clone();
+    let ScopedEvolutionControl {
+        runtime,
+        generation,
+        ..
+    } = control;
+    let first = generation
+        .activate_reviewed_skill(&reviewed, "eko:user-publish-curated-skill")
+        .await;
+    let mutation_state = skill_mutation_state_label(first.mutation_state);
+    if matches!(
+        first.mutation_state,
+        SkillMutationState::Conflict | SkillMutationState::Rejected | SkillMutationState::Unknown
+    ) {
+        let code = first
+            .conflict
+            .as_ref()
+            .map(|conflict| conflict.code.as_str())
+            .unwrap_or("unknown");
+        let reason = first
+            .conflict
+            .as_ref()
+            .map(|conflict| conflict.reason.as_str())
+            .unwrap_or("Skill activation did not settle");
+        return Ok(skill_conflict_outcome_json(
+            &name,
+            mutation_state,
+            code,
+            reason,
+        ));
+    }
+    let first_receipt = first.receipt;
+    let first_idempotent = first.idempotent;
+    let publication = state
         .app_state
         .extension_control
-        .publish_curated_skill(&state.app_state, Some(&runtime), generation, &name)
-        .await
-        .map_err(|error| IpcError::Internal(format!("Failed to promote Skill: {error}")))?;
-    let success = receipt.status
-        == echo_agent_app_core::api::extension_control::SkillSettlementStatus::Settled;
+        .publish_reviewed_curated_skill(&state.app_state, Some(&runtime), generation, reviewed)
+        .await;
+    match publication {
+        Ok(receipt) => Ok(json!({
+            "success": true,
+            "name": receipt.name,
+            "active_path": receipt.active_path,
+            "durable_committed": receipt.durable_committed,
+            "idempotent": first_idempotent || receipt.idempotent,
+            "mutation_state": mutation_state,
+            "projection_state": receipt.projection_state,
+            "status": receipt.status,
+            "receipt": first_receipt.or(receipt.receipt),
+            "loaded_entries": receipt.loaded_entries,
+            "runtime_error": receipt.runtime_error,
+            "conflict": null,
+            "error": null,
+        })),
+        Err(error) => Ok(json!({
+            "success": true,
+            "name": name,
+            "durable_committed": true,
+            "idempotent": first_idempotent,
+            "mutation_state": mutation_state,
+            "projection_state": "degraded",
+            "status": "degraded",
+            "receipt": first_receipt,
+            "loaded_entries": [],
+            "runtime_error": error.to_string(),
+            "conflict": null,
+            "error": null,
+        })),
+    }
+}
 
-    Ok(json!({
-        "success": success,
-        "status": receipt.status,
-        "name": receipt.name,
-        "path": receipt.active_path,
-        "durable_committed": receipt.durable_committed,
-        "idempotent": receipt.idempotent,
-        "loaded_entries": receipt.loaded_entries,
-        "runtime_error": receipt.runtime_error,
-    }))
+/// 旧的 name-only 激活入口已退役：它无法证明用户看到的是哪个候选/草稿/激活
+/// 文件。与 `promote_rule` 同形，明确要求刷新后用 reviewed 版本。
+#[tauri::command]
+pub async fn activate_skill_draft(name: String) -> Result<serde_json::Value, IpcError> {
+    let _ = name;
+    Err(IpcError::Validation(
+        "refresh_required: 请刷新技能候选后用带摘要的激活请求".into(),
+    ))
 }
 
 // ════════════════════════════════════════════════════════════════════════════

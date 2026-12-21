@@ -15,6 +15,7 @@ use echo_agent::human_loop::HumanLoopProvider;
 use crate::agent_pool::AgentPool;
 use crate::attachments::AttachmentRef;
 use crate::chat_driver::ChatSink;
+use crate::chat_driver::settlement::FrozenInvocation;
 use crate::tasks::task_runtime::store::TaskRuntimeStore;
 
 pub use crate::scheduler::notifications::ChannelNotificationSource;
@@ -96,6 +97,8 @@ pub(crate) struct ChatToolExecutionScope {
     parent_turn_id: Option<String>,
     parent_message_id: Option<String>,
     session_resume: bool,
+    /// 接纳时冻结的授权/TaskMode 合同（04c）。`None` 保留旧构造器与 legacy 行为。
+    frozen: Option<Arc<FrozenInvocation>>,
 }
 
 impl ChatToolExecutionScope {
@@ -107,11 +110,21 @@ impl ChatToolExecutionScope {
         Self::capture_root(resources, identity)
     }
 
+    #[cfg(test)]
     pub(crate) fn capture_root(
         resources: Arc<ChatResources>,
         identity: echo_agent::agent::EventIdentity,
     ) -> Result<Arc<dyn echo_agent::tools::ToolExecutionScope>, String> {
-        Self::capture_binding(resources, identity, None)
+        Self::capture_binding(resources, identity, None, None)
+    }
+
+    /// 04c：带冻结调用合同的 root scope。旧 `capture_root` 保留给既有调用方。
+    pub(crate) fn capture_root_with_contract(
+        resources: Arc<ChatResources>,
+        identity: echo_agent::agent::EventIdentity,
+        frozen: Arc<FrozenInvocation>,
+    ) -> Result<Arc<dyn echo_agent::tools::ToolExecutionScope>, String> {
+        Self::capture_binding(resources, identity, None, Some(frozen))
     }
 
     pub(crate) fn capture_child(
@@ -119,13 +132,24 @@ impl ChatToolExecutionScope {
         identity: echo_agent::agent::EventIdentity,
         child: &echo_agent::tools::ExternalRunContext,
     ) -> Result<Arc<dyn echo_agent::tools::ToolExecutionScope>, String> {
-        Self::capture_binding(resources, identity, Some(child))
+        Self::capture_binding(resources, identity, Some(child), None)
+    }
+
+    /// 04c：带冻结调用合同的 child scope（`AppDelegationScope::admit` 使用）。
+    pub(crate) fn capture_child_with_contract(
+        resources: Arc<ChatResources>,
+        identity: echo_agent::agent::EventIdentity,
+        child: &echo_agent::tools::ExternalRunContext,
+        frozen: Arc<FrozenInvocation>,
+    ) -> Result<Arc<dyn echo_agent::tools::ToolExecutionScope>, String> {
+        Self::capture_binding(resources, identity, Some(child), Some(frozen))
     }
 
     fn capture_binding(
         resources: Arc<ChatResources>,
         identity: echo_agent::agent::EventIdentity,
         child: Option<&echo_agent::tools::ExternalRunContext>,
+        frozen: Option<Arc<FrozenInvocation>>,
     ) -> Result<Arc<dyn echo_agent::tools::ToolExecutionScope>, String> {
         identity.validate().map_err(|error| error.to_string())?;
         if identity
@@ -196,6 +220,7 @@ impl ChatToolExecutionScope {
             parent_turn_id: child.and_then(|child| child.parent_turn_id.clone()),
             parent_message_id: child.and_then(|child| child.parent_message_id.clone()),
             session_resume: child.is_some_and(|child| child.agent_session_resume),
+            frozen,
         }))
     }
 
@@ -249,6 +274,11 @@ impl ChatToolExecutionScope {
                     "task-tool workspace I/O identity does not match its original owner".into(),
                 );
             }
+        }
+        if let Some(frozen) = self.frozen.as_ref() {
+            // 04c：接纳时冻结的授权上界（只读不升级 / allowed_tools 超集拒绝 /
+            // delegation policy 一致）在 effect 前复核；不读库、不重选角色。
+            frozen.verify_tool_context(context)?;
         }
         Ok(())
     }
@@ -317,7 +347,65 @@ pub(crate) fn permission_owner_scope_id(
     .map_err(echo_agent::error::ReactError::from)
 }
 
+fn requires_process_write_permit(capabilities: &echo_agent::tools::ToolCapabilities) -> bool {
+    capabilities.access != echo_agent::tools::ToolAccess::ReadOnly
+        && capabilities
+            .permissions
+            .contains(&echo_agent::tools::permission::ToolPermission::Write)
+}
+
 impl echo_agent::tools::ToolExecutionScope for ChatToolExecutionScope {
+    fn acquire_effect<'a>(
+        &'a self,
+        context: &'a echo_agent::tools::ToolContext,
+        _invocation: &'a echo_agent::agent::ToolInvocation,
+        _attempt: usize,
+        capabilities: echo_agent::tools::ToolCapabilities,
+    ) -> futures::future::BoxFuture<
+        'a,
+        echo_agent::error::Result<Option<echo_agent::tools::InvocationResourceGuard>>,
+    > {
+        Box::pin(async move {
+            self.validate(context)
+                .map_err(echo_agent::error::ReactError::Other)?;
+            if !requires_process_write_permit(&capabilities) {
+                return Ok(None);
+            }
+            let cancel = context
+                .cancel
+                .clone()
+                .unwrap_or_else(|| Arc::new(self.resources.cancel.clone()));
+            let permit = crate::tasks::task_runtime::executor::process_execution_governor()
+                .acquire_write(cancel.as_ref(), None)
+                .await
+                .map_err(|error| match error {
+                    echo_agent::tools::NativeExecutionAdmissionError::Cancelled => {
+                        echo_agent::error::ReactError::Agent(Box::new(
+                            echo_agent::error::AgentError::Cancelled(
+                                "write effect admission cancelled".into(),
+                            ),
+                        ))
+                    }
+                    echo_agent::tools::NativeExecutionAdmissionError::Deadline => {
+                        echo_agent::error::ReactError::Agent(Box::new(
+                            echo_agent::error::AgentError::Timeout(
+                                "write effect admission deadline elapsed".into(),
+                            ),
+                        ))
+                    }
+                    echo_agent::tools::NativeExecutionAdmissionError::Closed => {
+                        echo_agent::error::ReactError::Tool(Box::new(
+                            echo_agent::error::ToolError::ExecutionFailed {
+                                tool: "write_effect_admission".into(),
+                                message: "write effect admission is closed".into(),
+                            },
+                        ))
+                    }
+                })?;
+            Ok(Some(permit))
+        })
+    }
+
     fn pin_conversation_authority(
         &self,
         authority: &echo_agent::memory::ConversationProjectionAuthority,
@@ -740,6 +828,7 @@ impl echo_agent::tools::ToolExecutionScope for ChatToolExecutionScope {
             let invocation = invocation.clone();
             let scope = self.resources.execution_scope.workspace_id().to_string();
             let original_cancel = self.resources.cancel.clone();
+            let frozen = self.frozen.clone();
             tokio::task::spawn_blocking(move || {
                 let fail=|error:crate::tasks::task_runtime::StoreError|match error {
                     crate::tasks::task_runtime::StoreError::React(error)=>error,
@@ -767,6 +856,12 @@ impl echo_agent::tools::ToolExecutionScope for ChatToolExecutionScope {
                         let state=crate::tasks::task_runtime::business_tables::load_run_state_in_connection(connection,&scope,run_id.as_str())
                             .map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?
                             .ok_or_else(||echo_agent::error::ReactError::Other("tool original Run current state is missing".into()))?;
+                        if let Some(frozen)=frozen.as_ref() {
+                            // 04c：同一事务里的 TaskMode 绑定必须仍是接纳时冻结的摘要；
+                            // 变化时在 tool start 写入之前拒绝（零 effect）。
+                            frozen.verify_mode_binding(state.domain_binding.as_ref())
+                                .map_err(echo_agent::error::ReactError::Other)?;
+                        }
                         let run_owner=crate::tasks::task_runtime::work_arrangement::WorkRecordIdentity {
                             database_id:database.database_id().into(),product_data_generation:database.product_data_generation().into(),
                             scope_id:scope.clone(),scope_generation:database.product_data_generation().into(),
@@ -866,11 +961,511 @@ pub fn current_chat_resources() -> Option<Arc<ChatResources>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn process_write_admission_uses_capabilities_and_does_not_trust_names_or_dry_run() {
+        let write = echo_agent::tools::ToolCapabilities::mutating(
+            echo_agent::tools::ToolRiskLevel::Standard,
+            vec![echo_agent::tools::permission::ToolPermission::Write],
+        );
+        let read = echo_agent::tools::ToolCapabilities::read_only(Vec::new());
+        assert!(requires_process_write_permit(&write));
+        assert!(!requires_process_write_permit(&read));
+        // A write-capable tool remains bounded even when its arguments contain
+        // a caller-controlled dry_run field. The selected Tool metadata is the
+        // authority for the resource class.
+        assert!(requires_process_write_permit(&write));
+    }
+
+    #[tokio::test]
+    async fn application_scope_write_admission_reaches_five_request_barrier_and_drains()
+    -> anyhow::Result<()> {
+        let (resources, identity) = scoped_fixture()?;
+        let scope = ChatToolExecutionScope::capture_root(resources, identity.clone())
+            .map_err(anyhow::Error::msg)?;
+        let context = original_context(&identity);
+        let capabilities = echo_agent::tools::ToolCapabilities::mutating(
+            echo_agent::tools::ToolRiskLevel::Standard,
+            vec![echo_agent::tools::permission::ToolPermission::Write],
+        );
+        let invocation = echo_agent::agent::ToolInvocation {
+            requested_name: "application-write".into(),
+            requested_args: serde_json::json!({"dry_run": true}),
+            name: "application-write".into(),
+            args: serde_json::json!({"dry_run": true}),
+            rewrites: Vec::new(),
+        };
+        let governor = crate::tasks::task_runtime::executor::process_execution_governor();
+        let before = governor.snapshot_for_test().write_active;
+        let limit = governor.snapshot_for_test().write_limit;
+        let available = limit.saturating_sub(before);
+        let mut guards = Vec::new();
+        for _ in 0..available {
+            guards.push(
+                scope
+                    .acquire_effect(&context, &invocation, 0, capabilities.clone())
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("write capability did not acquire"))?,
+            );
+        }
+        assert_eq!(governor.snapshot_for_test().write_active, limit);
+
+        let cancel = CancellationToken::new();
+        let waiter_cancel = cancel.clone();
+        let waiter_scope = scope.clone();
+        let mut waiter_context = context.clone();
+        waiter_context.cancel = Some(Arc::new(waiter_cancel.clone()));
+        let waiter_invocation = invocation.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_scope
+                .acquire_effect(&waiter_context, &waiter_invocation, 1, capabilities)
+                .await
+        });
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        let outcome = waiter.await?;
+        assert!(matches!(
+            outcome,
+            Err(echo_agent::error::ReactError::Agent(error))
+                if matches!(error.as_ref(), echo_agent::error::AgentError::Cancelled(_))
+        ));
+
+        drop(guards);
+        assert_eq!(governor.snapshot_for_test().write_active, before);
+        Ok(())
+    }
+
     struct NoopSink;
     impl ChatSink for NoopSink {
         fn on_event(&self, _: crate::chat_driver::ChatDriverEvent) -> bool {
             true
         }
+    }
+
+    struct PhysicalWriteProbe {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        release: CancellationToken,
+    }
+
+    impl echo_agent::tools::Tool for PhysicalWriteProbe {
+        fn name(&self) -> &str {
+            "write_file"
+        }
+
+        fn description(&self) -> &str {
+            "controlled write probe"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"}
+                },
+                "required": ["path", "content"]
+            })
+        }
+
+        fn permissions(&self) -> Vec<echo_agent::tools::permission::ToolPermission> {
+            vec![echo_agent::tools::permission::ToolPermission::Write]
+        }
+
+        fn execute_with_context<'a>(
+            &'a self,
+            _parameters: echo_agent::tools::ToolParameters,
+            _context: &'a echo_agent::tools::ToolContext,
+        ) -> futures::future::BoxFuture<'a, echo_agent::error::Result<echo_agent::tools::ToolResult>>
+        {
+            Box::pin(async move {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.release.cancelled().await;
+                Ok(echo_agent::tools::ToolResult::success(
+                    "controlled write done",
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn real_tool_manager_write_route_holds_process_permit_until_tool_returns()
+    -> anyhow::Result<()> {
+        let AdmittedEffectFixture {
+            resources,
+            scope,
+            mut context,
+            invocation,
+        } = admitted_effect_fixture()?;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = CancellationToken::new();
+        let manager = echo_agent::tools::ToolManager::new();
+        manager.register(Box::new(PhysicalWriteProbe {
+            calls: calls.clone(),
+            release: release.clone(),
+        }));
+        context.canonical_invocation = Some(Arc::new(invocation.clone()));
+        context.tool_execution_scope = Some(scope);
+        let parameters: echo_agent::tools::ToolParameters =
+            serde_json::from_value(invocation.args.clone())?;
+        let governor = crate::tasks::task_runtime::executor::process_execution_governor();
+        let before = governor.snapshot_for_test().write_active;
+        let manager_task = tokio::spawn(async move {
+            manager
+                .execute_tool_with_context("write_file", parameters, &context)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("ToolManager reached the physical write probe");
+        assert_eq!(
+            governor.snapshot_for_test().write_active,
+            before.saturating_add(1)
+        );
+        release.cancel();
+        let result = manager_task.await??;
+        assert!(result.success);
+        assert_eq!(governor.snapshot_for_test().write_active, before);
+        drop(resources);
+        Ok(())
+    }
+
+    // 只观察第五路真实写许可的等待点。其余行为全部由原作用域执行。
+    struct ObservedWriteScope {
+        inner: Arc<dyn echo_agent::tools::ToolExecutionScope>,
+        waiting: Arc<tokio::sync::Notify>,
+    }
+
+    impl echo_agent::tools::ToolExecutionScope for ObservedWriteScope {
+        fn acquire_effect<'a>(
+            &'a self,
+            context: &'a echo_agent::tools::ToolContext,
+            invocation: &'a echo_agent::agent::ToolInvocation,
+            attempt: usize,
+            capabilities: echo_agent::tools::ToolCapabilities,
+        ) -> futures::future::BoxFuture<
+            'a,
+            echo_agent::error::Result<Option<echo_agent::tools::InvocationResourceGuard>>,
+        > {
+            let mut admission =
+                self.inner
+                    .acquire_effect(context, invocation, attempt, capabilities);
+            Box::pin(std::future::poll_fn(move |cx| {
+                let state = admission.as_mut().poll(cx);
+                // 原 acquire_effect 只有 acquire_write 一个 await。
+                if state.is_pending() {
+                    self.waiting.notify_one();
+                }
+                state
+            }))
+        }
+
+        fn pin_conversation_authority(
+            &self,
+            authority: &echo_agent::memory::ConversationProjectionAuthority,
+        ) -> echo_agent::error::Result<()> {
+            self.inner.pin_conversation_authority(authority)
+        }
+
+        fn permission_scope_id(
+            &self,
+            context: &echo_agent::tools::ToolContext,
+            conversation: Option<&echo_agent::memory::ConversationProjectionAuthority>,
+        ) -> echo_agent::error::Result<Option<String>> {
+            self.inner.permission_scope_id(context, conversation)
+        }
+
+        fn resolve_artifact<'a>(
+            &'a self,
+            context: &'a echo_agent::tools::ToolContext,
+            original_path: &'a std::path::Path,
+            expected_sha256: Option<&'a str>,
+        ) -> futures::future::BoxFuture<
+            'a,
+            echo_agent::error::Result<Option<echo_agent::tools::ArtifactReadResolution>>,
+        > {
+            self.inner
+                .resolve_artifact(context, original_path, expected_sha256)
+        }
+
+        fn stream_output<'a>(
+            &'a self,
+            context: &'a echo_agent::tools::ToolContext,
+            channel: echo_agent::tools::ToolOutputChannel,
+            chunk: &'a str,
+        ) -> futures::future::BoxFuture<'a, echo_agent::error::Result<()>> {
+            self.inner.stream_output(context, channel, chunk)
+        }
+
+        fn terminal_result<'a>(
+            &'a self,
+            context: &'a echo_agent::tools::ToolContext,
+            result: &'a echo_agent::tools::ToolResult,
+        ) -> futures::future::BoxFuture<'a, echo_agent::error::Result<()>> {
+            self.inner.terminal_result(context, result)
+        }
+
+        fn before_effect<'a>(
+            &'a self,
+            context: &'a echo_agent::tools::ToolContext,
+            invocation: &'a echo_agent::agent::ToolInvocation,
+        ) -> futures::future::BoxFuture<'a, echo_agent::error::Result<()>> {
+            self.inner.before_effect(context, invocation)
+        }
+
+        fn scope<'a>(
+            &'a self,
+            context: &'a echo_agent::tools::ToolContext,
+            future: futures::future::BoxFuture<
+                'a,
+                echo_agent::error::Result<echo_agent::tools::ToolResult>,
+            >,
+        ) -> futures::future::BoxFuture<'a, echo_agent::error::Result<echo_agent::tools::ToolResult>>
+        {
+            self.inner.scope(context, future)
+        }
+    }
+
+    struct BlockingPhysicalWriteTool {
+        name: String,
+        inner: echo_agent::tools::files::files::WriteFileTool,
+        started: Arc<std::sync::atomic::AtomicUsize>,
+        release: CancellationToken,
+    }
+
+    impl echo_agent::tools::Tool for BlockingPhysicalWriteTool {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn description(&self) -> &str {
+            "isolated physical write probe"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            self.inner.parameters()
+        }
+
+        fn permissions(&self) -> Vec<echo_agent::tools::permission::ToolPermission> {
+            vec![echo_agent::tools::permission::ToolPermission::Write]
+        }
+
+        fn execute_with_context<'a>(
+            &'a self,
+            parameters: echo_agent::tools::ToolParameters,
+            context: &'a echo_agent::tools::ToolContext,
+        ) -> futures::future::BoxFuture<'a, echo_agent::error::Result<echo_agent::tools::ToolResult>>
+        {
+            Box::pin(async move {
+                let result = self.inner.execute_with_context(parameters, context).await?;
+                self.started
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.release.cancelled().await;
+                Ok(result)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn five_real_writes_use_independent_identities_cancel_waiter_and_reenter()
+    -> anyhow::Result<()> {
+        let governor = crate::tasks::task_runtime::executor::process_execution_governor();
+        assert_eq!(governor.snapshot_for_test().write_active, 0);
+        assert_eq!(governor.snapshot_for_test().write_limit, 4);
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = CancellationToken::new();
+        let manager = Arc::new(echo_agent::tools::ToolManager::new());
+        let mut roots = Vec::new();
+        let mut calls = Vec::new();
+        for index in 0..4 {
+            let root = tempfile::tempdir()?;
+            let name = format!("write_file_{index}");
+            let file = format!("physical-{index}.txt");
+            manager.register(Box::new(BlockingPhysicalWriteTool {
+                name: name.clone(),
+                inner: echo_agent::tools::files::files::WriteFileTool::with_base_dir(
+                    root.path().to_path_buf(),
+                ),
+                started: started.clone(),
+                release: release.clone(),
+            }));
+            let (resources, identity) = physical_write_fixture(index, root.path())?;
+            let cancel = resources.cancel.clone();
+            let scope = ChatToolExecutionScope::capture_root(resources, identity.clone())
+                .map_err(anyhow::Error::msg)?;
+            let args = serde_json::json!({
+                "path": file,
+                "content": format!("physical-{index}")
+            });
+            let invocation = echo_agent::agent::ToolInvocation {
+                requested_name: name.clone(),
+                requested_args: args.clone(),
+                name: name.clone(),
+                args,
+                rewrites: Vec::new(),
+            };
+            let mut context = original_context(&identity);
+            context.call_id = Some(format!("physical-call-{index}"));
+            context.canonical_invocation = Some(Arc::new(invocation.clone()));
+            context.tool_execution_scope = Some(scope);
+            context.cancel = Some(Arc::new(cancel));
+            roots.push((root, file));
+            calls.push((name, invocation, context));
+        }
+
+        let mut tasks = Vec::new();
+        for (name, invocation, context) in calls {
+            let manager = manager.clone();
+            let parameters = serde_json::from_value(invocation.args)?;
+            tasks.push(tokio::spawn(async move {
+                manager
+                    .execute_tool_with_context(&name, parameters, &context)
+                    .await
+            }));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while started.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("four writes did not enter the physical tool"))?;
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(governor.snapshot_for_test().write_active, 4);
+        for (index, (root, file)) in roots.iter().enumerate() {
+            assert_eq!(
+                std::fs::read_to_string(root.path().join(file))?,
+                format!("physical-{index}")
+            );
+        }
+
+        let fifth_root = tempfile::tempdir()?;
+        manager.register(Box::new(BlockingPhysicalWriteTool {
+            name: "write_file_4".into(),
+            inner: echo_agent::tools::files::files::WriteFileTool::with_base_dir(
+                fifth_root.path().to_path_buf(),
+            ),
+            started: started.clone(),
+            release: release.clone(),
+        }));
+        let (fifth_resources, fifth_identity) = physical_write_fixture(4, fifth_root.path())?;
+        let fifth_cancel = fifth_resources.cancel.clone();
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let fifth_scope =
+            ChatToolExecutionScope::capture_root(fifth_resources, fifth_identity.clone())
+                .map_err(anyhow::Error::msg)?;
+        let fifth_args = serde_json::json!({
+            "path": "physical-4.txt",
+            "content": "physical-4"
+        });
+        let fifth_invocation = echo_agent::agent::ToolInvocation {
+            requested_name: "write_file_4".into(),
+            requested_args: fifth_args.clone(),
+            name: "write_file_4".into(),
+            args: fifth_args,
+            rewrites: Vec::new(),
+        };
+        let mut fifth_context = original_context(&fifth_identity);
+        fifth_context.call_id = Some("physical-call-4".into());
+        fifth_context.canonical_invocation = Some(Arc::new(fifth_invocation.clone()));
+        fifth_context.tool_execution_scope = Some(Arc::new(ObservedWriteScope {
+            inner: fifth_scope,
+            waiting: waiting.clone(),
+        }));
+        fifth_context.cancel = Some(Arc::new(fifth_cancel.clone()));
+        let mut fifth_future = Box::pin(manager.execute_tool_with_context(
+            "write_file_4",
+            serde_json::from_value(fifth_invocation.args.clone())?,
+            &fifth_context,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::select! {
+                _ = waiting.notified() => Ok::<(), anyhow::Error>(()),
+                _ = &mut fifth_future => anyhow::bail!("fifth write returned before waiting for a permit"),
+            }
+        }).await.map_err(|_| anyhow::anyhow!("fifth write never waited for admission"))??;
+        assert_eq!(governor.snapshot_for_test().write_active, 4);
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(!fifth_root.path().join("physical-4.txt").exists());
+        fifth_cancel.cancel();
+        let fifth_result = tokio::time::timeout(std::time::Duration::from_secs(2), fifth_future)
+            .await
+            .map_err(|_| anyhow::anyhow!("fifth cancellation timed out"))?;
+        assert!(matches!(
+            fifth_result,
+            Err(echo_agent::error::ReactError::Agent(error))
+                if matches!(error.as_ref(), echo_agent::error::AgentError::Cancelled(_))
+        ));
+        assert!(!fifth_root.path().join("physical-4.txt").exists());
+
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(governor.snapshot_for_test().write_active, 4);
+        release.cancel();
+        for task in tasks {
+            let joined = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .map_err(|_| anyhow::anyhow!("physical write join timed out"))?;
+            let result = joined??;
+            assert!(result.success);
+        }
+        assert_eq!(governor.snapshot_for_test().write_active, 0);
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(!fifth_root.path().join("physical-4.txt").exists());
+        for (index, (root, file)) in roots.into_iter().enumerate() {
+            assert_eq!(
+                std::fs::read_to_string(root.path().join(file))?,
+                format!("physical-{index}")
+            );
+        }
+
+        let final_root = tempfile::tempdir()?;
+        let reentered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        manager.register(Box::new(BlockingPhysicalWriteTool {
+            name: "write_file_released".into(),
+            inner: echo_agent::tools::files::files::WriteFileTool::with_base_dir(
+                final_root.path().to_path_buf(),
+            ),
+            started: reentered.clone(),
+            release: release.clone(),
+        }));
+        let (final_resources, final_identity) = physical_write_fixture(6, final_root.path())?;
+        let final_cancel = final_resources.cancel.clone();
+        let final_scope =
+            ChatToolExecutionScope::capture_root(final_resources, final_identity.clone())
+                .map_err(anyhow::Error::msg)?;
+        let final_args = serde_json::json!({"path":"released.txt","content":"released"});
+        let final_invocation = echo_agent::agent::ToolInvocation {
+            requested_name: "write_file_released".into(),
+            requested_args: final_args.clone(),
+            name: "write_file_released".into(),
+            args: final_args,
+            rewrites: Vec::new(),
+        };
+        let mut final_context = original_context(&final_identity);
+        final_context.call_id = Some("physical-call-6".into());
+        final_context.canonical_invocation = Some(Arc::new(final_invocation.clone()));
+        final_context.tool_execution_scope = Some(final_scope);
+        final_context.cancel = Some(Arc::new(final_cancel));
+        let final_result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            manager.execute_tool_with_context(
+                "write_file_released",
+                serde_json::from_value(final_invocation.args)?,
+                &final_context,
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("released write timed out"))??;
+        assert!(final_result.success);
+        assert_eq!(reentered.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read_to_string(final_root.path().join("released.txt"))?,
+            "released"
+        );
+        assert_eq!(governor.snapshot_for_test().write_active, 0);
+        Ok(())
     }
 
     fn scoped_fixture() -> anyhow::Result<(Arc<ChatResources>, echo_agent::agent::EventIdentity)> {
@@ -908,6 +1503,62 @@ mod tests {
             None,
         )?
         .with_execution_id("original-execution")?;
+        Ok((resources, identity))
+    }
+
+    fn physical_write_fixture(
+        index: usize,
+        root: &std::path::Path,
+    ) -> anyhow::Result<(Arc<ChatResources>, echo_agent::agent::EventIdentity)> {
+        use crate::tasks::task_runtime::{
+            AttendedMode, DomainProfile, RunTurnOrigin, TaskRunStatus, TurnVisibility,
+        };
+
+        let (mut resources, _) = scoped_fixture()?;
+        let chat = Arc::get_mut(&mut resources)
+            .ok_or_else(|| anyhow::anyhow!("write fixture already shared"))?;
+        let conversation = format!("physical-conversation-{index}");
+        let message = format!("physical-message-{index}");
+        let run = format!("physical-run-{index}");
+        chat.conv_id = Some(conversation.clone());
+        chat.root_message_id = message.clone();
+        chat.execution_scope = crate::workspace::WorkspaceExecutionScope::workspace(
+            &crate::workspace::WorkspaceId::from_name("scope-a"),
+            root.to_path_buf(),
+        );
+        let store = chat
+            .store
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("store missing"))?;
+        let identity = echo_agent::agent::EventIdentity::for_chat(
+            Some(conversation.clone()),
+            format!("physical-turn-{index}"),
+            message.clone(),
+            None,
+        )?
+        .with_run_id(run.clone())?
+        .with_execution_id(format!("physical-execution-{index}"))?;
+
+        // 与 admitted_effect_fixture 相同，先由原库认领 RunTurn，再绑定真实主执行来源。
+        store.create_run(
+            &run,
+            "scope-a",
+            &conversation,
+            &message,
+            DomainProfile::General,
+            "isolated physical write",
+            "",
+            AttendedMode::Attended,
+        )?;
+        store.configure_run_continuation(&run, true, false, None, None)?;
+        store.transition_run(&run, TaskRunStatus::Running)?;
+        store.claim_run_turn(
+            &run,
+            identity.turn_id.as_str(),
+            RunTurnOrigin::User,
+            TurnVisibility::Visible,
+        )?;
+        store.bind_native_primary_source(&run, &identity)?;
         Ok((resources, identity))
     }
 
@@ -1242,6 +1893,7 @@ mod tests {
             parent_turn_id: None,
             parent_message_id: None,
             session_resume: false,
+            frozen: None,
         };
         let context = original_context(&identity);
         let original_path = trusted_root.join("source-missing/empty.log");
@@ -2078,6 +2730,190 @@ mod tests {
             std::fs::read(&snapshot_path)?,
             snapshot_before,
             "the immutable consistent snapshot is not opened as the live copy"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn frozen_authority_rejects_tool_access_and_visibility_widening_before_effect()
+    -> anyhow::Result<()> {
+        use crate::chat_driver::settlement::{
+            FrozenAuthority, FrozenInvocation, FrozenInvocationIdentity, FrozenInvocationScope,
+        };
+        use echo_agent::tools::{ToolCapabilities, ToolVisibilityState};
+
+        let (resources, identity) = scoped_fixture()?;
+        let frozen = FrozenInvocation {
+            scope: FrozenInvocationScope {
+                workspace_id: "scope-a".into(),
+                database_id: None,
+                product_data_generation: None,
+            },
+            identity: FrozenInvocationIdentity {
+                conversation_id: Some("original-conversation".into()),
+                run_id: None,
+                turn_id: "original-turn".into(),
+                message_id: Some("original-message".into()),
+                execution_id: Some("original-execution".into()),
+                session_id: None,
+                session_resume: false,
+            },
+            authority: FrozenAuthority {
+                tool_access: None,
+                allowed_tools: Some(Arc::new(HashSet::from(["read_file".to_string()]))),
+                delegation_policy: None,
+            },
+            mode: None,
+            cancel: resources.cancel.clone(),
+        };
+        let scope = ChatToolExecutionScope::capture_root_with_contract(
+            resources.clone(),
+            identity.clone(),
+            Arc::new(frozen.clone()),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let invocation = echo_agent::agent::ToolInvocation {
+            requested_name: "read_file".into(),
+            requested_args: serde_json::json!({}),
+            name: "read_file".into(),
+            args: serde_json::json!({}),
+            rewrites: Vec::new(),
+        };
+        let capabilities = ToolCapabilities::read_only(Vec::new());
+        let mut context = original_context(&identity);
+        context.tool_visibility = Some(Arc::new(ToolVisibilityState::new(
+            HashSet::from(["read_file".to_string()]),
+            HashSet::new(),
+        )));
+        assert!(
+            scope
+                .acquire_effect(&context, &invocation, 0, capabilities.clone())
+                .await
+                .is_ok()
+        );
+
+        // 超出接纳时 allowed_tools 的可用集在 effect 前拒绝。
+        let mut widened = context.clone();
+        widened.tool_visibility = Some(Arc::new(ToolVisibilityState::new(
+            HashSet::from(["read_file".to_string(), "shell".to_string()]),
+            HashSet::new(),
+        )));
+        assert!(
+            scope
+                .acquire_effect(&widened, &invocation, 0, capabilities.clone())
+                .await
+                .is_err(),
+            "a tool outside the frozen allowed_tools bound was accepted"
+        );
+
+        // 冻结为 ReadOnly 时不得收到更宽的 tool_access。
+        let mut readonly = frozen;
+        readonly.authority.tool_access = Some(echo_agent::tools::ToolAccess::ReadOnly);
+        let readonly_scope = ChatToolExecutionScope::capture_root_with_contract(
+            resources,
+            identity,
+            Arc::new(readonly),
+        )
+        .map_err(anyhow::Error::msg)?;
+        context.tool_access = Some(echo_agent::tools::ToolAccess::Mutating);
+        assert!(
+            readonly_scope
+                .acquire_effect(&context, &invocation, 0, capabilities)
+                .await
+                .is_err(),
+            "a read-only frozen authority accepted a mutating tool context"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn original_scope_saves_failed_terminal_and_error_chunk_without_faking_success()
+    -> anyhow::Result<()> {
+        use echo_agent::tools::{ToolFailure, ToolFailureCategory, ToolSideEffect};
+
+        let (resources, identity) = scoped_fixture()?;
+        let scope = ChatToolExecutionScope::capture_root(resources.clone(), identity.clone())
+            .map_err(anyhow::Error::msg)?;
+        let invocation = echo_agent::agent::ToolInvocation {
+            requested_name: "shell".into(),
+            requested_args: serde_json::json!({"command": "exit 7"}),
+            name: "shell".into(),
+            args: serde_json::json!({"command": "exit 7"}),
+            rewrites: Vec::new(),
+        };
+        let context = echo_agent::tools::ToolContext {
+            canonical_invocation: Some(Arc::new(invocation)),
+            call_id: Some("failed-terminal-call".into()),
+            tool_execution_scope: Some(scope.clone()),
+            ..original_context(&identity)
+        };
+        let mut failed = echo_agent::tools::ToolResult::failure(
+            ToolFailureCategory::Permanent,
+            "Command execution failed, exit code: 7",
+        )
+        .with_failure(
+            ToolFailure::new(ToolFailureCategory::Permanent)
+                .with_side_effect(ToolSideEffect::Possible),
+        );
+        failed.metadata.insert("exit_code".into(), "7".into());
+        scope.terminal_result(&context, &failed).await?;
+
+        let database = resources
+            .store
+            .as_ref()
+            .and_then(|store| store.sqlite_database())
+            .ok_or_else(|| anyhow::anyhow!("captured database missing"))?;
+        let repository = crate::tool_execution::ToolExecutionRepository::from_database(database)?;
+        let owner = crate::tool_execution::ToolExecutionOwner::Chat {
+            message_id: "original-message".into(),
+        };
+        let summary = repository
+            .checked_summary_for("scope-a", &owner, "failed-terminal-call")?
+            .ok_or_else(|| anyhow::anyhow!("failed terminal result was not saved"))?;
+        assert_eq!(
+            summary.status,
+            crate::tool_execution::ToolExecutionStatus::Failed
+        );
+        let detail = repository.detail_manifest("scope-a", &summary.detail_ref)?;
+        assert_eq!(
+            serde_json::to_value(detail.result)?,
+            serde_json::to_value(Some(failed.clone()))?
+        );
+        let display = repository.display_manifest("scope-a", &summary.detail_ref)?;
+        let shown = display
+            .result
+            .ok_or_else(|| anyhow::anyhow!("failed display descriptor missing"))?;
+        assert!(!shown.success);
+        assert_eq!(
+            shown.failure.as_ref().map(|failure| failure.side_effect),
+            Some(ToolSideEffect::Possible)
+        );
+        assert_eq!(
+            shown
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("exit_code"))
+                .map(String::as_str),
+            Some("7")
+        );
+        // output 为空：error 正文走 error 分块可回查，不能把失败变成功。
+        let page = repository.read_output(
+            "scope-a",
+            &summary.detail_ref,
+            None,
+            crate::tool_execution::DEFAULT_DETAIL_PAGE_BYTES,
+        )?;
+        assert!(page.complete);
+        assert_eq!(
+            page.chunks
+                .iter()
+                .map(|chunk| chunk.text.as_str())
+                .collect::<String>(),
+            "Command execution failed, exit code: 7"
+        );
+        assert_eq!(
+            page.chunks.first().map(|chunk| chunk.channel.clone()),
+            Some(crate::tool_execution::ToolExecutionDetailChannel::Result)
         );
         Ok(())
     }

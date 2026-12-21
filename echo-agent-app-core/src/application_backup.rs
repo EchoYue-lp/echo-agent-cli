@@ -199,6 +199,7 @@ impl ExternalDependency {
         use ExternalDependencyStatus::*;
         match self.kind.as_str() {
             "attachment_reference_scope" => Informational,
+            "channel_credentials" => ReconnectRequired,
             "user_database" | "attachment" => {
                 local_dependency_status(Path::new(&self.location), false)
             }
@@ -582,6 +583,24 @@ fn validate_database(data_root: &Path, scope: &ApplicationBackupScope) -> anyhow
         inventory.database_id == receipt.database_id
             && inventory.product_data_generation == receipt.product_data_generation,
         "application backup current session records disagree with the SQLite identity"
+    );
+    let content_scope = crate::state::content_inventory::ContentInventoryScope {
+        database_id: receipt.database_id.clone(),
+        product_data_generation: receipt.product_data_generation.clone(),
+        workspace_id: receipt.workspace_id.clone(),
+        database_kind: receipt.database_kind.as_str().to_owned(),
+        format_version: receipt.format_version,
+    };
+    let content_report =
+        crate::state::content_inventory::scan_content_inventory_in(&transaction, &content_scope)?;
+    let summary = crate::state::content_inventory::anonymous_summary(&content_report);
+    // 完整备份保留所有内容。未知业务编码仅阻止清理，不阻止原件的无损备份。
+    tracing::debug!(
+        outcome = summary.outcome,
+        blocks = summary.totals.pool_blocks,
+        candidates = summary.totals.candidate_blocks,
+        unknown = summary.totals.unknown_blocks,
+        "application backup content inventory"
     );
     crate::chat_event_log::validate_snapshot_activity_bodies(&transaction)?;
     validate_snapshot_files(&transaction, scope)?;
@@ -1588,6 +1607,11 @@ pub fn create_application_backup(
         kind: "attachment_reference_scope".into(),
         location: source_root.join("uploads").display().to_string(),
         reason: "only files under the application uploads directory are packaged; references to files outside it remain external dependencies".into(),
+    });
+    scope.external_dependencies.push(ExternalDependency {
+        kind: "channel_credentials".into(),
+        location: "platform-channel-credentials".into(),
+        reason: "channel credentials and authorizations are not included in the package; reconnect and revalidate each channel explicitly".into(),
     });
     let snapshot = Connection::open_with_flags(
         &backup.path,
@@ -3998,6 +4022,1572 @@ mod tests {
         assert!(staging.publish(&destination).is_err());
         assert_eq!(fs::read(destination.join("keep"))?, b"original");
         assert!(!destination.join("new").exists());
+        Ok(())
+    }
+    // ── 08d: new-root backup and independent restore ──────────────────────────
+
+    const GENERATION_08D: &str = "08d-generation";
+    const WORKSPACE_08D: &str = "workspace-08d";
+    const CREDENTIAL_SENTINEL_08D: &[u8] = b"08d-DO-NOT-MIGRATE";
+
+    fn snapshot_tree(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, (u64, String)>> {
+        fn visit(
+            root: &Path,
+            current: &Path,
+            out: &mut BTreeMap<PathBuf, (u64, String)>,
+        ) -> anyhow::Result<()> {
+            let mut entries = fs::read_dir(current)?.collect::<std::io::Result<Vec<_>>>()?;
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let metadata = fs::symlink_metadata(&path)?;
+                let relative = path.strip_prefix(root)?.to_path_buf();
+                if metadata.file_type().is_symlink() {
+                    let target = fs::read_link(&path)?;
+                    out.insert(relative, (0, format!("symlink:{}", target.display())));
+                } else if metadata.is_dir() {
+                    out.insert(relative, (0, "dir".to_string()));
+                    visit(root, &path, out)?;
+                } else if metadata.is_file() {
+                    out.insert(relative, digest_file(&path)?);
+                } else {
+                    anyhow::bail!("unexpected snapshot entry: {}", path.display());
+                }
+            }
+            Ok(())
+        }
+        let mut out = BTreeMap::new();
+        visit(root, root, &mut out)?;
+        Ok(out)
+    }
+
+    fn read_manifest(root: &Path) -> anyhow::Result<ApplicationBackupManifest> {
+        Ok(serde_json::from_slice(&fs::read(
+            root.join(MANIFEST_PATH),
+        )?)?)
+    }
+
+    fn write_manifest(root: &Path, manifest: &ApplicationBackupManifest) -> anyhow::Result<()> {
+        fs::write(
+            root.join(MANIFEST_PATH),
+            serde_json::to_vec_pretty(manifest)?,
+        )?;
+        Ok(())
+    }
+
+    fn assert_restore_rejected(
+        package_root: &Path,
+        target: &Path,
+        expected: &str,
+    ) -> anyhow::Result<()> {
+        let before = snapshot_tree(package_root)?;
+        let error = restore_application_backup(package_root, target)
+            .expect_err("restore accepted an invalid package");
+        if !expected.is_empty() {
+            assert!(
+                format!("{error:#}").contains(expected),
+                "unexpected restore rejection (expected {expected:?}): {error:#}"
+            );
+        }
+        assert!(!target.exists(), "rejected restore published its target");
+        assert_eq!(
+            snapshot_tree(package_root)?,
+            before,
+            "rejected restore changed the package"
+        );
+        Ok(())
+    }
+
+    fn package_with_memory(root: &Path) -> anyhow::Result<BackupMemoryFiles> {
+        package(root)?;
+        let hot_memory: &[u8] = b"# 08d memory\n\n- keep the original decision\n";
+        let learned_rules: &[u8] = b"# 08d learned rules\n\n- verify before shipping\n";
+        fs::write(root.join(HOT_MEMORY_FILE), hot_memory)?;
+        fs::write(root.join(LEARNED_RULES_FILE), learned_rules)?;
+        let memory_files = BackupMemoryFiles {
+            memory: BackupMemoryFile::Present {
+                bytes: u64::try_from(hot_memory.len())?,
+                sha256: hex::encode(Sha256::digest(hot_memory)),
+            },
+            learned_rules: BackupMemoryFile::Present {
+                bytes: u64::try_from(learned_rules.len())?,
+                sha256: hex::encode(Sha256::digest(learned_rules)),
+            },
+        };
+        let mut manifest = read_manifest(root)?;
+        manifest.schema_version = SCHEMA_VERSION;
+        manifest.scopes[0].memory_files = Some(memory_files.clone());
+        write_manifest(root, &manifest)?;
+        Ok(memory_files)
+    }
+
+    fn sqlite_row_counts(path: &Path) -> anyhow::Result<BTreeMap<String, i64>> {
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let names = {
+            let mut statement = connection.prepare(
+                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut counts = BTreeMap::new();
+        for name in names {
+            let count: i64 = connection.query_row(
+                &format!("SELECT COUNT(*) FROM \"{}\"", name.replace('"', "\"\"")),
+                [],
+                |row| row.get(0),
+            )?;
+            counts.insert(name, count);
+        }
+        Ok(counts)
+    }
+
+    fn count_rows(path: &Path, sql: &str) -> anyhow::Result<i64> {
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Ok(connection.query_row(sql, [], |row| row.get(0))?)
+    }
+
+    #[test]
+    fn manifest_version_format_and_identity_matrix_rejects_without_writing() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let package_root = temp.path().join("package");
+        fs::create_dir(&package_root)?;
+        package(&package_root)?;
+        let manifest_path = package_root.join(MANIFEST_PATH);
+        let original_manifest: ApplicationBackupManifest =
+            serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        let original_bytes = fs::read(&manifest_path)?;
+        let original_tree = snapshot_tree(&package_root)?;
+
+        let check = |label: &str,
+                     manifest: &ApplicationBackupManifest,
+                     expected: &str|
+         -> anyhow::Result<()> {
+            write_manifest(&package_root, manifest)?;
+            let before = snapshot_tree(&package_root)?;
+            let target = temp.path().join(format!("target-{label}"));
+            let error = restore_application_backup(&package_root, &target)
+                .expect_err("restore accepted a mutated manifest");
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{label}: unexpected error: {error:#}"
+            );
+            assert!(
+                !target.exists(),
+                "{label}: rejected restore published a target"
+            );
+            assert_eq!(
+                snapshot_tree(&package_root)?,
+                before,
+                "{label}: manifest rejection changed the package"
+            );
+            Ok(())
+        };
+
+        for version in [0_u32, 3_u32] {
+            let mut manifest = original_manifest.clone();
+            manifest.schema_version = version;
+            check(
+                &format!("schema-version-{version}"),
+                &manifest,
+                "unsupported application backup manifest",
+            )?;
+        }
+
+        let mut manifest = original_manifest.clone();
+        manifest.schema_version = SCHEMA_VERSION;
+        manifest.scopes[0].memory_files = None;
+        check(
+            "v2-without-memory",
+            &manifest,
+            "memory declaration does not match",
+        )?;
+
+        let mut manifest = original_manifest.clone();
+        manifest.scopes[0].memory_files = Some(BackupMemoryFiles {
+            memory: BackupMemoryFile::Absent,
+            learned_rules: BackupMemoryFile::Absent,
+        });
+        check(
+            "v1-with-memory",
+            &manifest,
+            "memory declaration does not match",
+        )?;
+
+        let mut manifest = original_manifest.clone();
+        manifest.scopes[0].database.format_version = FORMAT_VERSION + 1;
+        check(
+            "manifest-format",
+            &manifest,
+            "unsupported application backup database format",
+        )?;
+
+        let mut manifest = original_manifest.clone();
+        manifest.scopes[0].database.database_kind = echo_agent::sqlite::DatabaseKind::User;
+        check(
+            "database-kind",
+            &manifest,
+            "kind/workspace differs from its scope",
+        )?;
+
+        let mut manifest = original_manifest.clone();
+        manifest.scopes[0].database.workspace_id = Some("foreign-workspace".into());
+        check(
+            "workspace-id",
+            &manifest,
+            "kind/workspace differs from its scope",
+        )?;
+
+        let mut manifest = original_manifest.clone();
+        manifest.scopes[0].scope_id = "foreign-scope".into();
+        check(
+            "scope-id",
+            &manifest,
+            "kind/workspace differs from its scope",
+        )?;
+
+        let mut manifest = original_manifest.clone();
+        manifest.scopes[0].scope_id = "   ".into();
+        check("blank-scope", &manifest, "empty backup scope")?;
+
+        let mut manifest = original_manifest.clone();
+        manifest.scopes[0].database.database_id = "foreign-database".into();
+        check(
+            "database-id",
+            &manifest,
+            "identity/size differs from its manifest",
+        )?;
+
+        let mut manifest = original_manifest.clone();
+        manifest.scopes[0].database.product_data_generation = "foreign-generation".into();
+        check(
+            "generation",
+            &manifest,
+            "identity/size differs from its manifest",
+        )?;
+
+        let mut manifest = original_manifest.clone();
+        manifest.scopes[0].database.bytes += 1;
+        check(
+            "bytes",
+            &manifest,
+            "identity/size differs from its manifest",
+        )?;
+
+        let mut manifest = original_manifest.clone();
+        manifest.scopes[0].database.sha256 = "00".repeat(32);
+        check("sha256", &manifest, "SHA differs from its manifest")?;
+
+        let mut manifest = original_manifest.clone();
+        manifest.scopes[0].database.relative_path = PathBuf::from("other.sqlite");
+        check("relative-path", &manifest, "declaration is malformed")?;
+
+        let mut manifest = original_manifest.clone();
+        manifest.scopes[0].database.database_id = String::new();
+        check("blank-database-id", &manifest, "declaration is malformed")?;
+
+        let mut manifest = original_manifest.clone();
+        manifest.scopes[0].database.product_data_generation = String::new();
+        check("blank-generation", &manifest, "declaration is malformed")?;
+
+        let mut manifest = original_manifest.clone();
+        let duplicate_scope = manifest.scopes[0].clone();
+        manifest.scopes.push(duplicate_scope);
+        check("two-scopes", &manifest, "scope count")?;
+        fs::write(&manifest_path, &original_bytes)?;
+
+        // Missing manifest: the same package directory must not be a valid restore source.
+        fs::remove_file(&manifest_path)?;
+        let before = snapshot_tree(&package_root)?;
+        let target = temp.path().join("target-missing-manifest");
+        let error = restore_application_backup(&package_root, &target)
+            .expect_err("restore accepted a package without a manifest");
+        assert!(
+            format!("{error:#}").contains("application backup manifest is absent"),
+            "{error:#}"
+        );
+        assert!(!target.exists());
+        assert_eq!(snapshot_tree(&package_root)?, before);
+        fs::write(&manifest_path, &original_bytes)?;
+
+        // Missing database file: rejected before any staging/publish.
+        let db_path = package_root.join("state.sqlite");
+        let db_bytes = fs::read(&db_path)?;
+        fs::remove_file(&db_path)?;
+        let before = snapshot_tree(&package_root)?;
+        let target = temp.path().join("target-missing-database");
+        assert!(restore_application_backup(&package_root, &target).is_err());
+        assert!(!target.exists());
+        assert_eq!(snapshot_tree(&package_root)?, before);
+        fs::write(&db_path, &db_bytes)?;
+
+        // A different valid format-11 database with matching bytes/SHA still has another identity.
+        // Build the foreign snapshot through the same VACUUM INTO path as a real package so it
+        // stays in SQLite's rollback-journal mode: a read-only validation of a WAL-mode file
+        // would create `state.sqlite-shm`/`state.sqlite-wal` sidecars inside this package, which
+        // is a SQLite open effect and not a restore mutation. The package tree comparison must
+        // only see restore activity.
+        let other_source_path = temp.path().join("other-source.sqlite");
+        let other_source = open_backup_test_database(
+            &other_source_path,
+            "backup-test-generation",
+            "workspace-test",
+        )?;
+        crate::state::sqlite::ensure_workspace_schema(&other_source)?;
+        let other_path = temp.path().join("other.sqlite");
+        other_source.backup_to(&other_path)?;
+        drop(other_source);
+        let other_bytes = fs::read(&other_path)?;
+        let (other_len, other_sha) = digest_file(&other_path)?;
+        fs::write(&db_path, &other_bytes)?;
+        let mut swapped = original_manifest.clone();
+        swapped.scopes[0].database.bytes = other_len;
+        swapped.scopes[0].database.sha256 = other_sha;
+        check(
+            "foreign-database-file",
+            &swapped,
+            "identity/size differs from its manifest",
+        )?;
+        fs::write(&manifest_path, &original_bytes)?;
+        fs::write(&db_path, &db_bytes)?;
+
+        assert_eq!(
+            snapshot_tree(&package_root)?,
+            original_tree,
+            "matrix cases left the original package changed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn managed_attachment_memory_and_alias_damage_is_rejected_before_publication()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let fresh = |label: &str| -> anyhow::Result<PathBuf> {
+            let root = temp.path().join(format!("package-{label}"));
+            fs::create_dir(&root)?;
+            package_with_memory(&root)?;
+            Ok(root)
+        };
+
+        // (a) a declared managed attachment disappears.
+        let root = fresh("missing-managed")?;
+        let manifest = read_manifest(&root)?;
+        let missing = manifest.scopes[0]
+            .managed_files
+            .iter()
+            .find(|file| file.kind == ManagedFileKind::Attachment)
+            .context("fixture attachment missing")?
+            .clone();
+        fs::remove_file(root.join(&missing.relative_path))?;
+        assert_restore_rejected(&root, &temp.path().join("target-missing-managed"), "")?;
+
+        // (b) a managed attachment changes without updating its declared leaf.
+        let root = fresh("changed-managed")?;
+        let manifest = read_manifest(&root)?;
+        let changed = manifest.scopes[0].managed_files[0].clone();
+        let mut changed_bytes = fs::read(root.join(&changed.relative_path))?;
+        changed_bytes.push(b'!');
+        fs::write(root.join(&changed.relative_path), &changed_bytes)?;
+        assert_restore_rejected(
+            &root,
+            &temp.path().join("target-changed-managed"),
+            "managed package file length/SHA mismatch",
+        )?;
+
+        // (c) an undeclared extra file appears in the package.
+        let root = fresh("extra-file")?;
+        fs::write(root.join("unlisted.txt"), b"not in the manifest")?;
+        assert_restore_rejected(
+            &root,
+            &temp.path().join("target-extra-file"),
+            "missing or undeclared files",
+        )?;
+
+        // (d) a managed relative path escapes its package root.
+        let root = fresh("traversal")?;
+        let mut manifest = read_manifest(&root)?;
+        let relative = manifest.scopes[0].managed_files[0].relative_path.clone();
+        manifest.scopes[0].managed_files[0].relative_path = relative
+            .parent()
+            .context("fixture relative parent")?
+            .join("..")
+            .join("..")
+            .join("escape.bin");
+        write_manifest(&root, &manifest)?;
+        assert_restore_rejected(
+            &root,
+            &temp.path().join("target-traversal"),
+            "unsafe application backup relative path",
+        )?;
+
+        // (e) an absolute relative path is outside the package files tree.
+        let root = fresh("absolute")?;
+        let mut manifest = read_manifest(&root)?;
+        manifest.scopes[0].managed_files[0].relative_path = PathBuf::from("/escape.bin");
+        write_manifest(&root, &manifest)?;
+        assert_restore_rejected(
+            &root,
+            &temp.path().join("target-absolute"),
+            "outside the package files tree",
+        )?;
+
+        // (f) MEMORY.md bytes are changed after the snapshot declaration.
+        let root = fresh("memory-changed")?;
+        fs::write(root.join(HOT_MEMORY_FILE), b"tampered memory")?;
+        assert_restore_rejected(
+            &root,
+            &temp.path().join("target-memory-changed"),
+            "packaged memory file length/SHA mismatch",
+        )?;
+
+        // (g) a declared-present memory file is missing.
+        let root = fresh("memory-missing")?;
+        fs::remove_file(root.join(HOT_MEMORY_FILE))?;
+        assert_restore_rejected(&root, &temp.path().join("target-memory-missing"), "")?;
+
+        // (h) an absent-declared memory file exists on disk.
+        let root = fresh("memory-absent-present")?;
+        let mut manifest = read_manifest(&root)?;
+        manifest.scopes[0]
+            .memory_files
+            .as_mut()
+            .context("fixture memory files")?
+            .memory = BackupMemoryFile::Absent;
+        write_manifest(&root, &manifest)?;
+        assert_restore_rejected(
+            &root,
+            &temp.path().join("target-memory-absent-present"),
+            "package contains memory declared absent",
+        )?;
+
+        // (i) a present memory file is not UTF-8.
+        let root = fresh("memory-not-utf8")?;
+        let invalid = [0xff_u8, 0xfe, 0x00];
+        fs::write(root.join(HOT_MEMORY_FILE), invalid)?;
+        let mut manifest = read_manifest(&root)?;
+        manifest.scopes[0]
+            .memory_files
+            .as_mut()
+            .context("fixture memory files")?
+            .memory = BackupMemoryFile::Present {
+            bytes: u64::try_from(invalid.len())?,
+            sha256: hex::encode(Sha256::digest(invalid)),
+        };
+        write_manifest(&root, &manifest)?;
+        assert_restore_rejected(
+            &root,
+            &temp.path().join("target-memory-not-utf8"),
+            "packaged memory file is not UTF-8",
+        )?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // (j) a managed leaf is replaced by a symlink with identical bytes.
+            let root = fresh("symlink-managed")?;
+            let manifest = read_manifest(&root)?;
+            let relative = manifest.scopes[0].managed_files[0].relative_path.clone();
+            let bytes = fs::read(root.join(&relative))?;
+            let elsewhere = temp.path().join("managed-bytes-copy.bin");
+            fs::write(&elsewhere, &bytes)?;
+            fs::remove_file(root.join(&relative))?;
+            symlink(&elsewhere, root.join(&relative))?;
+            assert_restore_rejected(
+                &root,
+                &temp.path().join("target-symlink-managed"),
+                "application backup path contains a symbolic link",
+            )?;
+
+            // (k) manifest.json itself is a symlink.
+            let root = fresh("symlink-manifest")?;
+            let manifest_bytes = fs::read(root.join(MANIFEST_PATH))?;
+            let elsewhere = temp.path().join("manifest-copy.json");
+            fs::write(&elsewhere, &manifest_bytes)?;
+            fs::remove_file(root.join(MANIFEST_PATH))?;
+            symlink(&elsewhere, root.join(MANIFEST_PATH))?;
+            assert_restore_rejected(
+                &root,
+                &temp.path().join("target-symlink-manifest"),
+                "application backup manifest must be a regular non-symlink file",
+            )?;
+        }
+
+        // (l) an existing directory target is never replaced.
+        let root = fresh("existing-dir")?;
+        let target = temp.path().join("target-existing-dir");
+        fs::create_dir(&target)?;
+        fs::write(target.join("keep"), b"original")?;
+        let before = snapshot_tree(&target)?;
+        let error = restore_application_backup(&root, &target)
+            .expect_err("restore replaced an existing directory");
+        assert!(
+            format!("{error:#}").contains("destination already exists"),
+            "{error:#}"
+        );
+        assert_eq!(snapshot_tree(&target)?, before);
+
+        // (m) an existing regular-file target is never replaced.
+        let target = temp.path().join("target-existing-file");
+        fs::write(&target, b"original file")?;
+        let before = digest_file(&target)?;
+        let error = restore_application_backup(&root, &target)
+            .expect_err("restore replaced an existing file");
+        assert!(
+            format!("{error:#}").contains("destination already exists"),
+            "{error:#}"
+        );
+        assert_eq!(digest_file(&target)?, before);
+
+        // (n) a destination nested inside the package is refused.
+        let nested = root.join("nested-target");
+        let error = restore_application_backup(&root, &nested)
+            .expect_err("restore published inside its package");
+        assert!(
+            format!("{error:#}").contains("may not contain each other"),
+            "{error:#}"
+        );
+        assert!(!nested.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn external_dependency_matrix_separates_missing_dependency_from_bad_package()
+    -> anyhow::Result<()> {
+        use ExternalDependencyStatus::*;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("package-dependencies");
+        fs::create_dir(&root)?;
+        package_with_memory(&root)?;
+
+        let existing_file = temp.path().join("existing-user.sqlite");
+        fs::write(&existing_file, b"user database stand-in")?;
+        let existing_dir = temp.path().join("existing-project");
+        fs::create_dir(&existing_dir)?;
+        let missing_file = temp.path().join("missing-user.sqlite");
+        let missing_dir = temp.path().join("missing-project");
+        let uploads_location = root.join("uploads").display().to_string();
+        let local_location = serde_json::to_string(&crate::workspace::ProjectLocation::Local {
+            path: existing_dir.clone(),
+        })?;
+        let local_missing_location =
+            serde_json::to_string(&crate::workspace::ProjectLocation::Local {
+                path: missing_dir.clone(),
+            })?;
+        let ssh_location = serde_json::to_string(&crate::workspace::ProjectLocation::Ssh {
+            host: "example.invalid".into(),
+            user: None,
+            port: None,
+            path: "/project".into(),
+        })?;
+        let dependency = |kind: &str, location: String| ExternalDependency {
+            kind: kind.into(),
+            location,
+            reason: format!("08d {kind} dependency"),
+        };
+        let mut dependencies = vec![
+            dependency("attachment_reference_scope", uploads_location.clone()),
+            dependency("user_database", existing_file.display().to_string()),
+            dependency("user_database", missing_file.display().to_string()),
+            dependency("attachment", existing_file.display().to_string()),
+            dependency("attachment", missing_file.display().to_string()),
+            dependency(
+                "workspace_execution_environment",
+                existing_dir.display().to_string(),
+            ),
+            dependency(
+                "workspace_execution_environment",
+                missing_dir.display().to_string(),
+            ),
+            dependency("project_environment", local_location),
+            dependency("project_environment", local_missing_location),
+            dependency("channel_credentials", "platform-channel-credentials".into()),
+            dependency("mystery_dependency", "somewhere".into()),
+        ];
+        let mut manifest = read_manifest(&root)?;
+        manifest.scopes[0].external_dependencies = dependencies.clone();
+        write_manifest(&root, &manifest)?;
+
+        let target = temp.path().join("restored-dependencies");
+        let receipt = restore_application_backup(&root, &target)?;
+        let statuses: BTreeMap<(String, String), ExternalDependencyStatus> = receipt
+            .external_dependencies
+            .iter()
+            .map(|entry| {
+                (
+                    (
+                        entry.dependency.kind.clone(),
+                        entry.dependency.location.clone(),
+                    ),
+                    entry.status,
+                )
+            })
+            .collect();
+        let status_of = |kind: &str, location: &str| -> Option<ExternalDependencyStatus> {
+            statuses
+                .get(&(kind.to_string(), location.to_string()))
+                .copied()
+        };
+        assert_eq!(
+            status_of("attachment_reference_scope", &uploads_location),
+            Some(Informational)
+        );
+        assert_eq!(
+            status_of("user_database", &existing_file.display().to_string()),
+            Some(Present)
+        );
+        assert_eq!(
+            status_of("user_database", &missing_file.display().to_string()),
+            Some(Missing)
+        );
+        assert_eq!(
+            status_of("attachment", &existing_file.display().to_string()),
+            Some(Present)
+        );
+        assert_eq!(
+            status_of("attachment", &missing_file.display().to_string()),
+            Some(Missing)
+        );
+        assert_eq!(
+            status_of(
+                "workspace_execution_environment",
+                &existing_dir.display().to_string()
+            ),
+            Some(Present)
+        );
+        assert_eq!(
+            status_of(
+                "workspace_execution_environment",
+                &missing_dir.display().to_string()
+            ),
+            Some(Missing)
+        );
+        assert_eq!(
+            status_of("channel_credentials", "platform-channel-credentials"),
+            Some(ReconnectRequired)
+        );
+        assert_eq!(
+            status_of("mystery_dependency", "somewhere"),
+            Some(Unverified)
+        );
+
+        // A remote project flips workspace execution dependencies to unverified,
+        // and its own project dependency to reconnect_required.
+        let ssh_dependency = dependency("project_environment", ssh_location.clone());
+        dependencies.push(ssh_dependency);
+        manifest.scopes[0].external_dependencies = dependencies;
+        write_manifest(&root, &manifest)?;
+        let target = temp.path().join("restored-dependencies-ssh");
+        let receipt = restore_application_backup(&root, &target)?;
+        let statuses: BTreeMap<(String, String), ExternalDependencyStatus> = receipt
+            .external_dependencies
+            .iter()
+            .map(|entry| {
+                (
+                    (
+                        entry.dependency.kind.clone(),
+                        entry.dependency.location.clone(),
+                    ),
+                    entry.status,
+                )
+            })
+            .collect();
+        let status_of = |kind: &str, location: &str| -> Option<ExternalDependencyStatus> {
+            statuses
+                .get(&(kind.to_string(), location.to_string()))
+                .copied()
+        };
+        assert_eq!(
+            status_of(
+                "workspace_execution_environment",
+                &existing_dir.display().to_string()
+            ),
+            Some(Unverified)
+        );
+        assert_eq!(
+            status_of("project_environment", &ssh_location),
+            Some(ReconnectRequired)
+        );
+        assert_eq!(
+            status_of("channel_credentials", "platform-channel-credentials"),
+            Some(ReconnectRequired)
+        );
+
+        // Contrast: a missing external dependency is reported but does not fail
+        // restore; a missing managed package file is a rejected bad package.
+        let damaged = temp.path().join("package-dependencies-damaged");
+        fs::create_dir(&damaged)?;
+        package_with_memory(&damaged)?;
+        let damaged_manifest = read_manifest(&damaged)?;
+        fs::remove_file(damaged.join(&damaged_manifest.scopes[0].managed_files[0].relative_path))?;
+        assert_restore_rejected(
+            &damaged,
+            &temp.path().join("target-dependencies-damaged"),
+            "",
+        )?;
+        Ok(())
+    }
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        needle.is_empty()
+            || haystack
+                .windows(needle.len())
+                .any(|window| window == needle)
+    }
+
+    async fn build_rich_source(
+        source: &Path,
+        generation: &str,
+        workspace: &str,
+    ) -> anyhow::Result<()> {
+        use crate::tasks::task_runtime::agent_invocation_store::{
+            AgentInvocationInput, AgentInvocationStatus, AgentInvocationStore, AgentSessionInput,
+        };
+        use crate::tasks::task_runtime::weixin_delivery::WeixinDeliveryTarget;
+        use crate::tasks::task_runtime::{
+            AttendedMode, DomainProfile, OccurrenceIdentity, OccurrenceRunRequest,
+            TaskRunExecutionProfile, TaskRunStatus, TaskRuntimeStore,
+        };
+        use crate::tool_execution::{
+            ToolExecutionDetailChannel, ToolExecutionOwner, ToolExecutionRepository,
+        };
+        use echo_agent::agent::ToolInvocation;
+        use echo_agent::llm::types::Message;
+        use echo_agent::state::AgentCheckpoint;
+        use echo_agent::tools::ToolResult;
+
+        fs::create_dir_all(source)?;
+        let store = TranscriptStore::open(&source.join("state.sqlite"), generation, workspace)?;
+        let database = store.database().clone();
+        crate::state::sqlite::ensure_workspace_schema(&database)?;
+        store.create_conversation("conversation-08d", 1)?;
+        store.append(
+            "conversation-08d",
+            1,
+            "message-user",
+            Message::user("08d 恢复正文".to_string()),
+        )?;
+        store.append(
+            "conversation-08d",
+            1,
+            "message-assistant",
+            Message::assistant("08d 已保存正文".to_string()),
+        )?;
+
+        let runtime_state = runtime_state_store(database.clone())?;
+        let mut checkpoint = AgentCheckpoint::new("conversation-08d");
+        checkpoint.payload = AgentCheckpoint::prepare_payload(
+            vec![Message::user("08d checkpoint 中文".to_string())],
+            None,
+        )?;
+        runtime_state.save_checkpoint(&checkpoint).await?;
+
+        let tasks = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
+            database.clone(),
+            workspace,
+        )?);
+        tasks.create_run(
+            "run-08d-open",
+            workspace,
+            "conversation-08d",
+            "message-user",
+            DomainProfile::General,
+            "leave one run unfinished after restore",
+            "agent_run",
+            AttendedMode::Attended,
+        )?;
+        tasks.transition_run("run-08d-open", TaskRunStatus::Running)?;
+
+        tasks.create_run(
+            "run-08d-calls",
+            workspace,
+            "conversation-08d",
+            "message-user",
+            DomainProfile::General,
+            "keep one accepted invocation after restore",
+            "agent_run",
+            AttendedMode::Attended,
+        )?;
+        let calls = AgentInvocationStore::bind(
+            tasks.clone(),
+            "run-08d-calls",
+            database.product_data_generation(),
+        )?;
+        calls.register_session(AgentSessionInput {
+            session_id: "session-08d".into(),
+            agent_id: "agent-08d".into(),
+            agent_role: "researcher".into(),
+            conversation_id: "child-conversation-08d".into(),
+        })?;
+        calls.record_call(
+            AgentInvocationInput {
+                execution_id: "execution-08d".into(),
+                session_id: "session-08d".into(),
+                parent_run_id: "run-08d-calls".into(),
+                parent_execution_id: None,
+                turn_id: "turn-08d".into(),
+                status: AgentInvocationStatus::Accepted,
+                outcome: None,
+                result: None,
+            },
+            0,
+        )?;
+
+        let occurrence = OccurrenceIdentity {
+            workspace_id: workspace.to_owned(),
+            occurrence_id: "scheduled:08d-notice".into(),
+            scheduler_task_id: "task-08d".into(),
+            scheduled_at: chrono::Utc::now(),
+        };
+        let notice_target = WeixinDeliveryTarget {
+            source_im: None,
+            wecom: None,
+            account_id: "original-account".into(),
+            credential_generation: "generation-uuid".into(),
+            peer_id: "original-peer".into(),
+            context_ref: "opaque-original-context-reference".into(),
+            workspace_id: workspace.to_owned(),
+            channel_conversation: "original-conversation".into(),
+            definition_id: "original-definition".into(),
+        };
+        let notice_request = OccurrenceRunRequest {
+            identity: occurrence,
+            conversation_id: "cron-08d-notice-conversation".into(),
+            root_message_id: String::new(),
+            domain_profile: DomainProfile::General,
+            goal: "record a result notice obligation".into(),
+            route: "cron".into(),
+            attended_mode: AttendedMode::Unattended,
+            execution_profile: TaskRunExecutionProfile::long_running(),
+        };
+        let (notice_run, _) = tasks
+            .get_or_create_occurrence_run_with_weixin(&notice_request, Some(&notice_target))?;
+        tasks.transition_run(&notice_run.run_id, TaskRunStatus::Running)?;
+        tasks.transition_run(&notice_run.run_id, TaskRunStatus::Failed)?;
+
+        let repository = ToolExecutionRepository::from_database(database.clone())?;
+        let owner = ToolExecutionOwner::Chat {
+            message_id: "message-user".into(),
+        };
+        repository.project_start(
+            workspace,
+            owner.clone(),
+            Some("conversation-08d"),
+            Some("run-08d-open"),
+            "call-08d",
+            &ToolInvocation {
+                requested_name: "shell".into(),
+                name: "shell".into(),
+                requested_args: serde_json::json!({"command": "printf 08d"}),
+                args: serde_json::json!({"command": "printf 08d"}),
+                rewrites: Vec::new(),
+            },
+        )?;
+        repository.project_stream(
+            workspace,
+            &owner,
+            "call-08d",
+            ToolExecutionDetailChannel::Stdout,
+            "08d tool output line\n",
+        )?;
+        repository.project_finish(
+            workspace,
+            &owner,
+            "call-08d",
+            &ToolResult::success("08d tool finished"),
+        )?;
+        drop(repository);
+        drop(calls);
+        drop(tasks);
+        drop(runtime_state);
+        drop(database);
+        drop(store);
+
+        fs::create_dir_all(source.join("uploads"))?;
+        fs::write(
+            source.join("uploads/attachment-08d.bin"),
+            b"08d attachment bytes",
+        )?;
+        fs::create_dir_all(source.join("artifacts/user-input/conversation-08d/turn-08d"))?;
+        fs::write(
+            source.join("artifacts/user-input/conversation-08d/turn-08d/spill.txt"),
+            b"08d spilled input",
+        )?;
+        fs::create_dir_all(source.join("artifacts/tool-output"))?;
+        fs::write(
+            source.join("artifacts/tool-output/output-08d.txt"),
+            b"08d packaged tool output",
+        )?;
+        fs::write(
+            source.join(HOT_MEMORY_FILE),
+            b"# 08d memory\n\n- keep the original decision\n",
+        )?;
+        fs::write(
+            source.join(LEARNED_RULES_FILE),
+            b"# 08d learned rules\n\n- verify before shipping\n",
+        )?;
+        fs::write(
+            source.join("config.yaml"),
+            b"channels:\n  client_secret: \"08d-DO-NOT-MIGRATE\"\n",
+        )?;
+        Ok(())
+    }
+
+    fn build_package_from_source(
+        source_root: &Path,
+        package_root: &Path,
+        generation: &str,
+        workspace: &str,
+    ) -> anyhow::Result<ApplicationBackupManifest> {
+        let source_root = fs::canonicalize(source_root)?;
+        fs::create_dir_all(package_root)?;
+        let database =
+            open_backup_test_database(source_root.join("state.sqlite"), generation, workspace)?;
+        let (receipt, memory_files) = capture_memory_snapshot(&source_root, package_root, || {
+            Ok(database.backup_to(package_root.join("state.sqlite"))?)
+        })?;
+        let (db_bytes, db_sha256) = digest_file(&package_root.join("state.sqlite"))?;
+        let scope_id = workspace.to_owned();
+        let uploads = source_root.join("uploads");
+        let artifact_root = source_root.join("artifacts");
+        let user_input = artifact_root.join("user-input");
+        let mut managed_files = Vec::new();
+        collect_managed_root(
+            &source_root,
+            package_root,
+            &scope_id,
+            ManagedFileKind::Attachment,
+            &uploads,
+            None,
+            &mut managed_files,
+        )?;
+        collect_managed_root(
+            &source_root,
+            package_root,
+            &scope_id,
+            ManagedFileKind::UserInput,
+            &user_input,
+            None,
+            &mut managed_files,
+        )?;
+        let excluded_user_input = fs::canonicalize(&user_input).ok();
+        collect_managed_root(
+            &source_root,
+            package_root,
+            &scope_id,
+            ManagedFileKind::ToolOutput,
+            &artifact_root,
+            excluded_user_input.as_deref(),
+            &mut managed_files,
+        )?;
+        let manifest = ApplicationBackupManifest {
+            schema_version: SCHEMA_VERSION,
+            scopes: vec![ApplicationBackupScope {
+                scope_id,
+                database: BackupDatabase {
+                    relative_path: PathBuf::from("state.sqlite"),
+                    database_id: receipt.database_id,
+                    database_kind: receipt.database_kind,
+                    workspace_id: receipt.workspace_id,
+                    product_data_generation: receipt.product_data_generation,
+                    format_version: receipt.format_version,
+                    bytes: db_bytes,
+                    sha256: db_sha256,
+                },
+                managed_files,
+                external_dependencies: vec![
+                    ExternalDependency {
+                        kind: "attachment_reference_scope".into(),
+                        location: uploads.display().to_string(),
+                        reason: "only files under the application uploads directory are packaged; references to files outside it remain external dependencies".into(),
+                    },
+                    ExternalDependency {
+                        kind: "channel_credentials".into(),
+                        location: "platform-channel-credentials".into(),
+                        reason: "channel credentials and authorizations are not included in the package; reconnect and revalidate each channel explicitly".into(),
+                    },
+                ],
+                memory_files: Some(memory_files),
+            }],
+        };
+        write_manifest(package_root, &manifest)?;
+        ensure!(
+            VerifiedApplicationBackup::open_restored_root(package_root)?.is_some(),
+            "built package did not verify"
+        );
+        Ok(manifest)
+    }
+
+    fn build_rebackup_from_restored(
+        restored_root: &Path,
+        package_root: &Path,
+        generation: &str,
+        workspace: &str,
+    ) -> anyhow::Result<ApplicationBackupManifest> {
+        let restored_root = fs::canonicalize(restored_root)?;
+        fs::create_dir_all(package_root)?;
+        let database =
+            open_backup_test_database(restored_root.join("state.sqlite"), generation, workspace)?;
+        let mapping = VerifiedApplicationBackup::capture_managed_files(&restored_root, &database)?
+            .context("restored root lost its managed file mapping")?;
+        let (receipt, memory_files) =
+            capture_memory_snapshot(&restored_root, package_root, || {
+                Ok(database.backup_to(package_root.join("state.sqlite"))?)
+            })?;
+        let (db_bytes, db_sha256) = digest_file(&package_root.join("state.sqlite"))?;
+        let mut managed_files = Vec::new();
+        copy_restored_managed_files(&mapping, mapping.as_ref(), package_root, &mut managed_files)?;
+        let uploads = restored_root.join("uploads");
+        let artifact_root = restored_root.join("artifacts");
+        let user_input = artifact_root.join("user-input");
+        collect_managed_root(
+            &restored_root,
+            package_root,
+            workspace,
+            ManagedFileKind::Attachment,
+            &uploads,
+            None,
+            &mut managed_files,
+        )?;
+        collect_managed_root(
+            &restored_root,
+            package_root,
+            workspace,
+            ManagedFileKind::UserInput,
+            &user_input,
+            None,
+            &mut managed_files,
+        )?;
+        let excluded_user_input = fs::canonicalize(&user_input).ok();
+        collect_managed_root(
+            &restored_root,
+            package_root,
+            workspace,
+            ManagedFileKind::ToolOutput,
+            &artifact_root,
+            excluded_user_input.as_deref(),
+            &mut managed_files,
+        )?;
+        let mut external_dependencies = mapping.manifest().scopes[0].external_dependencies.clone();
+        external_dependencies.push(ExternalDependency {
+            kind: "attachment_reference_scope".into(),
+            location: uploads.display().to_string(),
+            reason: "only files under the application uploads directory are packaged; references to files outside it remain external dependencies".into(),
+        });
+        let manifest = ApplicationBackupManifest {
+            schema_version: SCHEMA_VERSION,
+            scopes: vec![ApplicationBackupScope {
+                scope_id: workspace.to_owned(),
+                database: BackupDatabase {
+                    relative_path: PathBuf::from("state.sqlite"),
+                    database_id: receipt.database_id,
+                    database_kind: receipt.database_kind,
+                    workspace_id: receipt.workspace_id,
+                    product_data_generation: receipt.product_data_generation,
+                    format_version: receipt.format_version,
+                    bytes: db_bytes,
+                    sha256: db_sha256,
+                },
+                managed_files,
+                external_dependencies,
+                memory_files: Some(memory_files),
+            }],
+        };
+        write_manifest(package_root, &manifest)?;
+        ensure!(
+            VerifiedApplicationBackup::open_restored_root(package_root)?.is_some(),
+            "rebackup package did not verify"
+        );
+        Ok(manifest)
+    }
+
+    fn spawn_restore_child(package: &Path, target: &Path, report: &Path) -> anyhow::Result<()> {
+        let executable = std::env::current_exe()?;
+        let output = std::process::Command::new(&executable)
+            .args([
+                "--exact",
+                "application_backup::tests::restore_child_probe",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("ECHO_08D_RESTORE_PACKAGE", package)
+            .env("ECHO_08D_RESTORE_TARGET", target)
+            .env("ECHO_08D_RESTORE_REPORT", report)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "independent restore child failed: status={}; stdout={}; stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        ensure!(
+            String::from_utf8_lossy(&output.stdout).contains("08D_RESTORE_CHILD_OK"),
+            "independent restore child did not reach its completion marker"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "08d internal child restore probe; invoked with ECHO_08D_RESTORE_* by the parent test"]
+    fn restore_child_probe() -> anyhow::Result<()> {
+        let Ok(package) = std::env::var("ECHO_08D_RESTORE_PACKAGE") else {
+            return Ok(());
+        };
+        let package = PathBuf::from(package);
+        let target = PathBuf::from(std::env::var("ECHO_08D_RESTORE_TARGET")?);
+        let report = PathBuf::from(std::env::var("ECHO_08D_RESTORE_REPORT")?);
+        let restored = restore_application_backup(&package, &target)?;
+        // 只读校验即可；不要在这里打开可写 SqliteDatabase：open_application 会执行
+        // PRAGMA journal_mode=WAL 并改写 state.sqlite 头部字节，之后父进程按清单
+        // 核对 database SHA 时就会误判为 SHA 不符（这是打开副作用，不是恢复改了包）。
+        let _verified = VerifiedApplicationBackup::open_restored_root(&target)?
+            .context("child restored root did not verify")?;
+        let payload = serde_json::json!({
+            "restored": true,
+            "data_root": restored.data_root,
+            "external_dependencies": restored.external_dependencies,
+            "memory_files": restored.memory_files,
+            "pid": std::process::id(),
+        });
+        fs::write(&report, serde_json::to_vec_pretty(&payload)?)?;
+        println!("08D_RESTORE_CHILD_OK");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn independent_process_restore_from_unavailable_source_then_rebackup_and_restore()
+    -> anyhow::Result<()> {
+        use echo_agent::llm::types::Message;
+
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        build_rich_source(&source, GENERATION_08D, WORKSPACE_08D).await?;
+        let source = fs::canonicalize(&source)?;
+        let b1 = temp.path().join("b1");
+        let manifest_b1 = build_package_from_source(&source, &b1, GENERATION_08D, WORKSPACE_08D)?;
+        let b1_tree = snapshot_tree(&b1)?;
+        assert_eq!(
+            manifest_b1.scopes.len(),
+            1,
+            "single-scope manifest expected"
+        );
+        let original = manifest_b1.scopes[0]
+            .managed_files
+            .iter()
+            .find(|file| file.kind == ManagedFileKind::Attachment)
+            .context("fixture attachment missing")?
+            .original_path
+            .clone();
+        assert!(
+            original.starts_with(&source),
+            "fixture original path escaped the source root"
+        );
+
+        let retained_source = temp.path().join("source-retained");
+        fs::rename(&source, &retained_source)?;
+        assert!(!source.exists(), "source root is still available");
+        assert!(
+            !original.exists(),
+            "managed original path is still available"
+        );
+
+        let r1 = temp.path().join("r1");
+        let report1 = temp.path().join("r1-report.json");
+        spawn_restore_child(&b1, &r1, &report1)?;
+        let report1: serde_json::Value = serde_json::from_slice(&fs::read(&report1)?)?;
+        assert_eq!(report1["restored"], serde_json::json!(true));
+        assert_eq!(
+            snapshot_tree(&b1)?,
+            b1_tree,
+            "independent restore changed b1"
+        );
+
+        let restored1 = VerifiedApplicationBackup::open_restored_root(&r1)?
+            .context("independent restored root did not verify")?;
+        let scope1 = &restored1.manifest().scopes[0];
+        assert_eq!(scope1.scope_id, WORKSPACE_08D);
+        assert_eq!(
+            scope1.database.database_id,
+            manifest_b1.scopes[0].database.database_id
+        );
+        assert_eq!(
+            scope1.database.product_data_generation,
+            manifest_b1.scopes[0].database.product_data_generation
+        );
+        assert_eq!(scope1.memory_files, manifest_b1.scopes[0].memory_files);
+        assert_eq!(
+            scope1.database.sha256,
+            manifest_b1.scopes[0].database.sha256
+        );
+
+        // First-generation restore preserves the original transcript; then the
+        // restored root is written through its ordinary owner before rebackup.
+        let store = TranscriptStore::open(&r1.join("state.sqlite"), GENERATION_08D, WORKSPACE_08D)?;
+        assert_eq!(
+            store
+                .read_page("conversation-08d", 1, None, 10, 4096)?
+                .messages
+                .len(),
+            2
+        );
+        store.append(
+            "conversation-08d",
+            1,
+            "message-after-restore",
+            Message::user("08d 恢复后的新消息".to_string()),
+        )?;
+        drop(store);
+        let revised_memory: &[u8] = b"# 08d memory after restore\n";
+        fs::write(r1.join(HOT_MEMORY_FILE), revised_memory)?;
+        fs::remove_file(r1.join(LEARNED_RULES_FILE))?;
+        fs::create_dir_all(r1.join("artifacts/tool-output"))?;
+        fs::write(
+            r1.join("artifacts/tool-output/new-after-restore.txt"),
+            b"08d new artifact after restore",
+        )?;
+
+        let b2 = temp.path().join("b2");
+        let manifest_b2 = build_rebackup_from_restored(&r1, &b2, GENERATION_08D, WORKSPACE_08D)?;
+        let scope2 = &manifest_b2.scopes[0];
+        assert_eq!(scope2.scope_id, WORKSPACE_08D);
+        assert_eq!(
+            scope2.database.database_id,
+            manifest_b1.scopes[0].database.database_id
+        );
+        assert_eq!(
+            scope2.database.product_data_generation,
+            manifest_b1.scopes[0].database.product_data_generation
+        );
+        let memory_b2 = scope2
+            .memory_files
+            .as_ref()
+            .context("rebackup lost memory declarations")?;
+        assert_eq!(memory_b2.learned_rules, BackupMemoryFile::Absent);
+        assert_eq!(
+            memory_b2.memory,
+            BackupMemoryFile::Present {
+                bytes: u64::try_from(revised_memory.len())?,
+                sha256: hex::encode(Sha256::digest(revised_memory)),
+            }
+        );
+        let new_file = scope2
+            .managed_files
+            .iter()
+            .find(|file| file.original_path.ends_with("new-after-restore.txt"))
+            .context("rebackup did not merge the new managed artifact")?
+            .clone();
+        assert_eq!(
+            fs::read(b2.join(&new_file.relative_path))?,
+            b"08d new artifact after restore"
+        );
+        assert_eq!(
+            scope2.managed_files.len(),
+            4,
+            "rebackup did not preserve inherited aliases plus the new file"
+        );
+
+        let b2_tree = snapshot_tree(&b2)?;
+        fs::rename(&b1, temp.path().join("b1-retained"))?;
+        fs::rename(&r1, temp.path().join("r1-retained"))?;
+        assert!(
+            !b1.exists() && !r1.exists(),
+            "first generation paths are still available"
+        );
+
+        let r2 = temp.path().join("r2");
+        let report2 = temp.path().join("r2-report.json");
+        spawn_restore_child(&b2, &r2, &report2)?;
+        let report2: serde_json::Value = serde_json::from_slice(&fs::read(&report2)?)?;
+        assert_eq!(report2["restored"], serde_json::json!(true));
+        assert_eq!(snapshot_tree(&b2)?, b2_tree, "second restore changed b2");
+        assert!(VerifiedApplicationBackup::open_restored_root(&r2)?.is_some());
+
+        let store2 =
+            TranscriptStore::open(&r2.join("state.sqlite"), GENERATION_08D, WORKSPACE_08D)?;
+        let page2 = store2.read_page("conversation-08d", 1, None, 10, 4096)?;
+        assert_eq!(
+            page2.messages.len(),
+            3,
+            "second restore lost the post-restore message"
+        );
+        assert!(page2.messages.iter().any(|row| {
+            row.text
+                .as_deref()
+                .is_some_and(|text| text.contains("08d 恢复后的新消息"))
+        }));
+        assert_eq!(fs::read(r2.join(HOT_MEMORY_FILE))?, revised_memory.to_vec());
+        assert!(
+            !r2.join(LEARNED_RULES_FILE).exists(),
+            "deleted memory file reappeared after second restore"
+        );
+        assert_eq!(
+            fs::read(r2.join(&new_file.relative_path))?,
+            b"08d new artifact after restore"
+        );
+        let receipt2 = inspect_application_snapshot(&r2.join("state.sqlite"))?;
+        assert_eq!(
+            receipt2.database_id,
+            manifest_b1.scopes[0].database.database_id
+        );
+        assert_eq!(
+            receipt2.product_data_generation,
+            manifest_b1.scopes[0].database.product_data_generation
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_pending_invocation_notice_and_tool_records_without_recovery_or_effects()
+    -> anyhow::Result<()> {
+        use crate::tasks::task_runtime::agent_invocation_store::{
+            AgentInvocationStatus, AgentInvocationStore,
+        };
+        use crate::tasks::task_runtime::{TaskRunStatus, TaskRuntimeStore};
+        use crate::tool_execution::ToolExecutionRepository;
+
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        build_rich_source(&source, GENERATION_08D, WORKSPACE_08D).await?;
+        let package = temp.path().join("package");
+        build_package_from_source(&source, &package, GENERATION_08D, WORKSPACE_08D)?;
+        let package_before = snapshot_tree(&package)?;
+        let package_counts = sqlite_row_counts(&package.join("state.sqlite"))?;
+        assert_eq!(
+            package_counts.get("echo_agent_task_run"),
+            Some(&3),
+            "rich fixture must carry three runs"
+        );
+
+        let target = temp.path().join("restored-effects");
+        restore_application_backup(&package, &target)?;
+        let verified = VerifiedApplicationBackup::open_restored_root(&target)?
+            .context("restored root did not verify after effects-free restore")?;
+        assert_eq!(
+            snapshot_tree(&package)?,
+            package_before,
+            "restore changed its own package"
+        );
+        assert_eq!(
+            sqlite_row_counts(&target.join("state.sqlite"))?,
+            package_counts,
+            "restore changed current row counts"
+        );
+
+        let store =
+            TranscriptStore::open(&target.join("state.sqlite"), GENERATION_08D, WORKSPACE_08D)?;
+        let database = store.database().clone();
+        assert!(verified.matches_database(&database)?);
+        let page = store.read_page("conversation-08d", 1, None, 10, 4096)?;
+        assert_eq!(page.messages.len(), 2, "restored transcript page differs");
+        let page_text = page
+            .messages
+            .iter()
+            .filter_map(|row| row.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            page_text.contains("08d 恢复正文"),
+            "restored transcript lost the user text: {page_text}"
+        );
+        assert!(
+            page_text.contains("08d 已保存正文"),
+            "restored transcript lost the assistant text: {page_text}"
+        );
+
+        let checkpoint = runtime_state_store(database.clone())?
+            .get_checkpoint("conversation-08d")
+            .await?
+            .context("restored checkpoint missing")?;
+        assert_eq!(
+            checkpoint.restore_runtime_payload()?.messages.len(),
+            1,
+            "restored checkpoint message count differs"
+        );
+
+        let tasks = TaskRuntimeStore::open_for_workspace_sqlite(database.clone(), WORKSPACE_08D)?;
+        assert_eq!(
+            tasks
+                .get_run("run-08d-open")?
+                .context("restored unfinished run missing")?
+                .status,
+            TaskRunStatus::Running,
+            "restore must not settle an unfinished run"
+        );
+        let invocation = AgentInvocationStore::read_execution(&tasks, "execution-08d")?
+            .context("restored accepted invocation missing")?;
+        assert_eq!(
+            invocation.invocation.status,
+            AgentInvocationStatus::Accepted,
+            "restore must not interrupt or settle an accepted invocation"
+        );
+
+        let repository = ToolExecutionRepository::from_database(database.clone())?;
+        let summaries =
+            repository.checked_summaries_for_conversation(WORKSPACE_08D, "conversation-08d")?;
+        let detail_ref = summaries
+            .iter()
+            .find(|summary| summary.call_id == "call-08d")
+            .context("restored tool summary missing")?
+            .detail_ref
+            .clone();
+        assert!(
+            repository
+                .detail_manifest(WORKSPACE_08D, &detail_ref)?
+                .result
+                .is_some(),
+            "restored tool result missing"
+        );
+        let mut cursor: Option<String> = None;
+        let mut output = String::new();
+        loop {
+            let page =
+                repository.read_output(WORKSPACE_08D, &detail_ref, cursor.as_deref(), 4096)?;
+            for chunk in &page.chunks {
+                output.push_str(&chunk.text);
+            }
+            if page.complete {
+                assert!(
+                    page.next_cursor.is_none(),
+                    "complete tool page kept a cursor"
+                );
+                break;
+            }
+            cursor = page.next_cursor.clone();
+            ensure!(cursor.is_some(), "incomplete tool page lacked a cursor");
+        }
+        assert!(
+            output.contains("08d tool output"),
+            "restored tool output differs: {output}"
+        );
+        drop(repository);
+        drop(tasks);
+        drop(store);
+        drop(database);
+
+        assert_eq!(
+            sqlite_row_counts(&target.join("state.sqlite"))?,
+            package_counts,
+            "restore plus readback changed current row counts (recovery or compensation ran)"
+        );
+        let notices = count_rows(
+            &target.join("state.sqlite"),
+            "SELECT COUNT(*) FROM echo_agent_task_record WHERE record_kind='result_notice_v1'",
+        )?;
+        assert_eq!(
+            notices, 1,
+            "restored result notice obligation missing or duplicated"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn credential_and_unlisted_scope_files_are_not_packaged_or_restored() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        build_rich_source(&source, GENERATION_08D, WORKSPACE_08D).await?;
+        fs::write(
+            source.join("unlisted-notes.txt"),
+            b"not application-managed data",
+        )?;
+        assert!(
+            contains_bytes(
+                &fs::read(source.join("config.yaml"))?,
+                CREDENTIAL_SENTINEL_08D
+            ),
+            "fixture credential sentinel missing"
+        );
+
+        let other_root = temp.path().join("other-workspace");
+        fs::create_dir(&other_root)?;
+        let other = open_backup_test_database(
+            other_root.join("state.sqlite"),
+            "other-generation",
+            "other-workspace",
+        )?;
+        drop(other);
+        let other_before = digest_file(&other_root.join("state.sqlite"))?;
+
+        let package = temp.path().join("package");
+        build_package_from_source(&source, &package, GENERATION_08D, WORKSPACE_08D)?;
+        let package_tree = snapshot_tree(&package)?;
+        assert!(
+            !package_tree.contains_key(&PathBuf::from("config.yaml")),
+            "credential file was packaged"
+        );
+        assert!(
+            !package_tree.contains_key(&PathBuf::from("unlisted-notes.txt")),
+            "unlisted source file was packaged"
+        );
+        for (relative, (_, marker)) in &package_tree {
+            if marker.as_str() == "dir" {
+                continue;
+            }
+            let bytes = fs::read(package.join(relative))?;
+            assert!(
+                !contains_bytes(&bytes, CREDENTIAL_SENTINEL_08D),
+                "credential sentinel reached package file {}",
+                relative.display()
+            );
+        }
+        let manifest_text = fs::read_to_string(package.join(MANIFEST_PATH))?;
+        assert!(
+            !manifest_text.contains("08d-DO-NOT-MIGRATE"),
+            "credential sentinel reached the manifest"
+        );
+        assert!(
+            manifest_text.contains("channel_credentials"),
+            "manifest lost its channel credential dependency note"
+        );
+
+        let target = temp.path().join("restored-credentials");
+        let restored = restore_application_backup(&package, &target)?;
+        assert!(
+            !target.join("config.yaml").exists(),
+            "credential file was restored"
+        );
+        assert!(
+            !target.join("unlisted-notes.txt").exists(),
+            "unlisted source file was restored"
+        );
+        let restored_tree = snapshot_tree(&target)?;
+        for (relative, (_, marker)) in &restored_tree {
+            if marker.as_str() == "dir" || relative.as_path() == Path::new(MANIFEST_PATH) {
+                continue;
+            }
+            let bytes = fs::read(target.join(relative))?;
+            assert!(
+                !contains_bytes(&bytes, CREDENTIAL_SENTINEL_08D),
+                "credential sentinel reached restored file {}",
+                relative.display()
+            );
+        }
+        assert!(
+            restored.external_dependencies.iter().any(|entry| {
+                entry.dependency.kind == "channel_credentials"
+                    && entry.status == ExternalDependencyStatus::ReconnectRequired
+            }),
+            "restored receipt lost its reconnect-required credential dependency"
+        );
+        assert_eq!(
+            digest_file(&other_root.join("state.sqlite"))?,
+            other_before,
+            "restore changed another workspace root"
+        );
+        assert!(
+            source.join("config.yaml").is_file(),
+            "source credential sentinel was removed"
+        );
         Ok(())
     }
 }

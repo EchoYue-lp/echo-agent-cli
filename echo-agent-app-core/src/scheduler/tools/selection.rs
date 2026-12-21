@@ -1,7 +1,17 @@
-//! 同一轮工具调用内完成渠道与接收人选择。交互时不占用配置锁或调度器锁。
-use super::*;
-use crate::scheduler::notifications::ChannelNotificationSource;
+//! HITL only: ask the user for a channel and a verified recipient.
+//!
+//! 05b: this module no longer owns management rules. It reads the catalog via
+//! the notification port and turns the answer into the typed `Destination`
+//! passed to `ScheduleService`; validation of config revision, workspace and
+//! destination identity stays in the service's configure path. Interaction
+//! never holds a scheduler lock or a configuration lock.
+
+use anyhow::Result;
 use echo_agent::human_loop::{HumanLoopRequest, HumanLoopResponse, invocation_provider};
+
+use super::super::CronTask;
+use super::super::notifications::{ChannelNotificationSource, SchedulerNotificationTarget};
+use super::super::service::{ScheduleCaller, ScheduleService};
 
 const MANUAL: &str = "稍后手动设置";
 const CURRENT: &str = "当前会话";
@@ -12,20 +22,20 @@ const CHANNELS: [(&str, &str); 4] = [
     ("飞书", "feishu"),
 ];
 
-pub(super) struct Destination {
+pub(crate) struct Destination {
     pub target: SchedulerNotificationTarget,
     pub source: Option<ChannelNotificationSource>,
     pub revision: Option<String>,
 }
 
 async fn ask(
-    resources: &ChatResources,
+    caller: &ScheduleCaller,
     task: &CronTask,
     prompt: &str,
     options: Vec<String>,
 ) -> Result<String, String> {
     let provider = invocation_provider()
-        .or_else(|| resources.human_loop_provider.clone())
+        .or_else(|| caller.human_loop.clone())
         .ok_or("当前无法询问，请在定时任务中手动设置通知")?;
     let name: String = task
         .name
@@ -40,8 +50,8 @@ async fn ask(
     );
     let response = tokio::select! {
         biased;
-        _=resources.cancel.cancelled()=>return Err("任务操作已取消".into()),
-        response=provider.request(request)=>response,
+        _ = caller.cancel.cancelled() => return Err("任务操作已取消".into()),
+        response = provider.request(request) => response,
     };
     match response {
         Ok(HumanLoopResponse::Selection {
@@ -64,23 +74,18 @@ async fn ask(
     }
 }
 
-impl SchedulerToolService {
-    pub(super) async fn resolve_destination(
+impl ScheduleService {
+    pub(crate) async fn resolve_destination(
         &self,
         task: &CronTask,
-        resources: &ChatResources,
-        params: &ToolParameters,
+        caller: &ScheduleCaller,
+        peer: Option<&str>,
+        group: Option<bool>,
         notify: Option<SchedulerNotificationTarget>,
     ) -> Result<Destination, String> {
         use SchedulerNotificationTarget::{Channel, None as Clear, Source};
-        let original = resources.notification_source.as_ref();
-        let peer = optional_text(params, "notify_recipient");
-        let group = params.get("notify_group").and_then(Value::as_bool);
-        if params.contains_key("notify_recipient") && peer.is_none()
-            || params.contains_key("notify_group") && group.is_none()
-        {
-            return Err("通知接收人或会话类型无效".into());
-        }
+        let original = caller.notification_source.as_ref();
+        let peer = peer.map(str::to_owned);
         let target = match notify {
             Some(value) => value,
             None => {
@@ -93,7 +98,7 @@ impl SchedulerToolService {
                 }
                 options.push(MANUAL.into());
                 let selected = ask(
-                    resources,
+                    caller,
                     task,
                     "执行完成后，希望通过哪个渠道接收结果？",
                     options,
@@ -118,8 +123,8 @@ impl SchedulerToolService {
             })
         };
         let source_matches = |s: &ChannelNotificationSource| {
-            s.workspace_id == resources.execution_scope.workspace_id()
-                && peer.as_ref().is_none_or(|p| p == &s.peer_id)
+            s.workspace_id == caller.workspace_id
+                && peer.as_deref().is_none_or(|p| p == s.peer_id)
                 && group.is_none_or(|g| g == s.group)
         };
         match &target {
@@ -153,7 +158,7 @@ impl SchedulerToolService {
             }
             if source.group && peer.is_none() {
                 ask(
-                    resources,
+                    caller,
                     task,
                     "确认发送到当前群聊吗？群成员都能看到结果。",
                     vec!["发送到当前群聊".into(), MANUAL.into()],
@@ -165,7 +170,7 @@ impl SchedulerToolService {
         if id == "qqbot" {
             return Err("请在目标 QQ 会话中设置通知".into());
         }
-        let workspace = resources.execution_scope.workspace_id();
+        let workspace = caller.workspace_id.as_str();
         let catalog = self.notifications.recipients(workspace).await?;
         let mut candidates = catalog
             .entries
@@ -207,7 +212,7 @@ impl SchedulerToolService {
                 }
                 choices.push(MANUAL.into());
                 let selected = ask(
-                    resources,
+                    caller,
                     task,
                     &format!("请选择{label}接收会话。群聊结果对全群可见。"),
                     choices.clone(),

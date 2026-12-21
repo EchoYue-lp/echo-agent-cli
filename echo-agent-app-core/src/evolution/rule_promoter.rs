@@ -11,7 +11,8 @@ use echo_agent::evolution::{
 };
 use echo_agent::evolution::{MutationOperationStore, MutationPhase, mutation_payload_digest};
 use echo_agent::memory::{
-    MemoryFilter, MemoryStatus, MemoryType, Store, TypedMemoryEntry, TypedMemoryStore,
+    MemoryFilter, MemoryStatus, MemoryType, SqliteMemoryKv, Store, TypedMemoryEntry,
+    TypedMemoryStore, TypedMemoryValue,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,6 +26,9 @@ pub(super) const RULE_EDIT_KIND: &str = "learned_rule_edit";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RulePromotionPhase {
+    /// 仅在读取已终止的 Prepared 操作时投影，不写入 v1 回执载荷。
+    #[serde(skip_deserializing)]
+    NotApplied,
     Prepared,
     EffectsApplied,
     Committed,
@@ -49,8 +53,30 @@ pub struct RulePromotionReceipt {
     pub phase: RulePromotionPhase,
 }
 
+impl RulePromotionReceipt {
+    pub(super) fn verify_block(&self, text: &str) -> Result<(), RulePromotionError> {
+        if !published_rule(text, &self.promotion_id)
+            .is_some_and(|block| digest_text(block) == self.rule_sha256)
+        {
+            return Err(RulePromotionError::Conflict {
+                promotion_id: self.promotion_id.clone(),
+                reason: "projection_rule_changed".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RulePromotionError {
+    /// 本次还未尝试认领操作。允许修复来源后重新审阅。
+    Preflight(String),
+    /// 其他规则变更未完成。本次没有创建回执。
+    Blocked,
+    /// 认领后、任何规则副作用前检测到变更，且已确认操作终止。
+    NotApplied,
+    RefreshRequired,
+    ScopeMismatch,
     Security(String),
     MissingMemory {
         namespace: Vec<String>,
@@ -76,9 +102,29 @@ pub enum RulePromotionError {
     Injected(&'static str),
 }
 
+impl RulePromotionError {
+    pub(super) fn before_admission(self) -> Self {
+        match self {
+            Self::ScopeMismatch | Self::RefreshRequired | Self::Security(_) => self,
+            _ => Self::Preflight(self.to_string()),
+        }
+    }
+}
+
 impl std::fmt::Display for RulePromotionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Preflight(reason) => write!(formatter, "preflight_failed: {reason}"),
+            Self::Blocked => write!(formatter, "review_blocked: another rule change is pending"),
+            Self::NotApplied => write!(
+                formatter,
+                "not_applied: rule promotion stopped before effects"
+            ),
+            Self::RefreshRequired => write!(
+                formatter,
+                "refresh_required: reload the original rule proposal"
+            ),
+            Self::ScopeMismatch => write!(formatter, "scope_mismatch: rule review owner changed"),
             Self::Security(reason) => write!(formatter, "rule promotion rejected: {reason}"),
             Self::MissingMemory { namespace, key } => write!(
                 formatter,
@@ -127,7 +173,7 @@ impl std::fmt::Display for RulePromotionError {
 impl std::error::Error for RulePromotionError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PromotionFault {
+pub(super) enum PromotionFault {
     Prepared,
     Rule,
     Memory,
@@ -178,6 +224,56 @@ pub struct RuleProposal {
     pub reason: String,
 }
 
+/// 只用于本次展示和采纳。既有持久回执格式保持不变。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleReviewScope {
+    pub workspace_id: String,
+    pub workspace_generation: String,
+    pub database_id: String,
+    pub product_data_generation: String,
+    pub review_generation: String,
+    pub rules_path_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RuleFileState {
+    Absent,
+    Present { sha256: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedRuleProposal {
+    pub scope: RuleReviewScope,
+    pub proposal: RuleProposal,
+    pub expected_revision: String,
+    pub source_sha256: String,
+    pub rule_sha256: String,
+    pub file: RuleFileState,
+    pub promotion_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleProposalPage {
+    pub observed_scope: RuleReviewScope,
+    pub items: Vec<ReviewedRuleProposal>,
+    /// 与候选筛选、游标无关。按 observed_scope 和原 promotion_id 查证或刷新投影。
+    pub pending: Vec<RulePromotionReceipt>,
+    /// 原 namespace 的最后一个已扫描 key。过滤后空页仍可能有下一页。
+    pub next: Option<String>,
+}
+
+impl ReviewedRuleProposal {
+    fn conflict(&self, reason: &str) -> RulePromotionError {
+        RulePromotionError::Conflict {
+            promotion_id: self.promotion_id.clone(),
+            reason: reason.to_owned(),
+        }
+    }
+}
+
 /// Promotes high-confidence memories to agent rules in learned-rules.md.
 pub struct RulePromoter {
     store: Arc<dyn Store>,
@@ -187,6 +283,8 @@ pub struct RulePromoter {
     operations: Option<Arc<dyn MutationOperationStore>>,
     #[cfg(test)]
     fault: Option<PromotionFault>,
+    #[cfg(test)]
+    pub(super) after_prepared: Option<Box<dyn Fn() -> anyhow::Result<()> + Send + Sync>>,
 }
 
 impl RulePromoter {
@@ -202,6 +300,8 @@ impl RulePromoter {
             operations: None,
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            after_prepared: None,
         }
     }
 
@@ -217,6 +317,8 @@ impl RulePromoter {
             operations: None,
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            after_prepared: None,
         }
     }
 
@@ -243,79 +345,282 @@ impl RulePromoter {
         })
     }
 
-    /// Scan memories and generate rule promotion proposals.
-    ///
-    /// Returns a list of RuleProposal for memories that meet the promotion criteria.
-    pub async fn scan_for_proposals(&self) -> Vec<RuleProposal> {
-        let typed_store = TypedMemoryStore::new(self.store.clone());
-        // 扫描与写入主路径统一:用 WARM_NAMESPACE(= ["agent","memories"]),
-        // 与 MemoryLayerManager::write_memory / MemoryRecaller / Dreaming 同源。
-        // 此前硬编码 ["agent","typed_memories"] 是死 namespace(无生产写入),
-        // 导致晋升扫描永远命中空集。
-        let filter = MemoryFilter::new().with_status(MemoryStatus::Active);
-
-        let memories = match typed_store.list_typed(WARM_NAMESPACE, &filter).await {
-            Ok(entries) => entries,
-            Err(_) => return Vec::new(),
-        };
-
-        let mut proposals = Vec::new();
+    /// 旧读接口保留原展示形状。读取失败必须到达调用方。
+    pub async fn scan_for_proposals(&self) -> Result<Vec<RuleProposal>, RulePromotionError> {
+        let memories = TypedMemoryStore::new(self.store.clone())
+            .list_typed(
+                WARM_NAMESPACE,
+                &MemoryFilter::new().with_status(MemoryStatus::Active),
+            )
+            .await
+            .map_err(|error| RulePromotionError::Memory(error.to_string()))?;
         let now = Utc::now();
+        Ok(memories
+            .into_iter()
+            .filter_map(|entry| self.proposal_for(&entry, now))
+            .collect())
+    }
 
-        for entry in memories {
-            // Check confidence threshold
-            if entry.meta.confidence < self.criteria.min_confidence {
-                continue;
-            }
-
-            // Check memory type
-            if !self.criteria.allowed_types.is_empty()
+    fn proposal_for(&self, entry: &TypedMemoryEntry, now: DateTime<Utc>) -> Option<RuleProposal> {
+        let age_days = now
+            .timestamp()
+            .saturating_sub(i64::try_from(entry.raw.updated_at).ok()?)
+            / 86400;
+        if entry.meta.status != MemoryStatus::Active
+            || entry.meta.confidence < self.criteria.min_confidence
+            || (!self.criteria.allowed_types.is_empty()
                 && !self
                     .criteria
                     .allowed_types
-                    .contains(&entry.meta.memory_type)
-            {
-                continue;
-            }
-
-            // Check age
-            let age_days = (now.timestamp() - entry.raw.updated_at as i64) / 86400;
-            if age_days < self.criteria.min_age_days as i64 {
-                continue;
-            }
-
-            // Check if already promoted (look for marker in content).
-            // 用前缀匹配:promote_rule 写入的格式是
-            // `<!-- PROMOTED_TO_RULE: {timestamp} -->`,故按前缀判定,兼容带/不带
-            // 时间戳,避免 scan 与 write 标记不一致导致重复晋升。
-            if entry.content.contains("<!-- PROMOTED_TO_RULE") {
-                continue;
-            }
-
-            // Create proposal
-            let rule_text = self.format_rule_text(&entry);
-            let reason = format!(
+                    .contains(&entry.meta.memory_type))
+            || age_days < i64::from(self.criteria.min_age_days)
+            || entry.content.contains("<!-- PROMOTED_TO_RULE")
+        {
+            return None;
+        }
+        Some(RuleProposal {
+            memory_key: entry.key.clone(),
+            namespace: WARM_NAMESPACE.iter().map(|s| s.to_string()).collect(),
+            rule_text: self.format_rule_text(entry),
+            confidence: entry.meta.confidence,
+            memory_type: entry.meta.memory_type,
+            proposed_at: now,
+            reason: format!(
                 "High confidence ({:.2}), age {} days, type {:?}",
                 entry.meta.confidence, age_days, entry.meta.memory_type
-            );
+            ),
+        })
+    }
 
-            proposals.push(RuleProposal {
-                memory_key: entry.key.clone(),
-                namespace: WARM_NAMESPACE.iter().map(|s| s.to_string()).collect(),
-                rule_text,
-                confidence: entry.meta.confidence,
-                memory_type: entry.meta.memory_type,
-                proposed_at: now,
-                reason,
-            });
-        }
+    fn file_state(&self) -> Result<RuleFileState, RulePromotionError> {
+        Ok(match read_rule_file(&self.rules_path)? {
+            None => RuleFileState::Absent,
+            Some(content) => RuleFileState::Present {
+                sha256: digest_text(&content),
+            },
+        })
+    }
 
-        proposals
+    pub(super) fn sqlite_memory(&self) -> Result<&SqliteMemoryKv, RulePromotionError> {
+        self.store
+            .as_any()
+            .and_then(|store| store.downcast_ref::<SqliteMemoryKv>())
+            .ok_or(RulePromotionError::ScopeMismatch)
+    }
+
+    pub(super) async fn page(
+        &self,
+        scope: RuleReviewScope,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<RuleProposalPage, RulePromotionError> {
+        let limit = limit.clamp(1, 50);
+        let mut rows = self
+            .sqlite_memory()?
+            .list_with_revisions_after(WARM_NAMESPACE, after, limit + 1)
+            .await
+            .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let next = rows
+            .last()
+            .filter(|_| more)
+            .map(|(item, _)| item.key.clone());
+        let file = self.file_state()?;
+        let now = Utc::now();
+        let items = rows
+            .into_iter()
+            .filter_map(|(item, revision)| {
+                let entry = TypedMemoryEntry::from_store_item(item);
+                let proposal = self.proposal_for(&entry, now)?;
+                // 与 split_promotion_marker 的无标记前像保持一致。
+                let source_sha256 = digest_text(entry.content.trim_end());
+                let rule_sha256 = digest_text(&proposal.rule_text);
+                let promotion_id = stable_promotion_id(
+                    &proposal.namespace,
+                    &entry.key,
+                    &source_sha256,
+                    &rule_sha256,
+                );
+                Some(ReviewedRuleProposal {
+                    scope: scope.clone(),
+                    proposal,
+                    expected_revision: revision.to_string(),
+                    source_sha256,
+                    rule_sha256,
+                    file: file.clone(),
+                    promotion_id,
+                })
+            })
+            .collect();
+        Ok(RuleProposalPage {
+            observed_scope: scope,
+            items,
+            pending: self.load_receipts()?,
+            next,
+        })
     }
 
     /// Format a memory entry as a rule text for learned-rules.md.
     fn format_rule_text(&self, entry: &TypedMemoryEntry) -> String {
         self.format_rule_text_from_parts(&entry.content, entry.meta.memory_type)
+    }
+
+    /// 页面见证由调用方原样传回，所有授权条件均在持久准入事务中重新计算。
+    pub(super) async fn promote_reviewed(
+        &self,
+        reviewed: &ReviewedRuleProposal,
+        owner: &super::sqlite_ops::EvolutionStore,
+    ) -> Result<RulePromotionReceipt, RulePromotionError> {
+        let serial = self
+            .transaction_lock()
+            .map_err(|e| RulePromotionError::Preflight(e.to_string()))?;
+        let _lock = serial.lock().await;
+        let kv = self.sqlite_memory()?;
+        if !kv.database().same_owner(owner.database()) || kv.scope_id() != owner.scope_id() {
+            return Err(RulePromotionError::ScopeMismatch);
+        }
+        let proposal = &reviewed.proposal;
+        self.check_security(&proposal.rule_text)?;
+        // 只在开始调用持久写入之前明确断言本次未写。提交错误必须查原号。
+        let mut attempted = false;
+        let mut receipt = owner
+            .database()
+            .transaction_blocking(None, |tx| {
+                let key = &proposal.memory_key;
+                let witness = kv.key_witness_in_transaction(tx, WARM_NAMESPACE, key)?;
+                let Some(item) = kv.read_in_transaction(tx, WARM_NAMESPACE, key)? else {
+                    return Ok(Err(reviewed.conflict("source_changed")));
+                };
+                let entry = TypedMemoryEntry::from_store_item(item);
+                let Some(current) = self.proposal_for(&entry, Utc::now()) else {
+                    return Ok(Err(reviewed.conflict("source_changed")));
+                };
+                let source = digest_text(entry.content.trim_end());
+                let rule = digest_text(&current.rule_text);
+                let id = stable_promotion_id(&current.namespace, key, &source, &rule);
+                if !witness.present
+                    || witness.semantic_revision.to_string() != reviewed.expected_revision
+                    || current.namespace != proposal.namespace
+                    || current.rule_text != proposal.rule_text
+                    || current.memory_type != proposal.memory_type
+                    || current.confidence != proposal.confidence
+                    || source != reviewed.source_sha256
+                    || rule != reviewed.rule_sha256
+                    || id != reviewed.promotion_id
+                {
+                    return Ok(Err(reviewed.conflict("source_changed")));
+                }
+                match self.file_state() {
+                    Ok(state) if state == reviewed.file => {}
+                    Ok(_) => return Ok(Err(reviewed.conflict("file_changed"))),
+                    Err(e) => return Ok(Err(RulePromotionError::Preflight(e.to_string()))),
+                }
+                // prepare_in_transaction 不含 claim 的互斥检查。此处保持同一写事务，
+                // 已有操作只允许查回执，不能用当前点击顺带恢复其他文件写入。
+                let pending: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM echo_agent_mutation_operation
+                 WHERE scope_id=?1 AND mutation_kind IN (?2,?3)
+                   AND phase IN ('prepared','effects_applied'))",
+                        echo_agent::sqlite::rusqlite::params![
+                            owner.scope_id(),
+                            PROMOTION_KIND,
+                            RULE_EDIT_KIND
+                        ],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| echo_agent::error::ReactError::Other(e.to_string()))?;
+                let operations = owner.operations();
+                if let Some(row) = operations.record_in_transaction(tx, &id)? {
+                    return Ok(Err(match self.decode_receipt(&row) {
+                        Ok(receipt) if receipt.phase == RulePromotionPhase::NotApplied => {
+                            RulePromotionError::NotApplied
+                        }
+                        Ok(_) => reviewed.conflict("check_original_receipt"),
+                        Err(error) => error,
+                    }));
+                }
+                if pending {
+                    return Ok(Err(RulePromotionError::Blocked));
+                }
+                let prepared = RulePromotionReceipt {
+                    version: PROMOTION_RECEIPT_VERSION,
+                    promotion_id: id,
+                    namespace: current.namespace,
+                    memory_key: current.memory_key,
+                    source_sha256: source,
+                    rule_sha256: rule,
+                    prepared_at: Utc::now(),
+                    phase: RulePromotionPhase::Prepared,
+                };
+                let (target, digest, payload) = match self.preparation(&prepared) {
+                    Ok(values) => values,
+                    Err(e) => return Ok(Err(RulePromotionError::Preflight(e.to_string()))),
+                };
+                attempted = true;
+                let claimed = operations.prepare_in_transaction(
+                    tx,
+                    &prepared.promotion_id,
+                    PROMOTION_KIND,
+                    &target,
+                    digest,
+                    &payload,
+                )?;
+                if !claimed {
+                    return Ok(Err(reviewed.conflict("check_original_receipt")));
+                }
+                Ok(Ok(prepared))
+            })
+            .map_err(|e| {
+                if attempted {
+                    RulePromotionError::Memory(e.to_string())
+                } else {
+                    RulePromotionError::Preflight(e.to_string())
+                }
+            })??;
+        self.inject_fault(PromotionFault::Prepared)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.after_prepared {
+            hook().map_err(|e| RulePromotionError::Memory(e.to_string()))?;
+        }
+        let audit = owner.change_log();
+        self.reconcile_receipt(&mut receipt, audit.as_ref(), Some(reviewed))
+            .await?;
+        Ok(receipt)
+    }
+
+    fn check_security(&self, rule: &str) -> Result<(), RulePromotionError> {
+        let verdict = self
+            .security_guard
+            .check_rule_promotion(rule, InputTrustLevel::Trusted);
+        if !verdict.allowed {
+            return Err(RulePromotionError::Security(
+                verdict
+                    .reason
+                    .unwrap_or_else(|| "unknown reason".to_string()),
+            ));
+        }
+        Ok(())
+    }
+
+    fn preparation(
+        &self,
+        prepared: &RulePromotionReceipt,
+    ) -> Result<(String, [u8; 32], serde_json::Value), RulePromotionError> {
+        let digest = mutation_payload_digest(&serde_json::json!({
+            "namespace": prepared.namespace,
+            "key": prepared.memory_key,
+            "source": prepared.source_sha256,
+            "rule": prepared.rule_sha256,
+        }))
+        .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
+        let target =
+            serde_json::to_string(&(&self.rules_path, &prepared.namespace, &prepared.memory_key))
+                .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
+        let payload = serde_json::to_value(prepared)
+            .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
+        Ok((target, digest, payload))
     }
 
     /// Promote a rule through a durable, retryable application transaction.
@@ -330,16 +635,11 @@ impl RulePromoter {
         proposal: &RuleProposal,
         change_log: &dyn ChangeLog,
     ) -> Result<RulePromotionReceipt, RulePromotionError> {
-        let verdict = self
-            .security_guard
-            .check_rule_promotion(&proposal.rule_text, InputTrustLevel::Trusted);
-        if !verdict.allowed {
-            return Err(RulePromotionError::Security(
-                verdict
-                    .reason
-                    .unwrap_or_else(|| "unknown reason".to_string()),
-            ));
+        // 旧的独立 Store 接口保留其显式提案合同。产品 SQLite 必须走受检入口。
+        if self.sqlite_memory().is_ok() {
+            return Err(RulePromotionError::RefreshRequired);
         }
+        self.check_security(&proposal.rule_text)?;
         let serial = self.transaction_lock()?;
         let _lock = serial.lock().await;
         self.reconcile_pending_locked(change_log).await?;
@@ -392,16 +692,7 @@ impl RulePromoter {
         };
         // The request identity excludes observation time; retries recover the
         // original preparation timestamp and phase rather than replacing them.
-        let digest = mutation_payload_digest(&serde_json::json!({"namespace":prepared.namespace,"key":prepared.memory_key,"source":prepared.source_sha256,"rule":prepared.rule_sha256}))
-            .map_err(|e|RulePromotionError::Memory(e.to_string()))?;
-        let target = serde_json::to_string(&(
-            self.rules_path.clone(),
-            &prepared.namespace,
-            &prepared.memory_key,
-        ))
-        .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
-        let payload = serde_json::to_value(&prepared)
-            .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
+        let (target, digest, payload) = self.preparation(&prepared)?;
         let admitted = operations
             .claim(&promotion_id, PROMOTION_KIND, &target, digest, &payload)
             .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
@@ -410,7 +701,8 @@ impl RulePromoter {
             self.inject_fault(PromotionFault::Prepared)?;
         }
         if receipt.phase == RulePromotionPhase::Prepared {
-            self.reconcile_receipt(&mut receipt, change_log).await?;
+            self.reconcile_receipt(&mut receipt, change_log, None)
+                .await?;
         }
         Ok(receipt)
     }
@@ -434,10 +726,16 @@ impl RulePromoter {
         change_log: &dyn ChangeLog,
     ) -> Result<Vec<RulePromotionReceipt>, RulePromotionError> {
         let mut receipts = self.load_receipts()?;
+        // 全部已写规则先核原件。不能因另一条 Prepared 的恢复改写已损坏的文件。
+        for receipt in &receipts {
+            if receipt.phase == RulePromotionPhase::EffectsApplied {
+                self.verify_rule_file(receipt)?;
+            }
+        }
         let mut reconciled = Vec::new();
         for receipt in &mut receipts {
             if receipt.phase == RulePromotionPhase::Prepared {
-                self.reconcile_receipt(receipt, change_log).await?;
+                self.reconcile_receipt(receipt, change_log, None).await?;
             }
             if receipt.phase == RulePromotionPhase::EffectsApplied {
                 reconciled.push(receipt.clone());
@@ -446,24 +744,35 @@ impl RulePromoter {
         Ok(reconciled)
     }
 
-    async fn reconcile_receipt(
+    // 这一步只检查原件和计划替换内容。必须与实际 save 分开，写入报错并不能证明没写。
+    async fn plan_rule_effect(
         &self,
-        receipt: &mut RulePromotionReceipt,
-        change_log: &dyn ChangeLog,
-    ) -> Result<(), RulePromotionError> {
-        if receipt.phase == RulePromotionPhase::Committed {
-            return Ok(());
-        }
+        receipt: &RulePromotionReceipt,
+        reviewed: Option<&ReviewedRuleProposal>,
+    ) -> Result<(TypedMemoryEntry, String, Option<String>), RulePromotionError> {
         let typed_store = TypedMemoryStore::new(self.store.clone());
         let namespace_refs: Vec<&str> = receipt.namespace.iter().map(String::as_str).collect();
-        let entry = typed_store
-            .get_typed(&namespace_refs, &receipt.memory_key)
-            .await
-            .map_err(|error| RulePromotionError::Memory(error.to_string()))?
-            .ok_or_else(|| RulePromotionError::MissingMemory {
-                namespace: receipt.namespace.clone(),
-                key: receipt.memory_key.clone(),
-            })?;
+        let entry = if let Some(reviewed) = reviewed {
+            let (item, revision) = self
+                .sqlite_memory()?
+                .get_with_revision(WARM_NAMESPACE, &receipt.memory_key)
+                .await
+                .map_err(|error| RulePromotionError::Memory(error.to_string()))?
+                .ok_or_else(|| reviewed.conflict("source_changed_after_prepare"))?;
+            if revision.to_string() != reviewed.expected_revision {
+                return Err(reviewed.conflict("source_changed_after_prepare"));
+            }
+            TypedMemoryEntry::from_store_item(item)
+        } else {
+            typed_store
+                .get_typed(&namespace_refs, &receipt.memory_key)
+                .await
+                .map_err(|error| RulePromotionError::Memory(error.to_string()))?
+                .ok_or_else(|| RulePromotionError::MissingMemory {
+                    namespace: receipt.namespace.clone(),
+                    key: receipt.memory_key.clone(),
+                })?
+        };
         let (source_content, existing_marker_id) = split_promotion_marker(&entry.content)?;
         if existing_marker_id
             .as_deref()
@@ -489,21 +798,104 @@ impl RulePromoter {
             });
         }
 
-        self.ensure_rule_block(receipt, &canonical_rule)?;
+        let replacement = self.rule_block_replacement(receipt, &canonical_rule, reviewed)?;
+        Ok((entry, source_content, replacement))
+    }
+
+    async fn reconcile_receipt(
+        &self,
+        receipt: &mut RulePromotionReceipt,
+        change_log: &dyn ChangeLog,
+        reviewed: Option<&ReviewedRuleProposal>,
+    ) -> Result<(), RulePromotionError> {
+        if receipt.phase == RulePromotionPhase::Committed {
+            return Ok(());
+        }
+        let (entry, source_content, replacement) =
+            match self.plan_rule_effect(receipt, reviewed).await {
+                Ok(plan) => plan,
+                // 仅新认领者持有页面前像且尚未尝试写文件。历史 Prepared 可能已经写过，
+                // 不能通过同一分支丢弃；原操作阶段不能确认时也不能宣称未写。
+                Err(RulePromotionError::Conflict { .. } | RulePromotionError::Io { .. })
+                    if reviewed.is_some() =>
+                {
+                    let closed = self
+                        .operation_store()?
+                        .complete(&receipt.promotion_id)
+                        .map_err(|error| RulePromotionError::Memory(error.to_string()))?;
+                    if !closed {
+                        return Err(RulePromotionError::Conflict {
+                            promotion_id: receipt.promotion_id.clone(),
+                            reason: "check_original_receipt".into(),
+                        });
+                    }
+                    return Err(RulePromotionError::NotApplied);
+                }
+                Err(error) => return Err(error),
+            };
+        if let Some(content) = replacement {
+            InstructionProvider::save_agents_instructions_at(&self.rules_path, &content).map_err(
+                |error| RulePromotionError::Io {
+                    operation: "write",
+                    path: self.rules_path.clone(),
+                    reason: error.to_string(),
+                },
+            )?;
+        }
+
         self.inject_fault(PromotionFault::Rule)?;
 
         let marker = promotion_marker(&receipt.promotion_id);
         if !entry.content.contains(&marker) {
             let updated_content = format!("{}\n\n{marker}", source_content.trim_end());
-            typed_store
-                .put_typed(
-                    &namespace_refs,
-                    &receipt.memory_key,
-                    &updated_content,
-                    entry.meta,
-                )
-                .await
-                .map_err(|error| RulePromotionError::Memory(error.to_string()))?;
+            if let Some(reviewed) = reviewed {
+                // 文件和数据库分步提交。文件成功后若原键有并发写入，保留原回执和新值。
+                let kv = self.sqlite_memory()?;
+                let value = TypedMemoryValue::new(updated_content, entry.meta)
+                    .to_value()
+                    .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
+                let changed = kv
+                    .database()
+                    .transaction_blocking(None, |tx| {
+                        let current = kv.key_snapshot_in_transaction(
+                            tx,
+                            WARM_NAMESPACE,
+                            &receipt.memory_key,
+                        )?;
+                        if current.witness.semantic_revision.to_string()
+                            != reviewed.expected_revision
+                            || current.value.as_ref() != Some(&entry.raw.value)
+                        {
+                            return Ok(false);
+                        }
+                        kv.put_in_transaction(tx, WARM_NAMESPACE, &receipt.memory_key, value)?;
+                        Ok(true)
+                    })
+                    .map_err(|e| RulePromotionError::Memory(e.to_string()))?;
+                if !changed {
+                    return Err(reviewed.conflict("source_changed_after_prepare"));
+                }
+            } else {
+                let typed_store = TypedMemoryStore::new(self.store.clone());
+                let namespace_refs: Vec<&str> =
+                    receipt.namespace.iter().map(String::as_str).collect();
+                let result = typed_store
+                    .compare_and_put_typed(
+                        &namespace_refs,
+                        &receipt.memory_key,
+                        Some(entry.raw.value),
+                        &updated_content,
+                        entry.meta,
+                    )
+                    .await
+                    .map_err(|error| RulePromotionError::Memory(error.to_string()))?;
+                if result != echo_agent::memory::store::StoreCompareAndPutOutcome::Applied {
+                    return Err(RulePromotionError::Conflict {
+                        promotion_id: receipt.promotion_id.clone(),
+                        reason: "source_changed_after_prepare".into(),
+                    });
+                }
+            }
         }
         self.inject_fault(PromotionFault::Memory)?;
 
@@ -540,11 +932,13 @@ impl RulePromoter {
             });
         }
         match receipt.phase {
+            RulePromotionPhase::NotApplied => Err(RulePromotionError::NotApplied),
             RulePromotionPhase::Prepared => Err(RulePromotionError::Conflict {
                 promotion_id: receipt.promotion_id,
                 reason: "projection cannot commit before durable effects and audit".to_string(),
             }),
             RulePromotionPhase::EffectsApplied => {
+                self.verify_rule_file(&receipt)?;
                 receipt.phase = RulePromotionPhase::Committed;
                 self.advance_receipt(
                     &receipt,
@@ -557,12 +951,32 @@ impl RulePromoter {
         }
     }
 
-    fn ensure_rule_block(
+    pub(super) fn verify_rule_file(
+        &self,
+        receipt: &RulePromotionReceipt,
+    ) -> Result<(), RulePromotionError> {
+        let file = read_optional_text(&self.rules_path)?;
+        receipt.verify_block(&file)
+    }
+
+    fn rule_block_replacement(
         &self,
         receipt: &RulePromotionReceipt,
         canonical_rule: &str,
-    ) -> Result<(), RulePromotionError> {
-        let existing = read_optional_text(&self.rules_path)?;
+        reviewed: Option<&ReviewedRuleProposal>,
+    ) -> Result<Option<String>, RulePromotionError> {
+        let file = read_rule_file(&self.rules_path)?;
+        if let Some(reviewed) = reviewed {
+            let actual =
+                file.as_deref()
+                    .map_or(RuleFileState::Absent, |content| RuleFileState::Present {
+                        sha256: digest_text(content),
+                    });
+            if actual != reviewed.file {
+                return Err(reviewed.conflict("file_changed_after_prepare"));
+            }
+        }
+        let existing = file.unwrap_or_default();
         let begin = promotion_rule_begin(&receipt.promotion_id);
         let end = promotion_rule_end(&receipt.promotion_id);
         let begin_count = existing.matches(&begin).count();
@@ -587,7 +1001,7 @@ impl RulePromoter {
                     reason: "prepared rule block was edited before commit".to_string(),
                 });
             }
-            return Ok(());
+            return Ok(None);
         }
 
         let block = format!("{begin}\n{canonical_rule}\n{end}");
@@ -600,13 +1014,7 @@ impl RulePromoter {
         } else {
             format!("{}\n\n## Rules\n\n{block}", existing.trim_end())
         };
-        InstructionProvider::save_agents_instructions_at(&self.rules_path, &content).map_err(
-            |error| RulePromotionError::Io {
-                operation: "write",
-                path: self.rules_path.clone(),
-                reason: error.to_string(),
-            },
-        )
+        Ok(Some(content))
     }
 
     fn load_receipts(&self) -> Result<Vec<RulePromotionReceipt>, RulePromotionError> {
@@ -654,6 +1062,11 @@ impl RulePromoter {
             MutationPhase::Prepared => RulePromotionPhase::Prepared,
             MutationPhase::EffectsApplied => RulePromotionPhase::EffectsApplied,
             MutationPhase::Committed => RulePromotionPhase::Committed,
+            // 与关联规则编辑一致，使用已有的 Prepared → Settled 终止边。
+            // 原 v1 payload 始终保留 Prepared，不能把终止投影成 Committed。
+            MutationPhase::Settled if receipt.phase == RulePromotionPhase::Prepared => {
+                RulePromotionPhase::NotApplied
+            }
             MutationPhase::Settled => {
                 return Err(RulePromotionError::Memory(
                     "invalid promotion operation phase".into(),
@@ -663,7 +1076,10 @@ impl RulePromoter {
         Ok(receipt)
     }
 
-    fn read_receipt(&self, id: &str) -> Result<Option<RulePromotionReceipt>, RulePromotionError> {
+    pub(super) fn read_receipt(
+        &self,
+        id: &str,
+    ) -> Result<Option<RulePromotionReceipt>, RulePromotionError> {
         self.operation_store()?
             .record(id)
             .map_err(|e| RulePromotionError::Memory(e.to_string()))?
@@ -761,7 +1177,7 @@ impl RulePromoter {
     }
 
     #[cfg(test)]
-    fn with_fault(mut self, fault: PromotionFault) -> Self {
+    pub(super) fn with_fault(mut self, fault: PromotionFault) -> Self {
         self.fault = Some(fault);
         self
     }
@@ -940,9 +1356,13 @@ fn extract_rule_block<'a>(content: &'a str, begin: &str, end: &str) -> Option<&'
 }
 
 pub(super) fn read_optional_text(path: &Path) -> Result<String, RulePromotionError> {
+    Ok(read_rule_file(path)?.unwrap_or_default())
+}
+
+fn read_rule_file(path: &Path) -> Result<Option<String>, RulePromotionError> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(RulePromotionError::Io {
                 operation: "inspect",
@@ -958,11 +1378,13 @@ pub(super) fn read_optional_text(path: &Path) -> Result<String, RulePromotionErr
             reason: "learned-rules authority must be a regular non-symlink file".to_string(),
         });
     }
-    std::fs::read_to_string(path).map_err(|error| RulePromotionError::Io {
-        operation: "read",
-        path: path.to_path_buf(),
-        reason: error.to_string(),
-    })
+    std::fs::read_to_string(path)
+        .map(Some)
+        .map_err(|error| RulePromotionError::Io {
+            operation: "read",
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        })
 }
 
 fn validate_receipt(path: &Path, receipt: &RulePromotionReceipt) -> Result<(), RulePromotionError> {
@@ -1139,7 +1561,10 @@ mod tests {
     }
 
     async fn only_proposal(promoter: &RulePromoter) -> Result<RuleProposal, String> {
-        let proposals = promoter.scan_for_proposals().await;
+        let proposals = promoter
+            .scan_for_proposals()
+            .await
+            .map_err(|e| e.to_string())?;
         if proposals.len() != 1 {
             return Err(format!("expected one proposal, got {}", proposals.len()));
         }
@@ -1188,7 +1613,10 @@ mod tests {
         let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
         seed_memory(store.clone(), "eligible", "Build requires JAVA_HOME=JDK8").await?;
         let promoter = test_promoter(store, PathBuf::from("unused-rules.md"));
-        let proposals = promoter.scan_for_proposals().await;
+        let proposals = promoter
+            .scan_for_proposals()
+            .await
+            .map_err(|e| e.to_string())?;
         assert_eq!(proposals.len(), 1, "应命中 WARM namespace 的 1 条记忆");
         let proposal = proposals
             .first()
@@ -1212,7 +1640,10 @@ mod tests {
             .await
             .map_err(|error| error.to_string())?;
         let promoter = test_promoter(store, PathBuf::from("unused-rules.md"));
-        let proposals = promoter.scan_for_proposals().await;
+        let proposals = promoter
+            .scan_for_proposals()
+            .await
+            .map_err(|e| e.to_string())?;
         assert!(proposals.is_empty(), "低置信记忆不应被晋升");
         Ok(())
     }
@@ -1223,7 +1654,10 @@ mod tests {
         let content = "Already promoted\n\n<!-- PROMOTED_TO_RULE: 2026-07-01 -->";
         seed_memory(store.clone(), "done", content).await?;
         let promoter = test_promoter(store, PathBuf::from("unused-rules.md"));
-        let proposals = promoter.scan_for_proposals().await;
+        let proposals = promoter
+            .scan_for_proposals()
+            .await
+            .map_err(|e| e.to_string())?;
         assert!(proposals.is_empty());
         Ok(())
     }

@@ -1,3 +1,8 @@
+// The channel reply route holds a Weak<ChannelRuntime> whose type reaches back
+// through AppState/SchedulerState; auto-trait Send evaluation needs a deeper
+// limit than the default for this mutual reference chain.
+#![recursion_limit = "256"]
+
 pub(crate) mod agent_control;
 pub(crate) mod agent_handle;
 pub(crate) mod agent_pool;
@@ -42,6 +47,8 @@ pub(crate) mod managed_runtime_identity;
 pub(crate) mod manual_compression;
 pub(crate) mod mcp_config_runtime;
 pub(crate) mod model_config;
+#[cfg(feature = "channels")]
+pub(crate) mod notifications;
 pub(crate) mod observability;
 pub(crate) mod output;
 pub(crate) mod permission;
@@ -68,6 +75,7 @@ pub(crate) mod subagent_policy;
 pub(crate) mod subagent_prompt;
 pub(crate) mod tasks;
 pub(crate) mod terminal;
+pub(crate) mod tool_assembly;
 pub(crate) mod tool_control;
 pub(crate) mod tool_execution;
 pub(crate) mod tool_execution_projection;

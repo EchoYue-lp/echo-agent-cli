@@ -20,10 +20,23 @@ pub async fn register_run_tools_on_agent(agent_handle: &AgentHandle, store: Arc<
     agent_handle
         .write(|agent| {
             crate::infra::remove_application_retired_tools(agent);
-            agent.add_tool(Box::new(WorkTodoUpdateTool::new(store.clone())));
-            agent.add_tool(Box::new(WorkTodoListTool::new(store.clone())));
-            agent.add_tool(Box::new(CheckRunStatusTool));
-            agent.add_tool(Box::new(CancelRunTool));
+            // 按这个真实 ToolManager 的已注册项判断：同一个目录只装一次。
+            // workspace primary 的 factory 创建时已装好这四项，pool 的第二次
+            // 调用只复用既有注册，不重复 add_tool，也不改写原 store 绑定。
+            let existing = agent.tool_names();
+            let missing = |name: &str| !existing.iter().any(|current| current.as_str() == name);
+            if missing("todo_update") {
+                agent.add_tool(Box::new(WorkTodoUpdateTool::new(store.clone())));
+            }
+            if missing("todo_list") {
+                agent.add_tool(Box::new(WorkTodoListTool::new(store.clone())));
+            }
+            if missing("check_run_status") {
+                agent.add_tool(Box::new(CheckRunStatusTool));
+            }
+            if missing("cancel_run") {
+                agent.add_tool(Box::new(CancelRunTool));
+            }
             crate::subagent_prompt::refresh_primary_system_prompt(
                 agent,
                 &crate::tool_exposure::disabled_tools(),
@@ -104,6 +117,35 @@ mod tests {
         let prompt = handle.read(|agent| agent.current_system_prompt()).await;
         assert!(prompt.contains("## Web Access"));
         assert!(!prompt.contains("web_search"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_registration_reuses_existing_work_tools_without_duplicates()
+    -> std::result::Result<(), String> {
+        let agent = echo_agent::agent::ReactAgentBuilder::new()
+            .llm_client(Arc::new(echo_agent::testing::MockLlmClient::new()))
+            .system_prompt("idempotent run tool assembly")
+            .enable_tools()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let handle = AgentHandle::new(agent);
+        let store = Arc::new(TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?);
+        register_run_tools_on_agent(&handle, store.clone()).await;
+        let first = handle.read(|agent| agent.tool_names()).await;
+        register_run_tools_on_agent(&handle, store).await;
+        let second = handle.read(|agent| agent.tool_names()).await;
+        assert_eq!(first.len(), second.len());
+        for name in ["todo_update", "todo_list", "check_run_status", "cancel_run"] {
+            assert_eq!(
+                second
+                    .iter()
+                    .filter(|current| current.as_str() == name)
+                    .count(),
+                1,
+                "repeated registration duplicated {name}"
+            );
+        }
         Ok(())
     }
 }

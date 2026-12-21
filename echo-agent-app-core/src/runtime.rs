@@ -27,7 +27,6 @@ use crate::evolution::ReviewIntegration;
 use crate::hitl::HitlDispatcher;
 use crate::infra::{self, AgentCreateParams};
 use crate::state::AppState;
-use echo_agent::agent::Agent;
 use echo_agent::evolution::ReviewConfig;
 use echo_agent::intent::{
     KeywordClassifier, LlmIntentClassifier, SkillDescription, TriggerSupervisor,
@@ -65,7 +64,7 @@ pub struct ApplicationLifecycleReceipt {
     pub primary_error: Option<String>,
     pub failures: Vec<ApplicationLifecycleFailure>,
     // Rust ownership only; public diagnostic fields and wire shapes are unchanged.
-    continuation: Option<Arc<ApplicationLifecycleRetention>>,
+    pub(crate) continuation: Option<Arc<ApplicationLifecycleRetention>>,
     // Set only by the original owner's final publication. Absence of a
     // continuation alone cannot prove that physical settlement happened.
     physically_final: bool,
@@ -90,7 +89,10 @@ impl PartialEq for ApplicationLifecycleReceipt {
 impl Eq for ApplicationLifecycleReceipt {}
 
 impl ApplicationLifecycleReceipt {
-    fn new(reason: ApplicationLifecycleReason, primary_error: Option<anyhow::Error>) -> Self {
+    pub(crate) fn new(
+        reason: ApplicationLifecycleReason,
+        primary_error: Option<anyhow::Error>,
+    ) -> Self {
         Self {
             reason,
             primary_error: primary_error.map(|error| error.to_string()),
@@ -100,7 +102,7 @@ impl ApplicationLifecycleReceipt {
         }
     }
 
-    fn record(&mut self, owner: impl Into<String>, error: impl std::fmt::Display) {
+    pub(crate) fn record(&mut self, owner: impl Into<String>, error: impl std::fmt::Display) {
         self.failures.push(ApplicationLifecycleFailure {
             owner: owner.into(),
             error: error.to_string(),
@@ -161,7 +163,11 @@ impl ApplicationLifecycleReceipt {
         }
     }
 
-    fn record_retained(&mut self, owner: impl Into<String>, error: impl std::fmt::Display) {
+    pub(crate) fn record_retained(
+        &mut self,
+        owner: impl Into<String>,
+        error: impl std::fmt::Display,
+    ) {
         let failure = ApplicationLifecycleFailure {
             owner: owner.into(),
             error: error.to_string(),
@@ -186,7 +192,7 @@ impl ApplicationLifecycleReceipt {
     }
 }
 
-fn record_analysis_cleanup_outcomes(
+pub(crate) fn record_analysis_cleanup_outcomes(
     receipt: &mut ApplicationLifecycleReceipt,
     outcomes: Vec<crate::product_data_io::AnalysisCancelReceipt>,
 ) {
@@ -227,20 +233,20 @@ pub struct ApplicationLifecycleError {
     pub receipt: ApplicationLifecycleReceipt,
 }
 
-struct ApplicationBackgroundTask {
-    name: String,
-    handle: tokio::task::JoinHandle<()>,
+pub(crate) struct ApplicationBackgroundTask {
+    pub(crate) name: String,
+    pub(crate) handle: tokio::task::JoinHandle<()>,
 }
 
-type ApplicationLifecycleBegin = Box<dyn FnOnce() -> Result<(), String> + Send>;
-type ApplicationLifecycleJoin =
+pub(crate) type ApplicationLifecycleBegin = Box<dyn FnOnce() -> Result<(), String> + Send>;
+pub(crate) type ApplicationLifecycleJoin =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'static>>;
 
-struct ApplicationExternalOwner {
-    name: String,
-    begin: Option<ApplicationLifecycleBegin>,
-    join: ApplicationLifecycleJoin,
-    join_panicked: bool,
+pub(crate) struct ApplicationExternalOwner {
+    pub(crate) name: String,
+    pub(crate) begin: Option<ApplicationLifecycleBegin>,
+    pub(crate) join: ApplicationLifecycleJoin,
+    pub(crate) join_panicked: bool,
 }
 
 #[derive(Clone)]
@@ -466,31 +472,31 @@ pub struct ApplicationLifecycleOwner {
     // Present only before start_join transfers the strong root to the real
     // producer/Settlement; always None while this Owner is stored in root.
     initial_retention: Option<Arc<ApplicationLifecycleRetention>>,
-    normal_drained: bool,
-    begin_receipt: Option<ApplicationLifecycleReceipt>,
-    primary_closed: bool,
-    cleanup_panicked: bool,
-    root_cancel: tokio_util::sync::CancellationToken,
-    app_state: Option<Arc<AppState>>,
-    primary_agent: Option<AgentHandle>,
-    pool: Option<Arc<crate::agent_pool::AgentPool>>,
-    task_runtime_store: Option<Arc<crate::tasks::task_runtime::TaskRuntimeStore>>,
-    command_cell_runtime:
+    pub(crate) normal_drained: bool,
+    pub(crate) begin_receipt: Option<ApplicationLifecycleReceipt>,
+    pub(crate) primary_closed: bool,
+    pub(crate) cleanup_panicked: bool,
+    pub(crate) root_cancel: tokio_util::sync::CancellationToken,
+    pub(crate) app_state: Option<Arc<AppState>>,
+    pub(crate) primary_agent: Option<AgentHandle>,
+    pub(crate) pool: Option<Arc<crate::agent_pool::AgentPool>>,
+    pub(crate) task_runtime_store: Option<Arc<crate::tasks::task_runtime::TaskRuntimeStore>>,
+    pub(crate) command_cell_runtime:
         Option<Arc<crate::tasks::task_runtime::command_cells::CommandCellRuntimeService>>,
-    review_integration: Option<Arc<ReviewIntegration>>,
-    plugin_runtime: Option<Arc<crate::plugin_runtime::PluginRuntimeService>>,
-    config_watcher: Option<Arc<crate::config_watcher::ConfigWatcherHandle>>,
-    mcp_config_runtime: Option<Arc<crate::mcp_config_runtime::McpConfigRuntime>>,
-    product_data_io: Option<crate::product_data_io::ProductDataIoService>,
-    subagent_projection:
+    pub(crate) review_integration: Option<Arc<ReviewIntegration>>,
+    pub(crate) plugin_runtime: Option<Arc<crate::plugin_runtime::PluginRuntimeService>>,
+    pub(crate) config_watcher: Option<Arc<crate::config_watcher::ConfigWatcherHandle>>,
+    pub(crate) mcp_config_runtime: Option<Arc<crate::mcp_config_runtime::McpConfigRuntime>>,
+    pub(crate) product_data_io: Option<crate::product_data_io::ProductDataIoService>,
+    pub(crate) subagent_projection:
         Option<Arc<crate::subagent_event_projection::SubagentEnvelopeProjectionService>>,
-    background_tasks: Vec<ApplicationBackgroundTask>,
-    external_owners: Vec<ApplicationExternalOwner>,
+    pub(crate) background_tasks: Vec<ApplicationBackgroundTask>,
+    pub(crate) external_owners: Vec<ApplicationExternalOwner>,
     #[cfg(feature = "channels")]
-    channel_runtime: Option<Arc<crate::channel_runtime::ChannelRuntime>>,
+    pub(crate) channel_runtime: Option<Arc<crate::channel_runtime::ChannelRuntime>>,
     #[cfg(test)]
-    specialist_teardown_started: Option<tokio::sync::oneshot::Sender<()>>,
-    shutdown_begun: bool,
+    pub(crate) specialist_teardown_started: Option<tokio::sync::oneshot::Sender<()>>,
+    pub(crate) shutdown_begun: bool,
     armed: bool,
     // The original lifecycle owner retains admission while any accepted work
     // remains unknown, including caller cancellation and bootstrap rollback.
@@ -692,71 +698,14 @@ impl ApplicationLifecycleOwner {
 
     /// Synchronously close every application-level admission path and broadcast
     /// cancellation. No task is awaited in this phase.
+    ///
+    /// 06d：顺序与主体在 `state::shutdown`；这里一行委派，签名/语义不变。
     pub fn begin_shutdown(
         &mut self,
         reason: ApplicationLifecycleReason,
         primary_error: Option<anyhow::Error>,
     ) -> ApplicationLifecycleReceipt {
-        let mut receipt = ApplicationLifecycleReceipt::new(reason, primary_error);
-        if self.shutdown_begun {
-            receipt.record(
-                "application lifecycle",
-                "shutdown admission was already closed",
-            );
-            return receipt;
-        }
-        self.shutdown_begun = true;
-
-        // Phase one: no joins. Every producer sees admission close or a shared
-        // cancellation broadcast before teardown waits on a dependent owner.
-        self.root_cancel.cancel();
-        if let Some(state) = self.app_state.as_ref() {
-            state.terminal.begin_shutdown();
-        }
-        if let Some(product_data_io) = self.product_data_io.as_ref()
-            && let Err(error) = product_data_io.begin_shutdown()
-        {
-            receipt.record("product-data I/O", error);
-        }
-        if let Some(state) = self.app_state.as_ref()
-            && let Err(error) = state.broadcast_application_shutdown()
-        {
-            receipt.record("application admission", error);
-        } else if self.app_state.is_none() {
-            if let Some(store) = self.task_runtime_store.as_ref()
-                && let Err(error) = store.begin_run_driver_shutdown()
-            {
-                receipt.record("TaskRun driver admission", error);
-            }
-            if let Some(store) = self.task_runtime_store.as_ref()
-                && let Err(error) = store.begin_operation_shutdown()
-            {
-                receipt.record("TaskRuntime operation admission", error);
-            }
-            if let Some(pool) = self.pool.as_ref() {
-                pool.begin_shutdown();
-            }
-            if let Some(integration) = self.review_integration.as_ref() {
-                integration.begin_background_review_shutdown();
-            }
-            if let Some(runtime) = self.command_cell_runtime.as_ref()
-                && let Err(error) = runtime.begin_shutdown()
-            {
-                receipt.record("command cells", error);
-            }
-        }
-        for owner in &mut self.external_owners {
-            if let Some(begin) = owner.begin.take()
-                && let Err(error) = begin()
-            {
-                receipt.record(owner.name.clone(), error);
-            }
-        }
-        // Metadata only: never cache a root-bearing public observation here.
-        let mut begun = receipt.clone();
-        begun.continuation = None;
-        self.begin_receipt = Some(begun);
-        receipt
+        crate::state::shutdown::begin_application_shutdown(self, reason, primary_error)
     }
 
     /// Start the state-owned settlement task. The task owns every resource and
@@ -798,259 +747,12 @@ impl ApplicationLifecycleOwner {
         self.start_join(receipt).wait().await
     }
 
+    /// 06d：阶段二顺序与主体在 `state::shutdown`；签名/语义不变。
     async fn join_owned(
         &mut self,
-        mut receipt: ApplicationLifecycleReceipt,
+        receipt: ApplicationLifecycleReceipt,
     ) -> (bool, ApplicationLifecycleReceipt) {
-        if self.cleanup_panicked {
-            receipt.record_retained(
-                "application lifecycle",
-                "original cleanup panicked; no physical completion evidence",
-            );
-            return (true, receipt);
-        }
-        if !self.shutdown_begun {
-            receipt.record(
-                "application lifecycle",
-                "join requested before shutdown admission closed",
-            );
-            let begin_receipt = self.begin_shutdown(receipt.reason, None);
-            receipt.failures.extend(begin_receipt.failures);
-        }
-
-        if !self.normal_drained {
-            // Phase two: settle accepted work. Continue after every failure so one
-            // broken owner cannot suppress cleanup of later process resources.
-            if let Some(state) = self.app_state.as_ref() {
-                if let Err(error) = state.shutdown_agent_deliveries().await {
-                    receipt.record("Agent deliveries", error);
-                }
-                if let Err(error) = state.session.foreground_turns.shutdown().await {
-                    receipt.record("foreground turns", error);
-                }
-                record_analysis_cleanup_outcomes(
-                    &mut receipt,
-                    state.join_analysis_run_shutdown().await,
-                );
-                if let Err(error) = state.shutdown_model_mutations().await {
-                    receipt.record("model mutations", error);
-                }
-            }
-
-            for task in std::mem::take(&mut self.background_tasks) {
-                if let Err(error) = task.handle.await {
-                    receipt.record(task.name, error);
-                }
-            }
-            for owner in &mut self.external_owners {
-                // Do not additionally drop the poisoned future or the original
-                // outer Owner/bundles. Foreign unwind may already have destroyed
-                // its own internal locals; that is not recoverable proof.
-                // Never repoll this future.
-                match std::panic::AssertUnwindSafe(owner.join.as_mut())
-                    .catch_unwind()
-                    .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => receipt.record(owner.name.clone(), error),
-                    Err(_) => {
-                        owner.join_panicked = true;
-                        receipt.record_retained(owner.name.clone(), "original external owner join panicked; resources retained without a physical receipt");
-                    }
-                }
-            }
-            self.external_owners.retain(|owner| owner.join_panicked);
-            if let Some(integration) = self.review_integration.as_ref()
-                && let Err(error) = integration.shutdown_background_reviews().await
-            {
-                receipt.record("background reviews", error);
-            }
-            if let Some(state) = self.app_state.as_ref()
-                && let Err(error) = state.join_workspace_transition().await
-            {
-                receipt.record("workspace transition", error);
-            }
-        }
-        // Re-observe the original slot on every real continuation poll. A
-        // previous observation does not settle this dependency of Agent close.
-        let scheduler_uncertain = if let Some(state) = self.app_state.as_ref() {
-            match state.shutdown_scheduler().await {
-                Ok(()) => false,
-                Err(error) => {
-                    receipt.record_retained("scheduler", error);
-                    true
-                }
-            }
-        } else {
-            false
-        };
-        #[cfg(feature = "channels")]
-        let channels_uncertain = if let Some(channels) = self.channel_runtime.as_ref() {
-            match channels.observe_shutdown().await {
-                Ok(Some(failures)) => {
-                    for error in failures {
-                        receipt.record_retained("IM channel completed failure", error);
-                    }
-                    false
-                }
-                // 原producer还在关闭；continuation保有原资源，这个观察不是失败事实。
-                Ok(None) => true,
-                Err(error) => {
-                    receipt.record_retained("IM channel original owners", error);
-                    true
-                }
-            }
-        } else {
-            false
-        };
-        #[cfg(not(feature = "channels"))]
-        let channels_uncertain = false;
-        if !self.normal_drained {
-            if let Some(store) = self.task_runtime_store.as_ref() {
-                if let Err(error) = store.shutdown_run_drivers().await {
-                    receipt.record("TaskRun drivers", error);
-                }
-                if let Err(error) = store.shutdown_operations().await {
-                    receipt.record("TaskRuntime operations", error);
-                }
-            }
-            // Bootstrap rollback has no AppState yet. The command service owns a
-            // ProductData flow, so both paths must settle it before the aggregate join.
-            if let Some(state) = self.app_state.as_ref() {
-                if let Err(error) = state.shutdown_command_cells().await {
-                    receipt.record("command cells", error);
-                }
-            } else if let Some(runtime) = self.command_cell_runtime.as_ref()
-                && let Err(error) = runtime.shutdown().await
-            {
-                receipt.record("command cells", error);
-            }
-            self.normal_drained = true;
-        }
-        // A resumed owner retries only original known cleanup debt, never Agent work.
-        if let Some(store) = self.task_runtime_store.as_ref()
-            && let Err(error) = store.retry_run_settlement_debts().await
-        {
-            receipt.record_retained("TaskRun cleanup debt", error);
-        }
-        if let Some(state) = self.app_state.as_ref() {
-            for error in state.session.analysis_runs.retry_retained_cleanup() {
-                receipt.record_retained("analysis original cleanup debt", error);
-            }
-        }
-        // Human PTYs may retain a Workspace I/O receipt. Close and observe
-        // only those sessions before joining host/data owners; the shared SSH
-        // authentication masters remain dependencies of Agent/file execution
-        // and are closed by the original close_all stage after it settles.
-        let mut interactive_terminal_uncertain = false;
-        if let Some(state) = self.app_state.as_ref()
-            && let Err(error) = state.terminal.close_interactive_sessions().await
-        {
-            interactive_terminal_uncertain = true;
-            receipt.record_retained("interactive terminal original child/reader", error);
-        }
-        // Product-data admission was sealed in phase one. Extension mutations
-        // hold an owned flow while their durable commit and specialist fanout
-        // settle, so this join must complete while the pool and specialist
-        // runtimes they captured are still alive.
-        if let Some(product_data_io) = self.product_data_io.as_ref()
-            && let Err(error) = product_data_io.join_shutdown().await
-        {
-            receipt.record_retained("product-data I/O", error);
-        }
-        // Stop the producer that can mutate Agent configuration before asking
-        // the same Agent's close authority to drain. Tool/plugin/MCP
-        // dependencies themselves stay alive until that close actually succeeds.
-        if let Some(watcher) = self.config_watcher.take()
-            && let Err(error) = watcher.shutdown().await
-        {
-            receipt.record_retained("config watcher", error);
-        }
-        let mut uncertain = interactive_terminal_uncertain
-            || scheduler_uncertain
-            || channels_uncertain
-            || self.external_owners.iter().any(|owner| owner.join_panicked);
-        if let Some(state) = self.app_state.as_ref() {
-            if let Err(error) = state.workspace.runtimes.join_known_shutdown().await {
-                receipt.record_retained("workspace execution owners", error);
-            }
-            uncertain |= state.session.foreground_turns.has_retained_observation();
-            uncertain |= state.session.analysis_runs.has_retained_owners();
-            uncertain |= state.workspace.runtimes.has_unsettled_owners().await;
-        }
-        if let Some(store) = self.task_runtime_store.as_ref() {
-            uncertain |= store.has_unsettled_driver_resources();
-        }
-        if let Some(pool) = self.pool.as_ref() {
-            if let Err(error) = pool.join_known_executions().await {
-                receipt.record_retained("AgentPool original owners", error);
-            }
-            uncertain |= pool.has_unsettled_executions();
-        }
-        if let Some(io) = self.product_data_io.as_ref() {
-            uncertain |= io.has_unsettled_flows();
-        }
-        // A shared Agent/ToolManager is a dependency of an uncertain original
-        // execution. Do not close it merely to manufacture a drained receipt.
-        // Independent C flows/leases/hosts above still received their real joins.
-        if !uncertain && !self.primary_closed {
-            if let Some(agent) = self.primary_agent.as_ref() {
-                match agent
-                    .read_async(|agent| Box::pin(async move { agent.close().await }))
-                    .await
-                {
-                    Ok(()) => self.primary_closed = true,
-                    Err(error) => {
-                        uncertain = true;
-                        receipt.record_retained("primary Agent original close", error);
-                    }
-                }
-            } else {
-                self.primary_closed = true;
-            }
-        }
-        if uncertain {
-            // 保留原Owner/continuation即表达未完成；不能把‘仍在途’写成永久failure。
-            // 上方已保留真实错误，后续原物理final不会清删那些历史失败。
-            // Keep the original Owner, AppState and dependency resources; the
-            // publication is observation only, never a final drained receipt.
-            return (true, receipt);
-        }
-        #[cfg(test)]
-        if let Some(started) = self.specialist_teardown_started.take() {
-            let _ = started.send(());
-        }
-        if let Some(state) = self.app_state.as_ref()
-            && let Err(error) = state.shutdown_workspace_runtimes().await
-        {
-            receipt.record("workspace runtimes", error);
-        }
-        if let Some(pool) = self.pool.as_ref()
-            && let Err(error) = pool.shutdown().await
-        {
-            receipt.record("agent pool", error);
-        }
-        if let Some(state) = self.app_state.as_ref()
-            && let Err(error) = state.terminal.close_all().await
-        {
-            receipt.record_retained("terminal sessions original child/reader", error);
-            return (true, receipt);
-        }
-
-        if let Some(runtime) = self.plugin_runtime.as_ref()
-            && let Err(error) = runtime.shutdown().await
-        {
-            receipt.record("plugin runtime", error);
-        }
-        if let Some(runtime) = self.mcp_config_runtime.as_ref() {
-            runtime.shutdown().await;
-        }
-        if let Some(service) = self.subagent_projection.as_ref()
-            && let Err(error) = service.shutdown_and_join().await
-        {
-            receipt.record("Subagent event projection", error);
-        }
-        (false, receipt)
+        crate::state::shutdown::join_application_lifecycle(self, receipt).await
     }
 
     pub async fn settle(
@@ -1167,16 +869,6 @@ impl Drop for ApplicationServices {
             drop(owner);
         }
     }
-}
-
-/// 调度定义的兼容业务接口也使用全局 SQLite owner；旧文件不读取、不回退。
-fn open_scheduler_store(
-    state_root: &std::path::Path,
-) -> anyhow::Result<Arc<dyn echo_agent::memory::Store>> {
-    let database = crate::state::sqlite::open_global_database_in(state_root)?;
-    Ok(Arc::new(
-        crate::scheduler::SqliteCronDefinitionStore::for_database(database)?,
-    ))
 }
 
 impl ApplicationServices {
@@ -1340,20 +1032,7 @@ impl ApplicationServices {
         // resolve cold or switched workspace targets.
         state.set_pool(pool.clone());
 
-        let scheduler_store: Arc<dyn echo_agent::memory::Store> = {
-            let state_root = crate::data_root::user_data_dir();
-            match open_scheduler_store(&state_root) {
-                Ok(store) => store,
-                Err(error) => {
-                    lifecycle.bind_app_state(Arc::new(state));
-                    return Err(rollback_composition(lifecycle, error).await);
-                }
-            }
-        };
-        if let Err(error) = state
-            .start_scheduler_and_task_service(Some(scheduler_store))
-            .await
-        {
+        if let Err(error) = state.start_scheduler_and_task_service().await {
             lifecycle.bind_app_state(Arc::new(state));
             return Err(rollback_composition(lifecycle, anyhow::Error::new(error)).await);
         }
@@ -1368,7 +1047,12 @@ impl ApplicationServices {
 
         let app_state = Arc::new(state);
         lifecycle.bind_app_state(app_state.clone());
-        if let Err(error) = app_state.scheduler.cron_runtime.bind(&app_state) {
+
+        // 06d：先安装启动能力并发布弱引用，最后才 `cron_runtime.bind` 开门。
+        // 早到的 cron 回调在 `CronRuntimeBinding::resolve` 里等待这个门；门后
+        // 第一次真实调用必须已经能看到六项调度工具、十项控制工具以及
+        // channel/weixin 的原始 owner，而不是靠随后的补装。
+        if let Err(error) = app_state.register_scheduler_tools().await {
             return Err(rollback_composition(lifecycle, anyhow::anyhow!(error)).await);
         }
         // Publish the original channel binding before recovery awaits: an
@@ -1386,8 +1070,22 @@ impl ApplicationServices {
             }
             channels
         };
-        app_state.register_agent_control_tools().await;
-        app_state.register_scheduler_tools().await;
+        let control_tools =
+            crate::state::agent_control::install_agent_control_tools_for_app(&app_state).await;
+        if !control_tools.is_installed() {
+            return Err(rollback_composition(
+                lifecycle,
+                anyhow::anyhow!(
+                    "agent control tools were not installed before opening the scheduler gate: {:?}",
+                    control_tools.global
+                ),
+            )
+            .await);
+        }
+        // 06d：能力安装与弱引用发布全部完成之后才开放 cron 门。
+        if let Err(error) = app_state.scheduler.cron_runtime.bind(&app_state) {
+            return Err(rollback_composition(lifecycle, anyhow::anyhow!(error)).await);
+        }
         if let Err(error) = app_state.recover_pending_conversation_handoffs().await {
             return Err(rollback_composition(lifecycle, anyhow::anyhow!(error)).await);
         }
@@ -2390,7 +2088,10 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let retired = temp.path().join("scheduler_store");
         std::fs::write(&retired, b"{ invalid retired file")?;
-        let _store = open_scheduler_store(temp.path())?;
+        // 06d：旧 `open_scheduler_store` 已删；生产的唯一调度存储入口是
+        // `open_business_schedule_store`（同一个全局 SQLite owner）。
+        let database = crate::state::sqlite::open_global_database_in(temp.path())?;
+        let _store = crate::scheduler::open_business_schedule_store(&database)?;
         assert_eq!(std::fs::read(retired)?, b"{ invalid retired file");
         assert!(temp.path().join("state.sqlite").is_file());
         Ok(())
@@ -2402,9 +2103,69 @@ mod tests {
         let path = temp.path().join("state.sqlite");
         let corrupt = b"invalid sqlite business database";
         std::fs::write(&path, corrupt)?;
-        assert!(open_scheduler_store(temp.path()).is_err());
+        let opened = crate::state::sqlite::open_global_database_in(temp.path())
+            .and_then(|database| crate::scheduler::open_business_schedule_store(&database));
+        assert!(opened.is_err());
         assert_eq!(std::fs::read(path)?, corrupt);
         assert!(!temp.path().join("scheduler_store").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compose_installs_scheduler_and_control_capabilities_before_opening_cron_gate()
+    -> anyhow::Result<()> {
+        const NAME: &str = "runtime::tests::compose_installs_scheduler_and_control_capabilities_before_opening_cron_gate";
+        if run_isolated_bootstrap_test(NAME)? {
+            return Ok(());
+        }
+        let (_temp, _runtime, services) = runtime_services_for_retention_test().await?;
+        let state = services.app_state.clone();
+        // `cron_runtime.resolve` is the same weak bridge an early cron callback
+        // awaits; reaching this line proves compose opened the gate.
+        let runtime = state
+            .scheduler
+            .cron_runtime
+            .resolve("global")
+            .await
+            .map_err(|error| anyhow::anyhow!("cron gate did not open: {error}"))?;
+        let names = runtime
+            .primary_agent()
+            .read(|agent| agent.tool_names())
+            .await;
+        for required in crate::tool_assembly::PRIMARY_SCHEDULER_TOOL_NAMES {
+            assert!(
+                names.iter().any(|name| name == required),
+                "primary catalog is missing scheduler tool {required}"
+            );
+        }
+        for required in [
+            "agent_list",
+            "agent_inspect",
+            "agent_message",
+            "agent_followup",
+            "agent_wait",
+            "agent_interrupt",
+            "agent_spawn",
+            "agent_resume",
+            "agent_handoff",
+            "agent_group",
+        ] {
+            assert!(
+                names.iter().any(|name| name.as_str() == required),
+                "primary catalog is missing agent control tool {required}"
+            );
+        }
+        #[cfg(feature = "channels")]
+        assert!(state.scheduler.weixin_notifications.is_bound());
+        assert!(state.tasks.service.is_some());
+        assert!(state.connection.pool.is_some());
+
+        let settled = services
+            .settle(ApplicationLifecycleReason::Shutdown, None)
+            .await
+            .wait_final()
+            .await;
+        settled.into_result()?;
         Ok(())
     }
 
@@ -2627,20 +2388,14 @@ mod tests {
                 .with_confidence(0.99),
             )
             .await?;
-        review
-            .promote_rule(&crate::evolution::rule_promoter::RuleProposal {
-                memory_key: "explicit-project-rule".to_string(),
-                namespace: echo_agent::evolution::layer::WARM_NAMESPACE
-                    .iter()
-                    .map(|part| (*part).to_string())
-                    .collect(),
-                rule_text: format!("- **Project fact**: {rule}"),
-                confidence: 0.99,
-                memory_type: echo_agent::memory::MemoryType::ProjectFact,
-                proposed_at: chrono::Utc::now(),
-                reason: "one memory owner must retain each execution project's context".to_string(),
-            })
+        let proposal = review
+            .historical_rule_for_test("explicit-project-rule")
             .await?;
+        assert_eq!(
+            proposal.proposal.rule_text,
+            format!("- **Project fact**: {rule}")
+        );
+        review.promote_reviewed_rule(&proposal).await?;
         let future_seed = pool.acquire("explicit-future").await?;
         let future_seed_agent = future_seed.agent();
         drop(future_seed);

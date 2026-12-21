@@ -96,6 +96,43 @@ pub(crate) struct EventFoldResidual {
     pub(crate) physical_owner_intent_error: Option<String>,
     pub(crate) seen_run_ids: std::collections::BTreeSet<String>,
 }
+
+/// 这些键在恢复后仍用于判重。只借用原集合，不创建第二份可写索引。
+pub(crate) struct EventFoldDedupRef<'a> {
+    pub(crate) accepted_user_inputs: &'a std::collections::BTreeMap<String, RunInputAcceptance>,
+    pub(crate) started_turns: &'a std::collections::BTreeSet<String>,
+    pub(crate) accounted_usage: &'a std::collections::BTreeSet<String>,
+    pub(crate) accounted_compactions: &'a std::collections::BTreeSet<String>,
+    pub(crate) finished_turns: &'a std::collections::BTreeSet<String>,
+    pub(crate) seen_run_ids: &'a std::collections::BTreeSet<String>,
+}
+
+/// 格式 11 的只写视图。保持与 EventFoldResidual 完全相同的字段、顺序和层级。
+/// 读端仍用原类型严格解码，活跃状态和判重键来自同一次不可变借用。
+#[derive(Serialize)]
+#[serde(rename = "EventFoldResidual")]
+pub(crate) struct EventFoldResidualRef<'a> {
+    pub(crate) progress: &'a RunProgressIndex,
+    pub(crate) query_projection_schema: &'a Option<u8>,
+    pub(crate) invalid_execution: &'a Option<String>,
+    pub(crate) background_cells: &'a std::collections::BTreeMap<String, BackgroundCellState>,
+    pub(crate) continuation: &'a Option<RunContinuationState>,
+    pub(crate) recent_constraints: &'a [RecordedUserSteer],
+    pub(crate) accepted_user_inputs: &'a std::collections::BTreeMap<String, RunInputAcceptance>,
+    pub(crate) execution_profile: &'a TaskRunExecutionProfile,
+    pub(crate) project_binding: &'a Option<ProjectExecutionBinding>,
+    pub(crate) domain_binding: &'a Option<crate::domain_plugin::DomainBinding>,
+    pub(crate) started_turns: &'a std::collections::BTreeSet<String>,
+    pub(crate) accounted_usage: &'a std::collections::BTreeSet<String>,
+    pub(crate) accounted_compactions: &'a std::collections::BTreeSet<String>,
+    pub(crate) finished_turns: &'a std::collections::BTreeSet<String>,
+    pub(crate) active_tools: &'a std::collections::BTreeMap<String, ActiveToolBoundary>,
+    pub(crate) recovery_blockers: &'a std::collections::BTreeMap<String, RecoveryBlocker>,
+    pub(crate) physical_owner_intents: &'a std::collections::BTreeMap<String, PhysicalOwnerIntent>,
+    pub(crate) physical_owner_intent_error: &'a Option<String>,
+    pub(crate) seen_run_ids: &'a std::collections::BTreeSet<String>,
+}
+
 pub(crate) struct EventFoldAuthorityParts {
     pub(crate) run: Option<TaskRun>,
     pub(crate) residual: EventFoldResidual,
@@ -179,6 +216,44 @@ impl EventFoldState {
     pub(crate) fn execution_profile(&self) -> TaskRunExecutionProfile {
         self.execution_profile
     }
+
+    pub(crate) fn dedup_ref(&self) -> EventFoldDedupRef<'_> {
+        EventFoldDedupRef {
+            accepted_user_inputs: &self.accepted_user_inputs,
+            started_turns: &self.started_turns,
+            accounted_usage: &self.accounted_usage,
+            accounted_compactions: &self.accounted_compactions,
+            finished_turns: &self.finished_turns,
+            seen_run_ids: &self.seen_run_ids,
+        }
+    }
+
+    pub(crate) fn residual_ref(&self) -> EventFoldResidualRef<'_> {
+        let facts = self.dedup_ref();
+        EventFoldResidualRef {
+            progress: &self.progress,
+            query_projection_schema: &self.query_projection_schema,
+            invalid_execution: &self.invalid_execution,
+            background_cells: &self.background_cells,
+            continuation: &self.continuation,
+            recent_constraints: &self.recent_constraints,
+            accepted_user_inputs: facts.accepted_user_inputs,
+            execution_profile: &self.execution_profile,
+            project_binding: &self.project_binding,
+            domain_binding: &self.domain_binding,
+            started_turns: facts.started_turns,
+            accounted_usage: facts.accounted_usage,
+            accounted_compactions: facts.accounted_compactions,
+            finished_turns: facts.finished_turns,
+            active_tools: &self.active_tools,
+            recovery_blockers: &self.recovery_blockers,
+            physical_owner_intents: &self.physical_owner_intents,
+            physical_owner_intent_error: &self.physical_owner_intent_error,
+            seen_run_ids: facts.seen_run_ids,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn split_authority(self) -> EventFoldAuthorityParts {
         EventFoldAuthorityParts {
             run: self.run,
@@ -229,7 +304,8 @@ impl EventFoldState {
             seen_run_ids: parts.residual.seen_run_ids,
         }
     }
-    pub(crate) fn snapshot(&self, journal_sequence: u64) -> Result<RunStateSnapshot, RebuildError> {
+    /// 只核对当前折叠结果。无需返回快照的调用者不必复制工具、输入和用量集合。
+    pub(crate) fn validate_current(&self) -> Result<&TaskRun, RebuildError> {
         if !self.has_current_query_projection_schema() {
             return Err(RebuildError::InvalidExecution(
                 "unsupported run current-state shape".into(),
@@ -238,25 +314,31 @@ impl EventFoldState {
         if let Some(error) = &self.invalid_execution {
             return Err(RebuildError::InvalidExecution(error.clone()));
         }
+        self.run.as_ref().ok_or(RebuildError::NoRunCreated)
+    }
+
+    pub(crate) fn snapshot(&self, journal_sequence: u64) -> Result<RunStateSnapshot, RebuildError> {
+        let run = self.validate_current()?;
+        let view = self.residual_ref();
         Ok(RunStateSnapshot {
-            run: self.run.clone().ok_or(RebuildError::NoRunCreated)?,
-            continuation: self.continuation.clone(),
-            background_cells: self.background_cells.values().cloned().collect(),
-            recent_constraints: self.recent_constraints.clone(),
-            execution_profile: self.execution_profile,
-            project_binding: self.project_binding.clone(),
-            domain_binding: self.domain_binding.clone(),
+            run: run.clone(),
+            continuation: view.continuation.clone(),
+            background_cells: view.background_cells.values().cloned().collect(),
+            recent_constraints: view.recent_constraints.to_vec(),
+            execution_profile: *view.execution_profile,
+            project_binding: view.project_binding.clone(),
+            domain_binding: view.domain_binding.clone(),
             journal_sequence,
             event_index: RunStateEventIndex {
-                accepted_user_inputs: self.accepted_user_inputs.clone(),
-                started_turns: self.started_turns.clone(),
-                accounted_usage: self.accounted_usage.clone(),
-                accounted_compactions: self.accounted_compactions.clone(),
-                finished_turns: self.finished_turns.clone(),
-                active_tools: self.active_tools.values().cloned().collect(),
-                recovery_blockers: self.recovery_blockers.values().cloned().collect(),
-                physical_owner_intents: self.physical_owner_intents.values().cloned().collect(),
-                physical_owner_intent_error: self.physical_owner_intent_error.clone(),
+                accepted_user_inputs: view.accepted_user_inputs.clone(),
+                started_turns: view.started_turns.clone(),
+                accounted_usage: view.accounted_usage.clone(),
+                accounted_compactions: view.accounted_compactions.clone(),
+                finished_turns: view.finished_turns.clone(),
+                active_tools: view.active_tools.values().cloned().collect(),
+                recovery_blockers: view.recovery_blockers.values().cloned().collect(),
+                physical_owner_intents: view.physical_owner_intents.values().cloned().collect(),
+                physical_owner_intent_error: view.physical_owner_intent_error.clone(),
             },
         })
     }
@@ -1160,4 +1242,254 @@ fn parse_rfc3339(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|d| d.with_timezone(&Utc))
+}
+
+#[cfg(test)]
+mod residual_tests {
+    use super::*;
+    use RuntimeEventKind as Kind;
+    use serde_json::json;
+
+    fn event(seq: i64, event_type: Kind, payload: serde_json::Value) -> RuntimeTaskEvent {
+        RuntimeTaskEvent {
+            seq,
+            run_id: "residual-run".into(),
+            step_id: None,
+            event_type,
+            payload,
+            timestamp: DateTime::<Utc>::UNIX_EPOCH,
+        }
+    }
+
+    fn running_fold() -> EventFoldState {
+        let mut fold = EventFoldState::default();
+        fold.apply_committed_event(event(1, Kind::RunCreated, json!({
+            "workspace_id":"ws", "conversation_id":"conversation", "root_message_id":"turn",
+            "goal":"原始目标 🌱", "domain_profile":"general", "attended_mode":"attended", "route":"chat"
+        })));
+        fold.apply_committed_event(event(
+            2,
+            Kind::RunStatusChanged,
+            json!({"from":"pending","to":"running"}),
+        ));
+        fold.apply_committed_event(event(
+            3,
+            Kind::RunContinuationConfigured,
+            json!({"enabled":true,"token_budget":u64::MAX}),
+        ));
+        fold.apply_committed_event(event(
+            4,
+            Kind::RunTurnStarted,
+            json!({"turn_id":"turn","origin":"user","ordinal":1}),
+        ));
+        fold
+    }
+
+    // 旧类型独立生成对照字节，同时验证新写旧读、旧读再写，不能只比较字段数。
+    fn round_trip(fold: &EventFoldState) -> anyhow::Result<EventFoldState> {
+        let old = fold.clone().split_authority();
+        let borrowed = fold.residual_ref();
+        let bytes = serde_json::to_vec(&borrowed)?;
+        assert_eq!(bytes, serde_json::to_vec(&old.residual)?);
+        assert_eq!(
+            echo_agent::utils::canonical_json::canonical_json_bytes(&borrowed)?,
+            echo_agent::utils::canonical_json::canonical_json_bytes(&old.residual)?
+        );
+        let restored = EventFoldState::from_authority(EventFoldAuthorityParts {
+            run: old.run,
+            residual: serde_json::from_slice(&bytes)?,
+        });
+        assert_eq!(serde_json::to_vec(&restored)?, serde_json::to_vec(fold)?);
+        assert_eq!(serde_json::to_vec(&restored.residual_ref())?, bytes);
+        Ok(restored)
+    }
+
+    #[test]
+    fn residual_borrow_preserves_all_fields_and_active_state_bytes() -> anyhow::Result<()> {
+        round_trip(&EventFoldState::default())?;
+        let mut fold = running_fold();
+        fold.apply_committed_event(event(
+            5,
+            Kind::RunSteerRecorded,
+            json!({"turn_id":"turn","text":"保留原文\n🌱"}),
+        ));
+        fold.apply_committed_event(event(
+            6,
+            Kind::BackgroundCellStarted,
+            json!({"cell_id":"cell","name":"one","command_hash":"hash"}),
+        ));
+        fold.apply_committed_event(event(
+            7,
+            Kind::ToolStarted,
+            json!({"execution_id":"exec","call_id":"call","tool_name":"write"}),
+        ));
+        fold.apply_committed_event(event(
+            8,
+            Kind::RecoveryBlocked,
+            json!({"execution_id":"exec","call_id":"call","reason":"unknown"}),
+        ));
+        fold.apply_committed_event(event(
+            9,
+            Kind::RecoveryResolved,
+            json!({"physical_owner_intent":null}),
+        ));
+        let view = fold.residual_ref();
+        assert_eq!(
+            serde_json::to_value(&view)?.as_object().map(|o| o.len()),
+            Some(19)
+        );
+        assert_eq!(view.active_tools.len(), 1);
+        assert_eq!(view.background_cells.len(), 1);
+        assert_eq!(view.recovery_blockers.len(), 1);
+        assert_eq!(view.recent_constraints.len(), 1);
+        assert!(view.physical_owner_intent_error.is_some());
+        assert!(std::ptr::eq(
+            view.accepted_user_inputs,
+            &fold.accepted_user_inputs
+        ));
+        assert!(std::ptr::eq(
+            view.physical_owner_intents,
+            &fold.physical_owner_intents
+        ));
+        assert!(std::ptr::eq(view.project_binding, &fold.project_binding));
+        assert!(std::ptr::eq(view.domain_binding, &fold.domain_binding));
+        let restored = round_trip(&fold)?;
+        assert_eq!(
+            serde_json::to_vec(&restored.snapshot(9)?)?,
+            serde_json::to_vec(&fold.snapshot(9)?)?
+        );
+        let mut unknown = serde_json::to_value(&view)?;
+        unknown["extra"] = json!(true);
+        assert!(serde_json::from_value::<EventFoldResidual>(unknown).is_err());
+        let mut missing = serde_json::to_value(&view)?;
+        missing
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing object"))?
+            .remove("accounted_usage");
+        assert!(serde_json::from_value::<EventFoldResidual>(missing).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn restored_residual_preserves_early_usage_compaction_and_boot_finish() -> anyhow::Result<()> {
+        let mut fold = running_fold();
+        let usage = |seq, i| {
+            event(
+                seq,
+                Kind::RunTurnUsageAccounted,
+                json!({
+                    "event_id":format!("usage-{i}"),"turn_id":"turn",
+                    "input_tokens":2,"output_tokens":3,"elapsed_seconds":1
+                }),
+            )
+        };
+        for i in 0..1000_i64 {
+            fold.apply_committed_event(usage(5 + i, i));
+        }
+        let compact = |seq| {
+            event(
+                seq,
+                Kind::RunTurnCompacted,
+                json!({"turn_id":"turn","event_id":"usage-0"}),
+            )
+        };
+        fold.apply_committed_event(compact(1005));
+        let mut restored = round_trip(&fold)?;
+        restored.apply_committed_event(usage(1006, 0));
+        restored.apply_committed_event(compact(1007));
+        let facts = restored.dedup_ref();
+        assert_eq!(facts.accounted_usage.len(), 1000);
+        assert!(facts.accounted_usage.contains("usage-0"));
+        assert_eq!(facts.accounted_compactions.len(), 1);
+        assert!(facts.started_turns.contains("turn"));
+        assert!(facts.seen_run_ids.contains("residual-run"));
+        assert!(facts.finished_turns.is_empty());
+        let snapshot = restored.snapshot(1007)?;
+        let totals = snapshot
+            .continuation
+            .ok_or_else(|| anyhow::anyhow!("missing continuation"))?;
+        assert_eq!(
+            (
+                totals.tokens_used,
+                totals.time_used_seconds,
+                totals.compaction_count
+            ),
+            (5000, 1000, 1)
+        );
+        let active = totals
+            .active_turn
+            .ok_or_else(|| anyhow::anyhow!("missing original turn"))?;
+        assert_eq!(
+            (
+                active.input_tokens,
+                active.output_tokens,
+                active.compaction_count
+            ),
+            (2000, 3000, 1)
+        );
+        restored.apply_committed_event(event(1008, Kind::RunStatusChanged, json!({
+            "from":"running","to":"interrupted","recovery":{"kind":"boot_recovery","active_turn":{"turn_id":"turn"}}
+        })));
+        let mut recovered = round_trip(&restored)?;
+        assert!(recovered.dedup_ref().finished_turns.contains("turn"));
+        assert_eq!(
+            recovered.validate_current()?.status,
+            TaskRunStatus::Interrupted
+        );
+        recovered.apply_committed_event(event(
+            1009,
+            Kind::RunTurnFinished,
+            json!({"turn_id":"turn","status":"ended","elapsed_seconds":100}),
+        ));
+        let after = recovered
+            .snapshot(1009)?
+            .continuation
+            .ok_or_else(|| anyhow::anyhow!("missing recovered continuation"))?;
+        assert!(after.active_turn.is_none());
+        assert_eq!(after.time_used_seconds, 1000);
+        assert_eq!(
+            after.last_turn.map(|turn| turn.status),
+            Some(RunTurnStatus::Failed)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn validate_current_preserves_snapshot_error_precedence() -> anyhow::Result<()> {
+        let check = |fold: &EventFoldState, expected: RebuildError| {
+            assert_eq!(
+                fold.validate_current().err().map(|e| e.to_string()),
+                Some(expected.to_string())
+            );
+            assert_eq!(
+                fold.snapshot(1).err().map(|e| e.to_string()),
+                Some(expected.to_string())
+            );
+        };
+        let mut empty = EventFoldState {
+            invalid_execution: Some("invalid fold".into()),
+            ..Default::default()
+        };
+        check(
+            &empty,
+            RebuildError::InvalidExecution("unsupported run current-state shape".into()),
+        );
+        empty.query_projection_schema = Some(6);
+        check(
+            &empty,
+            RebuildError::InvalidExecution("invalid fold".into()),
+        );
+        empty.invalid_execution = None;
+        check(&empty, RebuildError::NoRunCreated);
+        let mut wrong = running_fold();
+        let mut foreign = event(5, Kind::RunTurnCompacted, json!({"event_id":"foreign"}));
+        foreign.run_id = "foreign".into();
+        wrong.apply_committed_event(foreign);
+        let restored = round_trip(&wrong)?;
+        check(
+            &restored,
+            RebuildError::InvalidExecution("runtime event belongs to another original run".into()),
+        );
+        Ok(())
+    }
 }

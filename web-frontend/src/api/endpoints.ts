@@ -52,9 +52,22 @@ import type {
   CuratorTransition,
   DashboardMetrics,
   RuleProposal,
+  ReviewedRuleProposal,
+  RulePromotionReceipt,
+  RuleProposalPage,
+  RuleReviewScope,
   SkillCandidateInfo,
+  SkillDraftPage,
+  SkillDraftGenerationOutcome,
+  SkillActivationOutcome,
+  ReviewedSkillDraft,
   EvidenceCandidate,
   EvidenceInboxFilter,
+  EvidenceActionOutcome,
+  EvidenceActionWitness,
+  EvidenceObservedScope,
+  MemoryProjectionSettlementReceipt,
+  EvolutionReviewResult,
   TestConnectionResponse,
   ToolExecution,
   ToolExecutionDetailManifest,
@@ -2636,6 +2649,73 @@ interface ManagedMemoryMutation {
     | 'stale_scope';
   entry?: ManagedMemoryEntry | null;
   message?: string | null;
+  /** 08a：已写但热记忆显示待刷新；缺省表示旧服务未报告该字段。 */
+  projection?: MemoryProjectionSettlementReceipt | null;
+}
+
+/**
+ * 只有当前页面真正看到的候选版次 + 摘要才能作为写入见证。
+ * 旧候选/旧服务缺少任一项 → 只读并刷新，不凭 candidate_id 直接写。
+ */
+export function evidenceActionWitness(
+  candidate: Pick<EvidenceCandidate, 'revision' | 'fingerprint'>
+): EvidenceActionWitness | null {
+  if (
+    typeof candidate.revision !== 'number' ||
+    !Number.isSafeInteger(candidate.revision) ||
+    candidate.revision < 0 ||
+    typeof candidate.fingerprint !== 'string' ||
+    candidate.fingerprint.trim() === ''
+  ) {
+    return null;
+  }
+  return {
+    expectedRevision: String(candidate.revision),
+    expectedFingerprint: candidate.fingerprint,
+  };
+}
+
+export type EvidenceActionResolution = 'applied' | 'retry' | 'conflict' | 'gone' | 'unknown';
+
+/**
+ * 写入响应丢失后只读核对原候选：只能从刷新后的同一候选与页面 witness 的
+ * 版次/状态推导，不得自动重发。`applied` 表示目标态已达成，`retry` 表示
+ * 原状态未动且同一 witness 仍可安全重试（accept/undo 有 action identity 幂等）。
+ */
+export function reconcileEvidenceAction(
+  candidate: EvidenceCandidate | null,
+  witness: EvidenceActionWitness,
+  action: 'accept' | 'edit' | 'reject' | 'undo'
+): EvidenceActionResolution {
+  if (!candidate) return 'gone';
+  if (candidate.fingerprint !== witness.expectedFingerprint) return 'conflict';
+  if (String(candidate.revision) === witness.expectedRevision) return 'retry';
+  if (!Number.isSafeInteger(candidate.revision)) return 'unknown';
+  const applied =
+    (action === 'accept' && candidate.status === 'applied') ||
+    (action === 'reject' && candidate.status === 'rejected') ||
+    (action === 'undo' && candidate.status === 'pending');
+  return applied ? 'applied' : 'conflict';
+}
+
+export interface BackgroundReviewReceipt {
+  operation_id: string;
+  identity: { run_id: string; persistence_key: string };
+  authority_scope: string;
+  workspace_generation: string;
+  outcome_recorded: boolean;
+  terminal:
+    | { kind: 'settled'; evidence_candidate_id: string | null }
+    | { kind: 'interrupted'; memory_persisted: boolean | null; reason: string }
+    | null;
+}
+
+interface EvidencePage {
+  candidates: EvidenceCandidate[];
+  count: number;
+  path: string;
+  next?: string | null;
+  observed_scope?: EvidenceObservedScope;
 }
 
 export const evolutionApi = {
@@ -2657,67 +2737,64 @@ export const evolutionApi = {
       requestId,
       content,
     }),
-  review: (runId?: string) =>
+  /** 只重试热记忆提示词投影；不重写已确认的记忆/规则。 */
+  settleMemoryProjection: (scope: ProductDataScope) =>
+    apiInvoke<MemoryProjectionSettlementReceipt>('settle_evolution_memory_projection', {
+      ...scope,
+    }),
+  review: (scope: ProductDataScope, runId?: string) =>
     isTauri()
-      ? apiInvoke<{
-          success: boolean;
-          review_operation_id?: string;
-          run_id: string;
-          actions: string[];
-          nothing_to_save: boolean;
-          candidate?: {
-            kind: 'user_preference' | 'project_fact' | 'debugging_lesson' | 'skill';
-            content: string;
-            evidence: string;
-            confidence: number;
-            persisted: boolean | null;
-          } | null;
-          evidence_candidate?: EvidenceCandidate | null;
-          error?: string | null;
-        }>('review_run', { run_id: runId })
-      : post<{
-          success: boolean;
-          review_operation_id?: string;
-          run_id: string;
-          actions: string[];
-          nothing_to_save: boolean;
-          candidate?: {
-            kind: 'user_preference' | 'project_fact' | 'debugging_lesson' | 'skill';
-            content: string;
-            evidence: string;
-            confidence: number;
-            persisted: boolean | null;
-          } | null;
-          evidence_candidate?: EvidenceCandidate | null;
-          error?: string | null;
-        }>('/evolution/review', { run_id: runId }),
-  listEvidence: (status: EvidenceInboxFilter = 'pending') =>
+      ? apiInvoke<EvolutionReviewResult>('review_run', { ...scope, runId })
+      : post<EvolutionReviewResult>('/evolution/review', { run_id: runId }),
+  reviewReceipt: (scope: ProductDataScope, operationId: string) =>
     isTauri()
-      ? apiInvoke<{
-          candidates: EvidenceCandidate[];
-          count: number;
-          path: string;
-        }>('list_evidence_candidates', { status })
-      : get<{ candidates: EvidenceCandidate[]; count: number; path: string }>(
-          `/evolution/evidence?status=${encodeURIComponent(status)}`
-        ),
+      ? apiInvoke<BackgroundReviewReceipt | null>('get_review_receipt', { ...scope, operationId })
+      : Promise.reject(new Error('审核回执读取仅支持桌面模式')),
+  listEvidence: (
+    scope: ProductDataScope,
+    status: EvidenceInboxFilter = 'pending',
+    after?: string
+  ) =>
+    isTauri()
+      ? apiInvoke<EvidencePage>('list_evidence_candidates', { ...scope, status, limit: 32, after })
+      : get<EvidencePage>(`/evolution/evidence?status=${encodeURIComponent(status)}`),
+  readEvidence: async (scope: ProductDataScope, candidateId: string) => {
+    if (!isTauri()) throw new Error('仅桌面模式支持按原候选查询');
+    const data = await apiInvoke<EvidencePage>('list_evidence_candidates', {
+      ...scope,
+      candidateId,
+    });
+    if (
+      data.observed_scope?.workspace_id !== scope.workspaceId ||
+      data.observed_scope.workspace_generation !== scope.workspaceGeneration ||
+      data.candidates.length > 1 ||
+      data.candidates.some((row) => row.candidate_id !== candidateId)
+    )
+      throw new Error('候选身份不匹配');
+    return data.candidates[0] ?? null;
+  },
   evidenceAction: (
+    scope: ProductDataScope,
     action: 'edit' | 'accept' | 'reject' | 'undo',
     candidateId: string,
+    witness: EvidenceActionWitness,
     content?: string
   ) =>
     isTauri()
-      ? apiInvoke<{ success: boolean; candidate: EvidenceCandidate }>('evidence_candidate_action', {
+      ? apiInvoke<EvidenceActionOutcome>('evidence_candidate_action', {
+          ...scope,
           action,
-          candidate_id: candidateId,
+          candidateId,
+          expectedRevision: witness.expectedRevision,
+          expectedFingerprint: witness.expectedFingerprint,
           content,
         })
-      : post<{ success: boolean; candidate: EvidenceCandidate }>('/evolution/evidence/action', {
+      : post<EvidenceActionOutcome>('/evolution/evidence/action', {
           action,
           candidate_id: candidateId,
           content,
         }),
-  curator: (action: string, skillName?: string) =>
+  curator: (scope: ProductDataScope, action: string, skillName?: string) =>
     isTauri()
       ? apiInvoke<{
           success: boolean;
@@ -2727,7 +2804,7 @@ export const evolutionApi = {
           pinned?: string;
           unpinned?: string;
           error?: string;
-        }>('curator_action', { action, skill_name: skillName })
+        }>('curator_action', { ...scope, action, skillName })
       : post<{
           success: boolean;
           status?: CuratorStatus;
@@ -2737,7 +2814,7 @@ export const evolutionApi = {
           unpinned?: string;
           error?: string;
         }>('/evolution/curator', { action, skill_name: skillName }),
-  dashboard: () =>
+  dashboard: (scope: ProductDataScope) =>
     isTauri()
       ? apiInvoke<{
           metrics: DashboardMetrics;
@@ -2747,7 +2824,7 @@ export const evolutionApi = {
             rejected: number;
             last_error?: string | null;
           } | null;
-        }>('get_evolution_dashboard')
+        }>('get_evolution_dashboard', { ...scope })
       : get<{
           metrics: DashboardMetrics;
           trigger_delivery?: {
@@ -2757,32 +2834,39 @@ export const evolutionApi = {
             last_error?: string | null;
           } | null;
         }>('/evolution/dashboard'),
-  scanProposals: () =>
+  scanProposals: (scope: ProductDataScope, after?: string) =>
     isTauri()
-      ? apiInvoke<{ proposals: RuleProposal[]; count: number }>('scan_rule_proposals')
+      ? apiInvoke<RuleProposalPage>('list_rule_proposals', { ...scope, after })
       : get<{ proposals: RuleProposal[]; count: number }>('/evolution/rule-proposals'),
-  promoteRule: (memoryKey: string) =>
-    isTauri()
-      ? apiInvoke<{ success: boolean; memory_key: string; rule_text: string }>('promote_rule', {
-          memory_key: memoryKey,
-        })
-      : post<{ success: boolean; memory_key: string; rule_text: string }>(
-          '/evolution/rule-proposals/promote',
-          { memory_key: memoryKey }
-        ),
+  promoteRule: (reviewed: ReviewedRuleProposal) =>
+    apiInvoke<RulePromotionReceipt>('promote_reviewed_rule', { reviewed }),
+  rulePromotionReceipt: (scope: RuleReviewScope, promotionId: string) =>
+    apiInvoke<RulePromotionReceipt | null>('rule_promotion_receipt', { scope, promotionId }),
+  refreshRuleProjection: (scope: RuleReviewScope, promotionId: string) =>
+    apiInvoke<RulePromotionReceipt>('refresh_rule_projection', { scope, promotionId }),
+  /** 旧只读入口：仅返回展示字段，不能用于写入。新 UI 使用 listSkillDrafts。 */
   scanSkillCandidates: () =>
     isTauri()
       ? apiInvoke<{ candidates: SkillCandidateInfo[]; count: number }>('scan_skill_candidates')
       : get<{ candidates: SkillCandidateInfo[]; count: number }>('/evolution/skill-candidates'),
-  generateSkillDraft: (name: string) =>
+  /** 读 reviewed 技能候选（原 scope + 候选/草稿/激活摘要）。 */
+  listSkillDrafts: (scope: ProductDataScope) =>
     isTauri()
-      ? apiInvoke<{ success: boolean; name: string; path: string }>('generate_skill_draft', {
+      ? apiInvoke<SkillDraftPage>('list_skill_drafts', { ...scope })
+      : Promise.reject(new Error('技能候选读取仅支持桌面模式')),
+  generateSkillDraft: (scope: ProductDataScope, name: string, candidateSha256: string) =>
+    isTauri()
+      ? apiInvoke<SkillDraftGenerationOutcome>('generate_skill_draft', {
+          ...scope,
           name,
+          candidateSha256,
         })
-      : post<{ success: boolean; name: string; path: string }>(
-          '/evolution/skill-candidates/draft',
-          { name }
-        ),
+      : post<SkillDraftGenerationOutcome>('/evolution/skill-candidates/draft', { name }),
+  activateReviewedSkillDraft: (scope: ProductDataScope, reviewed: ReviewedSkillDraft) =>
+    isTauri()
+      ? apiInvoke<SkillActivationOutcome>('activate_reviewed_skill_draft', { ...scope, reviewed })
+      : Promise.reject(new Error('技能激活仅支持桌面模式')),
+  /** 旧 name-only 写入口已退役：服务端返回 refresh_required，请用 reviewed 版本。 */
   activateSkillDraft: (name: string) =>
     isTauri()
       ? apiInvoke<{ success: boolean; name: string; path: string }>('activate_skill_draft', {
@@ -3592,7 +3676,8 @@ export const wecomNotificationApi = {
     expected_revision: string,
     task: { id: string; definition_id: string } | undefined,
     peer: string | null,
-    group: boolean
+    group: boolean,
+    version?: SchedulerTaskVersion
   ) =>
     apiInvoke<void>('configure_wecom_notification', {
       expected_revision,
@@ -3601,6 +3686,7 @@ export const wecomNotificationApi = {
       background: !task,
       peer,
       group,
+      ...(version ? { expected_version: version } : {}),
     }),
 };
 export interface WeixinNotificationConfiguration {
@@ -3663,11 +3749,17 @@ export const weixinNotificationApi = {
     }),
   options: (workspace_id: string) =>
     apiInvoke<TaskNotificationOptions>('get_task_notification_options', { workspace_id }),
-  select: (task_id: string, definition_id: string, choice: TaskNotificationChoice) =>
+  select: (
+    task_id: string,
+    definition_id: string,
+    choice: TaskNotificationChoice,
+    version?: SchedulerTaskVersion
+  ) =>
     apiInvoke<WeixinNotificationConfiguration>('configure_task_notification', {
       task_id,
       definition_id,
       choice,
+      ...(version ? { expected_version: version } : {}),
     }),
   configuration: (task_id: string, definition_id: string) =>
     apiInvoke<WeixinNotificationConfiguration>('get_weixin_notification_configuration', {
@@ -3678,13 +3770,15 @@ export const weixinNotificationApi = {
     task_id: string,
     definition_id: string,
     expected_revision: string,
-    enabled: boolean
+    enabled: boolean,
+    version?: SchedulerTaskVersion
   ) =>
     apiInvoke<WeixinNotificationConfiguration>('configure_weixin_notification', {
       task_id,
       definition_id,
       expected_revision,
       enabled,
+      ...(version ? { expected_version: version } : {}),
     }),
   result: (run_id: string, workspace_id?: string) =>
     apiInvoke<WeixinNotificationResult>('get_weixin_notification_result', {
@@ -3805,8 +3899,27 @@ export const channelApi = {
 
 // ── Scheduler API (定时任务) ──────────────────────────────────────
 
+export type SchedulerScheduleKind = 'cron' | 'once' | 'interval';
+
+/** 05d: exact task version observed by the GUI.  The revision is a canonical
+ * unsigned decimal u64 string; it must never be converted to a JS number. */
+export interface SchedulerTaskVersion {
+  task_id: string;
+  definition_id: string;
+  control_revision: string;
+}
+
+/** 05d: one batch binding summary; `unbound` and `invalid`/`legacy_reselect`
+ * are separate states and must not be shown as one another. */
+export interface SchedulerBindingSummary {
+  state: string;
+  description: string | null;
+  problem: string | null;
+}
+
 export interface SchedulerTask {
   recent_notification_run?: SchedulerRunReference;
+  recent_notification_occurrence?: SchedulerOccurrence;
   id: string;
   definition_id: string;
   control_revision: number;
@@ -3822,6 +3935,11 @@ export interface SchedulerTask {
   next_run_local: string | null;
   timezone_label: string;
   workspace_id: string | null;
+  metadata?: Record<string, unknown> | null;
+  binding?: SchedulerBindingSummary;
+  expired?: boolean;
+  schedule_kind?: SchedulerScheduleKind | null;
+  version?: SchedulerTaskVersion;
 }
 
 export interface SchedulerSchedulePreview {
@@ -3830,6 +3948,10 @@ export interface SchedulerSchedulePreview {
   next_run: string | null;
   next_run_local: string | null;
   timezone_label: string;
+  kind?: SchedulerScheduleKind | null;
+  cron_expr?: string | null;
+  timezone?: string | null;
+  offset_seconds?: number | null;
 }
 
 export interface SchedulerRunReference {
@@ -3863,12 +3985,58 @@ export interface SchedulerManualResponse {
   terminal_receipt?: Record<string, unknown> | null;
   store_failure?: Record<string, unknown> | null;
 }
-export interface SchedulerEditResponse {
+export interface SchedulerMutationResponse {
   success: boolean;
   task?: SchedulerTask | null;
   cause?: string;
   error?: string;
   outcome_unknown?: boolean;
+}
+export type SchedulerEditResponse = SchedulerMutationResponse;
+
+/** 05d: typed schedule edit.  Fields are sent only when changed.  There is no
+ * metadata entry: `scheduler_kind` is owned by the backend preview. */
+export interface SchedulerEditInput {
+  name?: string;
+  prompt?: string;
+  cron_expr?: string;
+  at?: string;
+  every_minutes?: number;
+  timezone?: string;
+}
+
+export interface SchedulerScheduleInput {
+  cron_expr?: string;
+  at?: string;
+  every_minutes?: number;
+}
+
+export type SchedulerCreateInput = {
+  name: string;
+  prompt: string;
+  timezone?: string;
+  workspace_id?: string;
+  notification_choice?: TaskNotificationChoice;
+} & SchedulerScheduleInput;
+
+const EXACT_CONTROL_REVISION = /^(0|[1-9][0-9]{0,19})$/;
+const U64_MAX = 18446744073709551615n;
+
+/** 05d: only a canonical unsigned decimal string within u64 is an exact
+ * version; JSON numbers (rounded above 2^53) are rejected outright. */
+export function isExactControlRevision(value: unknown): value is string {
+  return (
+    typeof value === 'string' && EXACT_CONTROL_REVISION.test(value) && BigInt(value) <= U64_MAX
+  );
+}
+
+/** 05d: the exact version to echo back for writes, or null when the row has
+ * no trustworthy version and the caller must refresh before writing. */
+export function taskVersion(task: SchedulerTask): SchedulerTaskVersion | null {
+  const version = task.version;
+  if (!version || !isExactControlRevision(version.control_revision)) return null;
+  if (version.task_id !== task.id || version.definition_id.trim() === '') return null;
+  return version;
 }
 /** Opaque serialization of the original typed journal cursor, preserving u64 coordinates. */
 export type SchedulerHistoryCursor = string;
@@ -3912,26 +4080,25 @@ export type SchedulerHistoryResponse =
       current_store_identity?: string;
     };
 
+function scheduleWirePayload(input: SchedulerScheduleInput): Record<string, unknown> {
+  if (input.cron_expr !== undefined) return { cronExpr: input.cron_expr };
+  if (input.at !== undefined) return { at: input.at };
+  return { everyMinutes: input.every_minutes };
+}
+
 export const schedulerApi = {
   list: () =>
     isTauri()
       ? apiInvoke<SchedulerTask[]>('list_scheduler_tasks')
       : get<SchedulerTask[]>('/scheduler/tasks'),
-  create: (data: {
-    name: string;
-    cron_expr: string;
-    prompt: string;
-    timezone?: string;
-    workspace_id?: string;
-    notification_choice?: TaskNotificationChoice;
-  }) => {
+  create: (data: SchedulerCreateInput) => {
     const payload = {
       name: data.name,
-      ...(data.notification_choice ? { notificationChoice: data.notification_choice } : {}),
-      cronExpr: data.cron_expr,
       prompt: data.prompt,
+      ...scheduleWirePayload(data),
       ...(data.timezone !== undefined ? { timezone: data.timezone } : {}),
       ...(data.workspace_id !== undefined ? { workspaceId: data.workspace_id } : {}),
+      ...(data.notification_choice ? { notificationChoice: data.notification_choice } : {}),
     };
     return isTauri()
       ? apiInvoke<{
@@ -3947,37 +4114,42 @@ export const schedulerApi = {
           notification_error?: string | null;
         }>('/scheduler/tasks', data);
   },
-  preview: (cron_expr: string, timezone = 'local') =>
-    isTauri()
+  preview: (input: SchedulerScheduleInput & { timezone?: string }) => {
+    const timezone = input.timezone ?? 'local';
+    return isTauri()
       ? apiInvoke<SchedulerSchedulePreview>('preview_scheduler_task', {
-          cronExpr: cron_expr,
+          ...scheduleWirePayload(input),
           timezone,
         })
-      : post<SchedulerSchedulePreview>('/scheduler/preview', { cron_expr, timezone }),
-  updateStatus: (id: string, enabled: boolean) =>
+      : post<SchedulerSchedulePreview>('/scheduler/preview', { ...input, timezone });
+  },
+  updateStatus: (id: string, enabled: boolean, version: SchedulerTaskVersion) =>
     isTauri()
-      ? apiInvoke<{ success: boolean }>('set_scheduler_task_status', {
+      ? apiInvoke<SchedulerMutationResponse>('set_scheduler_task_status', {
           id,
           status: enabled ? 'enabled' : 'disabled',
+          expectedVersion: version,
         })
-      : put<{ success: boolean }>(`/scheduler/tasks/${id}/status`, {
+      : put<SchedulerMutationResponse>(`/scheduler/tasks/${id}/status`, {
           status: enabled ? 'enabled' : 'disabled',
+          expected_version: version,
         }),
-  run: (id: string) =>
+  run: (id: string, version: SchedulerTaskVersion) =>
     isTauri()
       ? apiInvoke<SchedulerManualResponse>('run_scheduler_task', {
           id,
+          expectedVersion: version,
         })
-      : post<SchedulerManualResponse>(`/scheduler/tasks/${id}/run`),
-  edit: (expected: SchedulerTask, edit: { name: string; cron_expr: string; prompt: string }) =>
+      : post<SchedulerManualResponse>(`/scheduler/tasks/${id}/run`, { expected_version: version }),
+  edit: (version: SchedulerTaskVersion, update: SchedulerEditInput) =>
     isTauri()
       ? apiInvoke<SchedulerEditResponse>('edit_scheduler_task', {
-          expected,
-          edit,
+          expectedVersion: version,
+          update,
         })
-      : put<SchedulerEditResponse>(`/scheduler/tasks/${expected.id}`, {
-          expected,
-          edit,
+      : put<SchedulerEditResponse>(`/scheduler/tasks/${version.task_id}`, {
+          expected_version: version,
+          update,
         }),
   history: (cursor: SchedulerHistoryCursor | null = null, limit = 128) =>
     isTauri()
@@ -3986,10 +4158,14 @@ export const schedulerApi = {
           limit,
         })
       : post<SchedulerHistoryResponse>('/scheduler/history', { cursor, limit }),
-  delete: (id: string) =>
+  delete: (id: string, version: SchedulerTaskVersion) =>
     isTauri()
-      ? apiInvoke<{ success: boolean }>('remove_scheduler_task', { id })
-      : del<{ success: boolean }>(`/scheduler/tasks/${id}`),
+      ? apiInvoke<SchedulerMutationResponse>('remove_scheduler_task', {
+          id,
+          expectedVersion: version,
+        })
+      : // 旧 REST 路由没有服务端实现，无法携带版本；仅保留路径序列化。
+        del<SchedulerMutationResponse>(`/scheduler/tasks/${id}`),
 };
 
 // ── Auto Memory API (自动记忆) ───────────────────────────────────

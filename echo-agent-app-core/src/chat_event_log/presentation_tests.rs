@@ -703,6 +703,7 @@ fn goal_revision_keeps_original_facts_without_creating_graph_display_activity() 
         serde_json::json!({"goal_revision":2,"requirement_count":6}),
     );
     let envelope = ChatEventEnvelope {
+        journal_generation: None,
         schema_version: super::CHAT_EVENT_SCHEMA_VERSION,
         event_id: "goal-revision-event".into(),
         content_hash: "controlled-hash".into(),
@@ -752,6 +753,7 @@ fn native_activity_projection_ignores_unrelated_run_events() -> Result<(), Strin
         serde_json::json!({}),
     );
     let envelope = ChatEventEnvelope {
+        journal_generation: None,
         schema_version: super::CHAT_EVENT_SCHEMA_VERSION,
         event_id: "unrelated-event".into(),
         content_hash: "controlled-hash".into(),
@@ -783,6 +785,7 @@ fn question_projection_keeps_identity_and_bounds_prompt() -> Result<(), String> 
         kind: HitlRequestKind::Input,
     };
     let envelope = ChatEventEnvelope {
+        journal_generation: None,
         schema_version: super::CHAT_EVENT_SCHEMA_VERSION,
         event_id: "question-event".into(),
         content_hash: "controlled-hash".into(),
@@ -833,6 +836,7 @@ fn question_release_projection_keeps_cleanup_and_explicit_outcome_separate() -> 
         kind: HitlRequestKind::Approval,
     };
     let envelope = ChatEventEnvelope {
+        journal_generation: None,
         schema_version: super::CHAT_EVENT_SCHEMA_VERSION,
         event_id: "question-released-event".into(),
         content_hash: "controlled-hash".into(),

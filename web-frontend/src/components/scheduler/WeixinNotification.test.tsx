@@ -532,3 +532,85 @@ it('关闭已打开的企微口令后，迟到的确认不能更换接收人', a
   expect(api.select).not.toHaveBeenCalled();
   expect(screen.queryByText(/已确认发送口令/)).toBeNull();
 });
+
+it('uses the list binding summary without reading configuration until the picker opens', async () => {
+  render(
+    <WeixinNotificationConfiguration
+      task={{
+        id: 'task-1',
+        definition_id: 'definition-1',
+        binding: { state: 'bound', description: '个人微信', problem: null },
+      }}
+    />
+  );
+  await settle();
+  expect(screen.getByText('个人微信')).toBeTruthy();
+  expect(api.configuration).not.toHaveBeenCalled();
+  await edit();
+  expect(api.configuration).toHaveBeenCalledWith('task-1', 'definition-1');
+  expect(screen.getByText('保存')).toBeTruthy();
+});
+
+it.each([
+  ['unbound', { state: 'unbound', description: null, problem: null }, '待设置'],
+  [
+    'legacy_reselect',
+    { state: 'legacy_reselect', description: null, problem: '请重新选择通知目标' },
+    '请重新选择通知目标',
+  ],
+  [
+    'invalid',
+    { state: 'invalid', description: null, problem: '原微信授权已失效' },
+    '原微信授权已失效',
+  ],
+])('renders %s binding separately without reading configuration', async (_state, binding, text) => {
+  render(
+    <WeixinNotificationConfiguration
+      task={{ id: 'task-1', definition_id: 'definition-1', binding }}
+    />
+  );
+  await settle();
+  expect(screen.getByText(text)).toBeTruthy();
+  expect(api.configuration).not.toHaveBeenCalled();
+});
+
+it('passes the exact task version on bind and lifts an unknown delivery outcome', async () => {
+  const version = {
+    task_id: 'task-1',
+    definition_id: 'definition-1',
+    control_revision: '9007199254740993',
+  };
+  const onObservation = vi.fn();
+  api.result.mockResolvedValue({
+    configured: true,
+    run_id: 'run-1',
+    phase: 'effect_started',
+    outcome: 'outcome_unknown',
+  });
+  api.configure.mockResolvedValue({ enabled: true, revision: 'config-2' });
+  render(
+    <WeixinNotificationConfiguration
+      task={{
+        id: 'task-1',
+        definition_id: 'definition-1',
+        version,
+        binding: { state: 'unbound', description: null, problem: null },
+        recent_notification_run: { run_id: 'run-1', workspace_id: 'global' },
+      }}
+      onObservation={onObservation}
+    />
+  );
+  await settle();
+  expect(screen.getByText('微信发送结果未知，请勿直接重发')).toBeTruthy();
+  expect(onObservation).toHaveBeenCalledWith({
+    runId: 'run-1',
+    outcome: 'outcome_unknown',
+    phase: 'effect_started',
+    configured: true,
+  });
+  await edit();
+  fireEvent.click(screen.getByRole('button', { name: '微信' }));
+  fireEvent.click(screen.getByRole('button', { name: '保存' }));
+  await settle();
+  expect(api.configure).toHaveBeenCalledWith('task-1', 'definition-1', 'config-1', true, version);
+});

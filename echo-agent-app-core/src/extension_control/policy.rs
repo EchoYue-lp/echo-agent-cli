@@ -96,7 +96,7 @@ async fn settle_captured_plugin_targets(
 async fn promote_curated_skill_artifact(
     echo_agent_dir: PathBuf,
     name: &str,
-) -> Result<CuratedSkillArtifactCommit, String> {
+) -> Result<crate::evolution::skill_lifecycle::SkillActivationArtifact, String> {
     let database = crate::state::sqlite::open_global_database_in(&echo_agent_dir)
         .map_err(|e| e.to_string())?;
     let authority = crate::evolution::review_integration::skill_mutation_authority_with_database(
@@ -104,138 +104,12 @@ async fn promote_curated_skill_artifact(
         &echo_agent_dir,
     )
     .map_err(|e| e.to_string())?;
-    promote_curated_skill_artifact_with_authority(echo_agent_dir, name, authority).await
-}
-
-async fn promote_curated_skill_artifact_with_authority(
-    echo_agent_dir: PathBuf,
-    name: &str,
-    authority: Arc<echo_agent::evolution::SkillMutationAuthority>,
-) -> Result<CuratedSkillArtifactCommit, String> {
-    let name_path = std::path::Path::new(name);
-    if name.trim().is_empty()
-        || name_path
-            .file_name()
-            .is_none_or(|component| component != std::ffi::OsStr::new(name))
-    {
-        return Err("curated Skill name must be one non-empty path component".to_string());
-    }
-
-    let curator = authority.curator();
-    let state = curator.load_state().map_err(|error| error.to_string())?;
-    let lifecycle = state
-        .skills
-        .get(name)
-        .map(|metadata| metadata.lifecycle)
-        .ok_or_else(|| format!("Skill '{name}' was not found in curator state"))?;
-    let draft_path = echo_agent_dir
-        .join("skills")
-        .join("_drafts")
-        .join(name)
-        .join("SKILL.md");
-    let active_path = echo_agent_dir.join("skills").join(name).join("SKILL.md");
-    let load_root = echo_agent_dir.join("skills");
-
-    if lifecycle == echo_agent::evolution::SkillLifecycle::Active {
-        if !active_path.is_file() {
-            return Err(format!(
-                "Skill '{name}' is Active but its artifact is missing at {}",
-                active_path.display()
-            ));
-        }
-        return Ok(CuratedSkillArtifactCommit {
-            active_path,
-            load_root,
-            idempotent: true,
-        });
-    }
-    if lifecycle != echo_agent::evolution::SkillLifecycle::Draft {
-        return Err(format!(
-            "Skill '{name}' is in {lifecycle:?} state and cannot be promoted"
-        ));
-    }
-
-    let draft = std::fs::read(&draft_path).map_err(|error| {
-        format!(
-            "failed to read curated Skill draft '{}': {error}",
-            draft_path.display()
-        )
-    })?;
-    let existing = match std::fs::read(&active_path) {
-        Ok(existing) if existing == draft => Some(existing),
-        Ok(_) => {
-            return Err(format!(
-                "refusing to overwrite a different active Skill artifact at {}",
-                active_path.display()
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(format!(
-                "failed to inspect active Skill artifact '{}': {error}",
-                active_path.display()
-            ));
-        }
-    };
-    let mut after = state.clone();
-    let metadata = after
-        .skills
-        .get_mut(name)
-        .ok_or_else(|| format!("Skill '{name}' disappeared from curator state"))?;
-    metadata.lifecycle = echo_agent::evolution::SkillLifecycle::Active;
-    metadata.path = Some(
-        echo_agent::evolution::SkillFileMutation::canonical_path(&active_path)
-            .map_err(|error| format!("invalid active Skill path: {error}"))?,
-    );
-    metadata.last_modified_at = chrono::Utc::now();
-    let files = if existing.is_some() {
-        Vec::new()
-    } else {
-        vec![
-            echo_agent::evolution::SkillFileMutation::new(&active_path, None, Some(draft))
-                .map_err(|error| format!("failed to prepare Skill artifact: {error}"))?,
-        ]
-    };
-    let request = echo_agent::evolution::SkillMutationRequest {
-        request_id: uuid::Uuid::new_v4().to_string(),
-        entity_key: name.to_string(),
-        kind: echo_agent::evolution::SkillMutationKind::Promote,
-        reason: "user requested curated Skill publication".to_string(),
-        files,
-        curator_before: state,
-        curator_after: after,
-        rollback_of: None,
-    };
-    let preview = authority
-        .preview(&request)
-        .map_err(|error| format!("failed to preview Skill promotion: {error}"))?;
-    let approval = echo_agent::evolution::SkillApprovalArtifact::new(
-        uuid::Uuid::new_v4().to_string(),
-        preview.operation_digest,
-        "eko:user-publish-curated-skill",
-        chrono::Utc::now(),
-    );
-    match authority
-        .apply(request, approval)
-        .await
-        .map_err(|error| error.to_string())?
-    {
-        echo_agent::evolution::SkillMutationOutcome::Applied(_) => Ok(CuratedSkillArtifactCommit {
-            active_path,
-            load_root,
-            idempotent: false,
-        }),
-        echo_agent::evolution::SkillMutationOutcome::AlreadyApplied(_) => {
-            Ok(CuratedSkillArtifactCommit {
-                active_path,
-                load_root,
-                idempotent: true,
-            })
-        }
-        outcome => Err(format!(
-            "Skill '{name}' promotion did not settle: {outcome:?}"
-        )),
-    }
+    crate::evolution::skill_lifecycle::activate_curated_skill_artifact(
+        echo_agent_dir,
+        name,
+        authority,
+    )
+    .await
 }
 
 fn user_skill_source(name: &str) -> String {

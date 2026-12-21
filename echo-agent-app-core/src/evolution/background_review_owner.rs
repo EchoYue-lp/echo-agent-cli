@@ -10,13 +10,17 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(test)]
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 
 use echo_agent::evolution::{MemoryLayerManager, ReviewIdentity, ReviewOutcome};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::evidence::{EvidenceCandidate, EvidenceStore, capture_review_outcome};
+use super::review_integration::{ReviewGenerationLease, ReviewIntegration};
 use super::sqlite_ops::{EvolutionStore, REVIEW_STATUS_PREPARED, REVIEW_STATUS_SETTLED};
 
 const MEMORY_FACT_FINGERPRINT: &str = "memory-fact-v1:";
@@ -483,6 +487,343 @@ pub async fn memory_fingerprint(
 pub fn evidence_terminal(candidate: &Option<EvidenceCandidate>) -> ReviewTerminal {
     ReviewTerminal::Settled {
         evidence_candidate_id: candidate.as_ref().map(|item| item.candidate_id.clone()),
+    }
+}
+
+// ── Background review orchestration owner ────────────────────────────────
+//
+// Moved from `review_integration.rs`: admission registry, lease-retaining
+// supervisor, pass/settlement handle, shutdown and identity lookup. The
+// durable receipt store above stays the only receipt authority; the
+// orchestration keeps the original lock order and drops the lease only after
+// evidence settlement completes.
+
+pub(crate) struct BackgroundReviewRegistry {
+    pub(crate) accepting: bool,
+    pub(crate) tasks: Vec<OwnedBackgroundReview>,
+}
+
+pub(crate) struct OwnedBackgroundReview {
+    pub(crate) identity: echo_agent::evolution::ReviewIdentity,
+    pub(crate) abort_handle: tokio::task::AbortHandle,
+    pub(crate) release: echo_agent::agent::CancellationToken,
+    pub(crate) supervisor: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl ReviewGenerationLease {
+    /// Admit a lazy framework review before its first poll and retain its
+    /// generation through durable outcome and evidence settlement.
+    pub async fn track_background_review(
+        self,
+        handle: echo_agent::evolution::BackgroundReviewHandle,
+    ) -> Result<BackgroundReviewPass, String> {
+        let identity = handle.identity().clone();
+        self.track_review_operation(identity, handle).await
+    }
+
+    pub(crate) async fn track_review_operation<F>(
+        self,
+        identity: echo_agent::evolution::ReviewIdentity,
+        handle: F,
+    ) -> Result<BackgroundReviewPass, String>
+    where
+        F: std::future::Future<Output = echo_agent::evolution::ReviewOutcome> + Send + 'static,
+    {
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let admission_control = self.receipt.control.clone();
+        let _admission_gate = admission_control.background_review_admission.lock().await;
+        let receipt_store = self.receipt_store()?;
+        if let Some(pending_operation_id) = receipt_store.pending_for_identity(&identity)? {
+            return Err(format!(
+                "background review for run '{}' has unsettled operation {pending_operation_id}",
+                identity.run_id
+            ));
+        }
+        let layer_manager = self.layer_manager().map_err(|error| error.to_string())?;
+        let memory_before = memory_fingerprint(&layer_manager, &identity.persistence_key).await?;
+        let evidence_store = self.evidence_store();
+        let control = self.receipt.control.clone();
+        let admission = {
+            let mut registry = control
+                .background_reviews
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !registry.accepting {
+                Err("background review admission is closed".to_string())
+            } else {
+                if registry
+                    .tasks
+                    .iter()
+                    .any(|task| !task.supervisor.is_finished() && task.identity == identity)
+                {
+                    return Err(format!(
+                        "background review for run '{}' is already active",
+                        identity.run_id
+                    ));
+                }
+                receipt_store.admit(
+                    operation_id.clone(),
+                    identity.clone(),
+                    &self.receipt.binding.authority_scope,
+                    &self.receipt.binding.workspace_generation,
+                    memory_before.clone(),
+                )?;
+                let (completed, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut registry.tasks)
+                    .into_iter()
+                    .partition(|task| task.supervisor.is_finished());
+                registry.tasks = pending;
+                let child = tokio::spawn(handle);
+                let abort_handle = child.abort_handle();
+                let (outcome_sender, outcome_receiver) = tokio::sync::oneshot::channel();
+                let release = echo_agent::agent::CancellationToken::new();
+                let supervisor_release = release.clone();
+                let supervisor_identity = identity.clone();
+                let supervisor_memory_before = memory_before.clone();
+                let supervisor_operation_id = operation_id.clone();
+                let supervisor = tokio::spawn(async move {
+                    let (settlement, owner_error) = match child.await {
+                        Ok(outcome) => {
+                            let result = (|| {
+                                if outcome.run_id != supervisor_identity.run_id {
+                                    return Err(
+                                        "review outcome run ID differs from admission".to_string()
+                                    );
+                                }
+                                receipt_store
+                                    .record_outcome(&supervisor_operation_id, outcome.clone())?;
+                                let evidence_candidate =
+                                    capture_review_outcome(&evidence_store, &outcome)?;
+                                receipt_store.settle(
+                                    &supervisor_operation_id,
+                                    evidence_terminal(&evidence_candidate),
+                                )?;
+                                Ok(BackgroundReviewSettlement {
+                                    operation_id: supervisor_operation_id.clone(),
+                                    outcome,
+                                    evidence_candidate,
+                                })
+                            })();
+                            let error = result.as_ref().err().cloned();
+                            (result, error)
+                        }
+                        Err(error) => {
+                            let was_cancelled = error.is_cancelled();
+                            let message = format!("Background review task failed to join: {error}");
+                            let owner_error = receipt_store
+                                .settle_interrupted(
+                                    &supervisor_operation_id,
+                                    &supervisor_identity,
+                                    supervisor_memory_before.as_deref(),
+                                    &layer_manager,
+                                    message.clone(),
+                                )
+                                .await
+                                .err()
+                                .or_else(|| (!was_cancelled).then(|| message.clone()));
+                            (Err(message), owner_error)
+                        }
+                    };
+                    if let Some(error) = owner_error.as_ref() {
+                        tracing::error!(%error, "integration-owned background review settlement failed");
+                    }
+                    let _delivered = outcome_sender.send(settlement);
+                    supervisor_release.cancelled().await;
+                    drop(self);
+                    match owner_error {
+                        Some(error) => Err(error),
+                        None => Ok(()),
+                    }
+                });
+                registry.tasks.push(OwnedBackgroundReview {
+                    identity: identity.clone(),
+                    abort_handle: abort_handle.clone(),
+                    release: release.clone(),
+                    supervisor,
+                });
+                Ok((completed, outcome_receiver, abort_handle, release))
+            }
+        };
+        let (completed, outcome_receiver, abort_handle, release) = match admission {
+            Ok(accepted) => accepted,
+            Err(error) => return Err(error),
+        };
+        // Finished supervisors logged their own settlement errors. Removing
+        // their handles keeps the registry bounded; no await is allowed after
+        // admitting the new child and before returning its observer pass.
+        drop(completed);
+        Ok(BackgroundReviewPass {
+            operation_id,
+            outcome: Some(outcome_receiver),
+            abort_handle,
+            release,
+            settled: false,
+        })
+    }
+}
+
+/// Completed application settlement for one framework background review.
+pub struct BackgroundReviewSettlement {
+    pub operation_id: String,
+    pub outcome: echo_agent::evolution::ReviewOutcome,
+    pub evidence_candidate: Option<EvidenceCandidate>,
+}
+
+/// Observes one integration-owned background review settlement. A dropped
+/// caller aborts the framework task; the registry still awaits the owner that
+/// retains the generation through evidence persistence.
+#[must_use]
+pub struct BackgroundReviewPass {
+    operation_id: String,
+    outcome: Option<tokio::sync::oneshot::Receiver<Result<BackgroundReviewSettlement, String>>>,
+    abort_handle: tokio::task::AbortHandle,
+    release: echo_agent::agent::CancellationToken,
+    settled: bool,
+}
+
+impl BackgroundReviewPass {
+    pub fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
+
+    pub async fn settle(&mut self) -> Result<BackgroundReviewSettlement, String> {
+        let outcome = self
+            .outcome
+            .take()
+            .ok_or_else(|| "background review pass was already settled".to_string())?;
+        let settlement = outcome
+            .await
+            .map_err(|_| "background review supervisor dropped its outcome".to_string())?;
+        self.settled = true;
+        self.release.cancel();
+        settlement
+    }
+}
+
+impl Drop for BackgroundReviewPass {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.abort_handle.abort();
+        }
+        self.release.cancel();
+    }
+}
+
+pub(crate) async fn await_owned_background_reviews(
+    tasks: Vec<OwnedBackgroundReview>,
+) -> Option<String> {
+    let mut first_error = None;
+    for task in tasks {
+        let error = match task.supervisor.await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error),
+            Err(error) => Some(format!(
+                "background review supervisor failed to join: {error}"
+            )),
+        };
+        if let Some(error) = error {
+            tracing::error!(%error, "owned background review settlement failed");
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    first_error
+}
+
+impl ReviewIntegration {
+    /// Close background-review admission, cancel every accepted inner task,
+    /// and await the owned supervisors that retain generation leases until the
+    /// inner framework JoinHandle and evidence settlement have both ended.
+    pub fn begin_background_review_shutdown(&self) {
+        let mut registry = self
+            .binding
+            .background_reviews
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.accepting = false;
+        for task in &registry.tasks {
+            task.abort_handle.abort();
+            task.release.cancel();
+        }
+    }
+
+    pub async fn shutdown_background_reviews(&self) -> Result<(), String> {
+        self.begin_background_review_shutdown();
+        {
+            let _projection_gate = self.hot_memory_projection.gate.lock().await;
+            let mut targets = self
+                .rule_projection_targets
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            targets.primaries.clear();
+            targets.pools.clear();
+            let _advanced = self.hot_memory_projection.active_generation.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |generation| generation.checked_add(1),
+            );
+        }
+        let tasks = {
+            let mut registry = self
+                .binding
+                .background_reviews
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut registry.tasks)
+        };
+        for task in &tasks {
+            task.abort_handle.abort();
+            task.release.cancel();
+        }
+        let projection_repair = {
+            let mut repair = self.hot_memory_projection.repair.lock().await;
+            repair.accepting = false;
+            repair.task.take()
+        };
+        let mut errors = Vec::new();
+        if let Some(error) = await_owned_background_reviews(tasks).await {
+            errors.push(error);
+        }
+        if let Some(repair) = projection_repair
+            && let Err(error) = repair.await
+        {
+            errors.push(format!(
+                "hot-memory projection repair failed to join: {error}"
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn background_review_registry_counts(&self) -> (usize, usize) {
+        let registry = self
+            .binding
+            .background_reviews
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let completed = registry
+            .tasks
+            .iter()
+            .filter(|task| task.supervisor.is_finished())
+            .count();
+        (registry.tasks.len(), completed)
+    }
+
+    /// Look up the unsettled background review operation for one run identity.
+    ///
+    /// The original operation id is the only valid key for `get_review_receipt`;
+    /// callers must not start a second review or discard the original receipt.
+    pub fn pending_background_review(
+        &self,
+        identity: &echo_agent::evolution::ReviewIdentity,
+    ) -> Result<Option<String>, String> {
+        self.binding_snapshot()
+            .receipt_store()?
+            .pending_for_identity(identity)
     }
 }
 

@@ -1,4 +1,5 @@
 //! 原TaskRuntime当前行的只读查询适配；无文件重放或图读取旁路。
+use super::store::RunSummary;
 use super::types::{
     Artifact, RunStateSnapshot, RuntimeTaskEvent, TaskRun, TaskRunPage, TaskRunStatus,
 };
@@ -271,6 +272,60 @@ impl FileTaskStore {
         Ok(scan.runs)
     }
 
+    /// 会话归属与任务面板可见性无关。只有限定用途的定位请求才传上限。
+    pub(crate) fn runs_in_conversation(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<TaskRun>, FileReadError> {
+        if let Some(runs) = self.shadow.query_run_headers(&RunHeaderQuery {
+            workspace_id: Some(workspace_id),
+            conversation_id: Some(conversation_id),
+            limit,
+            ..Default::default()
+        })? {
+            return Ok(runs);
+        }
+        // 仅无头查询能力的适配器走扫描。缺行不能让删除漏项或让歧义变成唯一。
+        let scan = self.scan_runs()?;
+        if let Some(issue) = scan.issues.first() {
+            return Err(FileReadError::InvalidPlan(format!(
+                "cannot enumerate conversation runs: {}: {}",
+                issue.run_id, issue.error
+            )));
+        }
+        Ok(scan
+            .runs
+            .into_iter()
+            .filter(|run| {
+                run.workspace_id == workspace_id && run.conversation_id == conversation_id
+            })
+            .take(limit.unwrap_or(usize::MAX))
+            .collect())
+    }
+
+    /// Four-field projection of the conversation lookup. Same scope, ordering
+    /// and limit as `runs_in_conversation`; `None` from a backend without a
+    /// summary query falls back to the full read, never to a second scan.
+    pub(crate) fn run_summaries_in_conversation(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<RunSummary>, FileReadError> {
+        if let Some(summaries) = self.shadow.query_run_summaries(&RunHeaderQuery {
+            workspace_id: Some(workspace_id),
+            conversation_id: Some(conversation_id),
+            limit,
+            ..Default::default()
+        })? {
+            return Ok(summaries);
+        }
+        self.runs_in_conversation(workspace_id, conversation_id, limit)
+            .map(|runs| runs.into_iter().map(RunSummary::from).collect())
+    }
+
     /// Most recent run for a conversation (replaces
     /// `SELECT ... WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1`).
     pub(crate) fn latest_run_for_conversation(
@@ -333,6 +388,25 @@ impl FileTaskStore {
             .into_iter()
             .filter(|r| statuses.contains(&r.status))
             .collect())
+    }
+
+    /// Four-field projection of the status lookup. Empty `statuses` stays empty,
+    /// exactly like the full query; errors are propagated without rescanning.
+    pub(crate) fn list_run_summaries_in(
+        &self,
+        statuses: &[TaskRunStatus],
+    ) -> Result<Vec<RunSummary>, FileReadError> {
+        if statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(summaries) = self.shadow.query_run_summaries(&RunHeaderQuery {
+            statuses,
+            ..Default::default()
+        })? {
+            return Ok(summaries);
+        }
+        self.list_runs_in(statuses)
+            .map(|runs| runs.into_iter().map(RunSummary::from).collect())
     }
 
     pub(crate) fn list_events(
