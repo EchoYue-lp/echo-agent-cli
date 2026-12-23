@@ -5,12 +5,12 @@
   "origin_lock_sha256": "590157cde6ea9e918dfe09875adb7990e2cbd00b0d757de7be10602b2299a98b",
   "risks_sha256": "cf120f0397d4185708f3bb00c355a3d81a8de7c5b5082b0debdb6f4afe55d54d",
   "assessment": {
-    "glib": "桌面命令与任务设置沿用 Tauri IPC 和 JSON，未增加 GTK、GVariant 或 VariantStrIter 迭代调用。",
-    "proc-macro-error": "本次沿用原构建依赖与版本，新增 tauri::command 和 serde 派生沿用已有宏。未添加新的过程宏来源或构建脚本。",
-    "zbus_names": "IM 回调使用 HTTP 或 WebSocket，未将机器人、账号或会话标识作为 D-Bus 名称使用。",
-    "zvariant": "新入站消息和通知通过 serde_json 及平台接口处理，未增加 D-Bus 消息反序列化或授予插件新权限。",
-    "zvariant_derive": "新增的通知 DTO 使用 serde 派生，未增加 zvariant 派生类型或修改 D-Bus 序列化约定。",
-    "chrono": "本次确认的使用范围增加了定时任务的一次性日期解析、预览和时区计算。支持 RFC3339 或固定模板，时区限制为本机、UTC 和校验后的固定偏移，非法输入在调度前拒绝。保留 0.4.41 的维护风险。"
+    "glib": "复核自 0315259d 起的桌面命令、任务控制、会话与工作区入口。仍经 Tauri IPC 传递 JSON，未引入 GTK、GVariant 或 VariantStrIter 的直接使用，构建与平台权限未变。",
+    "proc-macro-error": "新增面板命令、调度操作和运行时数据类型沿用 Tauri 及 serde 宏。Cargo 配置、宏来源、构建脚本和依赖身份未变，未新增直接调用。",
+    "zbus_names": "原始工作区、执行和通知标识只进入应用控制、SQLite 及渠道协议。没有把外部输入传入 D-Bus 名称解析。",
+    "zvariant": "聊天回放、工具详情、归档管理和渠道投递沿用原 JSON、SQLite 与平台边界。没有新增 D-Bus 消息解码或权限。",
+    "zvariant_derive": "执行回执、调度快照和显示对象由 serde 编解码。未增加 zvariant 派生、类型注册或 D-Bus 序列化入口。",
+    "chrono": "执行时间戳和通知接纳沿用 UTC。审核游标使用固定 RFC3339 校验，调度解析仍只接受既有格式、本机时区、UTC 或经界限检查的固定偏移。没有开放自定义时间格式或时区库，维持 0.4.41 的原维护风险。"
   },
-  "exposure_sha256": "a881b0e41aaed5f72de765962b0ad5ad16b52487cdeab264573deef28e2d6a96"
+  "exposure_sha256": "5371539e7a0aa479ed592d74db91f9b7d04057c513fd56f27e54304a4e38cb3c"
 }

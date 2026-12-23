@@ -63,7 +63,7 @@ fn error(value: impl std::fmt::Display) -> ReactError {
 fn head(connection: &Connection, conversation: &str) -> DbResult<Option<VisibilityHead>> {
     let row: Option<(Option<Vec<u8>>, Option<String>)> = connection
         .query_row(
-            "SELECT epoch,transfer_content_id FROM echo_agent_conversation_visibility WHERE conversation_id=?1",
+            "SELECT epoch,transfer_content_id FROM echo_product_conversation_visibility WHERE conversation_id=?1",
             [conversation], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional().map_err(error)?;
     row.map(|(epoch, transfer)| {
@@ -77,7 +77,7 @@ fn head(connection: &Connection, conversation: &str) -> DbResult<Option<Visibili
 
 fn ensure_head(connection: &Connection, conversation: &str) -> DbResult<()> {
     connection.execute(
-        "INSERT OR IGNORE INTO echo_agent_conversation_visibility(conversation_id,archived,epoch,transfer_content_id) VALUES(?1,0,NULL,NULL)",
+        "INSERT OR IGNORE INTO echo_product_conversation_visibility(conversation_id,archived,epoch,transfer_content_id) VALUES(?1,0,NULL,NULL)",
         [conversation],
     ).map_err(error)?;
     Ok(())
@@ -105,9 +105,9 @@ fn members(
 ) -> DbResult<BTreeSet<i64>> {
     let epoch = encode_sequence(epoch);
     let sql = if delivery.is_some() {
-        "SELECT message_id FROM echo_agent_internal_turn_message WHERE conversation_id=?1 AND epoch=?2 AND delivery_id=?3 ORDER BY message_id"
+        "SELECT message_id FROM echo_product_internal_turn_message WHERE conversation_id=?1 AND epoch=?2 AND delivery_id=?3 ORDER BY message_id"
     } else {
-        "SELECT DISTINCT m.message_id FROM echo_agent_internal_turn_message m JOIN echo_agent_internal_turn_receipt r USING(conversation_id,epoch,delivery_id) WHERE m.conversation_id=?1 AND m.epoch=?2 AND r.settled=1 ORDER BY m.message_id"
+        "SELECT DISTINCT m.message_id FROM echo_product_internal_turn_message m JOIN echo_product_internal_turn_receipt r USING(conversation_id,epoch,delivery_id) WHERE m.conversation_id=?1 AND m.epoch=?2 AND r.settled=1 ORDER BY m.message_id"
     };
     let mut statement = connection.prepare(sql).map_err(error)?;
     let mut values = vec![
@@ -135,7 +135,7 @@ fn insert_members(
     let message_epoch = i64::try_from(epoch).map_err(error)?;
     let epoch = encode_sequence(epoch);
     let mut statement = connection.prepare_cached(
-        "INSERT INTO echo_agent_internal_turn_message(conversation_id,epoch,delivery_id,message_id) VALUES(?1,?2,?3,?4)"
+        "INSERT INTO echo_product_internal_turn_message(conversation_id,epoch,delivery_id,message_id) VALUES(?1,?2,?3,?4)"
     ).map_err(error)?;
     let mut visibility_changed = false;
     for id in ids {
@@ -145,7 +145,7 @@ fn insert_members(
         if compact {
             let changed = connection
                 .execute(
-                    "UPDATE echo_agent_message SET internal_display = 1
+                    "UPDATE echo_product_message SET internal_display = 1
                  WHERE conversation_id = ?1 AND epoch = ?2 AND id = ?3 AND internal_display = 0",
                     params![conversation, message_epoch, id],
                 )
@@ -156,7 +156,7 @@ fn insert_members(
     if visibility_changed {
         connection
             .execute(
-                "UPDATE echo_agent_conversation SET history_generation = lower(hex(randomblob(16)))
+                "UPDATE echo_product_conversation SET history_generation = lower(hex(randomblob(16)))
              WHERE conversation_id = ?1 AND epoch = ?2",
                 params![conversation, message_epoch],
             )
@@ -264,7 +264,7 @@ impl ConversationArchiveStore {
     pub async fn archived_ids(&self, workspace: &str) -> Result<Vec<String>, String> {
         self.scope(workspace)?;
         self.read(|connection| {
-            let mut statement = connection.prepare("SELECT conversation_id FROM echo_agent_conversation_visibility WHERE archived=1 ORDER BY conversation_id").map_err(error)?;
+            let mut statement = connection.prepare("SELECT conversation_id FROM echo_product_conversation_visibility WHERE archived=1 ORDER BY conversation_id").map_err(error)?;
             statement.query_map([],|row|row.get(0)).map_err(error)?.collect::<Result<Vec<_>,_>>().map_err(error)
         }).await
     }
@@ -282,7 +282,7 @@ impl ConversationArchiveStore {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT conversation_id FROM echo_agent_conversation_visibility
+            "SELECT conversation_id FROM echo_product_conversation_visibility
              WHERE archived = 1 AND conversation_id IN ({placeholders}) ORDER BY conversation_id"
         );
         let conversation_ids = conversation_ids.to_vec();
@@ -310,7 +310,7 @@ impl ConversationArchiveStore {
         let conversation = conversation.to_string();
         self.write(move |connection| {
             ensure_head(connection,&conversation)?;
-            connection.execute("UPDATE echo_agent_conversation_visibility SET archived=?2 WHERE conversation_id=?1",params![conversation,i64::from(archived)]).map_err(error)?;
+            connection.execute("UPDATE echo_product_conversation_visibility SET archived=?2 WHERE conversation_id=?1",params![conversation,i64::from(archived)]).map_err(error)?;
             Ok(())
         }).await
     }
@@ -321,7 +321,7 @@ impl ConversationArchiveStore {
         self.write(move |connection| {
             connection
                 .execute(
-                    "DELETE FROM echo_agent_conversation_visibility WHERE conversation_id=?1",
+                    "DELETE FROM echo_product_conversation_visibility WHERE conversation_id=?1",
                     [conversation],
                 )
                 .map_err(error)?;
@@ -352,18 +352,18 @@ impl ConversationArchiveStore {
             let current=head(connection,&conversation)?.ok_or_else(||error("visibility head missing"))?;
             let encoded=encode_sequence(epoch);
             if current.epoch!=Some(epoch) {
-                connection.execute("DELETE FROM echo_agent_internal_turn_receipt WHERE conversation_id=?1",[&conversation]).map_err(error)?;
-                connection.execute("UPDATE echo_agent_conversation_visibility SET epoch=?2,transfer_content_id=NULL WHERE conversation_id=?1",params![conversation,&encoded[..]]).map_err(error)?;
+                connection.execute("DELETE FROM echo_product_internal_turn_receipt WHERE conversation_id=?1",[&conversation]).map_err(error)?;
+                connection.execute("UPDATE echo_product_conversation_visibility SET epoch=?2,transfer_content_id=NULL WHERE conversation_id=?1",params![conversation,&encoded[..]]).map_err(error)?;
             }
             let existing:Option<(i64,Option<Vec<u8>>,Option<String>)>=connection.query_row(
-                "SELECT settled,start_index,instruction_digest FROM echo_agent_internal_turn_receipt WHERE conversation_id=?1 AND epoch=?2 AND delivery_id=?3",
+                "SELECT settled,start_index,instruction_digest FROM echo_product_internal_turn_receipt WHERE conversation_id=?1 AND epoch=?2 AND delivery_id=?3",
                 params![conversation,&encoded[..],delivery],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
             ).optional().map_err(error)?;
             if let Some((settled,old_start,old_digest))=existing {
                 if settled==1 || (old_start.as_deref()==Some(&start[..]) && old_digest.as_deref()==Some(&digest)) {return Ok(());}
                 return Err(error("internal turn identity was reused with another intent"));
             }
-            connection.execute("INSERT INTO echo_agent_internal_turn_receipt VALUES(?1,?2,?3,?4,?5,0)",params![conversation,&encoded[..],delivery,&start[..],digest]).map_err(error)?;
+            connection.execute("INSERT INTO echo_product_internal_turn_receipt VALUES(?1,?2,?3,?4,?5,0)",params![conversation,&encoded[..],delivery,&start[..],digest]).map_err(error)?;
             Ok(())
         }).await
     }
@@ -387,14 +387,14 @@ impl ConversationArchiveStore {
         self.write(move |connection| {
             let epoch=head(connection,&conversation)?.and_then(|h|h.epoch).ok_or_else(||error("internal turn has no durable intent"))?;
             let encoded=encode_sequence(epoch);
-            let settled:Option<i64>=connection.query_row("SELECT settled FROM echo_agent_internal_turn_receipt WHERE conversation_id=?1 AND epoch=?2 AND delivery_id=?3",params![conversation,&encoded[..],delivery],|row|row.get(0)).optional().map_err(error)?;
+            let settled:Option<i64>=connection.query_row("SELECT settled FROM echo_product_internal_turn_receipt WHERE conversation_id=?1 AND epoch=?2 AND delivery_id=?3",params![conversation,&encoded[..],delivery],|row|row.get(0)).optional().map_err(error)?;
             match settled {
                 Some(1)=>{ if members(connection,&conversation,epoch,Some(&delivery))?==ids {return Ok(());}return Err(error("internal turn settlement conflicts with its receipt")); },
                 Some(0)=>{},
                 _=>return Err(error("internal turn has no pending intent")),
             }
             insert_members(connection,&conversation,epoch,&delivery,ids,compact)?;
-            connection.execute("UPDATE echo_agent_internal_turn_receipt SET settled=1,start_index=NULL,instruction_digest=NULL WHERE conversation_id=?1 AND epoch=?2 AND delivery_id=?3",params![conversation,&encoded[..],delivery]).map_err(error)?;
+            connection.execute("UPDATE echo_product_internal_turn_receipt SET settled=1,start_index=NULL,instruction_digest=NULL WHERE conversation_id=?1 AND epoch=?2 AND delivery_id=?3",params![conversation,&encoded[..],delivery]).map_err(error)?;
             Ok(())
         }).await
     }
@@ -408,7 +408,7 @@ impl ConversationArchiveStore {
         let conversation = conversation.to_string();
         self.read(move |connection| {
             let Some(epoch)=head(connection,&conversation)?.and_then(|h|h.epoch) else {return Ok(BTreeMap::new());};
-            let encoded=encode_sequence(epoch);let mut statement=connection.prepare("SELECT delivery_id,start_index,instruction_digest FROM echo_agent_internal_turn_receipt WHERE conversation_id=?1 AND epoch=?2 AND settled=0 ORDER BY delivery_id").map_err(error)?;
+            let encoded=encode_sequence(epoch);let mut statement=connection.prepare("SELECT delivery_id,start_index,instruction_digest FROM echo_product_internal_turn_receipt WHERE conversation_id=?1 AND epoch=?2 AND settled=0 ORDER BY delivery_id").map_err(error)?;
             let rows=statement.query_map(params![conversation,&encoded[..]],|row|Ok((row.get::<_,String>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,String>(2)?))).map_err(error)?;
             let mut result=BTreeMap::new();for row in rows {let(id,start,instruction_digest)=row.map_err(error)?;result.insert(id,InternalTurnIntent {start_index:usize::try_from(decode_sequence(&start)?).map_err(error)?,instruction_digest});}Ok(result)
         }).await
@@ -442,7 +442,7 @@ impl ConversationArchiveStore {
         self.read(move |connection| {
             let Some(epoch)=head(connection,&conversation)?.and_then(|h|h.epoch) else {return Ok(false);};
             let encoded=encode_sequence(epoch);
-            connection.query_row("SELECT settled=1 FROM echo_agent_internal_turn_receipt WHERE conversation_id=?1 AND epoch=?2 AND delivery_id=?3",params![conversation,&encoded[..],delivery],|row|row.get(0)).optional().map(|v|v.unwrap_or(false)).map_err(error)
+            connection.query_row("SELECT settled=1 FROM echo_product_internal_turn_receipt WHERE conversation_id=?1 AND epoch=?2 AND delivery_id=?3",params![conversation,&encoded[..],delivery],|row|row.get(0)).optional().map(|v|v.unwrap_or(false)).map_err(error)
         }).await
     }
 
@@ -464,11 +464,11 @@ impl ConversationArchiveStore {
             if current.epoch!=expected_epoch {return Err(error("history visibility epoch does not match the read snapshot"));}
             if current.transfer.is_some() {return Err(error("history visibility provenance is pending; bounded classification is not ready"));}
             let Some(epoch)=current.epoch else {return Ok(BTreeSet::new());};let encoded=encode_sequence(epoch);
-            let pending=connection.query_row("SELECT 1 FROM echo_agent_internal_turn_receipt WHERE conversation_id=?1 AND epoch=?2 AND settled=0 LIMIT 1",params![conversation,&encoded[..]],|_|Ok(())).optional().map_err(error)?.is_some();
+            let pending=connection.query_row("SELECT 1 FROM echo_product_internal_turn_receipt WHERE conversation_id=?1 AND epoch=?2 AND settled=0 LIMIT 1",params![conversation,&encoded[..]],|_|Ok(())).optional().map_err(error)?.is_some();
             if pending {return Err(error("history visibility provenance is pending; bounded classification is not ready"));}
             if ids.is_empty() {return Ok(BTreeSet::new());}
             let markers=vec!["?";ids.len()].join(",");
-            let sql=format!("SELECT DISTINCT message_id FROM echo_agent_internal_turn_message WHERE conversation_id=? AND epoch=? AND message_id IN ({markers})");
+            let sql=format!("SELECT DISTINCT message_id FROM echo_product_internal_turn_message WHERE conversation_id=? AND epoch=? AND message_id IN ({markers})");
             let mut values=vec![echo_agent::sqlite::rusqlite::types::Value::Text(conversation),echo_agent::sqlite::rusqlite::types::Value::Blob(encoded.to_vec())];values.extend(ids.into_iter().map(echo_agent::sqlite::rusqlite::types::Value::Integer));
             let mut statement=connection.prepare(&sql).map_err(error)?;
             statement.query_map(params_from_iter(values),|row|row.get(0)).map_err(error)?.collect::<Result<BTreeSet<_>,_>>().map_err(error)
@@ -490,9 +490,9 @@ impl ConversationArchiveStore {
                 if epoch!=Some(transfer.expected_epoch) {return Err(error("visibility transfer target is not yet committed"));}
             }
             if current.epoch!=epoch {
-                connection.execute("DELETE FROM echo_agent_internal_turn_receipt WHERE conversation_id=?1",[&conversation]).map_err(error)?;
+                connection.execute("DELETE FROM echo_product_internal_turn_receipt WHERE conversation_id=?1",[&conversation]).map_err(error)?;
                 let encoded=epoch.map(encode_sequence);
-                connection.execute("UPDATE echo_agent_conversation_visibility SET epoch=?2,transfer_content_id=NULL WHERE conversation_id=?1",params![conversation,encoded.as_ref().map(|v|&v[..])]).map_err(error)?;
+                connection.execute("UPDATE echo_product_conversation_visibility SET epoch=?2,transfer_content_id=NULL WHERE conversation_id=?1",params![conversation,encoded.as_ref().map(|v|&v[..])]).map_err(error)?;
             }
             Ok(())
         }).await
@@ -518,11 +518,11 @@ impl ConversationArchiveStore {
         self.write(move |connection| {
             ensure_head(connection,&conversation)?;
             let current=head(connection,&conversation)?.ok_or_else(||error("visibility head missing"))?;
-            let has_receipts=connection.query_row("SELECT 1 FROM echo_agent_internal_turn_receipt WHERE conversation_id=?1 LIMIT 1",[&conversation],|_|Ok(())).optional().map_err(error)?.is_some();
+            let has_receipts=connection.query_row("SELECT 1 FROM echo_product_internal_turn_receipt WHERE conversation_id=?1 LIMIT 1",[&conversation],|_|Ok(())).optional().map_err(error)?.is_some();
             if current.epoch.is_some_and(|epoch|epoch!=transfer.expected_epoch) || has_receipts {return Err(error("visibility transfer target is not empty"));}
             if let Some(reference)=current.transfer {let old:VisibilityTransfer=load_json(connection,&reference)?;if old==transfer {return Ok(());}return Err(error("visibility transfer conflicts with an existing intent"));}
             let reference=put_json(connection,CODEC_JSON,&transfer)?;let epoch=encode_sequence(transfer.expected_epoch);
-            connection.execute("UPDATE echo_agent_conversation_visibility SET epoch=?2,transfer_content_id=?3 WHERE conversation_id=?1",params![conversation,&epoch[..],reference]).map_err(error)?;Ok(())
+            connection.execute("UPDATE echo_product_conversation_visibility SET epoch=?2,transfer_content_id=?3 WHERE conversation_id=?1",params![conversation,&epoch[..],reference]).map_err(error)?;Ok(())
         }).await
     }
 
@@ -567,9 +567,9 @@ impl ConversationArchiveStore {
                 ids.insert(row.id.filter(|id|*id>0).ok_or_else(||error("visibility transfer target row has no stable ID"))?);
             }
             let encoded=encode_sequence(epoch);
-            connection.execute("INSERT INTO echo_agent_internal_turn_receipt VALUES(?1,?2,'handoff',NULL,NULL,1)",params![conversation,&encoded[..]]).map_err(error)?;
+            connection.execute("INSERT INTO echo_product_internal_turn_receipt VALUES(?1,?2,'handoff',NULL,NULL,1)",params![conversation,&encoded[..]]).map_err(error)?;
             insert_members(connection,&conversation,epoch,"handoff",ids,compact)?;
-            connection.execute("UPDATE echo_agent_conversation_visibility SET transfer_content_id=NULL WHERE conversation_id=?1",[conversation]).map_err(error)?;Ok(())
+            connection.execute("UPDATE echo_product_conversation_visibility SET transfer_content_id=NULL WHERE conversation_id=?1",[conversation]).map_err(error)?;Ok(())
         }).await
     }
 
@@ -603,7 +603,7 @@ fn pending_handoff(
     operation: &str,
 ) -> DbResult<Option<ConversationHandoffIntent>> {
     let row: Option<PendingHandoffRow> = connection.query_row(
-        "SELECT source_workspace_id,destination_workspace_id,conversation_id,source_database_id,destination_database_id,source_epoch,phase,payload_content_id FROM echo_agent_conversation_handoff WHERE operation_id=?1 AND completed=0",
+        "SELECT source_workspace_id,destination_workspace_id,conversation_id,source_database_id,destination_database_id,source_epoch,phase,payload_content_id FROM echo_product_conversation_handoff WHERE operation_id=?1 AND completed=0",
         [operation],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?)),
     ).optional().map_err(error)?;
     let Some((
@@ -669,7 +669,7 @@ impl ConversationArchiveStore {
     pub(crate) async fn pending_handoffs(&self) -> Result<Vec<ConversationHandoffIntent>, String> {
         self.catalog()?;
         self.read(|connection| {
-            let mut statement=connection.prepare("SELECT operation_id FROM echo_agent_conversation_handoff WHERE completed=0 ORDER BY operation_id").map_err(error)?;
+            let mut statement=connection.prepare("SELECT operation_id FROM echo_product_conversation_handoff WHERE completed=0 ORDER BY operation_id").map_err(error)?;
             let operations=statement.query_map([],|row|row.get::<_,String>(0)).map_err(error)?.collect::<Result<Vec<_>,_>>().map_err(error)?;
             operations.into_iter().map(|operation|pending_handoff(connection,&operation)?.ok_or_else(||error("pending handoff identity disappeared"))).collect()
         }).await
@@ -687,7 +687,7 @@ impl ConversationArchiveStore {
         let database_id = database_id.to_string();
         self.read(move |connection| {
             connection.query_row(
-                "SELECT 1 FROM echo_agent_conversation_handoff WHERE completed=0 AND conversation_id=?2 AND ((source_workspace_id=?1 AND source_database_id=?3) OR (destination_workspace_id=?1 AND destination_database_id=?3)) LIMIT 1",
+                "SELECT 1 FROM echo_product_conversation_handoff WHERE completed=0 AND conversation_id=?2 AND ((source_workspace_id=?1 AND source_database_id=?3) OR (destination_workspace_id=?1 AND destination_database_id=?3)) LIMIT 1",
                 params![workspace,conversation,database_id],|_|Ok(()),
             ).optional().map(|value|value.is_some()).map_err(error)
         }).await
@@ -701,7 +701,7 @@ impl ConversationArchiveStore {
         let operation = operation.to_string();
         self.read(move |connection| {
             let row:Option<(String,String,Vec<u8>,String)>=connection.query_row(
-                "SELECT source_database_id,destination_database_id,source_epoch,payload_content_id FROM echo_agent_conversation_handoff WHERE operation_id=?1 AND completed=1 AND phase='source_retired'",
+                "SELECT source_database_id,destination_database_id,source_epoch,payload_content_id FROM echo_product_conversation_handoff WHERE operation_id=?1 AND completed=1 AND phase='source_retired'",
                 [&operation],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
             ).optional().map_err(error)?;
             let Some((source,destination,epoch,reference))=row else{return Ok(None);};
@@ -737,12 +737,12 @@ impl ConversationArchiveStore {
             if let Some(existing)=pending_handoff(connection,&intent.operation_id)? {
                 return if existing==intent {Ok(())} else {Err(error("handoff identity conflicts with a durable operation"))};
             }
-            if connection.query_row("SELECT 1 FROM echo_agent_conversation_handoff WHERE operation_id=?1",[&intent.operation_id],|_|Ok(())).optional().map_err(error)?.is_some() {
+            if connection.query_row("SELECT 1 FROM echo_product_conversation_handoff WHERE operation_id=?1",[&intent.operation_id],|_|Ok(())).optional().map_err(error)?.is_some() {
                 return Err(error("handoff identity already completed"));
             }
             let reference=put_json(connection,CODEC_JSON,&intent)?;let epoch=encode_sequence(intent.source_epoch);
             connection.execute(
-                "INSERT INTO echo_agent_conversation_handoff(operation_id,source_workspace_id,destination_workspace_id,conversation_id,source_database_id,destination_database_id,source_epoch,phase,completed,payload_content_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9)",
+                "INSERT INTO echo_product_conversation_handoff(operation_id,source_workspace_id,destination_workspace_id,conversation_id,source_database_id,destination_database_id,source_epoch,phase,completed,payload_content_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9)",
                 params![intent.operation_id,intent.source_workspace_id,intent.destination_workspace_id,intent.conversation_id,intent.source_database_id,intent.destination_database_id,&epoch[..],phase_name(intent.phase),reference],
             ).map_err(error)?;Ok(())
         }).await
@@ -761,7 +761,7 @@ impl ConversationArchiveStore {
                 return Err(error("handoff phase transition is invalid"));
             }
             intent.phase=phase;let reference=put_json(connection,CODEC_JSON,&intent)?;
-            connection.execute("UPDATE echo_agent_conversation_handoff SET phase=?2,payload_content_id=?3 WHERE operation_id=?1 AND completed=0",params![operation,phase_name(phase),reference]).map_err(error)?;Ok(())
+            connection.execute("UPDATE echo_product_conversation_handoff SET phase=?2,payload_content_id=?3 WHERE operation_id=?1 AND completed=0",params![operation,phase_name(phase),reference]).map_err(error)?;Ok(())
         }).await
     }
 
@@ -779,14 +779,14 @@ impl ConversationArchiveStore {
                 return Err(error("handoff completion differs from its durable intent"));
             }
             let reference=put_json(connection,CODEC_JSON,&completed)?;
-            connection.execute("UPDATE echo_agent_conversation_handoff SET completed=1,payload_content_id=?2 WHERE operation_id=?1 AND completed=0",params![completed.operation_id,reference]).map_err(error)?;Ok(())
+            connection.execute("UPDATE echo_product_conversation_handoff SET completed=1,payload_content_id=?2 WHERE operation_id=?1 AND completed=0",params![completed.operation_id,reference]).map_err(error)?;Ok(())
         }).await
     }
 
     pub(crate) async fn abandon_handoff(&self, operation: &str) -> Result<(), String> {
         self.catalog()?;
         let operation = operation.to_string();
-        self.write(move |connection| {connection.execute("DELETE FROM echo_agent_conversation_handoff WHERE operation_id=?1 AND completed=0",[operation]).map_err(error)?;Ok(())}).await
+        self.write(move |connection| {connection.execute("DELETE FROM echo_product_conversation_handoff WHERE operation_id=?1 AND completed=0",[operation]).map_err(error)?;Ok(())}).await
     }
 }
 

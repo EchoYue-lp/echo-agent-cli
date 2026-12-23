@@ -904,31 +904,6 @@ impl crate::tasks::task_runtime::store::RunDriverExecutionReceipt for AgentPoolE
     }
 }
 
-// GUI holds this same lease cell until original turn/HITL cleanup. The
-// observation projection must mark its actual token without taking the lease.
-impl crate::tasks::task_runtime::store::RunDriverExecutionReceipt
-    for Arc<std::sync::Mutex<Option<AgentPoolExecutionLease>>>
-{
-    fn observe_unsettled(&self, run_id: &str, execution_id: Option<&str>) {
-        if let Some(execution) = self
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-        {
-            crate::tasks::task_runtime::store::RunDriverExecutionReceipt::observe_unsettled(
-                execution,
-                run_id,
-                execution_id,
-            );
-        }
-    }
-    fn release(self: Box<Self>) -> futures::future::BoxFuture<'static, ()> {
-        Box::pin(async move {
-            drop(self);
-        })
-    }
-}
-
 /// TaskRuntime-owned pool receipt. The canonical RunDriver supervisor awaits
 /// release after durable run settlement while this value retains execution
 /// admission through task-specific pool removal.

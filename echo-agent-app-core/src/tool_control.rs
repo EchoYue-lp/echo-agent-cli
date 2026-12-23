@@ -164,6 +164,7 @@ pub(crate) async fn execute_tool_control_command_result(
     };
     match action {
         "list" => state
+            .tool_settings()
             .get_tool_infos(agent)
             .await
             .map(format_tool_infos)
@@ -176,6 +177,7 @@ pub(crate) async fn execute_tool_control_command_result(
                 return Err(usage());
             }
             state
+                .tool_settings()
                 .set_tool_enabled(agent, name, action == "enable")
                 .await
                 .map(|receipt| {

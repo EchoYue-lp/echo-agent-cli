@@ -263,20 +263,15 @@ impl ChatEventLog {
         let _write = write_gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(expected) = expected_generation
-            && self
-                .store
-                .get()?
-                .current_generation(
-                    workspace_id,
-                    conversation_address(conversation_id, root_turn_id),
-                )?
-                .as_ref()
-                != Some(expected)
-        {
-            // A captured recovery may only enter its original scope. Check before
-            // opening the authority, whose create path would materialize a deleted scope.
-            return Err(ChatEventLogError::NativeHistoryReadChanged);
+        if let Some(expected) = expected_generation {
+            // 在可建代次的入口前校验，事务内仍需复核，防止删除后迟到事件复建原流。
+            let current = self.store.get()?.current_generation(
+                workspace_id,
+                conversation_address(conversation_id, root_turn_id),
+            )?;
+            expected
+                .require_current(current.as_ref())
+                .map_err(|_| ChatEventLogError::NativeHistoryReadChanged)?;
         }
         let cached = self
             .stream_journal(&selected_stream_id, true)?
@@ -389,9 +384,9 @@ impl ChatEventLog {
         let _write = gate.lock().unwrap_or_else(|error| error.into_inner());
         let store = self.store.get()?;
         let address = conversation_address(conversation_id, root_turn_id);
-        if store.current_generation(workspace_id, address)?.as_ref() != Some(expected_generation) {
-            return Err(ChatEventLogError::NativeHistoryReadChanged);
-        }
+        expected_generation
+            .require_current(store.current_generation(workspace_id, address)?.as_ref())
+            .map_err(|_| ChatEventLogError::NativeHistoryReadChanged)?;
         let cached = self
             .stream_journal(&selected_stream_id, false)?
             .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
@@ -399,9 +394,9 @@ impl ChatEventLog {
         let authority = guard
             .as_mut()
             .ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
-        if authority.journal.journal_identity() != expected_generation {
-            return Err(ChatEventLogError::NativeHistoryReadChanged);
-        }
+        expected_generation
+            .require_current(Some(authority.journal.journal_identity()))
+            .map_err(|_| ChatEventLogError::NativeHistoryReadChanged)?;
         let head = authority.journal.last_sequence();
         let changes = prepared
             .iter()
@@ -507,7 +502,8 @@ impl ChatEventLog {
         }
 
         let timestamp = Utc::now();
-        let expected_position = authority.journal.last_sequence().saturating_add(1);
+        let expected_position = replay_kernel::advance(authority.journal.last_sequence(), 1)
+            .map_err(stream_position_error)?;
         let persisted = PersistedChatEvent {
             schema_version: CHAT_EVENT_SCHEMA_VERSION,
             stream_id: selected_stream_id.to_string(),
@@ -682,8 +678,7 @@ impl ChatEventLog {
             .map(|identity| identity.as_str().to_owned());
         Ok(ChatEventReplay {
             stream_id: stream_id(workspace_id, conversation_id, turn_id)?,
-            cursor_reset: require_generation
-                && journal_generation.as_deref() != expected_generation,
+            cursor_reset: window.cursor_reset,
             journal_generation,
             retained_earliest_cursor: window.retained_earliest_cursor,
             returned_earliest_cursor: window.returned_earliest_cursor,
@@ -936,6 +931,12 @@ impl ChatEventLog {
         }
 
         let store = self.store.get()?.clone();
+        let database = store.database();
+        let _owner = crate::state::business_authority::BusinessRuntimeAuthority::acquire(
+            database,
+            &crate::state::business_schema::business_scope_id(database),
+        )
+        .map_err(|error| ChatEventLogError::Storage(error.to_string()))?;
         let mut recoveries = Vec::new();
         for stream in self.enumerate_active_streams()? {
             let Some(generation) =
@@ -961,24 +962,15 @@ impl ChatEventLog {
                     tracing::warn!(cell_id = %control.control_id, "active command cell row is not a stored cell");
                     continue;
                 };
-                let mut cell = stored.cell;
-                cell.phase = crate::tasks::task_runtime::types::BackgroundCellPhase::Failed;
-                cell.terminal_cause = Some(
-                    crate::tasks::task_runtime::types::BackgroundCellTerminalCause::Interrupted,
-                );
-                cell.terminal_message =
-                    Some("command cell was interrupted by process restart".to_string());
-                cell.exit_code = None;
-                if cell.artifact_status
-                    == crate::tasks::task_runtime::types::BackgroundCellArtifactStatus::Writing
-                {
-                    cell.artifact_status =
-                        crate::tasks::task_runtime::types::BackgroundCellArtifactStatus::Failed;
-                    cell.artifact_message = Some(
-                        "artifact finalization was interrupted by process restart".to_string(),
-                    );
-                }
-                cell.finished_at = Some(Utc::now());
+                let Some(cell) =
+                    crate::tasks::task_runtime::command_cells::recover_cell_projection(
+                        database,
+                        stored.cell,
+                    )
+                    .map_err(|error| ChatEventLogError::Storage(error.to_string()))?
+                else {
+                    continue;
+                };
                 recoveries.push(Recovery {
                     workspace_id: stream.workspace_id.clone(),
                     conversation_id: stream.conversation_id.clone(),
@@ -1136,7 +1128,7 @@ impl ChatEventLog {
     /// Startup inventory reads active inputs and only terminal inputs that own
     /// unfinished output. The explicit full inventory above remains available
     /// for provider deduplication and operator history; it is not boot replay.
-    #[cfg(any(test, feature = "channels"))]
+    #[cfg(feature = "channels")]
     pub(crate) async fn channel_recovery_input_bindings(
         self: &Arc<Self>,
     ) -> Result<(Vec<ConversationInputProjection>, bool), ConversationInputError> {
@@ -2935,11 +2927,8 @@ fn open_stream_authority(
 
 /// Decode the workspace/conversation address a stream id was built from.
 fn address_from_stream_id(stream_id: &str) -> Result<(String, String), ChatEventLogError> {
-    serde_json::from_str::<(String, String)>(stream_id).map_err(|error| {
-        ChatEventLogError::InvalidIdentity(format!(
-            "chat stream id {stream_id} is not a conversation address: {error}"
-        ))
-    })
+    StreamAddress::decode(stream_id)
+        .map_err(|error| ChatEventLogError::InvalidIdentity(error.to_string()))
 }
 
 /// `conversation_id` when the turn belongs to a product conversation.
@@ -2951,7 +2940,7 @@ fn conversation_address<'a>(conversation_id: Option<&'a str>, root_turn_id: &'a 
 }
 
 // Weixin control admissions are ordinary delivery rows: the business state is
-// the `echo_agent_delivery` row set, so a restart reconciles from those rows and
+// the `echo_product_notification_obligation` row set, so a restart reconciles from those rows and
 // never replays a control journal.
 #[cfg(any(test, feature = "channels"))]
 type WeixinControlClaim = echo_agent::delivery::DeliveryClaim<String, String>;
@@ -2996,15 +2985,15 @@ impl ChatEventLog {
     ) -> Result<Arc<echo_agent::delivery::SqliteDeliveryStore<String, String>>, ChatEventLogError>
     {
         let database = self.store.get()?.database().clone();
-        Ok(Arc::new(echo_agent::delivery::SqliteDeliveryStore::<
-            String,
-            String,
-        >::new(
-            database,
-            workspace,
-            conversation.to_string(),
-            conversation.to_string(),
-        )))
+        Ok(Arc::new(
+            echo_agent::delivery::SqliteDeliveryStore::<String, String>::new(
+                database,
+                workspace,
+                conversation.to_string(),
+                conversation.to_string(),
+            )
+            .with_tables(crate::scheduler::schedule_sqlite::NOTIFICATION_TABLES),
+        ))
     }
 
     /// Admit one provider control message exactly once.
@@ -3183,1077 +3172,13 @@ impl WeixinControlLease {
 }
 
 #[cfg(test)]
-mod weixin_control_tests {
-    use super::*;
-    use echo_agent::state::delivery::DeliveryStore as _;
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    #[test]
-    fn original_control_is_not_executed_twice_while_active_or_after_completion() -> TestResult {
-        let root = tempfile::tempdir()?;
-        let log = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
-        let WeixinControlAdmission::Execute(lease) =
-            log.claim_weixin_control("workspace", "account-peer", "control:1", "payload-hash")?
-        else {
-            return Err("first request did not own execution".into());
-        };
-        assert!(matches!(
-            log.claim_weixin_control("workspace", "account-peer", "control:1", "payload-hash")?,
-            WeixinControlAdmission::InFlight
-        ));
-        lease.complete()?;
-        drop(lease);
-        assert!(matches!(
-            log.claim_weixin_control("workspace", "account-peer", "control:1", "payload-hash")?,
-            WeixinControlAdmission::Handled
-        ));
-        assert!(
-            log.claim_weixin_control(
-                "workspace",
-                "account-peer",
-                "control:1",
-                "different-payload"
-            )
-            .is_err()
-        );
-        drop(log);
-        let reopened = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
-        assert!(matches!(
-            reopened.claim_weixin_control(
-                "workspace",
-                "account-peer",
-                "control:1",
-                "payload-hash"
-            )?,
-            WeixinControlAdmission::Handled
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn original_no_admission_proof_survives_restart_and_retries_only_same_payload() -> TestResult {
-        let root = tempfile::tempdir()?;
-        let log = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
-        let WeixinControlAdmission::Execute(lease) = log.claim_weixin_control(
-            "workspace",
-            "account-peer",
-            "control:deferred",
-            "original-payload",
-        )?
-        else {
-            return Err("first request did not own execution".into());
-        };
-        lease.defer("Original foreground owner reported Busy before admission".to_string())?;
-        drop(lease);
-        drop(log);
-        let reopened = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
-        assert!(
-            reopened
-                .claim_weixin_control(
-                    "workspace",
-                    "account-peer",
-                    "control:deferred",
-                    "conflicting-payload",
-                )
-                .is_err()
-        );
-        let WeixinControlAdmission::Execute(retry) = reopened.claim_weixin_control(
-            "workspace",
-            "account-peer",
-            "control:deferred",
-            "original-payload",
-        )?
-        else {
-            return Err(
-                "same original payload was not retryable after durable no-admission".into(),
-            );
-        };
-        retry.complete()?;
-        drop(retry);
-        assert!(matches!(
-            reopened.claim_weixin_control(
-                "workspace",
-                "account-peer",
-                "control:deferred",
-                "original-payload",
-            )?,
-            WeixinControlAdmission::Handled
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn original_unknown_result_is_durable_before_recovery_observation() -> TestResult {
-        let root = tempfile::tempdir()?;
-        let log = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
-        let WeixinControlAdmission::Execute(lease) = log.claim_weixin_control(
-            "workspace",
-            "account-peer",
-            "control:unknown",
-            "original-payload",
-        )?
-        else {
-            return Err("first request did not own execution".into());
-        };
-        lease.recovery_required(
-            "Original cancellation owner could not confirm settlement".to_string(),
-        )?;
-        // 表语义替代：控制事实的耐久权威是 `echo_agent_delivery` 当前行，
-        // 不再写进 chat change 日志。
-        let store = log.weixin_control_store("workspace", "account-peer")?;
-        let record = store
-            .record("control:unknown")?
-            .ok_or("delivery row missing")?;
-        assert_eq!(
-            record.outcome,
-            Some(echo_agent::state::delivery::DeliveryOutcome::OutcomeUnknown),
-            "an unknown original result must be durable as its own current row"
-        );
-        assert!(
-            record.terminal,
-            "an unknown outcome is a settled recovery point, not a retryable effect"
-        );
-        let replay = log.replay("workspace", Some("account-peer"), "control:unknown", 0)?;
-        assert!(
-            !replay
-                .events
-                .iter()
-                .any(|event| matches!(&event.payload, ChatDriverEvent::WeixinControlDelivery(_))),
-            "control facts must never be replayed as chat events"
-        );
-        drop(lease);
-        drop(log);
-        let reopened = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
-        assert!(matches!(
-            reopened.claim_weixin_control(
-                "workspace",
-                "account-peer",
-                "control:unknown",
-                "original-payload",
-            )?,
-            WeixinControlAdmission::RecoveryRequired
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn rejected_control_stays_rejected_on_provider_replay() -> TestResult {
-        let root = tempfile::tempdir()?;
-        let log = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
-        let WeixinControlAdmission::Execute(lease) = log.claim_weixin_control(
-            "workspace",
-            "account-peer",
-            "control:rejected",
-            "payload-hash",
-        )?
-        else {
-            return Err("first request did not own execution".into());
-        };
-        lease.reject_with_reason("original provider rejected the control".to_string())?;
-        drop(lease);
-        drop(log);
-        let reopened = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
-        assert!(matches!(
-            reopened.claim_weixin_control(
-                "workspace",
-                "account-peer",
-                "control:rejected",
-                "payload-hash"
-            )?,
-            WeixinControlAdmission::TerminalRejected
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn dropped_effect_owner_requires_durable_recovery_without_replay() -> TestResult {
-        let root = tempfile::tempdir()?;
-        let log = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
-        let WeixinControlAdmission::Execute(lease) =
-            log.claim_weixin_control("workspace", "account-peer", "control:2", "payload-hash")?
-        else {
-            return Err("first request did not own execution".into());
-        };
-        // Simulate cancellation after effect start / before the completion append.
-        drop(lease);
-        drop(log);
-        let reopened = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
-        assert!(matches!(
-            reopened.claim_weixin_control(
-                "workspace",
-                "account-peer",
-                "control:2",
-                "payload-hash"
-            )?,
-            WeixinControlAdmission::RecoveryRequired
-        ));
-        let store = reopened.weixin_control_store("workspace", "account-peer")?;
-        let record = store.record("control:2")?.ok_or("delivery row missing")?;
-        assert_eq!(
-            record.outcome,
-            Some(echo_agent::state::delivery::DeliveryOutcome::OutcomeUnknown),
-            "a dropped effect owner must leave its unknown result durable"
-        );
-        let replay = reopened.replay("workspace", Some("account-peer"), "control:2", 0)?;
-        assert!(
-            !replay
-                .events
-                .iter()
-                .any(|event| matches!(&event.payload, ChatDriverEvent::WeixinControlDelivery(_))),
-            "control facts are delivery rows, never replayed chat events"
-        );
-        assert!(matches!(
-            reopened.claim_weixin_control(
-                "workspace",
-                "account-peer",
-                "control:2",
-                "payload-hash"
-            )?,
-            WeixinControlAdmission::RecoveryRequired
-        ));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn mixed_data_prefix_and_control_roots_keep_the_same_physical_authority() -> TestResult {
-        use crate::conversation_input::{
-            ChannelExecutionIntent, ChannelInputBinding, FrozenChannelContext,
-        };
-        let root = tempfile::tempdir()?;
-        let log = Arc::new(ChatEventLog::open(
-            root.path(),
-            ChatEventRetention::default(),
-        )?);
-        let address = ConversationInputAddress {
-            workspace_id: "global".to_string(),
-            conversation_id: "account-peer".to_string(),
-        };
-        for ordinal in 0..40 {
-            let input = format!("input-{ordinal}");
-            let payload = ConversationInputPayload::new_for_channel(
-                &address,
-                format!("原输入 {ordinal}"),
-                Vec::new(),
-                None,
-                ChannelInputBinding {
-                    version: 1,
-                    channel_id: "weixin".to_string(),
-                    account_id: "account".to_string(),
-                    credential_generation: "original-generation".to_string(),
-                    peer_id: "peer".to_string(),
-                    provider_message_id: format!("provider-{ordinal}"),
-                    workspace_generation: "global".to_string(),
-                    context: FrozenChannelContext::Absent,
-                    execution: ChannelExecutionIntent::Chat,
-                },
-            )?;
-            log.submit_conversation_input(address.clone(), input, payload)
-                .await?;
-        }
-        let physical = stream_id("global", Some("account-peer"), "control:first")?;
-        assert_eq!(
-            physical,
-            stream_id("global", Some("account-peer"), "input-0")?
-        );
-        let WeixinControlAdmission::Execute(first) =
-            log.claim_weixin_control("global", "account-peer", "control:first", "digest:first")?
-        else {
-            return Err("首个控制没有实际 claim".into());
-        };
-        // 同一物理 stream 在控制效果后仍可能写普通 turn，不能制造 reducer sequence gap。
-        log.append(
-            "global",
-            Some("account-peer"),
-            "ordinary-turn",
-            ChatDriverEvent::TurnStatus {
-                status: "completed".to_string(),
-            },
-        )?;
-        first.complete()?;
-        drop(first);
-        let WeixinControlAdmission::Execute(second) =
-            log.claim_weixin_control("global", "account-peer", "control:second", "digest:second")?
-        else {
-            return Err("第二控制被其它 root 的记录遮蔽".into());
-        };
-        second.reject_with_reason("原控制明确拒绝".to_string())?;
-        drop(second);
-        assert_eq!(
-            log.conversation_input_frontier(&address).await?.items.len(),
-            40
-        );
-        drop(log);
-
-        let reopened = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
-        assert!(matches!(
-            reopened.claim_weixin_control(
-                "global",
-                "account-peer",
-                "control:first",
-                "digest:first"
-            )?,
-            WeixinControlAdmission::Handled
-        ));
-        assert!(matches!(
-            reopened.claim_weixin_control(
-                "global",
-                "account-peer",
-                "control:second",
-                "digest:second"
-            )?,
-            WeixinControlAdmission::TerminalRejected
-        ));
-        assert!(
-            reopened
-                .claim_weixin_control("global", "account-peer", "control:first", "changed-digest")
-                .is_err()
-        );
-        let history = reopened.replay("global", Some("account-peer"), "control:first", 0)?;
-        assert_eq!(
-            history
-                .events
-                .iter()
-                .filter(|event| matches!(&event.payload, ChatDriverEvent::InputLifecycle(_)))
-                .count(),
-            40
-        );
-        assert!(
-            history
-                .events
-                .iter()
-                .any(|event| event.root_turn_id == "ordinary-turn")
-        );
-        Ok(())
-    }
-
-    /// 表语义替代：原来要求“同一 control root 的其它事件种类必须让 claim 失败”，
-    /// 因为控制事实和 chat 事件曾共用一个 journal。现在控制事实只在
-    /// `echo_agent_delivery`，两者是不同命名空间：claim 不得读取/改写 chat 历史，
-    /// 控制事实也不得以 chat 事件身份出现。
-    #[test]
-    fn same_root_chat_event_never_becomes_or_blocks_a_control_fact() -> TestResult {
-        let root = tempfile::tempdir()?;
-        let log = ChatEventLog::open(root.path(), ChatEventRetention::default())?;
-        log.append(
-            "workspace",
-            Some("account-peer"),
-            "control:collision",
-            ChatDriverEvent::TurnStatus {
-                status: "completed".to_string(),
-            },
-        )?;
-        let before = log.replay("workspace", Some("account-peer"), "control:collision", 0)?;
-        let WeixinControlAdmission::Execute(lease) =
-            log.claim_weixin_control("workspace", "account-peer", "control:collision", "digest")?
-        else {
-            return Err("a chat event at the same root must not be read as control history".into());
-        };
-        lease.complete()?;
-        drop(lease);
-        let after = log.replay("workspace", Some("account-peer"), "control:collision", 0)?;
-        assert_eq!(
-            before.events.len(),
-            after.events.len(),
-            "claiming a control must not append chat changes"
-        );
-        assert!(
-            !after
-                .events
-                .iter()
-                .any(|event| matches!(&event.payload, ChatDriverEvent::WeixinControlDelivery(_)))
-        );
-        let store = log.weixin_control_store("workspace", "account-peer")?;
-        assert!(
-            store.record("control:collision")?.is_some(),
-            "the control fact lives in the delivery row"
-        );
-        Ok(())
-    }
-}
+#[path = "journal/weixin_control_tests.rs"]
+mod weixin_control_tests;
 
 #[cfg(test)]
-mod channel_recovery_tests {
-    use super::*;
-    use crate::conversation_input::{
-        ChannelExecutionIntent, ChannelInputBinding, FrozenChannelContext,
-    };
-
-    fn address(conversation: &str) -> ConversationInputAddress {
-        ConversationInputAddress {
-            workspace_id: "global".into(),
-            conversation_id: conversation.into(),
-        }
-    }
-    fn payload(
-        address: &ConversationInputAddress,
-        provider: &str,
-    ) -> Result<ConversationInputPayload, ConversationInputError> {
-        ConversationInputPayload::new_for_channel(
-            address,
-            "原输入🙂".into(),
-            Vec::new(),
-            None,
-            ChannelInputBinding {
-                version: 1,
-                channel_id: "weixin".into(),
-                account_id: "account".into(),
-                credential_generation: "generation".into(),
-                peer_id: "peer".into(),
-                provider_message_id: provider.into(),
-                workspace_generation: "global".into(),
-                context: FrozenChannelContext::Absent,
-                execution: ChannelExecutionIntent::Chat,
-            },
-        )
-    }
-
-    #[tokio::test]
-    async fn native_cursor_metadata_refresh_does_not_hide_new_current_inputs()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let first = Arc::new(ChatEventLog::open(
-            root.path(),
-            ChatEventRetention::default(),
-        )?);
-        let second = Arc::new(ChatEventLog::from_database(
-            first.store.get()?.database().clone(),
-        )?);
-        let target = address("native-cursor-and-input-cache");
-        first
-            .submit_conversation_input(
-                target.clone(),
-                "input-a".into(),
-                payload(&target, "provider-a")?,
-            )
-            .await?;
-        let stream = stream_id(
-            &target.workspace_id,
-            Some(&target.conversation_id),
-            &target.conversation_id,
-        )?;
-        let cached = first
-            .stream_journal(&stream, false)?
-            .ok_or("cached authority missing")?;
-        let identity = {
-            let guard = lock_cached_stream(&cached);
-            guard
-                .as_ref()
-                .ok_or("authority missing")?
-                .journal
-                .journal_identity()
-                .clone()
-        };
-        let cursor = NativeHistoryReadCursor {
-            stream_id: stream,
-            cached,
-            journal_identity: identity,
-            head: 1,
-        };
-        second
-            .submit_conversation_input(
-                target.clone(),
-                "input-b".into(),
-                payload(&target, "provider-b")?,
-            )
-            .await?;
-        let cancel = echo_agent::agent::CancellationToken::new();
-        let NativeHistoryReadStep::Pending(cursor) = first.native_history_publication_read_step(
-            &target.workspace_id,
-            &target.conversation_id,
-            &[],
-            Some(cursor),
-            &cancel,
-        )?
-        else {
-            return Err("old current read did not rebase".into());
-        };
-        assert!(matches!(
-            first.native_history_publication_read_step(
-                &target.workspace_id,
-                &target.conversation_id,
-                &[],
-                Some(cursor),
-                &cancel
-            )?,
-            NativeHistoryReadStep::Ready(_)
-        ));
-        assert_eq!(
-            first
-                .conversation_input_frontier(&target)
-                .await?
-                .items
-                .len(),
-            2,
-            "a metadata-only native refresh must not make the older input fold appear current"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn pruning_change_history_keeps_live_input_dispatchable()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let log = Arc::new(ChatEventLog::open(
-            root.path(),
-            ChatEventRetention {
-                segment_rollover_bytes: 1,
-                max_segments: 1,
-                max_replay_events: 1,
-            },
-        )?);
-        let target = address("current-input-survives-retention");
-        log.submit_conversation_input(
-            target.clone(),
-            "original-input".into(),
-            payload(&target, "original-provider")?,
-        )
-        .await?;
-        for _ in 0..5 {
-            log.append(
-                &target.workspace_id,
-                Some(&target.conversation_id),
-                "another-turn",
-                ChatDriverEvent::TurnStatus {
-                    status: "running".into(),
-                },
-            )?;
-        }
-        assert!(
-            log.store
-                .get()?
-                .earliest_change_position(&target.workspace_id, &target.conversation_id)?
-                .is_some_and(|floor| floor > 1)
-        );
-        let started = log
-            .start_next_conversation_input(&target, "original-turn".into())
-            .await?
-            .ok_or("pending current input vanished after history pruning")?;
-        assert_eq!(started.receipt.identity.input_id, "original-input");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn shared_owner_logs_refresh_input_queue_and_started_attempts()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let first = Arc::new(ChatEventLog::open(
-            root.path(),
-            ChatEventRetention::default(),
-        )?);
-        let database = first.store.get()?.database().clone();
-        let second = Arc::new(ChatEventLog::from_database(database)?);
-        let target = address("shared-owner-conversation");
-        first
-            .submit_conversation_input(
-                target.clone(),
-                "input-a".into(),
-                payload(&target, "provider-a")?,
-            )
-            .await?;
-        assert_eq!(
-            second
-                .conversation_input_frontier(&target)
-                .await?
-                .items
-                .len(),
-            1
-        );
-        first
-            .submit_conversation_input(
-                target.clone(),
-                "input-b".into(),
-                payload(&target, "provider-b")?,
-            )
-            .await?;
-        assert_eq!(
-            second
-                .conversation_input_frontier(&target)
-                .await?
-                .items
-                .len(),
-            2,
-            "a cached log must reload current controls after another log commits"
-        );
-        second
-            .submit_conversation_input(
-                target.clone(),
-                "input-c".into(),
-                payload(&target, "provider-c")?,
-            )
-            .await?;
-        let frontier = first.conversation_input_frontier(&target).await?;
-        assert_eq!(
-            frontier
-                .items
-                .iter()
-                .map(|item| item.receipt.identity.input_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["input-a", "input-b", "input-c"]
-        );
-        let started = second
-            .start_next_conversation_input(&target, "turn-a".into())
-            .await?
-            .ok_or("the first input must start")?;
-        assert_eq!(started.receipt.identity.input_id, "input-a");
-        assert!(
-            first
-                .start_next_conversation_input(&target, "duplicate-turn".into())
-                .await?
-                .is_none(),
-            "another log's started attempt must fence the queue"
-        );
-        let attempt = conversation_input_attempt_from_receipt(&started.receipt)
-            .ok_or("started attempt identity missing")?;
-        first
-            .append_conversation_input_fact(ConversationInputFact::MailboxAccepted {
-                attempt: attempt.clone(),
-                accepted_at_ms: echo_agent::utils::time::now_millis(),
-            })
-            .await?;
-        first
-            .append_conversation_input_fact(ConversationInputFact::Drained {
-                attempt,
-                drained_at_ms: echo_agent::utils::time::now_millis(),
-            })
-            .await?;
-        first
-            .settle_conversation_input_turn(&target, "turn-a", ConversationInputOutcome::Dropped)
-            .await?;
-        let next = second
-            .start_next_conversation_input(&target, "turn-b".into())
-            .await?
-            .ok_or("settlement must release the next input")?;
-        assert_eq!(next.receipt.identity.input_id, "input-b");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn stream_removed_after_discovery_is_not_a_complete_negative_lookup()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let log = Arc::new(ChatEventLog::open(
-            root.path(),
-            ChatEventRetention::default(),
-        )?);
-        let good = address("surviving");
-        let gone = address("removed");
-        let saved = log
-            .submit_conversation_input(
-                good.clone(),
-                "good".into(),
-                payload(&good, "provider-good")?,
-            )
-            .await?;
-        log.submit_conversation_input(
-            gone.clone(),
-            "gone".into(),
-            payload(&gone, "provider-gone")?,
-        )
-        .await?;
-        let (streams, complete) = log.enumerate_streams_isolated_with_status()?;
-        assert!(complete);
-        log.remove_conversation(&gone.workspace_id, &gone.conversation_id)?;
-        let (items, complete) = log.channel_input_bindings_from_streams(streams, complete);
-        assert!(
-            !complete,
-            "lost source authority cannot prove provider input absence"
-        );
-        assert_eq!(items.len(), 1);
-        assert_eq!(
-            items.first().map(|input| &input.receipt.identity),
-            Some(&saved.identity)
-        );
-        log.prove_unclaimed_channel_input(saved.identity).await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn clean_original_persisted_input_reopens_and_claims_once()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let target = address("conversation");
-        let identity = {
-            let log = Arc::new(ChatEventLog::open(
-                root.path(),
-                ChatEventRetention::default(),
-            )?);
-            log.submit_conversation_input(
-                target.clone(),
-                "original-input".into(),
-                payload(&target, "provider")?,
-            )
-            .await?
-            .identity
-        };
-        let log = Arc::new(ChatEventLog::open(
-            root.path(),
-            ChatEventRetention::default(),
-        )?);
-        let proven = log.prove_unclaimed_channel_input(identity.clone()).await?;
-        assert_eq!(proven.receipt.phase, ConversationInputPhase::Persisted);
-        let claimed = log
-            .start_selected_conversation_input_checked(
-                identity.clone(),
-                proven.receipt.queue_revision,
-                "real-original-turn".into(),
-                true,
-                None,
-            )
-            .await?;
-        assert_eq!(claimed.receipt.attempt, Some(1));
-        assert!(
-            log.prove_unclaimed_channel_input(identity.clone())
-                .await
-                .is_err()
-        );
-        assert!(
-            log.start_selected_conversation_input_checked(
-                identity,
-                proven.receipt.queue_revision,
-                "duplicate-turn".into(),
-                true,
-                None
-            )
-            .await
-            .is_err()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn live_original_deferred_retry_is_distinct_from_lost_route_recovery()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let log = Arc::new(ChatEventLog::open(
-            root.path(),
-            ChatEventRetention::default(),
-        )?);
-        let service = crate::conversation_input::ConversationInputService::new(log.clone());
-        let target = address("same-live-owner");
-        let saved = log
-            .submit_conversation_input(
-                target.clone(),
-                "input".into(),
-                payload(&target, "provider")?,
-            )
-            .await?;
-        let first = log
-            .start_selected_conversation_input_checked(
-                saved.identity.clone(),
-                saved.queue_revision,
-                "first-admission".into(),
-                false,
-                None,
-            )
-            .await?;
-        let deferred = service
-            .deferred(
-                first.active_attempt.ok_or("original attempt missing")?,
-                "original live mailbox confirmed pre-effect deferral".into(),
-            )
-            .await?;
-        assert!(
-            log.start_selected_conversation_input_checked(
-                saved.identity.clone(),
-                deferred.queue_revision,
-                "forbidden-recovered-retry".into(),
-                true,
-                None
-            )
-            .await
-            .is_err()
-        );
-        let live = log
-            .start_selected_conversation_input_checked(
-                saved.identity,
-                deferred.queue_revision,
-                "same-original-owner-retry".into(),
-                false,
-                None,
-            )
-            .await?;
-        assert_eq!(live.receipt.attempt, Some(2));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn deferred_after_actual_claim_is_not_never_started_on_reopen()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let target = address("deferred");
-        let identity = {
-            let log = Arc::new(ChatEventLog::open(
-                root.path(),
-                ChatEventRetention::default(),
-            )?);
-            let service = crate::conversation_input::ConversationInputService::new(log.clone());
-            let saved = log
-                .submit_conversation_input(
-                    target.clone(),
-                    "input".into(),
-                    payload(&target, "provider")?,
-                )
-                .await?;
-            let claimed = service
-                .dispatch_selected(
-                    saved.identity.clone(),
-                    saved.queue_revision,
-                    "original-turn".into(),
-                )
-                .await?;
-            let attempt = claimed.active_attempt.ok_or("original attempt missing")?;
-            service
-                .deferred(attempt, "actual previous admission was attempted".into())
-                .await?;
-            saved.identity
-        };
-        let log = Arc::new(ChatEventLog::open(
-            root.path(),
-            ChatEventRetention::default(),
-        )?);
-        assert!(log.prove_unclaimed_channel_input(identity).await.is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn stale_boot_observation_does_not_overwrite_a_new_live_claim()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let log = Arc::new(ChatEventLog::open(
-            root.path(),
-            ChatEventRetention::default(),
-        )?);
-        let target = address("boot-live-race");
-        let saved = log
-            .submit_conversation_input(
-                target.clone(),
-                "input".into(),
-                payload(&target, "provider")?,
-            )
-            .await?;
-        let claimed = log
-            .start_selected_conversation_input_checked(
-                saved.identity.clone(),
-                saved.queue_revision,
-                "current-owner".into(),
-                true,
-                None,
-            )
-            .await?;
-        log.mark_channel_input_uncertain_checked(
-            saved.identity.clone(),
-            Some(saved.queue_revision),
-            "stale boot snapshot".into(),
-        )
-        .await?;
-        let (items, complete) = log.channel_input_bindings().await?;
-        assert!(complete);
-        let current = items
-            .iter()
-            .find(|input| input.receipt.identity == saved.identity)
-            .ok_or("current input missing")?;
-        assert_eq!(
-            current.receipt.phase,
-            ConversationInputPhase::AttemptStarted
-        );
-        assert_eq!(current.receipt.attempt_id, claimed.receipt.attempt_id);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn cancelled_service_cannot_acquire_original_atomic_claim()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let log = Arc::new(ChatEventLog::open(
-            root.path(),
-            ChatEventRetention::default(),
-        )?);
-        let target = address("cancelled");
-        let saved = log
-            .submit_conversation_input(
-                target.clone(),
-                "input".into(),
-                payload(&target, "provider")?,
-            )
-            .await?;
-        let cancel = tokio_util::sync::CancellationToken::new();
-        cancel.cancel();
-        assert!(
-            log.start_selected_conversation_input_checked(
-                saved.identity.clone(),
-                saved.queue_revision,
-                "must-not-start".into(),
-                true,
-                Some(cancel)
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(
-            log.prove_unclaimed_channel_input(saved.identity)
-                .await?
-                .receipt
-                .attempt,
-            None
-        );
-        Ok(())
-    }
-}
+#[path = "journal/channel_recovery_tests.rs"]
+mod channel_recovery_tests;
 
 #[cfg(test)]
-mod read_generation_tests {
-    use super::*;
-
-    const WORKSPACE: &str = "read-generation-workspace";
-    const CONVERSATION: &str = "read-generation-conversation";
-
-    fn generation_row_count(
-        database: &echo_agent::sqlite::SqliteDatabase,
-    ) -> Result<usize, String> {
-        read_business(database, |connection| {
-            connection
-                .query_row(
-                    "SELECT COUNT(*) FROM echo_agent_chat_control WHERE control_kind = 'scope_generation'",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(|error| storage_error("count scope generation rows", error))
-        })
-        .map(|count| usize::try_from(count).unwrap_or(0))
-        .map_err(|error| error.to_string())
-    }
-
-    #[test]
-    fn read_only_authority_open_does_not_create_a_missing_scope_generation() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let first = ChatEventLog::open(temp.path(), ChatEventRetention::default())
-            .map_err(|error| error.to_string())?;
-        first
-            .append(
-                WORKSPACE,
-                Some(CONVERSATION),
-                "root",
-                ChatDriverEvent::TurnStatus {
-                    status: "running".to_string(),
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        let database = first
-            .store
-            .get()
-            .map_err(|error| error.to_string())?
-            .database()
-            .clone();
-        let old_generation = first
-            .store
-            .get()
-            .map_err(|error| error.to_string())?
-            .current_generation(WORKSPACE, CONVERSATION)
-            .map_err(|error| error.to_string())?;
-        assert!(old_generation.is_some());
-        assert_eq!(generation_row_count(&database)?, 1);
-
-        // Simulate an incomplete scope: the generation row is gone while the
-        // committed change/control rows remain.
-        write_business(&database, |transaction| {
-            let deleted = transaction
-                .execute(
-                    "DELETE FROM echo_agent_chat_control WHERE control_kind = 'scope_generation'",
-                    [],
-                )
-                .map_err(|error| storage_error("remove scope generation row", error))?;
-            assert_eq!(deleted, 1);
-            Ok(())
-        })
-        .map_err(|error| error.to_string())?;
-        assert_eq!(generation_row_count(&database)?, 0);
-
-        let reader = ChatEventLog::from_database(database.clone()).map_err(|e| e.to_string())?;
-        let result = reader.channel_existing_origin(WORKSPACE, CONVERSATION, "root");
-        assert!(
-            matches!(&result, Err(ChatEventLogError::NativeHistoryReadChanged)),
-            "a read-only authority open must reject a missing scope generation"
-        );
-        assert_eq!(
-            generation_row_count(&database)?,
-            0,
-            "the read path must not write a new generation row"
-        );
-
-        // A write attempt against this incomplete state may materialise a fresh
-        // generation, but the retained coverage publication still names the old
-        // generation. The append must therefore reject the inconsistent witness
-        // instead of silently re-basing it; the original change row stays.
-        let write = reader.append(
-            WORKSPACE,
-            Some(CONVERSATION),
-            "root",
-            ChatDriverEvent::TurnStatus {
-                status: "running".to_string(),
-            },
-        );
-        assert!(
-            write.is_err(),
-            "coverage from another generation must not authorise an append"
-        );
-        assert_eq!(
-            generation_row_count(&database)?,
-            1,
-            "the write path materialises a generation before the coverage check"
-        );
-        let new_generation = reader
-            .store
-            .get()
-            .map_err(|error| error.to_string())?
-            .current_generation(WORKSPACE, CONVERSATION)
-            .map_err(|error| error.to_string())?;
-        assert!(new_generation.is_some());
-        assert_ne!(new_generation, old_generation);
-        let store = reader.store.get().map_err(|error| error.to_string())?;
-        assert_eq!(
-            store
-                .read_changes(WORKSPACE, CONVERSATION, 0, 10)
-                .map_err(|error| error.to_string())?
-                .len(),
-            1,
-            "the rejected append must not add a change row"
-        );
-        assert_eq!(
-            store
-                .latest_change_position(WORKSPACE, CONVERSATION)
-                .map_err(|error| error.to_string())?,
-            1,
-            "the rejected append must not advance the coverage head"
-        );
-
-        // A clean, empty scope still lets the normal write path create its
-        // generation and append from position 1 (the first append in this test
-        // already proved this for the original generation).
-        // `echo_agent_chat_turn.turn_id` is a global PRIMARY KEY (not part of
-        // the workspace/conversation key), so the fresh scope needs its own
-        // root turn id; reusing "root" would collide with the original turn
-        // row and is correctly rejected as another scope's turn.
-        let fresh_workspace = "read-generation-fresh-workspace";
-        reader
-            .append(
-                fresh_workspace,
-                Some("fresh-conversation"),
-                "fresh-root",
-                ChatDriverEvent::TurnStatus {
-                    status: "running".to_string(),
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        assert!(
-            reader
-                .store
-                .get()
-                .map_err(|error| error.to_string())?
-                .current_generation(fresh_workspace, "fresh-conversation")
-                .map_err(|error| error.to_string())?
-                .is_some(),
-            "a fresh scope still creates its generation on the write path"
-        );
-        Ok(())
-    }
-}
+#[path = "journal/read_generation_tests.rs"]
+mod read_generation_tests;

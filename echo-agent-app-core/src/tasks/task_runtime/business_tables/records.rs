@@ -1,9 +1,6 @@
-//! Backend-independent TaskRuntime values and raw-input record encoding.
-//!
-//! Production uses these values with current SQLite rows. The retired file
-//! adapters are compiled only for explicitly isolated mechanism tests.
+//! 任务当前行、回执、事件及原始输入编码。历史可以裁剪，当前事实须能独立核验。
 
-use super::types::{RunInputSnapshot, RuntimeEventKind, RuntimeTaskEvent};
+use super::super::types::{RunInputSnapshot, RuntimeEventKind, RuntimeTaskEvent};
 use chrono::{DateTime, Utc};
 use echo_agent::state::journal::ApplyBatchReceipt;
 use serde::{Deserialize, Serialize};
@@ -145,10 +142,10 @@ pub(crate) enum HistoryProjectionApplyStatus {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RawInputRecord {
-    pub(super) source_sequence: u64,
+pub(in crate::tasks::task_runtime) struct RawInputRecord {
+    pub(in crate::tasks::task_runtime) source_sequence: u64,
     #[serde(serialize_with = "serialize_raw_source_event")]
-    pub(super) event: RuntimeTaskEvent,
+    pub(in crate::tasks::task_runtime) event: RuntimeTaskEvent,
 }
 
 fn serialize_raw_source_event<S: serde::Serializer>(
@@ -182,14 +179,14 @@ pub(crate) struct RawInputHistorySnapshot {
     pub(crate) text: String,
 }
 
-pub(super) fn is_raw_input_event(kind: RuntimeEventKind) -> bool {
+pub(in crate::tasks::task_runtime) fn is_raw_input_event(kind: RuntimeEventKind) -> bool {
     matches!(
         kind,
         RuntimeEventKind::RunInputAccepted | RuntimeEventKind::RunSteerRecorded
     )
 }
 
-/// Stable `echo_agent_task_record.record_id` for one stored raw-input record.
+/// Stable `echo_product_task_record.record_id` for one stored raw-input record.
 ///
 /// The sequence is zero-padded so the row id keeps journal order even when a
 /// reader sorts by `record_id`; `position` still carries the numeric cut.
@@ -238,14 +235,14 @@ pub(crate) fn parse_stored_raw_input_record(
 /// an `RunInputAccepted` fact.
 pub(crate) fn stored_raw_input_snapshot(
     event: &RuntimeTaskEvent,
-) -> Option<super::types::RunInputSnapshot> {
+) -> Option<super::super::types::RunInputSnapshot> {
     (event.event_type == RuntimeEventKind::RunInputAccepted)
         .then(|| event.payload.get("input_snapshot").cloned())
         .flatten()
         .and_then(|value| serde_json::from_value(value).ok())
 }
 
-pub(super) fn validate_raw_input_record(
+pub(in crate::tasks::task_runtime) fn validate_raw_input_record(
     record: &RawInputRecord,
     run_id: &str,
 ) -> Result<(), String> {
@@ -257,7 +254,7 @@ pub(super) fn validate_raw_input_record(
     }
     match record.event.event_type {
         RuntimeEventKind::RunInputAccepted => {
-            let _: super::types::RunInputRole = serde_json::from_value(
+            let _: super::super::types::RunInputRole = serde_json::from_value(
                 record
                     .event
                     .payload

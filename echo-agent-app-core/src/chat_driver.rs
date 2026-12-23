@@ -4291,7 +4291,7 @@ mod tests {
             .and_then(|state| state.continuation)
             .ok_or("continuation missing")?;
         database.transaction_blocking(None, |transaction| {
-            transaction.execute_batch("CREATE TRIGGER reject_usage_current BEFORE INSERT ON echo_agent_task_record BEGIN SELECT RAISE(ABORT,'reject usage current write'); END;")
+            transaction.execute_batch("CREATE TRIGGER reject_usage_current BEFORE INSERT ON echo_product_task_record BEGIN SELECT RAISE(ABORT,'reject usage current write'); END;")
                 .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
         }).map_err(|error| error.to_string())?;
         let sink = std::sync::Arc::new(MockChatSink::default());

@@ -16,7 +16,8 @@ use echo_agent_app_core::api::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 const AGENT_CONTROL: &str = include_str!("../src/agent_control.rs");
-const APP_STATE: &str = include_str!("../src/state/app_state.rs");
+const OPS: &str = include_str!("../src/state/agent_control_ops.rs");
+const WORKSPACE: &str = include_str!("../src/state/workspace_service.rs");
 const DELEGATION: &str = include_str!("../src/delegation_scope.rs");
 const ORDINARY_CONTROL: &str = include_str!("../src/ordinary_invocation_control.rs");
 const SUBAGENT_PROMPT: &str = include_str!("../src/subagent_prompt.rs");
@@ -26,7 +27,7 @@ fn production_paths_wire_the_full_matrix() {
     for operation in ["Spawn", "Resume", "Handoff", "Group"] {
         assert!(AGENT_CONTROL.contains(&format!("AgentControlOperation::{operation}")));
     }
-    assert!(APP_STATE.contains("impl crate::agent_control::AgentControlAppOps"));
+    assert!(OPS.contains("impl crate::agent_control::AgentControlAppOps"));
     // 普通调用的原scope/parent lineage替代已退役节点uplink，不伪造next attempt。
     for source in [
         "subagent_lineage",
@@ -50,7 +51,7 @@ fn production_paths_wire_the_full_matrix() {
     assert!(FACTORY.contains("register_subagent_message_tools"));
     assert!(FACTORY.contains("SubagentMessageTool::invocations_only()"));
     assert!(FACTORY.contains("configure_subagent_work_tools"));
-    assert!(APP_STATE.contains("self.connection.primary_agent()"));
+    assert!(WORKSPACE.contains("self.connection.primary_agent()"));
     assert!(AGENT_CONTROL.contains("validate_ordinary_tool_source"));
     assert!(AGENT_CONTROL.contains("ordinary Agent message source differs from this invocation"));
 }
@@ -241,7 +242,10 @@ async fn production_scenario(root: &Path, mode: &str) -> Result<()> {
     )
     .await?;
     let app = services.app_state.clone();
-    let scoped = app.chat_runtime_for_scope("global").await?;
+    let scoped = app
+        .workspace_access()
+        .chat_runtime_for_scope("global")
+        .await?;
     for conversation in ["leader-conversation", "member-conversation"] {
         scoped
             .ensure_conversation(NewConversation {

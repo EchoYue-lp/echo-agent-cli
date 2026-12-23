@@ -293,7 +293,7 @@ impl DurableAdmissionRouteFixture {
             .foreground_turns
             .bind_lifecycle_retention(&resource_scope);
         let state = Arc::new(state);
-        let runtime = state.current_control_runtime().await?;
+        let runtime = state.workspace_access().current_control_runtime().await?;
         let foreground = state.session.foreground_turns.clone();
         let coordinator = Arc::new(super::ChannelSessionCoordinator::new());
         coordinator.bind_lifecycle_retention(Arc::downgrade(&resource_scope));
@@ -457,6 +457,7 @@ impl DurableAdmissionRouteFixture {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("原初始输入attempt缺失"))?;
         let input_source = state
+            .conversations()
             .bind_user_input_target(&runtime, source, &initial_projection, &run_id, &root_turn)
             .await
             .map_err(anyhow::Error::msg)?;
@@ -628,7 +629,7 @@ async fn actual_gui_shared_consumer_barrier_fault_never_calls_mailbox_and_retain
         DurableAdmissionRouteFixture::new(crate::foreground_turn::ForegroundTurnSurface::Gui)
             .await?;
     let result = async {
-        let service = fixture.state.conversation_inputs();
+        let service = fixture.state.storage.conversation_inputs();
         let address = ConversationInputAddress {
             workspace_id: "global".into(),
             conversation_id: fixture.conversation.clone(),
@@ -657,6 +658,7 @@ async fn actual_gui_shared_consumer_barrier_fault_never_calls_mailbox_and_retain
             .fail_next_input_acceptance_commit_for_test(&fixture.run_id)?;
         let delivered = fixture
             .state
+            .conversations()
             .steer_user_input_for_active_turn(
                 &fixture.foreground,
                 ConversationInputSource::Gui,
@@ -671,6 +673,7 @@ async fn actual_gui_shared_consumer_barrier_fault_never_calls_mailbox_and_retain
             .await?;
         let again = fixture
             .state
+            .conversations()
             .steer_user_input_for_active_turn(
                 &fixture.foreground,
                 ConversationInputSource::Gui,
@@ -738,7 +741,7 @@ async fn actual_session_handler_barrier_fault_retains_input_without_new_model_or
             let address=ConversationInputAddress {workspace_id:"global".into(),conversation_id:fixture.conversation.clone()};
             let item=tokio::time::timeout(std::time::Duration::from_secs(3),async {
                 loop {
-                    let frontier=fixture.state.conversation_inputs().list(&address).await?;
+                    let frontier=fixture.state.storage.conversation_inputs().list(&address).await?;
                     if let Some(item)=frontier.items.into_iter().find(|item|item.receipt.phase==ConversationInputPhase::RecoveryRequired) {
                         break Ok::<_,crate::conversation_input::ConversationInputError>(item);
                     }
@@ -883,7 +886,7 @@ impl WeixinEffectFixture {
         }
         let state = Arc::new(state);
         let factory_state = state.clone();
-        let runtime = state.current_control_runtime().await?;
+        let runtime = state.workspace_access().current_control_runtime().await?;
         let captured = Arc::new(std::sync::Mutex::new(None));
         let captured_for_factory = captured.clone();
         let foreground = crate::foreground_turn::ForegroundTurnControl::default();
@@ -1144,13 +1147,13 @@ async fn retired_workflow_control_rejects_without_catalog_or_execution_and_repla
     ) -> echo_agent::error::Result<(i64, i64)> {
         database.read_blocking(None, |connection| {
             let runs = connection
-                .query_row("SELECT COUNT(*) FROM echo_agent_task_run", [], |row| {
+                .query_row("SELECT COUNT(*) FROM echo_product_task_run", [], |row| {
                     row.get::<_, i64>(0)
                 })
                 .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             let tools = connection
                 .query_row(
-                    "SELECT COUNT(*) FROM echo_agent_tool_execution",
+                    "SELECT COUNT(*) FROM echo_product_tool_execution",
                     [],
                     |row| row.get::<_, i64>(0),
                 )
@@ -1952,7 +1955,7 @@ async fn saved_binding_reopens_into_real_session_and_stale_generation_starts_no_
             original_database_id
         );
         let state = Arc::new(state);
-        let runtime = state.current_control_runtime().await?;
+        let runtime = state.workspace_access().current_control_runtime().await?;
         assert!(
             runtime
                 .chat_events()
@@ -2207,7 +2210,7 @@ async fn run_real_session_steer_recovery_contract(
             Arc::new(crate::chat_event_log::ChatEventLog::from_database(foreign)?);
     }
     let state = Arc::new(state);
-    let runtime = state.current_control_runtime().await?;
+    let runtime = state.workspace_access().current_control_runtime().await?;
     assert_eq!(
         runtime
             .chat_events()
@@ -2554,7 +2557,7 @@ async fn run_real_session_steer_recovery_contract(
     let original_tracked_identity =
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let frontier = state.conversation_inputs().list(&address).await?;
+                let frontier = state.storage.conversation_inputs().list(&address).await?;
                 if let Some(tracked) = frontier.items.iter().find(|input| {
                     super::channel_input_effective_text(&input.payload)
                         .starts_with("actual instruction ")
@@ -2652,7 +2655,7 @@ async fn run_real_session_steer_recovery_contract(
     .map_err(|error| {
         anyhow::anyhow!("24-steer original session close/pump join deadline: {error}")
     })??;
-    let after = state.conversation_inputs().list(&address).await?;
+    let after = state.storage.conversation_inputs().list(&address).await?;
     let original_tracked = after
         .items
         .iter()
@@ -2721,7 +2724,7 @@ async fn forty_deferred_weixin_inputs_release_ingress_and_phone_reply_still_reso
         crate::chat_event_log::ChatEventRetention::default(),
     )?);
     let state = Arc::new(state);
-    let original = state.current_control_runtime().await?;
+    let original = state.workspace_access().current_control_runtime().await?;
     let bound = original.clone();
     // Construct the real producer handle without start: the test never
     // authenticates, polls or sends, and queued values create no HTTP work.
@@ -2832,6 +2835,7 @@ async fn forty_deferred_weixin_inputs_release_ingress_and_phone_reply_still_reso
     let address = super::channel_input_address(original.execution_scope().workspace_id(), &conv);
     assert_eq!(
         state
+            .storage
             .conversation_inputs()
             .list(&address)
             .await?
@@ -2904,6 +2908,7 @@ async fn forty_deferred_weixin_inputs_release_ingress_and_phone_reply_still_reso
     );
     assert_eq!(
         state
+            .storage
             .conversation_inputs()
             .list(&address)
             .await?
@@ -2948,7 +2953,7 @@ async fn weixin_captured_runtime_survives_gui_focus_transition() -> anyhow::Resu
         )),
         crate::product_data_io::ProductDataIoService::new(),
     )?);
-    let original = state.current_control_runtime().await?;
+    let original = state.workspace_access().current_control_runtime().await?;
     let expected = original.execution_scope().workspace_id().to_string();
     let captured = Arc::new(std::sync::Mutex::new(None));
     let factory_captured = captured.clone();
@@ -2986,9 +2991,15 @@ async fn weixin_captured_runtime_survives_gui_focus_transition() -> anyhow::Resu
         .ok_or_else(|| anyhow::anyhow!("channel handler was not constructed"))?;
     // During GUI publication the global resolver deliberately fails closed;
     // the already-admitted channel keeps its original generation receipt.
-    state.set_workspace_transition_for_test(true);
-    assert!(state.workspace_transition_in_progress());
-    assert!(state.current_control_runtime().await.is_err());
+    state.workspace.set_workspace_transition_for_test(true);
+    assert!(state.workspace.workspace_transition_in_progress());
+    assert!(
+        state
+            .workspace_access()
+            .current_control_runtime()
+            .await
+            .is_err()
+    );
     assert_eq!(
         handler
             .control_runtime()
@@ -2997,8 +3008,8 @@ async fn weixin_captured_runtime_survives_gui_focus_transition() -> anyhow::Resu
             .workspace_id(),
         expected
     );
-    state.set_workspace_transition_for_test(false);
-    assert!(!state.workspace_transition_in_progress());
+    state.workspace.set_workspace_transition_for_test(false);
+    assert!(!state.workspace.workspace_transition_in_progress());
     Ok(())
 }
 
@@ -3054,8 +3065,8 @@ async fn channel_pump_and_attachment_preparation_keep_the_captured_physical_owne
     let root = tempfile::tempdir()?;
     let source = state(&root.path().join("source")).await?;
     let default = state(&root.path().join("default")).await?;
-    let captured = source.global_chat_runtime();
-    let current = default.global_chat_runtime();
+    let captured = source.workspace_access().global_chat_runtime();
+    let current = default.workspace_access().global_chat_runtime();
     assert_ne!(
         captured
             .sqlite_database()
@@ -3113,8 +3124,14 @@ async fn channel_pump_and_attachment_preparation_keep_the_captured_physical_owne
         hitl: hitl.clone(),
         gui_hitl_factory: None,
     };
-    default.set_workspace_transition_for_test(true);
-    assert!(default.current_control_runtime().await.is_err());
+    default.workspace.set_workspace_transition_for_test(true);
+    assert!(
+        default
+            .workspace_access()
+            .current_control_runtime()
+            .await
+            .is_err()
+    );
     assert_eq!(
         adapter
             .peek_next_identity()
@@ -3162,7 +3179,7 @@ async fn channel_pump_and_attachment_preparation_keep_the_captured_physical_owne
     );
     assert!(!current.uploads_dir().exists());
     assert!(!current.user_input_spill_dir().exists());
-    default.set_workspace_transition_for_test(false);
+    default.workspace.set_workspace_transition_for_test(false);
     Ok(())
 }
 
@@ -4856,7 +4873,7 @@ async fn actual_cancel_command_cannot_reject_successor_with_reused_request_id() 
         &handler.session_instance.incarnation_id(),
     );
     let surface = super::ChannelSessionCoordinator::surface_id(&handler.session_instance);
-    let runtime = state.current_control_runtime().await?;
+    let runtime = state.workspace_access().current_control_runtime().await?;
     let lease = foreground.begin_scoped(
         runtime.execution_scope().workspace_id(),
         crate::foreground_turn::ForegroundTurnSurface::Channel,
@@ -4948,6 +4965,7 @@ async fn dropped_old_owner_keeps_replacement_in_real_active_map() -> Result<(), 
     )
     .map_err(|error| error.to_string())?;
     let runtime = state
+        .workspace_access()
         .current_control_runtime()
         .await
         .map_err(|error| error.to_string())?;

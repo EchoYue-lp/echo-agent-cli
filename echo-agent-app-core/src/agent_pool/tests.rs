@@ -2779,16 +2779,16 @@ mod tests {
             .map_err(|error| error.to_string())?;
         raw.execute_batch("PRAGMA foreign_keys=ON")
             .map_err(|error| error.to_string())?;
-        let authority_content:String=raw.query_row("SELECT payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='authority' AND record_id='current'",["permanent-terminal-debt"],|row|row.get(0)).map_err(|error|error.to_string())?;
+        let authority_content:String=raw.query_row("SELECT payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind='authority' AND record_id='current'",["permanent-terminal-debt"],|row|row.get(0)).map_err(|error|error.to_string())?;
         let wrong_kind_content: String = raw
             .query_row(
-                "SELECT payload_content_id FROM echo_agent_task_run WHERE run_id=?1",
+                "SELECT payload_content_id FROM echo_product_task_run WHERE run_id=?1",
                 ["permanent-terminal-debt"],
                 |row| row.get(0),
             )
             .map_err(|error| error.to_string())?;
         assert_ne!(authority_content, wrong_kind_content);
-        assert_eq!(raw.execute("UPDATE echo_agent_task_record SET payload_content_id=?1 WHERE run_id=?2 AND record_kind='authority' AND record_id='current' AND payload_content_id=?3",echo_agent::sqlite::rusqlite::params![wrong_kind_content,"permanent-terminal-debt",authority_content]).map_err(|error|error.to_string())?,1);
+        assert_eq!(raw.execute("UPDATE echo_product_task_record SET payload_content_id=?1 WHERE run_id=?2 AND record_kind='authority' AND record_id='current' AND payload_content_id=?3",echo_agent::sqlite::rusqlite::params![wrong_kind_content,"permanent-terminal-debt",authority_content]).map_err(|error|error.to_string())?,1);
         assert!(
             store.get_run_state("permanent-terminal-debt").is_err(),
             "wrong original authority must not be accepted as missing/settled state"
@@ -2827,7 +2827,7 @@ mod tests {
         assert_eq!(store.active_run_driver_receipt_count()?, 2);
         assert!(!released_after_pool.load(Ordering::SeqCst));
         assert_eq!(memory_releases.load(Ordering::SeqCst), 0);
-        assert_eq!(raw.execute("UPDATE echo_agent_task_record SET payload_content_id=?1 WHERE run_id=?2 AND record_kind='authority' AND record_id='current' AND payload_content_id=?3",echo_agent::sqlite::rusqlite::params![authority_content,"permanent-terminal-debt",wrong_kind_content]).map_err(|error|error.to_string())?,1);
+        assert_eq!(raw.execute("UPDATE echo_product_task_record SET payload_content_id=?1 WHERE run_id=?2 AND record_kind='authority' AND record_id='current' AND payload_content_id=?3",echo_agent::sqlite::rusqlite::params![authority_content,"permanent-terminal-debt",wrong_kind_content]).map_err(|error|error.to_string())?,1);
         drop(raw);
         let restored = store
             .get_run_state("permanent-terminal-debt")

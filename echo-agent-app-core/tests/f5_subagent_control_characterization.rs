@@ -459,7 +459,10 @@ async fn production_controls(root: &Path) -> Result<()> {
     )
     .await?;
     let app = services.app_state.clone();
-    let scoped = app.chat_runtime_for_scope("global").await?;
+    let scoped = app
+        .workspace_access()
+        .chat_runtime_for_scope("global")
+        .await?;
     let task_runtime = scoped
         .task_runtime()
         .context("production TaskRuntime absent")?;

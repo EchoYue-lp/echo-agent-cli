@@ -176,7 +176,10 @@ mod tests {
             )),
             crate::product_data_io::ProductDataIoService::new(),
         )?;
-        let runtime = state.chat_runtime_for_scope("global").await?;
+        let runtime = state
+            .workspace_access()
+            .chat_runtime_for_scope("global")
+            .await?;
         let store = runtime
             .task_runtime()
             .ok_or_else(|| anyhow::anyhow!("original runtime missing"))?;

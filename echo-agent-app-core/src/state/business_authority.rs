@@ -1,7 +1,6 @@
 //! 本机业务恢复的单一运行 owner；普通 SQLite 读连接和备份仍可并发。
 
 use std::path::Path;
-use std::sync::OnceLock;
 
 use echo_agent::sqlite::SqliteDatabase;
 use sha2::{Digest, Sha256};
@@ -71,10 +70,7 @@ impl BusinessRuntimeAuthority {
     pub(crate) fn process_epoch(&self) -> &'static str {
         match self.authority.as_ref() {
             Some(authority) => authority.process_epoch(),
-            None => {
-                static MEMORY_EPOCH: OnceLock<String> = OnceLock::new();
-                MEMORY_EPOCH.get_or_init(|| uuid::Uuid::new_v4().to_string())
-            }
+            None => echo_agent::execution::process_epoch(),
         }
     }
 }

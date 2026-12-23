@@ -874,7 +874,7 @@ async fn ordinary_invocation_cursor_and_control_receipt_survive_cold_store_witho
     );
     let (sessions, invocations, commands, graph_tables) = database.read_blocking(None, |connection| {
         let count = |kind:&str| -> echo_agent::error::Result<i64> {
-            connection.query_row("SELECT COUNT(*) FROM echo_agent_task_record WHERE record_kind=?1", [kind], |row| row.get(0))
+            connection.query_row("SELECT COUNT(*) FROM echo_product_task_record WHERE record_kind=?1", [kind], |row| row.get(0))
                 .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
         };
         let graph_tables = connection.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN ('echo_agent_plan_task','echo_agent_task_dependency','echo_agent_subagent_run')", [], |row| row.get::<_,i64>(0))

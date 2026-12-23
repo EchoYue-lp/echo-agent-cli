@@ -104,11 +104,11 @@ mod tests {
     impl FanoutFixture {
         async fn finish(&self) -> Result<(), String> {
             self.state
-                .shutdown_workspace_runtimes()
+                .workspace.shutdown_workspace_runtimes()
                 .await
                 .map_err(|error| error.to_string())?;
             self.seed_pool.shutdown().await?;
-            self.state.shutdown_command_cells().await?;
+            self.state.task_runtime_service().shutdown_command_cells().await?;
             self.state.session.product_data_io.join_shutdown().await
         }
     }
@@ -216,7 +216,7 @@ mod tests {
         let state = Arc::new(state);
         for workspace in &workspaces {
             state
-                .switch_workspace(workspace.clone())
+                .workspace_service().switch_workspace(workspace.clone())
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -234,7 +234,7 @@ mod tests {
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
-        state.shutdown_command_cells().await?;
+        state.task_runtime_service().shutdown_command_cells().await?;
         state.session.product_data_io.begin_shutdown()?;
         let product_data_io = state.session.product_data_io.clone();
         let shutdown = tokio::spawn(async move { product_data_io.join_shutdown().await });
@@ -268,7 +268,7 @@ mod tests {
             .ok_or_else(|| "Hook Test workspace fixture is missing".to_string())?;
         let control = fixture
             .state
-            .workspace_control_for_scope(workspace.id.as_str())
+            .workspace_access().workspace_control_for_scope(workspace.id.as_str())
             .await
             .map_err(|error| error.to_string())?;
         let scope = crate::extension_commands::ExtensionRequestScope::new(
@@ -375,7 +375,7 @@ mod tests {
             hook_test_target(&fixture, 1, "scoped-test-b", "read_file|write_file").await?;
         let current = fixture
             .state
-            .current_product_data()
+            .workspace_access().current_product_data()
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(current.workspace_id(), scope_b.workspace_id);
@@ -508,12 +508,12 @@ mod tests {
             .ok_or_else(|| "switch fixture was absent".to_string())?;
         fixture
             .state
-            .switch_workspace(next)
+            .workspace_service().switch_workspace(next)
             .await
             .map_err(|error| error.to_string())?;
         let current = fixture
             .state
-            .current_product_data()
+            .workspace_access().current_product_data()
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(current.workspace_id(), scope_a.workspace_id);
@@ -637,7 +637,7 @@ mod tests {
         release_tx
             .send(())
             .map_err(|_| "curated promotion barrier owner was dropped".to_string())?;
-        fixture.state.shutdown_command_cells().await?;
+        fixture.state.task_runtime_service().shutdown_command_cells().await?;
         fixture
             .state
             .extension_control
@@ -731,7 +731,7 @@ mod tests {
 
         let old_runtime = fixture
             .state
-            .current_control_runtime()
+            .workspace_access().current_control_runtime()
             .await
             .map_err(|error| error.to_string())?;
         let old_scope = mcp_health_scope_key(&old_runtime).map_err(|error| error.to_string())?;
@@ -764,7 +764,7 @@ mod tests {
 
         fixture
             .state
-            .delete_workspace_owned(&workspace.id)
+            .workspace_service().delete_workspace_owned(&workspace.id)
             .await
             .map_err(|error|format!("delete workspace before ABA: {error}; retired owner counts: host={}, pool={}, agent={}, review={}, memory={}",retired_host.strong_count(),retired_pool.as_ref().map_or(0,std::sync::Weak::strong_count),retired_agent.strong_count(),retired_review.strong_count(),retired_memory.strong_count()))?;
         if let Some(old_manager) = retired_memory.upgrade() {
@@ -805,12 +805,12 @@ mod tests {
             .map_err(|error| error.to_string())?;
         fixture
             .state
-            .switch_workspace(recreated)
+            .workspace_service().switch_workspace(recreated)
             .await
             .map_err(|error| format!("switch to recreated workspace: {error}"))?;
         let new_runtime = fixture
             .state
-            .current_control_runtime()
+            .workspace_access().current_control_runtime()
             .await
             .map_err(|error| error.to_string())?;
         let new_scope = mcp_health_scope_key(&new_runtime).map_err(|error| error.to_string())?;
@@ -908,7 +908,7 @@ mod tests {
         let fixture = fanout_fixture(3).await?;
         let before = fixture
             .state
-            .extension_runtime_targets()
+            .extensions().extension_runtime_targets()
             .await
             .map_err(|error| error.to_string())?;
         let mut existing_agents = Vec::new();
@@ -930,7 +930,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let targets = fixture
             .state
-            .extension_runtime_targets()
+            .extensions().extension_runtime_targets()
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(targets.iter().count(), 4);
@@ -978,12 +978,12 @@ mod tests {
             .map_err(|error| error.to_string())?;
         fixture
             .state
-            .switch_workspace(future_workspace)
+            .workspace_service().switch_workspace(future_workspace)
             .await
             .map_err(|error| error.to_string())?;
         let future_control = fixture
             .state
-            .current_extension_control()
+            .extensions().current_extension_control()
             .await
             .map_err(|error| error.to_string())?;
         assert!(
@@ -1099,7 +1099,7 @@ mod tests {
 
         let product_data = fixture
             .state
-            .current_product_data()
+            .workspace_access().current_product_data()
             .await
             .map_err(|error| error.to_string())?;
         let scope = ExtensionRequestScope::new(
@@ -1216,13 +1216,13 @@ mod tests {
         let service = Arc::clone(&fixture.state.extension_control);
         let control = fixture
             .state
-            .current_extension_control()
+            .extensions().current_extension_control()
             .await
             .map_err(|error| error.to_string())?;
         let authority = control.plugin_runtime();
         let targets = fixture
             .state
-            .extension_runtime_targets()
+            .extensions().extension_runtime_targets()
             .await
             .map_err(|error| error.to_string())?;
         let follower = targets
@@ -1291,7 +1291,7 @@ mod tests {
         );
         let targets = fixture
             .state
-            .extension_runtime_targets()
+            .extensions().extension_runtime_targets()
             .await
             .map_err(|error| error.to_string())?;
         for target in targets.iter() {
@@ -1311,7 +1311,7 @@ mod tests {
         let fixture = fanout_fixture(1).await?;
         let control = fixture
             .state
-            .current_extension_control()
+            .extensions().current_extension_control()
             .await
             .map_err(|error| error.to_string())?;
         let hook_dir = control.project_root().join(".echo");
@@ -1381,7 +1381,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let targets = fixture
             .state
-            .extension_runtime_targets()
+            .extensions().extension_runtime_targets()
             .await
             .map_err(|error| error.to_string())?;
         for target in targets.iter() {
@@ -1404,7 +1404,7 @@ mod tests {
         let service = Arc::clone(&fixture.state.extension_control);
         let target = fixture
             .state
-            .current_extension_control()
+            .extensions().current_extension_control()
             .await
             .map_err(|error| error.to_string())?;
         let runtime = target.plugin_runtime();
@@ -1456,7 +1456,7 @@ mod tests {
             .ok_or_else(|| "switch target fixture missing".to_string())?;
         let (entered, release) = fixture
             .state
-            .park_next_workspace_control_acquire_for_test()?;
+            .workspace.park_next_workspace_control_acquire_for_test()?;
         let read_state = Arc::clone(&fixture.state);
         let read = tokio::spawn(async move {
             read_state
@@ -1468,7 +1468,7 @@ mod tests {
             .await
             .map_err(|_| "plugin read did not enter control acquisition".to_string())?;
         let switch_state = Arc::clone(&fixture.state);
-        let switch = tokio::spawn(async move { switch_state.switch_workspace(next).await });
+        let switch = tokio::spawn(async move { switch_state.workspace_service().switch_workspace(next).await });
         release
             .send(())
             .map_err(|_| "plugin read control release was dropped".to_string())?;
@@ -1497,7 +1497,7 @@ mod tests {
         let expected = workspace_id.to_string();
         let (entered, release) = fixture
             .state
-            .park_next_workspace_control_acquire_for_test()?;
+            .workspace.park_next_workspace_control_acquire_for_test()?;
         let read_state = Arc::clone(&fixture.state);
         let read = tokio::spawn(async move {
             read_state
@@ -1511,7 +1511,7 @@ mod tests {
         let evict_state = Arc::clone(&fixture.state);
         let evict = tokio::spawn(async move {
             evict_state
-                .evict_workspace_runtime_if_idle_for_test(&workspace_id)
+                .workspace.evict_workspace_runtime_if_idle_for_test(&workspace_id)
                 .await
         });
         tokio::task::yield_now().await;

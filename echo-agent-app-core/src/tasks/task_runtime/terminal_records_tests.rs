@@ -85,7 +85,7 @@ fn receipt(answer: Option<String>) -> anyhow::Result<TurnReceipt> {
 fn prune(database: &SqliteDatabase) -> anyhow::Result<()> {
     database.transaction_blocking(None, |tx| {
         tx.execute(
-            "DELETE FROM echo_agent_task_record WHERE record_kind='event'",
+            "DELETE FROM echo_product_task_record WHERE record_kind='event'",
             [],
         )
         .map(|_| ())
@@ -146,7 +146,7 @@ async fn light_result_sql_refusal_rolls_back_turn_and_run_terminal() -> anyhow::
     let (database, store) = open(root.path())?;
     admit(&store, "run")?;
     assert_no_graph(&database)?;
-    database.transaction_blocking(None,|tx|tx.execute_batch("CREATE TRIGGER refuse_direct BEFORE INSERT ON echo_agent_task_record WHEN NEW.record_kind='direct_result' BEGIN SELECT RAISE(ABORT,'original result refusal'); END;")
+    database.transaction_blocking(None,|tx|tx.execute_batch("CREATE TRIGGER refuse_direct BEFORE INSERT ON echo_product_task_record WHEN NEW.record_kind='direct_result' BEGIN SELECT RAISE(ABORT,'original result refusal'); END;")
         .map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
     let receipt = receipt(Some("original result".into()))?;
     assert!(
@@ -274,7 +274,7 @@ fn native_fact_point_identity_survives_concurrent_handles_and_history_pruning() 
             .map_err(|_| anyhow::anyhow!("original producer panicked"))??;
     }
     let seq = first
-        .shadow
+        .repository
         .current_native_fact("run", &id)?
         .ok_or_else(|| anyhow::anyhow!("current native fact missing"))?
         .seq;
@@ -287,7 +287,7 @@ fn native_fact_point_identity_survives_concurrent_handles_and_history_pruning() 
     assert!(store.list_events("run", 0)?.is_empty());
     assert_eq!(
         store
-            .shadow
+            .repository
             .current_native_fact("run", &id)?
             .ok_or_else(|| anyhow::anyhow!("native fact missing after reopen"))?
             .seq,
@@ -299,7 +299,7 @@ fn native_fact_point_identity_survives_concurrent_handles_and_history_pruning() 
         original.pointer("/agent_envelope/event_id")
     );
     assert!(record_primary_native(&store, "run", conflict).is_err());
-    let count=database.read_blocking(None,|tx|tx.query_row("SELECT count(*) FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='native_fact'",params!["run"],|row|row.get::<_,i64>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+    let count=database.read_blocking(None,|tx|tx.query_row("SELECT count(*) FROM echo_product_task_record WHERE run_id=?1 AND record_kind='native_fact'",params!["run"],|row|row.get::<_,i64>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
     assert_eq!(count, 1);
     Ok(())
 }
@@ -343,7 +343,7 @@ async fn direct_result_reuses_native_fact_content_after_history_pruning() -> any
     .await
     .map_err(anyhow::Error::msg)?;
     let stored = store
-        .shadow
+        .repository
         .current_direct_result("run", "turn")?
         .ok_or_else(|| anyhow::anyhow!("direct current missing"))?;
     assert_eq!(
@@ -381,7 +381,7 @@ fn turn_receipt_without_direct_result_stays_nonterminal_after_history_pruning() 
         let (database, store) = open(root.path())?;
         admit(&store, "run")?;
         let expected_progress = Some(("run:no-progress".to_string(), false));
-        assert_eq!(store.shadow.current_progress("run")?, expected_progress);
+        assert_eq!(store.repository.current_progress("run")?, expected_progress);
         let (database, store) = if trimmed {
             prune(&database)?;
             drop(store);
@@ -393,7 +393,7 @@ fn turn_receipt_without_direct_result_stays_nonterminal_after_history_pruning() 
         if trimmed {
             assert!(store.list_events("run", 0)?.is_empty());
         }
-        assert_eq!(store.shadow.current_progress("run")?, expected_progress);
+        assert_eq!(store.repository.current_progress("run")?, expected_progress);
         let current = store.finish_run_turn(
             "run",
             store::RunTurnCompletion {
@@ -474,7 +474,7 @@ fn real_artifact_progress_clears_stall_after_history_pruning() -> anyhow::Result
             store::RunTurnClaimOutcome::Started(_)
         ));
         assert_eq!(
-            store.shadow.current_progress("run")?,
+            store.repository.current_progress("run")?,
             Some(("run:no-progress".into(), false))
         );
 
@@ -504,7 +504,7 @@ fn real_artifact_progress_clears_stall_after_history_pruning() -> anyhow::Result
         };
         store.add_artifact(&artifact)?;
         let actual_progress = store
-            .shadow
+            .repository
             .current_progress("run")?
             .ok_or_else(|| anyhow::anyhow!("actual progress authority missing"))?;
         assert!(actual_progress.1);
@@ -525,7 +525,7 @@ fn real_artifact_progress_clears_stall_after_history_pruning() -> anyhow::Result
             assert!(store.list_events("run", 0)?.is_empty());
         }
         assert_eq!(
-            store.shadow.current_progress("run")?,
+            store.repository.current_progress("run")?,
             Some(actual_progress.clone())
         );
         let artifacts = store.list_artifacts("run")?;
@@ -577,7 +577,7 @@ fn real_artifact_progress_clears_stall_after_history_pruning() -> anyhow::Result
             store::RunTurnClaimOutcome::Started(_)
         ));
         assert_eq!(
-            store.shadow.current_progress("run")?,
+            store.repository.current_progress("run")?,
             Some((actual_progress.0.clone(), false))
         );
         let restarted = store.finish_run_turn(
@@ -701,7 +701,7 @@ async fn original_direct_text_is_shared_without_hidden_note_or_terminal_copies()
         );
         database.transaction_blocking(None,|tx|{
             let foreign=echo_agent::sqlite::put_text(tx,"valid unrelated replacement")?;
-            tx.execute("UPDATE echo_agent_task_record SET payload_content_id=?1 WHERE run_id='run' AND record_kind IN ('native_body','direct_body')",[foreign]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))
+            tx.execute("UPDATE echo_product_task_record SET payload_content_id=?1 WHERE run_id='run' AND record_kind IN ('native_body','direct_body')",[foreign]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))
         })?;
         assert!(
             store.direct_run_result("run").is_err(),
@@ -794,7 +794,7 @@ fn child_native(
     )
 }
 fn call_state(database: &SqliteDatabase, run: &str, execution: &str) -> anyhow::Result<String> {
-    Ok(database.read_blocking(None,|tx|tx.query_row("SELECT hex(r.revision)||quote(r.payload_content_id)||quote(a.status)||hex(a.position)||quote(a.payload_content_id)||(SELECT payload_content_id FROM echo_agent_task_record WHERE run_id=r.run_id AND record_kind='authority' AND record_id='current')||(SELECT count(*) FROM echo_agent_task_record WHERE run_id=r.run_id)||(SELECT count(*) FROM echo_agent_task_operation_receipt WHERE run_id=r.run_id)||(SELECT count(*) FROM echo_agent_content_blob) FROM echo_agent_task_run r JOIN echo_agent_task_record a ON a.run_id=r.run_id AND a.record_kind='agent_invocation' WHERE r.run_id=?1 AND a.record_id=?2",params![run,execution],|row|row.get::<_,String>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?)
+    Ok(database.read_blocking(None,|tx|tx.query_row("SELECT hex(r.revision)||quote(r.payload_content_id)||quote(a.status)||hex(a.position)||quote(a.payload_content_id)||(SELECT payload_content_id FROM echo_product_task_record WHERE run_id=r.run_id AND record_kind='authority' AND record_id='current')||(SELECT count(*) FROM echo_product_task_record WHERE run_id=r.run_id)||(SELECT count(*) FROM echo_product_task_operation_receipt WHERE run_id=r.run_id)||(SELECT count(*) FROM echo_agent_content_blob) FROM echo_product_task_run r JOIN echo_product_task_record a ON a.run_id=r.run_id AND a.record_kind='agent_invocation' WHERE r.run_id=?1 AND a.record_id=?2",params![run,execution],|row|row.get::<_,String>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?)
 }
 
 #[test]
@@ -826,7 +826,7 @@ fn ordinary_call_current_source_reuses_native_and_result_references_after_prunin
             .to_string();
         record_child_native(&store, "run", execution, payload)?;
         let native = store
-            .shadow
+            .repository
             .current_native_fact("run", &event_id)?
             .ok_or_else(|| anyhow::anyhow!("actual current native source missing"))?;
         assert_eq!(native.step_id.as_deref(), Some(execution));
@@ -858,7 +858,7 @@ fn ordinary_call_current_source_reuses_native_and_result_references_after_prunin
             "ordinary current references cannot hide another original native/result body"
         );
     }
-    let aliased:bool=database.read_blocking(None,|tx|tx.query_row("SELECT s.payload_content_id=e.payload_content_id FROM echo_agent_task_record s JOIN echo_agent_task_record e ON e.run_id=s.run_id AND e.record_kind='event' AND e.position=s.position WHERE s.run_id='run' AND s.record_kind='native_fact' AND s.record_id=?1",[&event_ids[0]],|row|row.get(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+    let aliased:bool=database.read_blocking(None,|tx|tx.query_row("SELECT s.payload_content_id=e.payload_content_id FROM echo_product_task_record s JOIN echo_product_task_record e ON e.run_id=s.run_id AND e.record_kind='event' AND e.position=s.position WHERE s.run_id='run' AND s.record_kind='native_fact' AND s.record_id=?1",[&event_ids[0]],|row|row.get(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
     assert!(
         aliased,
         "native current pins the same already encoded original event"
@@ -875,7 +875,7 @@ fn ordinary_call_current_source_reuses_native_and_result_references_after_prunin
             )?,
             *value
         );
-        let original_status=database.read_blocking(None,|tx|tx.query_row("SELECT status FROM echo_agent_task_record WHERE run_id='run' AND record_kind='agent_invocation' AND record_id=?1",[execution],|row|row.get::<_,String>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+        let original_status=database.read_blocking(None,|tx|tx.query_row("SELECT status FROM echo_product_task_record WHERE run_id='run' AND record_kind='agent_invocation' AND record_id=?1",[execution],|row|row.get::<_,String>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
         for invalid in [
             None::<String>,
             Some(if original_status == "settled" {
@@ -887,7 +887,7 @@ fn ordinary_call_current_source_reuses_native_and_result_references_after_prunin
             Some("not-a-status".into()),
             Some("overflow:18446744073709551616".into()),
         ] {
-            database.transaction_blocking(None,|tx|tx.execute("UPDATE echo_agent_task_record SET status=?1 WHERE run_id='run' AND record_kind='agent_invocation' AND record_id=?2",params![invalid,execution]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+            database.transaction_blocking(None,|tx|tx.execute("UPDATE echo_product_task_record SET status=?1 WHERE run_id='run' AND record_kind='agent_invocation' AND record_id=?2",params![invalid,execution]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
             assert!(
                 AgentInvocationStore::read_execution(&store, execution).is_err(),
                 "valid typed body cannot authorize a mismatched current state tag"
@@ -914,13 +914,13 @@ fn ordinary_call_current_source_reuses_native_and_result_references_after_prunin
                 "refusal cannot advance head, current rows, receipts or content"
             );
         }
-        database.transaction_blocking(None,|tx|tx.execute("UPDATE echo_agent_task_record SET status=?1 WHERE run_id='run' AND record_kind='agent_invocation' AND record_id=?2",params![original_status,execution]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+        database.transaction_blocking(None,|tx|tx.execute("UPDATE echo_product_task_record SET status=?1 WHERE run_id='run' AND record_kind='agent_invocation' AND record_id=?2",params![original_status,execution]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
     }
-    let original_position:Vec<u8>=database.read_blocking(None,|tx|tx.query_row("SELECT position FROM echo_agent_task_record WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-a'",[],|row|row.get(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+    let original_position:Vec<u8>=database.read_blocking(None,|tx|tx.query_row("SELECT position FROM echo_product_task_record WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-a'",[],|row|row.get(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
     let wrong_revision = echo_agent::sqlite::decode_sequence(&original_position)?
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("original entity revision overflow"))?;
-    database.transaction_blocking(None,|tx|tx.execute("UPDATE echo_agent_task_record SET position=?1 WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-a'",[echo_agent::sqlite::encode_sequence(wrong_revision).to_vec()]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+    database.transaction_blocking(None,|tx|tx.execute("UPDATE echo_product_task_record SET position=?1 WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-a'",[echo_agent::sqlite::encode_sequence(wrong_revision).to_vec()]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
     assert!(
         AgentInvocationStore::read_execution(&store, "execution-a").is_err(),
         "a valid u64 revision for a different current value cannot replace the original source revision"
@@ -942,9 +942,9 @@ fn ordinary_call_current_source_reuses_native_and_result_references_after_prunin
         .is_err()
     );
     assert_eq!(call_state(&database, "run", "execution-a")?, before);
-    database.transaction_blocking(None,|tx|tx.execute("UPDATE echo_agent_task_record SET position=?1 WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-a'",[original_position]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
-    let original_reference=database.read_blocking(None,|tx|tx.query_row("SELECT payload_content_id FROM echo_agent_task_record WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-a'",[],|row|row.get::<_,String>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
-    database.transaction_blocking(None,|tx|tx.execute("UPDATE echo_agent_task_record SET payload_content_id=(SELECT payload_content_id FROM echo_agent_task_record WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-b') WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-a'",[]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+    database.transaction_blocking(None,|tx|tx.execute("UPDATE echo_product_task_record SET position=?1 WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-a'",[original_position]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+    let original_reference=database.read_blocking(None,|tx|tx.query_row("SELECT payload_content_id FROM echo_product_task_record WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-a'",[],|row|row.get::<_,String>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+    database.transaction_blocking(None,|tx|tx.execute("UPDATE echo_product_task_record SET payload_content_id=(SELECT payload_content_id FROM echo_product_task_record WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-b') WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-a'",[]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
     assert!(
         AgentInvocationStore::read_execution(&store, "execution-a").is_err(),
         "valid canonical foreign source must not replace original execution"
@@ -966,7 +966,7 @@ fn ordinary_call_current_source_reuses_native_and_result_references_after_prunin
         .is_err()
     );
     assert_eq!(call_state(&database, "run", "execution-a")?, before);
-    database.transaction_blocking(None,|tx|tx.execute("UPDATE echo_agent_task_record SET payload_content_id=?1 WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-a'",[original_reference]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+    database.transaction_blocking(None,|tx|tx.execute("UPDATE echo_product_task_record SET payload_content_id=?1 WHERE run_id='run' AND record_kind='agent_invocation' AND record_id='execution-a'",[original_reference]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
     let calls =
         AgentInvocationStore::bind(store.clone(), "run", database.product_data_generation())?;
     for (execution, outcome) in [
@@ -1132,7 +1132,7 @@ fn admitted_call_missing_both_current_metadata_rows_cannot_reinitialize_after_pr
             .call("physical-execution")?
             .ok_or_else(|| anyhow::anyhow!("original call missing"))?;
         prune(&database)?;
-        database.transaction_blocking(None,|tx|tx.execute("DELETE FROM echo_agent_task_record WHERE run_id='run' AND ((record_kind='session_active_invocation' AND record_id='session-physical-execution') OR (record_kind='agent_invocation_link' AND record_id='physical-execution'))",[]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+        database.transaction_blocking(None,|tx|tx.execute("DELETE FROM echo_product_task_record WHERE run_id='run' AND ((record_kind='session_active_invocation' AND record_id='session-physical-execution') OR (record_kind='agent_invocation_link' AND record_id='physical-execution'))",[]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
         let before = call_state(&database, "run", "physical-execution")?;
         assert!(calls.call("physical-execution").is_err());
         assert!(
@@ -1188,7 +1188,7 @@ fn admitted_call_missing_both_current_metadata_rows_cannot_reinitialize_after_pr
             .is_err()
         );
         assert_eq!(call_state(&database, "run", "physical-execution")?, before);
-        let missing:i64=database.read_blocking(None,|tx|tx.query_row("SELECT count(*) FROM echo_agent_task_record WHERE run_id='run' AND ((record_kind='session_active_invocation' AND record_id='session-physical-execution') OR (record_kind='agent_invocation_link' AND record_id='physical-execution'))",[],|row|row.get(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+        let missing:i64=database.read_blocking(None,|tx|tx.query_row("SELECT count(*) FROM echo_product_task_record WHERE run_id='run' AND ((record_kind='session_active_invocation' AND record_id='session-physical-execution') OR (record_kind='agent_invocation_link' AND record_id='physical-execution'))",[],|row|row.get(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
         assert_eq!(
             missing, 0,
             "refused late producer must not reinitialize either missing metadata row"
@@ -1235,7 +1235,7 @@ fn physical_invocation_primary_key_cannot_be_reparented_to_another_run() -> anyh
 }
 
 fn owner_probe_state(database: &SqliteDatabase, run_id: &str) -> anyhow::Result<String> {
-    Ok(database.read_blocking(None,|tx|tx.query_row("SELECT hex(revision)||quote(payload_content_id)||(SELECT payload_content_id FROM echo_agent_task_record WHERE run_id=r.run_id AND record_kind='authority' AND record_id='current')||(SELECT payload_content_id FROM echo_agent_task_record WHERE run_id=r.run_id AND record_kind='fold_residual' AND record_id='current')||(SELECT count(*) FROM echo_agent_task_record WHERE run_id=r.run_id)||(SELECT count(*) FROM echo_agent_task_operation_receipt WHERE run_id=r.run_id) FROM echo_agent_task_run r WHERE run_id=?1",[run_id],|row|row.get::<_,String>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?)
+    Ok(database.read_blocking(None,|tx|tx.query_row("SELECT hex(revision)||quote(payload_content_id)||(SELECT payload_content_id FROM echo_product_task_record WHERE run_id=r.run_id AND record_kind='authority' AND record_id='current')||(SELECT payload_content_id FROM echo_product_task_record WHERE run_id=r.run_id AND record_kind='fold_residual' AND record_id='current')||(SELECT count(*) FROM echo_product_task_record WHERE run_id=r.run_id)||(SELECT count(*) FROM echo_product_task_operation_receipt WHERE run_id=r.run_id) FROM echo_product_task_run r WHERE run_id=?1",[run_id],|row|row.get::<_,String>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?)
 }
 
 #[tokio::test]
@@ -1312,7 +1312,7 @@ fn current_process_owner_probe_rejects_unknown_or_damaged_source_and_keeps_names
             .has_current_process_unsettled_owner("missing")
             .is_err()
     );
-    let current = store.shadow.owner_process_epoch()?;
+    let current = store.repository.owner_process_epoch()?;
     let previous = uuid::Uuid::new_v4().to_string();
     assert_ne!(current, previous);
     for (run, epoch, workspace, expect_error, expected) in [
@@ -1344,7 +1344,7 @@ fn current_process_owner_probe_rejects_unknown_or_damaged_source_and_keeps_names
             "task",
             AttendedMode::Attended,
         )?;
-        store.shadow.append_event_line_with_receipt(run,None,RuntimeEventKind::RecoveryBlocked,serde_json::json!({"physical_owner_intent":{"run_id":run,"owner_id":format!("original-{run}"),"execution_id":null,"workspace_id":workspace,"process_epoch":epoch,"physical_terminal_observed":run=="same-unacked"}}))?;
+        store.repository.append_event_line_with_receipt(run,None,RuntimeEventKind::RecoveryBlocked,serde_json::json!({"physical_owner_intent":{"run_id":run,"owner_id":format!("original-{run}"),"execution_id":null,"workspace_id":workspace,"process_epoch":epoch,"physical_terminal_observed":run=="same-unacked"}}))?;
         let before = owner_probe_state(&database, run)?;
         let result = store.has_current_process_unsettled_owner(run);
         if expect_error {
@@ -1371,7 +1371,7 @@ fn current_process_owner_probe_rejects_unknown_or_damaged_source_and_keeps_names
         "task",
         AttendedMode::Attended,
     )?;
-    store.shadow.append_event_line_with_receipt("damaged",None,RuntimeEventKind::RecoveryBlocked,serde_json::json!({"physical_owner_intent":{"run_id":"damaged","owner_id":"","workspace_id":"test","process_epoch":current}}))?;
+    store.repository.append_event_line_with_receipt("damaged",None,RuntimeEventKind::RecoveryBlocked,serde_json::json!({"physical_owner_intent":{"run_id":"damaged","owner_id":"","workspace_id":"test","process_epoch":current}}))?;
     assert!(
         store
             .has_current_process_unsettled_owner("damaged")
@@ -1471,7 +1471,7 @@ async fn shutdown_cancelled_or_failed_direct_turn_keeps_receipt_and_boot_pause()
         );
         assert_no_graph(&database)?;
         let event = store
-            .shadow
+            .repository
             .current_direct_result("run", "turn")?
             .ok_or_else(|| anyhow::anyhow!("original terminal fact missing"))?;
         if failed {

@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use super::super::event_rebuild::EventFoldState;
 use super::super::types::{RunStateSnapshot, TaskRun, TaskRunExecutionProfile};
 
-/// Stable `echo_agent_task_record.record_kind` values owned by this module.
+/// Stable `echo_product_task_record.record_kind` values owned by this module.
 ///
 /// A record kind names one finite fact family, so a reader can page one family
 /// (`artifact`, `review`) without loading unrelated rows and without treating
@@ -45,7 +45,7 @@ pub(crate) enum TaskRecordKind {
     /// Original primary-turn terminal/result, retaining its terminal blob.
     DirectResult,
     /// 05e: 终态结算同事务写下的显式通知义务资格。只表示「待登记义务」；
-    /// 发送阶段与回执仍唯一归 `echo_agent_delivery*` / DeliveryStore。
+    /// 发送阶段与回执仍唯一归 `echo_product_notification_obligation*` / DeliveryStore。
     ResultNotice,
     /// Run deletion tombstone: the rows stay, every later write fails.
     Deletion,
@@ -73,7 +73,7 @@ impl TaskRecordKind {
 
 /// Stable record id of one committed event row.
 ///
-/// `echo_agent_task_record` is keyed by `(run_id, record_kind, record_id)` and
+/// `echo_product_task_record` is keyed by `(run_id, record_kind, record_id)` and
 /// `record_id` is TEXT, so the journal sequence is written as a fixed-width
 /// zero-padded decimal: unique per run, identical for the same sequence, and
 /// lexicographically ordered exactly like the numeric sequence it encodes (the
@@ -100,7 +100,7 @@ pub(crate) struct TaskRuntimeAuthorityRecord {
     pub(crate) conversation_id: String,
     /// Highest journal sequence folded into this state.
     pub(crate) head_sequence: u64,
-    /// Committed run revision (the CAS token of `echo_agent_task_run`).
+    /// Committed run revision (the CAS token of `echo_product_task_run`).
     pub(crate) revision: u64,
     /// Scope/workspace that owns the run, so a moved database is detectable.
     pub(crate) scope_id: String,

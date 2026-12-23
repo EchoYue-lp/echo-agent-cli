@@ -153,7 +153,7 @@ pub(crate) async fn join_application_lifecycle(
                 &mut receipt,
                 state.join_analysis_run_shutdown().await,
             );
-            if let Err(error) = state.shutdown_model_mutations().await {
+            if let Err(error) = state.config.shutdown_model_mutations().await {
                 receipt.record("model mutations", error);
             }
         }
@@ -187,7 +187,7 @@ pub(crate) async fn join_application_lifecycle(
             receipt.record("background reviews", error);
         }
         if let Some(state) = owner.app_state.as_ref()
-            && let Err(error) = state.join_workspace_transition().await
+            && let Err(error) = state.workspace.join_workspace_transition().await
         {
             receipt.record("workspace transition", error);
         }
@@ -195,7 +195,7 @@ pub(crate) async fn join_application_lifecycle(
     // Re-observe the original slot on every real continuation poll. A
     // previous observation does not settle this dependency of Agent close.
     let scheduler_uncertain = if let Some(state) = owner.app_state.as_ref() {
-        match state.shutdown_scheduler().await {
+        match state.scheduler.shutdown().await {
             Ok(()) => false,
             Err(error) => {
                 receipt.record_retained("scheduler", error);
@@ -238,7 +238,7 @@ pub(crate) async fn join_application_lifecycle(
         // Bootstrap rollback has no AppState yet. The command service owns a
         // ProductData flow, so both paths must settle it before the aggregate join.
         if let Some(state) = owner.app_state.as_ref() {
-            if let Err(error) = state.shutdown_command_cells().await {
+            if let Err(error) = state.task_runtime_service().shutdown_command_cells().await {
                 receipt.record("command cells", error);
             }
         } else if let Some(runtime) = owner.command_cell_runtime.as_ref()
@@ -345,7 +345,7 @@ pub(crate) async fn join_application_lifecycle(
         let _ = started.send(());
     }
     if let Some(state) = owner.app_state.as_ref()
-        && let Err(error) = state.shutdown_workspace_runtimes().await
+        && let Err(error) = state.workspace.shutdown_workspace_runtimes().await
     {
         receipt.record("workspace runtimes", error);
     }
@@ -378,82 +378,4 @@ pub(crate) async fn join_application_lifecycle(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-
-    #[tokio::test]
-    async fn shutdown_order_is_two_phase_and_never_skips_a_later_owner() {
-        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-        let mut owner = ApplicationLifecycleOwner::new(tokio_util::sync::CancellationToken::new());
-
-        let begin_order = Arc::clone(&order);
-        let join_order = Arc::clone(&order);
-        owner.track_external_owner(
-            "first",
-            move || {
-                begin_order.lock().unwrap().push("begin:first");
-                Ok(())
-            },
-            async move {
-                join_order.lock().unwrap().push("join:first");
-                Ok(())
-            },
-        );
-
-        let begin_order = Arc::clone(&order);
-        let join_order = Arc::clone(&order);
-        owner.track_external_owner(
-            "failing",
-            move || {
-                begin_order.lock().unwrap().push("begin:failing");
-                Err("injected begin failure".to_string())
-            },
-            async move {
-                join_order.lock().unwrap().push("join:failing");
-                Err("injected join failure".to_string())
-            },
-        );
-
-        let begin_order = Arc::clone(&order);
-        let join_order = Arc::clone(&order);
-        owner.track_external_owner(
-            "last",
-            move || {
-                begin_order.lock().unwrap().push("begin:last");
-                Ok(())
-            },
-            async move {
-                join_order.lock().unwrap().push("join:last");
-                Ok(())
-            },
-        );
-
-        let receipt = owner.begin_shutdown(ApplicationLifecycleReason::Shutdown, None);
-        let begins: [&str; 3] = ["begin:first", "begin:failing", "begin:last"];
-        assert_eq!(
-            order.lock().unwrap().as_slice(),
-            begins.as_slice(),
-            "phase one must begin every external owner without awaiting any join"
-        );
-        assert_eq!(receipt.failures.len(), 1);
-        assert_eq!(receipt.failures[0].owner, "failing");
-
-        let receipt = owner.join(receipt).await;
-        let phased: [&str; 6] = [
-            "begin:first",
-            "begin:failing",
-            "begin:last",
-            "join:first",
-            "join:failing",
-            "join:last",
-        ];
-        assert_eq!(
-            order.lock().unwrap().as_slice(),
-            phased.as_slice(),
-            "a failed owner must not skip later joins"
-        );
-        assert_eq!(receipt.failures.len(), 2);
-        assert!(receipt.continuation.is_none());
-    }
-}
+mod tests;

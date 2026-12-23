@@ -1134,7 +1134,10 @@ mod tests {
         let mut scopes = Vec::new();
         scopes.push((
             "global".to_string(),
-            state.chat_runtime_for_scope("global").await?,
+            state
+                .workspace_access()
+                .chat_runtime_for_scope("global")
+                .await?,
         ));
         for (name, directory) in [
             ("06a-budget-a", "workspace-a"),
@@ -1149,7 +1152,10 @@ mod tests {
             )?;
             scopes.push((
                 name.to_string(),
-                state.chat_runtime_for_scope(workspace.id.as_str()).await?,
+                state
+                    .workspace_access()
+                    .chat_runtime_for_scope(workspace.id.as_str())
+                    .await?,
             ));
         }
 

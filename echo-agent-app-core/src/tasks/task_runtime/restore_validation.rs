@@ -44,14 +44,14 @@ pub(crate) fn validate_current_records(connection: &Connection) -> Result<RunRes
         database_id,
         product_data_generation: generation,
         runs: u64::try_from(connection.query_row(
-            "SELECT COUNT(*) FROM echo_agent_task_run",
+            "SELECT COUNT(*) FROM echo_product_task_run",
             [],
             |row| row.get::<_, i64>(0),
         )?)?,
         validated_records: BTreeMap::new(),
     };
     let mut statement = connection.prepare(
-        "SELECT record_kind,COUNT(*) FROM echo_agent_task_record WHERE record_kind<>'work_todo' GROUP BY record_kind ORDER BY record_kind",
+        "SELECT record_kind,COUNT(*) FROM echo_product_task_record WHERE record_kind<>'work_todo' GROUP BY record_kind ORDER BY record_kind",
     )?;
     let counts = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -102,7 +102,7 @@ pub(crate) fn validate_current_records(connection: &Connection) -> Result<RunRes
     let todos = validate_session_todos(connection)?;
     report.validated_records.insert("work_todo".into(), todos);
     let tools: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM echo_agent_tool_execution",
+        "SELECT COUNT(*) FROM echo_product_tool_execution",
         [],
         |row| row.get(0),
     )?;
@@ -123,7 +123,7 @@ fn validate_invocation_restore_records(
         let duplicate: Option<(String, String, i64)> = connection
             .query_row(
                 "SELECT r.workspace_id,t.record_id,COUNT(*) \
-                 FROM echo_agent_task_record t JOIN echo_agent_task_run r ON r.run_id=t.run_id \
+                 FROM echo_product_task_record t JOIN echo_product_task_run r ON r.run_id=t.run_id \
                  WHERE t.record_kind=?1 \
                  GROUP BY r.workspace_id,t.record_id HAVING COUNT(*)>1 LIMIT 1",
                 [kind],
@@ -135,7 +135,7 @@ fn validate_invocation_restore_records(
         }
     }
     let mut statement = connection.prepare(
-        "SELECT run_id,record_kind,record_id FROM echo_agent_task_record \
+        "SELECT run_id,record_kind,record_id FROM echo_product_task_record \
          WHERE record_kind IN ('agent_session','session_active_invocation','agent_invocation', \
            'agent_invocation_result','agent_invocation_link','agent_invocation_command') \
          ORDER BY run_id,record_kind,record_id",
@@ -178,7 +178,7 @@ fn validate_invocation_restore_records(
 
 fn validate_session_todos(connection: &Connection) -> Result<u64> {
     let mut statement = connection.prepare(
-        "SELECT conversation_id,todo_id,status,revision,payload_content_id FROM echo_agent_work_todo ORDER BY conversation_id,todo_id",
+        "SELECT conversation_id,todo_id,status,revision,payload_content_id FROM echo_product_task_todo ORDER BY conversation_id,todo_id",
     )?;
     let rows = statement
         .query_map([], |row| {
@@ -206,7 +206,7 @@ fn validate_session_todos(connection: &Connection) -> Result<u64> {
         );
         if conversations.insert(conversation_id.as_str()) {
             let mut run_statement = connection.prepare(
-                "SELECT run_id FROM echo_agent_task_run WHERE conversation_id=?1 AND workspace_id=?2 ORDER BY run_id",
+                "SELECT run_id FROM echo_product_task_run WHERE conversation_id=?1 AND workspace_id=?2 ORDER BY run_id",
             )?;
             let run_ids = run_statement
                 .query_map(params![conversation_id, workspace_id], |row| {

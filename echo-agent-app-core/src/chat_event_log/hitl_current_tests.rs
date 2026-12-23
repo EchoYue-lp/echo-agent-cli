@@ -37,10 +37,10 @@ fn footprint(log: &ChatEventLog) -> anyhow::Result<Vec<i64>> {
     let database = log.sqlite_database()?;
     Ok(read_business(&database, |connection| {
         [
-            "echo_agent_chat_change",
-            "echo_agent_chat_control",
-            "echo_agent_chat_turn",
-            "echo_agent_chat_publication",
+            "echo_product_chat_change",
+            "echo_product_chat_control",
+            "echo_product_chat_turn",
+            "echo_product_chat_projection",
             "echo_agent_content_blob",
             "echo_agent_content_hash_window",
         ]
@@ -230,10 +230,10 @@ fn two_same_owner_handles_admit_one_original_pair_and_one_large_body_for_each_ki
         );
         let counts = read_business(first.store.get()?.database(), |connection| {
             connection.query_row("SELECT
-            (SELECT COUNT(*) FROM echo_agent_chat_change),
-            (SELECT COUNT(*) FROM echo_agent_chat_control WHERE control_kind='hitl'),
-            (SELECT COUNT(*) FROM echo_agent_chat_control WHERE control_kind='hitl_source'),
-            (SELECT COUNT(*) FROM echo_agent_chat_control WHERE control_kind='native_display_activity'),
+            (SELECT COUNT(*) FROM echo_product_chat_change),
+            (SELECT COUNT(*) FROM echo_product_chat_control WHERE control_kind='hitl'),
+            (SELECT COUNT(*) FROM echo_product_chat_control WHERE control_kind='hitl_source'),
+            (SELECT COUNT(*) FROM echo_product_chat_control WHERE control_kind='native_display_activity'),
             (SELECT COUNT(*) FROM echo_agent_content_blob WHERE instr(CAST(payload AS TEXT),?1)>0)",
             [&large],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?)))
             .map_err(|error|storage_error("count concurrent paired source rows",error))
@@ -315,9 +315,9 @@ fn real_admission_keeps_three_kinds_and_original_large_source_in_one_fk_blob() -
             serde_json::to_value(&admission.envelope)?
         );
         read_business(&database, |connection| {
-            let pinned:String=connection.query_row("SELECT payload_content_id FROM echo_agent_chat_control WHERE workspace_id='workspace' AND conversation_id='conversation' AND control_id=?1",
+            let pinned:String=connection.query_row("SELECT payload_content_id FROM echo_product_chat_control WHERE workspace_id='workspace' AND conversation_id='conversation' AND control_id=?1",
                 [source_key(&admission.receipt.identity)?],|row|row.get(0)).map_err(|error|storage_error("read actual source pin",error))?;
-            let original:String=connection.query_row("SELECT payload_content_id FROM echo_agent_chat_change WHERE workspace_id='workspace' AND conversation_id='conversation' AND change_id=?1",
+            let original:String=connection.query_row("SELECT payload_content_id FROM echo_product_chat_change WHERE workspace_id='workspace' AND conversation_id='conversation' AND change_id=?1",
                 [&admission.envelope.event_id],|row|row.get(0)).map_err(|error|storage_error("read original request content",error))?;
             assert_eq!(pinned, original);
             assert_eq!(pinned, admission.receipt.source.content_id);
@@ -412,7 +412,7 @@ fn request_sql_rejection_leaves_no_change_wait_source_pin_or_activity() -> anyho
     let (_directory, log) = fixture(ChatEventRetention::default())?;
     let database = log.sqlite_database()?;
     write_business(&database, |connection| {
-        connection.execute_batch("CREATE TRIGGER reject_hitl_current BEFORE INSERT ON echo_agent_chat_control WHEN NEW.control_kind='hitl' BEGIN SELECT RAISE(ABORT,'original current request rejected'); END;")
+        connection.execute_batch("CREATE TRIGGER reject_hitl_current BEFORE INSERT ON echo_product_chat_control WHEN NEW.control_kind='hitl' BEGIN SELECT RAISE(ABORT,'original current request rejected'); END;")
         .map_err(|error|storage_error("reject real current admission",error))
     })?;
     assert!(
@@ -421,9 +421,9 @@ fn request_sql_rejection_leaves_no_change_wait_source_pin_or_activity() -> anyho
     );
     let counts = read_business(&database, |connection| {
         connection.query_row("SELECT
-        (SELECT COUNT(*) FROM echo_agent_chat_change),
-        (SELECT COUNT(*) FROM echo_agent_chat_turn),
-        (SELECT COUNT(*) FROM echo_agent_chat_control WHERE control_kind IN ('hitl','hitl_source','native_display_activity'))",
+        (SELECT COUNT(*) FROM echo_product_chat_change),
+        (SELECT COUNT(*) FROM echo_product_chat_turn),
+        (SELECT COUNT(*) FROM echo_product_chat_control WHERE control_kind IN ('hitl','hitl_source','native_display_activity'))",
         [],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?)))
         .map_err(|error|storage_error("count rejected original request",error))
     })?;
@@ -496,7 +496,7 @@ async fn selected_response_survives_original_outcome_sql_failure_without_fake_se
     let current = page.requests[0].clone();
     let database = log.sqlite_database()?;
     write_business(&database, |connection| {
-        connection.execute_batch("CREATE TRIGGER reject_hitl_outcome BEFORE UPDATE ON echo_agent_chat_control WHEN NEW.control_kind='hitl' AND NEW.status='settled' BEGIN SELECT RAISE(ABORT,'original outcome commit failed'); END;")
+        connection.execute_batch("CREATE TRIGGER reject_hitl_outcome BEFORE UPDATE ON echo_product_chat_control WHEN NEW.control_kind='hitl' AND NEW.status='settled' BEGIN SELECT RAISE(ABORT,'original outcome commit failed'); END;")
         .map_err(|error|storage_error("reject original outcome",error))
     })?;
     assert!(matches!(
@@ -621,7 +621,7 @@ fn original_receipt_rejects_scope_aba_foreign_database_and_changed_source_pin() 
     )?;
     let database = log.sqlite_database()?;
     write_business(&database, |connection| {
-        connection.execute("UPDATE echo_agent_chat_control SET payload_content_id=?1 WHERE workspace_id='workspace' AND conversation_id='conversation' AND control_id=?2",
+        connection.execute("UPDATE echo_product_chat_control SET payload_content_id=?1 WHERE workspace_id='workspace' AND conversation_id='conversation' AND control_id=?2",
         params![another.receipt.source.content_id,source_key(&original_identity)?])
         .map(|_|()).map_err(|error|storage_error("corrupt source pin",error))
     })?;
@@ -647,7 +647,7 @@ fn original_receipt_rejects_scope_aba_foreign_database_and_changed_source_pin() 
         corrupt_head
     );
     write_business(&database, |connection| {
-        connection.execute("UPDATE echo_agent_chat_control SET payload_content_id=?1 WHERE workspace_id='workspace' AND conversation_id='conversation' AND control_id=?2",
+        connection.execute("UPDATE echo_product_chat_control SET payload_content_id=?1 WHERE workspace_id='workspace' AND conversation_id='conversation' AND control_id=?2",
         params![admitted.receipt.source.content_id,source_key(&original_identity)?])
         .map(|_|()).map_err(|error|storage_error("restore source pin",error))
     })?;
@@ -685,7 +685,7 @@ fn active_pages_decode_fixed_waits_without_100k_settled_historical_payloads() ->
             &serde_json::json!({"settled_fixture":"must never decode as CurrentWait"}),
         )?;
         connection.execute("WITH RECURSIVE seq(n) AS(VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n+1<100000)
-            INSERT INTO echo_agent_chat_control(workspace_id,conversation_id,control_id,turn_id,control_kind,status,revision,position,payload_content_id)
+            INSERT INTO echo_product_chat_control(workspace_id,conversation_id,control_id,turn_id,control_kind,status,revision,position,payload_content_id)
             SELECT 'workspace','conversation',printf('historical-hitl-%06d',n),NULL,'hitl','settled',?1,NULL,?2 FROM seq",
             params![echo_agent::sqlite::encode_sequence(1).to_vec(),body]).map_err(|error|storage_error("create inactive HITL history",error))?;
         Ok(())

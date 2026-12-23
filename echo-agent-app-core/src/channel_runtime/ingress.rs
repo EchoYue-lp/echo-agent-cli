@@ -54,7 +54,7 @@ pub(in crate::channel_runtime) struct ChannelBoundScope {
 
 #[cfg(feature = "channels")]
 impl ChannelBoundScope {
-    /// 传输启动/重连时一次 capture（C01）：`capture_scope(ScopeEntry::Channel, &ExpectedScope{…})`。
+    /// 传输启动/重连时一次 capture（C01）：`WorkspaceAccess::capture(ScopeEntry::Channel, &ExpectedScope{…})`。
     pub(in crate::channel_runtime) async fn capture(
         state: &crate::state::AppState,
         workspace_id: &str,
@@ -68,7 +68,8 @@ impl ChannelBoundScope {
             conversation_id: None,
         };
         let captured = state
-            .capture_scope(
+            .workspace_access()
+            .capture(
                 crate::state::workspace_service::ScopeEntry::Channel,
                 &expected,
             )
@@ -96,7 +97,8 @@ impl ChannelBoundScope {
             conversation_id: None,
         };
         let captured = state
-            .capture_scope(
+            .workspace_access()
+            .capture(
                 crate::state::workspace_service::ScopeEntry::Channel,
                 &expected,
             )
@@ -130,7 +132,7 @@ impl AppChannelMessageHandler {
             .bound_scope
             .as_ref()
             .map(|scope| scope.runtime.clone())
-            .unwrap_or_else(|| admission.app_state.global_chat_runtime());
+            .unwrap_or_else(|| admission.app_state.workspace_access().global_chat_runtime());
         let registration = session_coordinator.register(&session_instance);
         let (pending_retirement, initialization_error) = match registration {
             Ok((_previous_incarnation_id, gate)) => (gate, None),
@@ -229,7 +231,7 @@ impl AppChannelMessageHandler {
         session_coordinator: Arc<ChannelSessionCoordinator>,
     ) -> Self {
         let bound_scope = Some(ChannelBoundScope::from_runtime(
-            app_state.global_chat_runtime(),
+            app_state.workspace_access().global_chat_runtime(),
         ));
         let admission = ChannelAdmissionContext {
             app_state,

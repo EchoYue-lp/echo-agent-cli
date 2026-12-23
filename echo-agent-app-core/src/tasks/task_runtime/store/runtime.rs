@@ -29,10 +29,8 @@ pub(crate) type PhysicalCompletionFaultForTest =
 
 use std::sync::Arc;
 
-use echo_agent::state::journal::ApplyReceipt;
 
-use super::file_shadow::ShadowError;
-use super::history_projection::RawInputHistorySnapshot;
+use super::business_tables::records::ShadowError;
 
 pub(crate) fn validate_restore_native_source(
     connection: &echo_agent::sqlite::rusqlite::Connection,
@@ -108,7 +106,7 @@ pub(crate) fn validate_restore_native_source_records(
 
     // 1) native_primary_source: original turn hash, conversation and epoch witness.
     let mut binding_statement = connection.prepare(
-        "SELECT run_id,record_id FROM echo_agent_task_record \
+        "SELECT run_id,record_id FROM echo_product_task_record \
          WHERE record_kind='native_primary_source' ORDER BY run_id,record_id",
     )?;
     let bindings = binding_statement
@@ -151,7 +149,7 @@ pub(crate) fn validate_restore_native_source_records(
 
     // 2) native_fact: original event identity/status and its unique primary/child source.
     let mut fact_statement = connection.prepare(
-        "SELECT run_id,record_id,status,position,payload_content_id FROM echo_agent_task_record \
+        "SELECT run_id,record_id,status,position,payload_content_id FROM echo_product_task_record \
          WHERE record_kind='native_fact' ORDER BY run_id,record_id",
     )?;
     let facts = fact_statement
@@ -211,207 +209,6 @@ pub(crate) fn validate_restore_native_source_records(
     }
     Ok(validated)
 }
-use super::run_authority::RunBatchAppendReceipt;
-
-/// The persistence port behind [`TaskRuntimeStore`].
-///
-/// The store owns one boxed shadow and never names a storage backend, so the
-/// same product runtime runs over either implementation:
-///
-/// - [`FileTaskShadow`] — the retired-but-still-tested file journal authority
-///   (`events.jsonl` + derived projections);
-/// - [`super::business_tables::shadow::SqliteTaskShadow`] — the current
-///   production authority: the six `echo_agent_task_*` business tables.
-///
-/// The port carries the production methods the store really calls on its shadow.
-/// Test-only hooks (`fail_next_*`, `pause_next_*`, `*_for_test`) deliberately
-/// stay on the concrete file implementation: they inject file-authority faults
-/// that have no meaning for a transactional row store.
-///
-/// The trailing read block is the read model the store's projections already
-/// expose (`FileTaskStore` reads through it). A backend answers those from its
-/// own authority: the file one from its journal/checkpoint projections, the
-/// SQLite one from the same current rows — never from a second authority.
-pub(crate) trait TaskRuntimeShadow: Send + Sync {
-    /// Root the derived (non-authoritative) views are written under.
-    ///
-    /// For the SQLite authority this is a read-only diagnostic path: the rows,
-    /// not this directory, are the state.
-    fn root(&self) -> PathBuf;
-
-    /// Actual database identity, absent for an explicit non-SQL backend.
-    fn sqlite_database_id(&self) -> Option<&str> {
-        None
-    }
-
-    fn sqlite_database(&self) -> Option<echo_agent::sqlite::SqliteDatabase> {
-        None
-    }
-
-    /// Epoch stamped into physical-owner intents produced by this owner.
-    fn owner_process_epoch(&self) -> Result<&'static str, ShadowError>;
-
-    /// Current frozen notification admission; SQL backends must not recover it
-    /// from the removable event history family.
-    fn frozen_weixin_admission(
-        &self,
-        run_id: &str,
-    ) -> Result<Option<super::weixin_delivery::FrozenWeixinAdmission>, ShadowError>;
-
-    /// SQL can inventory only completed runs with current, unsettled frozen
-    /// notification admissions. Other explicit backends retain their own query.
-    #[cfg(any(feature = "channels", test))]
-    fn unsettled_weixin_notification_runs(&self) -> Result<Option<Vec<TaskRun>>, ShadowError> {
-        Ok(None)
-    }
-
-    /// 05e: 某 Run 的终态通知义务资格（`result_notice_v1`）。SQL 后端提供；
-    /// 其他显式后端没有该资格概念，默认 `None`（无资格 → 不补发失败通知）。
-    #[cfg(any(feature = "channels", test))]
-    fn result_notice_obligation(
-        &self,
-        _run_id: &str,
-    ) -> Result<Option<super::business_tables::result_notice::ResultNoticeObligationV1>, ShadowError>
-    {
-        Ok(None)
-    }
-
-    fn current_progress(&self, _run_id: &str) -> Result<Option<(String, bool)>, ShadowError> {
-        Ok(None)
-    }
-
-    fn current_native_fact(
-        &self,
-        run_id: &str,
-        event_id: &str,
-    ) -> Result<Option<RuntimeTaskEvent>, ShadowError>;
-    fn current_native_final(
-        &self,
-        run_id: &str,
-        turn_id: &str,
-        message_id: Option<&str>,
-        answer: &str,
-    ) -> Result<Option<RuntimeTaskEvent>, ShadowError>;
-    fn current_direct_result(
-        &self,
-        run_id: &str,
-        turn_id: &str,
-    ) -> Result<Option<RuntimeTaskEvent>, ShadowError>;
-
-    /// Install the process-wide task/subagent event hook (first call wins).
-    #[cfg(test)]
-    fn try_attach_event_hook(&self, hook: Arc<dyn Fn(&RuntimeTaskEvent) + Send + Sync>) -> bool;
-
-    /// Publish the complete first generation of a run in one atomic step.
-    #[cfg(test)]
-    fn publish_initial_event_batch(
-        &self,
-        run_id: &str,
-        events: Vec<RuntimeJournalEvent>,
-    ) -> Result<(), ShadowError>;
-
-    /// Append one ordered event batch for a run.
-    fn append_event_batch(
-        &self,
-        run_id: &str,
-        events: Vec<RuntimeJournalEvent>,
-    ) -> Result<RunBatchAppendReceipt, ShadowError>;
-
-    /// Append one event and return its committed receipt.
-    fn append_event_line_with_receipt(
-        &self,
-        run_id: &str,
-        step_id: Option<&str>,
-        event_type: RuntimeEventKind,
-        payload: serde_json::Value,
-    ) -> Result<
-        (
-            Arc<RuntimeTaskEvent>,
-            ApplyReceipt,
-            HistoryProjectionApplyStatus,
-        ),
-        ShadowError,
-    >;
-
-    /// Settle the durability and history obligations of this run's head.
-    fn settle_event_state(
-        &self,
-        run_id: &str,
-    ) -> Result<(JournalDurabilityStatus, HistoryProjectionApplyStatus), ShadowError>;
-
-    /// Make sure the derived read projections are current for this run.
-    fn ensure_projections_current(&self, run_id: &str) -> Result<(), ShadowError>;
-
-    fn read_run_state(&self, run_id: &str) -> Result<Option<RunStateSnapshot>, ShadowError>;
-
-    /// Qualified original-input history through one journal cut.
-    fn raw_input_history_snapshot(
-        &self,
-        run_id: &str,
-        requested_cut: Option<u64>,
-    ) -> Result<RawInputHistorySnapshot, ShadowError>;
-
-    /// Remove these runs' authoritative state.
-    fn remove_runs(&self, run_ids: &[String]) -> Result<(), ShadowError>;
-
-    /// Spill an oversized Goal next to the run's derived views.
-    fn write_objective_artifact(
-        &self,
-        run_id: &str,
-        goal_revision: u64,
-        goal_sha256: &str,
-        goal: &str,
-    ) -> Result<PathBuf, ShadowError>;
-
-    /// Path of the spilled objective artifact, when one exists and matches.
-    fn objective_artifact_path(
-        &self,
-        run_id: &str,
-        goal_revision: u64,
-        goal_sha256: &str,
-    ) -> Option<PathBuf>;
-
-    // ── Read model ──────────────────────────────────────────────────────────
-
-    /// Live run ids, in the order the backend lists them.
-    fn list_run_ids(&self) -> Result<Vec<String>, ShadowError>;
-
-    /// Strict variant used for the task inventory; damage must not hide runs.
-    fn list_task_query_run_ids(&self) -> Result<Vec<String>, ShadowError>;
-
-    fn read_artifacts_projection(&self, run_id: &str) -> Result<Vec<Artifact>, ShadowError>;
-
-    fn read_events_after(
-        &self,
-        run_id: &str,
-        after_sequence: u64,
-    ) -> Result<Vec<RuntimeTaskEvent>, ShadowError>;
-
-    fn read_events_after_bounded(
-        &self,
-        run_id: &str,
-        after_sequence: u64,
-        limit: usize,
-    ) -> Result<Vec<RuntimeTaskEvent>, ShadowError>;
-
-    /// Optional header query of a current-state backend. The file fixture
-    /// adapter retains its explicit scan; production SQL implements the query.
-    fn query_run_headers(
-        &self,
-        _query: &super::file_store::RunHeaderQuery<'_>,
-    ) -> Result<Option<Vec<TaskRun>>, ShadowError> {
-        Ok(None)
-    }
-
-    /// Project the same validated current-header rows to the four-field summary.
-    /// The default keeps adapters without a summary query on the full read path.
-    fn query_run_summaries(
-        &self,
-        _query: &super::file_store::RunHeaderQuery<'_>,
-    ) -> Result<Option<Vec<RunSummary>>, ShadowError> {
-        Ok(None)
-    }
-}
 
 /// Minimal projection of a fully validated current Run row. Callers that choose
 /// a run or status still read the complete state under the original lock.
@@ -435,19 +232,18 @@ impl From<TaskRun> for RunSummary {
 }
 
 impl TaskRuntimeStore {
-    /// Identity of this store's existing SQLite connection. A non-SQL backend
-    /// returns None; callers must not infer its identity from another runtime.
+    /// 当前 SQLite 连接的原身份。保留公开的可选返回类型，调用者不能借其他工作区推断。
     pub fn sqlite_database_id(&self) -> Option<&str> {
-        self.shadow.sqlite_database_id()
+        Some(self.repository.database().database_id())
     }
 
     /// Clone this already bound physical owner; never reopen by path or focus.
     pub fn sqlite_database(&self) -> Option<echo_agent::sqlite::SqliteDatabase> {
-        self.shadow.sqlite_database()
+        Some(self.repository.database().clone())
     }
 
     pub(crate) fn owner_process_epoch(&self) -> Result<&'static str, StoreError> {
-        self.shadow.owner_process_epoch().map_err(Into::into)
+        self.repository.owner_process_epoch().map_err(Into::into)
     }
 
     /// Phase-one process shutdown: close driver admission and broadcast every
@@ -477,12 +273,8 @@ impl TaskRuntimeStore {
 
     /// Open one workspace-owned runtime store on its SQLite business tables.
     ///
-    /// The run, plan, dependency, Subagent attempt, record and operation-receipt
-    /// rows of `echo_agent_task_*` are the authority: appends fold through the
-    /// original domain reducer and commit the current rows plus the original
-    /// operation receipt in one transaction. Every other store field keeps its
-    /// production default, so this is a drop-in replacement for
-    /// [`Self::open_for_workspace`].
+    /// Run、Goal、Todo、事件及原始操作回执来自同一短事务。更新复用
+    /// 原有的领域归约器与作用域，不从历史回放构造当前状态。
     ///
     /// `workspace_id` is the business scope (`crate::state::business_schema::
     /// business_scope_id` for a workspace database) and becomes the store's
@@ -493,7 +285,7 @@ impl TaskRuntimeStore {
     ) -> anyhow::Result<Self> {
         let workspace_id = workspace_id.into();
         // Acquire before any runtime authority or recovery is opened. The
-        // shadow retains this same process-canonical scope owner.
+        // The repository retains the same process-canonical scope owner.
         let _runtime_authority =
             crate::state::business_authority::BusinessRuntimeAuthority::acquire(
                 &database,
@@ -503,11 +295,11 @@ impl TaskRuntimeStore {
         // `state::business_schema`, while test/memory compositions open a bare
         // database. Creating only the current format keeps one owner.
         super::business_tables::ensure_task_runtime_schema(&database)?;
-        let shadow = std::sync::Arc::new(super::business_tables::shadow::SqliteTaskShadow::open(
+        let repository = std::sync::Arc::new(super::business_tables::repository::SqliteTaskRepository::open(
             database.clone(),
             workspace_id.clone(),
         )?);
-        let mut store = Self::with_shadow(shadow, workspace_id.clone());
+        let mut store = Self::with_repository(repository, workspace_id.clone());
         // IM notification delivery is a business authority of this same
         // database, so the production path needs no extra wiring: the inboxes
         // are ready as soon as the workspace store is.
@@ -520,8 +312,7 @@ impl TaskRuntimeStore {
 
     /// Inject the IM notification inbox provider.
     ///
-    /// Used by file-authority tests and embedding hosts that keep delivery on
-    /// their own store; the SQLite workspace authority already installs its own.
+    /// 宿主可以指定自己的投递接口。默认绑定工作区的同一数据库。
     pub fn with_weixin_delivery_inboxes(
         mut self,
         inboxes: std::sync::Arc<dyn super::weixin_delivery::WeixinDeliveryInboxes>,
@@ -530,8 +321,8 @@ impl TaskRuntimeStore {
         self
     }
 
-    fn with_shadow(
-        shadow: std::sync::Arc<dyn TaskRuntimeShadow>,
+    fn with_repository(
+        repository: std::sync::Arc<super::business_tables::repository::SqliteTaskRepository>,
         workspace_id: impl Into<String>,
     ) -> Self {
         Self {
@@ -540,12 +331,10 @@ impl TaskRuntimeStore {
             subagent_depth_defaults: std::sync::Arc::new(
                 crate::subagent_policy::SubagentDepthDefaults::default(),
             ),
-            run_cancel_tokens: std::sync::Mutex::new(std::collections::HashMap::new()),
-            next_run_cancel_registration: std::sync::atomic::AtomicU64::new(0),
+            cancellations: std::sync::Arc::default(),
             run_driver_supervisor: std::sync::Mutex::new(RunDriverSupervisor::default()),
             lifecycle_retention: std::sync::RwLock::new(std::sync::Weak::new()),
             run_driver_admission_idle: tokio::sync::Notify::new(),
-            run_driver_idle: tokio::sync::Notify::new(),
             continuation_runtime: std::sync::OnceLock::new(),
             boot_reconciler: std::sync::OnceLock::new(),
             command_cell_runtime: std::sync::RwLock::new(None),
@@ -576,7 +365,7 @@ impl TaskRuntimeStore {
             fail_next_runtime_mutation_projection: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_cell_terminal_remaining: std::sync::atomic::AtomicUsize::new(0),
-            shadow,
+            repository,
             shadow_generation: std::sync::Mutex::new(ShadowGeneration {
                 active_operations: 0,
                 workspace_id: workspace_id.into(),
@@ -640,8 +429,10 @@ impl TaskRuntimeStore {
     ) -> anyhow::Result<Self> {
         let root = root.into();
         let workspace_id = workspace_id.into();
+        let path=root.join("state.sqlite");
+        crate::state::business_schema::inspect_existing_run_component(&path)?;
         let database = echo_agent::sqlite::SqliteDatabase::open_workspace_core(
-            root.join("state.sqlite"),
+            path,
             &workspace_id,
             &workspace_id,
         )?;
@@ -983,8 +774,9 @@ impl TaskRuntimeStore {
                     return None;
                 }
                 let resources = supervisor.execution_receipts.get(&token)?.upgrade()?;
-                let state = resources.state.lock().ok()?;
-                (!state.released && state.observation.is_none()).then(|| context.run_id.clone())
+                resources
+                    .is_active_and_confirmed()
+                    .then(|| context.run_id.clone())
             })
             .collect())
     }
@@ -1052,7 +844,7 @@ impl TaskRuntimeStore {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "channels"))]
     pub(crate) fn fail_next_input_acceptance_commit_for_test(
         &self,
         run_id: &str,
@@ -1078,7 +870,7 @@ impl TaskRuntimeStore {
         // The original committed-event seam runs under authority/run locks.
         // Never query the store from this callback or move the fault before EOF.
         let installed = self
-            .shadow
+            .repository
             .try_attach_event_hook(std::sync::Arc::new(move |event| {
                 if event.run_id != run_id
                     || event.event_type != RuntimeEventKind::RecoveryBlocked
@@ -1645,7 +1437,7 @@ impl TaskRuntimeStore {
                             generation_lease,
                             driver_token,
                             run_id: run_id.to_string(),
-                            root: self.shadow.root(),
+                            root: self.repository.root(),
                             target,
                             note: note.map(str::to_string),
                             last_error: error.to_string(),
@@ -2339,7 +2131,7 @@ impl TaskRuntimeStore {
 
     #[cfg(test)]
     pub(crate) fn active_shadow_root(&self) -> PathBuf {
-        self.shadow.root()
+        self.repository.root()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2390,21 +2182,6 @@ impl TaskRuntimeStore {
             attended_mode,
             execution_profile,
         )
-    }
-
-    /// Build the read store over this store's authority, for read delegation.
-    ///
-    /// The same shadow object backs both the write authority and the read
-    /// model, so a SQLite store reads its current rows through exactly the
-    /// authorization path its writes used (no second owner).
-    fn file_store(&self) -> Result<ShadowFileStore<'_>, StoreError> {
-        let operation = self.shadow_operation()?;
-        Ok(ShadowFileStore {
-            _operation: operation,
-            store: super::file_store::FileTaskStore::from_shadow(std::sync::Arc::clone(
-                &self.shadow,
-            )),
-        })
     }
 
     // ── Runs ────────────────────────────────────────────────────────────
@@ -2669,7 +2446,7 @@ impl TaskRuntimeStore {
                     {
                         return Err(StoreError::InvalidPlan("首轮输入原任务归属或执行状态不匹配，保留待恢复".to_string()));
                     }
-                    let (journal, _) = self.shadow.settle_event_state(run_id)?;
+                    let (journal, _) = self.repository.settle_event_state(run_id)?;
                     if !matches!(journal, JournalDurabilityStatus::Confirmed) {
                         return Err(StoreError::InvalidPlan("首轮原输入接受尚未确认持久化，未执行".to_string()));
                     }
@@ -2754,7 +2531,7 @@ impl TaskRuntimeStore {
             if let Some(input)=input_source {
                 initial.push(RuntimeJournalEvent::for_append(run_id,Some(root_message_id),RuntimeEventKind::RunInputAccepted,serde_json::json!({"turn_id":root_message_id,"role":RunInputRole::InitialGoal,"input_snapshot":input})));
             }
-            let receipt=self.shadow.append_event_batch(run_id,initial)?;
+            let receipt=self.repository.append_event_batch(run_id,initial)?;
             if !matches!(receipt.apply.journal,JournalDurabilityStatus::Confirmed){return Err(StoreError::InvalidPlan("initial Run/source was not confirmed durable".into()));}
             let sequence=i64::try_from(receipt.apply.last_sequence).map_err(|error|StoreError::InvalidPlan(error.to_string()))?;
             self.observe_projection_receipt(run_id,&self.refresh_committed_projection(run_id,sequence));
@@ -2774,7 +2551,7 @@ impl TaskRuntimeStore {
             return;
         }
         if let Err(error) =
-            self.shadow
+            self.repository
                 .write_objective_artifact(run_id, goal_revision, goal_sha256, goal)
         {
             tracing::warn!(run_id, %error, "objective artifact spill failed");
@@ -2783,7 +2560,7 @@ impl TaskRuntimeStore {
 
     pub fn objective_artifact_path(&self, run_id: &str) -> Option<std::path::PathBuf> {
         let run = self.get_run(run_id).ok().flatten()?;
-        self.shadow
+        self.repository
             .objective_artifact_path(run_id, run.goal_revision, &run.goal_sha256)
     }
 
@@ -2808,7 +2585,7 @@ impl TaskRuntimeStore {
             if let Some(event) = event {
                 #[cfg(test)]
                 self.fail_input_acceptance_commit_if_armed(run_id)?;
-                let receipt = self.shadow.append_event_batch(run_id, vec![event])?;
+                let receipt = self.repository.append_event_batch(run_id, vec![event])?;
                 if !matches!(receipt.apply.journal, JournalDurabilityStatus::Confirmed) {
                     return Err(StoreError::InvalidPlan(
                         "原任务输入接受尚未确认持久化，未投递".to_string(),
@@ -2882,7 +2659,7 @@ impl TaskRuntimeStore {
                     "同一任务输入修订发生身份或目标冲突，未投递".to_string(),
                 ));
             }
-            let (journal, _) = self.shadow.settle_event_state(run_id)?;
+            let (journal, _) = self.repository.settle_event_state(run_id)?;
             if !matches!(journal, JournalDurabilityStatus::Confirmed) {
                 return Err(StoreError::InvalidPlan(
                     "原任务输入接受尚未确认持久化，未投递".to_string(),
@@ -2925,9 +2702,9 @@ impl TaskRuntimeStore {
         {
             self.fail_input_acceptance_commit_if_armed(run_id)?;
         }
-        let receipt = self.shadow.append_event_batch(run_id, events).map_err(|error| {
+        let receipt = self.repository.append_event_batch(run_id, events).map_err(|error| {
             match error {
-                super::file_shadow::ShadowError::BatchOutcomeUnknown {batch_id,payload_digest,detail} => {
+                ShadowError::BatchOutcomeUnknown {batch_id,payload_digest,detail} => {
                     StoreError::ResumeOutcomeUnknown {run_id:run_id.to_string(),
                         details:format!("来源接受/恢复batch结果未知：batch={batch_id}, digest={payload_digest}; {detail}")}
                 }
@@ -2985,7 +2762,7 @@ impl TaskRuntimeStore {
             .get_run(run_id)?
             .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
         // 与现有 ProjectExecutionEnvironment::state_dir 和全局 .echo/tasks 布局相同。
-        let task_root = self.shadow.root();
+        let task_root = self.repository.root();
         let state_dir = task_root.parent().ok_or_else(|| {
             StoreError::InvalidPlan("原 TaskRuntime 产品数据根缺少父目录".to_string())
         })?;
@@ -3029,14 +2806,14 @@ impl TaskRuntimeStore {
         requested_cut: Option<u64>,
     ) -> Result<RawInputHistoryReference, StoreError> {
         self.with_run_lock(run_id, || {
-            let (durability, _) = self.shadow.settle_event_state(run_id)?;
+            let (durability, _) = self.repository.settle_event_state(run_id)?;
             if !matches!(durability, JournalDurabilityStatus::Confirmed) {
                 return Err(StoreError::InvalidPlan(
                     "原始输入来源耐久未确认，未准许模型继续".to_string(),
                 ));
             }
             let snapshot = self
-                .shadow
+                .repository
                 .raw_input_history_snapshot(run_id, requested_cut)?;
             let artifact = if snapshot.source_records == 0 {
                 None
@@ -3044,7 +2821,7 @@ impl TaskRuntimeStore {
                 let run = self
                     .get_run(run_id)?
                     .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-                let task_root = self.shadow.root();
+                let task_root = self.repository.root();
                 let state_dir = task_root.parent().ok_or_else(|| {
                     StoreError::InvalidPlan("原TaskRuntime缺少产品数据根".to_string())
                 })?;
@@ -3101,7 +2878,7 @@ impl TaskRuntimeStore {
     ) -> Result<bool, StoreError> {
         self.with_run_lock(run_id, || {
             let snapshot = self
-                .shadow
+                .repository
                 .raw_input_history_snapshot(run_id, Some(reference.observed_through_sequence))?;
             let run = self
                 .get_run(run_id)?
@@ -3199,8 +2976,8 @@ impl TaskRuntimeStore {
             if !force && run.goal.chars().count() <= inline_limit {
                 return Ok(None);
             }
-            let source = self.shadow.raw_input_history_snapshot(run_id, None)?;
-            let task_root = self.shadow.root();
+            let source = self.repository.raw_input_history_snapshot(run_id, None)?;
+            let task_root = self.repository.root();
             let state_dir = task_root
                 .parent()
                 .ok_or_else(|| StoreError::InvalidPlan("原Goal缺产品data-root".to_string()))?;
@@ -3969,30 +3746,9 @@ impl TaskRuntimeStore {
         run_id: &str,
         token: echo_agent::agent::CancellationToken,
     ) -> Result<RunCancellationRegistration, StoreError> {
-        let registration_id = self
-            .next_run_cancel_registration
-            .try_update(
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-                |current| current.checked_add(1),
-            )
-            .map(|previous| previous.saturating_add(1))
-            .map_err(|_| {
-                StoreError::InvalidPlan(
-                    "TaskRun cancellation registration capacity exhausted".to_string(),
-                )
-            })?;
-        self.run_cancel_tokens
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)?
-            .entry(run_id.to_string())
-            .or_default()
-            .push((registration_id, token));
-        Ok(RunCancellationRegistration {
-            store: std::sync::Arc::downgrade(self),
-            run_id: run_id.to_string(),
-            registration_id,
-        })
+        self.cancellations
+            .register(run_id, token)
+            .map_err(Into::into)
     }
 
     /// Whether this store handle currently owns a live driver for `run_id`.
@@ -4000,10 +3756,7 @@ impl TaskRuntimeStore {
     /// process can leave that status behind; cleanup uses this in-memory fact
     /// to avoid touching a worktree that an active run still owns.
     pub fn is_run_active(&self, run_id: &str) -> bool {
-        self.run_cancel_tokens
-            .lock()
-            .map(|map| map.contains_key(run_id))
-            .unwrap_or(false)
+        self.cancellations.is_active(run_id)
     }
 
     /// Protect an original in-process owner from orphan recovery through a
@@ -4016,7 +3769,7 @@ impl TaskRuntimeStore {
         let state = self
             .get_run_state(run_id)?
             .ok_or_else(|| StoreError::RunNotFound(run_id.to_string()))?;
-        let epoch = self.shadow.owner_process_epoch()?;
+        let epoch = self.repository.owner_process_epoch()?;
         uuid::Uuid::parse_str(epoch).map_err(|_| StoreError::RecoveryBlocked {
             run_id: run_id.to_string(),
             details: "current physical owner process epoch is unavailable".into(),
@@ -4052,33 +3805,15 @@ impl TaskRuntimeStore {
             })?;
             same_process |= original_epoch == epoch;
         }
-        let local = self
-            .run_cancel_tokens
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)?
-            .contains_key(run_id);
-        Ok(local || same_process)
+        Ok(self.cancellations.is_active(run_id) || same_process)
     }
 
-    /// Wait until no live driver owns this run. The notification is armed
-    /// before the state check so a release between the two cannot be missed.
     pub async fn wait_for_run_driver_idle(&self, run_id: &str) {
-        loop {
-            let released = self.run_driver_idle.notified();
-            if !self.is_run_active(run_id) {
-                return;
-            }
-            released.await;
-        }
+        self.cancellations.wait_idle(run_id).await;
     }
 
     fn active_run_cancel_tokens(&self, run_id: &str) -> Vec<echo_agent::agent::CancellationToken> {
-        self.run_cancel_tokens
-            .lock()
-            .ok()
-            .and_then(|map| map.get(run_id).cloned())
-            .map(|entries| entries.into_iter().map(|(_, token)| token).collect())
-            .unwrap_or_default()
+        self.cancellations.tokens(run_id)
     }
 
     pub fn request_cancel(&self, run_id: &str) -> Result<bool, StoreError> {
@@ -4222,7 +3957,7 @@ impl TaskRuntimeStore {
         run_id: &str,
         events: Vec<RuntimeJournalEvent>,
     ) -> Result<ProjectionCommitReceipt, StoreError> {
-        let committed = self.shadow.append_event_batch(run_id, events)?;
+        let committed = self.repository.append_event_batch(run_id, events)?;
         let sequence = i64::try_from(committed.apply.last_sequence).map_err(|_| {
             StoreError::InvalidPlan("TaskRuntime sequence exceeds EKO cursor".to_string())
         })?;
@@ -4251,7 +3986,7 @@ impl TaskRuntimeStore {
         run_id: &str,
         last_committed_seq: i64,
     ) -> ProjectionCommitReceipt {
-        match self.shadow.ensure_projections_current(run_id) {
+        match self.repository.ensure_projections_current(run_id) {
             Ok(()) => ProjectionCommitReceipt::Durable {
                 seq: last_committed_seq,
             },
@@ -4297,7 +4032,7 @@ impl TaskRuntimeStore {
     pub fn add_artifact(&self, a: &Artifact) -> Result<(), StoreError> {
         self.with_run_lock(&a.run_id, || {
             // U1c phase-0/0bc step-2: file authority. ArtifactProduced carries the
-            // full artifact so FileTaskStore.list_artifacts can derive it. No SQL.
+            // 同一事务提交制品的原始记录，读取按 Run 身份过滤。
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
                 a.run_id.as_str(),
                 None,
@@ -4317,10 +4052,7 @@ impl TaskRuntimeStore {
     // ── Read paths (used by Tauri query commands + recovery) ────────────
 
     pub fn get_run(&self, run_id: &str) -> Result<Option<TaskRun>, StoreError> {
-        // U1c phase-0/0bc step-2: read delegates to the file store (file authority).
-        self.file_store()?
-            .get_run(run_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
+        Ok(self.get_run_state(run_id)?.map(|state|state.run))
     }
 
     pub(crate) fn get_run_for_conversation(
@@ -4337,11 +4069,7 @@ impl TaskRuntimeStore {
     /// Read just the `route` column for a given run. Returns `None` when the
     /// run does not exist.
     pub fn get_run_route(&self, run_id: &str) -> Result<Option<String>, StoreError> {
-        // U1c phase-0/0bc step-2: delegate to file store, project the route field.
-        self.file_store()?
-            .get_run(run_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
-            .map(|r| r.map(|r| r.route))
+        Ok(self.get_run(run_id)?.map(|run|run.route))
     }
 
     /// Latest run for a conversation (used by GUI to bind a chat to its run).
@@ -4349,41 +4077,21 @@ impl TaskRuntimeStore {
         &self,
         conversation_id: &str,
     ) -> Result<Option<TaskRun>, StoreError> {
-        self.file_store()?
-            .latest_run_for_conversation(conversation_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
+        let _operation = self.shadow_operation()?;
+        Ok(self.current_run_headers(&RunHeaderQuery {
+            conversation_id:Some(conversation_id),limit:Some(1),..Default::default()
+        })?.into_iter().next())
     }
 
-    /// Latest run that belongs in the task UI. Eager conversation runs remain
-    /// journaled but stay out of the complex-task projection until they commit
-    /// a real plan; orchestrated direct runs remain visible without a plan.
+    /// 会话内最新的可见 Run。直接用会话索引与可见性标记定位，读取时复核原执行配置。
     pub fn latest_task_ui_run_for_conversation(
         &self,
         conversation_id: &str,
     ) -> Result<Option<TaskRun>, StoreError> {
-        let runs = self
-            .file_store()?
-            .list_runs()
-            .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))?;
-        for run in runs
-            .into_iter()
-            .filter(|run| run.conversation_id == conversation_id)
-        {
-            let store = self.file_store()?;
-            let Some(snapshot) = store
-                .get_run_state(&run.run_id)
-                .map_err(|error| StoreError::InvalidPlan(error.to_string()))?
-            else {
-                continue;
-            };
-            if store
-                .task_ui_visible(&snapshot)
-                .map_err(|error| StoreError::InvalidPlan(error.to_string()))?
-            {
-                return Ok(Some(run));
-            }
-        }
-        Ok(None)
+        let _operation = self.shadow_operation()?;
+        Ok(self.current_run_headers(&RunHeaderQuery {
+            conversation_id:Some(conversation_id),visible_only:true,limit:Some(1),..Default::default()
+        })?.into_iter().next())
     }
 
     /// Find an in-progress (Running or Paused) run for a conversation, if any.
@@ -4394,15 +4102,17 @@ impl TaskRuntimeStore {
         &self,
         conversation_id: &str,
     ) -> Result<Option<TaskRun>, StoreError> {
-        self.file_store()?
-            .find_in_progress_run_by_conversation(conversation_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
+        let _operation = self.shadow_operation()?;
+        Ok(self.current_run_headers(&RunHeaderQuery {
+            conversation_id:Some(conversation_id),statuses:&[TaskRunStatus::Running,TaskRunStatus::Paused],
+            limit:Some(1),..Default::default()
+        })?.into_iter().next())
     }
 
     pub fn list_runs_in(&self, statuses: &[TaskRunStatus]) -> Result<Vec<TaskRun>, StoreError> {
-        self.file_store()?
-            .list_runs_in(statuses)
-            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
+        let _operation = self.shadow_operation()?;
+        if statuses.is_empty() {return Ok(Vec::new());}
+        self.current_run_headers(&RunHeaderQuery{statuses,..Default::default()})
     }
 
     /// Finite formal-task inventory; cursor identity is verified on every read.
@@ -4413,15 +4123,8 @@ impl TaskRuntimeStore {
         limit: usize,
         continuation: Option<&str>,
     ) -> Result<TaskRunPage, StoreError> {
-        self.file_store()?
-            .task_run_page(
-                &self.active_workspace_id(),
-                workspace_generation,
-                statuses,
-                limit,
-                continuation,
-            )
-            .map_err(|error| StoreError::InvalidPlan(error.to_string()))
+        let _operation = self.shadow_operation()?;
+        self.task_run_page(&self.active_workspace_id(),workspace_generation,statuses,limit,continuation)
     }
 
     /// A single bounded journal request. A look-ahead record proves whether a
@@ -4481,9 +4184,10 @@ impl TaskRuntimeStore {
         &self,
         conversation_id: &str,
     ) -> Result<Vec<TaskRun>, StoreError> {
-        self.file_store()?
-            .runs_in_conversation(&self.active_workspace_id(), conversation_id, None)
-            .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))
+        let _operation = self.shadow_operation()?;
+        self.current_run_headers(&RunHeaderQuery{
+            conversation_id:Some(conversation_id),..Default::default()
+        })
     }
 
     /// 调度方传入原触发会话。两条足以判定歧义，读取失败由调用方保留为不可用。
@@ -4491,18 +4195,19 @@ impl TaskRuntimeStore {
         &self,
         conversation: &str,
     ) -> Result<Vec<RunSummary>, StoreError> {
-        self.file_store()?
-            .run_summaries_in_conversation(&self.active_workspace_id(), conversation, Some(2))
-            .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))
+        let _operation = self.shadow_operation()?;
+        self.current_run_summaries(&RunHeaderQuery{
+            conversation_id:Some(conversation),limit:Some(2),..Default::default()
+        })
     }
 
     fn list_run_summaries_in(
         &self,
         statuses: &[TaskRunStatus],
     ) -> Result<Vec<RunSummary>, StoreError> {
-        self.file_store()?
-            .list_run_summaries_in(statuses)
-            .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))
+        let _operation = self.shadow_operation()?;
+        if statuses.is_empty() {return Ok(Vec::new());}
+        self.current_run_summaries(&RunHeaderQuery{statuses,..Default::default()})
     }
 
     /// 聚合删除在请求取消前使用，实际删除前还需在新的读快照里再次核对。
@@ -4510,19 +4215,10 @@ impl TaskRuntimeStore {
         &self,
         conversation_id: &str,
     ) -> Result<Vec<TaskRun>, StoreError> {
-        let store = self.file_store()?;
-        let scope = self.active_workspace_id();
-        if let Some(database) = self.sqlite_database() {
-            return super::business_tables::runs_for_conversation_deletion(
-                &database,
-                &scope,
-                conversation_id,
-            )
-            .map_err(Into::into);
-        }
-        store
-            .runs_in_conversation(&scope, conversation_id, None)
-            .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))
+        let _operation = self.shadow_operation()?;
+        let database=self.sqlite_database().ok_or_else(||StoreError::InvalidPlan("Run deletion lost the original database".into()))?;
+        super::business_tables::runs_for_conversation_deletion(&database,&self.active_workspace_id(),conversation_id)
+            .map_err(Into::into)
     }
 
     /// Remove every TaskRun owned by one conversation after its drivers have
@@ -4548,10 +4244,10 @@ impl TaskRuntimeStore {
         for run_id in &run_ids {
             self.stop_owned_command_cells(run_id)?;
         }
-        let removal = self.shadow.remove_runs(&run_ids);
+        let removal = self.repository.remove_runs(&run_ids);
         let committed_degraded = matches!(
             &removal,
-            Err(super::file_shadow::ShadowError::CommittedDeletionDegraded { .. })
+            Err(ShadowError::CommittedDeletionDegraded { .. })
         );
         if removal.is_err() && !committed_degraded {
             return removal.map_err(Into::into);
@@ -4560,11 +4256,7 @@ impl TaskRuntimeStore {
             super::continuation::clear_launcher(self, run_id);
             self.plan_locks.remove(run_id);
         }
-        if let Ok(mut tokens) = self.run_cancel_tokens.lock() {
-            for run_id in &run_ids {
-                tokens.remove(run_id);
-            }
-        }
+        // 原执行者析构时精确移除自己的注册。删除操作不能抹掉并发新注册。
         removal.map_err(Into::into)
     }
 
@@ -4653,7 +4345,7 @@ impl TaskRuntimeStore {
         }
         // This is the only new-owner journal boundary. Callers cannot omit or
         // supply a foreign epoch, including when retaining an uncertain tool.
-        intent.process_epoch = Some(self.shadow.owner_process_epoch()?.to_string());
+        intent.process_epoch = Some(self.repository.owner_process_epoch()?.to_string());
         self.with_run_lock(&intent.run_id, || {
             self.require_physical_owner_settled_locked(&intent.run_id)?;
             self.commit_runtime_event(RuntimeJournalEvent::for_append(
@@ -4767,6 +4459,19 @@ impl TaskRuntimeStore {
     /// unknown external effects stay readable; no old execution is relaunched.
     pub fn recover_incomplete(&self) -> Result<usize, StoreError> {
         let _operation = self.shadow_operation()?;
+        let database = self.sqlite_database().ok_or_else(|| {
+            StoreError::InvalidPlan("Run recovery requires its SQLite owner".into())
+        })?;
+        // 只在已取得原业务数据库独占资格的显式启动恢复入口推进旧代次。
+        let executions = echo_agent::sqlite::SqliteExecutionStore::new(database.clone());
+        let recovered_executions = echo_agent::execution::ExecutionStore::reconcile_after_restart(
+            &executions,
+            executions.scope_id(),
+        )?;
+        tracing::debug!(
+            count = recovered_executions.len(),
+            "reconciled retired execution owners"
+        );
         let recovered_calls =
             super::agent_invocation_store::AgentInvocationStore::recover_interrupted_calls(self)
                 .map_err(|error| StoreError::InvalidPlan(error.to_string()))?;
@@ -4782,15 +4487,20 @@ impl TaskRuntimeStore {
                 recovered = recovered.saturating_add(1);
             }
         }
-        let database = self.sqlite_database().ok_or_else(|| {
-            StoreError::InvalidPlan("Run recovery requires its SQLite owner".into())
-        })?;
         let terminal_runs = super::business_tables::terminal_runs_with_unsettled_owners(
             &database,
             &self.active_workspace_id(),
         )?;
         for run_id in terminal_runs {
             self.with_run_lock(&run_id, || {
+                for cell in self.list_background_cells(&run_id)?.iter().filter(|cell|cell.is_active()) {
+                    if let Some(c)=self.recovered_cell(cell)? {
+                        self.record_background_cell_finished_locked(&run_id,&c.cell_id,&c.name,c.phase,c.terminal_cause,
+                            c.terminal_message.as_deref(),c.exit_code,c.artifact_status,c.artifact_message.as_deref(),
+                            c.total_output_bytes,c.output_truncated,c.output_excerpt.as_deref(),c.artifact_path.as_deref(),
+                            c.artifact_sha256.as_deref(),c.call_id.as_deref())?;
+                    }
+                }
                 if let Some(events) = self.interrupted_process_owner_events_locked(&run_id)?
                     && !events.is_empty()
                 {
@@ -4807,7 +4517,7 @@ impl TaskRuntimeStore {
         &self,
         run_id: &str,
     ) -> Result<Option<Vec<RuntimeJournalEvent>>, StoreError> {
-        let current_epoch = self.shadow.owner_process_epoch()?;
+        let current_epoch = self.repository.owner_process_epoch()?;
         let intents = self.unresolved_physical_owner_intents(run_id)?;
         if intents.iter().any(|intent| {
             intent
@@ -4847,6 +4557,11 @@ impl TaskRuntimeStore {
         Ok(Some(events))
     }
 
+    fn recovered_cell(&self,cell:&BackgroundCellState)->Result<Option<BackgroundCellState>,StoreError> {
+        let database=self.sqlite_database().ok_or_else(||StoreError::InvalidPlan("command recovery requires original database".into()))?;
+        super::command_cells::recover_cell_projection(&database,cell.clone()).map_err(Into::into)
+    }
+
     fn recover_interrupted_run(&self, run: &RunSummary) -> Result<bool, StoreError> {
         self.with_run_lock(&run.run_id, || {
             let state = self.get_run_state(&run.run_id)?
@@ -4861,14 +4576,14 @@ impl TaskRuntimeStore {
                 return Ok(false);
             }
             let active = state.continuation.as_ref().and_then(|value| value.active_turn.as_ref());
-            let cells = state.background_cells.iter().filter(|cell| cell.is_active()).map(|cell| {
-                serde_json::json!({
-                    "cell_id":cell.cell_id,"name":cell.name,"call_id":cell.call_id,
-                    "total_output_bytes":cell.total_output_bytes,"output_truncated":cell.output_truncated,
-                    "output_excerpt":cell.output_excerpt,"artifact_path":cell.artifact_path,
-                    "artifact_sha256":cell.artifact_sha256,
-                })
-            }).collect::<Vec<_>>();
+            let mut cells = Vec::new();
+            for cell in state.background_cells.iter().filter(|cell| cell.is_active()) {
+                let Some(terminal)=self.recovered_cell(cell)? else {
+                    // 原进程仍持有执行资格，不能因第二个运行时句柄重开而中断 Run。
+                    return Ok(false);
+                };
+                cells.push(terminal);
+            }
             let has_unsettled_activity = active.is_some()
                 || !cells.is_empty()
                 || !self.active_invocations_settled(&run.run_id)?
@@ -4919,9 +4634,8 @@ impl TaskRuntimeStore {
         run_id: &str,
         since_seq: i64,
     ) -> Result<Vec<RuntimeTaskEvent>, StoreError> {
-        self.file_store()?
-            .list_events(run_id, since_seq)
-            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
+        let _operation = self.shadow_operation()?;
+        self.repository.read_events_after(run_id,u64::try_from(since_seq).unwrap_or_default()).map_err(Into::into)
     }
 
     /// Execute a bounded event query at the journal boundary. Filtering is
@@ -4938,13 +4652,12 @@ impl TaskRuntimeStore {
         if query.limit == 0 {
             return Ok(Vec::new());
         }
-        let store = self.file_store()?;
+        let _operation = self.shadow_operation()?;
         let mut after_sequence = query.after_sequence;
         let mut matched = Vec::with_capacity(query.limit.min(SCAN_PAGE_SIZE));
         loop {
-            let events = store
-                .list_events_bounded(run_id, after_sequence, SCAN_PAGE_SIZE)
-                .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))?;
+            let events = self.repository.read_events_after_bounded(
+                run_id, u64::try_from(after_sequence).unwrap_or_default(),SCAN_PAGE_SIZE)?;
             let event_count = events.len();
             if event_count == 0 {
                 break;
@@ -4973,9 +4686,8 @@ impl TaskRuntimeStore {
 
     /// Read the deterministic checkpoint-backed run-state projection.
     pub fn get_run_state(&self, run_id: &str) -> Result<Option<RunStateSnapshot>, StoreError> {
-        self.file_store()?
-            .get_run_state(run_id)
-            .map_err(|error| StoreError::InvalidPlan(format!("current run read: {error}")))
+        let _operation = self.shadow_operation()?;
+        self.repository.read_run_state(run_id).map_err(Into::into)
     }
 
     /// Configure long-horizon execution without introducing a second Goal store.
@@ -5575,7 +5287,7 @@ impl TaskRuntimeStore {
             };
             let state = self.get_run_state(run_id)?;
             let database=self.sqlite_database().ok_or_else(||StoreError::InvalidPlan("ordinary invocation usage lost original SQL owner".into()))?;
-            let assigned=database.read_blocking(None,|connection|connection.query_row("SELECT EXISTS(SELECT 1 FROM echo_agent_task_record c JOIN echo_agent_task_run r ON r.run_id=c.run_id WHERE r.workspace_id=?1 AND c.record_kind='agent_invocation' AND c.record_id=?2)",echo_agent::sqlite::rusqlite::params![self.active_workspace_id(),execution_id],|row|row.get::<_,bool>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+            let assigned=database.read_blocking(None,|connection|connection.query_row("SELECT EXISTS(SELECT 1 FROM echo_product_task_record c JOIN echo_product_task_run r ON r.run_id=c.run_id WHERE r.workspace_id=?1 AND c.record_kind='agent_invocation' AND c.record_id=?2)",echo_agent::sqlite::rusqlite::params![self.active_workspace_id(),execution_id],|row|row.get::<_,bool>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
             if !assigned{return Err(StoreError::InvalidPlan("usage source has no original ordinary invocation".into()));}
             let event_id =
                 format!("{run_id}:subagent:{execution_id}:usage:{source_event_id}");
@@ -5720,7 +5432,7 @@ impl TaskRuntimeStore {
             if state.event_index.finished_turns.contains(completion.turn_id) {
                 if let Some(answer)=final_answer
                     && let Some(original)=self.direct_result_for_turn(run_id,completion.turn_id)? {
-                        let event=self.shadow.current_direct_result(run_id,completion.turn_id)?.ok_or_else(||StoreError::InvalidPlan("original direct terminal is missing".into()))?;
+                        let event=self.repository.current_direct_result(run_id,completion.turn_id)?.ok_or_else(||StoreError::InvalidPlan("original direct terminal is missing".into()))?;
                         if event.payload.get("elapsed_seconds").and_then(serde_json::Value::as_u64)!=Some(completion.elapsed_seconds)
                             || event.payload.get("error_fingerprint").and_then(serde_json::Value::as_str)!=completion.error_fingerprint
                             || event.payload.get("agent_failure")!=Some(&serde_json::to_value(agent_failure)?) {
@@ -5745,7 +5457,7 @@ impl TaskRuntimeStore {
             });
             if let Some(answer)=final_answer.filter(|_|direct) {
                 let native=match answer.filter(|_|completion.status==RunTurnStatus::Ended) {
-                    Some(answer)=>self.shadow.current_native_final(run_id,completion.turn_id,completion.final_message_id,answer)?,
+                    Some(answer)=>self.repository.current_native_final(run_id,completion.turn_id,completion.final_message_id,answer)?,
                     None=>None,
                 };
                 let source=if let Some(native)=native.filter(|_|completion.status==RunTurnStatus::Ended && answer.is_some()) {
@@ -5765,7 +5477,7 @@ impl TaskRuntimeStore {
             {
                 // The original progress policy reads its finite current index;
                 // trimming display history cannot change continuation decisions.
-                let (fingerprint,made_progress)=match self.shadow.current_progress(run_id)? {
+                let (fingerprint,made_progress)=match self.repository.current_progress(run_id)? {
                     Some(progress)=>progress,
                     None=>return Err(StoreError::InvalidPlan("current RunTurn progress authority is unavailable".into()))
                 };
@@ -6028,7 +5740,7 @@ impl TaskRuntimeStore {
                 }
                 append_receipt = None;
             } else {
-                append_receipt = Some(self.shadow.append_event_line_with_receipt(
+                append_receipt = Some(self.repository.append_event_line_with_receipt(
                     run_id,
                     call_id,
                     RuntimeEventKind::BackgroundCellStarted,
@@ -6053,7 +5765,7 @@ impl TaskRuntimeStore {
                 self.refresh_committed_projection(run_id, committed_seq)
             };
             let Some((_, apply, _)) = append_receipt else {
-                let (journal, _) = self.shadow.settle_event_state(run_id)?;
+                let (journal, _) = self.repository.settle_event_state(run_id)?;
                 return Ok(Self::classify_committed_projection(
                     committed_seq,
                     journal,
@@ -6212,9 +5924,8 @@ impl TaskRuntimeStore {
     }
 
     pub fn list_artifacts(&self, run_id: &str) -> Result<Vec<Artifact>, StoreError> {
-        self.file_store()?
-            .list_artifacts(run_id)
-            .map_err(|e| StoreError::InvalidPlan(format!("current run read: {e}")))
+        let _operation = self.shadow_operation()?;
+        self.repository.read_artifacts_projection(run_id).map_err(Into::into)
     }
 
     /// Append a free-form `Note` event for diagnostics / trace breadcrumbs.
@@ -6308,7 +6019,7 @@ impl TaskRuntimeStore {
             process_epoch: self.owner_process_epoch()?.into(),
         };
         owner.write(|connection|{
-            let head:Vec<u8>=connection.query_row("SELECT position FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='authority' AND record_id='current'",[run_id],|row|row.get(0))?;
+            let head:Vec<u8>=connection.query_row("SELECT position FROM echo_product_task_record WHERE run_id=?1 AND record_kind='authority' AND record_id='current'",[run_id],|row|row.get(0))?;
             anyhow::ensure!(echo_agent::sqlite::decode_sequence(&head)?==state.journal_sequence,"native primary admission changed before original source capture");
 
             if let Some(original)=super::work_arrangement::read_record::<NativePrimaryBinding>(connection,&owner.identity,"native_primary_source",&value.id)?{anyhow::ensure!(original.value==value,"native primary original coordinates cannot be rebound");return Ok(());}
@@ -6539,7 +6250,7 @@ impl TaskRuntimeStore {
                     }
                     continue;
                 }
-                if let Some(original) = self.shadow.current_native_fact(run_id, &id)? {
+                if let Some(original) = self.repository.current_native_fact(run_id, &id)? {
                     if original.payload == projected.payload
                         && original.step_id == projected.step_id
                     {

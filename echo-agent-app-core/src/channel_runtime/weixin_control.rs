@@ -59,9 +59,9 @@ impl WeixinControlReply {
         }
         // 在原回复边界擦除scope初始化future的具体类型，避免向渠道的Send/Sync
         // 证明展开整条工作空间/生命周期链；仍由同一owner原位等待，不新增任务。
+        let access = self.state.workspace_access();
         let control: futures::future::BoxFuture<'_, _> = Box::pin(
-            self.state
-                .channel_control_for_generation(&self.workspace_id, &self.workspace_generation),
+            access.channel_control_for_generation(&self.workspace_id, &self.workspace_generation),
         );
         let (_publication, _control) = match control.await {
             Ok(scope) => scope,
@@ -334,6 +334,7 @@ impl AppChannelMessageHandler {
         let (_publication, original) = self
             .admission
             .app_state
+            .workspace_access()
             .channel_control_for_generation(
                 &receipt.identity.address.workspace_id,
                 &binding.workspace_generation,
@@ -363,8 +364,9 @@ impl AppChannelMessageHandler {
             .map_err(|_| "original IM service unavailable")?
             .clone()
             .ok_or("original IM service token unavailable")?;
+        let access = self.admission.app_state.workspace_access();
         let control: futures::future::BoxFuture<'_, _> =
-            Box::pin(self.admission.app_state.channel_control_for_generation(
+            Box::pin(access.channel_control_for_generation(
                 &receipt.identity.address.workspace_id,
                 &binding.workspace_generation,
             ));
@@ -682,6 +684,7 @@ impl AppChannelMessageHandler {
                 let control = self
                     .admission
                     .app_state
+                    .workspace_access()
                     .workspace_control_for_scope(runtime.execution_scope().workspace_id())
                     .await
                     .map_err(|error| fail(error.to_string()))?;
@@ -748,6 +751,7 @@ impl AppChannelMessageHandler {
                 let control = self
                     .admission
                     .app_state
+                    .workspace_access()
                     .workspace_control_for_scope(&address.workspace_id)
                     .await
                     .map_err(|error| fail(error.to_string()))?;
@@ -792,6 +796,7 @@ impl AppChannelMessageHandler {
             let (publication, control) = self
                 .admission
                 .app_state
+                .workspace_access()
                 .channel_control_for_generation(
                     &address.workspace_id,
                     &binding.workspace_generation,
@@ -1065,6 +1070,7 @@ impl AppChannelMessageHandler {
             let workspace = self
                 .admission
                 .app_state
+                .workspace_access()
                 .workspace_control_for_scope(runtime.execution_scope().workspace_id())
                 .await
                 .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;

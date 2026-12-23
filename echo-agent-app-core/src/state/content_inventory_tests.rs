@@ -88,7 +88,7 @@ fn insert_evidence(
         let revision = echo_agent::sqlite::encode_sequence(1);
         transaction
             .execute(
-                "INSERT INTO echo_agent_evidence_candidate \
+                "INSERT INTO echo_product_review_candidate \
                  (scope_id, candidate_id, status, revision, payload_content_id, updated_at) \
                  VALUES ('ws', ?1, ?2, ?3, ?4, '2026-01-01T00:00:00Z')",
                 params![candidate_id, status, &revision[..], payload],
@@ -108,14 +108,14 @@ fn insert_inline_message(
     write(database, |transaction| {
         transaction
             .execute(
-                "INSERT INTO echo_agent_conversation(conversation_id, epoch) VALUES (?1, 1) \
+                "INSERT INTO echo_product_conversation(conversation_id, epoch) VALUES (?1, 1) \
                  ON CONFLICT(conversation_id) DO NOTHING",
                 params![conversation],
             )
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         transaction
             .execute(
-                "INSERT INTO echo_agent_message \
+                "INSERT INTO echo_product_message \
                  (conversation_id, epoch, message_key, role, canonical_ordinal, inline_text, \
                   text_content_id, inline_payload, content_id, stored_envelope, dialogue_visible, \
                   internal_display, body_requires_confirmation) \
@@ -137,12 +137,17 @@ fn insert_task_run(
         let revision = echo_agent::sqlite::encode_sequence(1);
         transaction
             .execute(
-                "INSERT INTO echo_agent_task_run \
+                "INSERT INTO echo_product_task_run \
                  (run_id, workspace_id, conversation_id, status, visible_in_task_ui, revision, \
-                  goal_content_id, goal_revision, payload_content_id, created_at, updated_at) \
-                 VALUES (?1, 'ws', 'conv', 'completed', 1, ?2, ?3, ?2, ?4, \
+                  payload_content_id, created_at, updated_at) \
+                 VALUES (?1, 'ws', 'conv', 'completed', 1, ?2, ?3, \
                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-                params![run_id, &revision[..], goal, payload],
+                params![run_id, &revision[..], payload],
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        transaction.execute(
+            "INSERT INTO echo_product_task_goal(run_id,goal_content_id,goal_revision) VALUES(?1,?2,?3)",
+            params![run_id, goal, &revision[..]],
             )
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         Ok(())
@@ -160,7 +165,7 @@ fn insert_task_record(
         let position = echo_agent::sqlite::encode_sequence(1);
         transaction
             .execute(
-                "INSERT INTO echo_agent_task_record \
+                "INSERT INTO echo_product_task_record \
                  (run_id, record_kind, record_id, status, position, payload_content_id) \
                  VALUES (?1, ?2, ?3, 'settled', ?4, ?5)",
                 params![run_id, kind, record_id, &position[..], payload],
@@ -190,8 +195,8 @@ async fn empty_database_completes_with_empty_sets() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn registry_matches_format_11_content_foreign_keys() -> anyhow::Result<()> {
-    assert_eq!(ROOT_COLUMNS.len(), 32);
+async fn registry_matches_format_12_content_foreign_keys() -> anyhow::Result<()> {
+    assert_eq!(ROOT_COLUMNS.len(), 33);
     let root = tempfile::tempdir()?;
     let database = open_database(&root)?;
     let report = scan_content_inventory(&database).await?;
@@ -207,7 +212,7 @@ async fn registry_matches_format_11_content_foreign_keys() -> anyhow::Result<()>
     // shrinking the root set.
     write(&database, |transaction| {
         transaction
-            .execute("DROP TABLE echo_agent_agent_group", [])
+            .execute("DROP TABLE echo_product_agent_group", [])
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         Ok(())
     })?;
@@ -260,7 +265,7 @@ async fn shared_block_counts_once_and_marks_shared() -> anyhow::Result<()> {
     let root_reason = report
         .scan
         .reasons
-        .get("fk_root:echo_agent_evidence_candidate.payload_content_id")
+        .get("fk_root:echo_product_review_candidate.payload_content_id")
         .ok_or_else(|| anyhow::anyhow!("missing root reason"))?;
     assert_eq!(root_reason.blocks, 2);
     assert_eq!(root_reason.bytes, shared_bytes + single_bytes);
@@ -305,7 +310,7 @@ async fn spilled_message_references_are_reachable_without_fk() -> anyhow::Result
         function: FunctionCall {
             // The spilled arguments leave only a short envelope; a long tool
             // name keeps the packed message itself above the inline limit so
-            // the `echo_agent_message.content_id` root is exercised too.
+            // the `echo_product_message.content_id` root is exercised too.
             name: "n".repeat(70_000),
             arguments: arguments.clone(),
         },
@@ -370,7 +375,7 @@ async fn inline_checkpoint_message_references_are_reachable() -> anyhow::Result<
     write(&database, |transaction| {
         transaction
             .execute(
-                "INSERT INTO echo_agent_runtime_checkpoint \
+                "INSERT INTO echo_product_runtime_checkpoint \
                  (runtime_state_id, conversation_id, epoch, revision, operation_id, envelope, message_count) \
                  VALUES ('state-1', 'conv-1', 1, 1, 'op-1', ?1, 1)",
                 params![b"{}".as_slice()],
@@ -378,7 +383,7 @@ async fn inline_checkpoint_message_references_are_reachable() -> anyhow::Result<
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         transaction
             .execute(
-                "INSERT INTO echo_agent_runtime_checkpoint_message \
+                "INSERT INTO echo_product_runtime_checkpoint_message \
                  (runtime_state_id, conversation_id, epoch, position, message_key, digest, inline_message) \
                  VALUES ('state-1', 'conv-1', 1, 0, NULL, ?1, ?2)",
                 params![&[0u8; 32][..], payload.as_slice()],
@@ -479,7 +484,7 @@ async fn root_codec_mismatch_blocks_scan() -> anyhow::Result<()> {
     assert_eq!(report.outcome, InventoryOutcome::Blocked);
     assert!(report.scan.candidate.is_empty());
     assert!(report.scan.blockers.iter().any(
-        |blocker| matches!(blocker, InventoryBlocker::CodecMismatch { site, .. } if *site == "echo_agent_evidence_candidate")
+        |blocker| matches!(blocker, InventoryBlocker::CodecMismatch { site, .. } if *site == "echo_product_review_candidate")
     ));
     Ok(())
 }
@@ -521,7 +526,7 @@ async fn chat_source_template_references_are_reachable() -> anyhow::Result<()> {
         let position = echo_agent::sqlite::encode_sequence(1);
         transaction
             .execute(
-                "INSERT INTO echo_agent_chat_change \
+                "INSERT INTO echo_product_chat_change \
                  (workspace_id, conversation_id, change_id, position, change_kind, \
                   payload_content_id, created_at) \
                  VALUES ('ws', 'conv', 'change-1', ?1, 'note', ?2, '2026-01-01T00:00:00Z')",
@@ -566,7 +571,7 @@ async fn activity_header_nested_reference_is_reachable() -> anyhow::Result<()> {
         let revision = echo_agent::sqlite::encode_sequence(1);
         transaction
             .execute(
-                "INSERT INTO echo_agent_chat_control \
+                "INSERT INTO echo_product_chat_control \
                  (workspace_id, conversation_id, control_id, turn_id, control_kind, status, \
                   revision, position, payload_content_id, activity_body_content_id) \
                  VALUES ('ws', 'conv', 'control-1', NULL, 'native_display_activity', 'running', \
@@ -636,7 +641,7 @@ async fn pending_delivery_and_prepared_mutation_are_pinned() -> anyhow::Result<(
         let revision = echo_agent::sqlite::encode_sequence(1);
         transaction
             .execute(
-                "INSERT INTO echo_agent_delivery \
+                "INSERT INTO echo_product_notification_obligation \
                  (scope_id, delivery_id, target_key, status, revision, current_attempt_id, \
                   next_attempt_at, envelope_content_id, updated_at) \
                  VALUES ('ws', 'delivery-1', 'target-1', 'effect_started', ?1, NULL, NULL, ?2, \

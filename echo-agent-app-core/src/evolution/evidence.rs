@@ -1,6 +1,6 @@
 //! Workspace-scoped evidence candidates.
 //!
-//! Current state lives in `echo_agent_evidence_candidate` on the shared
+//! Current state lives in `echo_product_review_candidate` on the shared
 //! workspace/user `SqliteDatabase` ([`EvolutionStore`]); one row per candidate
 //! carries its status, revision, content reference, update time and the user
 //! interactions recorded for it. Reading the Review Inbox is a direct current
@@ -1827,7 +1827,7 @@ mod tests {
             return Err("missing owner".into());
         };
         owner.database().transaction_blocking(None,|tx|{
-            tx.execute("UPDATE echo_agent_evidence_candidate SET payload_content_id=(SELECT payload_content_id FROM echo_agent_evidence_candidate WHERE candidate_id=?1) WHERE candidate_id=?2",[&newest.candidate_id,&old.candidate_id]).map_err(|err|echo_agent::error::ReactError::Other(err.to_string()))?;
+            tx.execute("UPDATE echo_product_review_candidate SET payload_content_id=(SELECT payload_content_id FROM echo_product_review_candidate WHERE candidate_id=?1) WHERE candidate_id=?2",[&newest.candidate_id,&old.candidate_id]).map_err(|err|echo_agent::error::ReactError::Other(err.to_string()))?;
             Ok(())
         }).map_err(|err|err.to_string())?;
         assert!(
@@ -2271,7 +2271,7 @@ mod tests {
         let fixture = atomic_evidence_fixture()?;
         let candidate = fixture.store.upsert(draft("transaction value", "source"))?;
         fixture.evolution.database().transaction_blocking(None,|transaction|{
-            transaction.execute_batch("CREATE TRIGGER echo_agent_evidence_atomic_fault BEFORE UPDATE ON echo_agent_evidence_candidate WHEN NEW.status='applied' BEGIN SELECT RAISE(ABORT,'injected terminal persistence failure'); END").map_err(|e|echo_agent::error::ReactError::Other(e.to_string()))?;Ok(())
+            transaction.execute_batch("CREATE TRIGGER echo_agent_evidence_atomic_fault BEFORE UPDATE ON echo_product_review_candidate WHEN NEW.status='applied' BEGIN SELECT RAISE(ABORT,'injected terminal persistence failure'); END").map_err(|e|echo_agent::error::ReactError::Other(e.to_string()))?;Ok(())
         }).map_err(|e|e.to_string())?;
         assert!(
             fixture

@@ -164,7 +164,7 @@ impl AgentControlService {
             db.read_blocking(None,|connection|{
                 // 先按原logical scope与删除保留标记裁剪，再取有界header；
                 // 外来namespace不能消耗当前limit，也不能先decode外来payload。
-                let mut query=connection.prepare("SELECT c.run_id,c.record_id FROM echo_agent_task_record c JOIN echo_agent_task_run r ON r.run_id=c.run_id WHERE c.record_kind='agent_invocation' AND r.workspace_id=?1 AND NOT EXISTS(SELECT 1 FROM echo_agent_task_record d WHERE d.run_id=c.run_id AND d.record_kind='deletion') ORDER BY CASE c.status WHEN 'running' THEN 0 WHEN 'accepted' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, c.run_id,c.record_id LIMIT 33")
+                let mut query=connection.prepare("SELECT c.run_id,c.record_id FROM echo_product_task_record c JOIN echo_product_task_run r ON r.run_id=c.run_id WHERE c.record_kind='agent_invocation' AND r.workspace_id=?1 AND NOT EXISTS(SELECT 1 FROM echo_product_task_record d WHERE d.run_id=c.run_id AND d.record_kind='deletion') ORDER BY CASE c.status WHEN 'running' THEN 0 WHEN 'accepted' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, c.run_id,c.record_id LIMIT 33")
                     .map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
                 let rows=query.query_map([runtime.active_workspace_id()],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
                     .map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;

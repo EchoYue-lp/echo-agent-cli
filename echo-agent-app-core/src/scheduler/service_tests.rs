@@ -1,7 +1,7 @@
 //! 在隔离的应用配置与原 SQLite 调度表上制造接纳、暂停、改绑交错。
 //! 仅调用冻结与校验，不连接账号、不执行模型或发送消息。
 
-use super::binding::BindingStore;
+use super::binding::{BindingAdmissionHost, freeze_from_host_snapshot};
 use super::notifications::{
     ChannelNotificationSource, SchedulerNotificationRequest, SchedulerNotificationTarget,
 };
@@ -55,18 +55,17 @@ fn application(root: &std::path::Path) -> anyhow::Result<AppState> {
 async fn install(
     mut state: AppState,
     task: CronTask,
-    store: Arc<BindingStore>,
+    store: Arc<SqliteScheduleStore>,
     fire: OccurrenceFireFn,
 ) -> anyhow::Result<(Arc<AppState>, Arc<ChannelRuntime>, CronTask)> {
-    let db = state.global_chat_runtime().business_database();
-    let definitions =
-        CronTaskStore::from_store(Arc::new(SqliteCronDefinitionStore::for_database(db)?));
     let runner = Arc::new(
-        SchedulerRunner::new_with_schedule_store(
-            definitions,
+        SchedulerRunner::new_with_sqlite_definitions(
+            (*store).clone(),
             state.scheduler.cancel_token.clone(),
             fire,
-            store,
+            Some(Arc::new(BindingAdmissionHost::new(
+                state.scheduler.cron_runtime.clone(),
+            ))),
         )
         .await?,
     );
@@ -78,7 +77,7 @@ async fn install(
         .channels
         .scheduled_im
         .insert(task.id.clone(), source("X"));
-    runner.add_task(task).await?;
+    install_test_definition(&runner, task).await?;
     let original = runner
         .list_tasks()
         .await
@@ -101,13 +100,18 @@ async fn install(
     Ok((state, channels, original))
 }
 
-fn protected_store(state: &AppState) -> anyhow::Result<Arc<BindingStore>> {
-    let db = state.global_chat_runtime().business_database();
-    let inner = open_business_schedule_store(&db)?.with_authoritative_definitions();
-    Ok(Arc::new(BindingStore::new(
-        Arc::new(inner),
-        state.scheduler.cron_runtime.clone(),
-    )))
+fn protected_store(state: &AppState) -> anyhow::Result<Arc<SqliteScheduleStore>> {
+    let db = state
+        .workspace_access()
+        .global_chat_runtime()
+        .business_database();
+    Ok(Arc::new(
+        open_business_schedule_store(&db)?
+            .with_authoritative_definitions()
+            .with_admission_host(Arc::new(BindingAdmissionHost::new(
+                state.scheduler.cron_runtime.clone(),
+            ))),
+    ))
 }
 
 fn clear(state: &AppState, task: &CronTask) -> SchedulerNotificationRequest {
@@ -132,18 +136,18 @@ async fn admitted_manual_before_first_run_blocks_clear_and_rebind() -> anyhow::R
     let fire: OccurrenceFireFn = {
         let (entered, release) = (entered.clone(), release.clone());
         let sender = state.scheduler.weixin_notifications.clone();
-        let store = store.clone();
+        let binding = state.scheduler.cron_runtime.clone();
         Arc::new(move |invocation| {
             let (entered, release) = (entered.clone(), release.clone());
-            let (sender, store) = (sender.clone(), store.clone());
+            let (sender, binding) = (sender.clone(), binding.clone());
             Box::pin(async move {
                 entered.notify_one();
                 release.notified().await;
-                let target = store
-                    .freeze(sender.as_ref(), &invocation, "global")
-                    .await
-                    .map_err(echo_agent::error::ReactError::Other)?
-                    .ok_or_else(|| echo_agent::error::ReactError::Other("no target".into()))?;
+                let target =
+                    freeze_from_host_snapshot(&binding, sender.as_ref(), &invocation, "global")
+                        .await
+                        .map_err(echo_agent::error::ReactError::Other)?
+                        .ok_or_else(|| echo_agent::error::ReactError::Other("no target".into()))?;
                 Ok(format!("{}:{}", invocation.task.prompt, target.peer_id))
             })
         })
@@ -166,8 +170,8 @@ async fn admitted_manual_before_first_run_blocks_clear_and_rebind() -> anyhow::R
             .is_err_and(|e| e.contains("pause_required"))
     );
     assert!(
-        state
-            .configure_scheduler_notification(clear(&state, &original))
+        service
+            .configure_notification(&original, clear(&state, &original))
             .await
             .is_err_and(|e| e.contains("occurrence_pending"))
     );
@@ -182,7 +186,12 @@ async fn admitted_manual_before_first_run_blocks_clear_and_rebind() -> anyhow::R
             .is_err_and(|e| e.contains("occurrence_pending"))
     );
     assert_eq!(service.task_by_id(&original.id).await?, paused);
-    assert!(service.set_enabled(&original, true).await.is_err());
+    assert!(
+        service
+            .set_enabled_checked(&original, true, &CancellationToken::new())
+            .await
+            .is_err()
+    );
     assert!(
         service
             .edit_definition(
@@ -241,32 +250,42 @@ async fn old_slot_without_run_never_uses_later_target_or_reopened_owner() -> any
     };
     let admitted = store.admit_occurrence(&draft)?;
     assert!(admitted.was_enqueued());
-    assert_eq!(admitted.occurrence().payload, draft.payload);
-    let invocation = SchedulerInvocation::new(
+    let mut admitted_payload = admitted.occurrence().payload.clone();
+    let snapshot = admitted_payload
+        .as_object_mut()
+        .and_then(|obj| obj.remove(echo_agent::scheduler::HOST_SNAPSHOT_FIELD))
+        .ok_or_else(|| anyhow::anyhow!("missing durable host snapshot"))?;
+    assert_eq!(admitted_payload, draft.payload);
+    let mut invocation = SchedulerInvocation::new(
         draft.canonical_occurrence_id(),
         task.clone(),
         at,
         SchedulerTrigger::Scheduled,
     );
     let sender = state.scheduler.weixin_notifications.as_ref();
-    let original = store
-        .freeze(sender, &invocation, "global")
+    let missing = invocation.clone();
+    invocation.host_snapshot = Some(snapshot);
+    let binding = &state.scheduler.cron_runtime;
+    let original = freeze_from_host_snapshot(binding, sender, &invocation, "global")
         .await
         .map_err(anyhow::Error::msg)?;
     assert_eq!(original.map(|v| v.peer_id).as_deref(), Some("X"));
     let mut changed = invocation.clone();
     changed.task.prompt = "B".into();
     assert!(
-        store
-            .freeze(sender, &changed, "global")
+        freeze_from_host_snapshot(binding, sender, &changed, "global")
             .await
             .is_err_and(|e| e.contains("binding_unconfirmed"))
     );
     let reopened = protected_store(&state)?;
-    assert!(!reopened.admit_occurrence(&draft)?.was_enqueued());
+    let read_back = reopened.admit_occurrence(&draft)?;
+    assert!(!read_back.was_enqueued());
+    assert_eq!(
+        read_back.occurrence().payload,
+        admitted.occurrence().payload
+    );
     assert!(
-        reopened
-            .freeze(sender, &invocation, "global")
+        freeze_from_host_snapshot(binding, sender, &missing, "global")
             .await
             .is_err_and(|e| e.contains("binding_unconfirmed"))
     );
@@ -281,8 +300,7 @@ async fn old_slot_without_run_never_uses_later_target_or_reopened_owner() -> any
         .insert(task.id.clone(), source("Y"));
     assert!(!store.admit_occurrence(&draft)?.was_enqueued());
     assert!(
-        store
-            .freeze(sender, &invocation, "global")
+        freeze_from_host_snapshot(binding, sender, &invocation, "global")
             .await
             .is_err_and(|e| e.contains("binding_unconfirmed"))
     );
@@ -310,7 +328,7 @@ async fn query_commit_reports_facts_at_the_original_identity() -> anyhow::Result
     // After an applied change the original identity has moved; a query is
     // read-only and reports the fresh snapshot instead of retrying the write.
     let paused = service
-        .set_enabled(&original, false)
+        .set_enabled_checked(&original, false, &CancellationToken::new())
         .await
         .map_err(anyhow::Error::msg)?;
     assert!(matches!(
@@ -361,10 +379,17 @@ async fn plugin_monitor_writes_use_the_definition_change_api() -> anyhow::Result
 
     let fire: OccurrenceFireFn = Arc::new(|_| Box::pin(async { Ok(String::new()) }));
     let runner = Arc::new(
-        SchedulerRunner::new_with_occurrence_context(
-            CronTaskStore::from_store(Arc::new(echo_agent::memory::InMemoryStore::new())),
+        SchedulerRunner::new_with_sqlite_definitions(
+            open_business_schedule_store(
+                &echo_agent::sqlite::SqliteDatabase::open_in_memory_core(
+                    echo_agent::sqlite::DatabaseKind::Workspace,
+                    "plugin-contract",
+                    Some("global"),
+                )?,
+            )?,
             CancellationToken::new(),
             fire,
+            None,
         )
         .await?,
     );
@@ -517,10 +542,10 @@ async fn list_task_snapshots_is_one_batch_across_workspaces_without_plugins() ->
         .ok_or_else(|| anyhow::anyhow!("scheduler runner missing"))?;
     let mut other = CronTask::new("other workspace", "0 9 * * *", "B");
     set_task_workspace_metadata(&mut other, "project-a").map_err(anyhow::Error::msg)?;
-    runner.add_task(other.clone()).await?;
+    install_test_definition(&runner, other.clone()).await?;
     let mut monitor = CronTask::new("plugin monitor", "0 9 * * *", "plugin work");
     monitor.id = "global:plugin-demo-daily".to_string();
-    runner.add_task(monitor.clone()).await?;
+    install_test_definition(&runner, monitor.clone()).await?;
 
     {
         let mut config = state.config.app_config.write().await;
@@ -654,7 +679,7 @@ async fn same_named_tasks_keep_exact_workspace_through_edit_and_reload() -> anyh
     let a = scoped(&first)?;
     let b = scoped(&second)?;
     for task in [&a, &b] {
-        service.runner.add_task(task.clone()).await?;
+        install_test_definition(&service.runner, task.clone()).await?;
     }
     let edit = |selector| super::UpdateInput {
         selector,
@@ -681,7 +706,7 @@ async fn same_named_tasks_keep_exact_workspace_through_edit_and_reload() -> anyh
     assert_eq!(service.task_by_id(&a.id).await?.prompt, "A only");
     assert_eq!(service.task_by_id(&b.id).await?.prompt, second);
     assert_eq!(service.task_by_id(&global.id).await?.prompt, "global");
-    service.runner.add_task(scoped(&first)?).await?;
+    install_test_definition(&service.runner, scoped(&first)?).await?;
     assert!(
         service
             .update_schedule(edit(super::TaskSelector::Name("same name".into())), &caller)

@@ -167,6 +167,7 @@ pub async fn upsert_model_provider(
     let preserve_auth_token = req.api_key.is_none();
     let receipt = state
         .app_state
+        .models()
         .upsert_model_provider_owned(ModelProviderMutation {
             id: req.id,
             provider: ModelProviderConfig {
@@ -191,6 +192,7 @@ pub async fn delete_model_provider(
 ) -> Result<serde_json::Value, IpcError> {
     state
         .app_state
+        .models()
         .delete_model_provider_owned(provider_id)
         .await
         .map_err(model_mutation_ipc_error)?;
@@ -223,6 +225,7 @@ async fn upsert_configured_model_inner(
     req: UpsertConfiguredModelRequest,
 ) -> Result<serde_json::Value, IpcError> {
     let mutation = app_state
+        .models()
         .upsert_configured_model_owned(configured_model_mutation(req))
         .await
         .map_err(model_mutation_ipc_error)?;
@@ -244,6 +247,7 @@ pub async fn delete_configured_model(
 ) -> Result<serde_json::Value, IpcError> {
     state
         .app_state
+        .models()
         .delete_configured_model_owned(model_id)
         .await
         .map_err(model_mutation_ipc_error)?;
@@ -263,6 +267,7 @@ async fn set_default_model_inner(
     model_id: String,
 ) -> Result<serde_json::Value, IpcError> {
     let mutation = app_state
+        .models()
         .set_default_model_owned(model_id)
         .await
         .map_err(model_mutation_ipc_error)?;
@@ -327,6 +332,7 @@ pub async fn set_thinking(
         Some(workspace_id) => {
             let scoped_runtime = state
                 .app_state
+                .workspace_access()
                 .chat_runtime_for_scope(&workspace_id)
                 .await
                 .map_err(|error| IpcError::Validation(error.to_string()))?;

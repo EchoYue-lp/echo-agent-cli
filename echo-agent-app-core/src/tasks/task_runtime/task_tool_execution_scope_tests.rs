@@ -283,7 +283,7 @@ impl Fixture {
         )
         .await
         .map_err(anyhow::Error::msg)?;
-        let runtime = state.global_chat_runtime();
+        let runtime = state.workspace_access().global_chat_runtime();
         let database = runtime.sqlite_database().map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
             database.path().starts_with(root.path()),
@@ -628,7 +628,7 @@ fn ordinary_current_counts(
             .map_err(|error|echo_agent::error::ReactError::Other(error.to_string()));
         let stored_todos: i64 = connection
             .query_row(
-                "SELECT COUNT(*) FROM echo_agent_work_todo WHERE conversation_id=?1",
+                "SELECT COUNT(*) FROM echo_product_task_todo WHERE conversation_id=?1",
                 [&conversation_id],
                 |row| row.get(0),
             )
@@ -642,9 +642,9 @@ fn ordinary_current_counts(
             "plans":count("SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN ('echo_agent_plan_task','echo_agent_task_dependency')")?,
             "attempts":count("SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='echo_agent_subagent_run'")?,
             "todos":todo_count,
-            "sessions":count("SELECT COUNT(*) FROM echo_agent_task_record WHERE record_kind='agent_session'")?,
-            "calls":count("SELECT COUNT(*) FROM echo_agent_task_record WHERE record_kind='agent_invocation'")?,
-            "unsettled_calls":count("SELECT COUNT(*) FROM echo_agent_task_record WHERE record_kind='agent_invocation' AND status <> 'settled'")?,
+            "sessions":count("SELECT COUNT(*) FROM echo_product_task_record WHERE record_kind='agent_session'")?,
+            "calls":count("SELECT COUNT(*) FROM echo_product_task_record WHERE record_kind='agent_invocation'")?,
+            "unsettled_calls":count("SELECT COUNT(*) FROM echo_product_task_record WHERE record_kind='agent_invocation' AND status <> 'settled'")?,
         }))
     }).map_err(anyhow::Error::from)
 }
@@ -1406,14 +1406,14 @@ fn assert_no_graph_schema(database: &SqliteDatabase) -> anyhow::Result<()> {
     database.read_blocking(None, |connection| {
         let retired: i64 = connection.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN ('echo_agent_plan_task','echo_agent_task_dependency','echo_agent_subagent_run')", [], |row|row.get(0)).map_err(sql_failure)?;
         if retired != 0 { return Err(echo_agent::error::ReactError::Other("new ordinary runtime still contains an application graph authority".into())); }
-        for table in ["echo_agent_task_run","echo_agent_task_record"] {
+        for table in ["echo_product_task_run","echo_product_task_record"] {
             let mut query=connection.prepare(&format!("PRAGMA table_info({table})")).map_err(sql_failure)?;
             let columns=query.query_map([],|row|row.get::<_,String>(1)).map_err(sql_failure)?.collect::<std::result::Result<Vec<_>,_>>().map_err(sql_failure)?;
             if columns.iter().any(|name| matches!(name.as_str(),"plan_revision"|"task_id"|"subagent_run_id")) {
                 return Err(echo_agent::error::ReactError::Other("ordinary current schema retained a graph-only column".into()));
             }
         }
-        let retired_records:i64=connection.query_row("SELECT COUNT(*) FROM echo_agent_task_record WHERE record_kind IN ('plan_head','plan','plan_task','task_dependency','subagent_run','task_claim','attempt_snapshot')",[],|row|row.get(0)).map_err(sql_failure)?;
+        let retired_records:i64=connection.query_row("SELECT COUNT(*) FROM echo_product_task_record WHERE record_kind IN ('plan_head','plan','plan_task','task_dependency','subagent_run','task_claim','attempt_snapshot')",[],|row|row.get(0)).map_err(sql_failure)?;
         if retired_records!=0 {return Err(echo_agent::error::ReactError::Other("ordinary current records retained a graph-only authority".into()));}
         Ok(())
     })?;
@@ -1578,7 +1578,7 @@ async fn public_coordinator_sequences_two_real_calls_and_cold_recovers_once() ->
         );
         let snapshot=serde_json::to_value(fixture.store.get_run_state(&run_id)?)?;
         let current=fixture.database.read_blocking(None,|connection|{
-            let mut query=connection.prepare("SELECT record_kind,record_id,status,position,payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind IN ('agent_session','agent_invocation','agent_invocation_result','session_active_invocation') ORDER BY record_kind,record_id").map_err(sql_failure)?;
+            let mut query=connection.prepare("SELECT record_kind,record_id,status,position,payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind IN ('agent_session','agent_invocation','agent_invocation_result','session_active_invocation') ORDER BY record_kind,record_id").map_err(sql_failure)?;
             query.query_map([&run_id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?,row.get::<_,Vec<u8>>(3)?,row.get::<_,String>(4)?))).map_err(sql_failure)?.collect::<std::result::Result<Vec<_>,_>>().map_err(sql_failure)
         })?;
         Ok::<_,anyhow::Error>((run_id,snapshot,current))
@@ -1629,7 +1629,7 @@ async fn public_coordinator_sequences_two_real_calls_and_cold_recovers_once() ->
         snapshot
     );
     let restored=database.read_blocking(None,|connection|{
-        let mut query=connection.prepare("SELECT record_kind,record_id,status,position,payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind IN ('agent_session','agent_invocation','agent_invocation_result','session_active_invocation') ORDER BY record_kind,record_id").map_err(sql_failure)?;
+        let mut query=connection.prepare("SELECT record_kind,record_id,status,position,payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind IN ('agent_session','agent_invocation','agent_invocation_result','session_active_invocation') ORDER BY record_kind,record_id").map_err(sql_failure)?;
         query.query_map([&run_id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?,row.get::<_,Vec<u8>>(3)?,row.get::<_,String>(4)?))).map_err(sql_failure)?.collect::<std::result::Result<Vec<_>,_>>().map_err(sql_failure)
     })?;
     assert_eq!(restored, current);
@@ -1835,8 +1835,8 @@ fn ordinary_effect_snapshot(
 ) -> anyhow::Result<(usize, usize, i64, i64)> {
     let (tools, calls) = fixture.database.read_blocking(None, |connection| {
         Ok((
-            connection.query_row("SELECT count(*) FROM echo_agent_tool_execution", [], |row| row.get::<_,i64>(0)).map_err(sql_failure)?,
-            connection.query_row("SELECT count(*) FROM echo_agent_task_record WHERE record_kind='agent_invocation'", [], |row| row.get::<_,i64>(0)).map_err(sql_failure)?,
+            connection.query_row("SELECT count(*) FROM echo_product_tool_execution", [], |row| row.get::<_,i64>(0)).map_err(sql_failure)?,
+            connection.query_row("SELECT count(*) FROM echo_product_task_record WHERE record_kind='agent_invocation'", [], |row| row.get::<_,i64>(0)).map_err(sql_failure)?,
         ))
     })?;
     Ok((
@@ -1914,7 +1914,7 @@ async fn production_delegation_rejects_missing_or_foreign_runtime_before_child_e
                 let rejected = scope.admit(&serde_json::to_value(selected.definition())?, &context).await;
                 assert!(rejected.is_err_and(|error|error.to_string().contains("Subagent pool differs from its explicitly captured runtime owner")), "same namespace must not authorize a different physical SQLite owner");
                 assert_eq!(ordinary_effect_snapshot(&fixture, &child)?, baseline);
-                let foreign_effects: i64 = foreign_database.read_blocking(None,|connection|connection.query_row("SELECT count(*) FROM echo_agent_tool_execution",[],|row|row.get(0)).map_err(sql_failure))?;
+                let foreign_effects: i64 = foreign_database.read_blocking(None,|connection|connection.query_row("SELECT count(*) FROM echo_product_tool_execution",[],|row|row.get(0)).map_err(sql_failure))?;
                 assert_eq!(foreign_effects, 0);
                 Ok(())
             }.await;
@@ -2001,7 +2001,7 @@ async fn production_cancel_at_safe_boundary_joins_original_model_without_child_e
                 assert_eq!(child.requests.lock().unwrap_or_else(|error|error.into_inner()).len(), 0);
                 let invocations = crate::tasks::task_runtime::agent_invocation_store::AgentInvocationStore::read_parent_page(&fixture.store,&run_id,None,16)?;
                 assert!(invocations.items.is_empty());
-                let foreign_conversation_tools: i64 = fixture.database.read_blocking(None, |connection|connection.query_row("SELECT count(*) FROM echo_agent_tool_execution WHERE conversation_id IS NOT NULL AND conversation_id <> 'scope-conversation'",[],|row|row.get(0)).map_err(sql_failure))?;
+                let foreign_conversation_tools: i64 = fixture.database.read_blocking(None, |connection|connection.query_row("SELECT count(*) FROM echo_product_tool_execution WHERE conversation_id IS NOT NULL AND conversation_id <> 'scope-conversation'",[],|row|row.get(0)).map_err(sql_failure))?;
                 assert_eq!(foreign_conversation_tools, 0, "no child read/tool effect may start after the safe cancellation boundary");
                 assert!(fixture.seen.results.lock().unwrap_or_else(|error|error.into_inner()).iter().all(|(name,_)|name!="agent_tool" && name!="read_file"));
                 Ok(())
@@ -2413,8 +2413,8 @@ async fn app_two_wave_control_scenario(control: AppWaveControl) -> anyhow::Resul
                 assert!(actual.error.as_ref().is_some_and(|error|error.contains(cause)));
             }
             let counts:(i64,i64)=fixture.database.read_blocking(None,|connection|{
-                Ok((connection.query_row("SELECT count(*) FROM echo_agent_tool_execution WHERE detail_ref=?1 AND run_id=?2",echo_agent::sqlite::rusqlite::params![summary.detail_ref,run_id],|row|row.get(0)).map_err(sql_failure)?,
-                    connection.query_row("SELECT count(*) FROM echo_agent_tool_output_chunk WHERE detail_ref=?1 AND stream_kind='envelope'",[&summary.detail_ref],|row|row.get(0)).map_err(sql_failure)?))
+                Ok((connection.query_row("SELECT count(*) FROM echo_product_tool_execution WHERE detail_ref=?1 AND run_id=?2",echo_agent::sqlite::rusqlite::params![summary.detail_ref,run_id],|row|row.get(0)).map_err(sql_failure)?,
+                    connection.query_row("SELECT count(*) FROM echo_exec_output_chunk WHERE execution_id=?1 AND stream_id='envelope'",[&summary.detail_ref],|row|row.get(0)).map_err(sql_failure)?))
             })?;
             assert_eq!(counts,(1,1),"one canonical logical terminal envelope per proposed call");
         }

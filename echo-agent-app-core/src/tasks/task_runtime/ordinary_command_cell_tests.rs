@@ -520,7 +520,12 @@ async fn foreground_shell_failure_is_persisted_as_the_original_tool_result() -> 
             CALL,
             &result,
         )?;
-        assert_eq!(saved.status, expected);
+        assert_eq!(ToolExecutionStatus::result_status(&result), expected);
+        assert_eq!(
+            result.failure.as_ref().map(|failure| failure.side_effect),
+            Some(echo_agent::tools::ToolSideEffect::Possible)
+        );
+        assert_eq!(saved.status, ToolExecutionStatus::Unknown);
         assert_eq!(
             serde_json::to_value(saved.result)?,
             serde_json::to_value(Some(result))?

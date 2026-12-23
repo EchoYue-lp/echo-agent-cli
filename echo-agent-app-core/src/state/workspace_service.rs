@@ -1,21 +1,11 @@
-//! 作用域访问：把显式身份解析为原作用域运行期与原控制租约。
-//!
-//! 06b 从 `state/app_state.rs` 提取“作用域 → 运行期 + 租约”的方法体到
-//! [`WorkspaceAccess`]；`AppState` 保留同名方法与签名并一行转发。这里只借用
-//! `AppState` 中实际用到的切片（注册表、全局库、任务运行时、连接与产品数据），
-//! 不拥有或新建任何注册表、数据库或执行器。`ScopedChatRuntime` 里的
-//! `WorkspaceControlLease` 是唯一作用域租约，随 runtime 的 clone/drop 保留和
-//! 释放；本模块不新增 clone/drop 点，也不重排锁。
-//!
-//! 两个分支的字段来源不同，必须保持：`global_chat_runtime` 读不可变的
-//! `workspace.global_conversation`；`current_chat_runtime_inner` 的 global 分支
-//! 读焦点绑定 `storage.conversation`。workspace 分支全部取 `host.resources()`，
-//! 不得改回 `storage.business_database` 等全局持有。
+//! 工作区查询与原始代次控制。全局会话来自已捕获的不可变绑定，焦点查询读取当前绑定。
+//! 控制租约跟随 ScopedChatRuntime，冷发现不会隐式启动工作区或外部连接。
 
 use super::*;
 
 /// 作用域访问所需的 `AppState` 借用切片；不是第二份状态。
-pub(crate) struct WorkspaceAccess<'a> {
+pub struct WorkspaceAccess<'a> {
+    agent_deliveries: &'a Arc<crate::agent_router::AgentDeliverySupervisor>,
     // `pub(super)`: 06d 把 agent 控制面绑定移到 `state::agent_control`（本模块的兄弟）
     // 后仍需读取以下 4 个切片；其余切片保持本模块私有。
     pub(super) workspace: &'a WorkspaceState,
@@ -34,6 +24,7 @@ impl<'a> WorkspaceAccess<'a> {
     pub(crate) fn new(state: &'a AppState) -> Self {
         Self {
             workspace: &state.workspace,
+            agent_deliveries: &state.agent_deliveries,
             storage: &state.storage,
             tasks: &state.tasks,
             connection: &state.connection,
@@ -45,11 +36,8 @@ impl<'a> WorkspaceAccess<'a> {
         }
     }
 
-    /// 06b 的 C01 应用侧形状：按显式预期作用域捕获原 runtime 与租约。
-    ///
-    /// 06c 的 `channel_runtime::ingress::ChannelBoundScope::capture/revalidate`
-    /// 是生产消费者；`AppState::capture_scope` 是门面。GUI/Tauri 仍走原来的
-    /// `workspace_control_for_generation` 等显式代次校验（lead 裁定不额外切）。
+    /// 按已捕获的作用域、代次和数据库身份取得原控制租约。
+    #[cfg(feature = "channels")]
     pub(crate) async fn capture(
         &self,
         entry: ScopeEntry,
@@ -108,7 +96,7 @@ impl<'a> WorkspaceAccess<'a> {
 
     /// GUI选择持原transition读锁直至取目录/操作完成，不能跨workspace焦点漂移。
     /// 本地仍需校验：防迟到页面操作误改替代workspace中的同名工具。
-    pub(crate) async fn tool_control_runtime_for_scope(
+    pub async fn tool_control_runtime_for_scope(
         &self,
         workspace_id: &str,
         workspace_generation: &str,
@@ -147,7 +135,7 @@ impl<'a> WorkspaceAccess<'a> {
     }
 
     /// 获取当前活跃工作区（None 表示使用全局默认路径）。
-    pub(crate) async fn current_workspace(&self) -> Option<Workspace> {
+    pub async fn current_workspace(&self) -> Option<Workspace> {
         let current = self.workspace.current.read().await.clone();
         match current {
             Some(host) => Some(host.workspace().await),
@@ -157,7 +145,7 @@ impl<'a> WorkspaceAccess<'a> {
 
     /// Resolve a captured GUI project scope without creating an AgentPool or
     /// requiring a configured model. Both IDs are checked before host admission.
-    pub(crate) async fn project_resources_for_workspace(
+    pub async fn project_resources_for_workspace(
         &self,
         workspace_id: &str,
         workspace_generation: &str,
@@ -192,9 +180,7 @@ impl<'a> WorkspaceAccess<'a> {
 
     /// Snapshot the immutable execution identity/root for a new turn.
     /// Existing turns retain their own snapshot across later focus changes.
-    pub(crate) async fn current_execution_scope(
-        &self,
-    ) -> crate::workspace::WorkspaceExecutionScope {
+    pub async fn current_execution_scope(&self) -> crate::workspace::WorkspaceExecutionScope {
         let current = self.workspace.current.read().await.clone();
         match current {
             Some(host) => host.execution_scope(),
@@ -217,7 +203,7 @@ impl<'a> WorkspaceAccess<'a> {
     ///
     /// `current_workspace` is deliberately not consulted. Once a command has
     /// accepted a workspace identity, later UI focus changes cannot retarget it.
-    pub(crate) async fn chat_runtime_for_scope(
+    pub async fn chat_runtime_for_scope(
         &self,
         workspace_id: &str,
     ) -> anyhow::Result<ScopedChatRuntime> {
@@ -421,7 +407,7 @@ impl<'a> WorkspaceAccess<'a> {
         Ok((publication, control))
     }
 
-    pub(crate) async fn workspace_control_for_scope(
+    pub async fn workspace_control_for_scope(
         &self,
         workspace_id: &str,
     ) -> anyhow::Result<ScopedWorkspaceControl> {
@@ -454,7 +440,7 @@ impl<'a> WorkspaceAccess<'a> {
     /// Validate a captured product-data token against the very host/control lease returned.
     /// Callers keep this receipt through their operation; resolving by id again would lose
     /// the checked generation and could mutate a replacement workspace incarnation.
-    pub(crate) async fn workspace_control_for_generation(
+    pub async fn workspace_control_for_generation(
         &self,
         workspace_id: &str,
         expected_generation: &str,
@@ -468,7 +454,7 @@ impl<'a> WorkspaceAccess<'a> {
 
     /// Resolve one exact product-data authority without running synchronous
     /// registry I/O on a Tokio runtime thread.
-    pub(crate) async fn product_data_for_scope(
+    pub async fn product_data_for_scope(
         &self,
         workspace_id: &str,
         workspace_generation: &str,
@@ -515,7 +501,7 @@ impl<'a> WorkspaceAccess<'a> {
     /// Capture the currently focused product-data authority for an interactive
     /// CLI/TUI command. The returned value carries explicit immutable scope;
     /// callers never infer a root from a long-lived Agent.
-    pub(crate) async fn current_product_data(
+    pub async fn current_product_data(
         &self,
     ) -> Result<crate::product_data_io::ScopedProductData, ScopedControlError> {
         if self
@@ -557,7 +543,7 @@ impl<'a> WorkspaceAccess<'a> {
         ))
     }
 
-    pub(crate) async fn product_data_for_runtime(
+    pub async fn product_data_for_runtime(
         &self,
         runtime: &ScopedChatRuntime,
     ) -> anyhow::Result<crate::product_data_io::ScopedProductData> {
@@ -690,7 +676,7 @@ impl<'a> WorkspaceAccess<'a> {
     }
 
     /// Capture all execution authorities for the currently focused workspace.
-    pub(crate) async fn current_chat_runtime(&self) -> anyhow::Result<ScopedChatRuntime> {
+    pub async fn current_chat_runtime(&self) -> anyhow::Result<ScopedChatRuntime> {
         let _lifecycle = self.workspace.transition.read().await;
         self.current_chat_runtime_inner().await
     }
@@ -700,9 +686,7 @@ impl<'a> WorkspaceAccess<'a> {
     /// Unlike chat admission, a control command is not queued across a
     /// workspace transition. Returning a typed transition error keeps a command
     /// issued against workspace A from silently landing in workspace B.
-    pub(crate) async fn current_control_runtime(
-        &self,
-    ) -> Result<ScopedChatRuntime, ScopedControlError> {
+    pub async fn current_control_runtime(&self) -> Result<ScopedChatRuntime, ScopedControlError> {
         if self
             .workspace
             .transitioning
@@ -803,6 +787,7 @@ impl<'a> WorkspaceAccess<'a> {
 /// 消费，因此保留这个 `allow(dead_code)`（移除会新增 dead_code warning）。
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "channels")]
 pub(crate) enum ScopeEntry {
     Gui,
     Channel,
@@ -816,12 +801,14 @@ pub(crate) enum ScopeEntry {
 /// `product_data_generation` 是 SQLite 建库时的 host generation，**不等于**
 /// `ScopedChatRuntime::workspace_generation()`（后者含 project_root_revision）。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(feature = "channels", test))]
 pub(crate) struct ScopeCoordinate {
     pub(crate) workspace_id: String,
     pub(crate) database_id: String,
     pub(crate) product_data_generation: String,
 }
 
+#[cfg(feature = "channels")]
 impl ScopeCoordinate {
     /// 从已捕获 runtime 的 `business_database()` 投影；global 也适用。
     pub(crate) fn of(runtime: &ScopedChatRuntime) -> Self {
@@ -836,6 +823,7 @@ impl ScopeCoordinate {
 
 /// C01 `ExpectedScope` 的应用侧形状；可选项“给了就逐项校验”。
 #[derive(Debug, Clone)]
+#[cfg(feature = "channels")]
 pub(crate) struct ExpectedScope {
     pub(crate) workspace_id: String,
     /// 视图/工作区代次 token（`opaque_product_data_generation`，global 为 "global"）。
@@ -847,8 +835,9 @@ pub(crate) struct ExpectedScope {
     pub(crate) conversation_id: Option<String>,
 }
 
-/// `capture_scope` 的失败分类；不产生业务写入、不返回租约。
+/// `WorkspaceAccess::capture` 的失败分类；不产生业务写入、不返回租约。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[cfg(any(feature = "channels", test))]
 pub(crate) enum ScopeAccessError {
     #[error("scope_mismatch: workspace '{workspace_id}' {field} changed")]
     ScopeMismatch {
@@ -863,11 +852,13 @@ pub(crate) enum ScopeAccessError {
 }
 
 /// C01 capture 的结果：租约随 runtime 存活；坐标只作证据，不具备选择权。
+#[cfg(feature = "channels")]
 pub(crate) struct CapturedScope {
     runtime: ScopedChatRuntime,
     coordinate: ScopeCoordinate,
 }
 
+#[cfg(feature = "channels")]
 impl CapturedScope {
     pub(crate) fn runtime(&self) -> &ScopedChatRuntime {
         &self.runtime
@@ -882,14 +873,126 @@ impl CapturedScope {
     }
 }
 
-impl AppState {
-    /// C01 `capture` 的 AppState 门面；06c 的 ingress 已消费。
-    pub(crate) async fn capture_scope(
+impl WorkspaceAccess<'_> {
+    /// Validate a user task's captured workspace before it becomes durable.
+    ///
+    /// The scheduler resolves this workspace at fire time; rejecting an unknown
+    /// ID here prevents a task that can only fail later. The legacy `global`
+    /// workspace is the scheduler's own default and always valid.
+    pub fn validate_scheduler_workspace_id(&self, workspace_id: &str) -> Result<(), String> {
+        if workspace_id == "global" {
+            return Ok(());
+        }
+        if workspace_id.is_empty() || workspace_id.trim() != workspace_id {
+            return Err("scheduled task workspace must be a non-empty trimmed string".to_string());
+        }
+        let workspaces = self
+            .workspace
+            .registry
+            .list()
+            .map_err(|error| format!("list workspaces: {error}"))?;
+        if workspaces
+            .iter()
+            .any(|workspace| workspace.id.as_str() == workspace_id)
+        {
+            Ok(())
+        } else {
+            Err(format!("workspace '{workspace_id}' is not registered"))
+        }
+    }
+
+    /// Reject workspace deletion while any application-owned execution is
+    /// still attached to the target host.
+    pub async fn ensure_workspace_idle_for_delete(
         &self,
-        entry: ScopeEntry,
-        expected: &ExpectedScope,
-    ) -> std::result::Result<CapturedScope, ScopeAccessError> {
-        self.workspace_access().capture(entry, expected).await
+        workspace_id: &crate::workspace::WorkspaceId,
+    ) -> anyhow::Result<()> {
+        let _lifecycle = self.workspace.transition.read().await;
+        self.ensure_workspace_idle_for_delete_inner(workspace_id)
+            .await
+    }
+
+    pub(super) async fn ensure_workspace_idle_for_delete_inner(
+        &self,
+        workspace_id: &crate::workspace::WorkspaceId,
+    ) -> anyhow::Result<()> {
+        let foreground = self
+            .session
+            .foreground_turns
+            .snapshots_for_workspace(workspace_id.as_str())
+            .map_err(anyhow::Error::msg)?;
+        if !foreground.is_empty() {
+            anyhow::bail!(
+                "workspace '{}' has {} active foreground turn(s)",
+                workspace_id,
+                foreground.len()
+            );
+        }
+        if self.agent_deliveries.has_active_workspace(workspace_id) {
+            anyhow::bail!("workspace '{}' has active Agent delivery", workspace_id);
+        }
+        let activities = self.workspace.runtimes.activity_snapshot().await?;
+        if let Some(activity) = activities
+            .into_iter()
+            .find(|activity| &activity.workspace_id == workspace_id)
+            && !activity.is_idle()
+        {
+            anyhow::bail!(
+                "workspace '{}' is busy (pool executions: {}, run drivers: {}, driver receipts: {}, controls: {})",
+                workspace_id,
+                activity.active_pool_executions,
+                activity.active_run_drivers,
+                activity.active_run_driver_receipts,
+                activity.active_controls
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn apply_permission_mode_to_agents(
+        &self,
+        mode: echo_agent::tools::permission::PermissionMode,
+    ) {
+        match self.connection.pool.as_ref() {
+            Some(pool) => pool.apply_permission_mode(mode).await,
+            None => {
+                self.connection
+                    .primary_agent()
+                    .write(|agent| agent.set_permission_mode(mode))
+                    .await;
+            }
+        }
+        for (_, runtime) in self.workspace.runtimes.loaded_execution_runtimes().await {
+            runtime.pool().apply_permission_mode(mode).await;
+        }
+    }
+
+    pub async fn apply_system_prompt_to_agents(&self, system_prompt: String) {
+        match self.connection.pool.as_ref() {
+            Some(pool) => pool.apply_system_prompt(system_prompt.clone()).await,
+            None => {
+                let prompt = system_prompt.clone();
+                self.connection
+                    .primary_agent()
+                    .write_async(|agent| {
+                        Box::pin(async move {
+                            agent.set_system_prompt(prompt).await;
+                            let disabled_tools = agent.disabled_tool_names();
+                            crate::subagent_prompt::refresh_primary_system_prompt(
+                                agent,
+                                &disabled_tools,
+                            );
+                        })
+                    })
+                    .await;
+            }
+        }
+        for (_, runtime) in self.workspace.runtimes.loaded_execution_runtimes().await {
+            runtime
+                .pool()
+                .apply_system_prompt(system_prompt.clone())
+                .await;
+        }
     }
 }
 

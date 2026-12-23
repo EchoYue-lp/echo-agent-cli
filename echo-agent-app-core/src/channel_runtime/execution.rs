@@ -479,6 +479,7 @@ pub(super) async fn drive_weixin_reply_stream(
         }
         let (publication, control) = match scope
             .state
+            .workspace_access()
             .channel_control_for_generation(
                 &scope.address.workspace_id,
                 &scope.binding.workspace_generation,
@@ -578,7 +579,7 @@ impl ChannelInputPumpAdapter {
     pub(super) fn captured_runtime(&self) -> crate::state::ScopedChatRuntime {
         self.bound_control_runtime
             .clone()
-            .unwrap_or_else(|| self.app_state.global_chat_runtime())
+            .unwrap_or_else(|| self.app_state.workspace_access().global_chat_runtime())
     }
     pub(super) async fn scope_for_address(
         &self,
@@ -773,6 +774,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                     }
                     let (_publication, _control) = self
                         .app_state
+                        .workspace_access()
                         .channel_control_for_generation(
                             &identity.address.workspace_id,
                             &binding.workspace_generation,
@@ -936,6 +938,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 }
                 let (guard, control) = self
                     .app_state
+                    .workspace_access()
                     .channel_control_for_generation(
                         &expected_identity.address.workspace_id,
                         &binding.workspace_generation,
@@ -1046,6 +1049,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
             if let Some(binding) = next.payload.channel_binding.as_ref() {
                 let (guard, _) = self
                     .app_state
+                    .workspace_access()
                     .channel_control_for_generation(
                         &expected_identity.address.workspace_id,
                         &binding.workspace_generation,
@@ -1185,6 +1189,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 if let Some(binding) = item.projection.payload.channel_binding.as_ref() {
                     match self
                         .app_state
+                        .workspace_access()
                         .channel_control_for_generation(
                             &item.attempt.identity.address.workspace_id,
                             &binding.workspace_generation,
@@ -1493,6 +1498,7 @@ impl input_pump::ChannelInputPumpAdapter for ChannelInputPumpAdapter {
                 };
                 let input_source = match self
                     .app_state
+                    .conversations()
                     .bind_user_input_target(
                         &item.runtime,
                         crate::conversation_input::ConversationInputSource::Channel,
@@ -2117,6 +2123,7 @@ impl AppChannelMessageHandler {
             let steer = self
                 .admission
                 .app_state
+                .conversations()
                 .steer_user_input_for_active_turn(
                     &self.admission.foreground_turns,
                     crate::conversation_input::ConversationInputSource::Channel,
@@ -2129,6 +2136,7 @@ impl AppChannelMessageHandler {
                 let _ = self
                     .admission
                     .app_state
+                    .conversations()
                     .record_user_steer_for_active_turn(
                         &workspace_id,
                         conv,
@@ -2146,6 +2154,7 @@ impl AppChannelMessageHandler {
         let steer = self
             .admission
             .app_state
+            .conversations()
             .steer_user_input_for_active_turn(
                 &self.admission.foreground_turns,
                 crate::conversation_input::ConversationInputSource::Channel,
@@ -2158,6 +2167,7 @@ impl AppChannelMessageHandler {
             && let Err(error) = self
                 .admission
                 .app_state
+                .conversations()
                 .record_user_steer_for_active_turn(
                     &workspace_id,
                     conv,

@@ -1,5 +1,5 @@
 //! Echo's compact transcript storage. Product assembly switches once all
-//! format 11 business consumers can use the same database owner.
+//! format 12 business consumers can use the same database owner.
 
 use std::{collections::HashMap, path::Path};
 
@@ -27,10 +27,10 @@ pub(in crate::state) mod tool_arguments;
 const INLINE_LIMIT: usize = 64 * 1024;
 const HISTORY_TOKEN_LIMIT: usize = 4096;
 const MESSAGE_CODEC: &str = "echo-compact-message-v1";
-pub(crate) const FORMAT_VERSION: i64 = 11;
+pub(crate) const FORMAT_VERSION: i64 = 12;
 
 pub(super) const TRANSCRIPT_DDL: &str = r#"
-CREATE TABLE echo_agent_conversation (
+CREATE TABLE echo_product_conversation (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation_id TEXT NOT NULL UNIQUE,
     user_id TEXT NOT NULL DEFAULT 'default',
@@ -51,9 +51,9 @@ CREATE TABLE echo_agent_conversation (
     UNIQUE (conversation_id, epoch)
 );
 CREATE INDEX idx_compact_conversation_updated
-    ON echo_agent_conversation(updated_at DESC, conversation_id DESC) WHERE deleted = 0;
+    ON echo_product_conversation(updated_at DESC, conversation_id DESC) WHERE deleted = 0;
 
-CREATE TABLE echo_agent_message (
+CREATE TABLE echo_product_message (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation_id TEXT NOT NULL,
     epoch INTEGER NOT NULL,
@@ -118,27 +118,27 @@ CREATE TABLE echo_agent_message (
     UNIQUE (conversation_id, epoch, canonical_ordinal),
     UNIQUE (id, conversation_id),
     FOREIGN KEY (conversation_id, epoch)
-        REFERENCES echo_agent_conversation(conversation_id, epoch) ON DELETE CASCADE
+        REFERENCES echo_product_conversation(conversation_id, epoch) ON DELETE CASCADE
 );
 CREATE UNIQUE INDEX idx_compact_transcript_generation
-    ON echo_agent_message(conversation_id, epoch, generation_id, generation_ordinal)
+    ON echo_product_message(conversation_id, epoch, generation_id, generation_ordinal)
     WHERE generation_id IS NOT NULL;
 CREATE INDEX idx_compact_dialogue
-    ON echo_agent_message(conversation_id, epoch, canonical_ordinal DESC)
+    ON echo_product_message(conversation_id, epoch, canonical_ordinal DESC)
     WHERE dialogue_visible = 1;
 CREATE INDEX idx_compact_candidate
-    ON echo_agent_message(conversation_id, epoch, candidate_execution_id)
+    ON echo_product_message(conversation_id, epoch, candidate_execution_id)
     WHERE candidate_execution_id IS NOT NULL;
 CREATE INDEX idx_compact_published_turn
-    ON echo_agent_message(conversation_id, epoch, published_turn_id)
+    ON echo_product_message(conversation_id, epoch, published_turn_id)
     WHERE published_turn_id IS NOT NULL;
 CREATE INDEX idx_compact_activity_bundle
-    ON echo_agent_message(conversation_id, epoch, activity_bundle_digest, canonical_ordinal)
+    ON echo_product_message(conversation_id, epoch, activity_bundle_digest, canonical_ordinal)
     WHERE activity_bundle_digest IS NOT NULL;
 "#;
 
 pub(super) const COMPACT_IM_OUTPUT_DDL: &str = r#"
-CREATE TABLE echo_agent_im_output (
+CREATE TABLE echo_product_im_output (
     workspace_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     epoch INTEGER NOT NULL CHECK (epoch > 0),
@@ -156,19 +156,19 @@ CREATE TABLE echo_agent_im_output (
         OR (sealed_position IS NOT NULL AND seal_order IS NOT NULL AND pending IS NULL AND body IS NOT NULL))
 );
 CREATE UNIQUE INDEX idx_compact_im_output_ready
-    ON echo_agent_im_output(workspace_id, conversation_id, epoch, root_turn_id,
+    ON echo_product_im_output(workspace_id, conversation_id, epoch, root_turn_id,
         generation, sealed_position, seal_order) WHERE sealed_position IS NOT NULL;
 CREATE INDEX idx_compact_im_output_pending
-    ON echo_agent_im_output(workspace_id, conversation_id, epoch, root_turn_id,
+    ON echo_product_im_output(workspace_id, conversation_id, epoch, root_turn_id,
         generation, qualification, body_key) WHERE sealed_position IS NULL;
-CREATE TRIGGER echo_agent_im_output_retire AFTER UPDATE OF epoch, deleted ON echo_agent_conversation
+CREATE TRIGGER echo_product_im_output_retire AFTER UPDATE OF epoch, deleted ON echo_product_conversation
 WHEN NEW.epoch <> OLD.epoch OR NEW.deleted <> OLD.deleted
 BEGIN
-    DELETE FROM echo_agent_im_output WHERE conversation_id = OLD.conversation_id AND epoch = OLD.epoch;
+    DELETE FROM echo_product_im_output WHERE conversation_id = OLD.conversation_id AND epoch = OLD.epoch;
 END;
-CREATE TRIGGER echo_agent_im_output_remove AFTER DELETE ON echo_agent_conversation
+CREATE TRIGGER echo_product_im_output_remove AFTER DELETE ON echo_product_conversation
 BEGIN
-    DELETE FROM echo_agent_im_output WHERE conversation_id = OLD.conversation_id;
+    DELETE FROM echo_product_im_output WHERE conversation_id = OLD.conversation_id;
 END;
 "#;
 
@@ -222,7 +222,7 @@ pub(crate) fn commit_final_body(
     }
     let epoch: Option<i64> = transaction
         .query_row(
-            "SELECT epoch FROM echo_agent_conversation WHERE conversation_id = ?1 AND deleted = 0",
+            "SELECT epoch FROM echo_product_conversation WHERE conversation_id = ?1 AND deleted = 0",
             [conversation],
             |row| row.get(0),
         )
@@ -245,7 +245,7 @@ pub(crate) fn commit_final_body(
         }
         let changed = match &agent.payload {
             AgentEvent::FinalAnswer(text) if !text.trim().is_empty() => transaction.execute(
-                "UPDATE echo_agent_message
+                "UPDATE echo_product_message
                  SET published_turn_id = ?4, published_stream_id = ?5, published_sequence = ?6,
                      published_root_turn_id = ?8
                  WHERE conversation_id = ?1 AND epoch = ?2 AND candidate_execution_id = ?3
@@ -265,7 +265,7 @@ pub(crate) fn commit_final_body(
                 let digest = terminal_status_digest(status)?;
                 let settled_sequence = echo_agent::sqlite::encode_sequence(status.sequence);
                 transaction.execute(
-                    "UPDATE echo_agent_message SET native_settled = 1,
+                    "UPDATE echo_product_message SET native_settled = 1,
                          settled_request_id = ?8, settled_sequence = ?9
                      WHERE conversation_id = ?1 AND epoch = ?2 AND candidate_execution_id = ?3
                        AND published_turn_id = ?4 AND published_stream_id = ?5
@@ -297,13 +297,13 @@ pub(crate) fn commit_final_body(
     }
     let changed = transaction
         .execute(
-            "UPDATE echo_agent_message SET final_body_confirmed = 1, dialogue_visible = 1,
+            "UPDATE echo_product_message SET final_body_confirmed = 1, dialogue_visible = 1,
                                           confirmed_turn_id = ?3
              WHERE conversation_id = ?1 AND epoch = ?2 AND published_turn_id = ?3
                AND native_settled = 1 AND final_body_confirmed = 0
                AND published_root_turn_id = ?5
                AND EXISTS (
-                   SELECT 1 FROM echo_agent_chat_turn WHERE turn_id = ?3 AND conversation_id = ?1
+                   SELECT 1 FROM echo_product_chat_turn WHERE turn_id = ?3 AND conversation_id = ?1
                      AND workspace_id = ?4 AND root_turn_id = ?5 AND status = 'completed'
                )",
             params![
@@ -323,7 +323,7 @@ pub(crate) fn commit_final_body(
     if changed == 1 {
         transaction
             .execute(
-                "UPDATE echo_agent_conversation SET history_generation = lower(hex(randomblob(16)))
+                "UPDATE echo_product_conversation SET history_generation = lower(hex(randomblob(16)))
              WHERE conversation_id = ?1 AND epoch = ?2",
                 params![conversation, epoch],
             )
@@ -353,8 +353,8 @@ fn validate(connection: &Connection, kind: DatabaseKind) -> StorageResult<()> {
 fn validate_snapshot(connection: &Connection, _: DatabaseKind) -> StorageResult<()> {
     let invalid = connection
         .prepare(
-            "SELECT 1 FROM echo_agent_conversation c
-         LEFT JOIN echo_agent_message m
+            "SELECT 1 FROM echo_product_conversation c
+         LEFT JOIN echo_product_message m
              ON m.conversation_id = c.conversation_id AND m.epoch = c.epoch
          GROUP BY c.conversation_id, c.epoch
          HAVING COUNT(m.id) <> c.head + 1 OR COALESCE(MAX(m.canonical_ordinal), -1) <> c.head
@@ -369,6 +369,18 @@ fn validate_snapshot(connection: &Connection, _: DatabaseKind) -> StorageResult<
         )
         .into());
     }
+    echo_agent::sqlite::execution::validate_execution_snapshot(connection)?;
+    crate::tool_execution::validate_snapshot(connection)?;
+    let missing_goal = connection
+        .prepare(
+            "SELECT 1 FROM echo_product_task_run r LEFT JOIN echo_product_task_goal g USING(run_id)
+         WHERE g.run_id IS NULL LIMIT 1",
+        )
+        .and_then(|mut statement| statement.exists([]))
+        .map_err(sql_error)?;
+    if missing_goal {
+        return Err(MemoryError::SerializationError("Run has no current Goal".into()).into());
+    }
     visit_transcript_messages(connection, |_| Ok(()))?;
     runtime::validate_snapshot(connection, load_message)
 }
@@ -381,7 +393,7 @@ fn visit_transcript_messages(
         .prepare(
             "SELECT id, inline_text, text_content_id, inline_payload, content_id,
                     stored_envelope, conversation_id, role, created_at
-             FROM echo_agent_message ORDER BY id",
+             FROM echo_product_message ORDER BY id",
         )
         .map_err(sql_error)?;
     let mut rows = statement.query([]).map_err(sql_error)?;
@@ -408,7 +420,7 @@ pub(crate) fn visit_snapshot_messages(
     Ok(())
 }
 
-/// App-owned workspace transcript using the format 11 message representation.
+/// App-owned workspace transcript using the format 12 message representation.
 pub struct TranscriptStore(SqliteDatabase, SqliteConversationTransaction);
 
 /// Frozen scope of a compact transcript.
@@ -499,13 +511,13 @@ impl TranscriptStore {
         self.0.transaction_blocking(None, |transaction| {
             transaction
                 .execute(
-                    "INSERT INTO echo_agent_conversation(conversation_id, epoch) VALUES (?1, ?2)
+                    "INSERT INTO echo_product_conversation(conversation_id, epoch) VALUES (?1, ?2)
                      ON CONFLICT(conversation_id) DO UPDATE SET
                          epoch = excluded.epoch, deleted = 0, projection_revision = 0,
                          current_operation = NULL, import_locator = NULL,
                          history_generation = lower(hex(randomblob(16)))
-                     WHERE echo_agent_conversation.deleted = 1
-                       AND excluded.epoch > echo_agent_conversation.epoch",
+                     WHERE echo_product_conversation.deleted = 1
+                       AND excluded.epoch > echo_product_conversation.epoch",
                     params![conversation, epoch],
                 )
                 .map_err(sql_error)
@@ -639,7 +651,7 @@ impl TranscriptStore {
                         CASE WHEN m.internal_display = 0 AND
                              (m.body_requires_confirmation = 0 OR m.final_body_confirmed = 1)
                              THEN COALESCE(length(CAST(m.inline_text AS BLOB)), b.byte_length) END
-                 FROM echo_agent_message m
+                 FROM echo_product_message m
                  LEFT JOIN echo_agent_content_blob b ON b.content_id = m.text_content_id
                  WHERE m.conversation_id = ?1 AND m.epoch = ?2
                    AND m.canonical_ordinal <= ?3
@@ -734,8 +746,8 @@ impl TranscriptStore {
             let source = snapshot
                 .query_row(
                     "SELECT m.inline_text, m.text_content_id, b.byte_length, b.codec
-                 FROM echo_agent_message m
-                 JOIN echo_agent_conversation c USING (conversation_id, epoch)
+                 FROM echo_product_message m
+                 JOIN echo_product_conversation c USING (conversation_id, epoch)
                  LEFT JOIN echo_agent_content_blob b ON b.content_id = m.text_content_id
                  WHERE m.conversation_id = ?1 AND m.epoch = ?2 AND m.id = ?3
                    AND m.canonical_ordinal <= ?4 AND c.deleted = 0 AND m.internal_display = 0
@@ -823,7 +835,7 @@ impl TranscriptStore {
     ) -> StorageResult<HistorySnapshot> {
         let (history_generation, head): (String, i64) = connection
             .query_row(
-                "SELECT history_generation, head FROM echo_agent_conversation
+                "SELECT history_generation, head FROM echo_product_conversation
              WHERE conversation_id = ?1 AND epoch = ?2 AND deleted = 0",
                 params![conversation, epoch],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -1177,7 +1189,7 @@ impl PreparedMessage {
             )
         };
         let head: i64 = transaction.query_row(
-            "SELECT head FROM echo_agent_conversation WHERE conversation_id = ?1 AND epoch = ?2 AND deleted = 0",
+            "SELECT head FROM echo_product_conversation WHERE conversation_id = ?1 AND epoch = ?2 AND deleted = 0",
             params![conversation, epoch], |row| row.get(0),
         ).map_err(sql_error)?;
         if let Some(record) = read_record(transaction, conversation, epoch, key)? {
@@ -1226,7 +1238,7 @@ impl PreparedMessage {
             .map(|_| hex::encode(Sha256::digest(&payload)));
         transaction
             .execute(
-                "INSERT INTO echo_agent_message(conversation_id, epoch, message_key, role,
+                "INSERT INTO echo_product_message(conversation_id, epoch, message_key, role,
                     canonical_ordinal, inline_text, text_content_id, inline_payload, content_id,
                     stored_envelope, created_at, dialogue_visible, internal_display,
                     body_requires_confirmation, text_sha256, candidate_execution_id,
@@ -1299,7 +1311,7 @@ impl PreparedMessage {
                 let credentials = echo_agent::utils::canonical_json::canonical_json_bytes(status)
                     .map_err(serialization_error)?;
                 transaction.execute(
-                    "UPDATE echo_agent_message SET candidate_execution_id = ?2,
+                    "UPDATE echo_product_message SET candidate_execution_id = ?2,
                          candidate_status_sha256 = ?3, published_turn_id = ?4, published_root_turn_id = ?5,
                          published_stream_id = ?6, published_sequence = ?7, native_settled = 1,
                          settled_request_id = ?8, settled_sequence = ?9, confirmed_turn_id = ?4,
@@ -1312,7 +1324,7 @@ impl PreparedMessage {
             }
         }
         transaction.execute(
-            "UPDATE echo_agent_conversation SET head = ?3, updated_at = datetime('now', 'localtime')
+            "UPDATE echo_product_conversation SET head = ?3, updated_at = datetime('now', 'localtime')
              WHERE conversation_id = ?1 AND epoch = ?2",
             params![conversation, epoch, ordinal],
         ).map_err(sql_error)?;
@@ -1516,7 +1528,7 @@ fn read_record(
     Ok(connection
         .query_row(
             "SELECT id, inline_text, text_content_id, inline_payload, content_id,
-                    stored_envelope, conversation_id, role, created_at FROM echo_agent_message
+                    stored_envelope, conversation_id, role, created_at FROM echo_product_message
          WHERE conversation_id = ?1 AND epoch = ?2 AND message_key = ?3",
             params![conversation, epoch, key],
             read_record_columns,

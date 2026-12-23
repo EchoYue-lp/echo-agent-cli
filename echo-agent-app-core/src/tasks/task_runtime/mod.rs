@@ -15,10 +15,6 @@ pub mod compact_context;
 pub mod continuation;
 pub mod event_rebuild;
 pub mod executor;
-// 同一SQL当前状态合同用于生产和集成，旧应用File/图后端已退役。
-use current_records as file_shadow;
-pub(crate) mod file_store;
-use current_records as history_projection;
 pub mod memory_bridge;
 pub mod occurrence;
 #[cfg(test)]
@@ -34,8 +30,6 @@ pub(crate) mod project_environment_tests;
 pub mod register;
 pub mod restore_validation;
 pub(crate) mod root_authority;
-use current_records as run_authority;
-mod current_records;
 pub(crate) mod terminal_records;
 pub use terminal_records::DirectRunResult;
 pub mod settlement_evidence;

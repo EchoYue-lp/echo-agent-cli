@@ -12,11 +12,11 @@ use sha2::{Digest, Sha256};
 
 use echo_agent::sqlite::SqliteDatabase;
 
-use super::super::file_shadow::ShadowError;
-use super::super::run_authority::RuntimeJournalEvent;
 #[cfg(test)]
 use super::super::types::RunStateSnapshot;
 use super::super::types::{RuntimeEventKind, RuntimeTaskEvent};
+use super::records::RuntimeJournalEvent;
+use super::records::ShadowError;
 use super::state::TaskRuntimeCurrentState;
 use super::store::{self as rows, TaskRuntimeCommitRequest, TaskRuntimePendingRecord};
 
@@ -289,10 +289,10 @@ impl SqliteRunAuthority {
             // the domain fold below is the single authority that judges it, and
             // it already marks such an execution invalid. Only a well-formed
             // record is stored.
-            match super::super::history_projection::raw_input_record_value(sequence, &projected) {
+            match super::records::raw_input_record_value(sequence, &projected) {
                 Ok(Some(payload)) => records.push(TaskRuntimePendingRecord::Fact {
                     kind: super::state::TaskRecordKind::RawInput,
-                    record_id: super::super::history_projection::raw_input_record_id(sequence),
+                    record_id: super::records::raw_input_record_id(sequence),
 
                     status: None,
                     position: sequence,

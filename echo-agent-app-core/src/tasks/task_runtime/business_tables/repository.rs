@@ -1,10 +1,5 @@
-//! [`TaskRuntimeShadow`] adapter over the SQLite current-state authority.
-//!
-//! This is the production bridge between the existing `TaskRuntimeStore`
-//! surface and the business tables: every run-scoped write becomes one
-//! [`TaskRuntimeCommand`] folded through the original domain reducer and
-//! committed with the original operation receipt in a single SQLite
-//! transaction, and every read answers from the current rows.
+//! 原作用域内的 Run 持久化。所有变更沿领域 reducer 在同一事务更新当前行和原回执。
+//! 查询只读取当前行，不重放历史事件。
 //!
 //! # Identity rules
 //!
@@ -25,7 +20,7 @@
 //!   and business scope. Its epoch is stable across handles in this process.
 //!   Only an admitted new producer may classify an earlier epoch as interrupted.
 //!
-//! # Deliberate semantic changes (reported to the integration owner)
+//! # 当前行、历史与工作区身份
 //!
 //! - `root()` is a read-only diagnostic path under the database's state
 //!   directory, not an authority. A workspace generation opens its own SQLite
@@ -51,17 +46,16 @@ use echo_agent::state::journal::{
     JournalDurabilityStatus,
 };
 
-use super::super::file_shadow::ShadowError;
-use super::super::history_projection::{
-    HistoryProjectionApplyStatus, RawInputHistorySnapshot, parse_stored_raw_input_record,
-    stored_raw_input_snapshot,
-};
-use super::super::run_authority::{RunBatchAppendReceipt, RuntimeJournalEvent};
-use super::super::store::TaskRuntimeShadow;
 use super::super::types::{
     Artifact, RunInputRole, RunStateSnapshot, RuntimeEventKind, RuntimeTaskEvent,
 };
 use super::authority::{SqliteRunAuthority, TaskRuntimeCommand};
+use super::records::ShadowError;
+use super::records::{
+    HistoryProjectionApplyStatus, RawInputHistorySnapshot, parse_stored_raw_input_record,
+    stored_raw_input_snapshot,
+};
+use super::records::{RunBatchAppendReceipt, RuntimeJournalEvent};
 use super::store as rows;
 
 /// Lower-case hex of the first eight digest bytes, for a bounded operation id.
@@ -93,9 +87,8 @@ fn sanitized_identity(value: &str) -> String {
     }
 }
 
-/// SQLite-backed [`TaskRuntimeShadow`]: the run authority lives in the business
-/// rows of one shared database instead of a per-run file journal.
-pub(crate) struct SqliteTaskShadow {
+/// 一个业务库与原工作区共用的读写入口。
+pub(crate) struct SqliteTaskRepository {
     database: SqliteDatabase,
     scope_id: String,
     /// Read-only diagnostic root shaped like the retired `tasks/` layout.
@@ -106,7 +99,7 @@ pub(crate) struct SqliteTaskShadow {
     authorities: Mutex<HashMap<String, Arc<SqliteRunAuthority>>>,
 }
 
-impl SqliteTaskShadow {
+impl SqliteTaskRepository {
     /// Open the adapter for one workspace database and business scope.
     pub(crate) fn open(
         database: SqliteDatabase,
@@ -323,24 +316,20 @@ fn diagnostic_root(database: &SqliteDatabase) -> PathBuf {
     state_dir.join("tasks")
 }
 
-impl TaskRuntimeShadow for SqliteTaskShadow {
-    fn root(&self) -> PathBuf {
+impl SqliteTaskRepository {
+    pub(crate) fn root(&self) -> PathBuf {
         self.root.clone()
     }
 
-    fn sqlite_database_id(&self) -> Option<&str> {
-        Some(self.database.database_id())
+    pub(crate) fn database(&self) -> &SqliteDatabase {
+        &self.database
     }
 
-    fn sqlite_database(&self) -> Option<SqliteDatabase> {
-        Some(self.database.clone())
-    }
-
-    fn owner_process_epoch(&self) -> Result<&'static str, ShadowError> {
+    pub(crate) fn owner_process_epoch(&self) -> Result<&'static str, ShadowError> {
         Ok(self.runtime_authority.process_epoch())
     }
 
-    fn frozen_weixin_admission(
+    pub(crate) fn frozen_weixin_admission(
         &self,
         run_id: &str,
     ) -> Result<Option<super::super::weixin_delivery::FrozenWeixinAdmission>, ShadowError> {
@@ -348,15 +337,15 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
     }
 
     #[cfg(any(feature = "channels", test))]
-    fn unsettled_weixin_notification_runs(
+    pub(crate) fn pending_notification_runs(
         &self,
-    ) -> Result<Option<Vec<super::super::types::TaskRun>>, ShadowError> {
-        rows::unsettled_weixin_notification_runs(&self.database, &self.scope_id).map(Some)
+    ) -> Result<Vec<super::super::types::TaskRun>, ShadowError> {
+        rows::unsettled_weixin_notification_runs(&self.database, &self.scope_id)
     }
 
     /// 05e：终态通知义务资格（`result_notice_v1`）；无资格行返回 `None`。
     #[cfg(any(feature = "channels", test))]
-    fn result_notice_obligation(
+    pub(crate) fn result_notice_obligation(
         &self,
         run_id: &str,
     ) -> Result<Option<super::result_notice::ResultNoticeObligationV1>, ShadowError> {
@@ -364,15 +353,21 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
     }
 
     #[cfg(test)]
-    fn try_attach_event_hook(&self, hook: Arc<dyn Fn(&RuntimeTaskEvent) + Send + Sync>) -> bool {
+    pub(crate) fn try_attach_event_hook(
+        &self,
+        hook: Arc<dyn Fn(&RuntimeTaskEvent) + Send + Sync>,
+    ) -> bool {
         self.event_hook.set(hook).is_ok()
     }
 
-    fn current_progress(&self, run_id: &str) -> Result<Option<(String, bool)>, ShadowError> {
+    pub(crate) fn current_progress(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(String, bool)>, ShadowError> {
         self.require_current(run_id, |state, _| Some(state.fold.current_progress()))
     }
 
-    fn current_native_fact(
+    pub(crate) fn current_native_fact(
         &self,
         run_id: &str,
         event_id: &str,
@@ -386,7 +381,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         )
     }
 
-    fn current_native_final(
+    pub(crate) fn current_native_final(
         &self,
         run_id: &str,
         turn_id: &str,
@@ -403,7 +398,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         )
     }
 
-    fn current_direct_result(
+    pub(crate) fn current_direct_result(
         &self,
         run_id: &str,
         turn_id: &str,
@@ -418,7 +413,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
     }
 
     #[cfg(test)]
-    fn publish_initial_event_batch(
+    pub(crate) fn publish_initial_event_batch(
         &self,
         run_id: &str,
         events: Vec<RuntimeJournalEvent>,
@@ -450,7 +445,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         Ok(())
     }
 
-    fn append_event_batch(
+    pub(crate) fn append_event_batch(
         &self,
         run_id: &str,
         events: Vec<RuntimeJournalEvent>,
@@ -475,7 +470,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         Ok(self.batch_receipt(&operation_id, count, &receipt))
     }
 
-    fn append_event_line_with_receipt(
+    pub(crate) fn append_event_line_with_receipt(
         &self,
         run_id: &str,
         step_id: Option<&str>,
@@ -528,7 +523,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         ))
     }
 
-    fn settle_event_state(
+    pub(crate) fn settle_event_state(
         &self,
         run_id: &str,
     ) -> Result<(JournalDurabilityStatus, HistoryProjectionApplyStatus), ShadowError> {
@@ -541,14 +536,17 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         ))
     }
 
-    fn ensure_projections_current(&self, run_id: &str) -> Result<(), ShadowError> {
+    pub(crate) fn ensure_projections_current(&self, run_id: &str) -> Result<(), ShadowError> {
         // There are no derived files to refresh; reopening the rows when another
         // store moved the run on is the whole reconcile.
         self.current_authority(run_id)?;
         Ok(())
     }
 
-    fn read_run_state(&self, run_id: &str) -> Result<Option<RunStateSnapshot>, ShadowError> {
+    pub(crate) fn read_run_state(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<RunStateSnapshot>, ShadowError> {
         self.current_authority(run_id)?.inspect_current(|state| {
             if state.deletion.is_some() || state.run().is_none() {
                 return Ok(None);
@@ -557,24 +555,22 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         })
     }
 
-    fn read_artifacts_projection(&self, run_id: &str) -> Result<Vec<Artifact>, ShadowError> {
+    pub(crate) fn read_artifacts_projection(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<Artifact>, ShadowError> {
         if self.current_authority(run_id)?.is_deleted() {
             return Ok(Vec::new());
         }
         rows::load_artifacts(&self.database, run_id)
     }
 
-    fn list_run_ids(&self) -> Result<Vec<String>, ShadowError> {
+    #[cfg(test)]
+    pub(crate) fn list_run_ids(&self) -> Result<Vec<String>, ShadowError> {
         rows::list_run_ids(&self.database, &self.scope_id)
     }
 
-    fn list_task_query_run_ids(&self) -> Result<Vec<String>, ShadowError> {
-        // A damaged run stays a candidate here; its load error surfaces as a
-        // scan issue instead of silently shrinking the task inventory.
-        rows::list_run_ids(&self.database, &self.scope_id)
-    }
-
-    fn read_events_after(
+    pub(crate) fn read_events_after(
         &self,
         run_id: &str,
         after_sequence: u64,
@@ -588,7 +584,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         rows::load_events_after(&self.database, run_id, after_sequence, None)
     }
 
-    fn read_events_after_bounded(
+    pub(crate) fn read_events_after_bounded(
         &self,
         run_id: &str,
         after_sequence: u64,
@@ -603,21 +599,21 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         rows::load_events_after(&self.database, run_id, after_sequence, Some(limit))
     }
 
-    fn query_run_headers(
+    pub(crate) fn run_headers(
         &self,
-        query: &super::super::file_store::RunHeaderQuery<'_>,
-    ) -> Result<Option<Vec<super::super::types::TaskRun>>, ShadowError> {
-        rows::query_run_headers(&self.database, &self.scope_id, query).map(Some)
+        query: &super::super::store::queries::RunHeaderQuery<'_>,
+    ) -> Result<Vec<super::super::types::TaskRun>, ShadowError> {
+        rows::query_run_headers(&self.database, &self.scope_id, query)
     }
 
-    fn query_run_summaries(
+    pub(crate) fn run_summaries(
         &self,
-        query: &super::super::file_store::RunHeaderQuery<'_>,
-    ) -> Result<Option<Vec<super::super::store::RunSummary>>, ShadowError> {
-        rows::query_run_summaries(&self.database, &self.scope_id, query).map(Some)
+        query: &super::super::store::queries::RunHeaderQuery<'_>,
+    ) -> Result<Vec<super::super::store::RunSummary>, ShadowError> {
+        rows::query_run_summaries(&self.database, &self.scope_id, query)
     }
 
-    fn raw_input_history_snapshot(
+    pub(crate) fn raw_input_history_snapshot(
         &self,
         run_id: &str,
         requested_cut: Option<u64>,
@@ -695,7 +691,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         })
     }
 
-    fn remove_runs(&self, run_ids: &[String]) -> Result<(), ShadowError> {
+    pub(crate) fn remove_runs(&self, run_ids: &[String]) -> Result<(), ShadowError> {
         let mut run_ids = run_ids.to_vec();
         run_ids.sort();
         run_ids.dedup();
@@ -714,7 +710,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         }
         for run_id in &run_ids {
             if !rows::run_exists(&self.database, run_id)? {
-                // The file authority treated a missing run directory as done.
+                // 删除幂等。没有原行时不得另建 Run 或重放事件。
                 continue;
             }
             let authority = self.authority(run_id)?;
@@ -728,7 +724,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         Ok(())
     }
 
-    fn write_objective_artifact(
+    pub(crate) fn write_objective_artifact(
         &self,
         run_id: &str,
         goal_revision: u64,
@@ -744,7 +740,7 @@ impl TaskRuntimeShadow for SqliteTaskShadow {
         Ok(path)
     }
 
-    fn objective_artifact_path(
+    pub(crate) fn objective_artifact_path(
         &self,
         run_id: &str,
         goal_revision: u64,

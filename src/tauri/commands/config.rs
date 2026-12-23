@@ -141,6 +141,7 @@ pub async fn update_config(
     if let Some(system_prompt) = req.system_prompt.clone() {
         state
             .app_state
+            .workspace_access()
             .apply_system_prompt_to_agents(system_prompt)
             .await;
         tracing::info!("系统提示词已更新");
@@ -178,6 +179,7 @@ pub async fn update_full_config(
         .is_some_and(|agent| agent.system_prompt.is_some());
     let config = state
         .app_state
+        .models()
         .update_app_config_owned(reapply_active_model, move |cfg| {
             if let Some(limit) = req.max_subagent_depth {
                 cfg.max_subagent_depth = limit;
@@ -282,6 +284,7 @@ pub async fn update_full_config(
         let system_prompt = config.agent.system_prompt.clone();
         state
             .app_state
+            .workspace_access()
             .apply_system_prompt_to_agents(system_prompt)
             .await;
     }

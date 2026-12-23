@@ -1,11 +1,3 @@
-use std::time::Instant;
-
-use futures::StreamExt;
-use futures::stream::BoxStream;
-
-use echo_agent::error::{AgentError, ReactError};
-use echo_agent::llm::{ChatChunk, ChatRequest, ChatResponse};
-
 /// Build an [`LlmConfig`] from the EkoConfig's model section.
 ///
 /// Maps the provider string to the appropriate factory method and optionally
@@ -58,120 +50,6 @@ pub struct PreparedRuntimeLlm {
     pub thinking: Option<echo_agent::llm::ThinkingConfig>,
 }
 
-/// Process-wide admission wrapper for every configured model client.
-///
-/// The wrapper acquires once for each physical provider request. A streaming
-/// permit is retained in the returned stream state until the provider reaches
-/// EOF or the stream is dropped, so cancellation and observer loss cannot
-/// report a false zero while the original request remains live.
-struct GovernedLlmClient {
-    inner: Arc<dyn LlmClient>,
-    governor: Arc<crate::tasks::task_runtime::executor::ProcessExecutionGovernor>,
-}
-
-impl GovernedLlmClient {
-    fn new(
-        inner: Arc<dyn LlmClient>,
-        governor: Arc<crate::tasks::task_runtime::executor::ProcessExecutionGovernor>,
-    ) -> Self {
-        Self { inner, governor }
-    }
-
-    fn cancel_for(request: &ChatRequest) -> echo_agent::agent::CancellationToken {
-        request.cancel_token.clone().unwrap_or_default()
-    }
-
-    fn deadline_for(request: &ChatRequest) -> Option<Instant> {
-        request
-            .timeouts
-            .and_then(|timeouts| timeouts.request_timeout())
-            .and_then(|timeout| Instant::now().checked_add(timeout))
-    }
-
-    async fn acquire(
-        &self,
-        request: &ChatRequest,
-    ) -> echo_agent::error::Result<echo_agent::tools::InvocationResourceGuard> {
-        let cancel = Self::cancel_for(request);
-        self.governor
-            .acquire_llm(&cancel, Self::deadline_for(request))
-            .await
-            .map_err(|error| match error {
-                echo_agent::tools::NativeExecutionAdmissionError::Cancelled => {
-                    ReactError::Agent(Box::new(AgentError::Cancelled(
-                        "model request admission cancelled".into(),
-                    )))
-                }
-                echo_agent::tools::NativeExecutionAdmissionError::Deadline => {
-                    ReactError::Agent(Box::new(AgentError::Timeout(
-                        "model request admission deadline elapsed".into(),
-                    )))
-                }
-                echo_agent::tools::NativeExecutionAdmissionError::Closed => {
-                    ReactError::Other("model request admission is closed".into())
-                }
-            })
-    }
-}
-
-impl LlmClient for GovernedLlmClient {
-    fn chat(&self, request: ChatRequest) -> BoxFuture<'_, echo_agent::error::Result<ChatResponse>> {
-        Box::pin(async move {
-            let _permit = self.acquire(&request).await?;
-            self.inner.chat(request).await
-        })
-    }
-
-    fn chat_stream(
-        &self,
-        request: ChatRequest,
-    ) -> BoxFuture<
-        '_,
-        echo_agent::error::Result<BoxStream<'static, echo_agent::error::Result<ChatChunk>>>,
-    > {
-        Box::pin(async move {
-            let permit = self.acquire(&request).await?;
-            let stream = self.inner.chat_stream(request).await?;
-            let retained = futures::stream::unfold(
-                (stream, Some(permit)),
-                |(mut stream, permit)| async move {
-                    let item = stream.next().await;
-                    item.map(|item| (item, (stream, permit)))
-                },
-            );
-            Ok(Box::pin(retained) as BoxStream<'static, _>)
-        })
-    }
-
-    fn model_name(&self) -> &str {
-        self.inner.model_name()
-    }
-
-    fn provider_name(&self) -> Option<&str> {
-        self.inner.provider_name()
-    }
-
-    fn reported_usage(
-        &self,
-        observation: &echo_agent::llm::types::ProviderResponseMetadata,
-        previous: Option<&echo_agent::llm::types::Usage>,
-    ) -> echo_agent::error::Result<Option<echo_agent::llm::types::Usage>> {
-        self.inner.reported_usage(observation, previous)
-    }
-
-    fn protocol_capabilities(&self) -> ProviderCapabilityOverride {
-        self.inner.protocol_capabilities()
-    }
-
-    fn model_profile_resolution(&self) -> ModelProfileResolution {
-        self.inner.model_profile_resolution()
-    }
-
-    fn capabilities(&self) -> ProviderCapabilities {
-        self.inner.capabilities()
-    }
-}
-
 fn governed_llm_client(inner: Arc<dyn LlmClient>) -> Arc<dyn LlmClient> {
     governed_llm_client_with_governor(
         inner,
@@ -183,7 +61,10 @@ fn governed_llm_client_with_governor(
     inner: Arc<dyn LlmClient>,
     governor: Arc<crate::tasks::task_runtime::executor::ProcessExecutionGovernor>,
 ) -> Arc<dyn LlmClient> {
-    Arc::new(GovernedLlmClient::new(inner, governor))
+    Arc::new(echo_agent::llm::AdmittedLlmClient::new(
+        inner,
+        governor.model_admission(),
+    ))
 }
 
 /// Exact admission receipt for publishing one prepared model generation to a
@@ -379,6 +260,9 @@ pub(crate) async fn prepare_agent_model_publication(
 #[cfg(test)]
 mod governed_client_tests {
     use super::*;
+    use echo_agent::error::{AgentError, ReactError};
+    use echo_agent::llm::{ChatChunk, ChatRequest, ChatResponse};
+    use futures::stream::BoxStream;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct BlockingLlmClient {

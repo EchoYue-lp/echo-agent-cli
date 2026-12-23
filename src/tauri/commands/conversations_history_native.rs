@@ -361,6 +361,7 @@ pub(in crate::tauri::commands::conversations) async fn load_view_page(
         return Err(IpcError::Validation("来源页游标不能为空".into()));
     }
     let control = state
+        .workspace_access()
         .workspace_control_for_generation(workspace, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -471,6 +472,7 @@ pub(in crate::tauri::commands::conversations) async fn load_view_page(
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     state
+        .workspace_access()
         .workspace_control_for_generation(workspace, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;

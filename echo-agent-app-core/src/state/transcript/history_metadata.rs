@@ -104,7 +104,7 @@ fn load(
 ) -> StorageResult<(MetadataNodeRef, Value)> {
     let (message_digest, count): (String, i64) = connection
         .query_row(
-            "SELECT native_payload_sha256, native_metadata_count FROM echo_agent_message
+            "SELECT native_payload_sha256, native_metadata_count FROM echo_product_message
              WHERE conversation_id = ?1 AND epoch = ?2 AND canonical_ordinal <= ?3
                AND id = ?4 AND internal_display = 0 AND native_payload_sha256 IS NOT NULL",
             params![frozen.conversation, frozen.epoch, frozen.head, id],
@@ -153,7 +153,7 @@ pub(super) fn activity_bundle_holder(
     }
     let id: Option<i64> = connection
         .query_row(
-            "SELECT id FROM echo_agent_message
+            "SELECT id FROM echo_product_message
              WHERE conversation_id = ?1 AND epoch = ?2 AND canonical_ordinal <= ?3
                AND activity_bundle_digest = ?4 AND internal_display = 0
              ORDER BY canonical_ordinal ASC LIMIT 1",

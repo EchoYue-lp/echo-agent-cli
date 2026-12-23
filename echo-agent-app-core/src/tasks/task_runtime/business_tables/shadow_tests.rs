@@ -1,7 +1,7 @@
 //! 轻量 Run 原生产 shadow 的事务、分页、归属与直接恢复回归。
-use super::super::store::{TaskRuntimeShadow, TaskRuntimeStore};
+use super::super::store::TaskRuntimeStore;
 use super::super::types::{AttendedMode, DomainProfile, RuntimeEventKind, RuntimeTaskEvent};
-use super::shadow::SqliteTaskShadow;
+use super::repository::SqliteTaskRepository;
 use super::tests::{SCOPE, note, run_created};
 use anyhow::Result;
 use echo_agent::sqlite::rusqlite::params;
@@ -55,13 +55,13 @@ fn sqlite_store_saves_reopens_and_recovers_the_same_rows_without_replay() -> Res
         let store = open_store(database.clone())?;
         create_run(&store, "run", "conversation-run", "original Goal")?;
         store
-            .shadow
+            .repository
             .append_event_batch("run", vec![note("run", "progress")])?;
         before = serde_json::to_value(store.get_run_state("run")?)?;
         database.transaction_blocking(None, |connection| {
             connection
                 .execute(
-                    "DELETE FROM echo_agent_task_record WHERE record_kind='event'",
+                    "DELETE FROM echo_product_task_record WHERE record_kind='event'",
                     [],
                 )
                 .map(|_| ())
@@ -81,7 +81,7 @@ fn same_batch_is_idempotent_and_foreign_content_cannot_change_original_receipt()
     let directory = tempfile::tempdir()?;
     let database = open_database(directory.path())?;
     super::ensure_task_runtime_schema(&database)?;
-    let shadow = SqliteTaskShadow::open(database.clone(), SCOPE)?;
+    let shadow = SqliteTaskRepository::open(database.clone(), SCOPE)?;
     let original = vec![run_created("run")];
     shadow.publish_initial_event_batch("run", original)?;
     let first = shadow.append_event_batch("run", vec![note("run", "identical")])?;
@@ -102,7 +102,7 @@ fn removed_runs_are_not_readable_and_keep_their_evidence() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let database = open_database(directory.path())?;
     super::ensure_task_runtime_schema(&database)?;
-    let shadow = SqliteTaskShadow::open(database.clone(), SCOPE)?;
+    let shadow = SqliteTaskRepository::open(database.clone(), SCOPE)?;
     shadow.publish_initial_event_batch("run", vec![run_created("run")])?;
     shadow.remove_runs(&["run".to_string()])?;
     assert!(shadow.read_run_state("run")?.is_none());
@@ -115,7 +115,7 @@ fn removed_runs_are_not_readable_and_keep_their_evidence() -> Result<()> {
     let event_count: i64 = database.read_blocking(None, |connection| {
         connection
             .query_row(
-                "SELECT count(*) FROM echo_agent_task_record WHERE record_kind='event'",
+                "SELECT count(*) FROM echo_product_task_record WHERE record_kind='event'",
                 [],
                 |row| row.get(0),
             )
@@ -132,7 +132,7 @@ fn committed_events_page_in_order_by_identity_and_survive_reopen() -> Result<()>
     {
         let database = open_database(directory.path())?;
         super::ensure_task_runtime_schema(&database)?;
-        let shadow = SqliteTaskShadow::open(database.clone(), SCOPE)?;
+        let shadow = SqliteTaskRepository::open(database.clone(), SCOPE)?;
         shadow.publish_initial_event_batch("run", vec![run_created("run")])?;
         for index in 0..7 {
             shadow.append_event_batch("run", vec![note("run", &format!("page-{index}"))])?;
@@ -156,12 +156,12 @@ fn committed_events_page_in_order_by_identity_and_survive_reopen() -> Result<()>
         }
         assert_eq!(pages, 4);
         assert_eq!(collected, expected);
-        let (rows,max):(i64,Vec<u8>)=database.read_blocking(None,|connection|connection.query_row("SELECT count(*),max(position) FROM echo_agent_task_record WHERE record_kind='event'",[],|row|Ok((row.get(0)?,row.get(1)?))).map_err(error))?;
+        let (rows,max):(i64,Vec<u8>)=database.read_blocking(None,|connection|connection.query_row("SELECT count(*),max(position) FROM echo_product_task_record WHERE record_kind='event'",[],|row|Ok((row.get(0)?,row.get(1)?))).map_err(error))?;
         assert_eq!(rows, 8);
         assert_eq!(max, encode_sequence(8));
     }
     let database = open_database(directory.path())?;
-    let shadow = SqliteTaskShadow::open(database, SCOPE)?;
+    let shadow = SqliteTaskRepository::open(database, SCOPE)?;
     assert_eq!(identities(&shadow.read_events_after("run", 0)?)?, expected);
     assert_eq!(
         identities(&shadow.read_events_after("run", 6)?)?,
@@ -175,7 +175,7 @@ fn failed_commit_does_not_publish_rows_receipts_or_hooks() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let database = open_database(directory.path())?;
     super::ensure_task_runtime_schema(&database)?;
-    let shadow = SqliteTaskShadow::open(database.clone(), SCOPE)?;
+    let shadow = SqliteTaskRepository::open(database.clone(), SCOPE)?;
     let count = Arc::new(AtomicUsize::new(0));
     let hooks = count.clone();
     shadow.try_attach_event_hook(Arc::new(move |_| {
@@ -183,7 +183,7 @@ fn failed_commit_does_not_publish_rows_receipts_or_hooks() -> Result<()> {
     }));
     // 先在合法 schema 下捕获原空 authority，使下面实际进入提交路径。
     assert!(shadow.read_run_state("run")?.is_none());
-    database.transaction_blocking(None,|connection|connection.execute_batch("CREATE TABLE echo_agent_commit_probe(id TEXT REFERENCES echo_agent_task_run(run_id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER reject_real_commit AFTER INSERT ON echo_agent_task_run BEGIN INSERT INTO echo_agent_commit_probe VALUES('absent-parent'); END;").map_err(error))?;
+    database.transaction_blocking(None,|connection|connection.execute_batch("CREATE TABLE echo_agent_commit_probe(id TEXT REFERENCES echo_product_task_run(run_id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER reject_real_commit AFTER INSERT ON echo_product_task_run BEGIN INSERT INTO echo_agent_commit_probe VALUES('absent-parent'); END;").map_err(error))?;
     let failure = shadow
         .publish_initial_event_batch("run", vec![run_created("run")])
         .err()
@@ -202,7 +202,7 @@ fn failed_commit_does_not_publish_rows_receipts_or_hooks() -> Result<()> {
             .map_err(error)
     })?;
     assert!(shadow.read_run_state("run")?.is_none());
-    let (runs,receipts,effects):(i64,i64,i64)=database.read_blocking(None,|connection|connection.query_row("SELECT (SELECT count(*) FROM echo_agent_task_run),(SELECT count(*) FROM echo_agent_task_operation_receipt),(SELECT count(*) FROM echo_agent_commit_probe)",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).map_err(error))?;
+    let (runs,receipts,effects):(i64,i64,i64)=database.read_blocking(None,|connection|connection.query_row("SELECT (SELECT count(*) FROM echo_product_task_run),(SELECT count(*) FROM echo_product_task_operation_receipt),(SELECT count(*) FROM echo_agent_commit_probe)",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).map_err(error))?;
     assert_eq!((runs, receipts, effects), (0, 0, 0));
     Ok(())
 }
@@ -212,13 +212,13 @@ fn run_scope_mismatch_is_rejected_before_commit_and_on_reopen() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let database = open_database(directory.path())?;
     super::ensure_task_runtime_schema(&database)?;
-    let foreign = SqliteTaskShadow::open(database.clone(), "another-scope")?;
+    let foreign = SqliteTaskRepository::open(database.clone(), "another-scope")?;
     assert!(
         foreign
             .publish_initial_event_batch("run", vec![run_created("run")])
             .is_err()
     );
-    let original = SqliteTaskShadow::open(database.clone(), SCOPE)?;
+    let original = SqliteTaskRepository::open(database.clone(), SCOPE)?;
     original.publish_initial_event_batch("run", vec![run_created("run")])?;
     assert!(foreign.read_run_state("run").is_err());
     assert_eq!(original.list_run_ids()?, vec!["run"]);
@@ -241,13 +241,13 @@ fn indexed_header_queries_do_not_hydrate_unselected_run_state() -> Result<()> {
         )?;
         connection
             .execute(
-                "UPDATE echo_agent_task_run SET payload_content_id=?1 WHERE run_id='two'",
+                "UPDATE echo_product_task_run SET payload_content_id=?1 WHERE run_id='two'",
                 [invalid],
             )
             .map_err(error)?;
         Ok(())
     })?;
-    let query = super::super::file_store::RunHeaderQuery {
+    let query = super::super::store::queries::RunHeaderQuery {
         workspace_id: Some(SCOPE),
         conversation_id: Some("conversation-one"),
         visible_only: false,
@@ -256,10 +256,7 @@ fn indexed_header_queries_do_not_hydrate_unselected_run_state() -> Result<()> {
         after: None,
         limit: Some(1),
     };
-    let selected = store
-        .shadow
-        .query_run_headers(&query)?
-        .ok_or_else(|| anyhow::anyhow!("SQL query unexpectedly unsupported"))?;
+    let selected = store.repository.run_headers(&query)?;
     assert_eq!(selected.len(), 1);
     assert_eq!(selected.first().map(|run| run.run_id.as_str()), Some("one"));
     // 直接 SQL 破坏未推进原 revision；冷重开验证实际正文 reader，不能借 live cache 代签。
@@ -274,19 +271,19 @@ fn legacy_goal_events_do_not_create_current_proof_or_complete_the_run() -> Resul
     let directory = tempfile::tempdir()?;
     let database = open_database(directory.path())?;
     super::ensure_task_runtime_schema(&database)?;
-    let shadow = SqliteTaskShadow::open(database.clone(), SCOPE)?;
+    let shadow = SqliteTaskRepository::open(database.clone(), SCOPE)?;
     shadow.publish_initial_event_batch("run", vec![run_created("run")])?;
     let requirement = serde_json::json!({"requirement_id":"goal1-requirement","goal_revision":1,"title":"actual test","description":"preserve exact source","requirement_sha256":"00".repeat(32),"required_artifacts":[],"execution_checks":["actual test"],"acceptance_criteria":[]});
     let evidence = serde_json::json!({"evidence_id":"actual-source-evidence","requirement_id":"goal1-requirement","goal_revision":1,"kind":"test","source_event_seq":"1","status":"failed","producer_identity":"actual-execution","subject":"original failed test","sha256":null,"details":"actual exit 101"});
     let events = vec![
-        super::super::run_authority::RuntimeJournalEvent::new(
+        super::records::RuntimeJournalEvent::new(
             "run",
             Some("actual-execution".into()),
             RuntimeEventKind::GoalRequirementRecorded,
             serde_json::json!({"requirement":requirement}),
             super::tests::event_time(),
         ),
-        super::super::run_authority::RuntimeJournalEvent::new(
+        super::records::RuntimeJournalEvent::new(
             "run",
             Some("actual-execution".into()),
             RuntimeEventKind::GoalEvidenceRecorded,
@@ -297,7 +294,7 @@ fn legacy_goal_events_do_not_create_current_proof_or_complete_the_run() -> Resul
     shadow.append_event_batch("run", events)?;
     let proof_rows = database.read_blocking(None, |connection| {
         connection.query_row(
-            "SELECT COUNT(*) FROM echo_agent_task_record WHERE record_kind IN ('goal_requirement','goal_evidence')",
+            "SELECT COUNT(*) FROM echo_product_task_record WHERE record_kind IN ('goal_requirement','goal_evidence')",
             [],
             |row| row.get::<_, i64>(0),
         ).map_err(error)
@@ -403,7 +400,7 @@ fn original_native_and_direct_result_sources_survive_pruning_with_single_body_an
     let directory = tempfile::tempdir()?;
     let database = open_database(directory.path())?;
     super::ensure_task_runtime_schema(&database)?;
-    let shadow = SqliteTaskShadow::open(database.clone(), SCOPE)?;
+    let shadow = SqliteTaskRepository::open(database.clone(), SCOPE)?;
     shadow.publish_initial_event_batch("run", vec![run_created("run")])?;
     let answer = "原生完整结果🌿".repeat(10_000);
     let identity = EventIdentity::new("original-native-stream", "original-turn")?
@@ -412,7 +409,7 @@ fn original_native_and_direct_result_sources_survive_pruning_with_single_body_an
         .with_run_id("run")?;
     let envelope = EventEnvelope::new(&identity, 1, None, AgentEvent::FinalAnswer(answer.clone()))?;
     let event_id = envelope.event_id.to_string();
-    let native = super::super::run_authority::RuntimeJournalEvent::new(
+    let native = super::records::RuntimeJournalEvent::new(
         "run",
         None,
         RuntimeEventKind::Note,
@@ -420,18 +417,18 @@ fn original_native_and_direct_result_sources_survive_pruning_with_single_body_an
         envelope.timestamp,
     );
     shadow.append_event_batch("run", vec![native])?;
-    shadow.append_event_batch("run",vec![super::super::run_authority::RuntimeJournalEvent::new("run",None,RuntimeEventKind::RunTurnFinished,serde_json::json!({"turn_id":"receipt-turn","status":"completed","direct_result":{"source":"receipt","final_answer":answer,"final_message_id":"message"}}),super::tests::event_time())])?;
+    shadow.append_event_batch("run",vec![super::records::RuntimeJournalEvent::new("run",None,RuntimeEventKind::RunTurnFinished,serde_json::json!({"turn_id":"receipt-turn","status":"completed","direct_result":{"source":"receipt","final_answer":answer,"final_message_id":"message"}}),super::tests::event_time())])?;
     database.transaction_blocking(None, |connection| {
         connection
             .execute(
-                "DELETE FROM echo_agent_task_record WHERE record_kind='event'",
+                "DELETE FROM echo_product_task_record WHERE record_kind='event'",
                 [],
             )
             .map(|_| ())
             .map_err(error)
     })?;
     drop(shadow);
-    let reopened = SqliteTaskShadow::open(database.clone(), SCOPE)?;
+    let reopened = SqliteTaskRepository::open(database.clone(), SCOPE)?;
     let native = reopened
         .current_native_fact("run", &event_id)?
         .ok_or_else(|| anyhow::anyhow!("native source lost after pruning"))?;
@@ -462,7 +459,7 @@ fn original_native_and_direct_result_sources_survive_pruning_with_single_body_an
     );
     database.transaction_blocking(None,|connection|{
         let foreign=echo_agent::sqlite::put_text(connection,"foreign result")?;
-        connection.execute("UPDATE echo_agent_task_record SET payload_content_id=?1 WHERE record_kind='native_body'",[foreign]).map_err(error)?;Ok(())
+        connection.execute("UPDATE echo_product_task_record SET payload_content_id=?1 WHERE record_kind='native_body'",[foreign]).map_err(error)?;Ok(())
     })?;
     assert!(
         reopened.current_native_fact("run", &event_id).is_err(),

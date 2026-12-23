@@ -165,7 +165,15 @@ describe.runIf(Boolean(fixturePath))('TaskRuntimePanel qualified performance obs
         const elapsedMs = performance.now() - started;
         const rendered = operation === 'mount' ? initial : updated;
         if (!rendered) throw new Error('rendered snapshot missing');
-        expect(screen.getByText(rendered.run.goal)).toBeTruthy();
+        const heading = screen.getByRole('heading', { level: 2, name: rendered.run.goal });
+        expect(heading.textContent).toBe(rendered.run.goal);
+        if (rendered.run.status === 'paused') {
+          expect(screen.getByLabelText<HTMLTextAreaElement>('任务目标').value).toBe(
+            rendered.run.goal
+          );
+        } else {
+          expect(screen.queryByLabelText('任务目标')).toBeNull();
+        }
         expect(
           screen.getByText(
             `${rendered.run.status === 'running' ? '执行中' : '已暂停'} · 更新于 ${taskTimestamp(rendered.run.updated_at)}`

@@ -234,7 +234,7 @@ pub async fn get_current_gui_hitl_requests(
 ) -> Result<CurrentGuiHitlPage, IpcError> {
     let control = state
         .app_state
-        .workspace_control_for_generation(&workspace_id, &workspace_generation)
+        .workspace_access().workspace_control_for_generation(&workspace_id, &workspace_generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     tokio::task::spawn_blocking(move || {
@@ -261,7 +261,7 @@ pub async fn get_current_gui_hitl_request(
 ) -> Result<CurrentGuiHitlRequest, IpcError> {
     let control = state
         .app_state
-        .workspace_control_for_generation(&workspace_id, &workspace_generation)
+        .workspace_access().workspace_control_for_generation(&workspace_id, &workspace_generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     tokio::task::spawn_blocking(move || {
@@ -341,7 +341,7 @@ mod current_gui_hitl_tests {
             )),
             core::product_data_io::ProductDataIoService::new(),
         )?;
-        let captured = state.chat_runtime_for_scope("global").await?;
+        let captured = state.workspace_access().chat_runtime_for_scope("global").await?;
         let journal = captured.chat_events();
         let paired = pair_request(
             HumanLoopRequest::input("原确认🙂"),

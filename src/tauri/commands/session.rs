@@ -19,6 +19,7 @@ async fn session_agent(
     }
     let runtime = state
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(workspace_id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -180,6 +181,7 @@ pub async fn get_latest_session(
 ) -> Result<serde_json::Value, IpcError> {
     let runtime = state
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(&workspace_id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;

@@ -115,7 +115,7 @@ impl RunTurnPersistence {
                     let execution = envelope.execution_id.as_ref().map(ToString::to_string);
                     let timestamp = envelope.timestamp;
                     let payload = serde_json::json!({"kind":"native_agent_event","execution_id":execution,"agent":serde_json::Value::Null,"agent_envelope":envelope});
-                    records.push(super::run_authority::RuntimeJournalEvent::new(
+                    records.push(super::business_tables::records::RuntimeJournalEvent::new(
                         run,
                         execution,
                         RuntimeEventKind::Note,

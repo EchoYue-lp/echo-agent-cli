@@ -406,8 +406,8 @@ async fn f09_workspace_conversation_delete_removes_workspace_task_runs() -> anyh
         temp.path().join("alpha"),
     )?;
 
-    state.switch_workspace(workspace.clone()).await?;
-    let runtime = state.current_chat_runtime().await?;
+    state.workspace_service().switch_workspace(workspace.clone()).await?;
+    let runtime = state.workspace_access().current_chat_runtime().await?;
     runtime
         .ensure_conversation(NewConversation {
             conversation_id: "contract-conversation".to_string(),
@@ -433,7 +433,7 @@ async fn f09_workspace_conversation_delete_removes_workspace_task_runs() -> anyh
     workspace_store.transition_run("run-delete-contract", TaskRunStatus::Running)?;
 
     state
-        .delete_conversation_owned("contract-conversation")
+        .conversations().delete_conversation_owned("contract-conversation")
         .await?;
 
     let surviving = workspace_store.get_run("run-delete-contract")?;
@@ -528,7 +528,7 @@ async fn f08_live_steer_delivery_is_not_terminal_before_target_settlement() -> a
 
     let target =
         crate::agent_router::AgentAddress::new(target_workspace.id, "contract-conversation");
-    let runtime = state.chat_runtime_for_agent(&target).await?;
+    let runtime = state.workspace_access().chat_runtime_for_agent(&target).await?;
     let lease = runtime
         .begin_turn(
             &state.session.foreground_turns,
@@ -588,7 +588,7 @@ async fn f08_live_steer_delivery_is_not_terminal_before_target_settlement() -> a
     let mut message =
         crate::agent_router::AgentMessage::user_text(None, target.clone(), "Steer it");
     message.message_id = "contract-live-steer".to_string();
-    state.send_agent_message_owned(message).await?;
+    state.agent_delivery().send_agent_message_owned(message).await?;
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
@@ -1331,7 +1331,7 @@ async fn f0_idle_text_starts_a_cold_turn() -> anyhow::Result<()> {
     let target =
         crate::agent_router::AgentAddress::new(target_workspace.id, "f0-cold-conversation");
     let pool = state
-        .chat_runtime_for_agent(&target)
+        .workspace_access().chat_runtime_for_agent(&target)
         .await?
         .pool()
         .ok_or_else(|| anyhow::anyhow!("fixture AgentPool is missing"))?;
@@ -1344,7 +1344,7 @@ async fn f0_idle_text_starts_a_cold_turn() -> anyhow::Result<()> {
     state.agent_router.enqueue(message.clone()).await?;
     assert!(
         state
-            .deliver_agent_message_cold(&target, &tokio_util::sync::CancellationToken::new())
+            .agent_delivery().deliver_agent_message_cold(&target, &tokio_util::sync::CancellationToken::new())
             .await?
     );
     let record = state
@@ -1393,7 +1393,7 @@ async fn f1_cold_drain_is_durable_before_terminal_and_reopen_visible() -> anyhow
     let target =
         crate::agent_router::AgentAddress::new(target_workspace.id, "f1-cold-drain-conversation");
     let pool = state
-        .chat_runtime_for_agent(&target)
+        .workspace_access().chat_runtime_for_agent(&target)
         .await?
         .pool()
         .ok_or_else(|| anyhow::anyhow!("fixture AgentPool is missing"))?;
@@ -1410,7 +1410,7 @@ async fn f1_cold_drain_is_durable_before_terminal_and_reopen_visible() -> anyhow
     let delivery_target = target.clone();
     let delivery = tokio::spawn(async move {
         delivery_state
-            .deliver_agent_message_cold(
+            .agent_delivery().deliver_agent_message_cold(
                 &delivery_target,
                 &tokio_util::sync::CancellationToken::new(),
             )
@@ -1492,7 +1492,7 @@ async fn f1_cold_owner_exit_after_drain_recovers_without_model_replay() -> anyho
             target_workspace.id,
             "f1-cold-owner-exit-conversation",
         );
-        let runtime = state.chat_runtime_for_agent(&target).await?;
+        let runtime = state.workspace_access().chat_runtime_for_agent(&target).await?;
         runtime
             .ensure_conversation(NewConversation {
                 conversation_id: target.conversation_id.clone(),
@@ -1518,7 +1518,7 @@ async fn f1_cold_owner_exit_after_drain_recovers_without_model_replay() -> anyho
         let delivery_target = target.clone();
         let delivery = tokio::spawn(async move {
             delivery_state
-                .deliver_agent_message_cold(
+                .agent_delivery().deliver_agent_message_cold(
                     &delivery_target,
                     &tokio_util::sync::CancellationToken::new(),
                 )
@@ -1685,7 +1685,7 @@ async fn f1_cold_owner_exit_after_drain_recovers_without_model_replay() -> anyho
     // Reopen the same persisted registry/router/host stores after actual child
     // exit; create no replacement workspace, record, attempt or owner receipt.
     let (state, _lifecycle) = isolated_app_state_at(&root).await?;
-    let runtime = state.chat_runtime_for_agent(&target).await?;
+    let runtime = state.workspace_access().chat_runtime_for_agent(&target).await?;
     let pool = runtime
         .pool()
         .ok_or_else(|| anyhow::anyhow!("reopened AgentPool missing"))?;
@@ -1740,7 +1740,7 @@ async fn f1_cold_owner_exit_after_drain_recovers_without_model_replay() -> anyho
     assert_eq!(abandoned.claim.attempt, injected.claim.attempt);
     assert_eq!(abandoned.turn_id, injected.turn_id);
 
-    assert_eq!(state.recover_agent_deliveries().await?, 1);
+    assert_eq!(state.agent_delivery().recover_agent_deliveries().await?, 1);
     let recovery_deadline = tokio::time::Instant::now() + COLD_DELIVERY_TEST_TIMEOUT;
     let recovered = loop {
         let record = state
@@ -1813,7 +1813,7 @@ async fn f1_cold_acceptance_waits_for_real_context_drain() -> anyhow::Result<()>
     )?;
     let target =
         crate::agent_router::AgentAddress::new(target_workspace.id, "f1-cold-barrier-conversation");
-    let runtime = state.chat_runtime_for_agent(&target).await?;
+    let runtime = state.workspace_access().chat_runtime_for_agent(&target).await?;
     runtime
         .ensure_conversation(NewConversation {
             conversation_id: target.conversation_id.clone(),
@@ -1842,7 +1842,7 @@ async fn f1_cold_acceptance_waits_for_real_context_drain() -> anyhow::Result<()>
     let delivery_target = target.clone();
     let delivery = tokio::spawn(async move {
         delivery_state
-            .deliver_agent_message_cold(
+            .agent_delivery().deliver_agent_message_cold(
                 &delivery_target,
                 &tokio_util::sync::CancellationToken::new(),
             )
@@ -1902,7 +1902,7 @@ async fn f1_cold_terminal_before_drain_fails_without_drained_replay() -> anyhow:
     )?;
     let target =
         crate::agent_router::AgentAddress::new(target_workspace.id, "f1-cold-reject-conversation");
-    let runtime = state.chat_runtime_for_agent(&target).await?;
+    let runtime = state.workspace_access().chat_runtime_for_agent(&target).await?;
     runtime
         .ensure_conversation(NewConversation {
             conversation_id: target.conversation_id.clone(),
@@ -1927,7 +1927,7 @@ async fn f1_cold_terminal_before_drain_fails_without_drained_replay() -> anyhow:
     let delivery_target = target.clone();
     let delivery = tokio::spawn(async move {
         delivery_state
-            .deliver_agent_message_cold(
+            .agent_delivery().deliver_agent_message_cold(
                 &delivery_target,
                 &tokio_util::sync::CancellationToken::new(),
             )

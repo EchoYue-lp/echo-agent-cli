@@ -126,6 +126,7 @@ async fn project_file_control(
     }
     state
         .app_state
+        .workspace_access()
         .project_resources_for_workspace(workspace_id, generation)
         .await
         .map(|control| GuiFileControl::Project(Box::new(control)))

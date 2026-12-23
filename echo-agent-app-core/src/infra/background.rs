@@ -43,7 +43,7 @@ pub fn spawn_mcp_health_check(
                     break;
                 }
                 _ = tokio::time::sleep(tokio::time::Duration::from_secs(30)) => {
-                    state.run_mcp_health_check().await;
+                    state.extensions().run_mcp_health_check().await;
                 }
             }
         }

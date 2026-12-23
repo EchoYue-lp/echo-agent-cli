@@ -106,7 +106,10 @@ async fn inspected_recovery_ipc_releases_only_the_exact_barrier_without_resume_o
 -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let state = original_state(directory.path()).await?;
-    let original_control = state.workspace_control_for_scope("global").await?;
+    let original_control = state
+        .workspace_access()
+        .workspace_control_for_scope("global")
+        .await?;
     let generation = original_control.generation();
     let runtime = original_control.runtime().clone();
     let store = runtime

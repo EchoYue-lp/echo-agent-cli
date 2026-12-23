@@ -284,7 +284,7 @@ mod tests {
         let retained_count = || -> Result<i64, String> {
             metadata.read(|connection| {
                 connection.query_row(
-                    "SELECT COUNT(*) FROM echo_agent_delivery WHERE scope_id = ?1 AND target_key = ?2",
+                    "SELECT COUNT(*) FROM echo_product_notification_obligation WHERE scope_id = ?1 AND target_key = ?2",
                     routing_params![metadata.scope_id, agent_address_key(&target)],
                     |row| row.get(0),
                 ).map_err(routing_failure)
@@ -1069,7 +1069,7 @@ mod tests {
         let retired = AgentAddress::new(WorkspaceId::from_name("workspace-b"), "retired");
         let sibling = AgentAddress::new(WorkspaceId::from_name("workspace-b"), "sibling");
         let other = AgentAddress::new(WorkspaceId::from_name("workspace-other"), "other");
-        // `echo_agent_delivery` identifies a delivery by `(scope_id,
+        // `echo_product_notification_obligation` identifies a delivery by `(scope_id,
         // delivery_id)`, so one database scope admits each id exactly once even
         // when different inboxes share it. The fixture therefore gives every
         // target its own id; retirement only has to forget one target's rows.
@@ -1400,7 +1400,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         database.transaction_blocking(None, |transaction| {
             transaction.execute_batch(
-                "CREATE TEMP TRIGGER fail_agent_target_delete BEFORE DELETE ON echo_agent_agent_inbox_target
+                "CREATE TEMP TRIGGER fail_agent_target_delete BEFORE DELETE ON echo_product_agent_inbox_target
                  BEGIN SELECT RAISE(ABORT, 'injected target retirement fault'); END;"
             ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
         }).map_err(|error| error.to_string())?;
@@ -1475,7 +1475,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         database.transaction_blocking(None, |transaction| {
             transaction.execute_batch(
-                "CREATE TEMP TRIGGER fail_agent_group_update BEFORE UPDATE ON echo_agent_agent_group
+                "CREATE TEMP TRIGGER fail_agent_group_update BEFORE UPDATE ON echo_product_agent_group
                  WHEN NEW.name = 'reject' BEGIN SELECT RAISE(ABORT, 'injected group write fault'); END;"
             ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
         }).map_err(|error| error.to_string())?;

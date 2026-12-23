@@ -44,7 +44,7 @@ async fn compact_history_wire_preserves_confirmed_answer_source() -> anyhow::Res
         Some(runtime),
     )
     .await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let conversation = "compact-history";
     let turn = "compact-original-turn";
@@ -299,7 +299,7 @@ async fn seed_tool_wire_source(
         )
         .await?;
     }
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let tools = control.runtime().tool_executions();
     let owner = core::tool_execution::ToolExecutionOwner::Chat {
         message_id: root_turn_id.clone(),
@@ -336,7 +336,7 @@ async fn first_page_forwards_database_identity_and_original_local_tool_summary()
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -430,7 +430,7 @@ async fn seed_foreign_tool_wire_case(
     namespace: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
     let source = fixture(source_root).await?;
-    let source_control = source.app.workspace_control_for_scope("global").await?;
+    let source_control = source.app.workspace_access().workspace_control_for_scope("global").await?;
     let source_store = source_control
         .runtime()
         .conversation_store()
@@ -463,7 +463,7 @@ async fn seed_foreign_tool_wire_case(
         turn_source, target_source,
         "source and target must retain the same logical collision coordinates"
     );
-    let target_control = target.app.workspace_control_for_scope("global").await?;
+    let target_control = target.app.workspace_access().workspace_control_for_scope("global").await?;
     let source_db = source_control
         .runtime()
         .tool_executions()
@@ -608,7 +608,7 @@ async fn imported_declaration_with_identical_logical_address_cannot_borrow_targe
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let target = fixture(&root.path().join("target")).await?;
-    let control = target.app.workspace_control_for_scope("global").await?;
+    let control = target.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -719,7 +719,7 @@ async fn assert_independent_foreign_receipt_keeps_local_invocation_readonly(
 ) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let target = fixture(&root.path().join("target")).await?;
-    let control = target.app.workspace_control_for_scope("global").await?;
+    let control = target.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -868,7 +868,7 @@ async fn native_history_pages_fit_transport_budget_without_losing_frozen_rows() 
 {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -971,7 +971,7 @@ async fn actual_history_pages_freeze_append_and_reject_replacement_delete_withou
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -1143,7 +1143,7 @@ async fn actual_large_unicode_body_closes_and_scope_cancel_reopen_reject_late_re
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -1257,7 +1257,7 @@ async fn actual_large_unicode_body_closes_and_scope_cancel_reopen_reject_late_re
     drop(control);
     app.close().await?;
     let reopened = fixture(root.path()).await?;
-    let reopened_control = reopened.app.workspace_control_for_scope("global").await?;
+    let reopened_control = reopened.app.workspace_access().workspace_control_for_scope("global").await?;
     let reopened_generation = reopened_control.generation();
     if reopened_generation != generation {
         assert!(
@@ -1304,7 +1304,7 @@ async fn first_page_rejects_metadata_from_deleted_and_recreated_incarnation() ->
 {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -1368,7 +1368,7 @@ async fn restore_rejects_first_page_snapshot_after_same_id_recreation_before_adm
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -1475,7 +1475,7 @@ async fn active_restore_response_preserves_exact_first_page_identity_without_hyd
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -1573,7 +1573,7 @@ async fn seed_approved_display(
     settled: bool,
     namespace: Option<&str>,
 ) -> anyhow::Result<()> {
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     seed_approved_display_in_scope(
         control.runtime(),
         store,
@@ -1710,7 +1710,7 @@ async fn seed_approved_display_in_scope(
 async fn cold_dialogue_uses_original_final_and_defers_execution() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -1871,7 +1871,7 @@ async fn cold_dialogue_uses_original_final_and_defers_execution() -> anyhow::Res
 async fn cold_dialogue_recovers_published_progress_without_a_final_answer() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -1932,7 +1932,7 @@ async fn cold_dialogue_recovers_published_progress_without_a_final_answer() -> a
 async fn cold_dialogue_reads_visible_legacy_text_without_large_metadata() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -2008,7 +2008,7 @@ async fn cold_dialogue_keeps_failed_turn_source_without_approving_final_text() -
 
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let store = control
         .runtime()
         .conversation_store()
@@ -2082,7 +2082,7 @@ async fn workspace_history_approves_only_its_captured_log_with_conflicting_globa
     )?;
     let control = app
         .app
-        .workspace_control_for_scope(workspace.id.as_str())
+        .workspace_access().workspace_control_for_scope(workspace.id.as_str())
         .await?;
     let runtime = control.runtime();
     let generation = control.generation();
@@ -2327,7 +2327,7 @@ async fn compact_history_wire_preserves_structured_user_resources() -> anyhow::R
 }
 
 async fn assert_structured_user_resources(app: AppFixture) -> anyhow::Result<()> {
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -2552,7 +2552,7 @@ async fn compact_history_wire_reads_large_approved_body_without_raw_fallback() -
 }
 
 async fn assert_large_approved_body_in_bounded_chunks(app: AppFixture) -> anyhow::Result<()> {
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -2916,7 +2916,7 @@ fn capture_wire_case<'a>(
             // store-only import's successor epoch into a Ready receipt for old S.
             let control = app
                 .app
-                .workspace_control_for_generation("global", generation)
+                .workspace_access().workspace_control_for_generation("global", generation)
                 .await?;
             let runtime = control.runtime();
             let source_store = runtime
@@ -3350,7 +3350,7 @@ async fn export_history_ipc_wire_fixture() -> anyhow::Result<()> {
     use sha2::Digest as _;
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -3861,7 +3861,7 @@ async fn selected_deep_page_reply_without_publication_is_explicitly_rejected() -
 {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -3966,7 +3966,7 @@ async fn selected_deep_page_reply_without_publication_is_explicitly_rejected() -
 async fn first_page_cancelled_after_metadata_cannot_publish_a_late_page() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -4017,7 +4017,7 @@ async fn native_header_pages_and_physical_refs_keep_pending_without_chat_approva
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()
@@ -4406,7 +4406,7 @@ async fn metadata_extension_nodes_children_and_physical_scalars_preserve_pending
     use history::metadata::{MetadataSelector, NodesRequest, PageRequest};
     let root = tempfile::tempdir()?;
     let app = fixture(root.path()).await?;
-    let control = app.app.workspace_control_for_scope("global").await?;
+    let control = app.app.workspace_access().workspace_control_for_scope("global").await?;
     let generation = control.generation();
     let store = control
         .runtime()

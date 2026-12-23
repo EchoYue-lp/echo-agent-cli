@@ -1,6 +1,4 @@
-/// File-backed TaskRuntime store. One instance per process; cheap to clone
-/// behind `Arc`. The event stream is authoritative; plan and execution files
-/// are deterministic read projections.
+/// 产品侧运行状态和业务回执。底层资源、取消注册及其释放归执行内核。
 pub struct TaskRuntimeStore {
     /// Resources of this immutable Workspace host, not a process-wide current
     /// project. The original store retains them through run settlement.
@@ -10,12 +8,7 @@ pub struct TaskRuntimeStore {
     /// Only the new-run default is shared with config; existing run bindings
     /// are immutable values in the original RunCreated journal.
     subagent_depth_defaults: std::sync::Arc<crate::subagent_policy::SubagentDepthDefaults>,
-    /// Active TaskRun driver tokens. Every entry point registers here so pause
-    /// and cancel target the real executor instead of a surface-local map.
-    run_cancel_tokens: std::sync::Mutex<
-        std::collections::HashMap<String, Vec<(u64, echo_agent::agent::CancellationToken)>>,
-    >,
-    next_run_cancel_registration: std::sync::atomic::AtomicU64,
+    cancellations: std::sync::Arc<echo_agent::execution::ExecutionCancellations>,
     /// Accepted TaskRun driver tasks. The store is the existing runtime owner,
     /// so dropping an individual surface waiter never drops the actual driver.
     run_driver_supervisor: std::sync::Mutex<RunDriverSupervisor>,
@@ -24,9 +17,6 @@ pub struct TaskRuntimeStore {
     /// Wakes the store-owned shutdown settlement after the last pre-shutdown
     /// driver admission reservation either registers a driver or is released.
     run_driver_admission_idle: tokio::sync::Notify,
-    /// Wakes the continuation coordinator after the exact current driver has
-    /// released its run-scoped cancellation registration.
-    run_driver_idle: tokio::sync::Notify,
     /// EKO-owned control plane for finite primary-Agent RunTurns. The runtime
     /// keeps only a weak store reference, so this does not create an Arc cycle.
     pub(super) continuation_runtime:
@@ -61,17 +51,14 @@ pub struct TaskRuntimeStore {
     fail_next_runtime_mutation_projection: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     fail_cell_terminal_remaining: std::sync::atomic::AtomicUsize,
-    /// Run-scoped persistence authority: the file journal/projections or the
-    /// SQLite business rows, behind one port (see [`super::TaskRuntimeShadow`]).
-    pub(super) shadow: std::sync::Arc<dyn TaskRuntimeShadow>,
+    /// 原数据库内的当前行、事件和回执，读写持有同一实例。
+    pub(super) repository: std::sync::Arc<super::business_tables::repository::SqliteTaskRepository>,
     shadow_generation: std::sync::Mutex<ShadowGeneration>,
     /// Inbox provider of the framework delivery contract for IM notifications.
     ///
     /// Delivery is its own business authority, so the run journal never carries
     /// notification frames and this store never opens a second journal for them.
-    /// The SQLite authority installs `SqliteWeixinDeliveryInboxes` itself; a
-    /// file or test host injects its own provider (or stays without one, in
-    /// which case an IM notification fails closed instead of inventing rows).
+    /// 生产使用同库的 `SqliteWeixinDeliveryInboxes`。缺少投递者时拒绝发送。
     pub(super) weixin_delivery_inboxes: std::sync::RwLock<
         Option<std::sync::Arc<dyn super::weixin_delivery::WeixinDeliveryInboxes>>,
     >,
@@ -175,7 +162,7 @@ impl TaskRuntimeStore {
             },
             location,
             state_dir: self
-                .shadow
+                .repository
                 .root()
                 .parent()
                 .map(std::path::Path::to_path_buf)
@@ -470,105 +457,11 @@ fn add_shutdown_driver_error(
     }
 }
 
-/// One execution resource retained by the canonical TaskRun driver until its
-/// durable terminal state (or settlement debt) has completed.
-pub trait RunDriverExecutionReceipt: Send {
-    /// Project uncertainty into the same receipt's existing admission. This
-    /// does not settle, drop or transfer its underlying physical ownership.
-    fn observe_unsettled(&self, _run_id: &str, _execution_id: Option<&str>) {}
-    /// Release the resource after later-acquired receipts have settled.
-    fn release(self: Box<Self>) -> futures::future::BoxFuture<'static, ()>;
-}
-
-type RunDriverResource =
-    std::sync::Arc<std::sync::Mutex<Option<Box<dyn RunDriverExecutionReceipt>>>>;
-
-#[derive(Default)]
-struct RunDriverResourceState {
-    receipts: Vec<RunDriverResource>,
-    observation: Option<(String, Option<String>)>,
-    released: bool,
-}
-
-/// Resource projection of the original supervisor. The application root and
-/// real producer own this Arc; Store keeps only a Weak index into the same
-/// bundle, breaking receipt -> Pool/Agent/Tool -> Store -> receipt cycles.
-#[derive(Default)]
-pub(crate) struct RunDriverResources {
-    state: std::sync::Mutex<RunDriverResourceState>,
-}
-
-impl RunDriverResources {
-    fn retain<Receipt: RunDriverExecutionReceipt + 'static>(
-        &self,
-        receipt: Receipt,
-    ) -> Result<(), Receipt> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.released {
-            return Err(receipt);
-        }
-        let receipt: RunDriverResource =
-            std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(receipt))));
-        state.receipts.push(receipt.clone());
-        let observation = state.observation.clone();
-        drop(state);
-        if let Some((run, execution)) = observation {
-            Self::observe_receipt(&receipt, &run, execution.as_deref());
-        }
-        Ok(())
-    }
-
-    fn observe_receipt(receipt: &RunDriverResource, run: &str, execution: Option<&str>) {
-        let receipt = receipt.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(receipt) = receipt.as_ref() {
-            receipt.observe_unsettled(run, execution);
-        }
-    }
-
-    pub(crate) fn observe_unsettled(&self, run: &str, execution: Option<&str>) {
-        let receipts = {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.observation = Some((run.to_string(), execution.map(str::to_string)));
-            state.receipts.clone()
-        };
-        // No supervisor or bundle-state monitor is held during receipt code.
-        for receipt in receipts {
-            Self::observe_receipt(&receipt, run, execution);
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .receipts
-            .len()
-    }
-
-    pub(crate) fn is_released(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .released
-    }
-
-    async fn release(&self) {
-        let receipts = {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.released = true;
-            std::mem::take(&mut state.receipts)
-        };
-        for receipt in receipts.into_iter().rev() {
-            let receipt = receipt
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take();
-            if let Some(receipt) = receipt {
-                receipt.release().await;
-            }
-        }
-    }
-}
+pub(crate) use echo_agent::execution::ExecutionResources as RunDriverResources;
+pub use echo_agent::execution::{
+    CancellationRegistration as RunCancellationRegistration,
+    ExecutionResourceReceipt as RunDriverExecutionReceipt,
+};
 
 /// Capability handed only to an accepted TaskRun driver. Pool-backed adapters
 /// transfer their execution receipt here immediately after acquisition so it
@@ -879,9 +772,8 @@ impl TaskRuntimeWorkspaceTransition<'_> {
         &self,
         statuses: &[TaskRunStatus],
     ) -> Result<Vec<TaskRun>, StoreError> {
-        super::file_store::FileTaskStore::from_shadow(self.store.shadow.clone())
-            .list_runs_in(statuses)
-            .map_err(|error| StoreError::InvalidPlan(format!("file read: {error}")))
+        if statuses.is_empty() { return Ok(Vec::new()); }
+        self.store.current_run_headers(&RunHeaderQuery{statuses,..Default::default()})
     }
 }
 
@@ -898,19 +790,6 @@ impl Drop for TaskRuntimeWorkspaceTransition<'_> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         generation.transitioning = false;
         self.active = false;
-    }
-}
-
-struct ShadowFileStore<'a> {
-    _operation: ShadowOperation<'a>,
-    store: super::file_store::FileTaskStore,
-}
-
-impl std::ops::Deref for ShadowFileStore<'_> {
-    type Target = super::file_store::FileTaskStore;
-
-    fn deref(&self) -> &Self::Target {
-        &self.store
     }
 }
 
@@ -938,35 +817,7 @@ impl Drop for WorkspaceGenerationLease {
     }
 }
 
-/// RAII registration for one active TaskRun driver. Each guard removes only
-/// its own token, so overlapping drivers can finish in either order.
-pub struct RunCancellationRegistration {
-    store: std::sync::Weak<TaskRuntimeStore>,
-    run_id: String,
-    registration_id: u64,
-}
-
 enum RunTurnClaimPreparation {
     Start(RuntimeJournalEvent),
     NotSubmitted(ContinuationNotSubmittedReason),
-}
-
-impl Drop for RunCancellationRegistration {
-    fn drop(&mut self) {
-        let Some(store) = self.store.upgrade() else {
-            return;
-        };
-        if let Ok(mut map) = store.run_cancel_tokens.lock() {
-            let remove_run = if let Some(tokens) = map.get_mut(&self.run_id) {
-                tokens.retain(|(registration_id, _)| registration_id != &self.registration_id);
-                tokens.is_empty()
-            } else {
-                false
-            };
-            if remove_run {
-                map.remove(&self.run_id);
-            }
-        }
-        store.run_driver_idle.notify_waiters();
-    }
 }

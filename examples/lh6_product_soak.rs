@@ -613,6 +613,7 @@ impl ProductContext {
             let runtime = self
                 .services
                 .app_state
+                .workspace_access()
                 .chat_runtime_for_scope(&workspace)
                 .await?;
             let database = runtime.sqlite_database().map_err(anyhow::Error::msg)?;
@@ -759,6 +760,7 @@ async fn drive_one(
     let scoped = context
         .services
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(&address.workspace_id)
         .await?;
     scoped
@@ -1060,6 +1062,7 @@ async fn run_cell_wave(
         let scoped_runtime = context
             .services
             .app_state
+            .workspace_access()
             .chat_runtime_for_scope(&address.workspace_id)
             .await?;
         let task_runtime = scoped_runtime.task_runtime().ok_or_else(|| {
@@ -1129,6 +1132,7 @@ async fn inject_control_events(
     let scoped = context
         .services
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(&address.workspace_id)
         .await?;
     let store = scoped

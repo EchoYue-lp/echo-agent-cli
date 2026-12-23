@@ -1,12 +1,10 @@
 //! Cron/定时任务调度模块
 //!
 //! 提供基于 cron 表达式的定时 Agent 任务调度。
-//! Types and store are re-exported from the framework (`echo_agent::scheduler`);
-//! `runner` provides the CLI-specific [`runner::build_occurrence_fire_fn`]
-//! adapter；`schedule_sqlite` 是调度配置/触发实例业务表的 SQLite 后端。
+//! 应用负责工作区、权限与通知配置。定义、触发、投递及执行循环复用框架。
+//! `schedule_sqlite` 绑定原产品库的表和作用域。
 
 mod binding;
-mod definition_sqlite;
 pub mod management;
 pub mod notifications;
 pub mod runner;
@@ -16,19 +14,14 @@ mod service;
 #[cfg(all(test, feature = "channels"))]
 mod service_tests;
 pub(crate) mod tools;
-pub use definition_sqlite::SqliteCronDefinitionStore;
 pub use service::{CommitQuery, ScheduleCaller, ScheduleService, TaskSnapshot};
 pub(crate) use service::{apply_plugin_monitor_create, apply_plugin_monitor_retire};
 pub use tools::schema::{
     CreateInput, PauseInput, ScheduleSpec, SelectorInput, TaskSelector, UpdateInput,
 };
 
-pub use echo_agent::scheduler::{CronTask, CronTaskStatus, CronTaskStore};
-pub use runner::{
-    SchedulerRunner, build_occurrence_fire_fn, new_scheduler_runner,
-    new_scheduler_runner_with_schedule_store, new_scheduler_runner_with_weixin,
-    new_scheduler_runner_with_weixin_and_schedule_store,
-};
+pub use echo_agent::scheduler::{CronTask, CronTaskStatus};
+pub use runner::SchedulerRunner;
 pub(crate) use runtime_binding::CronRuntimeBinding;
 pub use schedule_sqlite::{
     SqliteScheduleStore, ensure_schedule_schema, open_business_schedule_store, open_schedule_store,
@@ -140,3 +133,11 @@ mod tests {
         assert!(!is_plugin_monitor_task(&task));
     }
 }
+
+#[cfg(test)]
+mod definition_contracts;
+
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
+use test_support::install_test_definition;

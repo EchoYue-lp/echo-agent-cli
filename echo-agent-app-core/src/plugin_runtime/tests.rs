@@ -574,19 +574,7 @@ mod tests {
         assert_eq!(runtime.themes().await.len(), 1);
         assert_eq!(runtime.output_styles().await.len(), 1);
 
-        let cron_store =
-            crate::scheduler::CronTaskStore::new().with_path(temp.path().join("cron-tasks.json"));
-        let fire_fn: echo_agent::scheduler::FireFn =
-            Arc::new(|_| Box::pin(async { Ok("fixture monitor fired".to_string()) }));
-        let scheduler = Arc::new(
-            SchedulerRunner::new(
-                cron_store,
-                echo_agent::agent::CancellationToken::new(),
-                fire_fn,
-            )
-            .await
-            .map_err(|error| error.to_string())?,
-        );
+        let scheduler = test_scheduler(temp.path()).await?;
         assert_eq!(
             runtime
                 .bind_scheduler(scheduler.clone())
@@ -1327,19 +1315,7 @@ mod tests {
             )
             .await
             .map_err(|error| error.to_string())?;
-        let cron_store =
-            crate::scheduler::CronTaskStore::new().with_path(temp.path().join("cron-tasks.json"));
-        let fire_fn: echo_agent::scheduler::FireFn =
-            Arc::new(|_| Box::pin(async { Ok("fixture monitor fired".to_string()) }));
-        let scheduler = Arc::new(
-            SchedulerRunner::new(
-                cron_store,
-                echo_agent::agent::CancellationToken::new(),
-                fire_fn,
-            )
-            .await
-            .map_err(|error| error.to_string())?,
-        );
+        let scheduler = test_scheduler(temp.path()).await?;
         runtime
             .bind_scheduler(scheduler.clone())
             .await
@@ -1404,19 +1380,7 @@ mod tests {
             .read(|agent| agent.subagent_registry().clone())
             .await;
         assert!(registry.contains("runtime-fixture-specialist").await);
-        let cron_store =
-            crate::scheduler::CronTaskStore::new().with_path(temp.path().join("cron-tasks.json"));
-        let fire_fn: echo_agent::scheduler::FireFn =
-            Arc::new(|_| Box::pin(async { Ok("fixture monitor fired".to_string()) }));
-        let scheduler = Arc::new(
-            SchedulerRunner::new(
-                cron_store,
-                echo_agent::agent::CancellationToken::new(),
-                fire_fn,
-            )
-            .await
-            .map_err(|error| error.to_string())?,
-        );
+        let scheduler = test_scheduler(temp.path()).await?;
         runtime
             .bind_scheduler(scheduler.clone())
             .await
@@ -1828,19 +1792,7 @@ mod tests {
     async fn scheduler_binding_uses_the_same_lock_order_as_reload() -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let runtime = service(temp.path()).await?;
-        let cron_store =
-            crate::scheduler::CronTaskStore::new().with_path(temp.path().join("cron-tasks.json"));
-        let fire_fn: echo_agent::scheduler::FireFn =
-            Arc::new(|_| Box::pin(async { Ok("fixture monitor fired".to_string()) }));
-        let scheduler = Arc::new(
-            SchedulerRunner::new(
-                cron_store,
-                echo_agent::agent::CancellationToken::new(),
-                fire_fn,
-            )
-            .await
-            .map_err(|error| error.to_string())?,
-        );
+        let scheduler = test_scheduler(temp.path()).await?;
 
         let state_guard = runtime.state.lock().await;
         let (started, bind_started) = tokio::sync::oneshot::channel();
@@ -1969,14 +1921,10 @@ mod tests {
     }
 
     async fn test_scheduler(root: &Path) -> Result<Arc<SchedulerRunner>, String> {
-        let cron_store =
-            crate::scheduler::CronTaskStore::new().with_path(root.join("cron-tasks.json"));
-        let fire_fn: echo_agent::scheduler::FireFn =
-            Arc::new(|_| Box::pin(async { Ok("fixture monitor fired".to_string()) }));
-        SchedulerRunner::new(
-            cron_store,
+        crate::scheduler::test_support::sqlite_runner(
+            root,
             echo_agent::agent::CancellationToken::new(),
-            fire_fn,
+            Arc::new(|_| Box::pin(async { Ok("fixture monitor fired".to_string()) })),
         )
         .await
         .map(Arc::new)

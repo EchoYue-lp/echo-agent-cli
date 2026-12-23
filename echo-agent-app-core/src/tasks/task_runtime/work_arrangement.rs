@@ -112,7 +112,10 @@ impl RunRecordOwner {
             .map_err(Into::into)
     }
 
-    pub(super) fn write<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    pub(super) fn write<T>(
+        &self,
+        operation: impl FnOnce(&echo_agent::sqlite::rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         self.database
             .transaction_blocking(None, |connection| {
                 self.validate(connection).map_err(react_error)?;
@@ -153,7 +156,7 @@ fn validate_record_identity_for(
         "ordinary work database identity or generation changed"
     );
     let row: Option<(String, String, String, Vec<u8>, String)> = connection.query_row(
-            "SELECT workspace_id,conversation_id,status,revision,payload_content_id FROM echo_agent_task_run WHERE run_id=?1 AND workspace_id=?2",
+            "SELECT workspace_id,conversation_id,status,revision,payload_content_id FROM echo_product_task_run WHERE run_id=?1 AND workspace_id=?2",
             params![identity.owner_run_id,identity.scope_id],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
         ).optional()?;
@@ -161,7 +164,7 @@ fn validate_record_identity_for(
         anyhow::anyhow!("ordinary work owner is missing or belongs to another scope")
     })?;
     let deleted: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='deletion')",
+            "SELECT EXISTS(SELECT 1 FROM echo_product_task_record WHERE run_id=?1 AND record_kind='deletion')",
             [&identity.owner_run_id], |row| row.get(0),
         )?;
     ensure!(
@@ -180,7 +183,7 @@ fn validate_record_identity_for(
     );
     let revision = decode_sequence(&revision)?;
     let authority_count: i64 = connection.query_row(
-        "SELECT count(*) FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='authority'",
+        "SELECT count(*) FROM echo_product_task_record WHERE run_id=?1 AND record_kind='authority'",
         [&identity.owner_run_id],
         |row| row.get(0),
     )?;
@@ -189,7 +192,7 @@ fn validate_record_identity_for(
         "ordinary work owner has conflicting current authority records"
     );
     let authority: Option<(Vec<u8>, String)> = connection.query_row(
-            "SELECT position,payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='authority' AND record_id='current'",
+            "SELECT position,payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind='authority' AND record_id='current'",
             [&identity.owner_run_id], |row| Ok((row.get(0)?,row.get(1)?)),
         ).optional()?;
     let (position, content) =
@@ -216,7 +219,7 @@ pub(super) fn related_record_identity(
 ) -> Result<WorkRecordIdentity> {
     required(run_id, "related original run")?;
     let conversation: String = connection.query_row(
-        "SELECT conversation_id FROM echo_agent_task_run WHERE run_id=?1 AND workspace_id=?2",
+        "SELECT conversation_id FROM echo_product_task_run WHERE run_id=?1 AND workspace_id=?2",
         params![run_id, original.scope_id],
         |row| row.get(0),
     )?;
@@ -285,7 +288,7 @@ pub(super) fn record_identity_in_connection(
     run_id: &str,
 ) -> Result<WorkRecordIdentity> {
     let conversation: String = connection.query_row(
-        "SELECT conversation_id FROM echo_agent_task_run WHERE run_id=?1 AND workspace_id=?2",
+        "SELECT conversation_id FROM echo_product_task_run WHERE run_id=?1 AND workspace_id=?2",
         params![run_id, scope],
         |row| row.get(0),
     )?;
@@ -321,7 +324,7 @@ pub(super) fn read_record<T: CurrentWorkValue>(
     id: &str,
 ) -> Result<Option<CurrentWorkRecord<T>>> {
     let row: Option<(Option<String>, Vec<u8>, String)> = connection.query_row(
-        "SELECT status,position,payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id=?3",
+        "SELECT status,position,payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id=?3",
         params![owner.owner_run_id,kind,id],
         |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
     ).optional()?;
@@ -391,12 +394,12 @@ pub(super) fn save_record<T: CurrentWorkValue>(
     );
     if expected_revision == 0 {
         connection.execute(
-            "INSERT INTO echo_agent_task_record(run_id,record_kind,record_id,status,position,payload_content_id) VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO echo_product_task_record(run_id,record_kind,record_id,status,position,payload_content_id) VALUES(?1,?2,?3,?4,?5,?6)",
             params![owner.owner_run_id,kind,record.value.record_id(),record.value.status(),encode_sequence(next_revision).to_vec(),content_id],
         )?;
     } else {
         let changed = connection.execute(
-            "UPDATE echo_agent_task_record SET status=?4,position=?5,payload_content_id=?6 WHERE run_id=?1 AND record_kind=?2 AND record_id=?3 AND position=?7",
+            "UPDATE echo_product_task_record SET status=?4,position=?5,payload_content_id=?6 WHERE run_id=?1 AND record_kind=?2 AND record_id=?3 AND position=?7",
             params![owner.owner_run_id,kind,record.value.record_id(),record.value.status(),encode_sequence(next_revision).to_vec(),content_id,encode_sequence(expected_revision).to_vec()],
         )?;
         ensure!(
@@ -419,7 +422,7 @@ pub(super) fn list_record_ids(
         "ordinary work page limit must be 1..256"
     );
     let mut statement = connection.prepare(
-        "SELECT record_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id>?3 ORDER BY record_id LIMIT ?4",
+        "SELECT record_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id>?3 ORDER BY record_id LIMIT ?4",
     )?;
     let mut ids = statement
         .query_map(
@@ -618,7 +621,7 @@ impl TaskRuntimeStore {
             .transaction_blocking(None, |connection| {
                 connection
                     .execute(
-                        "DELETE FROM echo_agent_work_todo WHERE conversation_id=?1",
+                        "DELETE FROM echo_product_task_todo WHERE conversation_id=?1",
                         [conversation_id],
                     )
                     .map_err(react_error)
@@ -635,7 +638,7 @@ fn read_session_todo(
     required(todo_id, "todo id")?;
     let row: Option<(String, Vec<u8>, String)> = connection
         .query_row(
-            "SELECT status,revision,payload_content_id FROM echo_agent_work_todo WHERE conversation_id=?1 AND todo_id=?2",
+            "SELECT status,revision,payload_content_id FROM echo_product_task_todo WHERE conversation_id=?1 AND todo_id=?2",
             params![owner.owner_conversation_id, todo_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -699,12 +702,12 @@ fn save_session_todo(
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let changed = if expected_revision == 0 {
         connection.execute(
-            "INSERT INTO echo_agent_work_todo(conversation_id,todo_id,status,revision,payload_content_id,updated_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO echo_product_task_todo(conversation_id,todo_id,status,revision,payload_content_id,updated_at) VALUES(?1,?2,?3,?4,?5,?6)",
             params![owner.owner_conversation_id, item.todo_id, item.status.as_str(), encode_sequence(next_revision).to_vec(), payload_content_id, now],
         )?
     } else {
         connection.execute(
-            "UPDATE echo_agent_work_todo SET status=?3,revision=?4,payload_content_id=?5,updated_at=?6 WHERE conversation_id=?1 AND todo_id=?2 AND revision=?7",
+            "UPDATE echo_product_task_todo SET status=?3,revision=?4,payload_content_id=?5,updated_at=?6 WHERE conversation_id=?1 AND todo_id=?2 AND revision=?7",
             params![owner.owner_conversation_id, item.todo_id, item.status.as_str(), encode_sequence(next_revision).to_vec(), payload_content_id, now, encode_sequence(expected_revision).to_vec()],
         )?
     };
@@ -731,7 +734,7 @@ fn list_session_todo_ids(
         "ordinary Todo page limit must be 1..256"
     );
     let mut statement = connection.prepare(
-        "SELECT todo_id FROM echo_agent_work_todo WHERE conversation_id=?1 AND todo_id>?2 ORDER BY todo_id LIMIT ?3",
+        "SELECT todo_id FROM echo_product_task_todo WHERE conversation_id=?1 AND todo_id>?2 ORDER BY todo_id LIMIT ?3",
     )?;
     let mut ids = statement
         .query_map(
@@ -980,557 +983,7 @@ impl echo_agent::tools::Tool for WorkTodoListTool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::{AttendedMode, DomainProfile};
-    use super::*;
-    use echo_agent::sqlite::DatabaseKind;
-
-    pub(super) fn fixture() -> Result<(SqliteDatabase, Arc<TaskRuntimeStore>)> {
-        let database = SqliteDatabase::open_in_memory_core(
-            DatabaseKind::Workspace,
-            "ordinary-work-generation",
-            Some("ordinary-work-scope"),
-        )?;
-        let runtime = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
-            database.clone(),
-            "ordinary-work-scope",
-        )?);
-        for (id, conversation_id) in [
-            ("parent-one", "conversation-parent-one"),
-            ("parent-one-followup", "conversation-parent-one"),
-            ("parent-two", "conversation-parent-two"),
-        ] {
-            runtime.create_run(
-                id,
-                "ordinary-work-scope",
-                conversation_id,
-                "message",
-                DomainProfile::General,
-                "ordinary user goal",
-                "chat",
-                AttendedMode::Attended,
-            )?;
-        }
-        Ok((database, runtime))
-    }
-
-    #[test]
-    fn main_agent_todo_progress_never_creates_dag_or_completes_run() -> Result<()> {
-        let (_, runtime) = fixture()?;
-        let store =
-            WorkArrangementStore::bind(runtime.clone(), "parent-one", "ordinary-work-generation")?;
-        let before = runtime
-            .get_run("parent-one")?
-            .ok_or_else(|| anyhow::anyhow!("missing fixture run"))?;
-        let created = store.update(
-            WorkTodoInput {
-                todo_id: "research".into(),
-                content: "主模型自己完成🌿".into(),
-                status: WorkTodoStatus::Pending,
-            },
-            0,
-        )?;
-        let done = store.update(
-            WorkTodoInput {
-                status: WorkTodoStatus::Completed,
-                ..created.item
-            },
-            created.revision,
-        )?;
-        assert_eq!(done.item.status, WorkTodoStatus::Completed);
-        assert_eq!(
-            serde_json::to_value(&done)?
-                .get("revision")
-                .and_then(serde_json::Value::as_str),
-            Some("2")
-        );
-        let after = runtime
-            .get_run("parent-one")?
-            .ok_or_else(|| anyhow::anyhow!("missing fixture run"))?;
-        assert_eq!(before.status, after.status);
-        assert!(serde_json::to_value(&after)?.get("plan_id").is_none());
-        let database = runtime
-            .sqlite_database()
-            .ok_or_else(|| anyhow::anyhow!("original SQL owner missing"))?;
-        let graphs:i64=database.read_blocking(None,|connection|connection.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('echo_agent_plan_task','echo_agent_task_dependency','echo_agent_subagent_run')",[],|row|row.get(0)).map_err(react_error))?;
-        assert_eq!(graphs, 0);
-        assert_eq!(store.list(None, 1)?.items.len(), 1);
-        assert_eq!(
-            WorkArrangementStore::read_page(runtime.as_ref(), "parent-one", None, 1)?
-                .items
-                .len(),
-            1
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn todo_is_shared_by_followup_runs_only_within_the_original_database_conversation() -> Result<()>
-    {
-        let (database, runtime) = fixture()?;
-        let first =
-            WorkArrangementStore::bind(runtime.clone(), "parent-one", "ordinary-work-generation")?;
-        let created = first.update(
-            WorkTodoInput {
-                todo_id: "continue-research".into(),
-                content: "check the saved result".into(),
-                status: WorkTodoStatus::InProgress,
-            },
-            0,
-        )?;
-
-        let followup = WorkArrangementStore::bind(
-            runtime.clone(),
-            "parent-one-followup",
-            "ordinary-work-generation",
-        )?;
-        let page = followup.list(None, 10)?;
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].owner.owner_run_id, "parent-one-followup");
-        assert_eq!(page.items[0].revision, created.revision);
-        assert_eq!(page.items[0].item, created.item);
-
-        let completed = followup.update(
-            WorkTodoInput {
-                status: WorkTodoStatus::Completed,
-                ..created.item
-            },
-            created.revision,
-        )?;
-        assert_eq!(completed.revision, 2);
-        let from_original_run = first
-            .get("continue-research")?
-            .ok_or_else(|| anyhow::anyhow!("original run no longer sees its session Todo"))?;
-        assert_eq!(from_original_run.revision, completed.revision);
-        assert_eq!(from_original_run.item, completed.item);
-        assert_eq!(from_original_run.owner.owner_run_id, "parent-one");
-        assert!(
-            first
-                .update(
-                    WorkTodoInput {
-                        todo_id: completed.item.todo_id.clone(),
-                        content: "stale writer payload".into(),
-                        status: completed.item.status,
-                    },
-                    1,
-                )
-                .is_err_and(|error| error.to_string().contains("revision conflict"))
-        );
-
-        let unrelated =
-            WorkArrangementStore::bind(runtime.clone(), "parent-two", "ordinary-work-generation")?;
-        assert!(unrelated.list(None, 10)?.items.is_empty());
-        let rows: i64 = database.read_blocking(None, |connection| {
-            connection
-                .query_row(
-                    "SELECT count(*) FROM echo_agent_work_todo WHERE conversation_id='conversation-parent-one'",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(react_error)
-        })?;
-        assert_eq!(rows, 1, "multiple Runs must update one session current row");
-        Ok(())
-    }
-
-    #[test]
-    fn identical_conversation_ids_in_distinct_sqlite_owners_do_not_share_todos() -> Result<()> {
-        let (first_database, first_runtime) = fixture()?;
-        let first = WorkArrangementStore::bind(
-            first_runtime.clone(),
-            "parent-one",
-            "ordinary-work-generation",
-        )?;
-        first.update(
-            WorkTodoInput {
-                todo_id: "private-item".into(),
-                content: "first physical owner".into(),
-                status: WorkTodoStatus::Pending,
-            },
-            0,
-        )?;
-
-        let second_database = SqliteDatabase::open_in_memory_core(
-            DatabaseKind::Workspace,
-            "ordinary-work-generation-second",
-            Some("ordinary-work-scope"),
-        )?;
-        let second_runtime = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
-            second_database,
-            "ordinary-work-scope",
-        )?);
-        second_runtime.create_run(
-            "parent-one",
-            "ordinary-work-scope",
-            "conversation-parent-one",
-            "message",
-            DomainProfile::General,
-            "same logical session id, another database",
-            "chat",
-            AttendedMode::Attended,
-        )?;
-        let second = WorkArrangementStore::bind(
-            second_runtime,
-            "parent-one",
-            "ordinary-work-generation-second",
-        )?;
-        assert!(second.list(None, 10)?.items.is_empty());
-        second.update(
-            WorkTodoInput {
-                todo_id: "private-item".into(),
-                content: "second physical owner".into(),
-                status: WorkTodoStatus::Completed,
-            },
-            0,
-        )?;
-        assert_eq!(
-            first.get("private-item")?.map(|todo| todo.item.content),
-            Some("first physical owner".into())
-        );
-        assert_eq!(first_database.workspace_id(), Some("ordinary-work-scope"));
-        Ok(())
-    }
-
-    #[test]
-    fn task_runtime_conversation_cleanup_is_idempotent_and_scope_bound() -> Result<()> {
-        let (database, runtime) = fixture()?;
-        for (run_id, todo_id) in [
-            ("parent-one", "first-run-todo"),
-            ("parent-one-followup", "followup-run-todo"),
-            ("parent-two", "other-conversation-todo"),
-        ] {
-            WorkArrangementStore::bind(runtime.clone(), run_id, "ordinary-work-generation")?
-                .update(
-                    WorkTodoInput {
-                        todo_id: todo_id.into(),
-                        content: format!("todo from {run_id}"),
-                        status: WorkTodoStatus::Pending,
-                    },
-                    0,
-                )?;
-        }
-        assert_eq!(
-            runtime.remove_conversation_work_todos("conversation-parent-one")?,
-            2
-        );
-        assert_eq!(
-            runtime.remove_conversation_work_todos("conversation-parent-one")?,
-            0,
-            "aggregate deletion retry is an idempotent no-op"
-        );
-        assert!(
-            WorkArrangementStore::bind(
-                runtime.clone(),
-                "parent-one-followup",
-                "ordinary-work-generation",
-            )?
-            .list(None, 10)?
-            .items
-            .is_empty()
-        );
-        assert_eq!(
-            WorkArrangementStore::bind(runtime.clone(), "parent-two", "ordinary-work-generation",)?
-                .list(None, 10)?
-                .items
-                .len(),
-            1
-        );
-        let rows: i64 = database.read_blocking(None, |connection| {
-            connection
-                .query_row("SELECT count(*) FROM echo_agent_work_todo", [], |row| {
-                    row.get(0)
-                })
-                .map_err(react_error)
-        })?;
-        assert_eq!(rows, 1);
-        assert!(runtime.remove_conversation_work_todos("  ").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn concurrent_todo_writers_observe_one_atomic_entity_revision() -> Result<()> {
-        let (_, runtime) = fixture()?;
-        let store = WorkArrangementStore::bind(runtime, "parent-one", "ordinary-work-generation")?;
-        store.update(
-            WorkTodoInput {
-                todo_id: "item".into(),
-                content: "original".into(),
-                status: WorkTodoStatus::Pending,
-            },
-            0,
-        )?;
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let handles = ["writer-a", "writer-b"]
-            .into_iter()
-            .map(|content| {
-                let store = store.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    store
-                        .update(
-                            WorkTodoInput {
-                                todo_id: "item".into(),
-                                content: content.into(),
-                                status: WorkTodoStatus::InProgress,
-                            },
-                            1,
-                        )
-                        .is_ok()
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut successes = 0;
-        for handle in handles {
-            if handle
-                .join()
-                .map_err(|_| anyhow::anyhow!("todo writer thread failed"))?
-            {
-                successes += 1;
-            }
-        }
-        assert_eq!(successes, 1);
-        assert_eq!(store.get("item")?.map(|value| value.revision), Some(2));
-        Ok(())
-    }
-
-    #[test]
-    fn todo_rollback_keeps_original_current_fact_and_canonical_swap_is_rejected() -> Result<()> {
-        let (database, runtime) = fixture()?;
-        let store =
-            WorkArrangementStore::bind(runtime.clone(), "parent-one", "ordinary-work-generation")?;
-        for id in ["a", "b"] {
-            store.update(
-                WorkTodoInput {
-                    todo_id: id.into(),
-                    content: format!("item {id}"),
-                    status: WorkTodoStatus::Pending,
-                },
-                0,
-            )?;
-        }
-        database.transaction_blocking(None,|connection|connection.execute_batch("CREATE TRIGGER refuse_todo_update BEFORE UPDATE ON echo_agent_work_todo BEGIN SELECT RAISE(ABORT,'original todo write refusal'); END;").map_err(react_error))?;
-        assert!(
-            store
-                .update(
-                    WorkTodoInput {
-                        todo_id: "a".into(),
-                        content: "cannot commit".into(),
-                        status: WorkTodoStatus::Completed
-                    },
-                    1
-                )
-                .is_err()
-        );
-        assert_eq!(
-            store.get("a")?.map(|value| value.item.content),
-            Some("item a".into())
-        );
-        database.transaction_blocking(None,|connection|connection.execute_batch("DROP TRIGGER refuse_todo_update; UPDATE echo_agent_work_todo SET payload_content_id=(SELECT payload_content_id FROM echo_agent_work_todo WHERE conversation_id='conversation-parent-one' AND todo_id='b') WHERE conversation_id='conversation-parent-one' AND todo_id='a';").map_err(react_error))?;
-        assert!(store.get("a").is_err());
-        assert!(WorkArrangementStore::bind(runtime, "parent-one", "another-generation").is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn todo_tools_reject_missing_invocation_owner_without_creating_runs() -> Result<()> {
-        use echo_agent::tools::Tool;
-        let (database, runtime) = fixture()?;
-        let tool = WorkTodoUpdateTool::new(runtime);
-        assert!(
-            tool.execute_with_context(Default::default(), &Default::default())
-                .await
-                .is_err()
-        );
-        assert!(
-            WorkTodoUpdateTool::from_invocation()
-                .execute_with_context(Default::default(), &Default::default())
-                .await
-                .is_err()
-        );
-        assert!(
-            WorkTodoListTool::from_invocation()
-                .execute_with_context(Default::default(), &Default::default())
-                .await
-                .is_err()
-        );
-        let count: i64 = database.read_blocking(None, |connection| {
-            connection
-                .query_row("SELECT count(*) FROM echo_agent_work_todo", [], |row| {
-                    row.get(0)
-                })
-                .map_err(react_error)
-        })?;
-        assert_eq!(count, 0);
-        Ok(())
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod persistent_generation_tests {
-    use super::super::agent_invocation_store::{
-        AgentInvocationInput, AgentInvocationOutcome, AgentInvocationStatus, AgentInvocationStore,
-        AgentSession, AgentSessionInput,
-    };
-    use super::super::{AttendedMode, DomainProfile};
-    use super::*;
-    use echo_agent::tools::{Tool, ToolContext};
-
-    struct ReceiptSink;
-    impl crate::chat_driver::ChatSink for ReceiptSink {
-        fn on_event(&self, _event: crate::chat_driver::ChatDriverEvent) -> bool {
-            true
-        }
-    }
-
-    fn context(
-        runtime: Arc<TaskRuntimeStore>,
-        root: &std::path::Path,
-        turn: &str,
-    ) -> Result<ToolContext> {
-        let receipt = crate::state::ScopedWorkspaceIoReceipt::global_for_test(root);
-        let guards = receipt.invocation().resource_guards();
-        let resources = Arc::new(crate::chat_resources::ChatResources {
-            notification_source: None,
-            execution_scope: crate::workspace::WorkspaceExecutionScope::global(root),
-            workspace_io_receipt: Some(receipt),
-            pool: None,
-            store: Some(runtime),
-            sink: Arc::new(ReceiptSink),
-            webhook_emitter: None,
-            conv_id: Some("parent-conversation".into()),
-            root_message_id: "message".into(),
-            attachments: Vec::new(),
-            cancel: echo_agent::agent::CancellationToken::new(),
-            review_integration: None,
-            memory_generation: None,
-            human_loop_provider: None,
-        });
-        let execution = format!("execution-{turn}");
-        let identity = echo_agent::agent::EventIdentity::new("fresh-receipt-stream", turn)?
-            .with_conversation_id("parent-conversation")?
-            .with_run_id("owner")?
-            .with_message_id("message")?
-            .with_execution_id(execution.clone())?;
-        let scope = crate::chat_resources::ChatToolExecutionScope::capture(resources, identity)
-            .map_err(anyhow::Error::msg)?;
-        Ok(ToolContext {
-            tool_execution_scope: Some(scope),
-            resource_guards: guards,
-            conversation_id: Some("parent-conversation".into()),
-            run_id: Some("owner".into()),
-            turn_id: Some(turn.into()),
-            message_id: Some("message".into()),
-            execution_id: Some(execution),
-            ..Default::default()
-        })
-    }
-
-    fn call(
-        execution: &str,
-        status: AgentInvocationStatus,
-        outcome: Option<AgentInvocationOutcome>,
-    ) -> AgentInvocationInput {
-        AgentInvocationInput {
-            execution_id: execution.into(),
-            session_id: "session".into(),
-            parent_run_id: "owner".into(),
-            parent_execution_id: Some(format!("parent-{execution}")),
-            turn_id: format!("turn-{execution}"),
-            status,
-            outcome,
-            result: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn fresh_receipt_after_cold_reopen_uses_persisted_database_generation_without_rewriting_session()
-    -> Result<()> {
-        const GENERATION: &str = "persistent-database-product-generation";
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("state.sqlite");
-        let original_session: AgentSession;
-        {
-            let database = SqliteDatabase::open_workspace_core(&path, GENERATION, "global")?;
-            let runtime = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
-                database.clone(),
-                "global",
-            )?);
-            runtime.create_run(
-                "owner",
-                "global",
-                "parent-conversation",
-                "message",
-                DomainProfile::General,
-                "ordinary resumed work",
-                "chat",
-                AttendedMode::Attended,
-            )?;
-            let context = context(runtime.clone(), directory.path(), "first-turn")?;
-            let mut parameters = echo_agent::tools::ToolParameters::new();
-            parameters.insert("todo_id".into(), serde_json::json!("item"));
-            parameters.insert("content".into(), serde_json::json!("durable work progress"));
-            parameters.insert("status".into(), serde_json::json!("pending"));
-            parameters.insert("expected_revision".into(), serde_json::json!("0"));
-            let result = WorkTodoUpdateTool::from_invocation()
-                .execute_with_context(parameters, &context)
-                .await?;
-            ensure!(
-                result.success,
-                "ordinary todo creation through original host scope failed"
-            );
-            let store = AgentInvocationStore::bind(runtime, "owner", GENERATION)?;
-            original_session = store.register_session(AgentSessionInput {
-                session_id: "session".into(),
-                agent_id: "agent".into(),
-                agent_role: "researcher".into(),
-                conversation_id: "child-conversation".into(),
-            })?;
-            store.record_call(call("first", AgentInvocationStatus::Accepted, None), 0)?;
-            store.record_call(call("first", AgentInvocationStatus::Running, None), 1)?;
-            store.record_call(
-                call(
-                    "first",
-                    AgentInvocationStatus::Settled,
-                    Some(AgentInvocationOutcome::Failed),
-                ),
-                2,
-            )?;
-        }
-        let database = SqliteDatabase::open_workspace_core(&path, GENERATION, "global")?;
-        let runtime = Arc::new(TaskRuntimeStore::open_for_workspace_sqlite(
-            database.clone(),
-            "global",
-        )?);
-        let fresh_receipt =
-            crate::state::ScopedWorkspaceIoReceipt::global_for_test(directory.path());
-        assert_ne!(
-            fresh_receipt.host_generation(),
-            database.product_data_generation()
-        );
-        assert!(
-            WorkArrangementStore::bind(runtime.clone(), "owner", fresh_receipt.host_generation())
-                .is_err()
-        );
-        let fresh_context = context(runtime.clone(), directory.path(), "cold-new-turn")?;
-        let result = WorkTodoListTool::from_invocation()
-            .execute_with_context(Default::default(), &fresh_context)
-            .await?;
-        ensure!(
-            result.success,
-            "cold current Todo read through fresh host receipt failed"
-        );
-        let todo = WorkArrangementStore::bind(runtime.clone(), "owner", GENERATION)?
-            .get("item")?
-            .ok_or_else(|| anyhow::anyhow!("cold Todo missing"))?;
-        assert_eq!(todo.owner.scope_generation, GENERATION);
-        let store = AgentInvocationStore::locate_session(runtime, "session", GENERATION)?
-            .ok_or_else(|| anyhow::anyhow!("cold settled session missing"))?;
-        assert_eq!(store.session("session")?, Some(original_session));
-        let continued =
-            store.record_call(call("after-cold", AgentInvocationStatus::Accepted, None), 0)?;
-        assert_eq!(continued.owner.scope_generation, GENERATION);
-        assert_eq!(continued.owner.product_data_generation, GENERATION);
-        Ok(())
-    }
-}
+mod persistent_generation_tests;

@@ -232,7 +232,7 @@ async fn managed_runtime_joint_commit_rolls_back_and_retires_generation() -> Res
     let context = PersistenceCallContext::with_timeout(std::time::Duration::from_secs(10))?;
     store.database().transaction_blocking(None, |tx| {
         tx.execute_batch(
-            "CREATE TRIGGER reject_window BEFORE INSERT ON echo_agent_runtime_checkpoint
+            "CREATE TRIGGER reject_window BEFORE INSERT ON echo_product_runtime_checkpoint
              BEGIN SELECT RAISE(ABORT, 'window write failed'); END;",
         )
         .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
@@ -283,7 +283,7 @@ async fn managed_runtime_joint_commit_rolls_back_and_retires_generation() -> Res
     assert_eq!(store.count_messages("chat").await?, 1);
     let window_refs: i64 = store.database().read_blocking(None, |conn| {
         conn.query_row(
-            "SELECT count(*) FROM echo_agent_runtime_checkpoint_message WHERE message_key IS NOT NULL",
+            "SELECT count(*) FROM echo_product_runtime_checkpoint_message WHERE message_key IS NOT NULL",
             [],
             |row| row.get(0),
         ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))

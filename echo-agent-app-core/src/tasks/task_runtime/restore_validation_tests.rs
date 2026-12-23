@@ -86,14 +86,14 @@ fn readonly_component_inspection_counts_current_rows_without_replay() -> anyhow:
         echo_agent::sqlite::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let status: String = connection.query_row(
-        "SELECT status FROM echo_agent_task_run WHERE run_id='running-run'",
+        "SELECT status FROM echo_product_task_run WHERE run_id='running-run'",
         [],
         |row| row.get(0),
     )?;
     assert_eq!(status, "running");
     assert!(!runtime.is_run_active("running-run"));
     let transcript_session_exists: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM echo_agent_conversation WHERE conversation_id='conversation')",
+        "SELECT EXISTS(SELECT 1 FROM echo_product_conversation WHERE conversation_id='conversation')",
         [],
         |row| row.get(0),
     )?;
@@ -116,7 +116,7 @@ fn readonly_component_inspection_counts_current_rows_without_replay() -> anyhow:
             },
         )?;
         connection.execute(
-            "INSERT INTO echo_agent_work_todo(conversation_id,todo_id,status,revision,payload_content_id,updated_at) VALUES('missing-conversation','orphan','pending',?1,?2,'2026-11-17T00:00:00Z')",
+            "INSERT INTO echo_product_task_todo(conversation_id,todo_id,status,revision,payload_content_id,updated_at) VALUES('missing-conversation','orphan','pending',?1,?2,'2026-11-17T00:00:00Z')",
             echo_agent::sqlite::rusqlite::params![
                 echo_agent::sqlite::encode_sequence(1).to_vec(),
                 content_id,
@@ -248,31 +248,31 @@ fn restore_validation_rejects_tampered_invocation_identity_without_rewriting_sna
     let tamper: [(&str, &str); 6] = [
         (
             "missing-link",
-            "DELETE FROM echo_agent_task_record WHERE record_kind='agent_invocation_link'",
+            "DELETE FROM echo_product_task_record WHERE record_kind='agent_invocation_link'",
         ),
         (
             "missing-head",
-            "DELETE FROM echo_agent_task_record WHERE record_kind='session_active_invocation'",
+            "DELETE FROM echo_product_task_record WHERE record_kind='session_active_invocation'",
         ),
         (
             "missing-result-pin",
-            "DELETE FROM echo_agent_task_record WHERE record_kind='agent_invocation_result'",
+            "DELETE FROM echo_product_task_record WHERE record_kind='agent_invocation_result'",
         ),
         (
             "forged-status",
-            "UPDATE echo_agent_task_record SET status='forged' WHERE record_kind='agent_invocation'",
+            "UPDATE echo_product_task_record SET status='forged' WHERE record_kind='agent_invocation'",
         ),
         (
             "duplicate-session-owner",
-            "INSERT INTO echo_agent_task_record(run_id,record_kind,record_id,status,position,payload_content_id) \
+            "INSERT INTO echo_product_task_record(run_id,record_kind,record_id,status,position,payload_content_id) \
              SELECT 'other-run',record_kind,record_id,status,position,payload_content_id \
-             FROM echo_agent_task_record WHERE run_id='owner-run' AND record_kind='agent_session'",
+             FROM echo_product_task_record WHERE run_id='owner-run' AND record_kind='agent_session'",
         ),
         (
             "duplicate-execution-owner",
-            "INSERT INTO echo_agent_task_record(run_id,record_kind,record_id,status,position,payload_content_id) \
+            "INSERT INTO echo_product_task_record(run_id,record_kind,record_id,status,position,payload_content_id) \
              SELECT 'other-run',record_kind,record_id,status,position,payload_content_id \
-             FROM echo_agent_task_record WHERE run_id='owner-run' AND record_kind='agent_invocation'",
+             FROM echo_product_task_record WHERE run_id='owner-run' AND record_kind='agent_invocation'",
         ),
     ];
     for (label, statement) in tamper {
@@ -350,7 +350,7 @@ fn restore_validation_accepts_consistent_result_notice_and_rejects_tampered_obli
     let notice_count: i64 = database.read_blocking(None, |connection| {
         connection
             .query_row(
-                "SELECT count(*) FROM echo_agent_task_record \
+                "SELECT count(*) FROM echo_product_task_record \
                  WHERE run_id=?1 AND record_kind='result_notice_v1' AND record_id=?2",
                 echo_agent::sqlite::rusqlite::params![run_id, notice_id],
                 |row| row.get(0),
@@ -370,15 +370,15 @@ fn restore_validation_accepts_consistent_result_notice_and_rejects_tampered_obli
     let tamper: [(&str, &str); 3] = [
         (
             "forged-state",
-            "UPDATE echo_agent_task_record SET status='forged' WHERE record_kind='result_notice_v1'",
+            "UPDATE echo_product_task_record SET status='forged' WHERE record_kind='result_notice_v1'",
         ),
         (
             "forged-identity",
-            "UPDATE echo_agent_task_record SET record_id='forged-notice-identity' WHERE record_kind='result_notice_v1'",
+            "UPDATE echo_product_task_record SET record_id='forged-notice-identity' WHERE record_kind='result_notice_v1'",
         ),
         (
             "missing-admission",
-            "DELETE FROM echo_agent_task_record WHERE record_kind='admission'",
+            "DELETE FROM echo_product_task_record WHERE record_kind='admission'",
         ),
     ];
     for (label, statement) in tamper {

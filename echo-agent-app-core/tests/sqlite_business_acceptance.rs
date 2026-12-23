@@ -216,7 +216,10 @@ fn sql_counts_on(
         .map_err(error)?;
     let mut counts = serde_json::Map::new();
     for name in names {
-        if !name.starts_with("echo_agent_") {
+        if !["echo_agent_", "echo_product_", "echo_exec_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
             return Err(error(format!("unprefixed table {name}")));
         }
         if name.starts_with("echo_agent_journal_") {
@@ -241,7 +244,34 @@ fn sql_counts_on(
             .map_err(error)?;
         counts.insert(name, json!(count));
     }
-    for table in ["echo_agent_task_run", "echo_agent_task_record"] {
+    for required in [
+        "echo_product_task_run",
+        "echo_product_task_goal",
+        "echo_product_task_todo",
+        "echo_product_task_record",
+        "echo_product_task_operation_receipt",
+        "echo_product_notification_obligation",
+        "echo_product_notification_attempt",
+        "echo_product_schedule",
+        "echo_product_occurrence",
+        "echo_product_chat_turn",
+        "echo_product_chat_projection",
+        "echo_product_tool_execution",
+        "echo_product_review_candidate",
+        "echo_exec_execution",
+        "echo_exec_lease",
+        "echo_exec_tool_call",
+        "echo_exec_command_cell",
+        "echo_exec_output_chunk",
+    ] {
+        if !counts.contains_key(required) {
+            return Err(error(format!("missing current table {required}")));
+        }
+    }
+    if counts["echo_product_task_goal"] != counts["echo_product_task_run"] {
+        return Err(error("missing Goal for current Run"));
+    }
+    for table in ["echo_product_task_run", "echo_product_task_record"] {
         let mut query = connection
             .prepare(&format!("PRAGMA table_info({table})"))
             .map_err(error)?;
@@ -259,7 +289,7 @@ fn sql_counts_on(
             return Err(error("retired graph column in current runtime schema"));
         }
     }
-    let graph_records:i64=connection.query_row("SELECT COUNT(*) FROM echo_agent_task_record WHERE record_kind IN ('plan','plan_head','plan_task','task_dependency','subagent_run','task_claim','attempt_snapshot')",[],|row|row.get(0)).map_err(error)?;
+    let graph_records:i64=connection.query_row("SELECT COUNT(*) FROM echo_product_task_record WHERE record_kind IN ('plan','plan_head','plan_task','task_dependency','subagent_run','task_claim','attempt_snapshot')",[],|row|row.get(0)).map_err(error)?;
     if graph_records != 0 {
         return Err(error("retired graph current records in runtime authority"));
     }
@@ -907,7 +937,7 @@ async fn verify_native(
         connection.query_row(
             "WITH carrier AS (
                  SELECT COALESCE(m.inline_payload, b.payload) AS payload
-                 FROM echo_agent_message m
+                 FROM echo_product_message m
                  LEFT JOIN echo_agent_content_blob b ON b.content_id=m.content_id
                  WHERE m.conversation_id='acceptance-native' AND m.role='assistant'
              ), packed AS (
@@ -1098,6 +1128,7 @@ async fn exercise_public_driver(state: &AppState, root: &Path) -> Result<Value> 
             .collect::<String>(),
     )?;
     let (captured, foreground) = state
+        .conversations()
         .begin_scoped_chat_turn_owned(ForegroundTurnSurface::Gui, conversation_id, turn_id)
         .await?;
     let database = captured.sqlite_database().map_err(anyhow::Error::msg)?;
@@ -1163,6 +1194,7 @@ async fn exercise_public_driver(state: &AppState, root: &Path) -> Result<Value> 
         expected_resume: None,
     };
     let (binding, source) = state
+        .conversations()
         .bind_initial_user_input(
             &captured,
             ConversationInputSource::Gui,
@@ -1680,6 +1712,7 @@ async fn exercise_public_artifact_driver(state: &AppState, root: &Path) -> Resul
     );
     let input_sha256 = hex::encode(Sha256::digest(&input_bytes));
     let (captured, foreground) = state
+        .conversations()
         .begin_scoped_chat_turn_owned(ForegroundTurnSurface::Gui, conversation_id, turn_id)
         .await?;
     let database = captured.sqlite_database().map_err(anyhow::Error::msg)?;
@@ -1734,6 +1767,7 @@ async fn exercise_public_artifact_driver(state: &AppState, root: &Path) -> Resul
         expected_resume: None,
     };
     let (binding, source) = state
+        .conversations()
         .bind_initial_user_input(
             &captured,
             ConversationInputSource::Gui,
@@ -2711,7 +2745,7 @@ async fn rebackup_production_probe(restore_user: &Path, scenario: &Value) -> Res
             .clone(),
     );
     let result: Result<Value> = Box::pin(async {
-        let captured = state.chat_runtime_for_scope(scope).await?;
+        let captured = state.workspace_access().chat_runtime_for_scope(scope).await?;
         ensure!(captured.sqlite_database().map_err(anyhow::Error::msg)?.same_owner(&database),
             "rebackup production assembly lost the original database owner");
         let old = manifest_field(scenario,"old_resources")?;
@@ -3632,6 +3666,7 @@ async fn fresh_root_production_assembly() -> Result<()> {
     // alternate retention on the same registered root would be an invalid
     // fixture, not a product restore test.
     let artifact_config = state
+        .workspace_access()
         .chat_runtime_for_scope(&scope)
         .await?
         .artifact_config()
@@ -3877,12 +3912,16 @@ async fn fresh_root_production_assembly() -> Result<()> {
         .await?;
     let bounded_trace = verify_trace_pages(&trace).await?;
     let rebackup_old_resources = {
-        let captured = state.chat_runtime_for_scope(&scope).await?;
+        let captured = state
+            .workspace_access()
+            .chat_runtime_for_scope(&scope)
+            .await?;
         seed_rebackup_resources(&captured, "old").await?
     };
     // Quiesce writers while retaining the workspace memory owner for the backup.
     state.shutdown_agent_deliveries().await?;
     state
+        .task_runtime_service()
         .shutdown_command_cells()
         .await
         .map_err(anyhow::Error::msg)?;
@@ -3932,7 +3971,10 @@ async fn fresh_root_production_assembly() -> Result<()> {
     make_backup_acl_inheritable(&root)?;
     let counts_before = sql_counts(&database)?;
     let schema = database.read_blocking(None, schema_inventory)?;
-    let captured_backup_runtime = state.chat_runtime_for_scope(&scope).await?;
+    let captured_backup_runtime = state
+        .workspace_access()
+        .chat_runtime_for_scope(&scope)
+        .await?;
     ensure!(
         captured_backup_runtime
             .sqlite_database()

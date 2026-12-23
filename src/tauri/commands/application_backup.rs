@@ -14,6 +14,7 @@ pub async fn create_application_backup(
 ) -> Result<String, IpcError> {
     let control = state
         .app_state
+        .workspace_access()
         .workspace_control_for_generation(&workspace_id, &workspace_generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;

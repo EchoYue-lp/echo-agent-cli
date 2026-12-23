@@ -1,6 +1,6 @@
 //! EKO's durable admission and settlement owner for lazy framework reviews.
 //!
-//! Receipts are current-state rows in `echo_agent_review_operation` on the
+//! Receipts are current-state rows in `echo_product_review_operation` on the
 //! shared workspace/user `SqliteDatabase` ([`EvolutionStore`]). Admission writes
 //! one `prepared` row, the terminal result turns it `settled`, and restart
 //! recovery reads the unfinished rows directly — there is no journal replay and
@@ -67,7 +67,7 @@ struct ReviewRecord {
     terminal: Option<ReviewTerminal>,
 }
 
-/// Current-state payload of one `echo_agent_review_operation` row.
+/// Current-state payload of one `echo_product_review_operation` row.
 ///
 /// The review outcome is kept as the original JSON string because the framework
 /// serializes the f32 confidence itself; re-encoding a `serde_json::Value` would
@@ -128,7 +128,7 @@ impl ReviewReceiptStore {
     ///
     /// Recovery callers that know the workspace but do not hold the running
     /// owner use this instead of a path-based journal: it binds the exact same
-    /// `echo_agent_review_operation` rows the host writes.
+    /// `echo_product_review_operation` rows the host writes.
     pub fn open_in_workspace_root(
         state_root: &Path,
         workspace: &crate::workspace::Workspace,

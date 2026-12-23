@@ -9,25 +9,21 @@ use echo_agent::runtime::{
     AgentTurnDriver, EventSink, SinkControl, TurnMode, TurnOutcome, TurnReceipt, TurnRequest,
 };
 use echo_agent::tools::cell::CommandCellResourceAdmission;
+use echo_agent::tools::native_execution::ResourceAdmission;
 use tokio::sync::Semaphore;
 
-/// Process-wide EKO resource ceiling shared by every workspace and TaskRun.
-/// Per-run limits still apply; a dispatch must hold both permits, so opening
-/// more workspace hosts cannot multiply provider or machine concurrency.
+/// 每个进程只装配一组跨工作区共享的配额，具体等待和物理释放由框架执行。
 pub(crate) struct ProcessExecutionGovernor {
-    write: Arc<Semaphore>,
-    shell: Arc<Semaphore>,
-    llm: Arc<Semaphore>,
+    write: ResourceAdmission,
+    shell: ResourceAdmission,
+    llm: ResourceAdmission,
+    #[cfg(test)]
+    shell_slots: Arc<Semaphore>,
 }
 
 static PROCESS_EXECUTION_GOVERNOR: std::sync::LazyLock<Arc<ProcessExecutionGovernor>> =
     std::sync::LazyLock::new(|| {
-        let limits = EkoExecutionLimits::default();
-        Arc::new(ProcessExecutionGovernor {
-            write: Arc::new(Semaphore::new(limits.max_concurrent_writes.max(1))),
-            shell: Arc::new(Semaphore::new(limits.max_concurrent_shells.max(1))),
-            llm: Arc::new(Semaphore::new(limits.max_parallel_llm_calls.max(1))),
-        })
+        Arc::new(ProcessExecutionGovernor::new(EkoExecutionLimits::default()))
     });
 
 static PROCESS_SUBAGENT_ADMISSION: std::sync::LazyLock<Arc<ExecutionAdmission>> =
@@ -46,76 +42,42 @@ pub(crate) fn process_execution_governor() -> Arc<ProcessExecutionGovernor> {
 }
 
 impl ProcessExecutionGovernor {
-    #[cfg(test)]
-    pub(crate) fn shell_semaphore(&self) -> Arc<Semaphore> {
-        self.shell.clone()
+    fn new(limits: EkoExecutionLimits) -> Self {
+        let shell = Arc::new(Semaphore::new(limits.max_concurrent_shells));
+        Self {
+            write: ResourceAdmission::from_semaphore(Arc::new(Semaphore::new(
+                limits.max_concurrent_writes,
+            ))),
+            shell: ResourceAdmission::from_semaphore(shell.clone()),
+            llm: ResourceAdmission::from_semaphore(Arc::new(Semaphore::new(
+                limits.max_parallel_llm_calls,
+            ))),
+            #[cfg(test)]
+            shell_slots: shell,
+        }
     }
 
-    /// Product resource policy for background command cells.
-    ///
-    /// The framework's cell runner awaits this in the Queued phase, after the
-    /// launch call has already returned its receipt. That keeps the process-wide
-    /// `shell = 1` ceiling without making an admitted cell's receipt wait for a
-    /// slot that a long-running command may hold for an hour.
+    #[cfg(test)]
+    pub(crate) fn shell_semaphore(&self) -> Arc<Semaphore> {
+        self.shell_slots.clone()
+    }
+
     pub(crate) fn shell_admission(&self) -> Arc<dyn CommandCellResourceAdmission> {
         echo_agent::tools::native_execution::command_cell_resource_admission(
             self.native_shell_admission(),
         )
     }
 
-    /// 同一进程 shell 政策供所有 Agent 托管原生命令使用。
     pub(crate) fn native_shell_admission(
         &self,
     ) -> Arc<dyn echo_agent::tools::NativeExecutionResourceAdmission> {
-        Arc::new(ProcessShellResourceAdmission {
-            shell: self.shell.clone(),
-        })
+        Arc::new(self.shell.clone())
     }
 
-    /// Admit one process-wide model request. The permit belongs to the
-    /// request or stream owner and therefore remains held until the provider
-    /// future or stream is physically dropped.
-    pub(crate) async fn acquire_llm(
-        &self,
-        cancel: &CancellationToken,
-        deadline: Option<Instant>,
-    ) -> Result<
-        echo_agent::tools::InvocationResourceGuard,
-        echo_agent::tools::NativeExecutionAdmissionError,
-    > {
-        use echo_agent::tools::NativeExecutionAdmissionError;
-        let permit = match deadline {
-            Some(deadline) => {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(NativeExecutionAdmissionError::Cancelled),
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                        return Err(NativeExecutionAdmissionError::Deadline)
-                    }
-                    result = self.llm.clone().acquire_owned() => {
-                        result.map_err(|_| NativeExecutionAdmissionError::Closed)?
-                    }
-                }
-            }
-            None => {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(NativeExecutionAdmissionError::Cancelled),
-                    result = self.llm.clone().acquire_owned() => {
-                        result.map_err(|_| NativeExecutionAdmissionError::Closed)?
-                    }
-                }
-            }
-        };
-        if cancel.is_cancelled() {
-            return Err(NativeExecutionAdmissionError::Cancelled);
-        }
-        Ok(echo_agent::tools::InvocationResourceGuard::new(permit))
+    pub(crate) fn model_admission(&self) -> ResourceAdmission {
+        self.llm.clone()
     }
 
-    /// Admit one process-wide mutating tool effect. The permit is returned as
-    /// an invocation guard so the framework can retain it through retries and
-    /// physical stream draining.
     pub(crate) async fn acquire_write(
         &self,
         cancel: &CancellationToken,
@@ -124,34 +86,7 @@ impl ProcessExecutionGovernor {
         echo_agent::tools::InvocationResourceGuard,
         echo_agent::tools::NativeExecutionAdmissionError,
     > {
-        use echo_agent::tools::NativeExecutionAdmissionError;
-        let permit = match deadline {
-            Some(deadline) => {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(NativeExecutionAdmissionError::Cancelled),
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                        return Err(NativeExecutionAdmissionError::Deadline)
-                    }
-                    result = self.write.clone().acquire_owned() => {
-                        result.map_err(|_| NativeExecutionAdmissionError::Closed)?
-                    }
-                }
-            }
-            None => {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(NativeExecutionAdmissionError::Cancelled),
-                    result = self.write.clone().acquire_owned() => {
-                        result.map_err(|_| NativeExecutionAdmissionError::Closed)?
-                    }
-                }
-            }
-        };
-        if cancel.is_cancelled() {
-            return Err(NativeExecutionAdmissionError::Cancelled);
-        }
-        Ok(echo_agent::tools::InvocationResourceGuard::new(permit))
+        self.write.acquire(cancel, deadline).await
     }
 
     fn snapshot(&self) -> ProcessExecutionResourceSnapshot {
@@ -178,54 +113,7 @@ impl ProcessExecutionGovernor {
 use super::store::{StoreError, TaskRuntimeStore};
 use super::types::*;
 
-/// Product resource admission for one background command cell.
-///
-/// Echo caps concurrent shells at one process-wide slot. The framework cell
-/// runner awaits this after the cell is accepted, so the launch receipt never
-/// waits for an unrelated long-running command, while the slot is still held
-/// until the admitted process drains.
-struct ProcessShellResourceAdmission {
-    shell: Arc<Semaphore>,
-}
-
-impl ProcessShellResourceAdmission {
-    async fn acquire(
-        &self,
-        cancel: &CancellationToken,
-        deadline: std::time::Instant,
-    ) -> Result<
-        echo_agent::tools::InvocationResourceGuard,
-        echo_agent::tools::NativeExecutionAdmissionError,
-    > {
-        use echo_agent::tools::NativeExecutionAdmissionError;
-        let permit = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(NativeExecutionAdmissionError::Cancelled),
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => return Err(NativeExecutionAdmissionError::Deadline),
-            result = self.shell.clone().acquire_owned() => result.map_err(|_| NativeExecutionAdmissionError::Closed)?,
-        };
-        Ok(echo_agent::tools::InvocationResourceGuard::new(permit))
-    }
-}
-
-impl echo_agent::tools::NativeExecutionResourceAdmission for ProcessShellResourceAdmission {
-    fn admit<'a>(
-        &'a self,
-        cancel: &'a CancellationToken,
-        deadline: std::time::Instant,
-    ) -> futures::future::BoxFuture<
-        'a,
-        Result<
-            echo_agent::tools::InvocationResourceGuard,
-            echo_agent::tools::NativeExecutionAdmissionError,
-        >,
-    > {
-        Box::pin(self.acquire(cancel, deadline))
-    }
-}
-
-/// EKO product-resource limits. Only the Subagent cap is passed to the
-/// framework DAG kernel; write, shell, and LLM limits stay in the application.
+/// Echo 的并发上限。所有宿主入口共享框架的执行准入。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EkoExecutionLimits {
     pub max_concurrent_subagents: usize,
@@ -393,37 +281,8 @@ impl ExecEvent {
 }
 
 #[cfg(test)]
-mod exec_event_typescript_contract_tests {
-    use super::{ExecEvent, ExecEventScope, RuntimeEventKind, SubagentEventMetadata};
-    use ts_rs::TS;
-
-    #[test]
-    fn export_exec_event_typescript_contract() -> Result<(), String> {
-        ExecEventScope::export().map_err(|error| error.to_string())?;
-        RuntimeEventKind::export().map_err(|error| error.to_string())?;
-        SubagentEventMetadata::export().map_err(|error| error.to_string())?;
-        ExecEvent::export().map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    #[test]
-    fn app_owned_exec_event_serializes_absent_framework_metadata_as_null() -> Result<(), String> {
-        let value = serde_json::to_value(ExecEvent::run(
-            "workspace-1",
-            "conversation-1",
-            "run-1",
-            RuntimeEventKind::RunStarted,
-            serde_json::json!({}),
-        ))
-        .map_err(|error| error.to_string())?;
-        assert!(
-            value
-                .get("framework_event")
-                .is_some_and(serde_json::Value::is_null)
-        );
-        Ok(())
-    }
-}
+#[path = "limits/exec_event_typescript_contract_tests.rs"]
+mod exec_event_typescript_contract_tests;
 
 /// Sink closure that receives [`ExecEvent`]s. Interactive surfaces bridge this
 /// into their shared `ChatDriverEvent` stream; unattended runs rely on the
@@ -487,12 +346,7 @@ impl ProcessExecutionGovernor {
     /// 独立夹具模拟一个产品实例，复用真实默认政策与准入机制。
     /// 同一实例内的 Chat/Run 仍共享容量 1；生产全局接线另走真实构造器验证。
     pub(crate) fn isolated_for_test() -> Arc<Self> {
-        let limits = EkoExecutionLimits::default();
-        Arc::new(Self {
-            write: Arc::new(Semaphore::new(limits.max_concurrent_writes.max(1))),
-            shell: Arc::new(Semaphore::new(limits.max_concurrent_shells.max(1))),
-            llm: Arc::new(Semaphore::new(limits.max_parallel_llm_calls.max(1))),
-        })
+        Arc::new(Self::new(EkoExecutionLimits::default()))
     }
 
     pub(crate) fn snapshot_for_test(&self) -> ProcessExecutionResourceSnapshot {
@@ -501,89 +355,5 @@ impl ProcessExecutionGovernor {
 }
 
 #[cfg(test)]
-mod resource_admission_tests {
-    use super::*;
-
-    #[test]
-    fn subagent_admission_shares_five_slots_across_workspace_keys() -> anyhow::Result<()> {
-        use echo_agent::agent::KeyedExecutionAdmissionError;
-        const CHILD: &str = "ECHO_SUBAGENT_ADMISSION_FIXTURE";
-        if std::env::var_os(CHILD).is_none() {
-            let executable = std::env::current_exe()?;
-            let output = std::process::Command::new(executable)
-                .args([
-                    "subagent_admission_shares_five_slots_across_workspace_keys",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, "1")
-                .output()?;
-            anyhow::ensure!(
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-                "{} {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return Ok(());
-        }
-        let owner = process_subagent_admission();
-        let peer = process_subagent_admission();
-        let governor = process_execution_governor();
-        let mut held = Vec::new();
-        for workspace in ["global", "A", "B", "A", "B"] {
-            held.push(
-                owner
-                    .issue(format!("{workspace}/child-{}", held.len()))
-                    .map_err(|err| anyhow::anyhow!("{err:?}"))?,
-            );
-            assert_eq!(governor.snapshot().subagent_active, held.len());
-        }
-        assert_eq!(governor.snapshot().subagent_limit, 5);
-        assert!(matches!(
-            peer.issue("B/overflow"),
-            Err(KeyedExecutionAdmissionError::ProcessCapacity)
-        ));
-        held.pop();
-        let next = peer
-            .issue("B/retry")
-            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
-        assert_eq!(governor.snapshot().subagent_active, 5);
-        drop((held, next));
-        assert_eq!(governor.snapshot().subagent_active, 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn write_admission_reaches_capacity_and_returns_to_zero() -> Result<(), String> {
-        let governor = ProcessExecutionGovernor::isolated_for_test();
-        let cancel = CancellationToken::new();
-        let mut guards = Vec::new();
-        for _ in 0..EkoExecutionLimits::default().max_concurrent_writes {
-            guards.push(
-                governor
-                    .acquire_write(&cancel, None)
-                    .await
-                    .map_err(|error| error.to_string())?,
-            );
-        }
-        assert_eq!(governor.snapshot_for_test().write_active, 4);
-
-        let process = governor.clone();
-        let waiting_cancel = CancellationToken::new();
-        let waiting_cancel_for_task = waiting_cancel.clone();
-        let waiting =
-            tokio::spawn(
-                async move { governor.acquire_write(&waiting_cancel_for_task, None).await },
-            );
-        tokio::task::yield_now().await;
-        waiting_cancel.cancel();
-        assert!(matches!(
-            waiting.await.map_err(|error| error.to_string())?,
-            Err(echo_agent::tools::NativeExecutionAdmissionError::Cancelled)
-        ));
-        drop(guards);
-        assert_eq!(process.snapshot_for_test().write_active, 0);
-        Ok(())
-    }
-}
+#[path = "limits/resource_admission_tests.rs"]
+mod resource_admission_tests;

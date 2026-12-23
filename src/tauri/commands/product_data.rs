@@ -10,6 +10,7 @@ pub(super) async fn scoped_control(
 ) -> Result<ScopedProductData, IpcError> {
     state
         .app_state
+        .workspace_access()
         .product_data_for_scope(workspace_id, workspace_generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))

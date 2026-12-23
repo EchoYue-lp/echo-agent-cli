@@ -278,7 +278,7 @@ impl Joint04d {
             .transaction_blocking(None, |connection| {
                 connection
                     .execute(
-                        "DELETE FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='event'",
+                        "DELETE FROM echo_product_task_record WHERE run_id=?1 AND record_kind='event'",
                         echo_agent::sqlite::rusqlite::params![run_id],
                     )
                     .map_err(react_error)
@@ -305,13 +305,13 @@ impl DbSnapshot {
             runs: query_rows(
                 database,
                 "SELECT run_id,workspace_id,conversation_id,status,hex(revision) AS revision_hex,\
-                        hex(goal_revision) AS goal_revision_hex,payload_content_id,created_at,updated_at \
-                 FROM echo_agent_task_run ORDER BY run_id",
+                        goal_content_id,hex(goal_revision) AS goal_revision_hex,payload_content_id,created_at,updated_at \
+                 FROM echo_product_task_run LEFT JOIN echo_product_task_goal USING(run_id) ORDER BY run_id",
             )?,
             records: query_rows(
                 database,
                 "SELECT run_id,record_kind,record_id,status,hex(position) AS position_hex,payload_content_id \
-                 FROM echo_agent_task_record ORDER BY run_id,record_kind,record_id",
+                 FROM echo_product_task_record ORDER BY run_id,record_kind,record_id",
             )?,
             content: query_rows(
                 database,
@@ -320,18 +320,18 @@ impl DbSnapshot {
             )?,
             tool_executions: query_rows(
                 database,
-                "SELECT detail_ref,execution_id,conversation_id,run_id,status,payload_content_id,updated_at \
-                 FROM echo_agent_tool_execution ORDER BY detail_ref",
+                "SELECT detail_ref,invocation_key,conversation_id,run_id,status,payload_content_id,updated_at \
+                 FROM echo_product_tool_execution ORDER BY detail_ref",
             )?,
             tool_chunks: query_rows(
                 database,
-                "SELECT detail_ref,stream_kind,text_bytes,hex(position) AS position_hex,payload_content_id \
-                 FROM echo_agent_tool_output_chunk ORDER BY detail_ref,stream_kind,position",
+                "SELECT execution_id,stream_id,byte_offset,byte_length,is_terminal,hex(position) AS position_hex,content_ref \
+                 FROM echo_exec_output_chunk ORDER BY execution_id,stream_id,position",
             )?,
             receipts: query_rows(
                 database,
                 "SELECT run_id,operation_id,hex(resulting_revision) AS resulting_revision_hex,result_content_id \
-                 FROM echo_agent_task_operation_receipt ORDER BY run_id,operation_id",
+                 FROM echo_product_task_operation_receipt ORDER BY run_id,operation_id",
             )?,
         })
     }
@@ -429,7 +429,7 @@ pub fn install_record_trigger(
     assert_trigger_token(record_kind)?;
     assert_trigger_token(marker)?;
     let sql = format!(
-        "CREATE TRIGGER \"{name}\" BEFORE INSERT ON echo_agent_task_record \
+        "CREATE TRIGGER \"{name}\" BEFORE INSERT ON echo_product_task_record \
          WHEN NEW.record_kind='{record_kind}' \
          BEGIN SELECT RAISE(ABORT,'{marker}'); END;"
     );

@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::current_records::ShadowError;
+use super::business_tables::records::ShadowError;
 use super::types::{RunTurnStatus, RuntimeEventKind, RuntimeTaskEvent};
 
 pub(crate) const TASK_TEXT_CODEC: &str = "json/echo-task-text-ref-v1";
@@ -218,7 +218,7 @@ pub(crate) fn decode_runtime_text(
                 "source references changed their original typed fields".into(),
             ));
         }
-        let pin:Option<String>=connection.query_row("SELECT payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id=?3",echo_agent::sqlite::rusqlite::params![skeleton.run_id,family,body.field.pin(&id)?],|row|row.get(0)).optional().map_err(|error|ShadowError::Decode(error.to_string()))?;
+        let pin:Option<String>=connection.query_row("SELECT payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id=?3",echo_agent::sqlite::rusqlite::params![skeleton.run_id,family,body.field.pin(&id)?],|row|row.get(0)).optional().map_err(|error|ShadowError::Decode(error.to_string()))?;
         if pin.as_deref() != Some(body.body_content_id.as_str()) {
             return Err(ShadowError::Decode(
                 "source lost its current original content reference".into(),
@@ -360,7 +360,7 @@ impl super::store::TaskRuntimeStore {
         run_id: &str,
         turn_id: &str,
     ) -> Result<Option<DirectRunResult>, super::StoreError> {
-        let Some(event) = self.shadow.current_direct_result(run_id, turn_id)? else {
+        let Some(event) = self.repository.current_direct_result(run_id, turn_id)? else {
             return Ok(None);
         };
         if event.run_id != run_id
@@ -413,7 +413,7 @@ impl super::store::TaskRuntimeStore {
             DirectResultSource::Receipt { final_answer } => final_answer,
             DirectResultSource::Native { event_id } => {
                 let event = self
-                    .shadow
+                    .repository
                     .current_native_fact(run_id, &event_id)?
                     .ok_or_else(|| {
                         super::StoreError::InvalidPlan(

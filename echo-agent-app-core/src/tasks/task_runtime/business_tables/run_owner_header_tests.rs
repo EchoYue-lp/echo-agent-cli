@@ -44,7 +44,7 @@ fn original_header() -> RunOwnerHeader {
 fn read_footprint(database: &SqliteDatabase) -> anyhow::Result<(i64, i64, i64, i64, i64)> {
     Ok(database.read_blocking(None,|connection|{
         let version=connection.query_row("PRAGMA schema_version",[],|row|row.get::<_,i64>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
-        connection.query_row("SELECT total_changes(),(SELECT count(*) FROM echo_agent_task_run),(SELECT count(*) FROM echo_agent_task_record),(SELECT count(*) FROM echo_agent_content_blob)",[],|row|Ok((version,row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))
+        connection.query_row("SELECT total_changes(),(SELECT count(*) FROM echo_product_task_run),(SELECT count(*) FROM echo_product_task_record),(SELECT count(*) FROM echo_agent_content_blob)",[],|row|Ok((version,row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))
     })?)
 }
 
@@ -56,9 +56,13 @@ fn run_owner_point_lookup_is_indexed_among_one_hundred_thousand_large_candidates
         // Every unrelated row addresses a large immutable blob. Reuse that
         // body so this cardinality control does not allocate gigabytes.
         let large=echo_agent::sqlite::put_json(connection,CODEC_JSON,&serde_json::json!({"unselected_large_body":"foreign giant body🌿".repeat(20_000)}))?;
-        let mut statement=connection.prepare("INSERT INTO echo_agent_task_run(run_id,workspace_id,conversation_id,status,visible_in_task_ui,revision,goal_content_id,goal_revision,payload_content_id,created_at,updated_at) SELECT ?1,workspace_id,conversation_id,status,visible_in_task_ui,revision,goal_content_id,goal_revision,?2,created_at,updated_at FROM echo_agent_task_run WHERE run_id='wanted'").map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
+        let mut statement=connection.prepare("INSERT INTO echo_product_task_run(run_id,workspace_id,conversation_id,status,visible_in_task_ui,revision,payload_content_id,created_at,updated_at) SELECT ?1,workspace_id,conversation_id,status,visible_in_task_ui,revision,?2,created_at,updated_at FROM echo_product_task_run WHERE run_id='wanted'").map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
+        let mut goal = connection.prepare(
+            "INSERT INTO echo_product_task_goal SELECT ?1,goal_content_id,goal_revision FROM echo_product_task_goal WHERE run_id='wanted'"
+        ).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
         for index in 0..100_000 {
             statement.execute(params![format!("unrelated-{index:06}"),large]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
+            goal.execute(params![format!("unrelated-{index:06}")]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
         }
         Ok(())
     })?;
@@ -122,7 +126,7 @@ fn run_owner_point_lookup_is_indexed_among_one_hundred_thousand_large_candidates
 fn run_owner_point_lookup_is_candidate_only_and_full_reader_rejects_foreign_payload()
 -> anyhow::Result<()> {
     let (database, store) = fixture()?;
-    database.transaction_blocking(None,|connection|connection.execute("UPDATE echo_agent_task_run SET payload_content_id=(SELECT payload_content_id FROM echo_agent_task_run WHERE run_id='another') WHERE run_id='wanted'",[]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+    database.transaction_blocking(None,|connection|connection.execute("UPDATE echo_product_task_run SET payload_content_id=(SELECT payload_content_id FROM echo_product_task_run WHERE run_id='another') WHERE run_id='wanted'",[]).map(|_|()).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
     // The content metadata is valid, but the body belongs to another run.
     // Header selection is a candidate, never proof that an action is allowed.
     let before = read_footprint(&database)?;
@@ -174,7 +178,7 @@ fn run_owner_point_lookup_preserves_foreign_scope_and_storage_errors() -> anyhow
     let untouched = no_task_schema.read_blocking(None, |connection| {
         connection
             .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name='echo_agent_task_run'",
+                "SELECT count(*) FROM sqlite_master WHERE name='echo_product_task_run'",
                 [],
                 |row| row.get::<_, i64>(0),
             )
@@ -199,18 +203,18 @@ fn run_owner_point_lookup_rejects_bad_content_headers_and_authority_without_body
             match failure {
                 "codec"=>{
                     let wrong=echo_agent::sqlite::put_text(connection,"valid bytes in the wrong codec")?;
-                    connection.execute("UPDATE echo_agent_task_run SET payload_content_id=?1 WHERE run_id='wanted'",[wrong]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
+                    connection.execute("UPDATE echo_product_task_run SET payload_content_id=?1 WHERE run_id='wanted'",[wrong]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
                 },
                 "authority_scope"=>{
                     let wrong=echo_agent::sqlite::put_json(connection,CODEC_JSON,&super::state::TaskRuntimeAuthorityRecord {run_id:"wanted".into(),conversation_id:"conversation-wanted".into(),head_sequence:1,revision:1,scope_id:"foreign-logical-scope".into()})?;
-                    connection.execute("UPDATE echo_agent_task_record SET payload_content_id=?1 WHERE run_id='wanted' AND record_kind='authority'",[wrong]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
+                    connection.execute("UPDATE echo_product_task_record SET payload_content_id=?1 WHERE run_id='wanted' AND record_kind='authority'",[wrong]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
                 },
-                "authority_missing"=>{connection.execute("DELETE FROM echo_agent_task_record WHERE run_id='wanted' AND record_kind='authority'",[]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;},
+                "authority_missing"=>{connection.execute("DELETE FROM echo_product_task_record WHERE run_id='wanted' AND record_kind='authority'",[]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;},
                 "authority_too_large"=>{
                     let wrong=echo_agent::sqlite::put_json(connection,CODEC_JSON,&serde_json::json!({"not_authority":"large authority corruption".repeat(10_000)}))?;
-                    connection.execute("UPDATE echo_agent_task_record SET payload_content_id=?1 WHERE run_id='wanted' AND record_kind='authority'",[wrong]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
+                    connection.execute("UPDATE echo_product_task_record SET payload_content_id=?1 WHERE run_id='wanted' AND record_kind='authority'",[wrong]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
                 },
-                "conversation_blank"=>{connection.execute("UPDATE echo_agent_task_run SET conversation_id='  ' WHERE run_id='wanted'",[]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;},
+                "conversation_blank"=>{connection.execute("UPDATE echo_product_task_run SET conversation_id='  ' WHERE run_id='wanted'",[]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;},
                 _=>unreachable!(),
             }
             Ok(())

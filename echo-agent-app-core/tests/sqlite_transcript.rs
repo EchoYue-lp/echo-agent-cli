@@ -81,7 +81,7 @@ async fn chat_terminal_commit_confirms_only_the_original_candidate() -> Result<(
     store.database().transaction_blocking(None, |tx| {
         tx.execute_batch(
             "CREATE TRIGGER reject_final_body BEFORE UPDATE OF final_body_confirmed
-             ON echo_agent_message BEGIN SELECT RAISE(ABORT, 'confirmation failed'); END;",
+             ON echo_product_message BEGIN SELECT RAISE(ABORT, 'confirmation failed'); END;",
         )
         .map_err(|error| echo_agent::error::MemoryError::IoError(error.to_string()))?;
         Ok(())
@@ -89,7 +89,7 @@ async fn chat_terminal_commit_confirms_only_the_original_candidate() -> Result<(
     assert!(complete().is_err());
     let turn_status: String = store.database().read_blocking(None, |conn| {
         conn.query_row(
-            "SELECT status FROM echo_agent_chat_turn WHERE turn_id = 'turn'",
+            "SELECT status FROM echo_product_chat_turn WHERE turn_id = 'turn'",
             [],
             |row| row.get(0),
         )
@@ -268,7 +268,7 @@ fn compact_transcript_preserves_both_views_and_reuses_large_payload() -> Result<
     store.append("chat", 1, "fourth", empty_approved)?;
     store.database().read_blocking(None, |connection| {
         let (small, all, head): (i64, i64, i64) = connection.query_row(
-            "SELECT COUNT(*) FILTER (WHERE text_content_id IS NULL), COUNT(*), MAX(canonical_ordinal) FROM echo_agent_message",
+            "SELECT COUNT(*) FILTER (WHERE text_content_id IS NULL), COUNT(*), MAX(canonical_ordinal) FROM echo_product_message",
             [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).map_err(|error| echo_agent::error::MemoryError::IoError(error.to_string()))?;
         assert_eq!((small, all, head), (2, 4, 3));
@@ -280,7 +280,7 @@ fn compact_transcript_preserves_both_views_and_reuses_large_payload() -> Result<
         Ok(())
     })?;
     let backup = root.path().join("backup.sqlite");
-    assert_eq!(store.database().backup_to(&backup)?.format_version, 11);
+    assert_eq!(store.database().backup_to(&backup)?.format_version, 12);
     let recovered = TranscriptStore::open(&backup, "product", "workspace")?;
     let loaded = recovered
         .load("chat", 1, "third")?
@@ -370,5 +370,131 @@ fn history_pages_freeze_the_head_and_continue_large_utf8_text() -> Result<()> {
             .read_text("chat", 2, &older.snapshot, large_id, 0, 4)
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn format_twelve_refuses_old_mixed_and_incomplete_databases_without_rewriting() -> Result<()> {
+    use echo_agent::sqlite::rusqlite::Connection;
+    use echo_agent_app_core::api::application_backup::inspect_application_snapshot;
+
+    for mutation in [
+        "UPDATE echo_agent_database_metadata SET format_version=11",
+        "CREATE TABLE echo_agent_chat_turn(id TEXT)",
+        "CREATE TABLE echo_agent_message(id TEXT)",
+        "DROP TABLE echo_product_task_goal",
+        "DROP INDEX idx_exec_recovery",
+        "DROP INDEX idx_tool_execution_identity",
+    ] {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("synthetic.sqlite");
+        let transcript = TranscriptStore::open(&path, "g", "w")?;
+        transcript.create_conversation("thread", 1)?;
+        drop(transcript);
+        assert_eq!(inspect_application_snapshot(&path)?.format_version, 12);
+        {
+            let db = Connection::open(&path)?;
+            db.execute_batch(mutation)?;
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
+        let bytes = std::fs::read(&path)?;
+        assert!(
+            TranscriptStore::open(&path, "g", "w").is_err(),
+            "{mutation}"
+        );
+        assert!(inspect_application_snapshot(&path).is_err(), "{mutation}");
+        assert_eq!(std::fs::read(&path)?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn execution_snapshot_verifies_tool_body_scope_and_raw_bytes_without_recovery() -> Result<()> {
+    use echo_agent::{
+        agent::ToolInvocation,
+        execution::{ExecutionAdmission, ExecutionKind, ExecutionStore, OutputChunk, OutputCursor},
+        sqlite::{SqliteExecutionStore, rusqlite::Connection},
+        tools::ToolResult,
+    };
+    use echo_agent_app_core::api::{
+        application_backup::inspect_application_snapshot,
+        tool_execution::{ToolExecutionOwner, ToolExecutionRepository},
+    };
+    let root = tempfile::tempdir()?;
+    let transcript = TranscriptStore::open(&root.path().join("state.sqlite"), "g", "w")?;
+    let database = transcript.database();
+    let exec = SqliteExecutionStore::new(database.clone());
+    let lease = exec.admit(ExecutionAdmission {
+        execution_id: "raw".into(),
+        scope_id: "w".into(),
+        parent_execution_id: None,
+        kind: ExecutionKind::Model,
+        payload_ref: None,
+    })?;
+    exec.mark_started(&lease)?;
+    exec.append_output(
+        &lease,
+        OutputChunk {
+            cursor: &OutputCursor {
+                execution_id: "raw".into(),
+                stream_id: "binary".into(),
+                position: 0,
+                byte_offset: 0,
+            },
+            bytes: &[0, 255, 42, 0],
+            is_terminal: true,
+        },
+    )?;
+    let owner = ToolExecutionOwner::Chat {
+        message_id: "m".into(),
+    };
+    let repository = ToolExecutionRepository::from_database(database.clone())?;
+    repository.project_start(
+        "w",
+        owner.clone(),
+        Some("chat"),
+        None,
+        "original",
+        &ToolInvocation {
+            name: "read_file".into(),
+            requested_name: "read_file".into(),
+            args: serde_json::json!({"path":"文字"}),
+            requested_args: serde_json::json!({"path":"文字"}),
+            rewrites: vec![],
+        },
+    )?;
+    repository.project_finish(
+        "w",
+        &owner,
+        "original",
+        &ToolResult::success("界".repeat(10_000)),
+    )?;
+    let live = exec.receipt("raw")?;
+    for (index, mutation) in [
+        "UPDATE echo_exec_execution SET scope_id='foreign' WHERE kind='tool'",
+        "UPDATE echo_exec_tool_call SET effect_state='unknown'",
+        "UPDATE echo_exec_tool_call SET invocation_id='wrong'",
+        "UPDATE echo_exec_output_chunk SET byte_offset=1 WHERE stream_id='binary'",
+        "DELETE FROM echo_exec_output_chunk WHERE stream_id='output'",
+        "DELETE FROM echo_exec_lease WHERE execution_id='raw'",
+        "DELETE FROM echo_product_tool_execution",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = root.path().join(format!("snapshot-{index}.sqlite"));
+        database.backup_to(&path)?;
+        let receipt = inspect_application_snapshot(&path)?;
+        assert_eq!(receipt.database_id, database.database_id());
+        assert_eq!(exec.receipt("raw")?, live);
+        {
+            let db = Connection::open(&path)?;
+            assert!(db.execute(mutation, [])? > 0);
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
+        let bytes = std::fs::read(&path)?;
+        assert!(inspect_application_snapshot(&path).is_err(), "{mutation}");
+        assert_eq!(std::fs::read(&path)?, bytes);
+    }
     Ok(())
 }

@@ -926,7 +926,7 @@ mod tests {
                 .sqlite_database()
                 .ok_or_else(|| anyhow::anyhow!("original SQL owner missing"))?;
             Ok(database.read_blocking(None, |connection| connection.query_row(
-                "SELECT count(*) FROM echo_agent_task_record WHERE run_id='root-run' AND record_kind IN ('agent_session','agent_invocation')",
+                "SELECT count(*) FROM echo_product_task_record WHERE run_id='root-run' AND record_kind IN ('agent_session','agent_invocation')",
                 [], |row|row.get(0)).map_err(|error|ReactError::Other(error.to_string())))?)
         }
     }

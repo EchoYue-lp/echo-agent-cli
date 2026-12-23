@@ -3512,7 +3512,7 @@ mod tests {
         database: &echo_agent::sqlite::SqliteDatabase,
     ) -> anyhow::Result<(i64, i64, i64)> {
         Ok(database.read_blocking(None,|connection|connection.query_row(
-            "SELECT (SELECT count(*) FROM echo_agent_chat_change),(SELECT count(*) FROM echo_agent_tool_execution),(SELECT count(*) FROM echo_agent_task_record)",
+            "SELECT (SELECT count(*) FROM echo_product_chat_change),(SELECT count(*) FROM echo_product_tool_execution),(SELECT count(*) FROM echo_product_task_record)",
             [],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))
         ).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?)
     }
@@ -3570,11 +3570,11 @@ mod tests {
             assert_eq!(projector.ingest(started.clone()).await?.len(), 1);
             database.transaction_blocking(None,|connection|{
                 match mode {
-                    "missing-call"=>{connection.execute("DELETE FROM echo_agent_task_record WHERE record_kind='agent_invocation' AND record_id='execution-1'",[]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;},
-                    "missing-session"=>{connection.execute("DELETE FROM echo_agent_task_record WHERE record_kind='agent_session' AND record_id='child-session'",[]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;},
-                    "missing-link"=>{connection.execute("DELETE FROM echo_agent_task_record WHERE record_kind='agent_invocation_link' AND record_id='execution-1'",[]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;},
+                    "missing-call"=>{connection.execute("DELETE FROM echo_product_task_record WHERE record_kind='agent_invocation' AND record_id='execution-1'",[]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;},
+                    "missing-session"=>{connection.execute("DELETE FROM echo_product_task_record WHERE record_kind='agent_session' AND record_id='child-session'",[]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;},
+                    "missing-link"=>{connection.execute("DELETE FROM echo_product_task_record WHERE record_kind='agent_invocation_link' AND record_id='execution-1'",[]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;},
                     "scope-generation"|"producer-epoch"|"parent-execution"=>{
-                        let content:String=connection.query_row("SELECT payload_content_id FROM echo_agent_task_record WHERE record_kind='agent_invocation' AND record_id='execution-1'",[],|row|row.get(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
+                        let content:String=connection.query_row("SELECT payload_content_id FROM echo_product_task_record WHERE record_kind='agent_invocation' AND record_id='execution-1'",[],|row|row.get(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
                         let (_,bytes)=get_content(connection,&content)?.ok_or_else(||echo_agent::error::ReactError::Other("original source content missing".into()))?;
                         let mut record:serde_json::Value=serde_json::from_slice(&bytes)?;
                         let (part,field)=match mode {"scope-generation"=>("owner","scope_generation"),"producer-epoch"=>("value","producer_epoch"),_=>("value","parent_execution_id")};
@@ -3583,7 +3583,7 @@ mod tests {
                         // A deliberate corrupt-source fixture, with a valid
                         // immutable content hash. Never a replacement good row.
                         let changed=put_json(connection,CODEC_JSON,&record)?;
-                        connection.execute("UPDATE echo_agent_task_record SET payload_content_id=?1 WHERE record_kind='agent_invocation' AND record_id='execution-1'",params![changed]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
+                        connection.execute("UPDATE echo_product_task_record SET payload_content_id=?1 WHERE record_kind='agent_invocation' AND record_id='execution-1'",params![changed]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
                     },
                     _=>{},
                 }

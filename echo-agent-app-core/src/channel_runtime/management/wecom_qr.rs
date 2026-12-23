@@ -325,6 +325,7 @@ impl ChannelRuntime {
             .cloned();
         publish(view, "saving", None);
         let saved = state
+            .models()
             .update_channels_config_owned(revision, move |channels| {
                 if matches!(channel, ManagedChannel::Qqbot) {
                     channels.qq.enabled = true;
@@ -526,6 +527,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let state = super::super::tests::state(root.path()).await?;
         state
+            .models()
             .update_channels_config_owned(state.config.configuration_revision(), |cfg| {
                 cfg.wecom.bot_id = "old".into();
                 cfg.wecom.secret = "old-secret".into();
@@ -666,6 +668,7 @@ mod tests {
             .await
             .map_err(anyhow::Error::msg)?;
         state
+            .models()
             .update_channels_config_owned(authorized.configuration_revision, |cfg| {
                 cfg.wecom.generation = "replacement".into();
                 Ok(())
@@ -748,6 +751,7 @@ mod tests {
         phase(&runtime, &id, "waiting_scan").await?;
         assert_eq!(state.config.configuration_revision(), revision);
         state
+            .models()
             .update_channels_config_owned(revision, |cfg| {
                 cfg.qq.app_id = "other".into();
                 Ok(())

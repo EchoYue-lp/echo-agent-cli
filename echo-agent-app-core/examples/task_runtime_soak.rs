@@ -745,8 +745,8 @@ fn current_sqlite_cut(database: &SqliteDatabase, run_id: &str) -> Result<SqliteA
     let (row_revision, codec, payload) = database.read_blocking(None, |connection| {
         let (revision, content_id): (Vec<u8>, String) = connection
             .query_row(
-                "SELECT r.revision, a.payload_content_id FROM echo_agent_task_run r
-             JOIN echo_agent_task_record a ON a.run_id=r.run_id
+                "SELECT r.revision, a.payload_content_id FROM echo_product_task_run r
+             JOIN echo_product_task_record a ON a.run_id=r.run_id
              WHERE r.run_id=?1 AND a.record_kind='authority' AND a.record_id='current'",
                 [run_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),

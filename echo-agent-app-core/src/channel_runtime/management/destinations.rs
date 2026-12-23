@@ -41,7 +41,10 @@ impl Contacts {
     async fn store(&self, state: &AppState) -> Result<&SqliteMemoryKv, String> {
         self.store
             .get_or_try_init(|| async {
-                let database = state.global_chat_runtime().business_database();
+                let database = state
+                    .workspace_access()
+                    .global_chat_runtime()
+                    .business_database();
                 let scope = format!(
                     "{}:scheduled-recipients",
                     crate::state::business_schema::business_scope_id(&database)
@@ -198,6 +201,7 @@ impl ChannelRuntime {
         let state = self.state()?;
         let (cfg, revision) = state.config.configuration_snapshot().await;
         let scope = state
+            .workspace_access()
             .chat_runtime_for_scope(workspace)
             .await
             .map_err(|_| "无法确认接收会话所属工作区")?;
@@ -354,6 +358,7 @@ impl ChannelRuntime {
             "dingtalk" | "feishu" => {
                 let key = choice.contact.ok_or("请选择接收会话")?;
                 let scope = state
+                    .workspace_access()
                     .chat_runtime_for_scope(&workspace_id)
                     .await
                     .map_err(|_| "原任务工作区不可用")?;

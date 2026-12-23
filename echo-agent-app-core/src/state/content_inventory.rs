@@ -1,4 +1,4 @@
-//! Read-only content-root and nested-reference inventory for Echo SQLite format 11.
+//! Read-only content-root and nested-reference inventory for Echo SQLite format 12.
 //!
 //! This module never writes, never deletes and exposes no retention action. It
 //! walks the application content pool and the contracted reference sites inside
@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use echo_agent::sqlite::{
     CODEC_JSON, CODEC_PROVIDER_SOURCE, CODEC_TEXT, SqliteDatabase,
+    execution::CODEC_EXECUTION_BYTES,
     rusqlite::{Connection, Transaction},
 };
 use serde_json::Value;
@@ -92,7 +93,7 @@ pub(crate) enum InventoryOutcome {
 /// One reference edge discovered in the snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum InventoryEdge {
-    /// One of the 32 registered business foreign-key columns.
+    /// One of the 33 registered business foreign-key columns.
     Root {
         table: &'static str,
         column: &'static str,
@@ -221,7 +222,7 @@ pub(crate) struct ContentInventorySummary {
     pub blocker_counts: BTreeMap<String, u64>,
 }
 
-/// Scans one already opened Echo application-format 11 database, read-only.
+/// Scans one already opened Echo application-format 12 database, read-only.
 ///
 /// This is the only async entry point. It opens a deferred read transaction on
 /// the caller-supplied owner, runs two independent traversals of the same
@@ -366,147 +367,153 @@ const ROOT_JSON_OR_TEXT: &[&str] = &[
 ];
 const ROOT_JSON_OR_TASK: &[&str] = &[CODEC_TEXT, CODEC_JSON, CODEC_TASK_TEXT];
 
-/// The 32 business content foreign-key columns of application format 11.
+/// The 33 business content foreign-key columns of application format 12.
 ///
 /// `echo_agent_content_hash_window.content_id` is an integrity-window FK, not a
 /// business root: it is excluded here and validated through `get_content`.
 /// `ROOT_COLUMNS` is the app-side authority; F's framework format-10 constants
-/// are independent and never used to validate format 11.
+/// are independent and never used to validate format 12.
 static ROOT_COLUMNS: &[RootColumn] = &[
     RootColumn {
-        table: "echo_agent_message",
+        table: "echo_exec_command_cell",
+        column: "snapshot_ref",
+        codecs: ROOT_JSON,
+        hint: RootHintKind::None,
+    },
+    RootColumn {
+        table: "echo_product_message",
         column: "text_content_id",
         codecs: ROOT_TEXT,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_message",
+        table: "echo_product_message",
         column: "content_id",
         codecs: ROOT_MESSAGE,
         hint: RootHintKind::MessageBody,
     },
     RootColumn {
-        table: "echo_agent_conversation_visibility",
+        table: "echo_product_conversation_visibility",
         column: "transfer_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_conversation_handoff",
+        table: "echo_product_conversation_handoff",
         column: "payload_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_chat_turn",
+        table: "echo_product_chat_turn",
         column: "payload_content_id",
         codecs: ROOT_JSON_OR_SOURCE,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_chat_change",
+        table: "echo_product_chat_change",
         column: "payload_content_id",
         codecs: ROOT_SOURCE,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_chat_usage",
+        table: "echo_product_chat_usage",
         column: "payload_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_chat_control",
+        table: "echo_product_chat_control",
         column: "payload_content_id",
         codecs: ROOT_JSON_OR_SOURCE,
         hint: RootHintKind::ControlKind,
     },
     RootColumn {
-        table: "echo_agent_chat_control",
+        table: "echo_product_chat_control",
         column: "activity_body_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_chat_publication",
+        table: "echo_product_chat_projection",
         column: "source_content_id",
         codecs: ROOT_JSON_OR_TEXT,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_chat_publication",
+        table: "echo_product_chat_projection",
         column: "selection_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_task_run",
+        table: "echo_product_task_goal",
         column: "goal_content_id",
         codecs: ROOT_TEXT,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_task_run",
+        table: "echo_product_task_run",
         column: "payload_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_task_record",
+        table: "echo_product_task_record",
         column: "payload_content_id",
         codecs: ROOT_JSON_OR_TASK,
         hint: RootHintKind::RecordKind,
     },
     RootColumn {
-        table: "echo_agent_task_operation_receipt",
+        table: "echo_product_task_operation_receipt",
         column: "result_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_work_todo",
+        table: "echo_product_task_todo",
         column: "payload_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_tool_execution",
+        table: "echo_product_tool_execution",
         column: "payload_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_tool_output_chunk",
+        table: "echo_exec_output_chunk",
+        column: "content_ref",
+        codecs: &[CODEC_JSON, CODEC_EXECUTION_BYTES],
+        hint: RootHintKind::None,
+    },
+    RootColumn {
+        table: "echo_product_agent_group",
         column: "payload_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_agent_group",
-        column: "payload_content_id",
-        codecs: ROOT_JSON,
-        hint: RootHintKind::None,
-    },
-    RootColumn {
-        table: "echo_agent_delivery",
+        table: "echo_product_notification_obligation",
         column: "envelope_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_delivery_attempt",
+        table: "echo_product_notification_attempt",
         column: "payload_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_schedule",
+        table: "echo_product_schedule",
         column: "payload_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_schedule_occurrence",
+        table: "echo_product_occurrence",
         column: "payload_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
@@ -530,13 +537,13 @@ static ROOT_COLUMNS: &[RootColumn] = &[
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_evidence_candidate",
+        table: "echo_product_review_candidate",
         column: "payload_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
     },
     RootColumn {
-        table: "echo_agent_review_operation",
+        table: "echo_product_review_operation",
         column: "payload_content_id",
         codecs: ROOT_JSON,
         hint: RootHintKind::None,
@@ -764,7 +771,7 @@ fn enumerate_roots_by_column(
                 }
             }
             RootHintKind::MessageBody => {
-                let sql = "SELECT \"content_id\", \"stored_envelope\" FROM \"echo_agent_message\" WHERE \"content_id\" IS NOT NULL";
+                let sql = "SELECT \"content_id\", \"stored_envelope\" FROM \"echo_product_message\" WHERE \"content_id\" IS NOT NULL";
                 let mut statement = connection.prepare(sql).map_err(read_error)?;
                 let mut rows = statement.query([]).map_err(read_error)?;
                 while let Some(row) = rows.next().map_err(read_error)? {
@@ -781,7 +788,7 @@ fn enumerate_roots_by_column(
                 }
             }
             RootHintKind::ControlKind => {
-                let sql = "SELECT \"payload_content_id\", \"control_kind\" FROM \"echo_agent_chat_control\" WHERE \"payload_content_id\" IS NOT NULL";
+                let sql = "SELECT \"payload_content_id\", \"control_kind\" FROM \"echo_product_chat_control\" WHERE \"payload_content_id\" IS NOT NULL";
                 let mut statement = connection.prepare(sql).map_err(read_error)?;
                 let mut rows = statement.query([]).map_err(read_error)?;
                 while let Some(row) = rows.next().map_err(read_error)? {
@@ -795,7 +802,7 @@ fn enumerate_roots_by_column(
                 }
             }
             RootHintKind::RecordKind => {
-                let sql = "SELECT \"payload_content_id\", \"record_kind\" FROM \"echo_agent_task_record\" WHERE \"payload_content_id\" IS NOT NULL";
+                let sql = "SELECT \"payload_content_id\", \"record_kind\" FROM \"echo_product_task_record\" WHERE \"payload_content_id\" IS NOT NULL";
                 let mut statement = connection.prepare(sql).map_err(read_error)?;
                 let mut rows = statement.query([]).map_err(read_error)?;
                 while let Some(row) = rows.next().map_err(read_error)? {
@@ -928,21 +935,21 @@ fn enumerate_pinned_seeds(
     let mut seeds = Vec::new();
     let queries: &[(&str, &'static str)] = &[
         (
-            "SELECT envelope_content_id FROM echo_agent_delivery WHERE status <> 'turn_settled'",
+            "SELECT envelope_content_id FROM echo_product_notification_obligation WHERE status <> 'turn_settled'",
             "pending_delivery",
         ),
         (
-            "SELECT a.payload_content_id FROM echo_agent_delivery_attempt a \
-             JOIN echo_agent_delivery d ON d.scope_id = a.scope_id AND d.delivery_id = a.delivery_id \
+            "SELECT a.payload_content_id FROM echo_product_notification_attempt a \
+             JOIN echo_product_notification_obligation d ON d.scope_id = a.scope_id AND d.delivery_id = a.delivery_id \
              WHERE d.status <> 'turn_settled'",
             "pending_delivery",
         ),
         (
-            "SELECT payload_content_id FROM echo_agent_chat_control",
+            "SELECT payload_content_id FROM echo_product_chat_control",
             "control_state",
         ),
         (
-            "SELECT activity_body_content_id FROM echo_agent_chat_control \
+            "SELECT activity_body_content_id FROM echo_product_chat_control \
              WHERE activity_body_content_id IS NOT NULL",
             "control_state",
         ),
@@ -952,49 +959,49 @@ fn enumerate_pinned_seeds(
             "pending_mutation",
         ),
         (
-            "SELECT payload_content_id FROM echo_agent_review_operation WHERE status = 'prepared'",
+            "SELECT payload_content_id FROM echo_product_review_operation WHERE status = 'prepared'",
             "pending_review",
         ),
         (
-            "SELECT payload_content_id FROM echo_agent_evidence_candidate WHERE status = 'pending'",
+            "SELECT payload_content_id FROM echo_product_review_candidate WHERE status = 'pending'",
             "pending_approval",
         ),
         (
-            "SELECT payload_content_id FROM echo_agent_conversation_handoff WHERE completed = 0",
+            "SELECT payload_content_id FROM echo_product_conversation_handoff WHERE completed = 0",
             "pending_handoff",
         ),
         (
-            "SELECT transfer_content_id FROM echo_agent_conversation_visibility \
+            "SELECT transfer_content_id FROM echo_product_conversation_visibility \
              WHERE transfer_content_id IS NOT NULL",
             "pending_transfer",
         ),
         (
-            "SELECT payload_content_id FROM echo_agent_task_run \
+            "SELECT payload_content_id FROM echo_product_task_run \
              WHERE status IN ('pending', 'running', 'paused')",
             "active_run",
         ),
         (
-            "SELECT goal_content_id FROM echo_agent_task_run \
+            "SELECT goal_content_id FROM echo_product_task_run JOIN echo_product_task_goal USING(run_id) \
              WHERE status IN ('pending', 'running', 'paused')",
             "active_run",
         ),
         (
-            "SELECT payload_content_id FROM echo_agent_tool_execution WHERE status = 'running'",
+            "SELECT payload_content_id FROM echo_product_tool_execution WHERE status = 'running'",
             "active_tool",
         ),
         (
-            "SELECT c.payload_content_id FROM echo_agent_tool_output_chunk c \
-             JOIN echo_agent_tool_execution e ON e.detail_ref = c.detail_ref \
+            "SELECT c.content_ref FROM echo_exec_output_chunk c \
+             JOIN echo_exec_execution e ON e.execution_id = c.execution_id \
              WHERE e.status = 'running'",
             "active_tool",
         ),
         (
-            "SELECT payload_content_id FROM echo_agent_schedule_occurrence \
+            "SELECT payload_content_id FROM echo_product_occurrence \
              WHERE status IN ('pending', 'in_progress')",
             "pending_occurrence",
         ),
         (
-            "SELECT payload_content_id FROM echo_agent_work_todo \
+            "SELECT payload_content_id FROM echo_product_task_todo \
              WHERE status IN ('pending', 'in_progress')",
             "pending_todo",
         ),
@@ -1126,6 +1133,7 @@ fn decode_content(
             }
             Ok(Vec::new())
         }
+        CODEC_EXECUTION_BYTES => Ok(Vec::new()),
         CODEC_JSON => decode_json_content(payload, hint, pool),
         CODEC_PROVIDER_SOURCE => {
             if serde_json::from_slice::<Value>(payload).is_err() {
@@ -1622,7 +1630,7 @@ fn collect_inline_messages(
     let mut messages = Vec::new();
     let mut statement = connection
         .prepare(
-            "SELECT id, inline_payload, stored_envelope FROM echo_agent_message \
+            "SELECT id, inline_payload, stored_envelope FROM echo_product_message \
              WHERE content_id IS NULL AND inline_payload IS NOT NULL ORDER BY id",
         )
         .map_err(read_error)?;
@@ -1639,7 +1647,7 @@ fn collect_inline_messages(
     }
     let mut statement = connection
         .prepare(
-            "SELECT runtime_state_id, position, inline_message FROM echo_agent_runtime_checkpoint_message \
+            "SELECT runtime_state_id, position, inline_message FROM echo_product_runtime_checkpoint_message \
              WHERE inline_message IS NOT NULL ORDER BY runtime_state_id, position",
         )
         .map_err(read_error)?;
@@ -1665,9 +1673,9 @@ fn check_row_states(
     blockers: &mut BTreeSet<InventoryBlocker>,
 ) -> Result<(), ContentInventoryError> {
     let queries = [
-        "SELECT state FROM echo_agent_runtime_scope",
-        "SELECT envelope FROM echo_agent_runtime_checkpoint WHERE envelope IS NOT NULL",
-        "SELECT pending FROM echo_agent_im_output WHERE pending IS NOT NULL",
+        "SELECT state FROM echo_product_runtime_scope",
+        "SELECT envelope FROM echo_product_runtime_checkpoint WHERE envelope IS NOT NULL",
+        "SELECT pending FROM echo_product_im_output WHERE pending IS NOT NULL",
     ];
     for sql in queries {
         let mut statement = connection.prepare(sql).map_err(read_error)?;
@@ -1705,6 +1713,7 @@ fn validate_pool_contents(
                     Err(InventoryBlocker::MalformedPayload("text/utf-8"))
                 }
             }
+            CODEC_EXECUTION_BYTES => Ok(()),
             CODEC_JSON => match serde_json::from_slice::<Value>(payload) {
                 Ok(_) => Ok(()),
                 Err(_) => Err(InventoryBlocker::MalformedPayload("json/canonical")),
@@ -1778,7 +1787,7 @@ fn apply_references(
             // R1 bodies must also be pinned by the task record family
             // (`native_body` / `direct_body`); a missing pin is not safe.
             let pinned = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM echo_agent_task_record WHERE record_kind IN ('native_body', 'direct_body') AND payload_content_id = ?1)",
+                "SELECT EXISTS(SELECT 1 FROM echo_product_task_record WHERE record_kind IN ('native_body', 'direct_body') AND payload_content_id = ?1)",
                 [reference.target.as_str()],
                 |row| row.get::<_, i64>(0),
             );
@@ -1947,7 +1956,7 @@ fn scan_once(
     }
 
     // Pinned closure: explicit retention predicates only. It is allowed to
-    // overlap live (in format 11 most pinned rows are also FK roots).
+    // overlap live (in format 12 most pinned rows are also FK roots).
     let mut pinned: BTreeSet<String> = BTreeSet::new();
     let mut pqueue: VecDeque<(String, &'static str)> = VecDeque::new();
     for (content_id, rule) in enumerate_pinned_seeds(connection)? {

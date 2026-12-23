@@ -336,9 +336,13 @@ async fn fixture(model: Arc<Model>) -> Result<Fixture> {
             .registry
             .create_at("focused-decoy", WorkspaceKind::General, decoy_root)?;
     state
+        .workspace_service()
         .switch_workspace_registered(workspace.id.clone())
         .await?;
-    let runtime = state.chat_runtime_for_scope(workspace.id.as_str()).await?;
+    let runtime = state
+        .workspace_access()
+        .chat_runtime_for_scope(workspace.id.as_str())
+        .await?;
     ensure!(runtime.execution_scope().root() == project.canonicalize()?);
     ensure!(
         runtime
@@ -346,6 +350,7 @@ async fn fixture(model: Arc<Model>) -> Result<Fixture> {
             .map_err(anyhow::Error::msg)?
             .database_id()
             != state
+                .workspace_access()
                 .global_chat_runtime()
                 .sqlite_database()
                 .map_err(anyhow::Error::msg)?
@@ -499,6 +504,7 @@ async fn start_turn(
 ) -> Result<RunningTurn> {
     let runtime = fixture
         .state
+        .workspace_access()
         .chat_runtime_for_scope(fixture.runtime.execution_scope().workspace_id())
         .await?;
     Box::pin(start_turn_on_runtime(
@@ -586,6 +592,7 @@ async fn start_turn_on_runtime(
         .context("actual input admission has no attempt")?;
     let (binding, source) = fixture
         .state
+        .conversations()
         .bind_initial_user_input(
             runtime,
             crate::conversation_input::ConversationInputSource::Gui,
@@ -888,6 +895,7 @@ async fn assert_terminal(
         .sqlite_database()
         .map_err(anyhow::Error::msg)?;
     ensure!(!summaries.is_empty());
+    let mut uncertain = 0;
     for summary in &summaries {
         ensure!(
             summary.database_id == database.database_id()
@@ -895,10 +903,44 @@ async fn assert_terminal(
                 && summary.run_id.as_deref() == Some(turn.run_id.as_str())
                 && summary.workspace_id == fixture.runtime.execution_scope().workspace_id()
         );
-        ensure!(
-            summary.status != ToolExecutionStatus::Running
-                && summary.status != ToolExecutionStatus::Unknown
-        );
+        // 始终核对原返回类别。请求已执行的取消与外部效果是否确定分开判定。
+        let detail = fixture
+            .runtime
+            .tool_executions()
+            .detail_manifest(&summary.workspace_id, &summary.detail_ref)?;
+        let result = detail
+            .result
+            .context("original physical tool result missing")?;
+        let status = ToolExecutionStatus::result_status(&result);
+        ensure!(status != ToolExecutionStatus::Running && status != ToolExecutionStatus::Unknown);
+        ensure!(summary.status == ToolExecutionStatus::from(&result));
+        match (expected, summary.name.as_str()) {
+            (TaskRunStatus::Cancelled, "shell" | "human_in_loop") => {
+                use echo_agent::tools::{ToolFailureCategory, ToolSideEffect};
+                let failure = result
+                    .failure
+                    .as_ref()
+                    .context("original interruption missing")?;
+                ensure!(!result.success && failure.side_effect == ToolSideEffect::Possible);
+                if summary.name == "shell" {
+                    ensure!(failure.category == ToolFailureCategory::Cancelled);
+                    ensure!(status == ToolExecutionStatus::Cancelled);
+                } else {
+                    ensure!(failure.category == ToolFailureCategory::PartialSideEffect);
+                    ensure!(status == ToolExecutionStatus::Failed);
+                }
+                ensure!(summary.status == ToolExecutionStatus::Unknown);
+                use echo_agent::execution::{ExecutionStatus, ExecutionStore, TerminalStatus};
+                let kernel = echo_agent::sqlite::SqliteExecutionStore::new(database.clone());
+                let execution = kernel
+                    .receipt(&summary.detail_ref)?
+                    .context("original execution missing")?;
+                ensure!(execution.status == ExecutionStatus::Terminal(TerminalStatus::Unknown));
+                ensure!(execution.terminal_reason.as_deref() == Some(status.as_token()));
+                uncertain += 1;
+            }
+            _ => ensure!(summary.status == ToolExecutionStatus::Succeeded && result.success),
+        }
         ensure!(
             summary.owner
                 == ToolExecutionOwner::Chat {
@@ -906,6 +948,7 @@ async fn assert_terminal(
                 }
         );
     }
+    ensure!(uncertain == usize::from(expected == TaskRunStatus::Cancelled));
     let messages = fixture
         .runtime
         .conversation_store()
@@ -1002,12 +1045,12 @@ async fn native_overlap_scenario() -> Result<()> {
             ensure!(!second.is_finished()?);
             fixture
                 .state
-                .switch_workspace_registered(fixture.decoy.id.clone())
+                .workspace_service().switch_workspace_registered(fixture.decoy.id.clone())
                 .await?;
             ensure!(
                 fixture
                     .state
-                    .current_chat_runtime()
+                    .workspace_access().current_chat_runtime()
                     .await?
                     .execution_scope()
                     .workspace_id()
@@ -1088,9 +1131,10 @@ async fn native_overlap_scenario() -> Result<()> {
             for (conversation, status) in [(A, ToolExecutionStatus::Cancelled), (B, ToolExecutionStatus::Succeeded)] {
                 let summaries = repository.checked_summaries_for_conversation(workspace, conversation)?;
                 let shell = summaries.iter().find(|summary| summary.name == "shell").context("original native shell row missing")?;
-                ensure!(shell.status == status, "native terminal differs from original cancellation/EOF: {:?}", shell.status);
                 let detail = repository.detail_manifest(workspace, &shell.detail_ref)?;
                 let result = detail.result.context("original native shell terminal body missing")?;
+                ensure!(ToolExecutionStatus::result_status(&result) == status, "native terminal differs from original cancellation/EOF: {:?}", result.failure);
+                ensure!(shell.status == if conversation == A { ToolExecutionStatus::Unknown } else { ToolExecutionStatus::Succeeded });
                 if conversation == B { ensure!(result.success && result.output.contains("physical-EOF-B")); }
             }
             let requests_b = fixture.model.captured("OVERLAP_B_ONLY");
@@ -1102,7 +1146,7 @@ async fn native_overlap_scenario() -> Result<()> {
             let (children, graph_tables, foreign_keys) = database.read_blocking(None, |connection| {
                 let read = |query| connection.query_row(query, [], |row| row.get::<_, i64>(0))
                     .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()));
-                Ok((read("SELECT COUNT(*) FROM echo_agent_task_record WHERE record_kind IN ('agent_session','agent_invocation')")?,
+                Ok((read("SELECT COUNT(*) FROM echo_product_task_record WHERE record_kind IN ('agent_session','agent_invocation')")?,
                     read("SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN ('echo_agent_plan_task','echo_agent_task_dependency','echo_agent_subagent_run')")?,
                     read("SELECT COUNT(*) FROM pragma_foreign_key_check")?))
             })?;
@@ -1536,6 +1580,7 @@ async fn hitl_reply_scenario() -> Result<()> {
             }
             fixture
                 .state
+                .workspace_service()
                 .switch_workspace_registered(fixture.decoy.id.clone())
                 .await?;
             cancel(&fixture, A, "human-a-root")?;
@@ -1635,7 +1680,7 @@ async fn cross_host_session_approval_scenario() -> Result<()> {
     let fixture = Box::pin(fixture(Model::new(Scenario::SessionApproval, None))).await?;
     finish_scenario(&fixture, Box::pin(async {
         let runtime_a = fixture.runtime.clone();
-        let runtime_b = fixture.state.chat_runtime_for_scope(fixture.decoy.id.as_str()).await?;
+        let runtime_b = fixture.state.workspace_access().chat_runtime_for_scope(fixture.decoy.id.as_str()).await?;
         for runtime in [&runtime_a, &runtime_b] {
             runtime.ensure_conversation(NewConversation {
                 conversation_id:SHARED.into(), user_id:"cross-host-approval-fixture".into(),
@@ -1875,7 +1920,7 @@ async fn deleted_conversation_explicit_recreate_scenario() -> Result<()> {
         });
         persist(&stages)?;
 
-        let deleted = fixture.state.delete_conversation_scoped(workspace, A).await?;
+        let deleted = fixture.state.conversations().delete_conversation_scoped(workspace, A).await?;
         stages["aggregate_delete"] = serde_json::to_value(&deleted)?;
         persist(&stages)?;
         ensure!(!deleted.cleanup_pending, "aggregate deletion must fully finish before recreation");
@@ -2054,7 +2099,7 @@ async fn deleted_conversation_explicit_recreate_scenario() -> Result<()> {
         })).await;
         stages["manual_compression"] = json!({"phase":"calling_original_app_owned_flow"});
         persist(&stages)?;
-        let compression = Box::pin(fixture.state.compress_conversation_owned(crate::manual_compression::ManualCompressionRequest {
+        let compression = Box::pin(fixture.state.conversations().compress_conversation_owned(crate::manual_compression::ManualCompressionRequest {
             workspace_id:workspace.into(), conversation_id:A.into(),surface:ForegroundTurnSurface::Gui,
             focus:Some("keep recreated conversation evidence".into()),
         })).await?;
@@ -2105,7 +2150,7 @@ async fn deleted_conversation_explicit_recreate_scenario() -> Result<()> {
         let independent = fixture.runtime.agent_for_turn(&first_runtime_id).await?;
         let independent_agent = independent.agent();
         drop(independent);
-        let deleted_again = fixture.state.delete_conversation_scoped(workspace, A).await?;
+        let deleted_again = fixture.state.conversations().delete_conversation_scoped(workspace, A).await?;
         ensure!(!deleted_again.cleanup_pending);
         ensure!(conversations.get_projection_authority(&first_runtime_id).await?.as_ref() == Some(&independent_before));
         let retained = fixture.runtime.pool().context("original pool missing")?
@@ -2155,6 +2200,7 @@ async fn empty_conversation_survives_repeated_delete_and_recreate() -> Result<()
                             ensure!(runtime.runtime_state_ids(A).await?.is_empty());
                             let deleted = fixture
                                 .state
+                                .conversations()
                                 .delete_conversation_scoped(workspace, A)
                                 .await?;
                             ensure!(!deleted.cleanup_pending);

@@ -800,7 +800,7 @@ impl Boot {
             BUSINESS_REPLY,
         ]));
         let (lifecycle, state) = application(root, llm.clone()).await?;
-        let runtime = state.current_control_runtime().await?;
+        let runtime = state.workspace_access().current_control_runtime().await?;
         let store = weixin_protocol_store(application_database(root)?, &account.account_id)
             .map_err(anyhow::Error::msg)?;
         let plugin = local_channel(
@@ -983,7 +983,7 @@ fn leave_uncommitted_sql_write(root: &Path) -> anyhow::Result<()> {
         echo_agent::sqlite::CODEC_JSON,
         &serde_json::json!({"uncommitted_invalid_current_input":true}),
     )?;
-    let changed=connection.execute("UPDATE echo_agent_chat_control SET payload_content_id=?1 WHERE control_kind='queued_input'",[uncommitted])?;
+    let changed=connection.execute("UPDATE echo_product_chat_control SET payload_content_id=?1 WHERE control_kind='queued_input'",[uncommitted])?;
     anyhow::ensure!(
         changed > 0,
         "uncommitted SQL fixture did not touch the original input row"
@@ -998,7 +998,7 @@ type CurrentInputFingerprint = (String, String, String, Vec<u8>, String);
 fn current_input_fingerprint(root: &Path) -> anyhow::Result<Vec<CurrentInputFingerprint>> {
     let database = application_database(root)?;
     database.read_blocking(None,|connection|{
-        let mut statement=connection.prepare("SELECT workspace_id,conversation_id,control_id,revision,payload_content_id FROM echo_agent_chat_control WHERE control_kind='queued_input' ORDER BY workspace_id,conversation_id,control_id").map_err(|e|ReactError::Other(e.to_string()))?;
+        let mut statement=connection.prepare("SELECT workspace_id,conversation_id,control_id,revision,payload_content_id FROM echo_product_chat_control WHERE control_kind='queued_input' ORDER BY workspace_id,conversation_id,control_id").map_err(|e|ReactError::Other(e.to_string()))?;
         let rows=statement.query_map([],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).map_err(|e|ReactError::Other(e.to_string()))?;
         rows.collect::<std::result::Result<Vec<_>,_>>().map_err(|e|ReactError::Other(e.to_string()))
     }).map_err(anyhow::Error::new)
@@ -1012,7 +1012,7 @@ fn corrupt_input_authority(
     database.transaction_blocking(None,|transaction|{
         let invalid=serde_json::json!({"invalid_current_input":true});
         let content=echo_agent::sqlite::put_json(transaction,echo_agent::sqlite::CODEC_JSON,&invalid)?;
-        let changed=transaction.execute("UPDATE echo_agent_chat_control SET payload_content_id=?1 WHERE workspace_id=?2 AND conversation_id=?3 AND control_id=?4 AND control_kind='queued_input'",echo_agent::sqlite::rusqlite::params![content,identity.address.workspace_id,identity.address.conversation_id,identity.input_id]).map_err(|e|ReactError::Other(e.to_string()))?;
+        let changed=transaction.execute("UPDATE echo_product_chat_control SET payload_content_id=?1 WHERE workspace_id=?2 AND conversation_id=?3 AND control_id=?4 AND control_kind='queued_input'",echo_agent::sqlite::rusqlite::params![content,identity.address.workspace_id,identity.address.conversation_id,identity.input_id]).map_err(|e|ReactError::Other(e.to_string()))?;
         if changed!=1{return Err(ReactError::Other("independent original bad SQL input row missing".into()));}
         Ok(content)
     }).map_err(anyhow::Error::new)
@@ -1022,7 +1022,7 @@ fn input_authority_reference(
     root: &Path,
     identity: &ConversationInputIdentity,
 ) -> anyhow::Result<String> {
-    application_database(root)?.read_blocking(None,|connection|connection.query_row("SELECT payload_content_id FROM echo_agent_chat_control WHERE workspace_id=?1 AND conversation_id=?2 AND control_id=?3 AND control_kind='queued_input'",echo_agent::sqlite::rusqlite::params![identity.address.workspace_id,identity.address.conversation_id,identity.input_id],|row|row.get(0)).map_err(|e|ReactError::Other(e.to_string()))).map_err(anyhow::Error::new)
+    application_database(root)?.read_blocking(None,|connection|connection.query_row("SELECT payload_content_id FROM echo_product_chat_control WHERE workspace_id=?1 AND conversation_id=?2 AND control_id=?3 AND control_kind='queued_input'",echo_agent::sqlite::rusqlite::params![identity.address.workspace_id,identity.address.conversation_id,identity.input_id],|row|row.get(0)).map_err(|e|ReactError::Other(e.to_string()))).map_err(anyhow::Error::new)
 }
 
 fn account(name: &str) -> WeixinAccountConfig {
@@ -1683,7 +1683,7 @@ async fn input_projection(
         loop {
             let (scoped, complete) = crate::channel_runtime::channel_input_inventory(
                 state,
-                &state.global_chat_runtime(),
+                &state.workspace_access().global_chat_runtime(),
                 false,
             )
             .await
@@ -1716,7 +1716,7 @@ async fn prepared_client_ids(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("original input root missing"))?;
     let runtime = state
-        .chat_runtime_for_scope(&input.receipt.identity.address.workspace_id)
+        .workspace_access().chat_runtime_for_scope(&input.receipt.identity.address.workspace_id)
         .await?;
     let mut reader = runtime.chat_events().channel_reader_after(
         &input.receipt.identity.address.workspace_id,
@@ -1762,7 +1762,7 @@ async fn completed_network_input(
                 && provider.observed.borrow().business_reply_count() == expected_sends
             {
                 let runtime = state
-                    .chat_runtime_for_scope(&input.receipt.identity.address.workspace_id)
+                    .workspace_access().chat_runtime_for_scope(&input.receipt.identity.address.workspace_id)
                     .await?;
                 let tasks = runtime
                     .task_runtime()
@@ -1847,7 +1847,7 @@ where
         let revision = state.config.configuration_snapshot().await.1;
         let saved_account = (*account).clone();
         state
-            .update_channels_config_owned(revision, move |config| {
+            .models().update_channels_config_owned(revision, move |config| {
                 config.weixin.enabled = true;
                 config.weixin.account = Some(saved_account);
                 Ok(())
@@ -1915,7 +1915,7 @@ where
         control_original(channels, state, ChannelControlAction::Reconnect).await?;
         original_channel_idle(&coordinator).await?;
         *observation_step = "seed-original-unknown";
-        let service = state.conversation_inputs();
+        let service = state.storage.conversation_inputs();
         let address = second.receipt.identity.address.clone();
         let source = serde_json::to_string(&(
             "weixin",
@@ -2055,7 +2055,7 @@ fn observe_managed_reconnect_workspace<'a>(
             temporary.path().join("workspace-b"),
         )?;
         let b_runtime = state
-            .chat_runtime_for_scope(workspace_b.id.as_str())
+            .workspace_access().chat_runtime_for_scope(workspace_b.id.as_str())
             .await?;
         let b_service = b_runtime.conversation_inputs();
         let b_log = b_runtime.chat_events();
@@ -2132,7 +2132,7 @@ fn observe_managed_reconnect_workspace<'a>(
         let global_duplicate_id =
             stable_scoped_input_id(address, ConversationInputSource::Channel, &b_source)?;
         let global_duplicate = state
-            .global_chat_runtime()
+            .workspace_access().global_chat_runtime()
             .chat_events()
             .channel_input_by_id(address, &global_duplicate_id)
             .await?;
@@ -2303,7 +2303,7 @@ fn observe_managed_reconnect_workspace<'a>(
             temporary.path().join("missing-workspace"),
         )?;
         let missing_runtime = state
-            .chat_runtime_for_scope(missing_workspace.id.as_str())
+            .workspace_access().chat_runtime_for_scope(missing_workspace.id.as_str())
             .await?;
         for (original_runtime, generation, provider_id, hide_manifest) in [
             (
@@ -2573,7 +2573,7 @@ where
         *observation_step = "final-facts";
         let (scoped, complete) = crate::channel_runtime::channel_input_inventory(
             state,
-            &state.global_chat_runtime(),
+            &state.workspace_access().global_chat_runtime(),
             false,
         )
         .await
@@ -2656,7 +2656,7 @@ where
         );
         for expected in [&first, &second, &independent, &third] {
             let runtime = state
-                .chat_runtime_for_scope(&expected.receipt.identity.address.workspace_id)
+                .workspace_access().chat_runtime_for_scope(&expected.receipt.identity.address.workspace_id)
                 .await?;
             let replay = runtime.chat_events().replay(
                 &expected.receipt.identity.address.workspace_id,
@@ -2903,7 +2903,7 @@ async fn cold_missing_workspace_manifest_never_reaccepts_saved_provider_input_in
         temporary.path().join("workspace-b"),
     )?;
     let original_runtime = first_state
-        .chat_runtime_for_scope(workspace.id.as_str())
+        .workspace_access().chat_runtime_for_scope(workspace.id.as_str())
         .await?;
     let database = original_runtime
         .sqlite_database()
@@ -3003,7 +3003,7 @@ async fn cold_missing_workspace_manifest_never_reaccepts_saved_provider_input_in
         let revision = state.config.configuration_snapshot().await.1;
         let account = config.clone();
         state
-            .update_channels_config_owned(revision, move |settings| {
+            .models().update_channels_config_owned(revision, move |settings| {
                 settings.weixin.enabled = true;
                 settings.weixin.account = Some(account);
                 Ok(())
@@ -3034,7 +3034,7 @@ async fn cold_missing_workspace_manifest_never_reaccepts_saved_provider_input_in
             Ok::<_, anyhow::Error>(())
         })
         .await??;
-        let global = state.global_chat_runtime();
+        let global = state.workspace_access().global_chat_runtime();
         let global_address = crate::conversation_input::ConversationInputAddress {
             workspace_id: "global".into(),
             conversation_id: conversation.clone(),
@@ -3146,7 +3146,7 @@ async fn explicit_b_task_controls_use_original_scope_and_reject_cross_database_a
         crate::workspace::WorkspaceKind::General,
         temporary.path().join("workspace-b"),
     )?;
-    let b_runtime = state.chat_runtime_for_scope(workspace.id.as_str()).await?;
+    let b_runtime = state.workspace_access().chat_runtime_for_scope(workspace.id.as_str()).await?;
     let b_tasks = b_runtime
         .task_runtime()
         .ok_or_else(|| anyhow::anyhow!("B task owner missing"))?;
@@ -3233,7 +3233,7 @@ async fn explicit_b_task_controls_use_original_scope_and_reject_cross_database_a
         runtime.tool_executions().database_id()?,
         b_runtime.tool_executions().database_id()?
     );
-    let global = state.global_chat_runtime();
+    let global = state.workspace_access().global_chat_runtime();
     let global_tasks = global
         .task_runtime()
         .ok_or_else(|| anyhow::anyhow!("global task owner missing"))?;
@@ -3377,7 +3377,7 @@ async fn managed_long_stop_case() -> anyhow::Result<()> {
     let observed = async {
         let revision = state.config.configuration_snapshot().await.1;
         let saved_account = account.clone();
-        state.update_channels_config_owned(revision, move |config| {
+        state.models().update_channels_config_owned(revision, move |config| {
             config.weixin.enabled = true;
             config.weixin.account = Some(saved_account);
             Ok(())
@@ -3833,7 +3833,7 @@ async fn public_delivery_pressure_case() -> anyhow::Result<()> {
         started,
     });
     let (mut lifecycle, state) = application(temporary.path(), client).await?;
-    let pressure_runtime = state.global_chat_runtime();
+    let pressure_runtime = state.workspace_access().global_chat_runtime();
     let pressure_log = pressure_runtime.chat_events();
     #[cfg(feature = "test-utils")]
     let stream_writes = pressure_log
@@ -3851,7 +3851,7 @@ async fn public_delivery_pressure_case() -> anyhow::Result<()> {
     let settlement_sample_interval = Duration::from_millis(10);
     let observed = async {
         let revision = state.config.configuration_snapshot().await.1;
-        state.update_channels_config_owned(revision, move |config| { config.weixin.enabled = true; config.weixin.account = Some(account); Ok(()) }).await?;
+        state.models().update_channels_config_owned(revision, move |config| { config.weixin.enabled = true; config.weixin.account = Some(account); Ok(()) }).await?;
         persistence.phase("start-enter",json!({}));
         control_original(&channels, &state, ChannelControlAction::Start).await?;
         persistence.phase("start-return",json!({}));
@@ -3960,7 +3960,7 @@ async fn public_delivery_pressure_case() -> anyhow::Result<()> {
         let (inputs, complete) = state.storage.chat_events.channel_input_bindings().await?;
         for input in inputs {
             let snapshot_head=pressure_runtime.business_database().read_blocking(None,|connection| {
-                let position:Vec<u8>=connection.query_row("SELECT position FROM echo_agent_chat_change WHERE workspace_id=?1 AND conversation_id=?2 ORDER BY position DESC LIMIT 1",
+                let position:Vec<u8>=connection.query_row("SELECT position FROM echo_product_chat_change WHERE workspace_id=?1 AND conversation_id=?2 ORDER BY position DESC LIMIT 1",
                     echo_agent::sqlite::rusqlite::params![input.receipt.identity.address.workspace_id,input.receipt.identity.address.conversation_id],|row|row.get(0))
                     .map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
                 echo_agent::sqlite::decode_sequence(&position)
@@ -4292,7 +4292,7 @@ async fn correctness_completed_input(
         crate::conversation_input::ConversationInputSource::Channel,
         &external,
     )?;
-    let runtime = state.global_chat_runtime();
+    let runtime = state.workspace_access().global_chat_runtime();
     let log = runtime.chat_events();
     let tasks = runtime
         .task_runtime()
@@ -4367,7 +4367,7 @@ async fn correctness_durable_witness(
         database
             .read_blocking(None, |connection| {
                 let value: Option<Vec<u8>> = connection.query_row(
-            "SELECT MAX(position) FROM echo_agent_chat_change WHERE workspace_id='global'",
+            "SELECT MAX(position) FROM echo_product_chat_change WHERE workspace_id='global'",
             [], |row| row.get(0),
         ).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
                 value
@@ -4705,7 +4705,7 @@ async fn five_thousand_correctness_case(root: PathBuf, produce: bool) -> anyhow:
         let revision = state.config.configuration_snapshot().await.1;
         let saved = account.clone();
         state
-            .update_channels_config_owned(revision, move |config| {
+            .models().update_channels_config_owned(revision, move |config| {
                 config.weixin.enabled = true;
                 config.weixin.account = Some(saved);
                 Ok(())
@@ -4790,7 +4790,7 @@ async fn five_thousand_correctness_case(root: PathBuf, produce: bool) -> anyhow:
             .map(|value| value.parse::<u64>())
             .transpose()?;
         let witness =
-            correctness_durable_witness(&state.global_chat_runtime(), &source_file, through)
+            correctness_durable_witness(&state.workspace_access().global_chat_runtime(), &source_file, through)
                 .await?;
         let seen = provider.observed.borrow().clone();
         correctness_verify_network(&seen, produce)?;
@@ -5064,7 +5064,7 @@ async fn queued_peer_no_effect_case(explicit_stop: bool) -> anyhow::Result<()> {
     let mut stop_task = None;
     let mut restarted_owner = None;
     let observed=async {
-        let revision=state.config.configuration_snapshot().await.1;let config_account=account.clone();state.update_channels_config_owned(revision,move|config|{config.weixin.enabled=true;config.weixin.account=Some(config_account);Ok(())}).await?;
+        let revision=state.config.configuration_snapshot().await.1;let config_account=account.clone();state.models().update_channels_config_owned(revision,move|config|{config.weixin.enabled=true;config.weixin.account=Some(config_account);Ok(())}).await?;
         control_original(&channels,&state,ChannelControlAction::Start).await?;
         let delivery=channels.weixin_delivery_handle(&account.account_id,&account.generation).map_err(anyhow::Error::msg)?;
         let target=echo_agent::channels::weixin::encode_target(&account.account_id,&account.user_id)?;
@@ -5099,7 +5099,7 @@ async fn queued_peer_no_effect_case(explicit_stop: bool) -> anyhow::Result<()> {
         } else {
             anyhow::ensure!(!facts.iter().any(|fact|matches!(fact,Fact::Suppressed {..}|Fact::SuppressedBeforeSend {..})),"App shutdown withdrew queued body");
             let (mut owner,reopened)=application(temporary.path(),llm.clone()).await?;let mut runtime=ChannelRuntime::from_state(Arc::downgrade(&reopened));runtime.weixin_fixture_address=Some(provider.address);let restarted=Arc::new(runtime);owner.bind_channel_runtime(restarted.clone());restarted_owner=Some(owner);
-            let revision=reopened.config.configuration_snapshot().await.1;reopened.update_channels_config_owned(revision,move|config|{config.weixin.enabled=true;config.weixin.account=Some(account);Ok(())}).await?;control_original(&restarted,&reopened,ChannelControlAction::Start).await?;
+            let revision=reopened.config.configuration_snapshot().await.1;reopened.models().update_channels_config_owned(revision,move|config|{config.weixin.enabled=true;config.weixin.account=Some(account);Ok(())}).await?;control_original(&restarted,&reopened,ChannelControlAction::Start).await?;
             tokio::time::timeout(Duration::from_secs(10),async {loop {if provider.observed.borrow().sends.iter().filter(|request|request.pointer("/msg/client_id").and_then(Value::as_str).is_some_and(|id|ids.contains(id))).count()==1 {break;}tokio::task::yield_now().await;}}).await?;
             anyhow::ensure!(llm.call_count()==2,"output recovery reran original business");let restored=input_projection(&reopened,"queued-second").await?;anyhow::ensure!(restored.receipt.outcome==Some(ConversationInputOutcome::Completed) && restored.receipt.attempt==Some(1),"recovery changed original business receipt");
         }
@@ -5301,7 +5301,7 @@ fn real_hitl_priority_case(
             Box::pin(async {
                 let revision = state.config.configuration_snapshot().await.1;
                 state
-                    .update_channels_config_owned(revision, move |config| {
+                    .models().update_channels_config_owned(revision, move |config| {
                         config.weixin.enabled = true;
                         config.weixin.account = Some(account);
                         Ok(())

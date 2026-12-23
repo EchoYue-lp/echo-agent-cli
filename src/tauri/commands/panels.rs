@@ -36,6 +36,7 @@ struct ScopedEvolutionControl {
 async fn current_evolution_control(state: &TauriState) -> Result<ScopedEvolutionControl, IpcError> {
     let runtime = state
         .app_state
+        .workspace_access()
         .current_control_runtime()
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -60,7 +61,12 @@ async fn current_managed_memory_runtime(
     workspace_id: &str,
     workspace_generation: &str,
 ) -> Option<echo_agent_app_core::api::state::ScopedChatRuntime> {
-    let runtime = state.app_state.current_control_runtime().await.ok()?;
+    let runtime = state
+        .app_state
+        .workspace_access()
+        .current_control_runtime()
+        .await
+        .ok()?;
     (runtime.execution_scope().workspace_id() == workspace_id
         && runtime.workspace_generation() == workspace_generation)
         .then_some(runtime)
@@ -359,6 +365,7 @@ pub async fn set_permissions_mode(
 
     state
         .app_state
+        .workspace_access()
         .apply_permission_mode_to_agents(framework_mode)
         .await;
 
@@ -475,8 +482,12 @@ pub async fn get_audit_logs(
 ) -> Result<serde_json::Value, IpcError> {
     let offset = offset.unwrap_or(0);
     let limit = limit.unwrap_or(100).min(1000);
-    let total = state.app_state.audit_log_count().await;
-    let logs = state.app_state.get_audit_logs_paged(offset, limit).await;
+    let total = state.app_state.history.audit_log_count().await;
+    let logs = state
+        .app_state
+        .history
+        .get_audit_logs_paged(offset, limit)
+        .await;
     Ok(serde_json::json!({
         "logs": logs,
         "total": total,
@@ -489,7 +500,7 @@ pub async fn get_audit_logs(
 pub async fn get_audit_stats(
     state: tauri::State<'_, TauriState>,
 ) -> Result<serde_json::Value, IpcError> {
-    let logs = state.app_state.get_audit_logs().await;
+    let logs = state.app_state.history.get_audit_logs().await;
     let total_entries = logs.len();
     let allow_count = logs
         .iter()
@@ -516,7 +527,7 @@ pub async fn get_audit_stats(
 pub async fn clear_audit_logs(
     state: tauri::State<'_, TauriState>,
 ) -> Result<serde_json::Value, IpcError> {
-    let count = state.app_state.clear_audit_entries().await;
+    let count = state.app_state.history.clear_audit_entries().await;
     Ok(serde_json::json!({"success": true, "cleared": count}))
 }
 
@@ -540,6 +551,7 @@ async fn auto_memory_control_for_workspace(
     }
     let runtime = state
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(workspace_id)
         .await
         .map_err(IpcError::from)?;
@@ -957,6 +969,7 @@ pub async fn compress_context(
     };
     let receipt = state
         .app_state
+        .conversations()
         .compress_conversation_owned(
             echo_agent_app_core::api::manual_compression::ManualCompressionRequest {
                 workspace_id,
@@ -995,6 +1008,7 @@ pub async fn get_compression_stats(
 ) -> Result<serde_json::Value, IpcError> {
     let runtime = state
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(&workspace_id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -1066,6 +1080,7 @@ pub async fn extract_data(
 ) -> Result<StructuredExtractionOutcome, IpcError> {
     state
         .app_state
+        .conversations()
         .extract_structured_for_scope(
             &workspace_id,
             &conversation_id,
@@ -1130,6 +1145,7 @@ async fn scoped_trace_store(
     expected_database_id: Option<&str>,
 ) -> Result<(Arc<dyn echo_agent::trace::RunStore>, String), IpcError> {
     let control = state
+        .workspace_access()
         .workspace_control_for_generation(workspace_id, workspace_generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -1733,6 +1749,7 @@ pub async fn scan_rule_proposals(
 ) -> Result<serde_json::Value, IpcError> {
     let runtime = state
         .app_state
+        .workspace_access()
         .current_control_runtime()
         .await
         .map_err(|_| rule_error(RulePromotionError::ScopeMismatch))?;
@@ -2517,10 +2534,12 @@ async fn worktree_control_for_app(
     if workspace_id == "global" {
         // Preserve only the explicit global local owner, never as a fallback.
         let product = app_state
+            .workspace_access()
             .workspace_control_for_generation(workspace_id, workspace_generation)
             .await
             .map_err(IpcError::from)?;
         let control = app_state
+            .workspace_access()
             .workspace_control_for_scope(workspace_id)
             .await
             .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -2534,6 +2553,7 @@ async fn worktree_control_for_app(
         });
     }
     let project = app_state
+        .workspace_access()
         .project_resources_for_workspace(workspace_id, workspace_generation)
         .await
         .map_err(IpcError::from)?;

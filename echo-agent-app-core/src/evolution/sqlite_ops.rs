@@ -2,7 +2,7 @@
 //!
 //! This module owns the product tables that are the single current-state
 //! authority for the Review Inbox and the background review owner:
-//! `echo_agent_evidence_candidate` and `echo_agent_review_operation`, transcribed
+//! `echo_product_review_candidate` and `echo_product_review_operation`, transcribed
 //! column-for-column from
 //! `docs/supreme/specs/2026-11-12T1749-SQLite会话存储与输出去重/chapters/
 //! 01-数据库表设计.md` § 记忆、技能与 review. The prepared/completed operation rows
@@ -49,10 +49,10 @@ use super::evidence::{
     EvidenceCandidate, EvidenceCandidateStatus, EvidenceInteractionAction, EvidenceInteractionEvent,
 };
 
-/// `echo_agent_evidence_candidate` + inbox index, transcribed from the design
+/// `echo_product_review_candidate` + inbox index, transcribed from the design
 /// chapter.
 pub const EVIDENCE_CANDIDATE_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS echo_agent_evidence_candidate (
+CREATE TABLE IF NOT EXISTS echo_product_review_candidate (
     scope_id TEXT NOT NULL,
     candidate_id TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -61,13 +61,13 @@ CREATE TABLE IF NOT EXISTS echo_agent_evidence_candidate (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (scope_id, candidate_id)
 );
-CREATE INDEX IF NOT EXISTS idx_evidence_inbox ON echo_agent_evidence_candidate(scope_id, status, updated_at, candidate_id);
+CREATE INDEX IF NOT EXISTS idx_evidence_inbox ON echo_product_review_candidate(scope_id, status, updated_at, candidate_id);
 "#;
 
-/// `echo_agent_review_operation` + pending index, transcribed from the design
+/// `echo_product_review_operation` + pending index, transcribed from the design
 /// chapter.
 pub const REVIEW_OPERATION_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS echo_agent_review_operation (
+CREATE TABLE IF NOT EXISTS echo_product_review_operation (
     scope_id TEXT NOT NULL,
     review_id TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS echo_agent_review_operation (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (scope_id, review_id)
 );
-CREATE INDEX IF NOT EXISTS idx_review_pending ON echo_agent_review_operation(scope_id, status, updated_at, review_id);
+CREATE INDEX IF NOT EXISTS idx_review_pending ON echo_product_review_operation(scope_id, status, updated_at, review_id);
 "#;
 
 /// Evidence candidate rows are `pending`, `applied` or `rejected` current state.
@@ -88,9 +88,9 @@ pub const EVIDENCE_STATUS_REJECTED: &str = "rejected";
 pub const REVIEW_STATUS_PREPARED: &str = "prepared";
 pub const REVIEW_STATUS_SETTLED: &str = "settled";
 
-const EVIDENCE_TABLE: &str = "echo_agent_evidence_candidate";
+const EVIDENCE_TABLE: &str = "echo_product_review_candidate";
 const EVIDENCE_ID: &str = "candidate_id";
-const REVIEW_TABLE: &str = "echo_agent_review_operation";
+const REVIEW_TABLE: &str = "echo_product_review_operation";
 const REVIEW_ID: &str = "review_id";
 
 pub(crate) fn evidence_status_str(status: EvidenceCandidateStatus) -> &'static str {
@@ -360,7 +360,7 @@ impl EvolutionStore {
         Ok(row.payload)
     }
 
-    /// 先在格式 11 的收件箱索引定位，再解码本批载荷。额外一行仅判断是否还有下一批。
+    /// 先在格式 12 的收件箱索引定位，再解码本批载荷。额外一行仅判断是否还有下一批。
     pub(crate) fn evidence_window(
         &self,
         status: EvidenceCandidateStatus,
@@ -374,7 +374,7 @@ impl EvolutionStore {
             .read_blocking(None, |conn| {
                 let mut sql =
                     "SELECT candidate_id, status, revision, payload_content_id, updated_at
-                  FROM echo_agent_evidence_candidate
+                  FROM echo_product_review_candidate
                  WHERE scope_id = ?1 AND status = ?2"
                         .to_string();
                 if after.is_some() {
@@ -943,12 +943,12 @@ pub fn ensure_evolution_schema(database: &SqliteDatabase) -> anyhow::Result<()> 
             transaction
                 .execute_batch(EVIDENCE_CANDIDATE_DDL)
                 .map_err(|error| {
-                    evolution_error(format!("create echo_agent_evidence_candidate: {error}"))
+                    evolution_error(format!("create echo_product_review_candidate: {error}"))
                 })?;
             transaction
                 .execute_batch(REVIEW_OPERATION_DDL)
                 .map_err(|error| {
-                    evolution_error(format!("create echo_agent_review_operation: {error}"))
+                    evolution_error(format!("create echo_product_review_operation: {error}"))
                 })?;
             Ok(())
         })
@@ -1283,17 +1283,17 @@ mod tests {
             })
             .expect("list tables");
         for expected in [
-            "echo_agent_evidence_candidate",
-            "echo_agent_review_operation",
+            "echo_product_review_candidate",
+            "echo_product_review_operation",
             "echo_agent_mutation_operation",
             "echo_agent_change_entry",
         ] {
             assert!(tables.iter().any(|name| name == expected), "{expected}");
         }
         assert!(
-            tables
-                .iter()
-                .all(|name| name.starts_with("echo_agent_") || name.starts_with("sqlite_")),
+            tables.iter().all(|name| name.starts_with("echo_agent_")
+                || name.starts_with("echo_product_")
+                || name.starts_with("sqlite_")),
             "only echo_agent_ prefixed tables may exist"
         );
     }

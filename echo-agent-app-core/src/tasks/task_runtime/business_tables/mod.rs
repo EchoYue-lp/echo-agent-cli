@@ -3,8 +3,9 @@
 //! Framework 独立 DAG 不由此组件初始化；旧应用图组件明确拒绝，不升级或重放。
 
 pub(crate) mod authority;
+pub(crate) mod records;
+pub(crate) mod repository;
 pub(crate) mod result_notice;
-pub(crate) mod shadow;
 pub(crate) mod state;
 mod store;
 
@@ -31,25 +32,28 @@ use echo_agent::sqlite::{SqliteDatabase, rusqlite::Connection};
 use std::collections::BTreeMap;
 
 pub(crate) const TASK_RUNTIME_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS echo_agent_task_run (
+CREATE TABLE IF NOT EXISTS echo_product_task_run (
     run_id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     status TEXT NOT NULL,
     visible_in_task_ui INTEGER NOT NULL CHECK (visible_in_task_ui IN (0, 1)),
     revision BLOB NOT NULL CHECK (typeof(revision) = 'blob' AND length(revision) = 8),
-    goal_content_id TEXT NOT NULL REFERENCES echo_agent_content_blob(content_id),
-    goal_revision BLOB NOT NULL CHECK (typeof(goal_revision) = 'blob' AND length(goal_revision) = 8),
     payload_content_id TEXT NOT NULL REFERENCES echo_agent_content_blob(content_id),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_task_run_list ON echo_agent_task_run(visible_in_task_ui, created_at DESC, run_id DESC);
-CREATE INDEX IF NOT EXISTS idx_task_run_status ON echo_agent_task_run(visible_in_task_ui, status, created_at DESC, run_id DESC);
-CREATE INDEX IF NOT EXISTS idx_task_run_conversation ON echo_agent_task_run(conversation_id, created_at DESC, run_id DESC);
+CREATE INDEX IF NOT EXISTS idx_task_run_list ON echo_product_task_run(visible_in_task_ui, created_at DESC, run_id DESC);
+CREATE INDEX IF NOT EXISTS idx_task_run_status ON echo_product_task_run(visible_in_task_ui, status, created_at DESC, run_id DESC);
+CREATE INDEX IF NOT EXISTS idx_task_run_conversation ON echo_product_task_run(conversation_id, created_at DESC, run_id DESC);
 
-CREATE TABLE IF NOT EXISTS echo_agent_task_record (
-    run_id TEXT NOT NULL REFERENCES echo_agent_task_run(run_id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS echo_product_task_goal (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES echo_product_task_run(run_id) ON DELETE CASCADE,
+    goal_content_id TEXT NOT NULL REFERENCES echo_agent_content_blob(content_id),
+    goal_revision BLOB NOT NULL CHECK (typeof(goal_revision)='blob' AND length(goal_revision)=8)
+);
+CREATE TABLE IF NOT EXISTS echo_product_task_record (
+    run_id TEXT NOT NULL REFERENCES echo_product_task_run(run_id) ON DELETE CASCADE,
     record_kind TEXT NOT NULL,
     record_id TEXT NOT NULL,
     status TEXT,
@@ -57,11 +61,11 @@ CREATE TABLE IF NOT EXISTS echo_agent_task_record (
     payload_content_id TEXT NOT NULL REFERENCES echo_agent_content_blob(content_id),
     PRIMARY KEY (run_id, record_kind, record_id)
 );
-CREATE INDEX IF NOT EXISTS idx_task_record_page ON echo_agent_task_record(run_id, record_kind, position, record_id);
-CREATE INDEX IF NOT EXISTS idx_task_record_identity ON echo_agent_task_record(record_kind, record_id, run_id);
-CREATE INDEX IF NOT EXISTS idx_task_record_pending ON echo_agent_task_record(record_kind, status, run_id, record_id);
+CREATE INDEX IF NOT EXISTS idx_task_record_page ON echo_product_task_record(run_id, record_kind, position, record_id);
+CREATE INDEX IF NOT EXISTS idx_task_record_identity ON echo_product_task_record(record_kind, record_id, run_id);
+CREATE INDEX IF NOT EXISTS idx_task_record_pending ON echo_product_task_record(record_kind, status, run_id, record_id);
 
-CREATE TABLE IF NOT EXISTS echo_agent_work_todo (
+CREATE TABLE IF NOT EXISTS echo_product_task_todo (
     conversation_id TEXT NOT NULL,
     todo_id TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending','in_progress','completed')),
@@ -70,8 +74,8 @@ CREATE TABLE IF NOT EXISTS echo_agent_work_todo (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (conversation_id, todo_id)
 );
-CREATE TABLE IF NOT EXISTS echo_agent_task_operation_receipt (
-    run_id TEXT NOT NULL REFERENCES echo_agent_task_run(run_id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS echo_product_task_operation_receipt (
+    run_id TEXT NOT NULL REFERENCES echo_product_task_run(run_id) ON DELETE CASCADE,
     operation_id TEXT NOT NULL,
     request_digest BLOB NOT NULL CHECK (length(request_digest) = 32),
     resulting_revision BLOB NOT NULL CHECK (typeof(resulting_revision) = 'blob' AND length(resulting_revision) = 8),
@@ -97,7 +101,7 @@ const RETIRED_KINDS: [&str; 6] = [
 type ComponentObjects = BTreeMap<String, (String, String, Option<String>)>;
 
 fn component_objects(connection: &Connection) -> anyhow::Result<ComponentObjects> {
-    let mut statement=connection.prepare("SELECT name,type,tbl_name,sql FROM sqlite_schema WHERE tbl_name IN ('echo_agent_task_run','echo_agent_task_record','echo_agent_work_todo','echo_agent_task_operation_receipt') ORDER BY name")?;
+    let mut statement=connection.prepare("SELECT name,type,tbl_name,sql FROM sqlite_schema WHERE tbl_name IN ('echo_product_task_run','echo_product_task_goal','echo_product_task_record','echo_product_task_todo','echo_product_task_operation_receipt') ORDER BY name")?;
     let mut objects = BTreeMap::new();
     for row in statement.query_map([], |row| {
         Ok((
@@ -132,10 +136,21 @@ pub(crate) fn inspect_task_runtime_schema(connection: &Connection) -> anyhow::Re
             "unsupported Echo graph component {table}; use a fresh no-graph scope; original preserved"
         );
     }
+    let legacy: Option<String> = connection.query_row(
+        "SELECT min(name) FROM sqlite_schema WHERE type='table' AND name IN (
+            'echo_agent_task_run','echo_agent_task_record','echo_agent_work_todo',
+            'echo_agent_task_operation_receipt','echo_agent_tool_execution','echo_agent_tool_output_chunk',
+            'echo_agent_chat_turn','echo_agent_chat_control','echo_agent_schedule','echo_agent_delivery'
+        )", [], |row| row.get(0))?;
+    if let Some(table) = legacy {
+        anyhow::bail!(
+            "unsupported legacy Echo business table {table}; use a fresh root; original preserved"
+        );
+    }
     let actual = component_objects(connection)?;
     if actual.is_empty() {
         // 若其它Echo业务组件已存在，全部运行表消失也是权威损坏，不能当新建。
-        let initialized:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('echo_agent_chat_turn','echo_agent_chat_control','echo_agent_conversation_delete_operation','echo_agent_tool_execution','echo_agent_schedule_occurrence','echo_agent_evidence_candidate'))",[],|row|row.get(0))?;
+        let initialized:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('echo_product_chat_turn','echo_product_chat_control','echo_product_conversation_delete_operation','echo_product_tool_execution','echo_product_occurrence','echo_product_review_candidate'))",[],|row|row.get(0))?;
         anyhow::ensure!(
             !initialized,
             "Echo run component is missing from an initialized product database; original preserved"
@@ -150,7 +165,7 @@ pub(crate) fn inspect_task_runtime_schema(connection: &Connection) -> anyhow::Re
     );
     for kind in RETIRED_KINDS {
         let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM echo_agent_task_record WHERE record_kind=?1)",
+            "SELECT EXISTS(SELECT 1 FROM echo_product_task_record WHERE record_kind=?1)",
             [kind],
             |row| row.get(0),
         )?;
@@ -183,5 +198,6 @@ pub(crate) fn ensure_task_runtime_schema(database: &SqliteDatabase) -> anyhow::R
         validate_task_runtime_schema(connection)
             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
     })?;
+    echo_agent::sqlite::ensure_execution_schema(database)?;
     Ok(())
 }

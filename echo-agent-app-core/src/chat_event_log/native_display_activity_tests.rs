@@ -248,7 +248,7 @@ async fn first_small_page_seeks_past_one_hundred_thousand_unrelated_and_same_roo
     log.store.get()?.database().transaction_blocking(None,|connection|{
         let scope=chat_event_scope(WS,CONV);
         let bad=echo_agent::sqlite::put_content(connection,CODEC_JSON,b"{broken off-page header")?;
-        let mut statement=connection.prepare("INSERT INTO echo_agent_chat_control(workspace_id,conversation_id,control_id,turn_id,control_kind,status,revision,position,payload_content_id) VALUES(?1,?2,?3,NULL,?4,?5,?6,?7,?8)").map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
+        let mut statement=connection.prepare("INSERT INTO echo_product_chat_control(workspace_id,conversation_id,control_id,turn_id,control_kind,status,revision,position,payload_content_id) VALUES(?1,?2,?3,NULL,?4,?5,?6,?7,?8)").map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
         for offset in 0..100_000_u64 {
             let sequence=offset+4;
             for root in ["root","unrelated-root"] {
@@ -552,7 +552,7 @@ async fn backup_rejects_tool_activity_with_a_missing_body_carrier() -> anyhow::R
             assert_eq!(
                 connection
                     .execute(
-                        "UPDATE echo_agent_chat_control SET activity_body_content_id=NULL
+                        "UPDATE echo_product_chat_control SET activity_body_content_id=NULL
                      WHERE activity_body_content_id IS NOT NULL",
                         [],
                     )

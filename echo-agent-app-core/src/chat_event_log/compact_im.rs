@@ -31,7 +31,7 @@ fn im_epoch(
 ) -> Result<Option<i64>, ChatEventLogError> {
     connection
         .query_row(
-            "SELECT epoch FROM echo_agent_conversation WHERE conversation_id = ?1 AND deleted = 0",
+            "SELECT epoch FROM echo_product_conversation WHERE conversation_id = ?1 AND deleted = 0",
             [conversation],
             |row| row.get(0),
         )
@@ -111,7 +111,7 @@ fn mutate_im_root(
             // created. It still owns the marker admitted at first epoch.
             connection
                 .execute(
-                    "DELETE FROM echo_agent_im_output WHERE workspace_id = ?1
+                    "DELETE FROM echo_product_im_output WHERE workspace_id = ?1
                  AND conversation_id = ?2 AND root_turn_id = ?3 AND generation = ?4",
                     im_params![
                         scope.workspace_id(),
@@ -127,7 +127,7 @@ fn mutate_im_root(
     };
     let marker_present: bool = connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM echo_agent_im_output WHERE workspace_id = ?1
+            "SELECT EXISTS(SELECT 1 FROM echo_product_im_output WHERE workspace_id = ?1
          AND conversation_id = ?2 AND epoch = ?3 AND root_turn_id = ?4
          AND generation = ?5 AND body_key = '')",
             im_params![
@@ -167,7 +167,7 @@ fn discard_pending_im(
     };
     connection
         .execute(
-            &format!("DELETE FROM echo_agent_im_output WHERE {IM_OWNER}{predicate}"),
+            &format!("DELETE FROM echo_product_im_output WHERE {IM_OWNER}{predicate}"),
             &owner.params(),
         )
         .map_err(im_output_storage_error)?;
@@ -211,7 +211,7 @@ fn save_im_output(
         (":body", &body),
     ]);
     connection.execute(
-        "INSERT INTO echo_agent_im_output (
+        "INSERT INTO echo_product_im_output (
             workspace_id, conversation_id, epoch, root_turn_id, generation, body_key,
             qualification, sealed_position, seal_order, confirmed, pending, body
          ) VALUES (
@@ -221,7 +221,7 @@ fn save_im_output(
          DO UPDATE SET qualification = excluded.qualification, sealed_position = excluded.sealed_position,
              seal_order = excluded.seal_order, confirmed = excluded.confirmed,
              pending = excluded.pending, body = excluded.body
-         WHERE echo_agent_im_output.sealed_position IS NULL",
+         WHERE echo_product_im_output.sealed_position IS NULL",
         params.as_slice(),
     ).map_err(im_output_storage_error)?;
     Ok(())
@@ -237,7 +237,7 @@ fn read_im_pending(
     let previous: Option<Option<String>> = connection
         .query_row(
             &format!(
-                "SELECT pending FROM echo_agent_im_output WHERE {IM_OWNER} AND body_key = :key"
+                "SELECT pending FROM echo_product_im_output WHERE {IM_OWNER} AND body_key = :key"
             ),
             params.as_slice(),
             |row| row.get(0),
@@ -353,7 +353,7 @@ fn seal_pending_im(
     // Read one bounded body at a time. Sealing moves it out of this query.
     let mut statement = connection
         .prepare_cached(&format!(
-            "SELECT body_key, pending FROM echo_agent_im_output
+            "SELECT body_key, pending FROM echo_product_im_output
                   WHERE {IM_OWNER} AND pending IS NOT NULL AND qualification IS NOT NULL
                   ORDER BY qualification, body_key LIMIT 1"
         ))
@@ -401,7 +401,7 @@ pub(crate) fn commit_compact_im_output(
             Some(epoch) => epoch,
             None => {
                 let retired: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM echo_agent_conversation WHERE conversation_id = ?1)",
+                    "SELECT EXISTS(SELECT 1 FROM echo_product_conversation WHERE conversation_id = ?1)",
                     [scope.conversation_id()], |row| row.get(0),
                 ).map_err(im_output_storage_error)?;
                 if retired {
@@ -412,7 +412,7 @@ pub(crate) fn commit_compact_im_output(
         };
         connection
             .execute(
-                "INSERT INTO echo_agent_im_output (
+                "INSERT INTO echo_product_im_output (
                 workspace_id, conversation_id, epoch, root_turn_id, generation, body_key,
                 confirmed, pending
              ) VALUES (?1, ?2, ?3, ?4, ?5, '', 0, 'null')",
@@ -576,7 +576,7 @@ impl ChannelEventOrigin {
                 return Ok(None);
             };
             let marker_present: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM echo_agent_im_output WHERE workspace_id = ?1
+                "SELECT EXISTS(SELECT 1 FROM echo_product_im_output WHERE workspace_id = ?1
                  AND conversation_id = ?2 AND epoch = ?3 AND root_turn_id = ?4 AND generation = ?5 AND body_key = '')",
                 im_params![scope.workspace_id(), scope.conversation_id(), epoch,
                     self.0.root, self.0.generation.as_str()],
@@ -608,7 +608,7 @@ impl ChannelEventOrigin {
                 .query_row(
                     &format!(
                         "SELECT sealed_position, seal_order, body_key, body, confirmed
-                    FROM echo_agent_im_output WHERE {IM_OWNER}
+                    FROM echo_product_im_output WHERE {IM_OWNER}
                     AND (sealed_position, seal_order) > (:position, :order)
                     AND sealed_position <= :through AND body <> ''
                     ORDER BY sealed_position, seal_order LIMIT 1"
@@ -654,7 +654,7 @@ impl ChannelEventOrigin {
         authority
             .journal
             .store
-            .latest_change_position(&authority.workspace_id, &authority.conversation_id)
+            .current_change_position(&authority.workspace_id, &authority.conversation_id)
     }
 
     pub(crate) fn seal_compact_im_terminal(&self) -> Result<u64, ChatEventLogError> {
