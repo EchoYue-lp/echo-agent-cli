@@ -1,5 +1,20 @@
 # Echo SQLite 业务存储与恢复
 
+## 当前读写与恢复
+
+新的应用数据库使用 [SQLite 格式 12](sqlite-tables.md)。应用启动、已有库发现与快照检查会验证数据库身份及表结构。新旧格式不能在同一库中并存，格式 11 不自动迁移。操作原数据请使用与其匹配的版本和数据根。
+
+应用的 `echo_product_*` 表保存当前 Run、目标、会话、调度、通知、审核以及展示。执行层的 `echo_exec_*` 表保存执行租约、工具调用、命令和原始分块。基础元数据、内容池、记忆、变更与诊断沿用框架表。所有写入都在捕获的原始 SQLite 写者上执行。完整职责见 [ADR 0083](../adr/0083-thin-host-execution-kernel.md)。
+
+- Run 和当前目标一起提交。操作使用原修订与请求摘要核对，重复请求读取同一结果。
+- 模型、子调用和命令等待真实终态。命令已收尾但页面缺失时，使用原命令快照修复。运行中失主的外部效果保留未知，禁止自动重放。
+- 聊天历史按同一读快照的代次和窗口回放。旧生产者不能写入重建后的同名流。
+- 备份按数据库身份、内容与外键核对原始回执及托管文件。内容盘点只读，不触发清理或业务恢复。
+
+## 早期实现与保留的领域约束
+
+下列早期阶段说明中的旧表、路径和临时实现按各自日期理解。当前结构以格式 12 的实建清单为准。
+
 2026-11-18 当前执行合同：Echo 采用已确认的个人桌面轻量设计。主 Agent 根据真实结果判断完成，取消通用 Goal/Review/产物证明门禁；原执行路径保存 Run/ToolCall/子调用结果，UI、Trace、异步通知不拥有终态。Todo 按 conversation 共享跨 Run，同一会话新 Run 可继续更新；失去 owner 的旧活动运行标 Interrupted，新 Run 接续，不重发未知写入。保权限、角色/深度、HITL、实际 EOF、原 scope/数据库/产品代际、raw/approved、opaque/native 与必要入口去重。默认备份只含 SQLite 和应用托管文件，外部项目/用户库/远端为依赖。包在恢复安装时完整校验；安装后普通可写根不对照旧快照 SHA、不新增全量启动扫描，历史文件按清单在读取时校验。Framework 独立可选 DAG/存储合同保留。源码与验收仍进行中，旧段落中的通用证明/精确续跑要求及旧通过数字仅保历史切点。详见[ADR 0072](../adr/0072-personal-desktop-lightweight-execution.md)。
 
 Echo 的当前格式以 SQLite 业务当前表为状态权威，必要变化历史单独保存并有界读取。Framework 提供各领域的可注入存储契约；Echo 选择 SQLite 实现，使用共享 `SqliteDatabase` owner 接入真实运行装配。通用 Journal 是 Framework 的可选能力，不是应用所有存储的共同父契约。
@@ -56,7 +71,7 @@ store-backed Webhook ChatCompleted仅在共同Task结果/terminal已提交、读
 
 工作区内部状态位于 `WorkspaceLayout::state_dir(root)` 下的当前格式 `state.sqlite`；用户级根由 `EKO_DATA_DIR` 或默认 `~/.echo` 解析。全局业务与工作区业务分别由各自的数据库 owner 管理，不能以执行 cwd 改变已接纳操作的归属。
 
-`state/business_schema.rs` 注册 Echo 格式 11 的应用表。`infra/factory.rs`、`state/app_state.rs` 和 `workspace/runtime.rs` 将该作用域的同一 SQLite owner 注入会话、模型窗口、任务、聊天、投递、调度、演进、工具和 Trace。新数据根使用格式 11，原格式 10 数据库和备份由对应版本读取。应用建库采用独立 schema，Framework 继续提供独立的 Core、Full 与可选 Journal。全局产品库使用固定的 `global` 工作区身份。 [实建表结构](sqlite-tables.md)
+`state/business_schema.rs` 注册 Echo 格式 12 的应用表。`infra/factory.rs`、`state/composition.rs` 和 `workspace/runtime.rs` 将该作用域的同一 SQLite owner 注入会话、模型窗口、任务、聊天、投递、调度、演进、工具和 Trace。新数据根使用格式 12，原格式 11 和 10 数据库和备份由对应版本读取。应用建库采用独立 schema，Framework 继续提供独立的 Core、Full 与可选 Journal。全局产品库使用固定的 `global` 工作区身份。 [实建表结构](sqlite-tables.md)
 
 业务恢复前由`BusinessRuntimeAuthority`持有原本地producer lease，复用RootTransactionAuthority的同进程和OS sidecar机制，Review、工具Running、聊天恢复不得早于该准入。guard跟随AppState/Runtime/Workspace原drain，不能用逻辑namespace另取producer key。普通基础DB仍shared，reader/在线backup可共存；这是防止同机双进程误恢复的数据保护，不是full-auto/用户权限门控。
 
@@ -70,18 +85,18 @@ store-backed Webhook ChatCompleted仅在共同Task结果/terminal已提交、读
 
 | 实体/职责 | 旧writer/物理机制 | 当前权威表或机制 | 真实producer与consumer |
 | --- | --- | --- | --- |
-| 可见会话/消息 | 应用 FileConversationStore 与格式 11 紧凑消息表 | `conversation` 与 `message` 保存顺序、可见性、接纳关系及内容引用 | 全局与工作区装配传入原 owner，历史 IPC、Fork／Side 和投影协调器沿 `ConversationStore` 读取 |
-| ReAct 当前窗口 | FileRuntimeStateStore 与格式 11 checkpoint 关系表 | `runtime_scope`、`runtime_checkpoint`、`runtime_checkpoint_message` | 原 driver 通过 `RuntimeStateStore` 及事务参与者同时提交相关消息与窗口，续聊时按原 epoch 恢复 typed 消息 |
-| 轻量Run/Goal/Todo/调用 | FileTaskShadow、events.jsonl、图plan/节点/claim及history segment | 目标为task_run/task_record/operation_receipt，退出plan_task/dependency/正式subagent_run及图列；schema仍在实现 | 原TaskRuntimeStore与共享driver、目标完成入口、普通session/call及控制/恢复 |
+| 可见会话/消息 | 应用 FileConversationStore 与格式 12 紧凑消息表 | `conversation` 与 `message` 保存顺序、可见性、接纳关系及内容引用 | 全局与工作区装配传入原 owner，历史 IPC、Fork／Side 和投影协调器沿 `ConversationStore` 读取 |
+| ReAct 当前窗口 | FileRuntimeStateStore 与格式 12 checkpoint 关系表 | `runtime_scope`、`runtime_checkpoint`、`runtime_checkpoint_message` | 原 driver 通过 `RuntimeStateStore` 及事务参与者同时提交相关消息与窗口，续聊时按原 epoch 恢复 typed 消息 |
+| 轻量Run/Goal/Todo/调用 | FileTaskShadow、events.jsonl、图plan/节点/claim及history segment | 当前 task_run、task_goal、task_record 和 task_operation_receipt，退出plan_task/dependency/正式subagent_run及图列；schema仍在实现 | 原TaskRuntimeStore与共享driver、目标完成入口、普通session/call及控制/恢复 |
 | native原生观察 | 每观察从0扫描Note历史查eventid | task_record的native_fact点身份+原Note历史 | 共享Session Task batch observer；原事件去重、查询与来源追溯 |
 | 轻量直接回答 | cron AllowDirect合成SummaryPlan/summary任务 | task_record direct_result及原Task结果/terminal业务事务，接线中 | 共用AgentTurnDriver/direct结算；GUI/IM展示、cron/渠道通知不要求假PlanTask |
 | 回合/输入/HITL/接纳/usage | SegmentedFileEventJournal与全历史恢复 | chat_turn/control/publication/usage；chat_change仅补读/历史 | ScopedChatRuntime的ConversationInput与JournaledChatSink/Session；GUI/IM、cron原结果观察、HITL与恢复 |
 | Agent地址/组/投递 | target/groups文件、文件inbox ledger | agent_inbox_target/agent_group、delivery/attempt | AgentRouter SQL authority、agent_*工具与delivery supervisor；稳定claim/attempt与删除retirement |
 | 渠道发送/尝试 | 私有channel/Weixin文件journal与回读 | 原chat control/request行、delivery/attempt，输入/执行/送达分开 | channel_runtime原接纳、发送/观察、重连/恢复；未知外部效果不重发 |
-| 调度definition/occurrence | tasks.json及occurrences.jsonl | schedule逐definition/retired、schedule_occurrence+delivery | 原scheduler owner与new_scheduler_runner_for_runtime；到期/claim/settle/历史页 |
+| 调度definition/occurrence | tasks.json及occurrences.jsonl | schedule逐definition/retired、echo_product_occurrence 与原通知义务 | 原scheduler owner与new_scheduler_runner_for_runtime；到期/claim/settle/历史页 |
 | 记忆值/代际 | FileStore store.json、从操作历史推代际 | memory_kv+required memory_kv_head，FTS仅缓存 | 原Store/MemoryLayerManager/同owner committer；recall、候选接受、Undo与scope恢复 |
 | Skill/Curator/Evidence/Review | JSONL change/evidence/background-review/operation、curator-state/规则receipt文件 | mutation_operation/change_entry、evidence_candidate/review_operation与Curator实体当前行 | EvolutionStore/原纯prepare与原事务结算；Review Inbox、规则/技能owner；源文件另守指纹 |
-| 工具详情/流 | detail.json、stream.jsonl及完整大结果head | tool_execution小head+按kind tool_output_chunk、内容/artifact引用 | 原执行路径与captured ToolRepo直接保存；projector只通知/查询，GUI有界display/metadata/output及显式canonical full |
+| 工具详情/流 | detail.json、stream.jsonl及完整大结果head | echo_product_tool_execution 展示头和按流保存的 echo_exec_output_chunk、内容/artifact引用 | 原执行路径与captured ToolRepo直接保存；projector只通知/查询，GUI有界display/metadata/output及显式canonical full |
 | Trace | 默认JsonlRunStore runs/*.jsonl | trace_run小header/summary、trace_event/descriptor refs | Framework RunStore记录，runtime固定Trace；diagnostics页和显式full，不能代ToolRepo |
 | 删除协调 | conversation-deletions文件墓碑 | conversation_delete_operation与独立managed_delete完成receipt | 原聚合删除/managed retirement；启动接纳栅栏与未完成清理，不级联丢债务 |
 | 归档/内部投递/Handoff | 已有SQL作用域，继续复用 | visibility/internal_turn_receipt/message/handoff | 原archive/transfer owner、历史分类、跨库回执，不新建事务协议 |
@@ -128,11 +143,13 @@ Task current读取先验证原logicalscope与小header，再解正文；typed Ru
 
 ## Agent、渠道与定时触发
 
-Agent 投递目标和协作组是当前结构化状态，分别存 `echo_agent_agent_inbox_target` 与 `echo_agent_agent_group`，不再依赖 `target.json` 或组文件做冷开发现。目标 key 保留稳定、无歧义的地址编码；组逐实体保存成员和 Side 元数据。
+Agent 投递目标和协作组是当前结构化状态，分别存 `echo_product_agent_inbox_target` 与 `echo_product_agent_group`，不再依赖 `target.json` 或组文件做冷开发现。目标 key 保留稳定、无歧义的地址编码；组逐实体保存成员和 Side 元数据。
 
 投递 envelope、当前 phase、claim 和每个 attempt 由 `DeliveryStore` 保存。领取与迟到结算核对原身份和当前 attempt；重开读取未完成记录。已开始但结果未知的外部效果保留 unknown，由原 owner 观察，不自动重发。
 
-cron 配置逐 definition 存 `echo_agent_schedule`，通过 `idx_schedule_current(scope_id, retired, schedule_id)` 读取 `retired=0` 的当前定义。定义删除以 `retired=1`、disabled 和清除 next_due_at 退休，不物理删除仍被 occurrence 外键引用的历史行。`SqliteCronDefinitionStore` 只把 `CronTaskStore` 的集合式接口作为输入/返回形状，不将整个 Vec 存入一个记忆 KV。生产使用 `CronTaskStore::from_store`，不采用会迁移旧文件的构造。
+每个定时任务的原始定义存入 `echo_product_schedule`。读取时按作用域和 `retired=0` 使用 `idx_schedule_current`。删除会停用定义、清除下次到期时间并设置 `retired=1`，历史触发记录仍然引用该行。应用以 `open_business_schedule_store` 绑定当前库，再通过框架 `SchedulerRunner::new_with_sqlite_definitions` 在原定义修订上提交变更。启动不导入旧文件。
+
+结算通知时，恢复程序只查询当前工作区中具有冻结目标和待处理投递义务的 Run。查询失败会报告未恢复的原因。不能按 Run 终态扫描并补发全部历史结果。
 
 配置和 occurrence 分表保存；原 schedule id、generation 与 scheduled_at 保证同次触发唯一。同库 admission 同事务创建 delivery、occurrence 和内容引用，claim 同事务推进 attempt 与 occurrence，terminal settlement 同事务保存两域结果。不能先结算 delivery 再独立更新 occurrence，也不以全历史 orphan 扫描补偿可避免的提交窗口。
 
@@ -161,7 +178,7 @@ Evidence接受/合并/撤销先由Framework原owner生成无持久效果的opaqu
 
 head每个touched key保一行，只有整个数据库generation退役才能清除；不因操作历史裁剪删除或回填。tip仅文本，不pin Root历史；Undo点查原目标不存在应HistoryUnavailable，但不能因此重造head或阻止新Save。正常open只校验required schema、不枚举keys/100k历史；cold/liveowner重开和backup缺head均先拒、不读旧payload、不自动创建遗失权威。Full可选journal仅在required Core校验成功后显式opt-in。
 
-格式 11 使用整体摘要校验短正文，正文以 64 KiB 原始字节为内联阈值，长正文通过增量 BLOB 读取校验窗口。 [SQLite 表结构与用途](sqlite-tables.md)
+格式 12 使用整体摘要校验短正文，正文以 64 KiB 原始字节为内联阈值，长正文通过增量 BLOB 读取校验窗口。 [SQLite 表结构与用途](sqlite-tables.md)
 
 Root prepared、Save/Merge、Undo与mixed Hot步骤的收尾目标是受影响key的snapshot/witness、pending存在性和目标/receipt点查，不在启动或准备时扫全operation历史。跨await的current witness/同值ABA最终复核、稳定receipt与原batch/tip保留；Root具体新API和混合步骤结算待其writer稳定后补，不先写未稳方法名。Hot源文件仍由原外部effect owner和指纹/phase观察，不伪file+SQLatomic。
 
@@ -195,7 +212,7 @@ KV FTS只缓存当前键/namespace/content ref，正常open不解码全部值；
 
 ## 删除、保留与备份
 
-聚合删除的接纳栅栏、完成步骤与 managed-delete request 存 `echo_agent_conversation_delete_operation`。它不外键依赖 conversation，避免会话已删时级联丢失未完成清理。Framework 的 `echo_agent_managed_conversation_delete_receipt` 只确认原 epoch 的 authority 删除完成，不能混入 prepared 协调状态。
+聚合删除的接纳栅栏、完成步骤与 managed-delete request 存 `echo_product_conversation_delete_operation`。它不外键依赖 conversation，避免会话已删时级联丢失未完成清理。Framework 的 `echo_agent_managed_conversation_delete_receipt` 只确认原 epoch 的 authority 删除完成，不能混入 prepared 协调状态。
 
 clear/delete/retirement 的迟到写、apply 和 ACK 仍由原 epoch/revision 拒绝。内容回收须核对当前窗口、Fork/Side、活动快照、未结算投递/变更和其它保留者，不以“GUI 已不显示”作为可删除依据。权威行损坏明确失败；可重建索引只从当前权威与保留内容恢复，不把任意事件串当作第二权威。
 

@@ -622,7 +622,7 @@ impl ChatEventLog {
         let store = self.store.get()?;
         let turns = store.turn_ids_for_conversation(workspace, conversation)?;
         let usage_rows = store.usage_rows_for_conversation(workspace, conversation)?;
-        let latest_sequence = store.latest_change_position(workspace, conversation)?;
+        let latest_sequence = store.current_change_position(workspace, conversation)?;
         let first_observed_sequence = store.earliest_change_position(workspace, conversation)?;
         // An identity is only published for a conversation that really exists in
         // the current rows. A fork target with no change row and no turn row has no

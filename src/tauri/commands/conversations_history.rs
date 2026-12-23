@@ -248,6 +248,7 @@ pub(super) async fn resolve_current_operation_turn(
         return Err(IpcError::Validation("操作锚点的行归属不一致".into()));
     }
     let internal = state
+        .conversations()
         .internal_message_ids_scoped(workspace, conversation)
         .await
         .map_err(IpcError::Internal)?
@@ -300,6 +301,7 @@ pub(super) async fn resolve_current_operation_turn(
     validate_operation_snapshot(store.as_ref(), workspace, generation, conversation, anchor)
         .await?;
     state
+        .workspace_access()
         .workspace_control_for_generation(workspace, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -403,6 +405,7 @@ pub(super) async fn read_page(
     selection: HistorySelection,
 ) -> Result<HistoryPageRead, IpcError> {
     let control = state
+        .workspace_access()
         .workspace_control_for_generation(workspace_id, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -511,6 +514,7 @@ pub(super) async fn project_page(
         if within_response_budget(&response)? {
             if is_side {
                 state
+                    .conversations()
                     .mark_side_conversation_viewed(workspace_id, conversation_id)
                     .await
                     .map_err(IpcError::Internal)?;
@@ -548,6 +552,7 @@ pub(super) async fn load_subagent_history(
     let scoped: ScopedSnapshot = decode_token(snapshot_id)?;
     scoped.validate_scope(workspace, generation, conversation)?;
     let control = state
+        .workspace_access()
         .workspace_control_for_generation(workspace, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -577,6 +582,7 @@ pub(super) async fn load_subagent_history(
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     state
+        .workspace_access()
         .workspace_control_for_generation(workspace, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -631,6 +637,7 @@ async fn render_dialogue_page(
         .filter_map(|row| row.id)
         .collect::<Vec<_>>();
     let internal = state
+        .conversations()
         .internal_message_ids_for_history_page(
             workspace,
             conversation,
@@ -1049,6 +1056,7 @@ async fn render_dialogue_page(
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     state
+        .workspace_access()
         .workspace_control_for_generation(workspace, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -1105,6 +1113,7 @@ async fn render_page(
         .filter_map(|message| message.id)
         .collect::<Vec<_>>();
     let internal_ids = state
+        .conversations()
         .internal_message_ids_for_history_page(
             workspace_id,
             conversation_id,
@@ -1368,6 +1377,7 @@ async fn render_page(
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     state
+        .workspace_access()
         .workspace_control_for_generation(workspace_id, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;

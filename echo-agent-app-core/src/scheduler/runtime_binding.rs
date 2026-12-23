@@ -79,15 +79,15 @@ impl CronRuntimeBinding {
                 let state = state.upgrade().ok_or_else(|| {
                     ReactError::Other("cron application owner is unavailable".to_string())
                 })?;
-                let runtime =
-                    state
-                        .chat_runtime_for_scope(workspace_id)
-                        .await
-                        .map_err(|error| {
-                            ReactError::Other(format!(
-                                "cron workspace '{workspace_id}' is unavailable: {error}"
-                            ))
-                        })?;
+                let runtime = state
+                    .workspace_access()
+                    .chat_runtime_for_scope(workspace_id)
+                    .await
+                    .map_err(|error| {
+                        ReactError::Other(format!(
+                            "cron workspace '{workspace_id}' is unavailable: {error}"
+                        ))
+                    })?;
                 return Ok(Arc::new(runtime));
             }
             tokio::select! {

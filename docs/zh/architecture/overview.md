@@ -1,10 +1,24 @@
 # Echo 架构说明
 
-## 2026-12-19 专项架构治理
+## 薄宿主与执行内核
 
-当前工作树已将作用域访问与应用装配、渠道入口与发送生命周期、聊天准备与结算、审核与技能投影分别拆分。GUI、IM 和定时任务仍共用原应用运行时。Agent 工具与桌面任务管理共用 `ScheduleService`，框架提供时间预览、按行定义更新和触发接纳的事务扩展。
+桌面、IM 和定时触发共用一套应用装配。入口先按工作区和代次取得原控制租约，再由领域服务处理用户请求。已接纳的操作始终绑定原数据库和原运行时。切换焦点不会转移已开始的工作。
 
-应用保留格式 11 的既有表，补充摘要查询、子调用身份、终态通知义务和只读内容引用盘点。通知配置仍分步保存，应用内容池尚无生产清理入口。统一功能验收、原规模性能、原生界面和真实平台分别记录。完整决定及兼容限制见 [ADR 0082](../adr/0082-architecture-boundaries.md)。下列历史说明保留原切点。
+| 组件 | 职责 |
+| --- | --- |
+| `ApplicationServices` 与 `AppState` | 装配对象、安装能力、关闭接纳、广播取消和等待原生命周期回执 |
+| `WorkspaceAccess` 与 `WorkspaceService` | 读取、控制、创建、关联、删除和切换工作区 |
+| `ModelConfigService`、`ConversationService`、`TaskRuntimeService` | 模型配置发布、用户输入、归档、任务恢复和通知协调 |
+| `AgentDirectory`、`AgentDeliveryService` 与 `AgentControlService` | 核实目标和来源，持久接纳投递，处理控制和恢复 |
+| `ScheduleService` 与 `ChannelRuntime` | 调度策略、通知目标、投递资格和实际渠道 |
+| `echo_agent::execution` | 通用执行身份、资源租约、取消和回放原语 |
+| `echo_agent::sqlite` | 执行回执、工具分块、命令快照、短事务和内容校验 |
+
+新库分别保存产品事实和执行事实，详见 [SQLite 格式 12](sqlite-tables.md) 与 [ADR 0083](../adr/0083-thin-host-execution-kernel.md)。调度定义与 YAML 通知配置继续分步保存。只读盘点不会删除内容。
+
+## 历史实现说明
+
+下文保留早期阶段的实现背景。当前职责和表名以上述决定及格式 12 清单为准。
 
 2026-11-18 当前执行合同：Echo 采用已确认的个人桌面轻量设计。主 Agent 根据真实结果判断完成，取消通用 Goal/Review/产物证明门禁；原执行路径保存 Run/ToolCall/子调用结果，UI、Trace、异步通知不拥有终态。Todo 按 conversation 共享跨 Run，同一会话新 Run 可继续更新；失去 owner 的旧活动运行标 Interrupted，新 Run 接续，不重发未知写入。保权限、角色/深度、HITL、实际 EOF、原 scope/数据库/产品代际、raw/approved、opaque/native 与必要入口去重。默认备份只含 SQLite 和应用托管文件，外部项目/用户库/远端为依赖。包在恢复安装时完整校验；安装后普通可写根不对照旧快照 SHA、不新增全量启动扫描，历史文件按清单在读取时校验。Framework 独立可选 DAG/存储合同保留。源码与验收仍进行中，旧段落中的通用证明/精确续跑要求及旧通过数字仅保历史切点。详见[ADR 0072](../adr/0072-personal-desktop-lightweight-execution.md)。
 
@@ -68,7 +82,7 @@ GUI / IM / cron
 - `AgentControlService`：模型协作的 routing service。它只接受带 discriminator 的
   `ConversationTarget` / `TaskSubagentTarget`，把 message/follow-up/wait/interrupt 分别
   交给AgentRouter、Task当前控制或SubagentControlService；不拥有 mailbox、TaskRun
-  graph、重试循环或终态 reducer。六个 `agent_*` 工具由 `AppState` 在共享 ToolManager
+  graph、重试循环或终态 reducer。控制工具由 `state/agent_control.rs` 在所属 ToolManager
   上一次绑定，因而GUI/IM/cron使用同一schema、authority和真实身份校验。
 - `PluginRuntimeService`：保存 framework `PreparedPluginSet` 与 apply receipt，负责 Echo
   Subagent/monitor/theme/style policy、target publication 和偏好持久化；portable component
@@ -173,7 +187,7 @@ DeliveryLedger/TaskRuntime journal 投递；飞书和 QQ 通过原会话的渠�
 ### Tool result 与 artifact 投影
 
 Framework `ToolResult` 是 tool terminal 的唯一事实，完整 spill 输出通过类型化
-`ToolResult.artifact` 传递。Echo 的 `ToolExecutionRepository` 无损持久化 invocation/result，
+`ToolResult.artifact` 传递。执行内核无损持久化调用与结果，Echo 的 `ToolExecutionRepository` 绑定产品展示，
 并在读取或向 channel 暴露 artifact 前验证 registered root、retention、文件身份、大小与摘要。
 GUI detail cursor 和 retention/cleanup 仍属于应用策略。GUI/IM/cron不从
 metadata 重建 artifact，也不以本地路径存在性推断另一个 terminal 状态。详细取舍见

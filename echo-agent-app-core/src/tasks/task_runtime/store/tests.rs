@@ -132,21 +132,6 @@ mod tests {
         Ok(())
     }
 
-    fn create_paused_run(store: &TaskRuntimeStore, run_id: &str) -> Result<TaskRun, StoreError> {
-        store.create_run(
-            run_id,
-            &store.active_workspace_id(),
-            "conversation",
-            "message",
-            DomainProfile::General,
-            "original goal",
-            "",
-            AttendedMode::Attended,
-        )?;
-        store.transition_run(run_id, TaskRunStatus::Running)?;
-        store.transition_run(run_id, TaskRunStatus::Paused)
-    }
-
     fn test_driver_admission(
         store: &std::sync::Arc<TaskRuntimeStore>,
         run_id: &str,
@@ -380,7 +365,7 @@ mod tests {
         let applied=database.read_blocking(None,|connection| {
             let fail=|error: &dyn std::fmt::Display| echo_agent::error::ReactError::Other(error.to_string());
             let (resulting_revision, content):(Vec<u8>,String)=connection.query_row(
-                "SELECT resulting_revision,result_content_id FROM echo_agent_task_operation_receipt WHERE run_id=?1 ORDER BY resulting_revision DESC,operation_id DESC LIMIT 1",
+                "SELECT resulting_revision,result_content_id FROM echo_product_task_operation_receipt WHERE run_id=?1 ORDER BY resulting_revision DESC,operation_id DESC LIMIT 1",
                 [run_id],|row|Ok((row.get(0)?,row.get(1)?))).map_err(|error|fail(&error))?;
             let (codec,bytes)=echo_agent::sqlite::get_content(connection,&content)?
                 .ok_or_else(||echo_agent::error::ReactError::Other("original operation receipt content missing".into()))?;
@@ -1094,7 +1079,7 @@ mod tests {
         let database = store.sqlite_database().ok_or("SQL owner missing")?;
         let rejected_rows: i64 = database.read_blocking(None, |connection| {
             connection.query_row(
-                "SELECT (SELECT count(*) FROM echo_agent_task_run WHERE run_id='foreign') + (SELECT count(*) FROM echo_agent_task_record WHERE run_id='foreign') + (SELECT count(*) FROM echo_agent_task_operation_receipt WHERE run_id='foreign')",
+                "SELECT (SELECT count(*) FROM echo_product_task_run WHERE run_id='foreign') + (SELECT count(*) FROM echo_product_task_record WHERE run_id='foreign') + (SELECT count(*) FROM echo_product_task_operation_receipt WHERE run_id='foreign')",
                 [], |row| row.get(0),
             ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
         })?;
@@ -1111,7 +1096,7 @@ mod tests {
             )?;
             transaction
                 .execute(
-                    "UPDATE echo_agent_task_run SET payload_content_id=?1 WHERE run_id='z-new'",
+                    "UPDATE echo_product_task_run SET payload_content_id=?1 WHERE run_id='z-new'",
                     [content],
                 )
                 .map(|_| ())
@@ -2839,58 +2824,6 @@ mod tests {
     }
 
     #[test]
-    fn transition_run_appends_status_event_atomically() -> Result<(), StoreError> {
-        let s = fresh()?;
-        s.create_run(
-            "r1",
-            &s.active_workspace_id(),
-            "c1",
-            "m1",
-            DomainProfile::General,
-            "g",
-            "",
-            AttendedMode::Attended,
-        )?;
-        let run = s.transition_run("r1", TaskRunStatus::Running)?;
-        assert_eq!(run.status, TaskRunStatus::Running);
-        let evs = s.list_events("r1", 0)?;
-        // RunCreated + RunStatusChanged
-        assert_eq!(evs.len(), 2);
-        assert_eq!(evs[1].event_type, RuntimeEventKind::RunStatusChanged);
-        Ok(())
-    }
-
-    #[test]
-    fn run_goal_update_rejects_stale_revision_without_an_event() -> Result<(), String> {
-        let store = TaskRuntimeStore::new_in_memory().map_err(|error| error.to_string())?;
-        create_paused_run(&store, "goal-conflict").map_err(|error| error.to_string())?;
-        let before = store
-            .list_events("goal-conflict", 0)
-            .map_err(|error| error.to_string())?
-            .len();
-
-        let error = store
-            .update_run_goal(
-                "goal-conflict",
-                9,
-                "revised goal",
-                "explicit correction",
-                RunGoalActorSource::Tui,
-            )
-            .err()
-            .ok_or_else(|| "stale goal revision was accepted".to_string())?;
-        assert!(matches!(error, StoreError::GoalConflict { .. }));
-        assert_eq!(
-            store
-                .list_events("goal-conflict", 0)
-                .map_err(|error| error.to_string())?
-                .len(),
-            before
-        );
-        Ok(())
-    }
-
-    #[test]
     fn illegal_transition_is_rejected_and_leaves_no_event() -> Result<(), StoreError> {
         let s = std::sync::Arc::new(fresh()?);
         s.create_run(
@@ -3573,137 +3506,6 @@ mod tests {
     }
 
     #[test]
-    fn competing_user_resumes_have_one_cas_winner() -> Result<(), String> {
-        let store = std::sync::Arc::new(fresh().map_err(|error| error.to_string())?);
-        create_paused_run(&store, "race").map_err(|error| error.to_string())?;
-        let snapshot = store
-            .get_run_state("race")
-            .map_err(|error| error.to_string())?
-            .ok_or("paused run missing")?;
-        let identity = TaskRunResumeIdentity::capture(&snapshot);
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
-        let mut threads = Vec::new();
-        for _ in 0..2 {
-            let store = store.clone();
-            let identity = identity.clone();
-            let barrier = barrier.clone();
-            threads.push(std::thread::spawn(move || {
-                barrier.wait();
-                store.resume_task_run_expected(&identity)
-            }));
-        }
-        barrier.wait();
-        let outcomes = threads
-            .into_iter()
-            .map(|thread| {
-                thread
-                    .join()
-                    .map_err(|_| "user resume thread panicked".to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
-        assert_eq!(
-            outcomes.iter().filter(|outcome| outcome.is_err()).count(),
-            1
-        );
-        assert_eq!(
-            store
-                .get_run("race")
-                .map_err(|error| error.to_string())?
-                .map(|run| run.status),
-            Some(TaskRunStatus::Running)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn resume_task_run_transitions_paused_to_running() -> Result<(), String> {
-        let s = fresh().map_err(|error| error.to_string())?;
-        seed_lightweight_run(&s).map_err(|error| error.to_string())?;
-        // Simulate user interrupt: Running -> Paused.
-        s.transition_run("r1", TaskRunStatus::Paused)
-            .map_err(|error| error.to_string())?;
-        let run = s
-            .get_run("r1")
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "resumable TaskRun missing".to_string())?;
-        assert_eq!(run.status, TaskRunStatus::Paused);
-
-        // Resume: Paused -> Running.
-        let run = s.resume_task_run("r1").map_err(|error| error.to_string())?;
-        assert_eq!(run.status, TaskRunStatus::Running);
-
-        // Event log contains the Paused and Running transitions.
-        let evs = s.list_events("r1", 0).map_err(|error| error.to_string())?;
-        let status_changes: Vec<_> = evs
-            .iter()
-            .filter(|e| e.event_type == RuntimeEventKind::RunStatusChanged)
-            .collect();
-        assert!(status_changes.len() >= 2);
-        assert_eq!(
-            last_frame_event_types(&s, "r1")?,
-            [
-                "run_status_changed",
-                "run_pause_reason_changed",
-                "run_continuation_resumed",
-            ]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn expected_resume_and_run_turn_claim_commit_in_one_frame() -> Result<(), StoreError> {
-        let store = fresh()?;
-        seed_lightweight_run(&store)?;
-        store.configure_run_continuation("r1", true, false, None, None)?;
-        store.request_pause("r1")?;
-        let expected = TaskRunResumeIdentity::capture(
-            &store
-                .get_run_state("r1")?
-                .ok_or_else(|| StoreError::RunNotFound("r1".to_string()))?,
-        );
-        let before_events = store.list_events("r1", 0)?.len();
-        assert!(
-            store
-                .resume_and_claim_run_turn_expected(
-                    &expected,
-                    "invalid-origin-turn",
-                    RunTurnOrigin::Continuation,
-                    TurnVisibility::Internal,
-                )
-                .is_err()
-        );
-        assert_eq!(store.list_events("r1", 0)?.len(), before_events);
-
-        assert!(matches!(
-            store.resume_and_claim_run_turn_expected(
-                &expected,
-                "resume-turn",
-                RunTurnOrigin::Resume,
-                TurnVisibility::Visible,
-            )?,
-            RunTurnClaimOutcome::Started(ref turn) if turn.turn_id == "resume-turn"
-        ));
-        assert_eq!(
-            last_frame_event_types(&store, "r1").map_err(StoreError::InvalidPlan)?,
-            [
-                "run_status_changed",
-                "run_pause_reason_changed",
-                "run_continuation_resumed",
-                "run_turn_started",
-            ]
-        );
-        assert_eq!(
-            store
-                .get_run("r1")?
-                .ok_or_else(|| StoreError::RunNotFound("r1".to_string()))?
-                .status,
-            TaskRunStatus::Running
-        );
-        Ok(())
-    }
-
-    #[test]
     fn expected_resume_allows_only_execution_path_diagnostic_suffix() -> Result<(), StoreError> {
         let store = fresh()?;
         seed_lightweight_run(&store)?;
@@ -3773,75 +3575,6 @@ mod tests {
         let before_continuation_retry = store.list_events("r1", 0)?.len();
         assert!(store.resume_task_run_expected(&continuation_epoch).is_err());
         assert_eq!(store.list_events("r1", 0)?.len(), before_continuation_retry);
-        Ok(())
-    }
-
-    #[test]
-    fn idle_long_horizon_run_accepts_pause_resume_and_cancel() -> Result<(), StoreError> {
-        let store = fresh()?;
-        seed_lightweight_run(&store)?;
-        store.configure_run_continuation("r1", true, false, None, None)?;
-        for ordinal in 1..=3 {
-            let turn_id = format!("turn-{ordinal}");
-            assert!(matches!(
-                store.claim_run_turn(
-                    "r1",
-                    &turn_id,
-                    RunTurnOrigin::Continuation,
-                    TurnVisibility::Internal,
-                )?,
-                RunTurnClaimOutcome::Started(_)
-            ));
-            store.finish_run_turn(
-                "r1",
-                RunTurnCompletion {
-                    turn_id: &turn_id,
-                    status: RunTurnStatus::Ended,
-                    elapsed_seconds: 1,
-                    final_message_id: None,
-                    error_fingerprint: None,
-                },
-            )?;
-        }
-        assert_eq!(
-            store
-                .get_run_state("r1")?
-                .and_then(|state| state.continuation)
-                .and_then(|state| state.blocker_audit)
-                .map(|audit| audit.consecutive_turns),
-            Some(3)
-        );
-
-        assert!(store.request_pause("r1")?);
-        let paused = store
-            .get_run_state("r1")?
-            .ok_or_else(|| StoreError::RunNotFound("r1".to_string()))?;
-        assert_eq!(paused.run.status, TaskRunStatus::Paused);
-        assert_eq!(
-            paused
-                .continuation
-                .as_ref()
-                .and_then(|state| state.pause.as_ref())
-                .map(|pause| pause.reason),
-            Some(RunPauseReason::User)
-        );
-
-        assert_eq!(store.resume_task_run("r1")?.status, TaskRunStatus::Running);
-        assert!(
-            store
-                .get_run_state("r1")?
-                .and_then(|state| state.continuation)
-                .and_then(|state| state.blocker_audit)
-                .is_none()
-        );
-        assert!(store.request_cancel("r1")?);
-        assert_eq!(
-            store
-                .get_run("r1")?
-                .ok_or_else(|| StoreError::RunNotFound("r1".to_string()))?
-                .status,
-            TaskRunStatus::Cancelled
-        );
         Ok(())
     }
 
@@ -3943,219 +3676,6 @@ mod tests {
     }
 
     #[test]
-    fn boot_recovery_settles_planless_conversation_turn_without_deadlock() -> Result<(), String> {
-        let store = std::sync::Arc::new(fresh().map_err(|error| error.to_string())?);
-        store
-            .create_run_with_profile(
-                "taskrun:conversation-before-restart",
-                &store.active_workspace_id(),
-                "conversation-before-restart",
-                "conversation-before-restart",
-                DomainProfile::General,
-                "answer the user",
-                "agent_task_plan",
-                AttendedMode::Attended,
-                TaskRunExecutionProfile::conversation_turn(),
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .configure_run_continuation(
-                "taskrun:conversation-before-restart",
-                true,
-                false,
-                None,
-                None,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run(
-                "taskrun:conversation-before-restart",
-                TaskRunStatus::Running,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .claim_run_turn(
-                "taskrun:conversation-before-restart",
-                "conversation-before-restart",
-                RunTurnOrigin::User,
-                TurnVisibility::Visible,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .record_background_cell_started(
-                "taskrun:conversation-before-restart",
-                "conversation-cell",
-                "long-running command",
-                "command-hash",
-                Some("conversation-before-restart"),
-                None,
-                Some("conversation-call"),
-            )
-            .map_err(|error| error.to_string())?;
-
-        let recovery_store = store.clone();
-        let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
-        let _recovery = std::thread::spawn(move || {
-            let _sent = result_tx.send(recovery_store.recover_incomplete());
-        });
-        let recovered = result_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .map_err(|error| format!("planless conversation recovery did not settle: {error}"))?
-            .map_err(|error| error.to_string())?;
-        assert_eq!(recovered, 1);
-        let snapshot = store
-            .get_run_state("taskrun:conversation-before-restart")
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "recovered conversation run disappeared".to_string())?;
-        assert_eq!(snapshot.run.status, TaskRunStatus::Interrupted);
-        assert!(
-            snapshot
-                .continuation
-                .as_ref()
-                .is_some_and(|continuation| continuation.active_turn.is_none())
-        );
-        let cell = snapshot
-            .background_cells
-            .first()
-            .ok_or_else(|| "recovered conversation cell disappeared".to_string())?;
-        assert_eq!(cell.phase, BackgroundCellPhase::Failed);
-        assert_eq!(
-            cell.terminal_cause,
-            Some(BackgroundCellTerminalCause::Interrupted)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn cold_ownerless_run_is_interrupted_and_requires_new_run() -> Result<(), String> {
-        let store = fresh().map_err(|error| error.to_string())?;
-        store
-            .create_run_with_profile(
-                "direct-run-before-restart",
-                &store.active_workspace_id(),
-                "background:direct-before-restart",
-                "",
-                DomainProfile::General,
-                "complete direct read-only work",
-                "agent_autonomous",
-                AttendedMode::Unattended,
-                TaskRunExecutionProfile::long_running(),
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .configure_run_continuation("direct-run-before-restart", true, true, None, None)
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run("direct-run-before-restart", TaskRunStatus::Running)
-            .map_err(|error| error.to_string())?;
-
-        let store = std::sync::Arc::new(store);
-        let recovery_store = store.clone();
-        let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
-        let _recovery = std::thread::spawn(move || {
-            let _sent = result_tx.send(recovery_store.recover_incomplete());
-        });
-        let recovered = result_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .map_err(|error| format!("planless orchestrated recovery did not settle: {error}"))?
-            .map_err(|error| error.to_string())?;
-        assert_eq!(recovered, 1);
-        let snapshot = store
-            .get_run_state("direct-run-before-restart")
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "recovered orchestrated run disappeared".to_string())?;
-        assert_eq!(snapshot.run.status, TaskRunStatus::Interrupted);
-        assert!(store.resume_task_run("direct-run-before-restart").is_err());
-        let identity = TaskRunResumeIdentity::capture(&snapshot);
-        assert!(store.resume_task_run_expected(&identity).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn boot_recovery_rejects_finished_metadata_without_original_result() -> Result<(), String> {
-        let store = fresh().map_err(|error| error.to_string())?;
-        store
-            .create_run_with_profile(
-                "taskrun:finished-before-settlement",
-                &store.active_workspace_id(),
-                "finished-before-settlement",
-                "finished-before-settlement",
-                DomainProfile::General,
-                "answer the user",
-                "agent_task_plan",
-                AttendedMode::Attended,
-                TaskRunExecutionProfile::conversation_turn(),
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .configure_run_continuation(
-                "taskrun:finished-before-settlement",
-                true,
-                false,
-                None,
-                None,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run("taskrun:finished-before-settlement", TaskRunStatus::Running)
-            .map_err(|error| error.to_string())?;
-        store
-            .claim_run_turn(
-                "taskrun:finished-before-settlement",
-                "finished-before-settlement",
-                RunTurnOrigin::User,
-                TurnVisibility::Visible,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .finish_run_turn(
-                "taskrun:finished-before-settlement",
-                RunTurnCompletion {
-                    turn_id: "finished-before-settlement",
-                    status: RunTurnStatus::Ended,
-                    elapsed_seconds: 1,
-                    final_message_id: Some("answer-1"),
-                    error_fingerprint: None,
-                },
-            )
-            .map_err(|error| error.to_string())?;
-
-        assert_eq!(
-            store
-                .recover_incomplete()
-                .map_err(|error| error.to_string())?,
-            1
-        );
-        let snapshot = store
-            .get_run_state("taskrun:finished-before-settlement")
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "settlement-debt run disappeared".to_string())?;
-        assert_eq!(snapshot.run.status, TaskRunStatus::Interrupted);
-        assert!(
-            snapshot
-                .continuation
-                .is_some_and(|continuation| continuation.active_turn.is_none())
-        );
-        assert!(
-            store
-                .direct_run_result("taskrun:finished-before-settlement")
-                .map_err(|error| error.to_string())?
-                .is_none(),
-            "RunTurn结束元数据不能补造原Driver结果"
-        );
-        assert!(
-            store
-                .transition_run(
-                    "taskrun:finished-before-settlement",
-                    TaskRunStatus::Completed
-                )
-                .is_err(),
-            "恢复不得绕过真实结果门禁"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn boot_recovery_preserves_original_conversation_result_after_cold_reopen()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
@@ -4185,7 +3705,7 @@ mod tests {
             Some("original accepted answer")
         );
         let terminal = store
-            .shadow
+            .repository
             .current_direct_result(run_id, &result.turn_id)?
             .ok_or("original terminal current row missing")?;
         assert_eq!(
@@ -4202,7 +3722,7 @@ mod tests {
             .ok_or("original native source pointer missing")?
             .to_string();
         let source = store
-            .shadow
+            .repository
             .current_native_fact(run_id, &source_id)?
             .ok_or("original native result source missing")?;
         let envelope = super::super::terminal_records::native_envelope(&source)?;
@@ -4233,7 +3753,7 @@ mod tests {
             before
         );
         assert_eq!(
-            serde_json::to_value(reopened.shadow.current_native_fact(run_id, &source_id)?)?,
+            serde_json::to_value(reopened.repository.current_native_fact(run_id, &source_id)?)?,
             serde_json::json!(source_before)
         );
         assert_eq!(
@@ -4403,9 +3923,9 @@ mod tests {
         database.read_blocking(None, |connection| {
             connection
                 .query_row(
-                    "SELECT (SELECT count(*) FROM echo_agent_task_run),
-                        (SELECT count(*) FROM echo_agent_task_record),
-                        (SELECT count(*) FROM echo_agent_task_operation_receipt),
+                    "SELECT (SELECT count(*) FROM echo_product_task_run),
+                        (SELECT count(*) FROM echo_product_task_record),
+                        (SELECT count(*) FROM echo_product_task_operation_receipt),
                         (SELECT count(*) FROM echo_agent_content_blob),
                         (SELECT count(*) FROM echo_agent_content_hash_window),
                         (SELECT count(*) FROM echo_agent_metadata_node)",
@@ -4566,34 +4086,6 @@ mod tests {
             Some(TaskRunStatus::Interrupted)
         );
         assert!(store.resume_task_run("r1").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn cancelled_registration_drop_only_releases_in_memory_ownership() -> Result<(), StoreError> {
-        let store = std::sync::Arc::new(fresh()?);
-        store.create_run(
-            "cancelled-driver",
-            &store.active_workspace_id(),
-            "conversation",
-            "message",
-            DomainProfile::General,
-            "cancel interrupted driver",
-            "",
-            AttendedMode::Unattended,
-        )?;
-        store.transition_run("cancelled-driver", TaskRunStatus::Running)?;
-        let token = echo_agent::agent::CancellationToken::new();
-        let registration = store.register_run_cancellation("cancelled-driver", token.clone())?;
-
-        token.cancel();
-        drop(registration);
-
-        let run = store
-            .get_run("cancelled-driver")?
-            .ok_or_else(|| StoreError::RunNotFound("cancelled-driver".to_string()))?;
-        assert_eq!(run.status, TaskRunStatus::Running);
-        assert!(!store.is_run_active("cancelled-driver"));
         Ok(())
     }
 

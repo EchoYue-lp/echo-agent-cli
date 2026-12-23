@@ -11,8 +11,8 @@ use echo_agent::sqlite::{
 use serde::Serialize;
 
 use super::super::event_rebuild::{EventFoldResidual, EventFoldState};
-use super::super::file_shadow::ShadowError;
 use super::super::types::{BackgroundCellState, RuntimeTaskEvent, TaskRun};
+use super::records::ShadowError;
 use super::state::{
     TaskRecordKind, TaskRuntimeAuthorityRecord, TaskRuntimeCurrentState, TaskRuntimeDeletion,
 };
@@ -128,7 +128,7 @@ fn decode_json<T: serde::de::DeserializeOwned>(
 
 // Bind a decoded current value to the row that selected it. A valid content
 // hash alone cannot detect a local bug that attaches another entity's blob.
-const RUN_HEADER_COLUMNS: &str = "r.run_id,r.workspace_id,r.conversation_id,r.status,r.revision,r.goal_revision,r.payload_content_id,r.created_at,r.updated_at";
+const RUN_HEADER_COLUMNS: &str = "r.run_id,r.workspace_id,r.conversation_id,r.status,r.revision,goal.goal_revision,r.payload_content_id,r.created_at,r.updated_at";
 
 struct RunHeader {
     run_id: String,
@@ -200,7 +200,7 @@ fn read_run_owner_header_in_connection(
     let Some((header, codec, recorded_length, physical_length, sha256, deleted)) = selected else {
         let foreign: Option<String> = connection
             .query_row(
-                "SELECT workspace_id FROM echo_agent_task_run WHERE run_id=?1",
+                "SELECT workspace_id FROM echo_product_task_run WHERE run_id=?1",
                 [run_id],
                 |row| row.get(0),
             )
@@ -234,7 +234,7 @@ fn read_run_owner_header_in_connection(
     read_sequence(header.goal_revision.clone())?;
     type AuthorityContentRow = (Option<String>, Option<i64>, Option<i64>, Option<Vec<u8>>);
     let authority: Option<AuthorityContentRow> = connection.query_row(
-        "SELECT b.codec,b.byte_length,length(b.payload),b.sha256 FROM echo_agent_task_record a LEFT JOIN echo_agent_content_blob b ON b.content_id=a.payload_content_id WHERE a.run_id=?1 AND a.record_kind='authority' AND a.record_id='current'",
+        "SELECT b.codec,b.byte_length,length(b.payload),b.sha256 FROM echo_product_task_record a LEFT JOIN echo_agent_content_blob b ON b.content_id=a.payload_content_id WHERE a.run_id=?1 AND a.record_kind='authority' AND a.record_id='current'",
         [run_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
     ).optional().map_err(|error|sql_error("point-select TaskRuntime owner authority header",error))?;
     let Some((codec, length, physical, sha)) = authority else {
@@ -251,7 +251,7 @@ fn read_run_owner_header_in_connection(
             "TaskRuntime run {run_id} has invalid current authority content metadata"
         )));
     }
-    let extra:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='authority' AND record_id<>'current')",[run_id],|row|row.get(0))
+    let extra:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM echo_product_task_record WHERE run_id=?1 AND record_kind='authority' AND record_id<>'current')",[run_id],|row|row.get(0))
         .map_err(|error|sql_error("check current owner authority cardinality",error))?;
     if extra {
         return Err(ShadowError::Decode(format!(
@@ -279,7 +279,7 @@ fn read_run_owner_header_in_connection(
 #[cfg(any(feature = "channels", test))]
 pub(super) fn run_owner_point_query() -> String {
     format!(
-        "SELECT {RUN_HEADER_COLUMNS},b.codec,b.byte_length,length(b.payload),b.sha256,EXISTS(SELECT 1 FROM echo_agent_task_record d WHERE d.run_id=r.run_id AND d.record_kind='deletion') FROM echo_agent_task_run r LEFT JOIN echo_agent_content_blob b ON b.content_id=r.payload_content_id WHERE r.run_id=?1 AND r.workspace_id=?2"
+        "SELECT {RUN_HEADER_COLUMNS},b.codec,b.byte_length,length(b.payload),b.sha256,EXISTS(SELECT 1 FROM echo_product_task_record d WHERE d.run_id=r.run_id AND d.record_kind='deletion') FROM echo_product_task_run r LEFT JOIN echo_product_task_goal goal ON goal.run_id=r.run_id LEFT JOIN echo_agent_content_blob b ON b.content_id=r.payload_content_id WHERE r.run_id=?1 AND r.workspace_id=?2"
     )
 }
 
@@ -309,7 +309,7 @@ impl RunHeader {
         self.validate_run(&run)?;
         let goal_reference: String = connection
             .query_row(
-                "SELECT goal_content_id FROM echo_agent_task_run WHERE run_id=?1 AND workspace_id=?2",
+                "SELECT goal_content_id FROM echo_product_task_run r JOIN echo_product_task_goal USING(run_id) WHERE r.run_id=?1 AND r.workspace_id=?2",
                 params![self.run_id, self.workspace_id],
                 |row| row.get(0),
             )
@@ -360,7 +360,7 @@ fn read_run_header(
 ) -> Result<Option<RunHeader>, ShadowError> {
     let header = connection
         .query_row(
-            &format!("SELECT {RUN_HEADER_COLUMNS} FROM echo_agent_task_run r WHERE r.run_id=?1"),
+            &format!("SELECT {RUN_HEADER_COLUMNS} FROM echo_product_task_run r LEFT JOIN echo_product_task_goal goal ON goal.run_id=r.run_id WHERE r.run_id=?1"),
             [run_id],
             RunHeader::from_row,
         )
@@ -384,8 +384,8 @@ pub(crate) fn visit_snapshot_attachments(
     mut visit: impl FnMut(&std::path::Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut statement = connection.prepare(&format!(
-        "SELECT {RUN_HEADER_COLUMNS} FROM echo_agent_task_run r
-         WHERE NOT EXISTS (SELECT 1 FROM echo_agent_task_record d
+        "SELECT {RUN_HEADER_COLUMNS} FROM echo_product_task_run r LEFT JOIN echo_product_task_goal goal ON goal.run_id=r.run_id
+         WHERE NOT EXISTS (SELECT 1 FROM echo_product_task_record d
                            WHERE d.run_id = r.run_id AND d.record_kind = ?1)"
     ))?;
     let rows = statement.query_map([TaskRecordKind::Deletion.as_str()], RunHeader::from_row)?;
@@ -402,8 +402,8 @@ pub(crate) fn visit_snapshot_run_command_cells(
     mut visit: impl FnMut(&BackgroundCellState) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut statement = connection.prepare(
-        "SELECT r.run_id, r.workspace_id FROM echo_agent_task_run r
-         WHERE NOT EXISTS (SELECT 1 FROM echo_agent_task_record d
+        "SELECT r.run_id, r.workspace_id FROM echo_product_task_run r
+         WHERE NOT EXISTS (SELECT 1 FROM echo_product_task_record d
                            WHERE d.run_id = r.run_id AND d.record_kind = ?1)",
     )?;
     let mut rows = statement.query([TaskRecordKind::Deletion.as_str()])?;
@@ -430,10 +430,10 @@ pub(crate) fn visit_snapshot_run_artifact_paths(
     use super::super::types::Artifact;
 
     let mut statement = connection.prepare(
-        "SELECT r.run_id FROM echo_agent_task_run r
-         WHERE NOT EXISTS (SELECT 1 FROM echo_agent_task_record d
+        "SELECT r.run_id FROM echo_product_task_run r
+         WHERE NOT EXISTS (SELECT 1 FROM echo_product_task_record d
                            WHERE d.run_id = r.run_id AND d.record_kind = ?1)
-           AND EXISTS (SELECT 1 FROM echo_agent_task_record a
+           AND EXISTS (SELECT 1 FROM echo_product_task_record a
                        WHERE a.run_id = r.run_id AND a.record_kind = 'artifact')",
     )?;
     let mut rows = statement.query([TaskRecordKind::Deletion.as_str()])?;
@@ -459,7 +459,7 @@ fn load_authority_record(
     header: &RunHeader,
 ) -> Result<TaskRuntimeAuthorityRecord, ShadowError> {
     let mut statement = connection.prepare(
-        "SELECT record_id,position,payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='authority' ORDER BY record_id LIMIT 2",
+        "SELECT record_id,position,payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind='authority' ORDER BY record_id LIMIT 2",
     ).map_err(|error| sql_error("prepare TaskRuntime authority read", error))?;
     let mut rows = statement
         .query([&header.run_id])
@@ -608,11 +608,11 @@ pub(crate) fn terminal_runs_with_unsettled_owners(
 ) -> Result<Vec<String>, ShadowError> {
     read_with(database, |connection| {
         let mut statement = connection.prepare(
-            "SELECT r.run_id FROM echo_agent_task_run r
-             LEFT JOIN echo_agent_task_record f
+            "SELECT r.run_id FROM echo_product_task_run r
+             LEFT JOIN echo_product_task_record f
                ON f.run_id = r.run_id AND f.record_kind = 'fold_residual' AND f.record_id = 'current'
              WHERE r.workspace_id = ?1 AND r.status IN ('completed','failed','cancelled','interrupted')
-               AND NOT EXISTS (SELECT 1 FROM echo_agent_task_record d
+               AND NOT EXISTS (SELECT 1 FROM echo_product_task_record d
                                WHERE d.run_id = r.run_id AND d.record_kind = 'deletion')
                AND f.status IS NOT 'settled'",
         ).map_err(|error| sql_error("prepare terminal Run recovery query", error))?;
@@ -636,7 +636,7 @@ fn load_current_in_connection(
     let authority = load_authority_record(connection, &header)?;
     let mut residual = None;
     let mut deletion = None;
-    let mut statement=connection.prepare("SELECT record_kind,record_id,position,payload_content_id,status FROM echo_agent_task_record WHERE run_id=?1 AND record_kind IN ('fold_residual','deletion') ORDER BY record_kind,record_id LIMIT 3")
+    let mut statement=connection.prepare("SELECT record_kind,record_id,position,payload_content_id,status FROM echo_product_task_record WHERE run_id=?1 AND record_kind IN ('fold_residual','deletion') ORDER BY record_kind,record_id LIMIT 3")
             .map_err(|error|sql_error("prepare current runtime detail",error))?;
     let rows = statement
         .query_map([run_id], |row| {
@@ -750,7 +750,7 @@ pub(crate) fn validate_restore_run(
         "restored Run database identity/generation differs from the inspected component"
     );
     let scope: String = connection.query_row(
-        "SELECT workspace_id FROM echo_agent_task_run WHERE run_id=?1",
+        "SELECT workspace_id FROM echo_product_task_run WHERE run_id=?1",
         [run_id],
         |row| row.get(0),
     )?;
@@ -764,7 +764,7 @@ pub(crate) fn validate_restore_run(
         "restored Run has an empty current authority"
     );
     let visible: bool = connection.query_row(
-        "SELECT visible_in_task_ui FROM echo_agent_task_run WHERE run_id=?1",
+        "SELECT visible_in_task_ui FROM echo_product_task_run WHERE run_id=?1",
         [run_id],
         |row| row.get(0),
     )?;
@@ -798,7 +798,7 @@ fn validate_restore_receipts(
     head: u64,
     deleted: bool,
 ) -> anyhow::Result<()> {
-    let mut statement = connection.prepare("SELECT operation_id,request_digest,resulting_revision,result_content_id FROM echo_agent_task_operation_receipt WHERE run_id=?1 ORDER BY operation_id")?;
+    let mut statement = connection.prepare("SELECT operation_id,request_digest,resulting_revision,result_content_id FROM echo_product_task_operation_receipt WHERE run_id=?1 ORDER BY operation_id")?;
     let mut rows = statement.query([&owner.owner_run_id])?;
     let mut has_current = false;
     while let Some(row) = rows.next()? {
@@ -880,7 +880,7 @@ pub(crate) fn validate_restore_record(
         .ok_or_else(|| anyhow::anyhow!("restored record lost original Run"))?;
     let authority = load_authority_record(connection, &header)?;
     let (status, position, reference): (Option<String>,Vec<u8>,String) = connection.query_row(
-        "SELECT status,position,payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id=?3",
+        "SELECT status,position,payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id=?3",
         params![owner.owner_run_id,kind,id], |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
     )?;
     let position = read_sequence(position)?;
@@ -943,14 +943,12 @@ pub(crate) fn validate_restore_record(
         }
         "raw_input" => {
             let value: serde_json::Value = decode_content(connection, &reference)?;
-            let (sequence, _, _) = super::super::history_projection::parse_stored_raw_input_record(
-                &value,
-                &owner.owner_run_id,
-            )
-            .map_err(anyhow::Error::msg)?;
+            let (sequence, _, _) =
+                super::records::parse_stored_raw_input_record(&value, &owner.owner_run_id)
+                    .map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
                 sequence == position
-                    && id == super::super::history_projection::raw_input_record_id(sequence)
+                    && id == super::records::raw_input_record_id(sequence)
                     && status.is_none(),
                 "restored raw input changed original row identity/position"
             );
@@ -966,7 +964,7 @@ pub(crate) fn validate_restore_record(
                 ),
                 None => ("weixin-none".into(), "none"),
             };
-            let count:i64=connection.query_row("SELECT count(*) FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='admission'",[&owner.owner_run_id],|row|row.get(0))?;
+            let count:i64=connection.query_row("SELECT count(*) FROM echo_product_task_record WHERE run_id=?1 AND record_kind='admission'",[&owner.owner_run_id],|row|row.get(0))?;
             anyhow::ensure!(
                 id == expected_id && status.as_deref() == Some(expected_status) && count == 1,
                 "restored frozen admission changed original identity/status"
@@ -1005,7 +1003,7 @@ pub(crate) fn validate_restore_record(
                 "restored result notice changed its original identity/status/head"
             );
             let admission: i64 = connection.query_row(
-                "SELECT count(*) FROM echo_agent_task_record \
+                "SELECT count(*) FROM echo_product_task_record \
                  WHERE run_id=?1 AND record_kind='admission' AND record_id=?2 AND status='notification'",
                 params![owner.owner_run_id, id],
                 |row| row.get(0),
@@ -1154,7 +1152,7 @@ fn validate_restore_body_pin(
     } else {
         source_id
     };
-    let (source_position,source_reference):(Vec<u8>,String)=connection.query_row("SELECT position,payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id=?3",params![owner.owner_run_id,expected,original_id],|row|Ok((row.get(0)?,row.get(1)?)))?;
+    let (source_position,source_reference):(Vec<u8>,String)=connection.query_row("SELECT position,payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id=?3",params![owner.owner_run_id,expected,original_id],|row|Ok((row.get(0)?,row.get(1)?)))?;
     anyhow::ensure!(
         read_sequence(source_position)? == position,
         "restored body pin changed original event position"
@@ -1193,7 +1191,7 @@ fn lookup_receipt(
     connection
         .query_row(
             "SELECT request_digest, resulting_revision, result_content_id \
-             FROM echo_agent_task_operation_receipt WHERE run_id = ?1 AND operation_id = ?2",
+             FROM echo_product_task_operation_receipt WHERE run_id = ?1 AND operation_id = ?2",
             params![run_id, operation_id],
             |row| {
                 Ok((
@@ -1304,7 +1302,7 @@ fn lookup_replay(
 fn current_revision(connection: &Connection, run_id: &str) -> Result<Option<u64>, ShadowError> {
     connection
         .query_row(
-            "SELECT revision FROM echo_agent_task_run WHERE run_id = ?1",
+            "SELECT revision FROM echo_product_task_run WHERE run_id = ?1",
             params![run_id],
             |row| row.get::<_, Vec<u8>>(0),
         )
@@ -1317,7 +1315,7 @@ fn current_revision(connection: &Connection, run_id: &str) -> Result<Option<u64>
 fn assert_not_deleted(connection: &Connection, run_id: &str) -> Result<(), ShadowError> {
     let deleted: Option<String> = connection
         .query_row(
-            "SELECT record_id FROM echo_agent_task_record WHERE run_id = ?1 AND record_kind = ?2",
+            "SELECT record_id FROM echo_product_task_record WHERE run_id = ?1 AND record_kind = ?2",
             params![run_id, TaskRecordKind::Deletion.as_str()],
             |row| row.get(0),
         )
@@ -1355,8 +1353,8 @@ pub(super) fn commit(
         let previous = connection
             .query_row(
                 &format!(
-                    "SELECT {RUN_HEADER_COLUMNS},r.goal_content_id,r.visible_in_task_ui
-                          FROM echo_agent_task_run r WHERE r.run_id=?1"
+                    "SELECT {RUN_HEADER_COLUMNS},goal.goal_content_id,r.visible_in_task_ui
+                          FROM echo_product_task_run r LEFT JOIN echo_product_task_goal goal ON goal.run_id=r.run_id WHERE r.run_id=?1"
                 ),
                 [run_id],
                 |row| {
@@ -1437,27 +1435,66 @@ fn persist_state(
             && old.updated_at == updated;
         let changed = if same {
             connection.execute(
-                "UPDATE echo_agent_task_run SET revision=?2 WHERE run_id=?1 AND revision=?3",
-                params![run_id, sequence_blob(next.revision), sequence_blob(request.expected_revision)],
+                "UPDATE echo_product_task_run SET revision=?2 WHERE run_id=?1 AND revision=?3",
+                params![
+                    run_id,
+                    sequence_blob(next.revision),
+                    sequence_blob(request.expected_revision)
+                ],
             )
         } else {
             connection.execute(
-                "UPDATE echo_agent_task_run SET status=?2,visible_in_task_ui=?3,revision=?4,
-                 goal_content_id=?5,goal_revision=?6,payload_content_id=?7,created_at=?8,updated_at=?9
-                 WHERE run_id=?1 AND revision=?10",
-                params![run_id, run.status.as_str(), visible, sequence_blob(next.revision), goal_content_id,
-                        sequence_blob(run.goal_revision), run_content_id, created, updated, sequence_blob(request.expected_revision)],
+                "UPDATE echo_product_task_run SET status=?2,visible_in_task_ui=?3,revision=?4,
+                 payload_content_id=?5,created_at=?6,updated_at=?7
+                 WHERE run_id=?1 AND revision=?8",
+                params![
+                    run_id,
+                    run.status.as_str(),
+                    visible,
+                    sequence_blob(next.revision),
+                    run_content_id,
+                    created,
+                    updated,
+                    sequence_blob(request.expected_revision)
+                ],
             )
-        }.map_err(|error| sql_error("update current Run header",error))?;
+        }
+        .map_err(|error| sql_error("update current Run header", error))?;
         if changed != 1 {
             return Err(ShadowError::Decode(
                 "current Run revision changed during commit".into(),
             ));
         }
+        if previous.goal_content_id != goal_content_id
+            || old.goal_revision != sequence_blob(run.goal_revision)
+        {
+            let changed = connection
+                .execute(
+                    "UPDATE echo_product_task_goal SET goal_content_id=?2,goal_revision=?3
+                 WHERE run_id=?1 AND goal_content_id=?4 AND goal_revision=?5",
+                    params![
+                        run_id,
+                        goal_content_id,
+                        sequence_blob(run.goal_revision),
+                        previous.goal_content_id,
+                        old.goal_revision
+                    ],
+                )
+                .map_err(|error| sql_error("update current Goal", error))?;
+            if changed != 1 {
+                return Err(ShadowError::Decode(
+                    "current Goal changed during commit".into(),
+                ));
+            }
+        }
     } else {
-        connection.execute("INSERT INTO echo_agent_task_run(run_id,workspace_id,conversation_id,status,visible_in_task_ui,revision,goal_content_id,goal_revision,payload_content_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![run_id,run.workspace_id,run.conversation_id,run.status.as_str(),visible,sequence_blob(next.revision),goal_content_id,sequence_blob(run.goal_revision),run_content_id,created,updated])
+        connection.execute("INSERT INTO echo_product_task_run(run_id,workspace_id,conversation_id,status,visible_in_task_ui,revision,payload_content_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![run_id,run.workspace_id,run.conversation_id,run.status.as_str(),visible,sequence_blob(next.revision),run_content_id,created,updated])
             .map_err(|error|sql_error("insert current Run header",error))?;
+        connection.execute(
+            "INSERT INTO echo_product_task_goal(run_id,goal_content_id,goal_revision) VALUES(?1,?2,?3)",
+            params![run_id,goal_content_id,sequence_blob(run.goal_revision)],
+        ).map_err(|error|sql_error("insert current Goal",error))?;
     }
     let residual_record = RunResidualRecord {
         run_id: run_id.to_string(),
@@ -1466,7 +1503,12 @@ fn persist_state(
         value: next.fold.residual_ref(),
     };
     let owner_status = residual_owner_status(
-        residual_record.value.physical_owner_intents.is_empty(),
+        residual_record.value.physical_owner_intents.is_empty()
+            && !residual_record
+                .value
+                .background_cells
+                .values()
+                .any(BackgroundCellState::is_active),
         residual_record.value.physical_owner_intent_error.is_none(),
     );
     let residual_content = content(connection, &residual_record)?;
@@ -1583,7 +1625,7 @@ fn persist_state(
                     metadata
                 }
                 None => {
-                    // 保持格式 11 先投影为原事件 JSON 的编码方式。
+                    // 保持格式 12 先投影为原事件 JSON 的编码方式。
                     let value = serde_json::to_value(event).map_err(|error| {
                         ShadowError::Encode(format!("TaskRuntime event record: {error}"))
                     })?;
@@ -1694,7 +1736,7 @@ fn persist_state(
     };
     let _result_content_id = if request.durable_receipt {
         let id = content(connection, &result)?;
-        connection.execute("INSERT INTO echo_agent_task_operation_receipt(run_id,operation_id,request_digest,resulting_revision,result_content_id) VALUES(?1,?2,?3,?4,?5)",
+        connection.execute("INSERT INTO echo_product_task_operation_receipt(run_id,operation_id,request_digest,resulting_revision,result_content_id) VALUES(?1,?2,?3,?4,?5)",
             params![run_id,request.operation_id,request.request_digest.as_slice(),sequence_blob(next.revision),id]).map_err(|error|sql_error("insert current Run operation receipt",error))?;
         id
     } else {
@@ -1717,7 +1759,7 @@ fn load_current_record<T: serde::de::DeserializeOwned>(
     id: &str,
 ) -> Result<Option<T>, ShadowError> {
     let content_id: Option<String> = connection.query_row(
-        "SELECT payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id=?3",
+        "SELECT payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id=?3",
         params![run_id, kind.as_str(), id], |row| row.get(0),
     ).optional().map_err(|error| sql_error("read current TaskRuntime record", error))?;
     content_id
@@ -1747,7 +1789,7 @@ fn load_terminal_record(
     kind: TaskRecordKind,
     id: &str,
 ) -> Result<Option<RuntimeTaskEvent>, ShadowError> {
-    let row=connection.query_row("SELECT status,position,payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id=?3",
+    let row=connection.query_row("SELECT status,position,payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind=?2 AND record_id=?3",
         params![run_id,kind.as_str(),id],|row|Ok((row.get::<_,Option<String>>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,String>(2)?)))
         .optional().map_err(|error|sql_error("read current terminal identity",error))?;
     let Some((status, position, content)) = row else {
@@ -1820,7 +1862,7 @@ pub(crate) fn read_native_final(
         }
         assert_not_deleted(connection, run_id)?;
         let id:Option<String>=connection.query_row(
-            "SELECT record_id FROM echo_agent_task_record WHERE record_kind='native_fact' AND status=?1 AND run_id=?2 ORDER BY position DESC,record_id DESC LIMIT 1",
+            "SELECT record_id FROM echo_product_task_record WHERE record_kind='native_fact' AND status=?1 AND run_id=?2 ORDER BY position DESC,record_id DESC LIMIT 1",
             params![super::super::terminal_records::native_final_status(turn_id,message_id,answer)?,run_id],|row|row.get(0),
         ).optional().map_err(|error|sql_error("read original native final fact",error))?;
         let event = id
@@ -1860,15 +1902,16 @@ pub(crate) fn unsettled_weixin_notification_runs(
         // admitted for them; a legacy failed run with neither never matches,
         // so an upgrade never backfills historical failures that were never
         // intended to be notified.
-        let mut statement=connection.prepare(&format!("SELECT {RUN_HEADER_COLUMNS} FROM echo_agent_task_record a
-            JOIN echo_agent_task_run r ON r.run_id=a.run_id
-            LEFT JOIN echo_agent_delivery d ON d.scope_id=r.workspace_id AND d.delivery_id=a.record_id
-            LEFT JOIN echo_agent_task_record o ON o.run_id=r.run_id AND o.record_kind='result_notice_v1' AND o.record_id=a.record_id
+        let mut statement=connection.prepare(&format!("SELECT {RUN_HEADER_COLUMNS} FROM echo_product_task_record a
+            JOIN echo_product_task_run r ON r.run_id=a.run_id
+            LEFT JOIN echo_product_task_goal goal ON goal.run_id=r.run_id
+            LEFT JOIN echo_product_notification_obligation d ON d.scope_id=r.workspace_id AND d.delivery_id=a.record_id
+            LEFT JOIN echo_product_task_record o ON o.run_id=r.run_id AND o.record_kind='result_notice_v1' AND o.record_id=a.record_id
             WHERE a.record_kind='admission' AND a.status='notification'
               AND r.workspace_id=?1
               AND (r.status='completed' OR (r.status='failed' AND (d.delivery_id IS NOT NULL OR o.record_id IS NOT NULL)))
               AND (d.delivery_id IS NULL OR d.status<>'turn_settled')
-              AND NOT EXISTS(SELECT 1 FROM echo_agent_task_record t WHERE t.run_id=r.run_id AND t.record_kind='deletion')
+              AND NOT EXISTS(SELECT 1 FROM echo_product_task_record t WHERE t.run_id=r.run_id AND t.record_kind='deletion')
             ORDER BY r.created_at,r.run_id")).map_err(|error|sql_error("prepare pending notification inventory",error))?;
         let rows = statement
             .query_map([scope_id], RunHeader::from_row)
@@ -1907,7 +1950,7 @@ pub(crate) fn read_weixin_admission(
         }
         assert_not_deleted(connection, run_id)?;
         let mut statement = connection.prepare(
-            "SELECT record_id,payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='admission' ORDER BY record_id LIMIT 2",
+            "SELECT record_id,payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind='admission' ORDER BY record_id LIMIT 2",
         ).map_err(|error| sql_error("prepare current frozen admission",error))?;
         let mut rows = statement
             .query([run_id])
@@ -1966,13 +2009,13 @@ pub(super) fn insert_record(
 ) -> Result<(), ShadowError> {
     // 仅三个可变列均相同时跳过更新。NULL 与空状态不同，位置推进仍必须落盘。
     connection.execute(
-        "INSERT INTO echo_agent_task_record(run_id,record_kind,record_id,status,position,payload_content_id)
+        "INSERT INTO echo_product_task_record(run_id,record_kind,record_id,status,position,payload_content_id)
          VALUES(?1,?2,?3,?4,?5,?6)
          ON CONFLICT(run_id,record_kind,record_id) DO UPDATE SET
              status=excluded.status,position=excluded.position,payload_content_id=excluded.payload_content_id
-         WHERE echo_agent_task_record.status IS NOT excluded.status
-            OR echo_agent_task_record.position IS NOT excluded.position
-            OR echo_agent_task_record.payload_content_id IS NOT excluded.payload_content_id",
+         WHERE echo_product_task_record.status IS NOT excluded.status
+            OR echo_product_task_record.position IS NOT excluded.position
+            OR echo_product_task_record.payload_content_id IS NOT excluded.payload_content_id",
         params![run_id, kind.as_str(), record_id, status, sequence_blob(position), payload_content_id],
     ).map_err(|error|sql_error("upsert current Run record",error))?;
     Ok(())
@@ -2010,7 +2053,7 @@ pub(super) fn delete(
         let next = request.next;
         let changed = connection
             .execute(
-                "UPDATE echo_agent_task_run SET revision = ?2 WHERE run_id = ?1 AND revision = ?3",
+                "UPDATE echo_product_task_run SET revision = ?2 WHERE run_id = ?1 AND revision = ?3",
                 params![
                     run_id,
                     sequence_blob(next.revision),
@@ -2077,7 +2120,7 @@ pub(super) fn delete(
         let result_content_id = content(connection, &result)?;
         connection
             .execute(
-                "INSERT INTO echo_agent_task_operation_receipt (run_id, operation_id, \
+                "INSERT INTO echo_product_task_operation_receipt (run_id, operation_id, \
                  request_digest, resulting_revision, result_content_id) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     run_id,
@@ -2110,7 +2153,7 @@ pub(crate) fn run_exists(database: &SqliteDatabase, run_id: &str) -> Result<bool
     read_with(database, |connection| {
         connection
             .query_row(
-                "SELECT 1 FROM echo_agent_task_run WHERE run_id = ?1",
+                "SELECT 1 FROM echo_product_task_run WHERE run_id = ?1",
                 params![run_id],
                 |_row| Ok(()),
             )
@@ -2134,7 +2177,7 @@ pub(crate) fn row_version(
         let authority = load_authority_record(connection, &header)?;
         let deleted: Option<String> = connection
             .query_row(
-                "SELECT record_id FROM echo_agent_task_record WHERE run_id = ?1 \
+                "SELECT record_id FROM echo_product_task_record WHERE run_id = ?1 \
                  AND record_kind = ?2",
                 params![run_id, TaskRecordKind::Deletion.as_str()],
                 |row| row.get(0),
@@ -2150,6 +2193,7 @@ pub(crate) fn row_version(
 }
 
 /// Inventory of live runs (deleted runs keep their evidence rows but leave the UI).
+#[cfg(test)]
 pub(crate) fn list_run_ids(
     database: &SqliteDatabase,
     scope_id: &str,
@@ -2157,8 +2201,8 @@ pub(crate) fn list_run_ids(
     read_with(database, |connection| {
         let mut statement = connection
             .prepare(
-                "SELECT run_id FROM echo_agent_task_run AS run \
-                 WHERE run.workspace_id=?2 AND NOT EXISTS (SELECT 1 FROM echo_agent_task_record AS record \
+                "SELECT run_id FROM echo_product_task_run AS run \
+                 WHERE run.workspace_id=?2 AND NOT EXISTS (SELECT 1 FROM echo_product_task_record AS record \
                  WHERE record.run_id = run.run_id AND record.record_kind = ?1) \
                  ORDER BY created_at, run_id",
             )
@@ -2183,7 +2227,7 @@ fn load_record_family<T: serde::de::DeserializeOwned>(
     kind: TaskRecordKind,
     validate: impl Fn(&T, &str, &str) -> bool,
 ) -> Result<Vec<T>, ShadowError> {
-    let mut statement=connection.prepare("SELECT record_id,status,position,payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind=?2 ORDER BY position,record_id")
+    let mut statement=connection.prepare("SELECT record_id,status,position,payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind=?2 ORDER BY position,record_id")
         .map_err(|error|sql_error("prepare current Run record family",error))?;
     let rows = statement
         .query_map(params![run_id, kind.as_str()], |row| {
@@ -2235,7 +2279,7 @@ pub(crate) fn load_raw_input_records(
     read_with(database, |connection| {
         let mut statement = connection
             .prepare(
-                "SELECT position, payload_content_id FROM echo_agent_task_record \
+                "SELECT position, payload_content_id FROM echo_product_task_record \
                  WHERE run_id = ?1 AND record_kind = ?2 ORDER BY position, record_id",
             )
             .map_err(|error| sql_error("prepare raw input record read", error))?;
@@ -2294,7 +2338,7 @@ pub(crate) fn load_events_after(
     read_with(database, |connection| {
         let mut statement = connection
             .prepare(
-                "SELECT position, payload_content_id FROM echo_agent_task_record \
+                "SELECT position, payload_content_id FROM echo_product_task_record \
                  WHERE run_id = ?1 AND record_kind = ?2 AND position > ?3 \
                  ORDER BY position, record_id LIMIT ?4",
             )
@@ -2336,7 +2380,7 @@ pub(crate) fn load_events_after(
     })
 }
 
-/// 删除不能只相信会话索引。格式 11 没有第二个可按会话查找的归属键，
+/// 删除不能只相信会话索引。格式 12 没有第二个可按会话查找的归属键，
 /// 因而仅在删除前遍历原作用域的存活 Run，核对独立的 authority/current。
 /// 同一快照内仅为目标会话读取完整 TaskRun 和 Goal，全部验证后才交给调用者。
 pub(crate) fn runs_for_conversation_deletion(
@@ -2351,14 +2395,14 @@ pub(crate) fn runs_for_conversation_deletion(
         let mut statement = connection
             .prepare(&format!(
                 "SELECT {RUN_HEADER_COLUMNS},a.position,a.payload_content_id,b.payload,b.sha256
-                 FROM echo_agent_task_run r
-                 LEFT JOIN echo_agent_task_record a ON a.run_id=r.run_id AND a.record_kind='authority'
+                 FROM echo_product_task_run r LEFT JOIN echo_product_task_goal goal ON goal.run_id=r.run_id
+                 LEFT JOIN echo_product_task_record a ON a.run_id=r.run_id AND a.record_kind='authority'
                  LEFT JOIN echo_agent_content_blob b ON a.record_id='current' AND b.content_id=a.payload_content_id
                    AND b.codec=?2 AND b.byte_length<={CONTENT_HASH_WINDOW_BYTES}
                    AND typeof(b.byte_length)='integer' AND b.byte_length=length(b.payload)
                    AND NOT EXISTS (SELECT 1 FROM echo_agent_content_hash_window w WHERE w.content_id=b.content_id)
                  WHERE r.workspace_id=?1 AND NOT EXISTS (
-                     SELECT 1 FROM echo_agent_task_record d
+                     SELECT 1 FROM echo_product_task_record d
                      WHERE d.run_id=r.run_id AND d.record_kind='deletion')"
             ))
             .map_err(|error| sql_error("prepare Run deletion inventory", error))?;
@@ -2393,18 +2437,18 @@ pub(crate) fn runs_for_conversation_deletion(
     })
 }
 
-/// 会话查询在一条语句里读取短正文和 Goal。只接纳按格式 11 无窗口的块。
+/// 会话查询在一条语句里读取短正文和 Goal。只接纳按格式 12 无窗口的块。
 /// 大块、缺块、异常元数据和其他 codec 仍交给原读者完整验证，不能过滤掉 Run。
 fn conversation_run_select() -> String {
     use echo_agent::sqlite::CONTENT_HASH_WINDOW_BYTES;
     format!(
         "SELECT {RUN_HEADER_COLUMNS},b.payload,b.sha256,g.payload,g.sha256
-         FROM echo_agent_task_run r
+         FROM echo_product_task_run r LEFT JOIN echo_product_task_goal goal ON goal.run_id=r.run_id
          LEFT JOIN echo_agent_content_blob b ON b.content_id=r.payload_content_id
            AND b.codec=? AND b.byte_length<={CONTENT_HASH_WINDOW_BYTES}
            AND typeof(b.byte_length)='integer' AND b.byte_length=length(b.payload)
            AND NOT EXISTS (SELECT 1 FROM echo_agent_content_hash_window w WHERE w.content_id=b.content_id)
-         LEFT JOIN echo_agent_content_blob g ON g.content_id=r.goal_content_id
+         LEFT JOIN echo_agent_content_blob g ON g.content_id=goal.goal_content_id
            AND g.codec=? AND g.byte_length<={CONTENT_HASH_WINDOW_BYTES}
            AND typeof(g.byte_length)='integer' AND g.byte_length=length(g.payload)
            AND NOT EXISTS (SELECT 1 FROM echo_agent_content_hash_window w WHERE w.content_id=g.content_id)"
@@ -2451,7 +2495,7 @@ fn decode_conversation_run(
 pub(crate) fn query_run_headers(
     database: &SqliteDatabase,
     scope_id: &str,
-    query: &super::super::file_store::RunHeaderQuery<'_>,
+    query: &super::super::store::queries::RunHeaderQuery<'_>,
 ) -> Result<Vec<TaskRun>, ShadowError> {
     use echo_agent::sqlite::rusqlite::types::Value;
     if query
@@ -2468,10 +2512,12 @@ pub(crate) fn query_run_headers(
         parameters.push(echo_agent::sqlite::CODEC_TEXT.to_string().into());
         conversation_run_select()
     } else {
-        format!("SELECT {RUN_HEADER_COLUMNS} FROM echo_agent_task_run r")
+        format!(
+            "SELECT {RUN_HEADER_COLUMNS} FROM echo_product_task_run r LEFT JOIN echo_product_task_goal goal ON goal.run_id=r.run_id"
+        )
     };
     sql.push_str(
-        " WHERE r.workspace_id=? AND NOT EXISTS (SELECT 1 FROM echo_agent_task_record d WHERE d.run_id=r.run_id AND d.record_kind='deletion')",
+        " WHERE r.workspace_id=? AND NOT EXISTS (SELECT 1 FROM echo_product_task_record d WHERE d.run_id=r.run_id AND d.record_kind='deletion')",
     );
     parameters.push(scope_id.to_string().into());
     if let Some(conversation) = query.conversation_id {
@@ -2535,6 +2581,17 @@ pub(crate) fn query_run_headers(
             } else {
                 header.decode_run(connection)?
             };
+            if query.visible_only && query.conversation_id.is_some() {
+                let current = load_current_in_connection(connection, &run.run_id, scope_id)?
+                    .ok_or_else(|| {
+                        ShadowError::Decode("visible Run has no current record".into())
+                    })?;
+                if !current.visible_in_task_ui() || current.deletion.is_some() {
+                    return Err(ShadowError::Decode(
+                        "Run visibility differs from its original execution profile".into(),
+                    ));
+                }
+            }
             result.push(run);
         }
         Ok(result)
@@ -2546,7 +2603,7 @@ pub(crate) fn query_run_headers(
 pub(crate) fn query_run_summaries(
     database: &SqliteDatabase,
     scope_id: &str,
-    query: &super::super::file_store::RunHeaderQuery<'_>,
+    query: &super::super::store::queries::RunHeaderQuery<'_>,
 ) -> Result<Vec<super::super::store::RunSummary>, ShadowError> {
     query_run_headers(database, scope_id, query)
         .map(|runs| runs.into_iter().map(Into::into).collect())
@@ -2564,7 +2621,12 @@ struct RunResidualRecord<V = EventFoldResidual> {
 impl RunResidualRecord {
     fn owner_status(&self) -> &'static str {
         residual_owner_status(
-            self.value.physical_owner_intents.is_empty(),
+            self.value.physical_owner_intents.is_empty()
+                && !self
+                    .value
+                    .background_cells
+                    .values()
+                    .any(BackgroundCellState::is_active),
             self.value.physical_owner_intent_error.is_none(),
         )
     }

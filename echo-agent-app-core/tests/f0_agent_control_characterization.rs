@@ -25,7 +25,9 @@ const TASK_RUNTIME_REGISTER: &str = include_str!("../src/tasks/task_runtime/regi
 const TASK_RUNTIME_TYPES: &str = include_str!("../src/tasks/task_runtime/types.rs");
 const TOOL_EXPOSURE: &str = include_str!("../src/tool_exposure.rs");
 const INFRA: &str = include_str!("../src/infra/factory.rs");
-const STATE: &str = include_str!("../src/state/app_state.rs");
+const DELIVERY: &str = include_str!("../src/state/agent_delivery.rs");
+const DIRECTORY: &str = include_str!("../src/state/agent_directory.rs");
+const WORKSPACE: &str = include_str!("../src/state/workspace_service.rs");
 const STATE_TESTS: &str = include_str!("../src/state/tests.rs");
 const AGENT_CONTROL: &str = include_str!("../src/agent_control.rs");
 const FRAMEWORK_AGENT_TOOL: &str =
@@ -89,8 +91,8 @@ fn authority_definitions_register_and_reach_production_paths() {
     ] {
         assert!(AGENT_CONTROL.contains(&format!("\"{tool}\"")));
     }
-    assert!(STATE.contains("self.agent_router.enqueue(message).await?"));
-    assert!(STATE.contains("self.kick_agent_delivery(target)?"));
+    assert!(DELIVERY.contains("self.owner.agent_router.enqueue(message).await?"));
+    assert!(DELIVERY.contains("self.kick_agent_delivery(target)?"));
 }
 #[test]
 fn conversation_address_and_ordinary_invocation_identity_are_distinct_axes() -> Result<()> {
@@ -171,7 +173,10 @@ async fn original_scope_rejections(root: &Path) -> Result<()> {
     )
     .await?;
     let app = services.app_state.clone();
-    let scoped = app.chat_runtime_for_scope("global").await?;
+    let scoped = app
+        .workspace_access()
+        .chat_runtime_for_scope("global")
+        .await?;
     scoped
         .ensure_conversation(NewConversation {
             conversation_id: "f0-conversation".into(),
@@ -207,7 +212,7 @@ async fn original_scope_rejections(root: &Path) -> Result<()> {
         let mut stale = original.clone(); stale.scope_generation.push_str("-retired");
         assert!(matches!(service.inspect(AgentTarget::AgentInvocation { target:stale }).await, Err(AgentControlError::Runtime(_))));
         assert!(matches!(service.inspect(AgentTarget::AgentInvocation { target:original }).await, Err(AgentControlError::Runtime(_))));
-        let count = db.read_blocking(None, |connection| connection.query_row("SELECT COUNT(*) FROM echo_agent_task_record WHERE record_kind IN ('agent_session','agent_invocation','agent_invocation_command')", [], |row| row.get::<_, i64>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+        let count = db.read_blocking(None, |connection| connection.query_row("SELECT COUNT(*) FROM echo_product_task_record WHERE record_kind IN ('agent_session','agent_invocation','agent_invocation_command')", [], |row| row.get::<_, i64>(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
         assert_eq!(count, 0, "cold inspection fabricated current sessions/calls/commands");
         assert_eq!(store.list_events(&run.run_id, 0)?.len(), before); Ok::<(), anyhow::Error>(())
     }.await;
@@ -282,9 +287,9 @@ async fn stale_goal_and_ordinary_scope_are_rejected_without_manufacturing_curren
 }
 #[test]
 fn stale_workspace_is_checked_by_original_conversation_and_invocation_owners() {
-    assert!(STATE.contains("ConversationNotFound {"));
-    assert!(STATE.contains("workspace '{workspace_id}' is not registered"));
-    assert!(STATE.contains("async fn validate_agent_address("));
+    assert!(DIRECTORY.contains("ConversationNotFound {"));
+    assert!(WORKSPACE.contains("workspace '{workspace_id}' is not registered"));
+    assert!(DIRECTORY.contains("async fn validate_agent_address("));
     assert!(ORDINARY_CONTROL.contains("target.workspace_id"));
     assert!(
         ORDINARY_CONTROL.contains("call.owner.product_data_generation != target.scope_generation")

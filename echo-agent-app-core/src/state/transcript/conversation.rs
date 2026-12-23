@@ -32,7 +32,7 @@ use super::{
 };
 
 const DETAILS: &str = "SELECT id, conversation_id, user_id, agent_type, title, summary,
-    compressed_before_id, created_at, updated_at FROM echo_agent_conversation";
+    compressed_before_id, created_at, updated_at FROM echo_product_conversation";
 
 const SEARCH_BODY_VISIBLE: &str = "
     m.internal_display = 0
@@ -120,7 +120,7 @@ fn create(
         return Err(MemoryError::Unsupported("conversation id is empty".into()).into());
     }
     transaction.execute(
-        "INSERT INTO echo_agent_conversation(conversation_id, epoch, user_id, agent_type, title)
+        "INSERT INTO echo_product_conversation(conversation_id, epoch, user_id, agent_type, title)
          VALUES (?1, 1, ?2, ?3, ?4)",
         params![conversation.conversation_id, conversation.user_id, conversation.agent_type, conversation.title],
     ).map_err(sql_error)?;
@@ -141,7 +141,7 @@ fn list(
         .prepare_cached(
             "SELECT id, conversation_id, user_id, title, created_at, updated_at,
                 CASE WHEN ?5 THEN head + 1 ELSE 0 END
-         FROM echo_agent_conversation
+         FROM echo_product_conversation
          WHERE deleted = 0 AND (?1 IS NULL OR user_id = ?1) AND (?2 IS NULL OR agent_type = ?2)
          ORDER BY updated_at DESC, conversation_id DESC LIMIT ?3 OFFSET ?4",
         )
@@ -196,12 +196,12 @@ fn search(
                     CASE
                         WHEN c.title LIKE ?1 THEN 1
                         WHEN v.transfer_content_id IS NOT NULL OR EXISTS (
-                            SELECT 1 FROM echo_agent_internal_turn_receipt p
+                            SELECT 1 FROM echo_product_internal_turn_receipt p
                             WHERE p.conversation_id = c.conversation_id
                               AND p.epoch = unhex(printf('%016x', c.epoch)) AND p.settled = 0
                         ) THEN NULL
                         WHEN EXISTS (
-                            SELECT 1 FROM echo_agent_message m
+                            SELECT 1 FROM echo_product_message m
                             LEFT JOIN echo_agent_content_blob b
                               ON b.content_id = m.text_content_id AND b.codec = ?2
                             WHERE m.conversation_id = c.conversation_id AND m.epoch = c.epoch
@@ -209,13 +209,13 @@ fn search(
                               AND (m.inline_text LIKE ?1 OR CAST(b.payload AS TEXT) LIKE ?1)
                         ) THEN 1
                         WHEN EXISTS (
-                            SELECT 1 FROM echo_agent_message m
+                            SELECT 1 FROM echo_product_message m
                             WHERE m.conversation_id = c.conversation_id AND m.epoch = c.epoch
                               AND {SEARCH_BODY_VISIBLE} AND {SEARCH_UNPROJECTED_BODY}
                         ) THEN 0
                     END AS direct_match
-             FROM echo_agent_conversation c
-             LEFT JOIN echo_agent_conversation_visibility v USING (conversation_id)
+             FROM echo_product_conversation c
+             LEFT JOIN echo_product_conversation_visibility v USING (conversation_id)
              WHERE c.deleted = 0
          )
          WHERE direct_match IS NOT NULL
@@ -263,7 +263,7 @@ fn search_unprojected_bodies(
         content: Option<MessageContent>,
     }
     let sql = format!(
-        "SELECT m.inline_payload, m.content_id FROM echo_agent_message m
+        "SELECT m.inline_payload, m.content_id FROM echo_product_message m
          WHERE m.conversation_id = ?1 AND m.epoch = ?2
            AND {SEARCH_BODY_VISIBLE} AND {SEARCH_UNPROJECTED_BODY}"
     );
@@ -309,7 +309,7 @@ fn authority(
     Ok(connection
         .query_row(
             "SELECT epoch, projection_revision, deleted, COALESCE(last_deleted_epoch - 1, 0)
-             FROM echo_agent_conversation
+             FROM echo_product_conversation
          WHERE conversation_id = ?1 AND projection_revision > 0",
             [id],
             |row| {
@@ -340,7 +340,7 @@ fn invalid(message: &str) -> MemoryError {
 pub(super) fn retire(tx: &Transaction<'_>, id: &str, epoch: i64) -> StorageResult<bool> {
     let revision: Option<i64> = tx
         .query_row(
-            "SELECT projection_revision FROM echo_agent_conversation
+            "SELECT projection_revision FROM echo_product_conversation
          WHERE conversation_id = ?1 AND epoch = ?2 AND deleted = 0",
             params![id, epoch],
             |row| row.get(0),
@@ -354,7 +354,7 @@ pub(super) fn retire(tx: &Transaction<'_>, id: &str, epoch: i64) -> StorageResul
         .checked_add(1)
         .ok_or_else(|| invalid("conversation revision exhausted"))?;
     tx.execute(
-        "UPDATE echo_agent_conversation SET deleted = 1, head = -1, current_operation = NULL,
+        "UPDATE echo_product_conversation SET deleted = 1, head = -1, current_operation = NULL,
              import_locator = NULL,
              projection_revision = ?3, last_deleted_epoch = epoch, summary = NULL,
              compressed_before_id = NULL, updated_at = datetime('now', 'localtime')
@@ -364,7 +364,7 @@ pub(super) fn retire(tx: &Transaction<'_>, id: &str, epoch: i64) -> StorageResul
     .map_err(sql_error)?;
     super::runtime::evict_conversation_checkpoints(tx, id, epoch)?;
     tx.execute(
-        "DELETE FROM echo_agent_message WHERE conversation_id = ?1 AND epoch = ?2",
+        "DELETE FROM echo_product_message WHERE conversation_id = ?1 AND epoch = ?2",
         params![id, epoch],
     )
     .map_err(sql_error)?;
@@ -381,7 +381,7 @@ fn delete_managed(
     let mut state = authority(tx, id)?.ok_or_else(|| MemoryError::NotFound(id.clone()))?;
     let last_deleted: Option<i64> = tx
         .query_row(
-            "SELECT last_deleted_epoch FROM echo_agent_conversation WHERE conversation_id = ?1",
+            "SELECT last_deleted_epoch FROM echo_product_conversation WHERE conversation_id = ?1",
             [id],
             |row| row.get(0),
         )
@@ -417,7 +417,7 @@ fn update_managed(
     let mut state = authority(tx, id)?.ok_or_else(|| MemoryError::NotFound(id.clone()))?;
     let current: Option<String> = tx
         .query_row(
-            "SELECT current_operation FROM echo_agent_conversation WHERE conversation_id = ?1",
+            "SELECT current_operation FROM echo_product_conversation WHERE conversation_id = ?1",
             [id],
             |row| row.get(0),
         )
@@ -433,7 +433,7 @@ fn update_managed(
     } else {
         if let Some(boundary) = request.compressed_before_id {
             let belongs: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM echo_agent_message WHERE conversation_id = ?1 AND id = ?2)",
+                "SELECT EXISTS(SELECT 1 FROM echo_product_message WHERE conversation_id = ?1 AND id = ?2)",
                 params![id, boundary], |row| row.get(0),
             ).map_err(sql_error)?;
             if !belongs {
@@ -448,7 +448,7 @@ fn update_managed(
             .and_then(|revision| revision.checked_add(1))
             .ok_or_else(|| invalid("conversation revision exhausted"))?;
         tx.execute(
-            "UPDATE echo_agent_conversation SET title = COALESCE(?2, title), summary = COALESCE(?3, summary),
+            "UPDATE echo_product_conversation SET title = COALESCE(?2, title), summary = COALESCE(?3, summary),
                  compressed_before_id = COALESCE(?4, compressed_before_id), projection_revision = ?5,
                  current_operation = ?6, updated_at = datetime('now', 'localtime')
              WHERE conversation_id = ?1",
@@ -474,7 +474,7 @@ fn import_locator(
 ) -> StorageResult<Option<ManagedConversationImportLocator>> {
     let raw: Option<String> = connection
         .query_row(
-            "SELECT import_locator FROM echo_agent_conversation
+            "SELECT import_locator FROM echo_product_conversation
          WHERE conversation_id = ?1 AND deleted = 0",
             [id],
             |row| row.get(0),
@@ -519,7 +519,7 @@ fn import_managed(
     {
         let operation: Option<String> = tx
             .query_row(
-                "SELECT current_operation FROM echo_agent_conversation WHERE conversation_id = ?1",
+                "SELECT current_operation FROM echo_product_conversation WHERE conversation_id = ?1",
                 [id],
                 |row| row.get(0),
             )
@@ -569,12 +569,12 @@ fn import_managed(
         .map_err(super::serialization_error)?;
     super::runtime::detach_import_checkpoint_messages(tx, id, old_epoch, super::load_message)?;
     tx.execute(
-        "DELETE FROM echo_agent_message WHERE conversation_id = ?1 AND epoch = ?2",
+        "DELETE FROM echo_product_message WHERE conversation_id = ?1 AND epoch = ?2",
         params![id, old_epoch],
     )
     .map_err(sql_error)?;
     tx.execute(
-        "UPDATE echo_agent_conversation SET epoch = ?2, projection_revision = ?3,
+        "UPDATE echo_product_conversation SET epoch = ?2, projection_revision = ?3,
              current_operation = ?4, import_locator = ?5, head = -1, summary = NULL,
              compressed_before_id = NULL, history_generation = lower(hex(randomblob(16))),
              updated_at = datetime('now', 'localtime')
@@ -591,7 +591,7 @@ fn import_managed(
         let row = PreparedMessage::stored(message)?.append(tx, id, next_epoch, &key)?;
         if let Some(generation) = &request.generation_id {
             tx.execute(
-                "UPDATE echo_agent_message
+                "UPDATE echo_product_message
                  SET generation_id = ?2, generation_ordinal = ?3, projection_digest = ?4
                  WHERE id = ?1",
                 params![row, generation, ordinal, digests[ordinal as usize]],
@@ -630,7 +630,7 @@ pub(super) fn lookup_projection(
     }
     let operation: Option<String> = transaction
         .query_row(
-            "SELECT current_operation FROM echo_agent_conversation WHERE conversation_id = ?1",
+            "SELECT current_operation FROM echo_product_conversation WHERE conversation_id = ?1",
             [&batch.conversation_id],
             |row| row.get(0),
         )
@@ -640,7 +640,7 @@ pub(super) fn lookup_projection(
     }
     for item in &batch.items {
         let digest: Option<String> = transaction.query_row(
-            "SELECT projection_digest FROM echo_agent_message
+            "SELECT projection_digest FROM echo_product_message
              WHERE conversation_id = ?1 AND epoch = ?2 AND generation_id = ?3 AND generation_ordinal = ?4",
             params![batch.conversation_id, state.epoch as i64, batch.generation_id, item.ordinal as i64],
             |row| row.get(0),
@@ -680,7 +680,7 @@ pub(super) fn append_projection(
     let epoch = state.epoch as i64;
     let frontier: i64 = transaction
         .query_row(
-            "SELECT COALESCE(MAX(generation_ordinal) + 1, 0) FROM echo_agent_message
+            "SELECT COALESCE(MAX(generation_ordinal) + 1, 0) FROM echo_product_message
          WHERE conversation_id = ?1 AND epoch = ?2 AND generation_id = ?3",
             params![batch.conversation_id, epoch, batch.generation_id],
             |row| row.get(0),
@@ -711,14 +711,14 @@ pub(super) fn append_projection(
             &key,
         )?;
         transaction.execute(
-            "UPDATE echo_agent_message SET generation_id = ?2, generation_ordinal = ?3, projection_digest = ?4
+            "UPDATE echo_product_message SET generation_id = ?2, generation_ordinal = ?3, projection_digest = ?4
              WHERE id = ?1",
             params![id, batch.generation_id, item.ordinal as i64, item.digest],
         ).map_err(sql_error)?;
     }
     transaction
         .execute(
-            "UPDATE echo_agent_conversation SET projection_revision = ?2, current_operation = ?3
+            "UPDATE echo_product_conversation SET projection_revision = ?2, current_operation = ?3
          WHERE conversation_id = ?1",
             params![batch.conversation_id, revision, batch.operation_id],
         )
@@ -745,7 +745,7 @@ fn ensure_epoch(
                     .and_then(|value| value.checked_add(1))
                     .ok_or_else(|| invalid("conversation epoch exhausted"))?;
                 transaction.execute(
-                    "UPDATE echo_agent_conversation SET deleted = 0, epoch = ?2,
+                    "UPDATE echo_product_conversation SET deleted = 0, epoch = ?2,
                          projection_revision = projection_revision + 1, current_operation = NULL,
                          history_generation = lower(hex(randomblob(16))), user_id = ?3, agent_type = ?4,
                          title = ?5, summary = NULL, compressed_before_id = NULL,
@@ -779,7 +779,7 @@ fn ensure_epoch(
         if !existing {
             create(transaction, &request.conversation)?;
         }
-        transaction.execute("UPDATE echo_agent_conversation SET projection_revision = 1 WHERE conversation_id = ?1", [id]).map_err(sql_error)?;
+        transaction.execute("UPDATE echo_product_conversation SET projection_revision = 1 WHERE conversation_id = ?1", [id]).map_err(sql_error)?;
         (
             authority(transaction, id)?
                 .ok_or_else(|| invalid("conversation authority disappeared"))?,
@@ -988,7 +988,7 @@ impl ConversationStore for TranscriptStore {
         Box::pin(self.0.transaction(None, move |tx| {
             require_unmanaged(tx, &id)?;
             tx.execute(
-                "UPDATE echo_agent_conversation SET title = COALESCE(?2, title),
+                "UPDATE echo_product_conversation SET title = COALESCE(?2, title),
                      summary = COALESCE(?3, summary), compressed_before_id = COALESCE(?4, compressed_before_id),
                      updated_at = datetime('now', 'localtime')
                  WHERE conversation_id = ?1 AND deleted = 0",
@@ -1003,12 +1003,12 @@ impl ConversationStore for TranscriptStore {
         Box::pin(self.0.transaction(None, move |tx| {
             require_unmanaged(tx, &id)?;
             tx.execute(
-                "DELETE FROM echo_agent_im_output WHERE conversation_id = ?1",
+                "DELETE FROM echo_product_im_output WHERE conversation_id = ?1",
                 [&id],
             )
             .map_err(sql_error)?;
             tx.execute(
-                "DELETE FROM echo_agent_conversation WHERE conversation_id = ?1",
+                "DELETE FROM echo_product_conversation WHERE conversation_id = ?1",
                 [&id],
             )
             .map_err(sql_error)?;
@@ -1037,12 +1037,12 @@ impl ConversationStore for TranscriptStore {
             self.0.transaction(None, move |tx| {
                 require_unmanaged(tx, &id)?;
                 let epoch: i64 = tx.query_row(
-                    "SELECT epoch FROM echo_agent_conversation WHERE conversation_id = ?1 AND deleted = 0",
+                    "SELECT epoch FROM echo_product_conversation WHERE conversation_id = ?1 AND deleted = 0",
                     [&id], |row| row.get(0),
                 ).map_err(sql_error)?;
-                tx.execute("DELETE FROM echo_agent_message WHERE conversation_id = ?1 AND epoch = ?2", params![id, epoch]).map_err(sql_error)?;
+                tx.execute("DELETE FROM echo_product_message WHERE conversation_id = ?1 AND epoch = ?2", params![id, epoch]).map_err(sql_error)?;
                 tx.execute(
-                    "UPDATE echo_agent_conversation SET head = -1, compressed_before_id = NULL,
+                    "UPDATE echo_product_conversation SET head = -1, compressed_before_id = NULL,
                          history_generation = lower(hex(randomblob(16))), updated_at = datetime('now', 'localtime')
                      WHERE conversation_id = ?1",
                     [&id],
@@ -1062,7 +1062,7 @@ impl ConversationStore for TranscriptStore {
             let mut statement = snapshot.prepare(
                 "SELECT m.id, m.inline_text, m.text_content_id, m.inline_payload, m.content_id,
                         m.stored_envelope, m.conversation_id, m.role, m.created_at
-                 FROM echo_agent_message m JOIN echo_agent_conversation c USING (conversation_id, epoch)
+                 FROM echo_product_message m JOIN echo_product_conversation c USING (conversation_id, epoch)
                  WHERE m.conversation_id = ?1 AND c.deleted = 0 ORDER BY m.canonical_ordinal",
             ).map_err(sql_error)?;
             let rows = statement.query_map([id], read_record_columns).map_err(sql_error)?;
@@ -1074,7 +1074,7 @@ impl ConversationStore for TranscriptStore {
         let id = id.to_owned();
         Box::pin(self.0.read(None, move |connection| {
             Ok(connection.query_row(
-                "SELECT head + 1 FROM echo_agent_conversation WHERE conversation_id = ?1 AND deleted = 0",
+                "SELECT head + 1 FROM echo_product_conversation WHERE conversation_id = ?1 AND deleted = 0",
                 [id], |row| read_count(row, 0),
             ).optional().map_err(sql_error)?.unwrap_or(0))
         }))
@@ -1258,428 +1258,13 @@ impl TranscriptStore {
 }
 
 #[cfg(test)]
-mod search_tests {
-    use std::collections::BTreeSet;
-
-    use anyhow::Result;
-    use echo_agent::{
-        agent::{AgentPhase, ExecutionStatus, ExecutionStatusKind},
-        llm::types::{ContentPart, ImageUrl, LinkedResource, Message},
-        memory::project_message,
-    };
-
-    use super::*;
-
-    async fn create_chat(store: &TranscriptStore, id: &str, title: Option<&str>) -> Result<()> {
-        ConversationStore::create_conversation(
-            store,
-            NewConversation {
-                conversation_id: id.into(),
-                user_id: "local".into(),
-                agent_type: None,
-                title: title.map(str::to_owned),
-            },
-        )
-        .await?;
-        Ok(())
-    }
-
-    async fn matching_ids(store: &TranscriptStore, query: &str) -> Result<Vec<String>> {
-        Ok(store
-            .search_conversation_summaries(query, 20)
-            .await?
-            .into_iter()
-            .map(|meta| meta.conversation_id)
-            .collect())
-    }
-
-    #[tokio::test]
-    async fn compact_search_orders_real_matches_and_preserves_structured_like_semantics()
-    -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let store =
-            TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
-        for id in [
-            "parts",
-            "native-parts",
-            "overflow",
-            "override",
-            "no-projection",
-        ] {
-            create_chat(&store, id, None).await?;
-        }
-        let mut parts = Message::user("unused".into());
-        parts.content = MessageContent::Parts(vec![
-            ContentPart::Text {
-                text: "hello".into(),
-            },
-            ContentPart::ImageUrl {
-                image_url: ImageUrl {
-                    url: "image-only-secret".into(),
-                    detail: None,
-                },
-            },
-            ContentPart::Text {
-                text: "world".into(),
-            },
-            ContentPart::ResourceLink {
-                resource: Box::new(LinkedResource {
-                    annotations: None,
-                    description: None,
-                    mime_type: None,
-                    name: "resource searchable".into(),
-                    size: Some(i64::MAX),
-                    title: None,
-                    uri: "resource://example".into(),
-                    meta: None,
-                }),
-            },
-        ]);
-        store
-            .save_messages("parts", &[project_message("parts", &parts)?])
-            .await?;
-        store.append("native-parts", 1, "native", parts.clone())?;
-        let large = format!("{}helloworld", "x".repeat(70_000));
-        store.append("overflow", 1, "overflow", Message::user(large))?;
-        let mut overridden = project_message("override", &parts)?;
-        overridden.content = Some("override-text".into());
-        store.save_messages("override", &[overridden]).await?;
-        let mut absent = project_message("no-projection", &parts)?;
-        absent.content = None;
-        store.save_messages("no-projection", &[absent]).await?;
-
-        store.database().transaction_blocking(None, |transaction| {
-            transaction
-                .execute_batch(
-                    "UPDATE echo_agent_conversation SET updated_at = CASE conversation_id
-                    WHEN 'parts' THEN '2000-01-03'
-                    WHEN 'native-parts' THEN '2000-01-02'
-                    ELSE '2000-01-01' END;
-                 WITH RECURSIVE recent(n) AS (
-                     VALUES(1) UNION ALL SELECT n + 1 FROM recent WHERE n < 105
-                 )
-                 INSERT INTO echo_agent_conversation (conversation_id, epoch, updated_at)
-                 SELECT 'recent-' || n, 1, '2000-01-04' FROM recent;",
-                )
-                .map_err(sql_error)?;
-            Ok(())
-        })?;
-        assert_eq!(
-            matching_ids(&store, "HELLO%WORLD").await?,
-            ["parts", "native-parts", "overflow"]
-        );
-        assert_eq!(
-            matching_ids(&store, "world[Linked resource]").await?,
-            ["parts", "native-parts"]
-        );
-        assert_eq!(matching_ids(&store, "override-text").await?, ["override"]);
-        assert!(matching_ids(&store, "image-only-secret").await?.is_empty());
-        assert_eq!(store.search_conversations("HELLO_WORLD", 1).await?.len(), 0);
-        let first = store.search_conversations("helloworld", 1).await?;
-        assert_eq!(first[0].conversation_id, "parts");
-        assert_eq!(first[0].message_count, 1);
-        assert_eq!(
-            store.search_conversation_summaries("helloworld", 1).await?[0].message_count,
-            0
-        );
-        assert!(
-            store
-                .search_conversation_summaries("helloworld", 0)
-                .await?
-                .is_empty()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn compact_search_masks_pending_and_hidden_bodies_in_the_original_epoch() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let store =
-            TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
-        create_chat(&store, "chat", Some("independent-title")).await?;
-        let private = "internal-instruction";
-        let id = store.append("chat", 1, "private", Message::user(private.into()))?;
-        store.append("chat", 1, "public", Message::user("public-message".into()))?;
-        let mut candidate = Message::assistant("candidate-answer".into());
-        candidate.execution_status = Some(ExecutionStatus {
-            adapter_generated: false,
-            execution_id: "execution".into(),
-            request_id: None,
-            sequence: 1,
-            phase: AgentPhase::Terminal,
-            status: ExecutionStatusKind::Candidate,
-            reason: None,
-        });
-        store.append("chat", 1, "candidate", candidate)?;
-        assert!(matching_ids(&store, "candidate-answer").await?.is_empty());
-        assert_eq!(matching_ids(&store, private).await?, ["chat"]);
-
-        let archive = crate::conversation_archive::ConversationArchiveStore::from_database(
-            store.database().clone(),
-        )
-        .map_err(anyhow::Error::msg)?;
-        archive
-            .prepare_internal_turn("workspace", "chat", 1, "delivery", 0, private)
-            .await
-            .map_err(anyhow::Error::msg)?;
-        assert!(matching_ids(&store, private).await?.is_empty());
-        assert!(matching_ids(&store, "public-message").await?.is_empty());
-        assert_eq!(matching_ids(&store, "independent-title").await?, ["chat"]);
-        archive
-            .settle_internal_turn("workspace", "chat", "delivery", BTreeSet::from([id]))
-            .await
-            .map_err(anyhow::Error::msg)?;
-        assert!(matching_ids(&store, private).await?.is_empty());
-        assert_eq!(matching_ids(&store, "public-message").await?, ["chat"]);
-        archive
-            .prepare_internal_turn("workspace", "chat", 1, "old-intent", 3, "old")
-            .await
-            .map_err(anyhow::Error::msg)?;
-        assert!(store.retire_conversation("chat", 1)?);
-        store.create_conversation("chat", 2)?;
-        store.append("chat", 2, "current", Message::user("current-body".into()))?;
-        assert_eq!(matching_ids(&store, "current-body").await?, ["chat"]);
-        assert!(matching_ids(&store, "public-message").await?.is_empty());
-        Ok(())
-    }
-}
+#[path = "conversation/search_tests.rs"]
+mod search_tests;
 
 #[cfg(test)]
-mod slice_tests {
-    use anyhow::Result;
-    use echo_agent::{
-        agent::{AssistantMessageBlock, AssistantPhase},
-        llm::types::Message,
-        memory::ConversationStore,
-    };
-
-    use super::*;
-
-    fn split_chunks(text: &str, parts: usize) -> Vec<String> {
-        let chars: Vec<char> = text.chars().collect();
-        let mut chunks = Vec::with_capacity(parts);
-        let mut start = 0_usize;
-        for index in 0..parts {
-            let remaining = chars.len() - start;
-            let take = if index + 1 == parts {
-                remaining
-            } else {
-                remaining / (parts - index)
-            };
-            chunks.push(chars[start..start + take].iter().collect());
-            start += take;
-        }
-        chunks
-    }
-
-    fn sliced_blocks(text: &str, thinking: &str, parts: usize) -> Vec<AssistantMessageBlock> {
-        let mut blocks = Vec::with_capacity(parts.saturating_mul(2));
-        for (index, delta) in split_chunks(text, parts).into_iter().enumerate() {
-            blocks.push(AssistantMessageBlock {
-                provider_source: None,
-                block_id: format!("slice-text-{index}"),
-                request_id: "slice-request".to_string(),
-                sequence: u64::try_from(index).unwrap_or(u64::MAX),
-                phase: AssistantPhase::FinalAnswer,
-                delta,
-                complete: true,
-                provider: Some("fixture".to_string()),
-                reasoning: None,
-            });
-        }
-        for (index, delta) in split_chunks(thinking, parts).into_iter().enumerate() {
-            blocks.push(AssistantMessageBlock {
-                provider_source: None,
-                block_id: format!("slice-thinking-{index}"),
-                request_id: "slice-request".to_string(),
-                sequence: u64::try_from(parts.saturating_add(index)).unwrap_or(u64::MAX),
-                phase: AssistantPhase::Reasoning,
-                delta,
-                complete: true,
-                provider: Some("fixture".to_string()),
-                reasoning: None,
-            });
-        }
-        blocks
-    }
-
-    /// V12 slice check at the 07b persistence boundary: the same fixed body and
-    /// reasoning text, split into 1/100/1000/10000 native blocks, stores one
-    /// canonical message whose reconstructed bytes are identical to the
-    /// unsplit input. Slicing changes only the native block facts, never the
-    /// visible body bytes or the number of transcript rows.
-    #[tokio::test]
-    async fn slice_equivalence_keeps_one_body_for_1_100_1000_10000_blocks() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let store =
-            TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
-        store.create_conversation("slice", 1)?;
-        let body = "正文🙂abc".repeat(2_000);
-        let thinking = "思考ok".repeat(2_500);
-
-        for (index, parts) in [1_usize, 100, 1_000, 10_000].into_iter().enumerate() {
-            let blocks = sliced_blocks(&body, &thinking, parts);
-            let mut message = Message::assistant(body.clone());
-            message.assistant_blocks = Some(blocks.clone());
-            message.approved_assistant_blocks = Some(blocks);
-            let key = format!("slice-{parts}");
-            store.append("slice", 1, &key, message.clone())?;
-
-            let restored = store
-                .load("slice", 1, &key)?
-                .ok_or_else(|| anyhow::anyhow!("sliced message missing after append"))?;
-            assert_eq!(
-                serde_json::to_value(&restored)?,
-                serde_json::to_value(&message)?,
-                "{parts} block slices must round-trip to the exact same canonical message"
-            );
-            let restored_blocks = restored
-                .assistant_blocks
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("native blocks missing"))?;
-            let text = restored_blocks
-                .iter()
-                .filter(|block| block.phase == AssistantPhase::FinalAnswer)
-                .map(|block| block.delta.as_str())
-                .collect::<String>();
-            let reasoning = restored_blocks
-                .iter()
-                .filter(|block| block.phase == AssistantPhase::Reasoning)
-                .map(|block| block.delta.as_str())
-                .collect::<String>();
-            assert_eq!(
-                text, body,
-                "visible body bytes must equal the unsplit input"
-            );
-            assert_eq!(
-                reasoning, thinking,
-                "reasoning bytes must equal the unsplit input"
-            );
-            assert_eq!(
-                restored_blocks
-                    .iter()
-                    .filter(|block| block.phase == AssistantPhase::FinalAnswer)
-                    .count(),
-                parts
-            );
-            assert_eq!(
-                restored_blocks
-                    .iter()
-                    .filter(|block| block.phase == AssistantPhase::Reasoning)
-                    .count(),
-                parts
-            );
-
-            // Slice count must not create extra transcript rows: one canonical
-            // message per fixed input (the earlier slice fixtures remain).
-            let messages = store.get_messages("slice").await?;
-            assert_eq!(messages.len(), index.saturating_add(1));
-            assert_eq!(
-                messages.last().and_then(|row| row.content.as_deref()),
-                Some(body.as_str())
-            );
-        }
-        Ok(())
-    }
-}
+#[path = "conversation/slice_tests.rs"]
+mod slice_tests;
 
 #[cfg(test)]
-mod confirmation_tests {
-    use std::time::Duration;
-
-    use anyhow::Result;
-    use echo_agent::{
-        agent::{
-            AgentEvent, AgentPhase, EventEnvelope, EventIdentity, ExecutionStatus,
-            ExecutionStatusKind,
-        },
-        llm::types::Message,
-        memory::{ConversationStore, PersistenceCallContext, StoreHistoryPageRequest},
-    };
-
-    use super::*;
-    use crate::chat_driver::ChatDriverEvent;
-    use crate::chat_event_log::ChatEventLog;
-
-    /// A completed-looking candidate whose turn ends `cancelled` must stay
-    /// unconfirmed: its body is withheld from the history page and no
-    /// `confirmed_answer` is exposed. This is the 07b "取消与未确认内容不会
-    /// 显示成功" persistence-side assertion.
-    #[tokio::test]
-    async fn cancelled_turn_does_not_confirm_candidate_body_in_history() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let store =
-            TranscriptStore::open(&root.path().join("state.sqlite"), "product", "workspace")?;
-        store.create_conversation("chat", 1)?;
-        let log = ChatEventLog::from_database(store.database().clone())?;
-        let settled = ExecutionStatus {
-            adapter_generated: false,
-            execution_id: "cancelled-execution".into(),
-            request_id: Some("cancelled-request".into()),
-            sequence: 2,
-            phase: AgentPhase::Terminal,
-            status: ExecutionStatusKind::Settled,
-            reason: None,
-        };
-        let mut candidate = Message::assistant("取消的候选正文".into());
-        candidate.execution_status = Some(ExecutionStatus {
-            status: ExecutionStatusKind::Candidate,
-            ..settled.clone()
-        });
-        let id = store.append("chat", 1, "assistant", candidate)?;
-        let identity = EventIdentity::new("cancelled-source", "turn")?
-            .with_conversation_id("chat")?
-            .with_message_id("turn")?
-            .with_execution_id("cancelled-execution")?;
-        let append = |sequence, payload| -> Result<()> {
-            let event = EventEnvelope::new(&identity, sequence, None, payload)?;
-            log.append(
-                "workspace",
-                Some("chat"),
-                "turn",
-                ChatDriverEvent::Agent(Box::new(event)),
-            )?;
-            Ok(())
-        };
-        append(1, AgentEvent::FinalAnswer("取消的候选正文".into()))?;
-        append(2, AgentEvent::ExecutionStatus(settled))?;
-        log.append(
-            "workspace",
-            Some("chat"),
-            "turn",
-            ChatDriverEvent::TurnStatus {
-                status: "cancelled".into(),
-            },
-        )?;
-
-        let context = PersistenceCallContext::with_timeout(Duration::from_secs(10))?;
-        let request = StoreHistoryPageRequest {
-            conversation_id: "chat".into(),
-            snapshot: None,
-            before: None,
-            limit: 10,
-            byte_budget: 32 * 1024,
-        };
-        let full = store.get_history_page(context, request.clone()).await?;
-        assert_eq!(full.messages.len(), 1);
-        assert_eq!(full.messages[0].id, Some(id));
-        assert!(
-            full.messages[0].content.is_none(),
-            "a cancelled candidate body must not be shown as confirmed content"
-        );
-        assert!(
-            full.message_info
-                .values()
-                .all(|info| info.confirmed_answer.is_none()),
-            "a cancelled turn must not expose confirmed_answer coordinates"
-        );
-        let dialogue = store
-            .get_dialogue_history_page(context, request, false)
-            .await?;
-        assert!(
-            dialogue.messages.is_empty(),
-            "a cancelled candidate must not enter the confirmed dialogue view"
-        );
-        Ok(())
-    }
-}
+#[path = "conversation/confirmation_tests.rs"]
+mod confirmation_tests;

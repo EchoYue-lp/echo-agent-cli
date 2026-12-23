@@ -817,7 +817,7 @@ async fn fork_sample(dataset: &Dataset, io: &IoCollector, mode: &str) -> anyhow:
         "Fork boot提前修复了冷投影"
     );
     let result = async {
-        let control = app.app.workspace_control_for_scope(&dataset.workspace_id).await?;
+        let control = app.app.workspace_access().workspace_control_for_scope(&dataset.workspace_id).await?;
         let runtime = control.runtime();
         anyhow::ensure!(projection_files(&dataset.log_root)? == before_setup, "Fork workspace装配提前修复了冷投影");
         let phases = if mode == "hot" { vec![("warmup".to_string(), 5_usize), ("measurement".to_string(), 30_usize)] } else {

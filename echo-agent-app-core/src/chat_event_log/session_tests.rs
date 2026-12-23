@@ -501,11 +501,11 @@ fn compact_im_stream_batch_updates_each_body_once_and_seals_public_prefix() -> a
             .execute_batch(
                 "CREATE TABLE im_pending_writes (writes INTEGER NOT NULL);
              INSERT INTO im_pending_writes VALUES (0);
-             CREATE TRIGGER count_im_pending_insert AFTER INSERT ON echo_agent_im_output
+             CREATE TRIGGER count_im_pending_insert AFTER INSERT ON echo_product_im_output
              WHEN NEW.body_key <> '' AND NEW.pending IS NOT NULL BEGIN
                  UPDATE im_pending_writes SET writes = writes + 1;
              END;
-             CREATE TRIGGER count_im_pending_update AFTER UPDATE ON echo_agent_im_output
+             CREATE TRIGGER count_im_pending_update AFTER UPDATE ON echo_product_im_output
              WHEN NEW.body_key <> '' AND NEW.pending IS NOT NULL BEGIN
                  UPDATE im_pending_writes SET writes = writes + 1;
              END;",
@@ -580,7 +580,7 @@ fn compact_im_stream_batch_updates_each_body_once_and_seals_public_prefix() -> a
     let sealed =
         read_business(database, |connection| {
             connection.query_row(
-            "SELECT body FROM echo_agent_im_output WHERE body_key <> '' AND pending IS NULL",
+            "SELECT body FROM echo_product_im_output WHERE body_key <> '' AND pending IS NULL",
             [],
             |row| row.get::<_, String>(0),
         ).map_err(|error| storage_error("read sealed IM body", error))
@@ -652,11 +652,11 @@ fn stored_counts(
 ) -> Result<Vec<i64>, ChatEventLogError> {
     read_business(database, |connection| {
         [
-            "echo_agent_chat_change",
-            "echo_agent_chat_turn",
-            "echo_agent_chat_control",
-            "echo_agent_chat_publication",
-            "echo_agent_chat_usage",
+            "echo_product_chat_change",
+            "echo_product_chat_turn",
+            "echo_product_chat_control",
+            "echo_product_chat_projection",
+            "echo_product_chat_usage",
             "echo_agent_content_blob",
             "echo_agent_content_hash_window",
         ]
@@ -853,8 +853,8 @@ fn final_batch_coverage_insert_or_update_failure_rolls_back_every_original_row_a
         let before_coverage = store.publication("workspace", "conversation", "coverage")?;
         write_business(database, |connection| {
             connection.execute_batch(if prefix {
-            "CREATE TRIGGER reject_final_coverage BEFORE UPDATE ON echo_agent_chat_publication WHEN NEW.publication_key='coverage' BEGIN SELECT RAISE(ABORT,'original final coverage update rejected'); END;"
-        } else {"CREATE TRIGGER reject_final_coverage BEFORE INSERT ON echo_agent_chat_publication WHEN NEW.publication_key='coverage' BEGIN SELECT RAISE(ABORT,'original final coverage insert rejected'); END;"})
+            "CREATE TRIGGER reject_final_coverage BEFORE UPDATE ON echo_product_chat_projection WHEN NEW.publication_key='coverage' BEGIN SELECT RAISE(ABORT,'original final coverage update rejected'); END;"
+        } else {"CREATE TRIGGER reject_final_coverage BEFORE INSERT ON echo_product_chat_projection WHEN NEW.publication_key='coverage' BEGIN SELECT RAISE(ABORT,'original final coverage insert rejected'); END;"})
             .map_err(|error|storage_error("install final coverage rejection",error))
         })?;
         let rejected = log.append_stream_batch(
@@ -923,7 +923,7 @@ fn batch_coverage_rejects_missing_bad_gap_stale_head_generation_and_overflow_wit
             let mut payload = row.source.clone();
             match mutation {
                 "missing" => {
-                    connection.execute("DELETE FROM echo_agent_chat_publication WHERE workspace_id='workspace' AND conversation_id='conversation' AND publication_key='coverage'",[]).map_err(|error|storage_error("remove coverage",error))?;
+                    connection.execute("DELETE FROM echo_product_chat_projection WHERE workspace_id='workspace' AND conversation_id='conversation' AND publication_key='coverage'",[]).map_err(|error|storage_error("remove coverage",error))?;
                     return Ok(());
                 }
                 "bad" => payload = serde_json::json!({"sequence":1,"state":"bad-original-current"}),
@@ -935,7 +935,7 @@ fn batch_coverage_rejects_missing_bad_gap_stale_head_generation_and_overflow_wit
                 }
                 "head" => expected_head = 0,
                 "revision" => {
-                    connection.execute("UPDATE echo_agent_chat_publication SET revision=?1 WHERE workspace_id='workspace' AND conversation_id='conversation' AND publication_key='coverage'",
+                    connection.execute("UPDATE echo_product_chat_projection SET revision=?1 WHERE workspace_id='workspace' AND conversation_id='conversation' AND publication_key='coverage'",
                     [echo_agent::sqlite::encode_sequence(u64::MAX).to_vec()]).map_err(|error|storage_error("overflow coverage revision",error))?;
                     return Ok(());
                 }
@@ -950,7 +950,7 @@ fn batch_coverage_rejects_missing_bad_gap_stale_head_generation_and_overflow_wit
             }
             let body =
                 echo_agent::sqlite::put_json(connection, echo_agent::sqlite::CODEC_JSON, &payload)?;
-            connection.execute("UPDATE echo_agent_chat_publication SET source_content_id=?1 WHERE workspace_id='workspace' AND conversation_id='conversation' AND publication_key='coverage'",[body])
+            connection.execute("UPDATE echo_product_chat_projection SET source_content_id=?1 WHERE workspace_id='workspace' AND conversation_id='conversation' AND publication_key='coverage'",[body])
                 .map_err(|error|storage_error("set bad current coverage",error))?;
             Ok(())
         })?;
@@ -1013,7 +1013,7 @@ fn batch_coverage_uses_current_head_without_replaying_100k_unrelated_historical_
             &serde_json::json!({"historical":"not a valid chat envelope; current batch must not decode it"}),
         )?;
         let inserted=connection.execute("WITH RECURSIVE seq(n) AS(VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n+1<100000)
-            INSERT INTO echo_agent_chat_change(workspace_id,conversation_id,change_id,position,change_kind,payload_content_id,created_at)
+            INSERT INTO echo_product_chat_change(workspace_id,conversation_id,change_id,position,change_kind,payload_content_id,created_at)
             SELECT 'workspace','conversation',printf('historical-%06d',n),CAST(printf('%08d',n+10000000) AS BLOB),'agent',?1,'original-historical-time' FROM seq",
             [body]).map_err(|error|storage_error("insert unrelated historical source fixtures",error))?;
         assert_eq!(inserted, 100000);
@@ -1047,7 +1047,7 @@ fn batch_coverage_uses_current_head_without_replaying_100k_unrelated_historical_
     // Removing the current coverage remains a hard error even though 100001
     // rows are present. Historical bodies cannot manufacture its original head.
     write_business(database, |connection| {
-        connection.execute("DELETE FROM echo_agent_chat_publication
+        connection.execute("DELETE FROM echo_product_chat_projection
         WHERE workspace_id='workspace' AND conversation_id='conversation' AND publication_key='coverage'",[])
         .map(|_|()).map_err(|error|storage_error("remove only authoritative current head",error))
     })?;
@@ -1075,8 +1075,8 @@ fn final_batch_coverage_cas_rejects_revision_changed_inside_transaction_and_roll
     let database = store.database();
     write_business(database, |connection| {
         connection.execute_batch("CREATE TRIGGER invalidate_original_coverage
-        AFTER INSERT ON echo_agent_chat_change WHEN NEW.position=X'0000000000000002'
-        BEGIN UPDATE echo_agent_chat_publication SET revision=X'0000000000000002'
+        AFTER INSERT ON echo_product_chat_change WHEN NEW.position=X'0000000000000002'
+        BEGIN UPDATE echo_product_chat_projection SET revision=X'0000000000000002'
         WHERE workspace_id=NEW.workspace_id AND conversation_id=NEW.conversation_id AND publication_key='coverage'; END;")
         .map_err(|error|storage_error("install unexpected same-transaction current mutation",error))
     })?;
@@ -1136,7 +1136,7 @@ fn final_batch_fences_original_generation_and_head_source_drift_without_revision
                 )?;
                 (
                     id,
-                    "echo_agent_chat_control",
+                    "echo_product_chat_control",
                     "control_id",
                     CHAT_SCOPE_GENERATION_CONTROL,
                 )
@@ -1153,7 +1153,7 @@ fn final_batch_fences_original_generation_and_head_source_drift_without_revision
                 )?;
                 (
                     id,
-                    "echo_agent_chat_publication",
+                    "echo_product_chat_projection",
                     "publication_key",
                     "coverage",
                 )
@@ -1165,7 +1165,7 @@ fn final_batch_fences_original_generation_and_head_source_drift_without_revision
             } else {
                 "source_content_id"
             };
-            let sql=format!("CREATE TRIGGER drift_original_current AFTER INSERT ON echo_agent_chat_change
+            let sql=format!("CREATE TRIGGER drift_original_current AFTER INSERT ON echo_product_chat_change
                 WHEN NEW.position=X'0000000000000002' BEGIN UPDATE {table} SET {field}='{}'
                 WHERE workspace_id=NEW.workspace_id AND conversation_id=NEW.conversation_id AND {key_column}='{key}'; END;",
                 content.replace('\'',"''"));
@@ -1339,7 +1339,7 @@ fn rejected_middle_of_stream_batch_rolls_back_sources_current_rows_and_signal() 
             .map_err(|error| storage_error("count original contents", error))
     })?;
     write_business(&database, |connection| {
-        connection.execute_batch("CREATE TRIGGER reject_second_stream BEFORE INSERT ON echo_agent_chat_change WHEN NEW.position=X'0000000000000002' BEGIN SELECT RAISE(ABORT,'original middle failure'); END;")
+        connection.execute_batch("CREATE TRIGGER reject_second_stream BEFORE INSERT ON echo_product_chat_change WHEN NEW.position=X'0000000000000002' BEGIN SELECT RAISE(ABORT,'original middle failure'); END;")
             .map_err(|error| storage_error("install middle failure", error))
     })?;
     assert!(
@@ -1369,9 +1369,9 @@ fn rejected_middle_of_stream_batch_rolls_back_sources_current_rows_and_signal() 
     );
     let residual_current = read_business(&database, |connection| {
         connection.query_row("SELECT
-            (SELECT COUNT(*) FROM echo_agent_chat_turn) +
-            (SELECT COUNT(*) FROM echo_agent_chat_publication) +
-            (SELECT COUNT(*) FROM echo_agent_chat_control WHERE control_kind != 'scope_generation')",
+            (SELECT COUNT(*) FROM echo_product_chat_turn) +
+            (SELECT COUNT(*) FROM echo_product_chat_projection) +
+            (SELECT COUNT(*) FROM echo_product_chat_control WHERE control_kind != 'scope_generation')",
             [], |row| row.get::<_, i64>(0))
             .map_err(|error| storage_error("count rolled back current rows", error))
     })?;

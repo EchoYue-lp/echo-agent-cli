@@ -6,7 +6,7 @@
 // constructs a file journal, and a host can hand in the workspace database it
 // already owns.
 
-use echo_agent::delivery::{DeliveryStore, SqliteDeliveryStore, ensure_delivery_schema};
+use echo_agent::delivery::{DeliveryStore, SqliteDeliveryStore};
 use echo_agent::sqlite::SqliteDatabase;
 
 /// Stable database `target_key` for one Agent inbox.
@@ -65,7 +65,7 @@ impl SqliteDeliveryAuthority {
 
     /// Create the delivery tables in this database (idempotent).
     pub(crate) fn ensure_schema(&self) -> Result<(), AgentRouterError> {
-        ensure_delivery_schema(&self.database).map_err(|error| {
+        crate::scheduler::schedule_sqlite::NOTIFICATION_TABLES.ensure(&self.database).map_err(|error| {
             AgentRouterError::DeliveryAuthority(format!("create delivery tables: {error}"))
         })?;
         ensure_agent_router_schema(&self.database)
@@ -91,7 +91,7 @@ impl AgentDeliveryAuthority for SqliteDeliveryAuthority {
                 self.scope_id.clone(),
                 target.clone(),
                 agent_address_key(target),
-            )
+            ).with_tables(crate::scheduler::schedule_sqlite::NOTIFICATION_TABLES)
             .with_retention(DeliveryLedgerConfig {
                 terminal_retention: INBOX_TERMINAL_RETENTION,
                 terminal_retention_bytes: INBOX_TERMINAL_RETENTION_BYTES,
@@ -119,7 +119,7 @@ pub(crate) struct LocalDeliveryAuthority {
 ///
 /// The generation is a stable constant so reopening the same root keeps the same
 /// database identity; a different value would be rejected as another format.
-const LOCAL_DELIVERY_GENERATION: &str = "echo-agent-router-delivery-v1";
+const LOCAL_DELIVERY_GENERATION: &str = "echo-agent-router-delivery-v12";
 /// Business scope of the router-owned fallback database.
 const LOCAL_DELIVERY_SCOPE: &str = "user";
 

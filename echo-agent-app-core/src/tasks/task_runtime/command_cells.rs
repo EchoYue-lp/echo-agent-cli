@@ -10,16 +10,16 @@ use std::time::Duration;
 
 use echo_agent::sandbox::SandboxExecutor;
 use echo_agent::tasks::{
-    BackgroundCommandManager, BackgroundCommandManagerConfig, CommandCellTerminalObservation,
-    CommandCellWatchCancellation, CommandCellWatchConfig, CommandCellWatcher,
+    BackgroundCommandManager, BackgroundCommandManagerConfig, CommandCellReservation,
+    CommandCellTerminalObservation, CommandCellWatchCancellation, CommandCellWatchConfig,
+    CommandCellWatcher,
 };
 use echo_agent::tools::cell::{
     CommandCellDelta, CommandCellError, CommandCellLaunchReceipt, CommandCellObservationLease,
     CommandCellRegistry, CommandCellRequest, CommandCellSnapshot,
 };
 use echo_agent::tools::{Tool, ToolContext, ToolParameters, ToolResult};
-use futures::FutureExt;
-use futures::future::{BoxFuture, Shared};
+use futures::future::BoxFuture;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -31,13 +31,11 @@ use super::types::{
     BackgroundCellTerminalCause,
 };
 
-const OBSERVER_YIELD_MS: u64 = 30_000;
 const OUTPUT_EXCERPT_CHARS: usize = 1_000;
 const MAX_ACTIVE_COMMAND_CELL_WATCHES: usize = 64;
 const SETTLED_COMMAND_CELL_WATCH_RETENTION: usize = 256;
 const MAX_PROJECTION_REPAIR_ATTEMPTS: u64 = 8;
 const OBSERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
-type FrameworkShutdownSettlement = Shared<BoxFuture<'static, Result<(), String>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RunCellScope {
@@ -266,7 +264,6 @@ pub struct CommandCellRuntimeService {
     launch_observations: Arc<Mutex<HashMap<String, CommandCellLaunchObservation>>>,
     run_cells: Arc<RwLock<HashMap<RunCellScope, HashSet<String>>>>,
     chat_cells: Arc<RwLock<HashMap<ChatCellScope, HashSet<String>>>>,
-    cell_deadlines: Arc<RwLock<HashMap<String, chrono::DateTime<chrono::Utc>>>>,
     stores_by_workspace: Arc<RwLock<HashMap<String, Weak<TaskRuntimeStore>>>>,
     projection_degraded: Arc<RwLock<HashMap<String, CommandCellProjectionDebt>>>,
     governor: Arc<super::executor::ProcessExecutionGovernor>,
@@ -284,7 +281,6 @@ pub struct CommandCellRuntimeService {
         >,
     >,
     foreground_turns: Arc<RwLock<Option<crate::foreground_turn::ForegroundTurnControl>>>,
-    framework_shutdown: Arc<Mutex<Option<FrameworkShutdownSettlement>>>,
     command_cell_watch_recovery: Arc<tokio::sync::Mutex<CommandCellWatchRecoveryState>>,
     projection_bindings: Arc<Mutex<Vec<Weak<CommandCellRuntimeService>>>>,
     #[cfg(test)]
@@ -309,22 +305,38 @@ impl CommandCellRuntimeService {
         chat_events: Arc<crate::chat_event_log::ChatEventLog>,
         product_data_io: crate::product_data_io::ProductDataIoService,
     ) -> Result<Arc<Self>, String> {
+        let service = Self::compose(
+            executor,
+            chat_events,
+            product_data_io,
+            BackgroundCommandManagerConfig::default(),
+            super::executor::process_execution_governor(),
+        )?;
+        service.spawn_started_command_cell_watch_recovery();
+        Ok(service)
+    }
+
+    fn compose(
+        executor: Arc<dyn SandboxExecutor>,
+        chat_events: Arc<crate::chat_event_log::ChatEventLog>,
+        product_data_io: crate::product_data_io::ProductDataIoService,
+        config: BackgroundCommandManagerConfig,
+        governor: Arc<super::executor::ProcessExecutionGovernor>,
+    ) -> Result<Arc<Self>, String> {
         let product_data_flow = product_data_io
             .begin_owned_flow("command-cell product-data projection")
             .map_err(|error| error.to_string())?;
-        let service = Arc::new(Self {
+        Ok(Arc::new(Self {
             inner: Arc::new(BackgroundCommandManager::new_with_sandbox(
-                BackgroundCommandManagerConfig::default(),
-                executor,
+                config, executor,
             )?),
             projection_bindings: Arc::new(Mutex::new(Vec::new())),
             launch_observations: Arc::new(Mutex::new(HashMap::new())),
             run_cells: Arc::new(RwLock::new(HashMap::new())),
             chat_cells: Arc::new(RwLock::new(HashMap::new())),
-            cell_deadlines: Arc::new(RwLock::new(HashMap::new())),
             stores_by_workspace: Arc::new(RwLock::new(HashMap::new())),
             projection_degraded: Arc::new(RwLock::new(HashMap::new())),
-            governor: super::executor::process_execution_governor(),
+            governor,
             observers: TaskTracker::new(),
             shutdown: CancellationToken::new(),
             chat_events,
@@ -332,7 +344,6 @@ impl CommandCellRuntimeService {
             command_cell_watches: Arc::new(Mutex::new(CommandCellWatchRuntimeState::default())),
             command_cell_delivery_agents: Arc::new(RwLock::new(HashMap::new())),
             foreground_turns: Arc::new(RwLock::new(None)),
-            framework_shutdown: Arc::new(Mutex::new(None)),
             command_cell_watch_recovery: Arc::new(tokio::sync::Mutex::new(
                 CommandCellWatchRecoveryState::default(),
             )),
@@ -350,9 +361,7 @@ impl CommandCellRuntimeService {
             launch_registration_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             shutdown_registration_probe: Arc::new(Mutex::new(None)),
-        });
-        service.spawn_started_command_cell_watch_recovery();
-        Ok(service)
+        }))
     }
 
     /// Bind only product projection to its original scope. The command
@@ -400,13 +409,11 @@ impl CommandCellRuntimeService {
             launch_observations: self.launch_observations.clone(),
             run_cells: self.run_cells.clone(),
             chat_cells: self.chat_cells.clone(),
-            cell_deadlines: self.cell_deadlines.clone(),
             stores_by_workspace: self.stores_by_workspace.clone(),
             projection_degraded: self.projection_degraded.clone(),
             command_cell_watches: self.command_cell_watches.clone(),
             command_cell_delivery_agents: self.command_cell_delivery_agents.clone(),
             foreground_turns: self.foreground_turns.clone(),
-            framework_shutdown: self.framework_shutdown.clone(),
             #[cfg(test)]
             command_cell_watch_started_barrier: self.command_cell_watch_started_barrier.clone(),
             #[cfg(test)]
@@ -791,17 +798,13 @@ impl CommandCellRuntimeService {
         store
     }
 
-    fn track(&self, scope: &RunCellScope, cell_id: &str, deadline: chrono::DateTime<chrono::Utc>) {
+    fn track(&self, scope: &RunCellScope, cell_id: &str) {
         self.run_cells
             .write()
             .unwrap_or_else(|error| error.into_inner())
             .entry(scope.clone())
             .or_default()
             .insert(cell_id.to_string());
-        self.cell_deadlines
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(cell_id.to_string(), deadline);
     }
 
     fn forget(&self, scope: &RunCellScope, cell_id: &str) {
@@ -816,28 +819,15 @@ impl CommandCellRuntimeService {
         if remove_run {
             run_cells.remove(scope);
         }
-        self.cell_deadlines
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(cell_id);
     }
 
-    fn track_chat(
-        &self,
-        scope: &ChatCellScope,
-        cell_id: &str,
-        deadline: chrono::DateTime<chrono::Utc>,
-    ) {
+    fn track_chat(&self, scope: &ChatCellScope, cell_id: &str) {
         self.chat_cells
             .write()
             .unwrap_or_else(|error| error.into_inner())
             .entry(scope.clone())
             .or_default()
             .insert(cell_id.to_string());
-        self.cell_deadlines
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(cell_id.to_string(), deadline);
     }
 
     fn forget_chat(&self, scope: &ChatCellScope, cell_id: &str) {
@@ -852,10 +842,6 @@ impl CommandCellRuntimeService {
         if remove_scope {
             chat_cells.remove(scope);
         }
-        self.cell_deadlines
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(cell_id);
     }
 
     fn append_chat_cell_fact_sync(
@@ -1602,9 +1588,10 @@ impl CommandCellRuntimeService {
         };
         let cells = self
             .run_cells
-            .write()
+            .read()
             .unwrap_or_else(|error| error.into_inner())
-            .remove(&scope)
+            .get(&scope)
+            .cloned()
             .unwrap_or_default();
         cells
             .into_iter()
@@ -1669,49 +1656,10 @@ impl CommandCellRuntimeService {
         };
         self.observers.close();
         drop(launch_admission);
-        let active_cells = {
-            let run_cells = self
-                .run_cells
-                .read()
-                .unwrap_or_else(|error| error.into_inner());
-            let chat_cells = self
-                .chat_cells
-                .read()
-                .unwrap_or_else(|error| error.into_inner());
-            run_cells
-                .values()
-                .chain(chat_cells.values())
-                .flat_map(|cells| cells.iter().cloned())
-                .collect::<HashSet<_>>()
-        };
-        for cell_id in active_cells {
-            let _ = self.inner.stop(&cell_id);
-        }
+        // 物理执行和未开闸的准备任务一并由框架关闭，宿主仅取消产品 watch。
+        self.inner.begin_shutdown();
         for cancel in active_command_cell_watches {
             cancel.cancel();
-        }
-        let mut owner = self
-            .framework_shutdown
-            .lock()
-            .map_err(|_| "command-cell framework shutdown owner lock is poisoned".to_string())?;
-        if owner.is_none() {
-            let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
-                format!("Tokio runtime is unavailable during command-cell shutdown: {error}")
-            })?;
-            let inner = self.inner.clone();
-            let shutdown = async move {
-                match std::panic::AssertUnwindSafe(inner.shutdown())
-                    .catch_unwind()
-                    .await
-                {
-                    Ok(result) => result.map_err(|error| error.to_string()),
-                    Err(_) => Err("command-cell framework shutdown panicked".to_string()),
-                }
-            }
-            .boxed()
-            .shared();
-            drop(runtime.spawn(shutdown.clone()));
-            *owner = Some(shutdown);
         }
         Ok(())
     }
@@ -1721,18 +1669,9 @@ impl CommandCellRuntimeService {
         if let Err(error) = self.begin_shutdown() {
             failures.push(error);
         }
-        let owned_shutdown = self
-            .framework_shutdown
-            .lock()
-            .map_err(|_| "command-cell framework shutdown owner lock is poisoned".to_string())?
-            .clone();
         let settlement = tokio::time::timeout(OBSERVER_SHUTDOWN_TIMEOUT, async {
-            let shutdown_result = match owned_shutdown {
-                Some(shutdown) => shutdown.await,
-                None => Err("command-cell framework shutdown owner is unavailable".to_string()),
-            };
-            self.observers.wait().await;
-            shutdown_result
+            let (shutdown, ()) = tokio::join!(self.inner.shutdown(), self.observers.wait());
+            shutdown.map_err(|error| error.to_string())
         })
         .await;
         match settlement {
@@ -1771,6 +1710,11 @@ impl CommandCellRuntimeService {
     }
 }
 
+enum CellProjection {
+    Run(RunCellScope),
+    Chat(ChatCellScope),
+}
+
 #[derive(Clone)]
 struct ScopedCommandCellRegistry {
     service: Arc<CommandCellRuntimeService>,
@@ -1792,137 +1736,127 @@ impl ScopedCommandCellRegistry {
         (store.active_workspace_id() == self.execution_scope.workspace_id()).then_some(store)
     }
 
-    fn can_access(&self, cell_id: &str) -> bool {
-        !self.require_invocation_scope
-            || crate::chat_resources::current_cell_access_scope()
-                .is_some_and(|scope| self.service.inner.belongs_to_scope(cell_id, &scope))
+    fn access_scope(&self) -> Option<String> {
+        if self.require_invocation_scope {
+            return crate::chat_resources::current_cell_access_scope();
+        }
+        // 受信任的宿主调用无会话 token，仍须限制在原始数据库和代次范围内。
+        let database = self.launch_store()?.sqlite_database()?;
+        Some(
+            serde_json::json!([
+                "workspace",
+                database.database_id(),
+                database.product_data_generation(),
+                database.path().as_os_str().as_encoded_bytes(),
+                self.execution_scope.workspace_id()
+            ])
+            .to_string(),
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn can_access(&self, cell_id: &str) -> bool {
+        self.access_scope()
+            .is_some_and(|scope| self.service.inner.belongs_to_scope(cell_id, &scope))
+    }
+
+    async fn prepare(
+        &self,
+        request: CommandCellRequest,
+        access_scope: Option<String>,
+        store: &TaskRuntimeStore,
+    ) -> Result<(CommandCellReservation, CommandCellObservationLease), CommandCellError> {
+        let database = store
+            .sqlite_database()
+            .ok_or_else(|| CommandCellError::Validation {
+                message: "command-cell launch requires its original SQLite owner".into(),
+            })?;
+        let execution = echo_agent::sqlite::SqliteExecutionStore::new(database);
+        if execution.scope_id() != self.execution_scope.workspace_id() {
+            return Err(CommandCellError::Validation {
+                message: "command-cell workspace differs from its execution store".into(),
+            });
+        }
+        let reservation = self
+            .service
+            .inner
+            .prepare_persisted(request, access_scope, Arc::new(execution))
+            .await?;
+        let observation = self.service.inner.observe(&reservation.receipt().cell_id)?;
+        Ok((reservation, observation))
+    }
+
     fn spawn_observer(
         &self,
-        observation: CommandCellObservationLease,
+        mut observation: CommandCellObservationLease,
         store: Arc<TaskRuntimeStore>,
-        scope: RunCellScope,
-        cell_id: String,
-        name: String,
-        call_id: Option<String>,
+        scope: CellProjection,
+        started: BackgroundCellState,
         operation_reservation: super::executor::TaskRuntimeSettlementReservation,
-    ) -> Result<(), CommandCellError> {
-        let runtime =
-            tokio::runtime::Handle::try_current().map_err(|error| CommandCellError::Runtime {
-                message: format!("Tokio runtime is unavailable: {error}"),
-            })?;
+    ) {
         let service = self.service.clone();
-        let registry = service.inner.clone();
         let observers = service.observers.clone();
-        let operation_store = store.clone();
-        let operation = super::executor::TaskRuntimeOperation::new(store);
+        let operation = super::executor::TaskRuntimeOperation::new(store.clone());
         let debt_owner = operation.clone();
-        let operation = operation.spawn_reserved_settlement(
-            "observe command-cell terminal",
-            operation_reservation,
-            async move {
-                let persisted = observe_terminal_cell(
-                    registry,
-                    operation_store,
-                    scope.run_id.clone(),
-                    cell_id.clone(),
-                    name,
-                    call_id,
-                    service.clone(),
+        let label = match &scope {
+            CellProjection::Run(_) => "observe command-cell terminal",
+            CellProjection::Chat(_) => "observe ordinary-chat command-cell terminal",
+        };
+        let settlement =
+            operation.spawn_reserved_settlement(label, operation_reservation, async move {
+                let terminal = CommandCellWatcher::drain_retained(
+                    service.inner.as_ref(),
+                    &mut observation,
+                    CommandCellWatchConfig {
+                        excerpt_chars: OUTPUT_EXCERPT_CHARS,
+                        ..Default::default()
+                    },
                 )
                 .await;
-                service.forget(&scope, &cell_id);
+                let cell = match terminal {
+                    Ok(terminal) => project_terminal_observation(started, terminal),
+                    Err(error) => BackgroundCellState {
+                        phase: BackgroundCellPhase::Unknown,
+                        terminal_cause: Some(BackgroundCellTerminalCause::ObserverFailed),
+                        terminal_message: Some(error.to_string()),
+                        finished_at: Some(chrono::Utc::now()),
+                        ..started
+                    },
+                };
+                let persisted = match &scope {
+                    CellProjection::Run(scope) => {
+                        let saved =
+                            persist_terminal_with_retry(&store, &scope.run_id, &cell, &service)
+                                .await;
+                        service.forget(scope, &cell.cell_id);
+                        saved
+                    }
+                    CellProjection::Chat(scope) => {
+                        let saved = persist_chat_terminal_with_retry(&service, scope, &cell).await;
+                        service.forget_chat(scope, &cell.cell_id);
+                        saved
+                    }
+                };
                 if persisted {
                     Ok(())
                 } else {
                     let error = super::store::StoreError::InvalidPlan(format!(
-                        "command-cell '{cell_id}' terminal persistence exhausted its repair budget"
+                        "command-cell '{}' terminal persistence exhausted its repair budget",
+                        cell.cell_id
                     ));
-                    service.retain_projection_observation(&cell_id, observation);
-                    debt_owner.record_lifecycle_debt("observe command-cell terminal", &error);
+                    service.retain_projection_observation(&cell.cell_id, observation);
+                    debt_owner.record_lifecycle_debt(label, &error);
                     Err(error)
                 }
-            },
-        );
-        drop(observers.spawn_on(
-            async move {
-                match operation.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::error!(%error, "command-cell observer ownership failed");
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "command-cell observer receipt was lost");
-                    }
+            });
+        drop(observers.spawn(async move {
+            match settlement.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::error!(%error, label, "command-cell projection failed"),
+                Err(error) => {
+                    tracing::error!(%error, label, "command-cell projection lost its receipt")
                 }
-            },
-            &runtime,
-        ));
-        Ok(())
-    }
-
-    fn spawn_chat_observer(
-        &self,
-        observation: CommandCellObservationLease,
-        store: Arc<TaskRuntimeStore>,
-        scope: ChatCellScope,
-        started: BackgroundCellState,
-        operation_reservation: super::executor::TaskRuntimeSettlementReservation,
-    ) -> Result<(), CommandCellError> {
-        let runtime =
-            tokio::runtime::Handle::try_current().map_err(|error| CommandCellError::Runtime {
-                message: format!("Tokio runtime is unavailable: {error}"),
-            })?;
-        let service = self.service.clone();
-        let registry = service.inner.clone();
-        let observers = service.observers.clone();
-        let operation = super::executor::TaskRuntimeOperation::new(store);
-        let debt_owner = operation.clone();
-        let operation = operation.spawn_reserved_settlement(
-                "observe ordinary-chat command-cell terminal",
-                operation_reservation,
-                async move {
-                        let cell_id = started.cell_id.clone();
-                    let persisted = observe_chat_terminal_cell(
-                        registry,
-                        service.clone(),
-                        scope.clone(),
-                        started,
-                    )
-                    .await;
-                    service.forget_chat(&scope, &cell_id);
-                    if persisted {
-                        Ok(())
-                    } else {
-                        let error = super::store::StoreError::InvalidPlan(format!(
-                            "ordinary-chat command-cell '{cell_id}' terminal persistence exhausted its repair budget"
-                        ));
-                        service.retain_projection_observation(&cell_id, observation);
-                        debt_owner.record_lifecycle_debt(
-                            "observe ordinary-chat command-cell terminal",
-                            &error,
-                        );
-                        Err(error)
-                    }
-                },
-            );
-        drop(observers.spawn_on(
-            async move {
-                match operation.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::error!(%error, "ordinary-chat command-cell observer failed");
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "ordinary-chat command-cell receipt was lost");
-                    }
-                }
-            },
-            &runtime,
-        ));
-        Ok(())
+            }
+        }));
     }
 
     async fn launch_chat(
@@ -1954,40 +1888,15 @@ impl ScopedCommandCellRegistry {
             .map_err(|error| CommandCellError::Runtime {
                 message: error.to_string(),
             })?;
-        let reservation = self
-            .service
-            .inner
-            .prepare_launch_in_scope(request, access_scope)
-            .await?;
+        let (reservation, observation) = self.prepare(request, access_scope, &store).await?;
         let receipt = reservation.receipt().clone();
         let cell_id = receipt.cell_id.clone();
-        let observation = self.service.inner.observe(&cell_id)?;
         let scope = ChatCellScope {
             workspace_id: self.execution_scope.workspace_id().to_string(),
             conversation_id,
             root_turn_id,
         };
-        let started = BackgroundCellState {
-            cell_id: cell_id.clone(),
-            name,
-            command_hash,
-            turn_id: owner.turn_id.clone(),
-            execution_id: owner.execution_id.clone(),
-            call_id: owner.call_id.clone(),
-            phase: BackgroundCellPhase::Prepared,
-            terminal_cause: None,
-            terminal_message: None,
-            exit_code: None,
-            artifact_status: BackgroundCellArtifactStatus::NotRequested,
-            artifact_message: None,
-            total_output_bytes: 0,
-            output_truncated: false,
-            output_excerpt: None,
-            artifact_path: None,
-            artifact_sha256: None,
-            started_at: receipt.accepted_at,
-            finished_at: None,
-        };
+        let started = prepared_projection(&receipt, &owner, name, command_hash);
         if let Err(error) = self
             .service
             .append_chat_cell_fact(&scope, &started, false)
@@ -2001,20 +1910,16 @@ impl ScopedCommandCellRegistry {
                 message: format!("ordinary Chat cell start could not be persisted: {error}"),
             });
         }
-        self.service.track_chat(&scope, &cell_id, receipt.deadline);
-
-        // The process-wide shell ceiling is enforced by the framework cell
-        // runner through `resource_admission`, after the cell was accepted and
-        // queued. Waiting for the slot here would let an unrelated long-running
-        // command consume this call's tool budget and downgrade an accepted
-        // cell into a lost receipt.
-        let start_result = self.service.inner.start_prepared(reservation).await;
-        if let Err(error) = start_result {
-            self.spawn_chat_observer(observation, store, scope, started, operation_reservation)?;
-            return Err(error);
-        }
-        self.spawn_chat_observer(observation, store, scope, started, operation_reservation)?;
-        Ok(receipt)
+        self.service.track_chat(&scope, &cell_id);
+        let result = self.service.inner.start_prepared(reservation).await;
+        self.spawn_observer(
+            observation,
+            store,
+            CellProjection::Chat(scope),
+            started,
+            operation_reservation,
+        );
+        result
     }
 }
 
@@ -2302,65 +2207,45 @@ impl ScopedCommandCellRegistry {
                 .map_err(|error| CommandCellError::Runtime {
                     message: error.to_string(),
                 })?;
-            let reservation = self
-                .service
-                .inner
-                .prepare_launch_in_scope(request, access_scope)
-                .await?;
-            let receipt = reservation.receipt().clone();
-            let cell_id = receipt.cell_id.clone();
-            let observation = self.service.inner.observe(&cell_id)?;
+            let (reservation, observation) = self.prepare(request, access_scope, &store).await?;
+            let started = prepared_projection(reservation.receipt(), &owner, name, command_hash);
             let scope = RunCellScope {
                 store_id: store.command_cell_owner_id(),
                 run_id: run_id.clone(),
             };
-            let start_run_id = run_id.clone();
-            let start_cell_id = cell_id.clone();
-            let start_name = name.clone();
-            let start_command_hash = command_hash.clone();
-            let start_turn_id = owner.turn_id.clone();
-            let start_execution_id = owner.execution_id.clone();
-            let start_call_id = owner.call_id.clone();
-            let start_commit = super::executor::TaskRuntimeOperation::new(store.clone())
+            let start = started.clone();
+            let start_commit = operation
                 .run_store("record command-cell start", move |store| {
                     store.record_background_cell_started(
-                        &start_run_id,
-                        &start_cell_id,
-                        &start_name,
-                        &start_command_hash,
-                        start_turn_id.as_deref(),
-                        start_execution_id.as_deref(),
-                        start_call_id.as_deref(),
+                        &run_id,
+                        &start.cell_id,
+                        &start.name,
+                        &start.command_hash,
+                        start.turn_id.as_deref(),
+                        start.execution_id.as_deref(),
+                        start.call_id.as_deref(),
                     )
                 })
                 .await;
-            match start_commit {
+            let result = match start_commit {
                 Ok(super::store::ProjectionCommitReceipt::Durable { .. }) => {
-                    self.service.track(&scope, &cell_id, receipt.deadline);
+                    self.service.track(&scope, &started.cell_id);
+                    self.service.inner.start_prepared(reservation).await
                 }
                 Ok(super::store::ProjectionCommitReceipt::CommittedProjectionDegraded {
                     seq,
                     detail,
                 }) => {
-                    self.service.track(&scope, &cell_id, receipt.deadline);
+                    self.service.track(&scope, &started.cell_id);
                     let _ = self.service.inner.abort_prepared(
                         reservation,
                         format!("Started event {seq} projection degraded: {detail}"),
                     );
-                    self.spawn_observer(
-                        observation,
-                        store,
-                        scope,
-                        cell_id,
-                        name,
-                        owner.call_id,
-                        operation_reservation,
-                    )?;
-                    return Err(CommandCellError::Runtime {
+                    Err(CommandCellError::Runtime {
                         message: format!(
                             "cell start event {seq} committed but projection degraded: {detail}"
                         ),
-                    });
+                    })
                 }
                 Err(error) => {
                     let _ = self.service.inner.abort_prepared(
@@ -2371,43 +2256,22 @@ impl ScopedCommandCellRegistry {
                         message: format!("cell start event could not be persisted: {error}"),
                     });
                 }
-            }
-
-            // The process-wide shell ceiling is enforced by the framework cell
-            // runner through `resource_admission`, after this cell was accepted
-            // and queued; the receipt below therefore returns immediately. See
-            // `launch_chat` for the same contract.
-            let start_result = self.service.inner.start_prepared(reservation).await;
-            if let Err(error) = start_result {
-                self.spawn_observer(
-                    observation,
-                    store,
-                    scope,
-                    cell_id,
-                    name,
-                    owner.call_id,
-                    operation_reservation,
-                )?;
-                return Err(error);
-            }
+            };
             self.spawn_observer(
                 observation,
                 store,
-                scope,
-                cell_id,
-                name,
-                owner.call_id,
+                CellProjection::Run(scope),
+                started,
                 operation_reservation,
-            )?;
-
-            Ok(receipt)
+            );
+            result
         })
     }
 }
 
 impl CommandCellRegistry for ScopedCommandCellRegistry {
     fn launch(&self, request: CommandCellRequest) -> BoxFuture<'_, CellLaunchResult> {
-        let access_scope = crate::chat_resources::current_cell_access_scope();
+        let access_scope = self.access_scope();
         Box::pin(async move {
             if self.require_invocation_scope && access_scope.is_none() {
                 return Err(CommandCellError::Validation {
@@ -2539,7 +2403,8 @@ impl CommandCellRegistry for ScopedCommandCellRegistry {
     }
 
     fn stop(&self, cell_id: &str) -> bool {
-        self.can_access(cell_id) && self.service.inner.stop(cell_id)
+        self.access_scope()
+            .is_some_and(|scope| self.service.inner.cancel_in_scope(cell_id, &scope).is_ok())
     }
 
     fn list(&self) -> BoxFuture<'_, Vec<CommandCellSnapshot>> {
@@ -2555,12 +2420,52 @@ impl CommandCellRegistry for ScopedCommandCellRegistry {
     }
 }
 
+fn prepared_projection(
+    receipt: &CommandCellLaunchReceipt,
+    owner: &echo_agent::tools::cell::CommandCellOwner,
+    name: String,
+    command_hash: String,
+) -> BackgroundCellState {
+    BackgroundCellState {
+        cell_id: receipt.cell_id.clone(),
+        name,
+        command_hash,
+        turn_id: owner.turn_id.clone(),
+        execution_id: owner.execution_id.clone(),
+        call_id: owner.call_id.clone(),
+        phase: BackgroundCellPhase::Prepared,
+        terminal_cause: None,
+        terminal_message: None,
+        exit_code: None,
+        artifact_status: BackgroundCellArtifactStatus::NotRequested,
+        artifact_message: None,
+        total_output_bytes: 0,
+        output_truncated: false,
+        output_excerpt: None,
+        artifact_path: None,
+        artifact_sha256: None,
+        started_at: receipt.accepted_at,
+        finished_at: None,
+    }
+}
+
 fn project_terminal_observation(
-    mut cell: BackgroundCellState,
+    cell: BackgroundCellState,
     observation: CommandCellTerminalObservation,
 ) -> BackgroundCellState {
-    let snapshot = observation.snapshot;
-    cell.phase = project_phase(snapshot.phase);
+    project_snapshot(cell, observation.snapshot, observation.output_excerpt)
+}
+
+fn project_snapshot(
+    mut cell: BackgroundCellState,
+    snapshot: CommandCellSnapshot,
+    output_excerpt: String,
+) -> BackgroundCellState {
+    cell.phase = if snapshot.effect_unknown() {
+        BackgroundCellPhase::Unknown
+    } else {
+        project_phase(snapshot.phase)
+    };
     cell.terminal_cause = snapshot.terminal_cause.map(project_terminal_cause);
     cell.terminal_message = snapshot.terminal_message;
     cell.exit_code = snapshot.exit_code;
@@ -2568,8 +2473,7 @@ fn project_terminal_observation(
     cell.artifact_message = snapshot.artifact_message;
     cell.total_output_bytes = snapshot.total_output_bytes;
     cell.output_truncated = snapshot.output_truncated;
-    cell.output_excerpt =
-        (!observation.output_excerpt.is_empty()).then_some(observation.output_excerpt);
+    cell.output_excerpt = (!output_excerpt.is_empty()).then_some(output_excerpt);
     cell.artifact_path = snapshot
         .output_artifact
         .as_ref()
@@ -2577,6 +2481,54 @@ fn project_terminal_observation(
     cell.artifact_sha256 = snapshot.output_artifact.map(|artifact| artifact.sha256);
     cell.finished_at = Some(chrono::Utc::now());
     cell
+}
+
+/// 仅在持有原业务根的恢复权时调用。已有物理终态时补原投影，仍在运行时拒绝代为收尾。
+pub(crate) fn recover_cell_projection(
+    database: &echo_agent::sqlite::SqliteDatabase,
+    mut cell: BackgroundCellState,
+) -> echo_agent::error::Result<Option<BackgroundCellState>> {
+    use echo_agent::execution::{CommandCellRecovery, TerminalStatus};
+    let kernel = echo_agent::sqlite::SqliteExecutionStore::new(database.clone());
+    let receipt = kernel.reconcile_cell(&cell.cell_id, cell.execution_id.as_deref())?;
+    match receipt {
+        Some(CommandCellRecovery::Active) => return Ok(None),
+        Some(CommandCellRecovery::Finished(record)) => {
+            return Ok(Some(project_snapshot(
+                cell,
+                record.snapshot,
+                record.output_excerpt,
+            )));
+        }
+        Some(CommandCellRecovery::OwnerLost(TerminalStatus::Unknown)) => {
+            cell.phase = BackgroundCellPhase::Unknown;
+            cell.terminal_message =
+                Some("command owner lost before physical completion was observed".into());
+        }
+        Some(CommandCellRecovery::OwnerLost(TerminalStatus::Cancelled)) => {
+            cell.phase = BackgroundCellPhase::Cancelled;
+            cell.terminal_message = Some("command owner lost before process start".into());
+        }
+        Some(CommandCellRecovery::OwnerLost(TerminalStatus::Settled)) => {
+            return Err(echo_agent::error::ReactError::Other(
+                "missing settled command receipt".into(),
+            ));
+        }
+        None => {
+            // 仅登记在产品层的手动活动没有框架进程，沿用中断记录，不能推断命令退出码。
+            cell.phase = BackgroundCellPhase::Failed;
+            cell.terminal_message = Some("command cell was interrupted by process restart".into());
+        }
+    }
+    cell.terminal_cause = Some(BackgroundCellTerminalCause::Interrupted);
+    cell.exit_code = None;
+    if cell.artifact_status == BackgroundCellArtifactStatus::Writing {
+        cell.artifact_status = BackgroundCellArtifactStatus::Failed;
+        cell.artifact_message =
+            Some("artifact finalization was interrupted by process restart".into());
+    }
+    cell.finished_at = Some(chrono::Utc::now());
+    Ok(Some(cell))
 }
 
 fn render_command_cell_watch_handoff(result: &CommandCellWatchResult) -> String {
@@ -2590,134 +2542,6 @@ fn render_command_cell_watch_handoff(result: &CommandCellWatchResult) -> String 
     format!(
         "[command_cell_watch]\n{encoded}\n[/command_cell_watch]\nUse the runtime cell fields as terminal truth."
     )
-}
-
-async fn observe_terminal_cell(
-    registry: Arc<BackgroundCommandManager>,
-    store: Arc<TaskRuntimeStore>,
-    run_id: String,
-    cell_id: String,
-    name: String,
-    call_id: Option<String>,
-    service: Arc<CommandCellRuntimeService>,
-) -> bool {
-    let mut cursor = 0_u64;
-    let mut excerpt = String::new();
-    loop {
-        let delta = match registry.wait(&cell_id, cursor, OBSERVER_YIELD_MS).await {
-            Ok(delta) => delta,
-            Err(error) => {
-                let error_message = error.to_string();
-                let persisted = persist_terminal_with_retry(
-                    &store,
-                    &run_id,
-                    &cell_id,
-                    &name,
-                    BackgroundCellPhase::Failed,
-                    Some(BackgroundCellTerminalCause::ObserverFailed),
-                    Some(&error_message),
-                    None,
-                    BackgroundCellArtifactStatus::NotRequested,
-                    None,
-                    0,
-                    false,
-                    None,
-                    None,
-                    None,
-                    call_id.as_deref(),
-                    &service,
-                )
-                .await;
-                return persisted;
-            }
-        };
-        push_tail(&mut excerpt, &delta.new_output, OUTPUT_EXCERPT_CHARS);
-        cursor = delta.next_cursor;
-        if !delta.snapshot.phase.is_terminal() || cursor < delta.snapshot.total_output_bytes {
-            continue;
-        }
-        let artifact_path = delta
-            .snapshot
-            .output_artifact
-            .as_ref()
-            .map(|artifact| artifact.path.display().to_string());
-        let artifact_sha256 = delta
-            .snapshot
-            .output_artifact
-            .as_ref()
-            .map(|artifact| artifact.sha256.clone());
-        let persisted = persist_terminal_with_retry(
-            &store,
-            &run_id,
-            &cell_id,
-            &name,
-            project_phase(delta.snapshot.phase),
-            delta.snapshot.terminal_cause.map(project_terminal_cause),
-            delta.snapshot.terminal_message.as_deref(),
-            delta.snapshot.exit_code,
-            project_artifact_status(&delta.snapshot.artifact_status),
-            delta.snapshot.artifact_message.as_deref(),
-            delta.snapshot.total_output_bytes,
-            delta.snapshot.output_truncated,
-            (!excerpt.is_empty()).then_some(excerpt.as_str()),
-            artifact_path.as_deref(),
-            artifact_sha256.as_deref(),
-            call_id.as_deref(),
-            &service,
-        )
-        .await;
-        return persisted;
-    }
-}
-
-async fn observe_chat_terminal_cell(
-    registry: Arc<BackgroundCommandManager>,
-    service: Arc<CommandCellRuntimeService>,
-    scope: ChatCellScope,
-    mut cell: BackgroundCellState,
-) -> bool {
-    let mut cursor = 0_u64;
-    let mut excerpt = String::new();
-    loop {
-        let delta = match registry
-            .wait(&cell.cell_id, cursor, OBSERVER_YIELD_MS)
-            .await
-        {
-            Ok(delta) => delta,
-            Err(error) => {
-                cell.phase = BackgroundCellPhase::Failed;
-                cell.terminal_cause = Some(BackgroundCellTerminalCause::ObserverFailed);
-                cell.terminal_message = Some(error.to_string());
-                cell.finished_at = Some(chrono::Utc::now());
-                return persist_chat_terminal_with_retry(&service, &scope, &cell).await;
-            }
-        };
-        push_tail(&mut excerpt, &delta.new_output, OUTPUT_EXCERPT_CHARS);
-        cursor = delta.next_cursor;
-        if !delta.snapshot.phase.is_terminal() || cursor < delta.snapshot.total_output_bytes {
-            continue;
-        }
-        cell.phase = project_phase(delta.snapshot.phase);
-        cell.terminal_cause = delta.snapshot.terminal_cause.map(project_terminal_cause);
-        cell.terminal_message = delta.snapshot.terminal_message;
-        cell.exit_code = delta.snapshot.exit_code;
-        cell.artifact_status = project_artifact_status(&delta.snapshot.artifact_status);
-        cell.artifact_message = delta.snapshot.artifact_message;
-        cell.total_output_bytes = delta.snapshot.total_output_bytes;
-        cell.output_truncated = delta.snapshot.output_truncated;
-        cell.output_excerpt = (!excerpt.is_empty()).then_some(excerpt);
-        cell.artifact_path = delta
-            .snapshot
-            .output_artifact
-            .as_ref()
-            .map(|artifact| artifact.path.display().to_string());
-        cell.artifact_sha256 = delta
-            .snapshot
-            .output_artifact
-            .map(|artifact| artifact.sha256);
-        cell.finished_at = Some(chrono::Utc::now());
-        return persist_chat_terminal_with_retry(&service, &scope, &cell).await;
-    }
 }
 
 async fn persist_chat_terminal_with_retry(
@@ -2755,67 +2579,37 @@ async fn persist_chat_terminal_with_retry(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn persist_terminal_with_retry(
     store: &Arc<TaskRuntimeStore>,
     run_id: &str,
-    cell_id: &str,
-    name: &str,
-    phase: BackgroundCellPhase,
-    terminal_cause: Option<BackgroundCellTerminalCause>,
-    terminal_message: Option<&str>,
-    exit_code: Option<i32>,
-    artifact_status: BackgroundCellArtifactStatus,
-    artifact_message: Option<&str>,
-    total_output_bytes: u64,
-    output_truncated: bool,
-    output_excerpt: Option<&str>,
-    artifact_path: Option<&str>,
-    artifact_sha256: Option<&str>,
-    call_id: Option<&str>,
+    cell: &BackgroundCellState,
     service: &CommandCellRuntimeService,
 ) -> bool {
-    let run_id = run_id.to_string();
-    let cell_id = cell_id.to_string();
-    let name = name.to_string();
-    let terminal_message = terminal_message.map(str::to_string);
-    let artifact_message = artifact_message.map(str::to_string);
-    let output_excerpt = output_excerpt.map(str::to_string);
-    let artifact_path = artifact_path.map(str::to_string);
-    let artifact_sha256 = artifact_sha256.map(str::to_string);
-    let call_id = call_id.map(str::to_string);
     let blocking = super::executor::TaskRuntimeOperation::new(store.clone());
     let mut delay = Duration::from_millis(50);
     let mut attempt = 0_u64;
     loop {
         attempt = attempt.saturating_add(1);
-        let operation_run_id = run_id.clone();
-        let operation_cell_id = cell_id.clone();
-        let operation_name = name.clone();
-        let operation_terminal_message = terminal_message.clone();
-        let operation_artifact_message = artifact_message.clone();
-        let operation_output_excerpt = output_excerpt.clone();
-        let operation_artifact_path = artifact_path.clone();
-        let operation_artifact_sha256 = artifact_sha256.clone();
-        let operation_call_id = call_id.clone();
+        let operation_run_id = run_id.to_owned();
+        let terminal = cell.clone();
         match blocking
             .run_store("record command-cell terminal", move |store| {
                 store.record_background_cell_finished(
                     &operation_run_id,
-                    &operation_cell_id,
-                    &operation_name,
-                    phase,
-                    terminal_cause,
-                    operation_terminal_message.as_deref(),
-                    exit_code,
-                    artifact_status,
-                    operation_artifact_message.as_deref(),
-                    total_output_bytes,
-                    output_truncated,
-                    operation_output_excerpt.as_deref(),
-                    operation_artifact_path.as_deref(),
-                    operation_artifact_sha256.as_deref(),
-                    operation_call_id.as_deref(),
+                    &terminal.cell_id,
+                    &terminal.name,
+                    terminal.phase,
+                    terminal.terminal_cause,
+                    terminal.terminal_message.as_deref(),
+                    terminal.exit_code,
+                    terminal.artifact_status,
+                    terminal.artifact_message.as_deref(),
+                    terminal.total_output_bytes,
+                    terminal.output_truncated,
+                    terminal.output_excerpt.as_deref(),
+                    terminal.artifact_path.as_deref(),
+                    terminal.artifact_sha256.as_deref(),
+                    terminal.call_id.as_deref(),
                 )?;
                 super::continuation::wake_deferred_when_runtime_quiet(&store, &operation_run_id);
                 Ok(())
@@ -2823,18 +2617,13 @@ async fn persist_terminal_with_retry(
             .await
         {
             Ok(()) => {
-                service.clear_projection_degraded(&cell_id);
+                service.clear_projection_degraded(&cell.cell_id);
                 return true;
             }
             Err(error) => {
-                service.mark_projection_degraded(&cell_id, error.to_string());
-                tracing::warn!(
-                    run_id,
-                    cell_id,
-                    attempt,
-                    %error,
-                    "retrying terminal command-cell event persistence"
-                );
+                service.mark_projection_degraded(&cell.cell_id, error.to_string());
+                tracing::warn!(run_id, cell_id=cell.cell_id, attempt, %error,
+                    "retrying terminal command-cell event persistence");
                 if attempt >= MAX_PROJECTION_REPAIR_ATTEMPTS {
                     return false;
                 }
@@ -2907,3017 +2696,5 @@ fn find_chat_cell_fact<'a>(
     })
 }
 
-fn push_tail(target: &mut String, chunk: &str, max_chars: usize) {
-    target.push_str(chunk);
-    if target.chars().count() <= max_chars {
-        return;
-    }
-    let mut tail = target.chars().rev().take(max_chars).collect::<Vec<_>>();
-    tail.reverse();
-    *target = tail.into_iter().collect();
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use echo_agent::tools::cell::CommandCellOwner;
-
-    use crate::tasks::task_runtime::compact_context::build_runtime_recovery_capsule;
-    use crate::tasks::task_runtime::types::{
-        AttendedMode, DomainProfile, RuntimeEventKind, TaskRunStatus,
-    };
-
-    /// 仅在原断言失败后采样；不取得 observation lease、不等待新的生命周期边界。
-    fn fixture_cell_failure_metadata(
-        service: &CommandCellRuntimeService,
-        store: &TaskRuntimeStore,
-        run_id: Option<&str>,
-    ) -> String {
-        let snapshots = futures::FutureExt::now_or_never(service.inner.list()).map(|cells| {
-            cells
-                .into_iter()
-                .map(|cell| {
-                    serde_json::json!({
-                        "phase": cell.phase,
-                        "exit_code": cell.exit_code,
-                        "terminal": cell.phase.is_terminal(),
-                    })
-                })
-                .collect::<Vec<_>>()
-        });
-        let persisted = run_id.map(|run_id| {
-            store
-                .list_background_cells(run_id)
-                .map(|cells| {
-                    serde_json::json!({
-                        "total": cells.len(),
-                        "active": cells.iter().filter(|cell| cell.is_active()).count(),
-                    })
-                })
-                .map_err(|error| error.to_string())
-        });
-        serde_json::json!({
-            "service_shell_available": service.governor.shell_semaphore().available_permits(),
-            "uses_process_governor": Arc::ptr_eq(&service.governor, &super::super::executor::process_execution_governor()),
-            "own_cells": snapshots,
-            "run_owner_count": service.run_cells.try_read().ok().map(|cells| cells.values().map(HashSet::len).sum::<usize>()),
-            "chat_owner_count": service.chat_cells.try_read().ok().map(|cells| cells.values().map(HashSet::len).sum::<usize>()),
-            "projection_debt_count": service.projection_degraded.try_read().ok().map(|debts| debts.len()),
-            "persisted": persisted,
-        }).to_string()
-    }
-
-    fn test_service(root: &std::path::Path) -> Result<Arc<CommandCellRuntimeService>, String> {
-        test_service_with_retention(root, crate::chat_event_log::ChatEventRetention::default())
-    }
-
-    fn test_service_with_retention(
-        root: &std::path::Path,
-        retention: crate::chat_event_log::ChatEventRetention,
-    ) -> Result<Arc<CommandCellRuntimeService>, String> {
-        test_service_with_config(root, retention, BackgroundCommandManagerConfig::default())
-    }
-
-    fn test_service_with_command_history(
-        root: &std::path::Path,
-        max_terminal_history: usize,
-    ) -> Result<Arc<CommandCellRuntimeService>, String> {
-        test_service_with_config(
-            root,
-            crate::chat_event_log::ChatEventRetention::default(),
-            BackgroundCommandManagerConfig {
-                max_terminal_history,
-                ..BackgroundCommandManagerConfig::default()
-            },
-        )
-    }
-
-    fn test_service_with_config(
-        root: &std::path::Path,
-        retention: crate::chat_event_log::ChatEventRetention,
-        manager_config: BackgroundCommandManagerConfig,
-    ) -> Result<Arc<CommandCellRuntimeService>, String> {
-        let chat_events =
-            crate::chat_event_log::ChatEventLog::open(root.join("chat-events"), retention)
-                .map_err(|error| error.to_string())?;
-        let product_data_flow = crate::product_data_io::ProductDataIoService::new()
-            .begin_owned_flow("command-cell test projection")
-            .map_err(|error| error.to_string())?;
-        Ok(Arc::new(CommandCellRuntimeService {
-            inner: Arc::new(BackgroundCommandManager::new_with_sandbox(
-                manager_config,
-                Arc::new(echo_agent::sandbox::LocalSandbox::new(
-                    echo_agent::sandbox::LocalConfig {
-                        enable_os_sandbox: false,
-                        ..Default::default()
-                    },
-                )),
-            )?),
-            projection_bindings: Arc::new(Mutex::new(Vec::new())),
-            launch_observations: Arc::new(Mutex::new(HashMap::new())),
-            run_cells: Arc::new(RwLock::new(HashMap::new())),
-            chat_cells: Arc::new(RwLock::new(HashMap::new())),
-            cell_deadlines: Arc::new(RwLock::new(HashMap::new())),
-            stores_by_workspace: Arc::new(RwLock::new(HashMap::new())),
-            projection_degraded: Arc::new(RwLock::new(HashMap::new())),
-            // 每个夹具代表独立产品实例，使用同一真实 governor 实现与默认容量。
-            // 生产全局共享由下方真实构造器整合控制单独验证。
-            governor: super::super::executor::ProcessExecutionGovernor::isolated_for_test(),
-            observers: TaskTracker::new(),
-            shutdown: CancellationToken::new(),
-            chat_events: Arc::new(chat_events),
-            product_data_flow,
-            command_cell_watches: Arc::new(Mutex::new(CommandCellWatchRuntimeState::default())),
-            command_cell_delivery_agents: Arc::new(RwLock::new(HashMap::new())),
-            foreground_turns: Arc::new(RwLock::new(None)),
-            framework_shutdown: Arc::new(Mutex::new(None)),
-            command_cell_watch_recovery: Arc::new(tokio::sync::Mutex::new(
-                CommandCellWatchRecoveryState::default(),
-            )),
-            command_cell_watch_recovery_barrier: Mutex::new(None),
-            command_cell_watch_recovery_failures: std::sync::atomic::AtomicUsize::new(0),
-            command_cell_watch_started_barrier: Arc::new(Mutex::new(None)),
-            command_cell_watch_snapshot_barrier: Arc::new(Mutex::new(None)),
-            command_cell_watch_lease_barrier: Arc::new(Mutex::new(None)),
-            launch_registration_barrier: Arc::new(Mutex::new(None)),
-            shutdown_registration_probe: Arc::new(Mutex::new(None)),
-        }))
-    }
-
-    fn terminal_cell(cell_id: &str) -> BackgroundCellState {
-        BackgroundCellState {
-            cell_id: cell_id.to_string(),
-            name: "test cell".to_string(),
-            command_hash: "sha256:test".to_string(),
-            turn_id: Some("turn".to_string()),
-            execution_id: Some("cell-execution".to_string()),
-            call_id: Some("call".to_string()),
-            phase: BackgroundCellPhase::Succeeded,
-            terminal_cause: Some(BackgroundCellTerminalCause::Exited),
-            terminal_message: None,
-            exit_code: Some(0),
-            artifact_status: BackgroundCellArtifactStatus::BelowThreshold,
-            artifact_message: None,
-            total_output_bytes: 2,
-            output_truncated: false,
-            output_excerpt: Some("ok".to_string()),
-            artifact_path: None,
-            artifact_sha256: None,
-            started_at: chrono::Utc::now(),
-            finished_at: Some(chrono::Utc::now()),
-        }
-    }
-
-    #[test]
-    fn command_cells_and_task_runtime_share_the_process_execution_governor() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        // 直接进入生产构造器，不注入被断言的 governor，避免验证夹具自身。
-        let service = CommandCellRuntimeService::new(
-            Arc::new(echo_agent::sandbox::LocalSandbox::new(
-                echo_agent::sandbox::LocalConfig {
-                    enable_os_sandbox: false,
-                    ..Default::default()
-                },
-            )),
-            Arc::new(
-                crate::chat_event_log::ChatEventLog::open(
-                    temp.path().join("chat-events"),
-                    crate::chat_event_log::ChatEventRetention::default(),
-                )
-                .map_err(|error| error.to_string())?,
-            ),
-            crate::product_data_io::ProductDataIoService::new(),
-        )?;
-        let process_governor = super::super::executor::process_execution_governor();
-        assert!(Arc::ptr_eq(&service.governor, &process_governor));
-        assert!(Arc::ptr_eq(
-            &service.governor.shell_semaphore(),
-            &process_governor.shell_semaphore()
-        ));
-        Ok(())
-    }
-
-    fn command_cell_watch(execution_id: &str, cell_id: &str) -> CommandCellWatchResult {
-        CommandCellWatchResult {
-            receipt: CommandCellWatchReceipt {
-                execution_id: execution_id.to_string(),
-                watch_generation: 1,
-                cell_id: cell_id.to_string(),
-                workspace_id: "global".to_string(),
-                conversation_id: "conversation".to_string(),
-                run_id: None,
-                root_turn_id: "root-message".to_string(),
-                state: CommandCellWatchState::Settled,
-                started_at: chrono::Utc::now(),
-                settled_at: Some(chrono::Utc::now()),
-            },
-            cell: terminal_cell(cell_id),
-        }
-    }
-
-    async fn wait_for_chat_cell_terminal(
-        service: &CommandCellRuntimeService,
-        conversation_id: &str,
-        root_turn_id: &str,
-        cell_id: &str,
-    ) -> Result<BackgroundCellState, String> {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let replay = service
-                    .chat_events
-                    .replay("global", Some(conversation_id), root_turn_id, 0)
-                    .map_err(|error| error.to_string())?;
-                if let Some(cell) = find_chat_cell_fact(&replay.events, cell_id, true) {
-                    return Ok::<BackgroundCellState, String>(cell.clone());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| format!("cell {cell_id} did not reach durable terminal"))?
-    }
-
-    async fn wait_for_command_cell_watch_ready(
-        service: &CommandCellRuntimeService,
-        workspace_id: &str,
-        conversation_id: &str,
-        root_turn_id: &str,
-        cell_id: &str,
-    ) -> Result<CommandCellWatchResult, String> {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let pending = service
-                    .chat_events
-                    .pending_command_cell_watches(workspace_id, conversation_id, root_turn_id)
-                    .map_err(|error| error.to_string())?;
-                if let Some(result) = pending
-                    .into_iter()
-                    .find(|result| result.cell.cell_id == cell_id)
-                {
-                    return Ok::<CommandCellWatchResult, String>(result);
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| format!("cell {cell_id} did not publish CommandCellWatch Ready"))?
-    }
-
-    async fn wait_for_live_cell_owner_retired(
-        service: &CommandCellRuntimeService,
-        key: &CommandCellWatchKey,
-    ) -> Result<(), String> {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while service.owns_active_cell(key) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| format!("live owner for cell {} was not retired", key.cell_id))
-    }
-
-    fn recovery_barrier() -> (
-        CommandCellWatchRecoveryTestBarrier,
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        (
-            CommandCellWatchRecoveryTestBarrier {
-                entered: entered_tx,
-                release: release_rx,
-            },
-            entered_rx,
-            release_tx,
-        )
-    }
-
-    fn started_barrier() -> (
-        CommandCellWatchStartedTestBarrier,
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        (
-            CommandCellWatchStartedTestBarrier {
-                entered: entered_tx,
-                release: release_rx,
-            },
-            entered_rx,
-            release_tx,
-        )
-    }
-
-    fn watch_snapshot_barrier() -> (
-        CommandCellWatchSnapshotTestBarrier,
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        (
-            CommandCellWatchSnapshotTestBarrier {
-                entered: entered_tx,
-                release: release_rx,
-            },
-            entered_rx,
-            release_tx,
-        )
-    }
-
-    fn watch_lease_barrier() -> (
-        CommandCellWatchLeaseTestBarrier,
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        (
-            CommandCellWatchLeaseTestBarrier {
-                entered: entered_tx,
-                release: release_rx,
-            },
-            entered_rx,
-            release_tx,
-        )
-    }
-
-    #[tokio::test]
-    async fn shutdown_closes_watch_admission_after_lease_before_active_insert() -> Result<(), String>
-    {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let scope = crate::workspace::WorkspaceExecutionScope::global(temp.path());
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "global")
-                .map_err(|error| error.to_string())?,
-        );
-        let registry = service.scoped(scope.clone(), Some(store.clone()));
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "sleep 30".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-        let (barrier, entered, release) = watch_lease_barrier();
-        *service
-            .command_cell_watch_lease_barrier
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(barrier);
-        let watching_service = service.clone();
-        let watching_scope = scope.clone();
-        let watching_cell_id = cell_id.clone();
-        let watching = tokio::spawn(async move {
-            watching_service
-                .watch_cell(
-                    &watching_scope,
-                    &ToolContext {
-                        conversation_id: Some("conversation".to_string()),
-                        message_id: Some("root-message".to_string()),
-                        turn_id: Some("turn".to_string()),
-                        ..ToolContext::default()
-                    },
-                    &watching_cell_id,
-                    false,
-                )
-                .await
-        });
-        entered
-            .await
-            .map_err(|_| "watch did not reach its lease barrier".to_string())?;
-        service.begin_shutdown()?;
-        release
-            .send(())
-            .map_err(|_| "watch lease barrier receiver was dropped".to_string())?;
-        let result = watching.await.map_err(|error| error.to_string())?;
-        assert_eq!(result, Err(CommandCellError::Shutdown));
-        service.shutdown().await?;
-        Ok(())
-    }
-
-    async fn accepted_command_cell_watch_fixture(
-        root: &std::path::Path,
-    ) -> Result<
-        (
-            Arc<CommandCellRuntimeService>,
-            CommandCellWatchReceipt,
-            Arc<TaskRuntimeStore>,
-        ),
-        String,
-    > {
-        let service = test_service(root)?;
-        service.ensure_command_cell_watch_recovery().await?;
-        let scope = crate::workspace::WorkspaceExecutionScope::global(root);
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(root.join("tasks"), "global")
-                .map_err(|error| error.to_string())?,
-        );
-        let registry = service.scoped(scope.clone(), Some(store.clone()));
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "sleep 30".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-        let receipt = service
-            .watch_cell(
-                &scope,
-                &ToolContext {
-                    conversation_id: Some("conversation".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    turn_id: Some("turn".to_string()),
-                    ..ToolContext::default()
-                },
-                &cell_id,
-                false,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok((service, receipt, store))
-    }
-
-    #[tokio::test]
-    async fn boot_recovery_settles_only_the_preexisting_started_command_cell_watch()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let result = command_cell_watch("boot-orphan", "boot-cell");
-        let acknowledgement = CommandCellWatchAcknowledgement {
-            execution_id: result.receipt.execution_id.clone(),
-            watch_generation: result.receipt.watch_generation,
-            cell_id: result.receipt.cell_id.clone(),
-            workspace_id: result.receipt.workspace_id.clone(),
-            conversation_id: result.receipt.conversation_id.clone(),
-            root_turn_id: result.receipt.root_turn_id.clone(),
-            acknowledged_turn_id: "orphan-turn".to_string(),
-            outcome: CommandCellWatchDeliveryOutcome::OutcomeUnknown,
-        };
-        service
-            .chat_events
-            .append(
-                "global",
-                Some("conversation"),
-                "root-message",
-                crate::chat_driver::ChatDriverEvent::CommandCellWatchReady {
-                    result: Box::new(result),
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        service
-            .chat_events
-            .append(
-                "global",
-                Some("conversation"),
-                "root-message",
-                crate::chat_driver::ChatDriverEvent::CommandCellWatchDeliveryStarted {
-                    acknowledgement: acknowledgement.clone(),
-                },
-            )
-            .map_err(|error| error.to_string())?;
-
-        service.ensure_command_cell_watch_recovery().await?;
-        let replay = service
-            .chat_events
-            .replay("global", Some("conversation"), "root-message", 0)
-            .map_err(|error| error.to_string())?;
-        assert!(replay.events.iter().any(|event| matches!(
-            &event.payload,
-            crate::chat_driver::ChatDriverEvent::CommandCellWatchAcknowledged { acknowledgement: ack }
-                if ack == &acknowledgement
-        )));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn publish_waits_for_boot_recovery_readiness() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        service.ensure_command_cell_watch_recovery().await?;
-        let (barrier, entered, release) = recovery_barrier();
-        service
-            .reset_command_cell_watch_recovery_for_test(Some(barrier))
-            .await;
-        let publisher = service.clone();
-        let publishing = tokio::spawn(async move {
-            publisher
-                .publish_command_cell_watch(command_cell_watch("blocked-publish", "blocked-cell"))
-                .await
-        });
-        entered
-            .await
-            .map_err(|_| "CommandCellWatch recovery did not reach its barrier".to_string())?;
-        let replay = service
-            .chat_events
-            .replay("global", Some("conversation"), "root-message", 0)
-            .map_err(|error| error.to_string())?;
-        assert!(replay.events.is_empty());
-        release
-            .send(())
-            .map_err(|_| "CommandCellWatch recovery release was dropped".to_string())?;
-        publishing.await.map_err(|error| error.to_string())??;
-        let replay = service
-            .chat_events
-            .replay("global", Some("conversation"), "root-message", 0)
-            .map_err(|error| error.to_string())?;
-        assert!(replay.events.iter().any(|event| matches!(
-            event.payload,
-            crate::chat_driver::ChatDriverEvent::CommandCellWatchReady { .. }
-        )));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn per_turn_projection_never_acknowledges_a_live_started_delivery() -> Result<(), String>
-    {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        service.ensure_command_cell_watch_recovery().await?;
-        let result = command_cell_watch("live-started", "live-cell");
-        let mut acknowledgement = CommandCellWatchAcknowledgement {
-            execution_id: result.receipt.execution_id.clone(),
-            watch_generation: result.receipt.watch_generation,
-            cell_id: result.receipt.cell_id.clone(),
-            workspace_id: result.receipt.workspace_id.clone(),
-            conversation_id: result.receipt.conversation_id.clone(),
-            root_turn_id: result.receipt.root_turn_id.clone(),
-            acknowledged_turn_id: "live-turn".to_string(),
-            outcome: CommandCellWatchDeliveryOutcome::OutcomeUnknown,
-        };
-        for event in [
-            crate::chat_driver::ChatDriverEvent::CommandCellWatchReady {
-                result: Box::new(result),
-            },
-            crate::chat_driver::ChatDriverEvent::CommandCellWatchDeliveryStarted {
-                acknowledgement: acknowledgement.clone(),
-            },
-        ] {
-            service
-                .chat_events
-                .append("global", Some("conversation"), "root-message", event)
-                .map_err(|error| error.to_string())?;
-        }
-        assert!(
-            service
-                .project_pending_command_cell_watches("global", "conversation", "another-turn")
-                .await?
-                .is_none()
-        );
-        let replay = service
-            .chat_events
-            .replay("global", Some("conversation"), "root-message", 0)
-            .map_err(|error| error.to_string())?;
-        assert!(!replay.events.iter().any(|event| matches!(
-            event.payload,
-            crate::chat_driver::ChatDriverEvent::CommandCellWatchAcknowledged { .. }
-        )));
-
-        acknowledgement.outcome = CommandCellWatchDeliveryOutcome::Drained;
-        service
-            .chat_events
-            .append(
-                "global",
-                Some("conversation"),
-                "root-message",
-                crate::chat_driver::ChatDriverEvent::CommandCellWatchAcknowledged {
-                    acknowledgement: acknowledgement.clone(),
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        let replay = service
-            .chat_events
-            .replay("global", Some("conversation"), "root-message", 0)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(
-            replay
-                .events
-                .iter()
-                .filter(|event| matches!(
-                    &event.payload,
-                    crate::chat_driver::ChatDriverEvent::CommandCellWatchAcknowledged { acknowledgement: ack }
-                        if ack == &acknowledgement
-                ))
-                .count(),
-            1
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn shutdown_after_delivery_started_is_acknowledged_by_the_publish_owner()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        service.ensure_command_cell_watch_recovery().await?;
-        let turns = crate::foreground_turn::ForegroundTurnControl::default();
-        let lease = turns
-            .begin(
-                crate::foreground_turn::ForegroundTurnSurface::Gui,
-                "conversation",
-                "root-message",
-            )
-            .map_err(|error| error.to_string())?;
-        service.bind_foreground_turns(turns);
-        let agent = crate::agent_handle::AgentHandle::new(
-            echo_agent::agent::ReactAgentBuilder::new()
-                .model("command_cell_watch-shutdown-test")
-                .build()
-                .map_err(|error| error.to_string())?,
-        );
-        service.bind_agent("global", "conversation", &agent);
-        let (barrier, entered, release) = started_barrier();
-        *service
-            .command_cell_watch_started_barrier
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(barrier);
-        let publisher = service.clone();
-        let publishing = tokio::spawn(async move {
-            publisher
-                .publish_command_cell_watch(command_cell_watch("shutdown-started", "shutdown-cell"))
-                .await
-        });
-        entered
-            .await
-            .map_err(|_| "publish owner did not persist DeliveryStarted".to_string())?;
-        service.begin_shutdown()?;
-        release
-            .send(())
-            .map_err(|_| "publish owner Started barrier was dropped".to_string())?;
-        publishing.await.map_err(|error| error.to_string())??;
-        let replay = service
-            .chat_events
-            .replay("global", Some("conversation"), "root-message", 0)
-            .map_err(|error| error.to_string())?;
-        assert!(replay.events.iter().any(|event| matches!(
-            &event.payload,
-            crate::chat_driver::ChatDriverEvent::CommandCellWatchAcknowledged { acknowledgement }
-                if acknowledgement.execution_id == "shutdown-started"
-                    && acknowledgement.outcome == CommandCellWatchDeliveryOutcome::OutcomeUnknown
-        )));
-        lease.settle(crate::chat_driver::TurnOutcome::Cancelled);
-        service.shutdown().await
-    }
-
-    #[tokio::test]
-    async fn accepted_command_cell_watch_drains_framework_terminal_and_persists_ready_during_shutdown()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let (service, receipt, _store) = accepted_command_cell_watch_fixture(temp.path()).await?;
-        service.begin_shutdown()?;
-        service.shutdown().await?;
-        let replay = service
-            .chat_events
-            .replay("global", Some("conversation"), "root-message", 0)
-            .map_err(|error| error.to_string())?;
-        assert!(replay.events.iter().any(|event| matches!(
-            &event.payload,
-            crate::chat_driver::ChatDriverEvent::CommandCellWatchReady { result }
-                if result.receipt.execution_id == receipt.execution_id
-                    && result.cell.phase.is_terminal()
-                    && result.cell.terminal_cause.is_some()
-        )));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn accepted_command_cell_watch_publication_failure_becomes_shutdown_debt()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let (service, receipt, _store) = accepted_command_cell_watch_fixture(temp.path()).await?;
-        service
-            .reset_command_cell_watch_recovery_for_test(None)
-            .await;
-        service.begin_shutdown()?;
-        let error =
-            service.shutdown().await.err().ok_or_else(|| {
-                "CommandCellWatch publication debt was silently accepted".to_string()
-            })?;
-        assert!(error.contains("command-cell projection debt"));
-        assert!(
-            service
-                .projection_diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.cell_id == receipt.execution_id)
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn recovery_failure_retries_and_shutdown_joins_the_owned_recovery() -> Result<(), String>
-    {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        service.ensure_command_cell_watch_recovery().await?;
-        service
-            .reset_command_cell_watch_recovery_for_test(None)
-            .await;
-        service.fail_next_command_cell_watch_recovery_for_test();
-        assert!(service.ensure_command_cell_watch_recovery().await.is_err());
-        service.ensure_command_cell_watch_recovery().await?;
-
-        let (barrier, entered, release) = recovery_barrier();
-        service
-            .reset_command_cell_watch_recovery_for_test(Some(barrier))
-            .await;
-        let recovering_service = service.clone();
-        let recovering = tokio::spawn(async move {
-            recovering_service
-                .ensure_command_cell_watch_recovery()
-                .await
-        });
-        entered
-            .await
-            .map_err(|_| "shutdown recovery did not reach its barrier".to_string())?;
-        service.begin_shutdown()?;
-        let shutdown_service = service.clone();
-        let shutdown = tokio::spawn(async move { shutdown_service.shutdown().await });
-        tokio::task::yield_now().await;
-        assert!(!shutdown.is_finished());
-        release
-            .send(())
-            .map_err(|_| "shutdown recovery release was dropped".to_string())?;
-        recovering.await.map_err(|error| error.to_string())??;
-        shutdown.await.map_err(|error| error.to_string())?
-    }
-
-    #[tokio::test]
-    async fn command_cell_watch_ready_is_idempotent_and_acknowledgement_clears_pending()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let result = command_cell_watch("command_cell_watch-execution", "cell-ready");
-        let event = || crate::chat_driver::ChatDriverEvent::CommandCellWatchReady {
-            result: Box::new(result.clone()),
-        };
-        let first = service
-            .chat_events
-            .append("global", Some("conversation"), "root-message", event())
-            .map_err(|error| error.to_string())?;
-        let duplicate = service
-            .chat_events
-            .append("global", Some("conversation"), "root-message", event())
-            .map_err(|error| error.to_string())?;
-        assert_eq!(first.event_id, duplicate.event_id);
-        let pending = service
-            .chat_events
-            .pending_command_cell_watches("global", "conversation", "root-message")
-            .map_err(|error| error.to_string())?;
-        assert_eq!(pending, vec![result.clone()]);
-        assert_eq!(
-            pending.first().map(|result| result.cell.phase),
-            Some(BackgroundCellPhase::Succeeded)
-        );
-
-        let acknowledgement = CommandCellWatchAcknowledgement {
-            execution_id: result.receipt.execution_id.clone(),
-            watch_generation: result.receipt.watch_generation,
-            cell_id: result.receipt.cell_id.clone(),
-            workspace_id: result.receipt.workspace_id.clone(),
-            conversation_id: result.receipt.conversation_id.clone(),
-            root_turn_id: result.receipt.root_turn_id.clone(),
-            acknowledged_turn_id: "next-turn".to_string(),
-            outcome: CommandCellWatchDeliveryOutcome::Drained,
-        };
-        service
-            .chat_events
-            .append(
-                "global",
-                Some("conversation"),
-                "root-message",
-                crate::chat_driver::ChatDriverEvent::CommandCellWatchDeliveryStarted {
-                    acknowledgement: acknowledgement.clone(),
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        service
-            .chat_events
-            .append(
-                "global",
-                Some("conversation"),
-                "root-message",
-                crate::chat_driver::ChatDriverEvent::CommandCellWatchAcknowledged {
-                    acknowledgement,
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        let pending = service
-            .chat_events
-            .pending_command_cell_watches("global", "conversation", "root-message")
-            .map_err(|error| error.to_string())?;
-        assert!(pending.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn dedicated_surface_projection_preserves_typed_runtime_truth() {
-        let result = command_cell_watch("command_cell_watch-surface", "cell-surface");
-        let ready = crate::chat_driver::ChatDriverEvent::CommandCellWatchReady {
-            result: Box::new(result.clone()),
-        };
-        assert_eq!(
-            project_command_cell_watch_surface_event(&ready),
-            Some(CommandCellWatchSurfaceProjection::Ready {
-                execution_id: "command_cell_watch-surface".to_string(),
-                cell_id: "cell-surface".to_string(),
-                phase: BackgroundCellPhase::Succeeded,
-                terminal_cause: Some(BackgroundCellTerminalCause::Exited),
-                exit_code: Some(0),
-                artifact_status: BackgroundCellArtifactStatus::BelowThreshold,
-            })
-        );
-        let acknowledgement = crate::chat_driver::ChatDriverEvent::CommandCellWatchAcknowledged {
-            acknowledgement: CommandCellWatchAcknowledgement {
-                execution_id: result.receipt.execution_id,
-                watch_generation: 1,
-                cell_id: result.cell.cell_id,
-                workspace_id: "global".to_string(),
-                conversation_id: "conversation".to_string(),
-                root_turn_id: "root-message".to_string(),
-                acknowledged_turn_id: "safe-turn".to_string(),
-                outcome: CommandCellWatchDeliveryOutcome::Drained,
-            },
-        };
-        assert_eq!(
-            project_command_cell_watch_surface_event(&acknowledgement),
-            Some(CommandCellWatchSurfaceProjection::Acknowledged {
-                execution_id: "command_cell_watch-surface".to_string(),
-                cell_id: "cell-surface".to_string(),
-                acknowledged_turn_id: "safe-turn".to_string(),
-                outcome: CommandCellWatchDeliveryOutcome::Drained,
-            })
-        );
-    }
-
-    #[test]
-    fn unacknowledged_command_cell_watch_ready_pins_its_retained_segment() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service_with_retention(
-            temp.path(),
-            crate::chat_event_log::ChatEventRetention {
-                segment_rollover_bytes: 1,
-                max_segments: 2,
-                max_replay_events: 128,
-            },
-        )?;
-        let result = command_cell_watch("command_cell_watch-pinned", "cell-pinned");
-        service
-            .chat_events
-            .append(
-                "global",
-                Some("conversation"),
-                "root-message",
-                crate::chat_driver::ChatDriverEvent::CommandCellWatchReady {
-                    result: Box::new(result.clone()),
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        for index in 0..12 {
-            service
-                .chat_events
-                .append(
-                    "global",
-                    Some("conversation"),
-                    "root-message",
-                    crate::chat_driver::ChatDriverEvent::ExecutionPath {
-                        observed_path: format!("chat-{index}"),
-                    },
-                )
-                .map_err(|error| error.to_string())?;
-        }
-        let pending = service
-            .chat_events
-            .pending_command_cell_watches("global", "conversation", "root-message")
-            .map_err(|error| error.to_string())?;
-        assert_eq!(pending, vec![result]);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn next_turn_projection_delivers_and_acknowledges_pending_results() -> Result<(), String>
-    {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let result = command_cell_watch("command_cell_watch-next-turn", "cell-next-turn");
-        service
-            .chat_events
-            .append(
-                "global",
-                Some("conversation"),
-                "root-message",
-                crate::chat_driver::ChatDriverEvent::CommandCellWatchReady {
-                    result: Box::new(result.clone()),
-                },
-            )
-            .map_err(|error| error.to_string())?;
-
-        let projection = service
-            .project_pending_command_cell_watches("global", "conversation", "next-turn")
-            .await?
-            .ok_or_else(|| "pending CommandCellWatch result was not projected".to_string())?;
-        assert!(projection.contains("command_cell_watch-next-turn"));
-        assert!(projection.contains("\"phase\":\"succeeded\""));
-        let pending = service
-            .chat_events
-            .pending_command_cell_watches_for_conversation("global", "conversation")
-            .map_err(|error| error.to_string())?;
-        assert!(pending.is_empty());
-        assert!(
-            service
-                .project_pending_command_cell_watches("global", "conversation", "later-turn")
-                .await?
-                .is_none()
-        );
-        let replay = service
-            .chat_events
-            .replay("global", Some("conversation"), "root-message", 0)
-            .map_err(|error| error.to_string())?;
-        assert!(replay.events.iter().any(|event| matches!(
-            &event.payload,
-            crate::chat_driver::ChatDriverEvent::CommandCellWatchDeliveryStarted { .. }
-        )));
-        assert!(replay.events.iter().any(|event| matches!(
-            &event.payload,
-            crate::chat_driver::ChatDriverEvent::CommandCellWatchAcknowledged { acknowledgement }
-                if acknowledgement.outcome == CommandCellWatchDeliveryOutcome::OutcomeUnknown
-        )));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn exact_command_cell_watch_interrupt_does_not_stop_its_cell() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "global")
-                .map_err(|error| error.to_string())?,
-        );
-        let registry = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::global(temp.path()),
-            Some(store.clone()),
-        );
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "sleep 30".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-        let key = CommandCellWatchKey {
-            access_scope: None,
-            run_store_id: None,
-            workspace_id: "global".to_string(),
-            conversation_id: "conversation".to_string(),
-            run_id: None,
-            root_turn_id: "root-message".to_string(),
-            current_turn_id: None,
-            cell_id: cell_id.clone(),
-        };
-        let receipt = CommandCellWatchReceipt {
-            execution_id: "command_cell_watch-interrupt".to_string(),
-            watch_generation: 1,
-            cell_id: cell_id.clone(),
-            workspace_id: "global".to_string(),
-            conversation_id: "conversation".to_string(),
-            run_id: None,
-            root_turn_id: "root-message".to_string(),
-            state: CommandCellWatchState::Started,
-            started_at: chrono::Utc::now(),
-            settled_at: None,
-        };
-        let cancel = echo_agent::agent::CancellationToken::new();
-        service
-            .command_cell_watches
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .active
-            .insert(
-                key,
-                ActiveCommandCellWatch {
-                    receipt: receipt.clone(),
-                    cancel: cancel.clone(),
-                },
-            );
-
-        let scope = crate::workspace::WorkspaceExecutionScope::global(temp.path());
-        let context = ToolContext {
-            conversation_id: Some("conversation".into()),
-            message_id: Some("root-message".into()),
-            ..ToolContext::default()
-        };
-        assert!(
-            service
-                .interrupt_command_cell_watch(&scope, &context, &receipt.execution_id, 2)
-                .await
-                .is_err()
-        );
-        assert!(!cancel.is_cancelled());
-        service
-            .interrupt_command_cell_watch(&scope, &context, &receipt.execution_id, 1)
-            .await?;
-        assert!(cancel.is_cancelled());
-        let cell = registry
-            .wait(&cell_id, 0, 0)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(!cell.snapshot.phase.is_terminal());
-        registry.stop(&cell_id);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn agent_command_cells_require_the_original_session() -> anyhow::Result<()> {
-        use crate::chat_resources::{ChatResources, ChatToolExecutionScope};
-        use crate::workspace::WorkspaceExecutionScope;
-        use echo_agent::agent::EventIdentity;
-        use echo_agent::memory::{
-            ConversationStore, EnsureConversationProjectionRequest, NewConversation,
-            SqliteConversationStore,
-        };
-
-        struct SilentSink;
-        impl crate::chat_driver::ChatSink for SilentSink {
-            fn on_event(&self, _: crate::chat_driver::ChatDriverEvent) -> bool {
-                true
-            }
-        }
-
-        let root = tempfile::tempdir()?;
-        let service = test_service(root.path()).map_err(anyhow::Error::msg)?;
-        let store = Arc::new(TaskRuntimeStore::open_for_workspace(
-            root.path().join("task"),
-            "global",
-        )?);
-        let lifetime = store.test_resource_scope();
-        let execution_scope = WorkspaceExecutionScope::global(root.path());
-        let sandbox = Arc::new(echo_agent::sandbox::LocalSandbox::new(
-            echo_agent::sandbox::LocalConfig {
-                enable_os_sandbox: false,
-                ..Default::default()
-            },
-        ));
-        let registry =
-            service.scoped_for_agent(execution_scope.clone(), Some(store.clone()), sandbox);
-        let database = store
-            .sqlite_database()
-            .ok_or_else(|| anyhow::anyhow!("missing database"))?;
-        let conversations = SqliteConversationStore::from_database(database)?;
-        let context = async |conversation: &str, turn: &str| {
-            let authority = conversations
-                .ensure_projection_epoch(EnsureConversationProjectionRequest {
-                    conversation: NewConversation {
-                        conversation_id: conversation.into(),
-                        user_id: "fixture".into(),
-                        agent_type: None,
-                        title: None,
-                    },
-                    expected_tombstone_epoch: None,
-                })
-                .await?
-                .authority;
-            let scope = ChatToolExecutionScope::capture_root(
-                Arc::new(ChatResources {
-                    notification_source: None,
-                    execution_scope: execution_scope.clone(),
-                    workspace_io_receipt: None,
-                    pool: None,
-                    store: Some(store.clone()),
-                    sink: Arc::new(SilentSink),
-                    webhook_emitter: None,
-                    conv_id: Some(conversation.into()),
-                    root_message_id: turn.into(),
-                    attachments: Vec::new(),
-                    cancel: echo_agent::agent::CancellationToken::new(),
-                    review_integration: None,
-                    memory_generation: None,
-                    human_loop_provider: None,
-                }),
-                EventIdentity::for_chat(Some(conversation.into()), turn, turn, None)?,
-            )
-            .map_err(anyhow::Error::msg)?;
-            scope.pin_conversation_authority(&authority)?;
-            Ok::<_, anyhow::Error>(ToolContext {
-                tool_execution_scope: Some(scope),
-                conversation_id: Some(conversation.into()),
-                turn_id: Some(turn.into()),
-                message_id: Some(turn.into()),
-                ..Default::default()
-            })
-        };
-        let result = async {
-            let owner = context("owner", "original-turn").await?;
-            let next = context("owner", "next-turn").await?;
-            let other = context("other", "other-turn").await?;
-            let cell = owner
-                .tool_execution_scope
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("no owner scope"))?
-                .scope(
-                    &owner,
-                    Box::pin(async {
-                        let launch = registry
-                            .launch(CommandCellRequest {
-                                command: "sleep 30".into(),
-                                owner: CommandCellOwner {
-                                    conversation_id: owner.conversation_id.clone(),
-                                    message_id: owner.message_id.clone(),
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            })
-                            .await
-                            .map_err(|e| echo_agent::error::ReactError::Other(e.to_string()))?;
-                        Ok(ToolResult::success(launch.cell_id))
-                    }),
-                )
-                .await?
-                .output;
-            let mut agent = echo_agent::agent::ReactAgentBuilder::new()
-                .model("cell-isolation-fixture")
-                .llm_client(Arc::new(echo_agent::testing::MockLlmClient::new()))
-                .command_cells(registry.clone())
-                .build()
-                .map_err(anyhow::Error::msg)?;
-            install_watch_cell_tool(&mut agent, service.clone(), execution_scope.clone());
-            let manager = agent.tool_manager();
-            let call = async |tool: &str, args: serde_json::Value, source: &ToolContext| {
-                let mut context = source.clone();
-                context.call_id = Some(uuid::Uuid::new_v4().to_string());
-                context.canonical_invocation = Some(Arc::new(echo_agent::agent::ToolInvocation {
-                    requested_name: tool.into(),
-                    requested_args: args.clone(),
-                    name: tool.into(),
-                    args: args.clone(),
-                    rewrites: Vec::new(),
-                }));
-                manager
-                    .execute_tool_with_context(tool, serde_json::from_value(args)?, &context)
-                    .await
-            };
-            let cell_args = json!({"cell_id": cell});
-            let watch = call("watch_cell", cell_args.clone(), &owner).await?;
-            assert!(watch.success, "{watch:?}");
-            let watch: CommandCellWatchReceipt = serde_json::from_str(&watch.output)?;
-            let interrupt = json!({
-                "execution_id": watch.execution_id,
-                "expected_generation": watch.watch_generation
-            });
-            let wait = json!({"cell_id": cell, "yield_time_ms": 0});
-            let listed = call("list_cells", json!({}), &other).await?;
-            assert!(listed.success && !listed.output.contains(&cell));
-            for (tool, arguments) in [
-                ("wait", wait.clone()),
-                ("stop_cell", cell_args.clone()),
-                ("watch_cell", cell_args.clone()),
-                ("interrupt_command_cell_watch", interrupt.clone()),
-            ] {
-                let denied = call(tool, arguments, &other).await?;
-                assert!(
-                    !denied.success,
-                    "{tool} returned success for a different session"
-                );
-            }
-            let listed = call("list_cells", json!({}), &next).await?;
-            assert!(listed.success && listed.output.contains(&cell));
-            assert!(
-                call("interrupt_command_cell_watch", interrupt, &next)
-                    .await?
-                    .success
-            );
-            let waited = call("wait", wait, &next).await?;
-            let delta: CommandCellDelta = serde_json::from_value(
-                waited
-                    .data
-                    .ok_or_else(|| anyhow::anyhow!("missing own cell result"))?,
-            )?;
-            assert!(!delta.snapshot.phase.is_terminal());
-            assert!(call("stop_cell", cell_args, &next).await?.success);
-            let ready = wait_for_command_cell_watch_ready(
-                &service,
-                "global",
-                "owner",
-                "original-turn",
-                &cell,
-            )
-            .await
-            .map_err(anyhow::Error::msg)?;
-            assert_eq!(ready.receipt.state, CommandCellWatchState::Cancelled);
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        let shutdown = service.shutdown().await;
-        drop(lifetime);
-        result?;
-        shutdown.map_err(anyhow::Error::msg)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn completed_before_watch_dispatches_once_and_reuses_stable_receipt() -> Result<(), String>
-    {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let scope = crate::workspace::WorkspaceExecutionScope::global(temp.path());
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "global")
-                .map_err(|error| error.to_string())?,
-        );
-        let registry = service.scoped(scope.clone(), Some(store.clone()));
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "printf completed-before-watch".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-        let terminal =
-            wait_for_chat_cell_terminal(&service, "conversation", "root-message", &cell_id).await?;
-        assert_eq!(terminal.phase, BackgroundCellPhase::Succeeded);
-        let key = CommandCellWatchKey {
-            access_scope: None,
-            run_store_id: None,
-            workspace_id: "global".to_string(),
-            conversation_id: "conversation".to_string(),
-            run_id: None,
-            root_turn_id: "root-message".to_string(),
-            current_turn_id: Some("turn".to_string()),
-            cell_id: cell_id.clone(),
-        };
-        wait_for_live_cell_owner_retired(&service, &key).await?;
-        assert!(!service.owns_active_cell(&key));
-
-        let context = ToolContext {
-            conversation_id: Some("conversation".to_string()),
-            message_id: Some("root-message".to_string()),
-            turn_id: Some("turn".to_string()),
-            ..ToolContext::default()
-        };
-        let receipt = service
-            .watch_cell(&scope, &context, &cell_id, false)
-            .await
-            .map_err(|error| error.to_string())?;
-        let ready = wait_for_command_cell_watch_ready(
-            &service,
-            "global",
-            "conversation",
-            "root-message",
-            &cell_id,
-        )
-        .await?;
-        assert_eq!(ready.receipt.execution_id, receipt.execution_id);
-        assert_eq!(ready.cell.cell_id, terminal.cell_id);
-        assert_eq!(ready.cell.phase, terminal.phase);
-        assert_eq!(ready.cell.terminal_cause, terminal.terminal_cause);
-        assert_eq!(ready.cell.exit_code, terminal.exit_code);
-        assert_eq!(ready.cell.output_excerpt, terminal.output_excerpt);
-
-        let repeated = service
-            .watch_cell(&scope, &context, &cell_id, false)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(repeated.execution_id, receipt.execution_id);
-        assert_eq!(repeated.watch_generation, receipt.watch_generation);
-        let replay = service
-            .chat_events
-            .replay("global", Some("conversation"), "root-message", 0)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(
-            replay
-                .events
-                .iter()
-                .filter(|event| matches!(
-                    &event.payload,
-                    crate::chat_driver::ChatDriverEvent::CommandCellWatchReady { result }
-                        if result.cell.cell_id == cell_id
-                ))
-                .count(),
-            1
-        );
-        assert_eq!(
-            replay
-                .events
-                .iter()
-                .filter(|event| matches!(
-                    &event.payload,
-                    crate::chat_driver::ChatDriverEvent::CommandCellSettled { cell }
-                        if cell.cell_id == cell_id
-                ))
-                .count(),
-            1
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn completed_cell_cross_owner_rejects_without_dispatch_or_ready() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let scope = crate::workspace::WorkspaceExecutionScope::global(temp.path());
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "global")
-                .map_err(|error| error.to_string())?,
-        );
-        let registry = service.scoped(scope.clone(), Some(store.clone()));
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "printf exact-owner".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("owner-conversation".to_string()),
-                    message_id: Some("owner-root".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-        wait_for_chat_cell_terminal(&service, "owner-conversation", "owner-root", &cell_id).await?;
-        wait_for_live_cell_owner_retired(
-            &service,
-            &CommandCellWatchKey {
-                access_scope: None,
-                run_store_id: None,
-                workspace_id: "global".to_string(),
-                conversation_id: "owner-conversation".to_string(),
-                run_id: None,
-                root_turn_id: "owner-root".to_string(),
-                current_turn_id: None,
-                cell_id: cell_id.clone(),
-            },
-        )
-        .await?;
-        let error = service
-            .watch_cell(
-                &scope,
-                &ToolContext {
-                    conversation_id: Some("other-conversation".to_string()),
-                    message_id: Some("other-root".to_string()),
-                    turn_id: Some("other-turn".to_string()),
-                    ..ToolContext::default()
-                },
-                &cell_id,
-                false,
-            )
-            .await
-            .err()
-            .ok_or_else(|| "cross-owner watch unexpectedly succeeded".to_string())?;
-        assert!(error.to_string().contains("exact cell owner scope"));
-        let replay = service
-            .chat_events
-            .replay("global", Some("other-conversation"), "other-root", 0)
-            .map_err(|error| error.to_string())?;
-        assert!(!replay.events.iter().any(|event| matches!(
-            event.payload,
-            crate::chat_driver::ChatDriverEvent::CommandCellWatchReady { .. }
-        )));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn task_run_watch_owner_uses_full_durable_identity() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "workspace")
-                .map_err(|error| error.to_string())?,
-        );
-        store
-            .create_run(
-                "run",
-                "workspace",
-                "conversation",
-                "original-root",
-                DomainProfile::AiCoding,
-                "goal",
-                "task",
-                AttendedMode::Attended,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run("run", TaskRunStatus::Running)
-            .map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let workspace_id = crate::workspace::WorkspaceId::from_name("workspace");
-        let scope =
-            crate::workspace::WorkspaceExecutionScope::workspace(&workspace_id, temp.path());
-        let registry = service.scoped(scope.clone(), Some(store.clone()));
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "printf resumed-run-cell".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    run_id: Some("run".to_string()),
-                    turn_id: Some("owned-turn".to_string()),
-                    message_id: Some("original-root".to_string()),
-                    execution_id: Some("execution".to_string()),
-                    call_id: Some("call".to_string()),
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let cells = store
-                    .list_background_cells("run")
-                    .map_err(|error| error.to_string())?;
-                if cells
-                    .iter()
-                    .any(|cell| cell.cell_id == cell_id && !cell.is_active())
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| "TaskRun cell did not reach durable terminal".to_string())??;
-
-        let context = ToolContext {
-            conversation_id: Some("conversation".to_string()),
-            run_id: Some("run".to_string()),
-            message_id: Some("original-root".to_string()),
-            turn_id: Some("owned-turn".to_string()),
-            ..ToolContext::default()
-        };
-        let wrong_turn = ToolContext {
-            turn_id: Some("other-current-turn".to_string()),
-            ..context.clone()
-        };
-        let error = service
-            .watch_cell(&scope, &wrong_turn, &cell_id, false)
-            .await
-            .err()
-            .ok_or_else(|| "mismatched TaskRun turn unexpectedly resolved".to_string())?;
-        assert!(error.to_string().contains("exact cell owner scope"));
-        let receipt = service
-            .watch_cell(&scope, &context, &cell_id, false)
-            .await
-            .map_err(|error| error.to_string())?;
-        let error = service
-            .watch_cell(&scope, &wrong_turn, &cell_id, false)
-            .await
-            .err()
-            .ok_or_else(|| "mismatched turn reused the active receipt".to_string())?;
-        assert!(error.to_string().contains("exact cell owner scope"));
-        let duplicate = service
-            .watch_cell(&scope, &context, &cell_id, false)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(duplicate.execution_id, receipt.execution_id);
-        assert_eq!(duplicate.watch_generation, receipt.watch_generation);
-        let ready = wait_for_command_cell_watch_ready(
-            &service,
-            scope.workspace_id(),
-            "conversation",
-            "original-root",
-            &cell_id,
-        )
-        .await?;
-        assert_eq!(ready.receipt.execution_id, receipt.execution_id);
-        assert_eq!(ready.cell.turn_id.as_deref(), Some("owned-turn"));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn watch_rechecks_durable_terminal_after_live_owner_retires() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let scope = crate::workspace::WorkspaceExecutionScope::global(temp.path());
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "global")
-                .map_err(|error| error.to_string())?,
-        );
-        let registry = service.scoped(scope.clone(), Some(store.clone()));
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "sleep 0.2; printf snapshot-watch-race".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-        let key = CommandCellWatchKey {
-            access_scope: None,
-            run_store_id: None,
-            workspace_id: "global".to_string(),
-            conversation_id: "conversation".to_string(),
-            run_id: None,
-            root_turn_id: "root-message".to_string(),
-            current_turn_id: None,
-            cell_id: cell_id.clone(),
-        };
-        assert!(service.owns_active_cell(&key));
-        let (barrier, entered, release) = watch_snapshot_barrier();
-        *service
-            .command_cell_watch_snapshot_barrier
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(barrier);
-        let watching_service = service.clone();
-        let watching_scope = scope.clone();
-        let watching_cell_id = cell_id.clone();
-        let watching = tokio::spawn(async move {
-            watching_service
-                .watch_cell(
-                    &watching_scope,
-                    &ToolContext {
-                        conversation_id: Some("conversation".to_string()),
-                        message_id: Some("root-message".to_string()),
-                        turn_id: Some("turn".to_string()),
-                        ..ToolContext::default()
-                    },
-                    &watching_cell_id,
-                    false,
-                )
-                .await
-        });
-        entered
-            .await
-            .map_err(|_| "watch did not reach its durable snapshot barrier".to_string())?;
-        wait_for_chat_cell_terminal(&service, "conversation", "root-message", &cell_id).await?;
-        wait_for_live_cell_owner_retired(&service, &key).await?;
-        release
-            .send(())
-            .map_err(|_| "watch snapshot barrier receiver was dropped".to_string())?;
-        let receipt = watching
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
-        let ready = wait_for_command_cell_watch_ready(
-            &service,
-            "global",
-            "conversation",
-            "root-message",
-            &cell_id,
-        )
-        .await?;
-        assert_eq!(ready.receipt.execution_id, receipt.execution_id);
-        assert_eq!(ready.cell.phase, BackgroundCellPhase::Succeeded);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn watch_observation_pins_terminal_across_history_churn() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service_with_command_history(temp.path(), 1)?;
-        let scope = crate::workspace::WorkspaceExecutionScope::global(temp.path());
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "global")
-                .map_err(|error| error.to_string())?,
-        );
-        let registry = service.scoped(scope.clone(), Some(store.clone()));
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "printf retained-before-churn".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-        wait_for_chat_cell_terminal(&service, "conversation", "root-message", &cell_id).await?;
-        let key = CommandCellWatchKey {
-            access_scope: None,
-            run_store_id: None,
-            workspace_id: "global".to_string(),
-            conversation_id: "conversation".to_string(),
-            run_id: None,
-            root_turn_id: "root-message".to_string(),
-            current_turn_id: None,
-            cell_id: cell_id.clone(),
-        };
-        wait_for_live_cell_owner_retired(&service, &key).await?;
-
-        let (barrier, entered, release) = watch_lease_barrier();
-        *service
-            .command_cell_watch_lease_barrier
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(barrier);
-        let watching_service = service.clone();
-        let watching_scope = scope.clone();
-        let watching_cell_id = cell_id.clone();
-        let watching = tokio::spawn(async move {
-            watching_service
-                .watch_cell(
-                    &watching_scope,
-                    &ToolContext {
-                        conversation_id: Some("conversation".to_string()),
-                        message_id: Some("root-message".to_string()),
-                        turn_id: Some("turn".to_string()),
-                        ..ToolContext::default()
-                    },
-                    &watching_cell_id,
-                    false,
-                )
-                .await
-        });
-        entered
-            .await
-            .map_err(|_| "watch did not acquire its observation before the barrier".to_string())?;
-
-        for index in 0..4 {
-            let root_turn_id = format!("churn-root-{index}");
-            let churn_cell = registry
-                .launch(CommandCellRequest {
-                    command: format!("printf churn-{index}"),
-                    owner: CommandCellOwner {
-                        conversation_id: Some("conversation".to_string()),
-                        message_id: Some(root_turn_id.clone()),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                })
-                .await
-                .map(|receipt| receipt.cell_id)
-                .map_err(|error| error.to_string())?;
-            wait_for_chat_cell_terminal(&service, "conversation", &root_turn_id, &churn_cell)
-                .await?;
-            wait_for_live_cell_owner_retired(
-                &service,
-                &CommandCellWatchKey {
-                    access_scope: None,
-                    run_store_id: None,
-                    workspace_id: "global".to_string(),
-                    conversation_id: "conversation".to_string(),
-                    run_id: None,
-                    root_turn_id,
-                    current_turn_id: None,
-                    cell_id: churn_cell,
-                },
-            )
-            .await?;
-        }
-        let retained = registry
-            .wait(&cell_id, 0, 0)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(retained.snapshot.phase.is_terminal());
-        release
-            .send(())
-            .map_err(|_| "watch snapshot barrier receiver was dropped".to_string())?;
-        let receipt = watching
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
-        let ready = wait_for_command_cell_watch_ready(
-            &service,
-            "global",
-            "conversation",
-            "root-message",
-            &cell_id,
-        )
-        .await?;
-        assert_eq!(ready.receipt.execution_id, receipt.execution_id);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn deterministic_command_cell_watch_returns_receipt_and_retains_until_ready()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let scope = crate::workspace::WorkspaceExecutionScope::global(temp.path());
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "global")
-                .map_err(|error| error.to_string())?,
-        );
-        let registry = service.scoped(scope.clone(), Some(store.clone()));
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "sleep 1; printf owned-command_cell_watch-result".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-        let context = ToolContext {
-            conversation_id: Some("conversation".to_string()),
-            message_id: Some("root-message".to_string()),
-            turn_id: Some("turn".to_string()),
-            ..ToolContext::default()
-        };
-        let started = std::time::Instant::now();
-        let receipt = service
-            .watch_cell(&scope, &context, &cell_id, false)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(started.elapsed() < Duration::from_millis(500));
-        assert_eq!(receipt.state, CommandCellWatchState::Started);
-        let duplicate = service
-            .watch_cell(&scope, &context, &cell_id, false)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert_eq!(duplicate.execution_id, receipt.execution_id);
-        assert_eq!(duplicate.watch_generation, receipt.watch_generation);
-
-        let pending = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let pending = service
-                    .chat_events
-                    .pending_command_cell_watches("global", "conversation", "root-message")
-                    .map_err(|error| error.to_string())?;
-                if let Some(result) = pending.into_iter().next() {
-                    return Ok::<CommandCellWatchResult, String>(result);
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .map_err(|_| "owned CommandCellWatch did not publish Ready".to_string())??;
-        assert_eq!(pending.receipt.execution_id, receipt.execution_id);
-        assert_eq!(pending.cell.phase, BackgroundCellPhase::Succeeded);
-        assert!(
-            service
-                .command_cell_watches
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .active
-                .is_empty()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn task_runtime_store_fallback_records_one_start_and_one_finish() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "workspace")
-                .map_err(|error| error.to_string())?,
-        );
-        store
-            .create_run(
-                "cell-run",
-                "workspace",
-                "conversation",
-                "message",
-                DomainProfile::AiCoding,
-                "run a background check",
-                "task",
-                AttendedMode::Attended,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run("cell-run", TaskRunStatus::Running)
-            .map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let workspace_id = crate::workspace::WorkspaceId::from_name("workspace");
-        let registry = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::workspace(&workspace_id, temp.path()),
-            Some(store.clone()),
-        );
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "sleep 0.2; echo projected-cell-result".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    run_id: Some("cell-run".to_string()),
-                    turn_id: Some("turn-1".to_string()),
-                    message_id: Some("message".to_string()),
-                    execution_id: Some("execution-1".to_string()),
-                    call_id: Some("call-1".to_string()),
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-        if store.active_operation_count() == 0 {
-            return Err(
-                "command-cell observer did not retain TaskRuntime operation ownership".to_string(),
-            );
-        }
-        store.begin_operation_shutdown()?;
-        let rejected = super::super::executor::TaskRuntimeOperation::new(store.clone())
-            .run_owned("late command-cell operation", || Ok(()))
-            .await;
-        if !rejected.is_err_and(|error| error.to_string().contains("admission is closed")) {
-            return Err("command-cell phase-one fixture accepted a late operation".to_string());
-        }
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let cells = store.list_background_cells("cell-run").unwrap_or_default();
-                if cells
-                    .iter()
-                    .any(|cell| cell.cell_id == cell_id && !cell.is_active())
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| {
-            format!(
-                "cell projection did not reach terminal state; {}",
-                fixture_cell_failure_metadata(&service, &store, Some("cell-run"))
-            )
-        })?;
-
-        let events = store
-            .list_events("cell-run", 0)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.event_type == RuntimeEventKind::BackgroundCellStarted)
-                .count(),
-            1
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.event_type == RuntimeEventKind::BackgroundCellFinished)
-                .count(),
-            1
-        );
-        let capsule = build_runtime_recovery_capsule(&store, "cell-run")
-            .ok_or_else(|| "cell result missing from recovery capsule".to_string())?;
-        assert!(capsule.contains("projected-cell-result"));
-        assert!(capsule.contains(&cell_id));
-        store.shutdown_operations().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn explicit_run_cancel_stops_owned_cells_without_turn_token_coupling()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "workspace")
-                .map_err(|error| error.to_string())?,
-        );
-        store
-            .create_run(
-                "cancel-owned-cells",
-                "workspace",
-                "conversation",
-                "message",
-                DomainProfile::AiCoding,
-                "cancel a background cell",
-                "task",
-                AttendedMode::Attended,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run("cancel-owned-cells", TaskRunStatus::Running)
-            .map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let workspace_id = crate::workspace::WorkspaceId::from_name("workspace");
-        let registry = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::workspace(&workspace_id, temp.path()),
-            Some(store.clone()),
-        );
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "sleep 30".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    run_id: Some("cancel-owned-cells".to_string()),
-                    message_id: Some("message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-
-        assert_eq!(
-            service.stop_run(store.command_cell_owner_id(), "cancel-owned-cells"),
-            1
-        );
-        // CI runner 高负载时,取消传播可能超过单轮 wait 的预算,拿到 Running
-        // 快照后直接断言会误报;轮询到 terminal 再断言,总预算 30s。
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let phase = loop {
-            let delta = service
-                .inner
-                .wait(&cell_id, 0, 1_000)
-                .await
-                .map_err(|error| error.to_string())?;
-            if delta.snapshot.phase.is_terminal() {
-                break delta.snapshot.phase;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "owned cell never reached a terminal phase after run cancel"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        assert_eq!(phase, echo_agent::tools::cell::CommandCellPhase::Cancelled);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn occupied_product_slot_returns_recoverable_receipts_for_chat_and_run()
-    -> Result<(), String> {
-        for run_owned in [false, true] {
-            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-            let service = test_service(temp.path())?;
-            let store = Arc::new(
-                TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "global")
-                    .map_err(|e| e.to_string())?,
-            );
-            if run_owned {
-                store
-                    .create_run(
-                        "receipt-run",
-                        "global",
-                        "conversation",
-                        "root",
-                        DomainProfile::AiCoding,
-                        "receipt",
-                        "task",
-                        AttendedMode::Attended,
-                    )
-                    .map_err(|e| e.to_string())?;
-                store
-                    .transition_run("receipt-run", TaskRunStatus::Running)
-                    .map_err(|e| e.to_string())?;
-            }
-            let registry = service.scoped(
-                crate::workspace::WorkspaceExecutionScope::global(temp.path()),
-                Some(store.clone()),
-            );
-            let held = service
-                .governor
-                .shell_semaphore()
-                .acquire_owned()
-                .await
-                .map_err(|e| e.to_string())?;
-            let cancel = Arc::new(CancellationToken::new());
-            let request = CommandCellRequest {
-                command: "exit 101".to_string(),
-                admission: echo_agent::tools::cell::CommandCellAdmission {
-                    cancel: Some(cancel.clone()),
-                    deadline: None,
-                },
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    message_id: Some("root".to_string()),
-                    turn_id: Some("turn".to_string()),
-                    execution_id: Some("execution".to_string()),
-                    call_id: Some("call".to_string()),
-                    run_id: run_owned.then(|| "receipt-run".to_string()),
-                },
-                ..Default::default()
-            };
-            let receipt =
-                tokio::time::timeout(Duration::from_secs(2), registry.launch(request.clone()))
-                    .await
-                    .map_err(|_| "receipt waited for product slot".to_string())?
-                    .map_err(|e| e.to_string())?;
-            let queued = registry
-                .wait(&receipt.cell_id, 0, 0)
-                .await
-                .map_err(|e| e.to_string())?;
-            assert_eq!(
-                queued.snapshot.phase,
-                echo_agent::tools::cell::CommandCellPhase::Queued
-            );
-            cancel.cancel(); // 已交接后的前台调用撤回不影响 cell 的 lifetime。
-            let recovered = registry
-                .launch(request.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            assert_eq!(receipt, recovered);
-            let mut wrong = request.clone();
-            wrong.command = "printf wrong".to_string();
-            assert!(matches!(
-                registry.launch(wrong).await,
-                Err(CommandCellError::Validation { .. })
-            ));
-            let mut intentional = request;
-            intentional.owner.call_id = Some("new-call".to_string());
-            intentional.admission = Default::default();
-            let second = registry
-                .launch(intentional)
-                .await
-                .map_err(|e| e.to_string())?;
-            assert_ne!(second.cell_id, receipt.cell_id);
-            drop(held);
-            for id in [&receipt.cell_id, &second.cell_id] {
-                let terminal = tokio::time::timeout(Duration::from_secs(10), async {
-                    loop {
-                        let value = registry.wait(id, 0, 500).await.map_err(|e| e.to_string())?;
-                        if value.snapshot.phase.is_terminal() {
-                            return Ok::<_, String>(value);
-                        }
-                    }
-                })
-                .await
-                .map_err(|e| e.to_string())??;
-                assert_eq!(terminal.snapshot.exit_code, Some(101));
-            }
-            service.shutdown().await?;
-            let available = service.governor.shell_semaphore().available_permits();
-            if available != 1 {
-                eprintln!(
-                    "occupied slot failure metadata: {}",
-                    fixture_cell_failure_metadata(
-                        &service,
-                        &store,
-                        run_owned.then_some("receipt-run"),
-                    )
-                );
-            }
-            assert_eq!(available, 1);
-            store.shutdown_operations().await?;
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn started_io_withdrawal_and_lost_observer_keep_the_original_launch_owner()
-    -> Result<(), String> {
-        for withdraw in [true, false] {
-            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-            let service = test_service(temp.path())?;
-            let store = Arc::new(
-                TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "global")
-                    .map_err(|e| e.to_string())?,
-            );
-            let registry = service.scoped(
-                crate::workspace::WorkspaceExecutionScope::global(temp.path()),
-                Some(store.clone()),
-            );
-            let (entered_send, entered) = tokio::sync::oneshot::channel();
-            let (release, released) = tokio::sync::oneshot::channel();
-            service.product_data_flow.service().install_test_barrier(
-                "persist ordinary-chat command cell",
-                entered_send,
-                released,
-            );
-            let cancel = Arc::new(CancellationToken::new());
-            let request = CommandCellRequest {
-                command: "printf once >> effect".to_string(),
-                working_dir: Some(temp.path().display().to_string()),
-                admission: echo_agent::tools::cell::CommandCellAdmission {
-                    cancel: Some(cancel.clone()),
-                    deadline: None,
-                },
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    message_id: Some("root".to_string()),
-                    execution_id: Some("execution".to_string()),
-                    call_id: Some("call".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let observer = tokio::spawn({
-                let registry = registry.clone();
-                let request = request.clone();
-                async move { registry.launch(request).await }
-            });
-            tokio::time::timeout(Duration::from_secs(2), entered)
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-            assert!(!temp.path().join("effect").exists());
-            if withdraw {
-                cancel.cancel();
-            }
-            observer.abort();
-            assert!(observer.await.is_err_and(|error| error.is_cancelled()));
-            release
-                .send(())
-                .map_err(|_| "Started I/O owner was lost".to_string())?;
-            let result =
-                tokio::time::timeout(Duration::from_secs(3), registry.launch(request.clone()))
-                    .await
-                    .map_err(|e| e.to_string())?;
-            if withdraw {
-                assert_eq!(result.err(), Some(CommandCellError::Cancelled));
-                assert!(!temp.path().join("effect").exists());
-            } else {
-                let receipt = result.map_err(|e| e.to_string())?;
-                let terminal =
-                    wait_for_chat_cell_terminal(&service, "conversation", "root", &receipt.cell_id)
-                        .await?;
-                assert_eq!(terminal.exit_code, Some(0));
-                assert_eq!(
-                    std::fs::read_to_string(temp.path().join("effect"))
-                        .map_err(|e| e.to_string())?,
-                    "once"
-                );
-                assert_eq!(
-                    registry.launch(request).await.map_err(|e| e.to_string())?,
-                    receipt
-                );
-            }
-            service.shutdown().await?;
-            store.shutdown_operations().await?;
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn ordinary_chat_terminal_debt_keeps_original_cell_and_shell_resource()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let service = test_service(temp.path())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "global")
-                .map_err(|e| e.to_string())?,
-        );
-        let registry = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::global(temp.path()),
-            Some(store.clone()),
-        );
-        let held = service
-            .governor
-            .shell_semaphore()
-            .acquire_owned()
-            .await
-            .map_err(|e| e.to_string())?;
-        let receipt = registry
-            .launch(CommandCellRequest {
-                command: "printf chat-debt".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    message_id: Some("root".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-        // Started 已持久化；关闭原产品 I/O flow，迫使后续 Finished 真实失败。
-        service.product_data_flow.settle(None);
-        drop(held);
-        tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                let retained = service
-                    .projection_degraded
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&receipt.cell_id)
-                    .is_some_and(|debt| {
-                        debt._observation
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .is_some()
-                    });
-                if retained {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        assert_eq!(service.governor.shell_semaphore().available_permits(), 0);
-        let terminal = registry
-            .wait(&receipt.cell_id, 0, 0)
-            .await
-            .map_err(|e| e.to_string())?;
-        assert!(terminal.snapshot.phase.is_terminal());
-        assert_eq!(terminal.snapshot.exit_code, Some(0));
-        assert!(terminal.new_output.contains("chat-debt"));
-        let error = service
-            .shutdown()
-            .await
-            .err()
-            .ok_or_else(|| "shutdown lost terminal debt".to_string())?;
-        assert!(error.contains("command-cell projection debt"));
-        assert!(store.shutdown_operations().await.is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn ordinary_chat_cell_uses_exact_conversation_and_root_message_journal()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "global")
-                .map_err(|error| error.to_string())?,
-        );
-        let registry = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::global(temp.path()),
-            Some(store.clone()),
-        );
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "printf ordinary-chat-result".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation-a".to_string()),
-                    turn_id: Some("turn-a".to_string()),
-                    message_id: Some("root-message-a".to_string()),
-                    call_id: Some("call-a".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-
-        let settled = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let replay = service
-                    .chat_events
-                    .replay("global", Some("conversation-a"), "root-message-a", 0)
-                    .map_err(|error| error.to_string())?;
-                if let Some(cell) = find_chat_cell_fact(&replay.events, &cell_id, true) {
-                    return Ok::<BackgroundCellState, String>(cell.clone());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| "ordinary Chat cell did not settle in its journal".to_string())??;
-        assert_eq!(settled.phase, BackgroundCellPhase::Succeeded);
-        assert_eq!(
-            settled.terminal_cause,
-            Some(BackgroundCellTerminalCause::Exited)
-        );
-        assert_eq!(
-            settled.artifact_status,
-            BackgroundCellArtifactStatus::NotRequested
-        );
-        assert!(
-            settled
-                .output_excerpt
-                .as_deref()
-                .is_some_and(|output| output.contains("ordinary-chat-result"))
-        );
-        let wrong_conversation = service
-            .chat_events
-            .replay("global", Some("conversation-b"), "root-message-a", 0)
-            .map_err(|error| error.to_string())?;
-        assert!(wrong_conversation.events.is_empty());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn ordinary_chat_rejects_missing_owner_identity_before_process_start()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "workspace")
-                .map_err(|error| error.to_string())?,
-        );
-        let service = test_service(temp.path())?;
-        let workspace_id = crate::workspace::WorkspaceId::from_name("workspace");
-        let registry = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::workspace(&workspace_id, temp.path()),
-            Some(store.clone()),
-        );
-
-        for (label, owner) in [
-            (
-                "conversation",
-                CommandCellOwner {
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "root message",
-                CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    ..Default::default()
-                },
-            ),
-        ] {
-            let side_effect = temp
-                .path()
-                .join(format!("missing-{}", label.replace(' ', "-")));
-            let result = registry
-                .launch(CommandCellRequest {
-                    command: format!("touch {}", side_effect.display()),
-                    owner,
-                    ..Default::default()
-                })
-                .await;
-            assert!(matches!(
-                result,
-                Err(CommandCellError::Validation { message })
-                    if message.contains(label)
-            ));
-            assert!(!side_effect.exists());
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn shutdown_waits_for_launch_admission_before_producer_registration() -> Result<(), String>
-    {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "global")
-                .map_err(|error| error.to_string())?,
-        );
-        let registry = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::global(temp.path()),
-            Some(store.clone()),
-        );
-        let held = service
-            .governor
-            .shell_semaphore()
-            .acquire_owned()
-            .await
-            .map_err(|error| error.to_string())?;
-        let (entered_send, entered) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        *service
-            .launch_registration_barrier
-            .lock()
-            .map_err(|error| error.to_string())? = Some(CommandCellLaunchRegistrationTestBarrier {
-            entered: entered_send,
-            release: released,
-        });
-        let (closing_send, closing) = std::sync::mpsc::channel();
-        *service
-            .shutdown_registration_probe
-            .lock()
-            .map_err(|error| error.to_string())? = Some(closing_send);
-
-        // 阻塞型测试屏障放在 Tokio blocking pool；实际 launch/shutdown 仍走原服务，
-        // 不占用 async 执行线程，也不靠休眠猜测是否已越过关闭检查。
-        let runtime = tokio::runtime::Handle::current();
-        let launch = tokio::task::spawn_blocking(move || {
-            runtime.block_on(registry.launch(CommandCellRequest {
-                command: "printf must-not-start".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    message_id: Some("root".to_string()),
-                    execution_id: Some("registration-execution".to_string()),
-                    call_id: Some("registration-call".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }))
-        });
-        tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(2)))
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| format!("launch never crossed its admission check: {error}"))?;
-        assert!(service.observers.is_empty());
-        let runtime = tokio::runtime::Handle::current();
-        let closing_service = service.clone();
-        let mut shutdown =
-            tokio::task::spawn_blocking(move || runtime.block_on(closing_service.shutdown()));
-        tokio::task::spawn_blocking(move || closing.recv_timeout(Duration::from_secs(2)))
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| format!("shutdown never entered admission closure: {error}"))?;
-        let early_shutdown = tokio::time::timeout(Duration::from_millis(100), &mut shutdown).await;
-        let returned_before_registration = early_shutdown.is_ok();
-        release
-            .send(())
-            .map_err(|error| format!("launch registration owner was lost: {error}"))?;
-        let shutdown_result = match early_shutdown {
-            Ok(result) => result,
-            Err(_) => shutdown.await,
-        };
-        shutdown_result.map_err(|error| error.to_string())??;
-        let launched = launch.await.map_err(|error| error.to_string())?;
-        match launched {
-            Ok(receipt) => {
-                let terminal = service
-                    .inner
-                    .wait(&receipt.cell_id, 0, 0)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                assert!(terminal.snapshot.phase.is_terminal());
-                assert_eq!(terminal.snapshot.exit_code, None);
-            }
-            Err(CommandCellError::Shutdown | CommandCellError::Cancelled) => {}
-            Err(error) => return Err(format!("launch returned an unexpected failure: {error}")),
-        }
-        // 负控也先清理晚登记的原 producer，再对先前记录的关机结果作断言。
-        service.observers.wait().await;
-        assert!(service.observers.is_empty());
-        drop(held);
-        store.shutdown_operations().await?;
-        assert!(
-            !returned_before_registration,
-            "shutdown returned while an admitted launch had not registered its original producer"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn phase_one_cancels_long_cell_before_operation_join() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "global")
-                .map_err(|error| error.to_string())?,
-        );
-        let registry = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::global(temp.path()),
-            Some(store.clone()),
-        );
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "sleep 30".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-
-        store.begin_operation_shutdown()?;
-        service.begin_shutdown()?;
-        // 杀掉并回收 "sleep 30" 子进程在负载高的 CI runner 上可能超过 5s;
-        // 放宽到 30s 只影响等待预算,不放松"必须完成关闭"的断言。
-        tokio::time::timeout(Duration::from_secs(30), store.shutdown_operations())
-            .await
-            .map_err(|_| "operation join waited for the uncancelled long command".to_string())??;
-        tokio::time::timeout(Duration::from_secs(30), service.shutdown())
-            .await
-            .map_err(|_| "command-cell shutdown exceeded its total deadline".to_string())??;
-        let replay = service
-            .chat_events
-            .replay("global", Some("conversation"), "root-message", 0)
-            .map_err(|error| error.to_string())?;
-        let terminal = find_chat_cell_fact(&replay.events, &cell_id, true).ok_or_else(|| {
-            "phase-one cancellation did not persist terminal cell truth".to_string()
-        })?;
-        assert!(!terminal.is_active());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn concurrent_shutdown_callers_share_one_stable_framework_settlement()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let first = service.clone();
-        let second = service.clone();
-        let (first_begin, second_begin) = tokio::join!(
-            tokio::spawn(async move { first.begin_shutdown() }),
-            tokio::spawn(async move { second.begin_shutdown() }),
-        );
-        first_begin
-            .map_err(|error| format!("first shutdown broadcast failed to join: {error}"))??;
-        second_begin
-            .map_err(|error| format!("second shutdown broadcast failed to join: {error}"))??;
-
-        let first = service.clone();
-        let second = service.clone();
-        let (first_settlement, second_settlement) =
-            tokio::join!(first.shutdown(), second.shutdown());
-        assert_eq!(first_settlement, second_settlement);
-        assert!(first_settlement.is_ok());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn duplicate_run_ids_in_two_workspaces_cannot_cross_write() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(temp.path())?;
-        let store_a = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks-a"), "workspace-a")
-                .map_err(|error| error.to_string())?,
-        );
-        let store_b = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks-b"), "workspace-b")
-                .map_err(|error| error.to_string())?,
-        );
-        for (store, workspace, conversation) in [
-            (&store_a, "workspace-a", "conversation-a"),
-            (&store_b, "workspace-b", "conversation-b"),
-        ] {
-            store
-                .create_run(
-                    "duplicate-run",
-                    workspace,
-                    conversation,
-                    "root-message",
-                    DomainProfile::AiCoding,
-                    "verify exact scope",
-                    "task",
-                    AttendedMode::Attended,
-                )
-                .map_err(|error| error.to_string())?;
-            store
-                .transition_run("duplicate-run", TaskRunStatus::Running)
-                .map_err(|error| error.to_string())?;
-        }
-        let workspace_a = crate::workspace::WorkspaceId::from_name("workspace-a");
-        let registry_a = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::workspace(&workspace_a, temp.path()),
-            Some(store_a.clone()),
-        );
-        let workspace_b = crate::workspace::WorkspaceId::from_name("workspace-b");
-        let _registry_b = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::workspace(&workspace_b, temp.path()),
-            Some(store_b.clone()),
-        );
-        let cell_id = registry_a
-            .launch(CommandCellRequest {
-                command: "printf workspace-a-only".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation-a".to_string()),
-                    run_id: Some("duplicate-run".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if store_a
-                    .list_background_cells("duplicate-run")
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|cell| cell.cell_id == cell_id && !cell.is_active())
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| "workspace A cell did not settle".to_string())?;
-        assert!(
-            store_b
-                .list_background_cells("duplicate-run")
-                .map_err(|error| error.to_string())?
-                .is_empty()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn started_append_failure_executes_no_process_and_leaves_no_active_cell()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "workspace")
-                .map_err(|error| error.to_string())?,
-        );
-        store
-            .create_run(
-                "start-failure",
-                "workspace",
-                "conversation",
-                "root-message",
-                DomainProfile::AiCoding,
-                "prove no side effect before Started",
-                "task",
-                AttendedMode::Attended,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run("start-failure", TaskRunStatus::Running)
-            .map_err(|error| error.to_string())?;
-        store.fail_next_cell_started_for_test();
-        let service = test_service(temp.path())?;
-        let workspace_id = crate::workspace::WorkspaceId::from_name("workspace");
-        let registry = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::workspace(&workspace_id, temp.path()),
-            Some(store.clone()),
-        );
-        let side_effect = temp.path().join("must-not-exist");
-        let result = registry
-            .launch(CommandCellRequest {
-                command: format!("touch {}", side_effect.display()),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    run_id: Some("start-failure".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await;
-        assert!(matches!(result, Err(CommandCellError::Runtime { .. })));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!side_effect.exists());
-        assert!(
-            store
-                .list_background_cells("start-failure")
-                .map_err(|error| error.to_string())?
-                .is_empty()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn committed_start_with_degraded_projection_aborts_and_repairs_terminal()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "workspace")
-                .map_err(|error| error.to_string())?,
-        );
-        store
-            .create_run(
-                "projection-failure",
-                "workspace",
-                "conversation",
-                "root-message",
-                DomainProfile::AiCoding,
-                "repair committed start projection",
-                "task",
-                AttendedMode::Attended,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run("projection-failure", TaskRunStatus::Running)
-            .map_err(|error| error.to_string())?;
-        store.fail_next_cell_started_projection_for_test();
-        let service = test_service(temp.path())?;
-        let workspace_id = crate::workspace::WorkspaceId::from_name("workspace");
-        let registry = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::workspace(&workspace_id, temp.path()),
-            Some(store.clone()),
-        );
-        let side_effect = temp.path().join("must-not-exist-after-degraded-projection");
-        let result = registry
-            .launch(CommandCellRequest {
-                command: format!("touch {}", side_effect.display()),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    run_id: Some("projection-failure".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await;
-        assert!(matches!(result, Err(CommandCellError::Runtime { .. })));
-
-        let cell = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let cells = store
-                    .list_background_cells("projection-failure")
-                    .map_err(|error| error.to_string())?;
-                if let Some(cell) = cells.into_iter().find(|cell| !cell.is_active()) {
-                    return Ok::<BackgroundCellState, String>(cell);
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| "committed start did not repair to terminal".to_string())??;
-        assert!(!side_effect.exists());
-        assert_eq!(cell.phase, BackgroundCellPhase::LaunchFailed);
-        assert_eq!(
-            cell.terminal_cause,
-            Some(BackgroundCellTerminalCause::LaunchFailed)
-        );
-        let events = store
-            .list_events("projection-failure", 0)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.event_type == RuntimeEventKind::BackgroundCellStarted)
-                .count(),
-            1
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.event_type == RuntimeEventKind::BackgroundCellFinished)
-                .count(),
-            1
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn terminal_persistence_failure_retains_owner_until_retry_succeeds() -> Result<(), String>
-    {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "workspace")
-                .map_err(|error| error.to_string())?,
-        );
-        store
-            .create_run(
-                "terminal-repair",
-                "workspace",
-                "conversation",
-                "root-message",
-                DomainProfile::AiCoding,
-                "repair terminal persistence",
-                "task",
-                AttendedMode::Attended,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run("terminal-repair", TaskRunStatus::Running)
-            .map_err(|error| error.to_string())?;
-        store.fail_cell_terminal_writes_for_test(5);
-        let service = test_service(temp.path())?;
-        let workspace_id = crate::workspace::WorkspaceId::from_name("workspace");
-        let registry = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::workspace(&workspace_id, temp.path()),
-            Some(store.clone()),
-        );
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "printf repaired".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    run_id: Some("terminal-repair".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if service
-                    .projection_diagnostics()
-                    .iter()
-                    .any(|diagnostic| diagnostic.cell_id == cell_id)
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| {
-            format!(
-                "projection degradation was not exposed; {}",
-                fixture_cell_failure_metadata(&service, &store, Some("terminal-repair"))
-            )
-        })?;
-        assert_eq!(
-            service
-                .run_cells
-                .read()
-                .unwrap_or_else(|error| error.into_inner())
-                .values()
-                .filter(|cells| cells.contains(&cell_id))
-                .count(),
-            1
-        );
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if store
-                    .list_background_cells("terminal-repair")
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|cell| cell.cell_id == cell_id && !cell.is_active())
-                    && service
-                        .run_cells
-                        .read()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .values()
-                        .all(|cells| !cells.contains(&cell_id))
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .map_err(|_| "terminal repair did not recover after the old retry window".to_string())?;
-        assert!(service.projection_diagnostics().is_empty());
-        assert!(
-            service
-                .run_cells
-                .read()
-                .unwrap_or_else(|error| error.into_inner())
-                .values()
-                .all(|cells| !cells.contains(&cell_id))
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn exhausted_terminal_repair_is_bounded_and_reported_as_lifecycle_debt()
-    -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace(temp.path().join("tasks"), "workspace")
-                .map_err(|error| error.to_string())?,
-        );
-        store
-            .create_run(
-                "terminal-debt",
-                "workspace",
-                "conversation",
-                "root-message",
-                DomainProfile::AiCoding,
-                "bound terminal repair",
-                "task",
-                AttendedMode::Attended,
-            )
-            .map_err(|error| error.to_string())?;
-        store
-            .transition_run("terminal-debt", TaskRunStatus::Running)
-            .map_err(|error| error.to_string())?;
-        store.fail_cell_terminal_writes_for_test(MAX_PROJECTION_REPAIR_ATTEMPTS as usize + 1);
-        let service = test_service(temp.path())?;
-        let workspace_id = crate::workspace::WorkspaceId::from_name("workspace");
-        let registry = service.scoped(
-            crate::workspace::WorkspaceExecutionScope::workspace(&workspace_id, temp.path()),
-            Some(store.clone()),
-        );
-        let cell_id = registry
-            .launch(CommandCellRequest {
-                command: "printf debt".to_string(),
-                owner: CommandCellOwner {
-                    conversation_id: Some("conversation".to_string()),
-                    run_id: Some("terminal-debt".to_string()),
-                    message_id: Some("root-message".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map(|receipt| receipt.cell_id)
-            .map_err(|error| error.to_string())?;
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if service
-                    .projection_diagnostics()
-                    .iter()
-                    .any(|diagnostic| diagnostic.cell_id == cell_id)
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| "terminal debt was not exposed during repair".to_string())?;
-        assert!(
-            service
-                .run_cells
-                .read()
-                .unwrap_or_else(|error| error.into_inner())
-                .values()
-                .any(|cells| cells.contains(&cell_id))
-        );
-
-        let shutdown_error =
-            tokio::time::timeout(Duration::from_secs(8), store.shutdown_operations())
-                .await
-                .map_err(|_| "terminal repair exceeded its bounded retry window".to_string())?
-                .err()
-                .ok_or_else(|| {
-                    "exhausted terminal repair was not reported as lifecycle debt".to_string()
-                })?;
-        assert!(shutdown_error.contains("terminal persistence exhausted its repair budget"));
-        assert!(
-            service
-                .run_cells
-                .read()
-                .unwrap_or_else(|error| error.into_inner())
-                .values()
-                .all(|cells| !cells.contains(&cell_id))
-        );
-        assert_eq!(store.active_operation_count(), 0);
-        assert_eq!(service.governor.shell_semaphore().available_permits(), 0);
-        let terminal = registry
-            .wait(&cell_id, 0, 0)
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(terminal.snapshot.phase.is_terminal());
-        assert_eq!(terminal.snapshot.exit_code, Some(0));
-        assert!(service.shutdown().await.is_err());
-        Ok(())
-    }
-    #[tokio::test]
-    async fn scoped_chat_binding_keeps_one_physical_kernel_and_original_log() -> Result<(), String>
-    {
-        let global = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let service = test_service(global.path())?;
-        let database = echo_agent::sqlite::SqliteDatabase::open_in_memory_core(
-            echo_agent::sqlite::DatabaseKind::Workspace,
-            "command-scope-test",
-            Some("global"),
-        )
-        .map_err(|error| error.to_string())?;
-        let store = Arc::new(
-            TaskRuntimeStore::open_for_workspace_sqlite(database.clone(), "global")
-                .map_err(|error| error.to_string())?,
-        );
-        let log = Arc::new(
-            crate::chat_event_log::ChatEventLog::from_database(database.clone())
-                .map_err(|error| error.to_string())?,
-        );
-        let scoped = service.for_chat_events(log.clone());
-        scoped.ensure_command_cell_watch_recovery().await?;
-        let equivalent = service.for_chat_events(Arc::new(
-            crate::chat_event_log::ChatEventLog::from_database(database)
-                .map_err(|error| error.to_string())?,
-        ));
-        assert!(
-            Arc::ptr_eq(
-                &scoped.command_cell_watch_recovery,
-                &equivalent.command_cell_watch_recovery
-            ),
-            "another log handle must not reclassify this live owner's deliveries"
-        );
-        assert!(Arc::ptr_eq(&service.inner, &scoped.inner));
-        assert!(Arc::ptr_eq(
-            &service.command_cell_watches,
-            &scoped.command_cell_watches
-        ));
-        let registry = scoped.scoped(
-            crate::workspace::WorkspaceExecutionScope::global(workspace.path()),
-            Some(store.clone()),
-        );
-        assert!(store.sqlite_database().is_some_and(|database| {
-            log.sqlite_database()
-                .is_ok_and(|log| database.same_owner(&log))
-        }));
-        assert!(
-            store
-                .original_chat_event_log()
-                .is_some_and(|original| Arc::ptr_eq(&original, &log))
-        );
-        let launched = registry
-            .launch(CommandCellRequest {
-                command: "sleep 30".into(),
-                owner: echo_agent::tools::cell::CommandCellOwner {
-                    conversation_id: Some("bound-conversation".into()),
-                    message_id: Some("bound-root".into()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        assert!(
-            service.inner.stop(&launched.cell_id),
-            "the original kernel must own and cancel the scoped process"
-        );
-        service.shutdown().await?;
-        assert!(
-            !log.replay("global", Some("bound-conversation"), "bound-root", 0)
-                .map_err(|error| error.to_string())?
-                .events
-                .is_empty()
-        );
-        assert!(
-            service
-                .chat_events
-                .replay("global", Some("bound-conversation"), "bound-root", 0)
-                .map_err(|error| error.to_string())?
-                .events
-                .is_empty(),
-            "scoped command controls must not be written to the seed global log"
-        );
-        Ok(())
-    }
-}
+mod tests;

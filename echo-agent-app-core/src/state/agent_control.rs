@@ -54,6 +54,7 @@ pub(crate) async fn install_agent_control_tools_for_app(
                 return Err("AppState is no longer available".to_string());
             };
             state
+                .agent_delivery()
                 .kick_agent_delivery(target)
                 .map_err(|error| error.to_string())
         }) as crate::agent_control::DeliveryWake

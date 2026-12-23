@@ -135,7 +135,7 @@ fn current_generation(
     if generation.is_none() {
         let exists: bool = connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM echo_agent_chat_control
+                "SELECT EXISTS(SELECT 1 FROM echo_product_chat_control
             WHERE workspace_id=?1 AND conversation_id=?2 AND control_kind='hitl')",
                 params![scope.workspace_id(), scope.conversation_id()],
                 |row| row.get(0),
@@ -174,7 +174,7 @@ fn validate_source_pin(
     type SourcePinRow = (String, String, Vec<u8>, String, Option<String>, i64, i64);
     let pin: Option<SourcePinRow> = connection.query_row(
         "SELECT p.control_kind,p.status,p.position,p.payload_content_id,p.turn_id,b.byte_length,length(b.payload)
-         FROM echo_agent_chat_control p JOIN echo_agent_content_blob b ON b.content_id=p.payload_content_id
+         FROM echo_product_chat_control p JOIN echo_agent_content_blob b ON b.content_id=p.payload_content_id
          WHERE p.workspace_id=?1 AND p.conversation_id=?2 AND p.control_id=?3",
         params![scope.workspace_id(),scope.conversation_id(),source_key(&record.identity)?],
         |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)))
@@ -301,7 +301,7 @@ pub(super) fn commit(
             outcome: None,
             through_sequence: event.sequence,
         };
-        connection.execute("INSERT INTO echo_agent_chat_control(workspace_id,conversation_id,control_id,turn_id,control_kind,status,revision,position,payload_content_id)
+        connection.execute("INSERT INTO echo_product_chat_control(workspace_id,conversation_id,control_id,turn_id,control_kind,status,revision,position,payload_content_id)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![scope.workspace_id(),scope.conversation_id(),source_key(identity)?,turn,SOURCE_KIND,
                 event.event_id,echo_agent::sqlite::encode_sequence(1).to_vec(),echo_agent::sqlite::encode_sequence(event.sequence).to_vec(),source_content_id])
             .map_err(|error|storage_error("retain original HITL request source",error))?;
@@ -339,7 +339,7 @@ pub(super) fn commit(
         let (_, _, _, turn) = address(identity)?;
         let others: bool = connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM echo_agent_chat_control
+                "SELECT EXISTS(SELECT 1 FROM echo_product_chat_control
             WHERE workspace_id=?1 AND conversation_id=?2 AND control_kind='hitl'
             AND status IN ('pending','unknown') AND turn_id=?3)",
                 params![scope.workspace_id(), scope.conversation_id(), turn],
@@ -485,9 +485,9 @@ impl ChatEventLog {
             ));
         }
         read_business(database, |connection| {
-            let mut statement=connection.prepare("SELECT conversation_id FROM echo_agent_chat_control INDEXED BY idx_chat_control_active_scope
+            let mut statement=connection.prepare("SELECT conversation_id FROM echo_product_chat_control INDEXED BY idx_chat_control_active_scope
                 WHERE control_kind='hitl' AND status='pending' AND workspace_id=?1 AND conversation_id>?2
-                UNION SELECT conversation_id FROM echo_agent_chat_control INDEXED BY idx_chat_control_active_scope
+                UNION SELECT conversation_id FROM echo_product_chat_control INDEXED BY idx_chat_control_active_scope
                 WHERE control_kind='hitl' AND status='unknown' AND workspace_id=?1 AND conversation_id>?2
                 ORDER BY conversation_id LIMIT ?3").map_err(|error|storage_error("prepare active HITL scopes",error))?;
             let mut conversations = statement
@@ -752,9 +752,9 @@ impl ChatEventLog {
                     has_more: false,
                 });
             };
-            let mut statement=connection.prepare("SELECT control_id FROM echo_agent_chat_control INDEXED BY idx_chat_control_active_scope
+            let mut statement=connection.prepare("SELECT control_id FROM echo_product_chat_control INDEXED BY idx_chat_control_active_scope
                 WHERE workspace_id=?1 AND conversation_id=?2 AND control_kind='hitl' AND status='pending' AND control_id>?3
-                UNION ALL SELECT control_id FROM echo_agent_chat_control INDEXED BY idx_chat_control_active_scope
+                UNION ALL SELECT control_id FROM echo_product_chat_control INDEXED BY idx_chat_control_active_scope
                 WHERE workspace_id=?1 AND conversation_id=?2 AND control_kind='hitl' AND status='unknown' AND control_id>?3
                 ORDER BY control_id LIMIT ?4").map_err(|error|storage_error("prepare active HITL page",error))?;
             let ids = statement

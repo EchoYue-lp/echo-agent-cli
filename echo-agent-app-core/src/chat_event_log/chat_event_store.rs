@@ -2,7 +2,7 @@
 //
 // This module is the durable side of the chat lane: turns, queued input/HITL/
 // command-watch controls, publication/presentation acceptance, usage and the
-// bounded change log all live in the five `echo_agent_chat_*` tables that the
+// bounded change log all live in the five `echo_product_chat_*` tables that the
 // design chapter declares as the current-format authority.
 //
 // Design rules enforced here (see
@@ -30,7 +30,7 @@
 /// Idempotent: every statement is `CREATE ... IF NOT EXISTS`, so registering the
 /// domain on reopen performs no write beyond reading the schema.
 pub(crate) const CHAT_EVENT_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS echo_agent_chat_turn (
+CREATE TABLE IF NOT EXISTS echo_product_chat_turn (
     turn_id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
@@ -42,13 +42,13 @@ CREATE TABLE IF NOT EXISTS echo_agent_chat_turn (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_chat_turn_conversation ON echo_agent_chat_turn(workspace_id, conversation_id, created_at, turn_id);
+CREATE INDEX IF NOT EXISTS idx_chat_turn_conversation ON echo_product_chat_turn(workspace_id, conversation_id, created_at, turn_id);
 
-CREATE TABLE IF NOT EXISTS echo_agent_chat_control (
+CREATE TABLE IF NOT EXISTS echo_product_chat_control (
     workspace_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     control_id TEXT NOT NULL,
-    turn_id TEXT REFERENCES echo_agent_chat_turn(turn_id),
+    turn_id TEXT REFERENCES echo_product_chat_turn(turn_id),
     control_kind TEXT NOT NULL,
     status TEXT NOT NULL,
     revision BLOB NOT NULL CHECK (typeof(revision) = 'blob' AND length(revision) = 8),
@@ -57,14 +57,14 @@ CREATE TABLE IF NOT EXISTS echo_agent_chat_control (
     activity_body_content_id TEXT REFERENCES echo_agent_content_blob(content_id),
     PRIMARY KEY (workspace_id, conversation_id, control_id)
 );
-CREATE INDEX IF NOT EXISTS idx_chat_control_pending ON echo_agent_chat_control(workspace_id, conversation_id, control_kind, status, position, control_id);
-CREATE INDEX IF NOT EXISTS idx_chat_control_active_scope ON echo_agent_chat_control(control_kind, status, workspace_id, conversation_id, control_id);
+CREATE INDEX IF NOT EXISTS idx_chat_control_pending ON echo_product_chat_control(workspace_id, conversation_id, control_kind, status, position, control_id);
+CREATE INDEX IF NOT EXISTS idx_chat_control_active_scope ON echo_product_chat_control(control_kind, status, workspace_id, conversation_id, control_id);
 
-CREATE TABLE IF NOT EXISTS echo_agent_chat_publication (
+CREATE TABLE IF NOT EXISTS echo_product_chat_projection (
     workspace_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     publication_key TEXT NOT NULL,
-    turn_id TEXT REFERENCES echo_agent_chat_turn(turn_id),
+    turn_id TEXT REFERENCES echo_product_chat_turn(turn_id),
     source_content_id TEXT NOT NULL REFERENCES echo_agent_content_blob(content_id),
     selection_present INTEGER NOT NULL CHECK (selection_present IN (0, 1)),
     selection_content_id TEXT REFERENCES echo_agent_content_blob(content_id),
@@ -73,14 +73,14 @@ CREATE TABLE IF NOT EXISTS echo_agent_chat_publication (
     PRIMARY KEY (workspace_id, conversation_id, publication_key)
 );
 
-CREATE TABLE IF NOT EXISTS echo_agent_chat_usage (
-    turn_id TEXT NOT NULL REFERENCES echo_agent_chat_turn(turn_id),
+CREATE TABLE IF NOT EXISTS echo_product_chat_usage (
+    turn_id TEXT NOT NULL REFERENCES echo_product_chat_turn(turn_id),
     usage_id TEXT NOT NULL,
     payload_content_id TEXT NOT NULL REFERENCES echo_agent_content_blob(content_id),
     PRIMARY KEY (turn_id, usage_id)
 );
 
-CREATE TABLE IF NOT EXISTS echo_agent_chat_change (
+CREATE TABLE IF NOT EXISTS echo_product_chat_change (
     workspace_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     change_id TEXT NOT NULL,
@@ -151,7 +151,7 @@ impl ChatEventScope {
     }
 }
 
-/// Current state of one chat turn as stored in `echo_agent_chat_turn`.
+/// Current state of one chat turn as stored in `echo_product_chat_turn`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ChatTurnSnapshot {
     pub turn_id: String,
@@ -182,7 +182,7 @@ pub(crate) struct ChatTurnWrite<'a> {
 }
 
 /// Current state of one control entity (queued input, HITL, command watch, ...)
-/// as stored in `echo_agent_chat_control`.
+/// as stored in `echo_product_chat_control`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ChatControlSnapshot {
     pub control_id: String,
@@ -436,24 +436,26 @@ impl std::fmt::Debug for ChatEventStore {
     }
 }
 
-/// One read snapshot of the chat-change boundary of one conversation.
-///
-/// `head` and `retained_floor` come from the same SQLite read snapshot as the
-/// scope generation, so a caller never pairs a head from before a prune with a
-/// floor from after it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ChatChangeSnapshot {
-    /// Current scope generation (`None` before the first write / after removal).
-    pub identity: Option<JournalIdentity>,
-    /// Authoritative head from the coverage publication (same source as append).
-    pub head: u64,
-    /// Lowest retained change position (`None` when no change row remains).
-    pub retained_floor: Option<u64>,
+// 一个读事务内用原 coverage、最早保留行与当前代次构造，不能从事件数反推 head。
+pub(crate) type ChatChangeSnapshot = StreamSnapshot;
+
+fn stream_position_error(error: StreamError) -> ChatEventLogError {
+    match error {
+        StreamError::Overflow => {
+            ChatEventLogError::Storage("chat change position overflowed u64".into())
+        }
+        StreamError::Generation => ChatEventLogError::NativeHistoryReadChanged,
+        StreamError::Address | StreamError::ForeignStream | StreamError::EmptyLimit => {
+            ChatEventLogError::InvalidIdentity(error.to_string())
+        }
+        _ => ChatEventLogError::Storage(error.to_string()),
+    }
 }
 
 /// Result of one bounded replay read taken from a single frozen snapshot.
 #[derive(Debug)]
 pub(crate) struct ChatReplayWindow {
+    pub cursor_reset: bool,
     /// Present so callers/tests can compare the scope generation of the
     /// snapshot. The public `ChatEventReplay` JSON stays unchanged.
     #[allow(dead_code)]
@@ -479,14 +481,17 @@ impl ChatEventStore {
     /// Idempotent current-format schema entry point.
     ///
     /// The chat owner also serves Weixin control claims from the delivery tables
-    /// (`echo_agent_delivery`), so it ensures that schema too: a chat database
+    /// (`echo_product_notification_obligation`), so it ensures that schema too: a chat database
     /// opened without the full business bootstrap must still be able to answer
     /// those claims instead of failing on a missing table.
     pub(crate) fn ensure_schema(&self) -> Result<(), ChatEventLogError> {
+        echo_agent::sqlite::ensure_execution_schema(&self.database)
+            .map_err(|error| ChatEventLogError::Storage(error.to_string()))?;
         ensure_chat_event_schema(&self.database).map_err(|error| {
             ChatEventLogError::Storage(format!("create chat business schema: {error}"))
         })?;
-        echo_agent::delivery::ensure_delivery_schema(&self.database)
+        crate::scheduler::schedule_sqlite::NOTIFICATION_TABLES
+            .ensure(&self.database)
             .map_err(|error| ChatEventLogError::Storage(format!("create delivery schema: {error}")))
     }
 
@@ -511,7 +516,12 @@ impl ChatEventStore {
                 .collect::<String>()
         };
         read_business(&self.database, |connection| {
-            for ddl in [CHAT_EVENT_DDL, echo_agent::delivery::DELIVERY_DDL] {
+            for ddl in [
+                CHAT_EVENT_DDL,
+                crate::scheduler::schedule_sqlite::NOTIFICATION_TABLES
+                    .ddl()
+                    .as_str(),
+            ] {
                 for declaration in ddl.split(';').map(str::trim).filter(|sql| !sql.is_empty()) {
                     let (kind, tail) = if let Some(tail) =
                         declaration.strip_prefix("CREATE TABLE IF NOT EXISTS ")
@@ -559,13 +569,13 @@ impl ChatEventStore {
             // Preparing the actual field projections also checks SQLite's
             // currently loaded schema, rather than trusting only catalog text.
             for sql in [
-                "SELECT workspace_id,conversation_id,control_id,turn_id,control_kind,status,revision,position,payload_content_id FROM echo_agent_chat_control INDEXED BY idx_chat_control_active_scope LIMIT 0",
-                "SELECT turn_id,workspace_id,conversation_id,conversation_epoch,root_turn_id,status,revision,payload_content_id,created_at,updated_at FROM echo_agent_chat_turn LIMIT 0",
-                "SELECT workspace_id,conversation_id,publication_key,turn_id,source_content_id,selection_present,selection_content_id,revision FROM echo_agent_chat_publication LIMIT 0",
-                "SELECT turn_id,usage_id,payload_content_id FROM echo_agent_chat_usage LIMIT 0",
-                "SELECT workspace_id,conversation_id,change_id,position,change_kind,payload_content_id,created_at FROM echo_agent_chat_change LIMIT 0",
-                "SELECT scope_id,delivery_id,target_key,status,revision,current_attempt_id,next_attempt_at,envelope_content_id,updated_at FROM echo_agent_delivery INDEXED BY idx_delivery_target LIMIT 0",
-                "SELECT scope_id,delivery_id,attempt_id,attempt,status,payload_content_id FROM echo_agent_delivery_attempt LIMIT 0",
+                "SELECT workspace_id,conversation_id,control_id,turn_id,control_kind,status,revision,position,payload_content_id FROM echo_product_chat_control INDEXED BY idx_chat_control_active_scope LIMIT 0",
+                "SELECT turn_id,workspace_id,conversation_id,conversation_epoch,root_turn_id,status,revision,payload_content_id,created_at,updated_at FROM echo_product_chat_turn LIMIT 0",
+                "SELECT workspace_id,conversation_id,publication_key,turn_id,source_content_id,selection_present,selection_content_id,revision FROM echo_product_chat_projection LIMIT 0",
+                "SELECT turn_id,usage_id,payload_content_id FROM echo_product_chat_usage LIMIT 0",
+                "SELECT workspace_id,conversation_id,change_id,position,change_kind,payload_content_id,created_at FROM echo_product_chat_change LIMIT 0",
+                "SELECT scope_id,delivery_id,target_key,status,revision,current_attempt_id,next_attempt_at,envelope_content_id,updated_at FROM echo_product_notification_obligation INDEXED BY idx_delivery_target LIMIT 0",
+                "SELECT scope_id,delivery_id,attempt_id,attempt,status,payload_content_id FROM echo_product_notification_attempt LIMIT 0",
             ] {
                 connection.prepare(sql).map_err(|error| {
                     storage_error("verify existing Chat/Delivery current fields", error)
@@ -594,8 +604,21 @@ impl ChatEventStore {
         })
     }
 
-    /// Highest committed change position for the scope (`0` when empty).
+    /// 只读核对已提交位置。不把缺失或不一致的控制行视作新的写入资格。
+    #[cfg(test)]
     pub(crate) fn latest_change_position(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+    ) -> Result<u64, ChatEventLogError> {
+        read_business(&self.database, |connection| {
+            Ok(published_chat_head(connection, &chat_event_scope(workspace_id, conversation_id))?
+                .map_or(0, |(_, position)| position))
+        })
+    }
+
+    /// 当前可消费的上界必须和控制行属于同一代。
+    pub(crate) fn current_change_position(
         &self,
         workspace_id: &str,
         conversation_id: &str,
@@ -614,7 +637,7 @@ impl ChatEventStore {
         read_business(&self.database, |connection| {
             read_position(
                 connection,
-                "SELECT position FROM echo_agent_chat_change
+                "SELECT position FROM echo_product_chat_change
                  WHERE workspace_id = ?1 AND conversation_id = ?2
                  ORDER BY position ASC LIMIT 1",
                 workspace_id,
@@ -623,11 +646,8 @@ impl ChatEventStore {
         })
     }
 
-    /// Bounded read of changes strictly after `after_position`, in order.
-    ///
-    /// `limit` bounds both rows and (implicitly) the work: the query is served
-    /// by the unique `(workspace, conversation, position)` index, so a reader
-    /// never materialises the whole history to slice it in memory.
+    /// 诊断直接读取原发布记录，不将旧行重新标为其他控制代次。
+    #[cfg(test)]
     pub(crate) fn read_changes(
         &self,
         workspace_id: &str,
@@ -636,13 +656,61 @@ impl ChatEventStore {
         limit: usize,
     ) -> Result<Vec<ChatEventEnvelope>, ChatEventLogError> {
         read_business(&self.database, |connection| {
+            let snapshot = connection
+                .unchecked_transaction()
+                .map_err(|error| storage_error("start chat change inspection", error))?;
+            // 故障注入后仍需对照原事件。覆盖记录若已失去代次，不得用控制行或新值补造。
+            let coverage = read_publication(
+                &snapshot,
+                &chat_event_scope(workspace_id, conversation_id),
+                "coverage",
+            )?;
+            let original = coverage
+                .as_ref()
+                .and_then(|row| row.source.get("journal_identity"))
+                .and_then(serde_json::Value::as_str)
+                .map(JournalIdentity::parse)
+                .transpose()
+                .map_err(|error| storage_error("inspect original journal generation", error))?;
             read_changes_in_range(
-                connection,
+                &snapshot,
                 workspace_id,
                 conversation_id,
                 after_position,
                 None,
                 limit,
+                original.as_ref(),
+            )
+        })
+    }
+
+    /// 渠道按上次实际交付的位置向前读。代次、可读上界和这一页来自同一快照。
+    #[cfg(any(feature = "channels", test))]
+    fn changes_for_generation(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+        after_position: u64,
+        limit: usize,
+        expected: &JournalIdentity,
+    ) -> Result<Vec<ChatEventEnvelope>, ChatEventLogError> {
+        read_business(&self.database, |connection| {
+            let snapshot = connection
+                .unchecked_transaction()
+                .map_err(|error| storage_error("start chat delivery snapshot", error))?;
+            let boundary = read_change_snapshot_in(
+                &snapshot, workspace_id, conversation_id, Some(expected.as_str()),
+            )?;
+            expected.require_current(boundary.identity.as_ref())
+                .map_err(|_| ChatEventLogError::NativeHistoryReadChanged)?;
+            read_changes_in_range(
+                &snapshot,
+                workspace_id,
+                conversation_id,
+                after_position,
+                Some(boundary.head),
+                limit,
+                boundary.identity.as_ref(),
             )
         })
     }
@@ -657,7 +725,7 @@ impl ChatEventStore {
             let snapshot = connection
                 .unchecked_transaction()
                 .map_err(|error| storage_error("start chat change snapshot", error))?;
-            read_change_snapshot_in(&snapshot, workspace_id, conversation_id)
+            read_change_snapshot_in(&snapshot, workspace_id, conversation_id, None)
         })
     }
 
@@ -694,85 +762,49 @@ impl ChatEventStore {
         expected_generation: Option<&str>,
         require_generation: bool,
     ) -> Result<ChatReplayWindow, ChatEventLogError> {
-        if max_replay_events == 0 {
-            return Err(ChatEventLogError::InvalidIdentity(
-                "chat replay requires a positive event limit".to_string(),
-            ));
-        }
+        let cursor = if require_generation {
+            ReplayCursor::Bound {
+                after: after_cursor,
+                generation: expected_generation,
+            }
+        } else {
+            ReplayCursor::Position(after_cursor)
+        };
         read_business(&self.database, |connection| {
             let snapshot = connection
                 .unchecked_transaction()
                 .map_err(|error| storage_error("start chat replay snapshot", error))?;
-            let boundary = read_change_snapshot_in(&snapshot, workspace_id, conversation_id)?;
-            let latest_cursor = boundary.head;
-            let generation_matches =
-                boundary.identity.as_ref().map(|identity| identity.as_str()) == expected_generation;
-            let after_cursor = if require_generation && !generation_matches {
-                0
-            } else {
-                after_cursor
-            };
-            if latest_cursor == 0 {
-                return Ok(ChatReplayWindow {
-                    journal_identity: boundary.identity,
-                    latest_cursor: 0,
-                    retained_earliest_cursor: None,
-                    returned_earliest_cursor: None,
-                    truncated: false,
-                    events: Vec::new(),
-                });
-            }
-            // The coverage publication is the authoritative head. A change row
-            // after it cannot belong to the frozen window; the old unbounded
-            // replay decoded such rows and rejected a selected-address identity
-            // mismatch. Refuse the inconsistent snapshot instead of silently
-            // skipping the tail, so both the frozen head and the selected
-            // stream/address validation stay enforced.
+            let boundary = read_change_snapshot_in(&snapshot, workspace_id, conversation_id, expected_generation)?;
             let tail = read_position(
                 &snapshot,
-                "SELECT position FROM echo_agent_chat_change
+                "SELECT position FROM echo_product_chat_change
                  WHERE workspace_id = ?1 AND conversation_id = ?2
                  ORDER BY position DESC LIMIT 1",
                 workspace_id,
                 conversation_id,
             )?;
-            if let Some(tail) = tail
-                && tail > latest_cursor
-            {
-                return Err(ChatEventLogError::Storage(format!(
-                    "chat change position {tail} lies beyond authoritative head {latest_cursor}; selected-address identity cannot be validated"
-                )));
-            }
-            let retained_earliest_cursor = boundary
-                .retained_floor
-                .unwrap_or_else(|| latest_cursor.saturating_add(1));
-            let floor_cursor = retained_earliest_cursor.saturating_sub(1);
-            let requested_after = after_cursor.max(floor_cursor);
-            let replay_limit = u64::try_from(max_replay_events).unwrap_or(u64::MAX);
-            let cap_after = latest_cursor.saturating_sub(replay_limit);
-            let effective_after = requested_after.max(cap_after);
-            let mut events = read_changes_in_range(
+            let window = boundary
+                .select(tail, cursor, max_replay_events)
+                .map_err(stream_position_error)?;
+            let events = read_changes_in_range(
                 &snapshot,
                 workspace_id,
                 conversation_id,
-                effective_after,
-                Some(latest_cursor),
+                window.after,
+                Some(window.through),
                 max_replay_events,
+                boundary.identity.as_ref(),
             )?;
-            for event in &mut events {
-                event.journal_generation = boundary
-                    .identity
-                    .as_ref()
-                    .map(|identity| identity.as_str().to_owned());
-            }
-            let returned_earliest_cursor = events.first().map(|event| event.sequence);
-            let truncated = after_cursor < floor_cursor || requested_after < cap_after;
+            let returned_earliest_cursor = window
+                .verify(events.iter().map(|event| event.sequence))
+                .map_err(stream_position_error)?;
             Ok(ChatReplayWindow {
                 journal_identity: boundary.identity,
-                latest_cursor,
-                retained_earliest_cursor: Some(retained_earliest_cursor),
+                cursor_reset: window.cursor_reset,
+                latest_cursor: window.through,
+                retained_earliest_cursor: window.retained_earliest,
                 returned_earliest_cursor,
-                truncated,
+                truncated: window.truncated,
                 events,
             })
         })
@@ -836,13 +868,9 @@ impl ChatEventStore {
         commit: ChatChangeCommit<'_>,
         mut batch: Option<&mut NativeStreamBatch>,
     ) -> Result<ChatEventEnvelope, ChatEventLogError> {
-        if scope.workspace_id != change.workspace_id
-            || scope.conversation_id != change.conversation_id
-        {
-            return Err(ChatEventLogError::InvalidIdentity(
-                "chat change address does not match its scope".to_string(),
-            ));
-        }
+        StreamAddress::new(scope.workspace_id(), scope.conversation_id())
+            .and_then(|address| address.require(change.workspace_id, change.conversation_id))
+            .map_err(stream_position_error)?;
         if scope.conversation_epoch == 0 {
             return Err(ChatEventLogError::InvalidIdentity(
                 "conversation epoch must be positive".to_string(),
@@ -869,34 +897,34 @@ impl ChatEventStore {
             Some(change.conversation_id),
             change.root_turn_id,
         )?;
-        let generation = match batch.as_deref() {
-            Some(batch) => batch.generation.clone(),
-            None => ensure_chat_generation(transaction, scope)?,
+        let (generation, head) = match batch.as_deref() {
+            Some(batch) => (batch.generation.clone(), batch.through),
+            None => {
+                let generation = if commit.expected_generation.is_some() {
+                    read_chat_generation(transaction, scope)?
+                        .ok_or(ChatEventLogError::NativeHistoryReadChanged)?
+                } else {
+                    ensure_chat_generation(transaction, scope)?
+                };
+                let head = current_position_in_generation(transaction, scope, Some(&generation), None)?;
+                (generation,head)
+            }
         };
-        if commit
-            .expected_generation
-            .as_deref()
-            .is_some_and(|expected| expected != generation.as_str())
-        {
-            return Err(ChatEventLogError::NativeHistoryReadChanged);
-        }
-        // The position is assigned first: every row committed with this change
-        // (usage identity, queue position) can then reference it without a
-        // second read of the same table.
-        let position = match batch.as_deref() {
-            Some(batch) => batch.next_position()?,
-            None => next_change_position(transaction, change.workspace_id, change.conversation_id)?,
-        };
-        if let Some(expected) = commit.expected_head {
-            let actual = position.saturating_sub(1);
-            if expected != actual {
-                return Err(ChatEventLogError::StaleRevision {
+        let position = generation
+            .append_through(
+                commit.expected_generation.as_deref(),
+                head,
+                commit.expected_head,
+                1,
+            )
+            .map_err(|error| match error {
+                StreamError::StaleHead { expected, actual } => ChatEventLogError::StaleRevision {
                     identity: stream.clone(),
                     expected,
                     actual,
-                });
-            }
-        }
+                },
+                other => stream_position_error(other),
+            })?;
         let persisted = PersistedChatEvent {
             schema_version: CHAT_EVENT_SCHEMA_VERSION,
             stream_id: stream.clone(),
@@ -1022,7 +1050,7 @@ impl ChatEventStore {
         let position_bytes = echo_agent::sqlite::encode_sequence(position);
         transaction
             .prepare_cached(
-                "INSERT INTO echo_agent_chat_change
+                "INSERT INTO echo_product_chat_change
                  (workspace_id, conversation_id, change_id, position, change_kind, payload_content_id, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )
@@ -1119,9 +1147,8 @@ impl ChatEventStore {
                 let index = u64::try_from(index).map_err(|_| {
                     ChatEventLogError::InvalidEvent("stream batch position overflow".into())
                 })?;
-                let observed_head = expected_head.checked_add(index).ok_or_else(|| {
-                    ChatEventLogError::InvalidEvent("stream batch position overflow".into())
-                })?;
+                let observed_head =
+                    replay_kernel::advance(expected_head, index).map_err(stream_position_error)?;
                 let status = turn_status_label(&change.payload).to_string();
                 let turn = ChatTurnWrite {
                     turn_id: change.turn_id,
@@ -1215,7 +1242,7 @@ impl ChatEventStore {
         conversation: &str,
     ) -> Result<Vec<String>, ChatEventLogError> {
         read_business(&self.database, |connection| {
-            let mut statement=connection.prepare("SELECT turn_id FROM echo_agent_chat_turn WHERE workspace_id=?1 AND conversation_id=?2 ORDER BY created_at,turn_id").map_err(|error|storage_error("prepare turn identities",error))?;
+            let mut statement=connection.prepare("SELECT turn_id FROM echo_product_chat_turn WHERE workspace_id=?1 AND conversation_id=?2 ORDER BY created_at,turn_id").map_err(|error|storage_error("prepare turn identities",error))?;
             let rows = statement
                 .query_map(
                     echo_agent::sqlite::rusqlite::params![workspace, conversation],
@@ -1364,7 +1391,7 @@ impl ChatEventStore {
                 .prepare(
                     "SELECT control_id, workspace_id, conversation_id, turn_id, control_kind,
                             status, revision, position, payload_content_id
-                     FROM echo_agent_chat_control
+                     FROM echo_product_chat_control
                      WHERE workspace_id = ?1 AND conversation_id = ?2 AND control_kind = ?3
                        AND (?4 IS NULL OR status = ?4)
                      ORDER BY position IS NULL, position ASC, control_id ASC",
@@ -1411,7 +1438,7 @@ impl ChatEventStore {
                 .prepare(
                     "SELECT publication_key, workspace_id, conversation_id, turn_id,
                             source_content_id, selection_present, selection_content_id, revision
-                     FROM echo_agent_chat_publication
+                     FROM echo_product_chat_projection
                      WHERE workspace_id = ?1 AND conversation_id = ?2 AND publication_key = ?3",
                 )
                 .map_err(|error| storage_error("prepare publication read", error))?;
@@ -1456,7 +1483,7 @@ impl ChatEventStore {
         read_business(&self.database, |connection| {
             let mut statement = connection
                 .prepare(
-                    "SELECT usage_id, payload_content_id FROM echo_agent_chat_usage
+                    "SELECT usage_id, payload_content_id FROM echo_product_chat_usage
                      WHERE turn_id = ?1 ORDER BY usage_id ASC",
                 )
                 .map_err(|error| storage_error("prepare usage list", error))?;
@@ -1511,13 +1538,13 @@ impl ChatEventStore {
         read_business(&self.database, |connection| {
             let mut statement = connection
                 .prepare(
-                    "SELECT workspace_id, conversation_id FROM echo_agent_chat_change
+                    "SELECT workspace_id, conversation_id FROM echo_product_chat_change
                      UNION
-                     SELECT workspace_id, conversation_id FROM echo_agent_chat_control
+                     SELECT workspace_id, conversation_id FROM echo_product_chat_control
                      UNION
-                     SELECT workspace_id, conversation_id FROM echo_agent_chat_turn
+                     SELECT workspace_id, conversation_id FROM echo_product_chat_turn
                      UNION
-                     SELECT workspace_id, conversation_id FROM echo_agent_chat_publication
+                     SELECT workspace_id, conversation_id FROM echo_product_chat_projection
                      ORDER BY workspace_id ASC, conversation_id ASC",
                 )
                 .map_err(|error| storage_error("prepare scope enumeration", error))?;
@@ -1557,16 +1584,16 @@ impl ChatEventStore {
             connection
                 .query_row(
                     "SELECT EXISTS(
-                         SELECT 1 FROM echo_agent_chat_change
+                         SELECT 1 FROM echo_product_chat_change
                           WHERE workspace_id = ?1 AND conversation_id = ?2
                          UNION ALL
-                         SELECT 1 FROM echo_agent_chat_control
+                         SELECT 1 FROM echo_product_chat_control
                           WHERE workspace_id = ?1 AND conversation_id = ?2
                          UNION ALL
-                         SELECT 1 FROM echo_agent_chat_turn
+                         SELECT 1 FROM echo_product_chat_turn
                           WHERE workspace_id = ?1 AND conversation_id = ?2
                          UNION ALL
-                         SELECT 1 FROM echo_agent_chat_publication
+                         SELECT 1 FROM echo_product_chat_projection
                           WHERE workspace_id = ?1 AND conversation_id = ?2
                      )",
                     echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
@@ -1588,7 +1615,7 @@ impl ChatEventStore {
                 .prepare(
                     "SELECT control_id, workspace_id, conversation_id, turn_id, control_kind,
                             status, revision, position, payload_content_id
-                     FROM echo_agent_chat_control
+                     FROM echo_product_chat_control
                      WHERE workspace_id = ?1 AND conversation_id = ?2
                      ORDER BY position IS NULL, position ASC, control_id ASC",
                 )
@@ -1621,7 +1648,7 @@ impl ChatEventStore {
                     ("command_cell","status='active'"),
                     ("channel_delivery","status IN ('projecting','prepared','started','unknown')"),
                     ("hitl","status IN ('pending','unknown')"),
-                ].into_iter().map(|(kind,status)|format!("SELECT workspace_id,conversation_id FROM echo_agent_chat_control INDEXED BY idx_chat_control_active_scope WHERE control_kind='{kind}' AND {status} AND (workspace_id>?1 OR (workspace_id=?1 AND conversation_id>?2))"))
+                ].into_iter().map(|(kind,status)|format!("SELECT workspace_id,conversation_id FROM echo_product_chat_control INDEXED BY idx_chat_control_active_scope WHERE control_kind='{kind}' AND {status} AND (workspace_id>?1 OR (workspace_id=?1 AND conversation_id>?2))"))
                     .collect::<Vec<_>>().join(" UNION ")+" ORDER BY workspace_id,conversation_id LIMIT 512";
                 let mut statement = connection
                     .prepare(&branches)
@@ -1714,7 +1741,7 @@ fn active_recovery_query() -> String {
         ("command_watch"," AND status IN ('ready','started')"),
         ("command_cell"," AND status='active'"),
         ("channel_delivery"," AND status IN ('projecting','prepared','started','unknown')"),
-    ].into_iter().map(|(kind,status)|format!("SELECT control_id,workspace_id,conversation_id,turn_id,control_kind,status,revision,position,payload_content_id FROM echo_agent_chat_control INDEXED BY idx_chat_control_pending WHERE workspace_id=?1 AND conversation_id=?2 AND control_kind='{kind}'{status} AND (control_kind>?3 OR (control_kind=?3 AND control_id>?4))"))
+    ].into_iter().map(|(kind,status)|format!("SELECT control_id,workspace_id,conversation_id,turn_id,control_kind,status,revision,position,payload_content_id FROM echo_product_chat_control INDEXED BY idx_chat_control_pending WHERE workspace_id=?1 AND conversation_id=?2 AND control_kind='{kind}'{status} AND (control_kind>?3 OR (control_kind=?3 AND control_id>?4))"))
         .collect::<Vec<_>>().join(" UNION ALL ")+" ORDER BY control_kind,control_id LIMIT 512"
 }
 
@@ -1943,36 +1970,61 @@ fn current_chat_position(
     connection: &echo_agent::sqlite::rusqlite::Connection,
     scope: &ChatEventScope,
 ) -> Result<u64, ChatEventLogError> {
+    let generation = read_chat_generation(connection, scope)?;
+    current_position_in_generation(connection, scope, generation.as_ref(), None)
+}
+
+/// 发布记录决定已提交的原位置，裁剪后的历史不能替代它。
+fn published_chat_head(
+    connection: &echo_agent::sqlite::rusqlite::Connection,
+    scope: &ChatEventScope,
+) -> Result<Option<(JournalIdentity, u64)>, ChatEventLogError> {
     if let Some(current) = read_publication(connection, scope, "coverage")? {
-        return current
-            .source
-            .get("sequence")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| {
-                ChatEventLogError::Storage("native current coverage has no valid position".into())
-            });
+        let invalid = || corrupt(
+            &conversation_label(scope.workspace_id(), scope.conversation_id()),
+            "native current coverage has an invalid generation or position",
+        );
+        let original = current.source.get("journal_identity").and_then(serde_json::Value::as_str)
+            .ok_or_else(invalid)?;
+        let identity = JournalIdentity::parse(original).map_err(|_| invalid())?;
+        let position = current.source.get("sequence").and_then(serde_json::Value::as_u64)
+            .ok_or_else(invalid)?;
+        return Ok(Some((identity, position)));
     }
-    let has_history = read_position(connection,
-        "SELECT position FROM echo_agent_chat_change WHERE workspace_id=?1 AND conversation_id=?2 ORDER BY position DESC LIMIT 1",
-        scope.workspace_id(), scope.conversation_id())?.is_some();
-    if has_history {
+    if read_position(
+        connection,
+        "SELECT position FROM echo_product_chat_change WHERE workspace_id=?1 AND conversation_id=?2 ORDER BY position DESC LIMIT 1",
+        scope.workspace_id(),
+        scope.conversation_id(),
+    )?.is_some() {
         return Err(ChatEventLogError::Storage(
             "native current coverage is missing; history cannot recreate its authority".into(),
         ));
     }
-    Ok(0)
+    Ok(None)
 }
 
-fn next_change_position(
+/// 绑定原发布代次的读者看到控制代次已变时要重新开始。其他不一致是原检查点损坏。
+fn current_position_in_generation(
     connection: &echo_agent::sqlite::rusqlite::Connection,
-    workspace_id: &str,
-    conversation_id: &str,
+    scope: &ChatEventScope,
+    generation: Option<&JournalIdentity>,
+    expected: Option<&str>,
 ) -> Result<u64, ChatEventLogError> {
-    let latest =
-        current_chat_position(connection, &chat_event_scope(workspace_id, conversation_id))?;
-    latest.checked_add(1).ok_or_else(|| {
-        ChatEventLogError::Storage("chat change position overflowed u64".to_string())
-    })
+    let Some((original, position)) = published_chat_head(connection, scope)? else {
+        return Ok(0);
+    };
+    let current = generation.ok_or(ChatEventLogError::NativeHistoryReadChanged)?;
+    if &original != current {
+        if expected == Some(original.as_str()) {
+            return Err(ChatEventLogError::NativeHistoryReadChanged);
+        }
+        return Err(corrupt(
+            &conversation_label(scope.workspace_id(), scope.conversation_id()),
+            "native current coverage belongs to a different generation",
+        ));
+    }
+    Ok(position)
 }
 
 fn next_control_position(
@@ -1982,7 +2034,7 @@ fn next_control_position(
 ) -> Result<u64, ChatEventLogError> {
     let mut statement = connection
         .prepare(
-            "SELECT position FROM echo_agent_chat_control
+            "SELECT position FROM echo_product_chat_control
              WHERE workspace_id = ?1 AND conversation_id = ?2 AND position IS NOT NULL
              ORDER BY position DESC LIMIT 1",
         )
@@ -2005,9 +2057,8 @@ fn next_control_position(
         }
         None => 0,
     };
-    latest.checked_add(1).ok_or_else(|| {
-        ChatEventLogError::Storage("chat control position overflowed u64".to_string())
-    })
+    replay_kernel::advance(latest, 1)
+        .map_err(|_| ChatEventLogError::Storage("chat control position overflowed u64".into()))
 }
 
 fn change_content_hash(
@@ -2123,7 +2174,7 @@ fn write_turn_from_original_change(
     let current: Option<(String, String, String)> = connection
         .prepare_cached(
             "SELECT workspace_id,conversation_id,root_turn_id
-             FROM echo_agent_chat_turn WHERE turn_id=?1",
+             FROM echo_product_chat_turn WHERE turn_id=?1",
         )
         .and_then(|mut statement| {
             statement
@@ -2146,7 +2197,7 @@ fn write_turn_from_original_change(
         };
     }
     let now = Utc::now().to_rfc3339();
-    connection.execute("INSERT INTO echo_agent_chat_turn(turn_id,workspace_id,conversation_id,conversation_epoch,root_turn_id,status,revision,payload_content_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",echo_agent::sqlite::rusqlite::params![write.turn_id,scope.workspace_id(),scope.conversation_id(),echo_agent::sqlite::encode_sequence(scope.conversation_epoch()).to_vec(),write.root_turn_id,write.status,echo_agent::sqlite::encode_sequence(1).to_vec(),content,now]).map_err(|error|storage_error("admit original referenced turn",error))?;
+    connection.execute("INSERT INTO echo_product_chat_turn(turn_id,workspace_id,conversation_id,conversation_epoch,root_turn_id,status,revision,payload_content_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",echo_agent::sqlite::rusqlite::params![write.turn_id,scope.workspace_id(),scope.conversation_id(),echo_agent::sqlite::encode_sequence(scope.conversation_epoch()).to_vec(),write.root_turn_id,write.status,echo_agent::sqlite::encode_sequence(1).to_vec(),content,now]).map_err(|error|storage_error("admit original referenced turn",error))?;
     let id = format!("turn-source:{}", write.turn_id);
     write_control(
         connection,
@@ -2200,7 +2251,7 @@ fn write_turn(
             }
             connection
                 .execute(
-                    "INSERT INTO echo_agent_chat_turn
+                    "INSERT INTO echo_product_chat_turn
                      (turn_id, workspace_id, conversation_id, conversation_epoch, root_turn_id,
                       status, revision, payload_content_id, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
@@ -2251,7 +2302,7 @@ fn write_turn(
             })?;
             let affected = connection
                 .execute(
-                    "UPDATE echo_agent_chat_turn
+                    "UPDATE echo_product_chat_turn
                      SET root_turn_id = ?3, status = ?4, revision = ?5,
                          payload_content_id = ?6, updated_at = ?7
                      WHERE turn_id = ?1 AND revision = ?2",
@@ -2276,7 +2327,7 @@ fn write_turn(
                     actual,
                 });
             }
-            connection.execute("DELETE FROM echo_agent_chat_control WHERE workspace_id=?1 AND conversation_id=?2 AND control_id=?3",echo_agent::sqlite::rusqlite::params![scope.workspace_id(),scope.conversation_id(),format!("turn-source:{}",write.turn_id)]).map_err(|error|storage_error("retire turn source marker for explicit payload update",error))?;
+            connection.execute("DELETE FROM echo_product_chat_control WHERE workspace_id=?1 AND conversation_id=?2 AND control_id=?3",echo_agent::sqlite::rusqlite::params![scope.workspace_id(),scope.conversation_id(),format!("turn-source:{}",write.turn_id)]).map_err(|error|storage_error("retire turn source marker for explicit payload update",error))?;
             read_turn(connection, write.turn_id)?.ok_or_else(|| {
                 ChatEventLogError::Storage(format!(
                     "chat turn {} disappeared after update",
@@ -2302,7 +2353,7 @@ fn apply_turn_status(
         return Ok(());
     }
     use echo_agent::sqlite::rusqlite::OptionalExtension as _;
-    let current:Option<(String,String,String,Vec<u8>)>=connection.query_row("SELECT workspace_id,conversation_id,status,revision FROM echo_agent_chat_turn WHERE turn_id=?1",[turn_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(|error|storage_error("read turn status header",error))?;
+    let current:Option<(String,String,String,Vec<u8>)>=connection.query_row("SELECT workspace_id,conversation_id,status,revision FROM echo_product_chat_turn WHERE turn_id=?1",[turn_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(|error|storage_error("read turn status header",error))?;
     let Some((workspace, conversation, current_status, revision)) = current else {
         return Ok(());
     };
@@ -2320,7 +2371,7 @@ fn apply_turn_status(
         .ok_or_else(|| ChatEventLogError::Storage("chat turn revision overflowed".into()))?;
     let affected = connection
         .execute(
-            "UPDATE echo_agent_chat_turn
+            "UPDATE echo_product_chat_turn
              SET status = ?3, revision = ?4, updated_at = ?5
              WHERE turn_id = ?1 AND revision = ?2",
             echo_agent::sqlite::rusqlite::params![
@@ -2433,7 +2484,7 @@ fn read_turn(
         .prepare(
             "SELECT turn_id, workspace_id, conversation_id, conversation_epoch, root_turn_id,
                     status, revision, payload_content_id, created_at, updated_at
-             FROM echo_agent_chat_turn WHERE turn_id = ?1",
+             FROM echo_product_chat_turn WHERE turn_id = ?1",
         )
         .map_err(|error| storage_error("prepare turn read", error))?;
     let mut rows = statement
@@ -2495,7 +2546,7 @@ fn write_usage(
     }
     connection
         .execute(
-            "INSERT INTO echo_agent_chat_usage (turn_id, usage_id, payload_content_id)
+            "INSERT INTO echo_product_chat_usage (turn_id, usage_id, payload_content_id)
              VALUES (?1, ?2, ?3)",
             echo_agent::sqlite::rusqlite::params![turn_id, usage.usage_id, payload_content_id],
         )
@@ -2510,7 +2561,7 @@ fn read_usage_content_id(
 ) -> Result<Option<String>, ChatEventLogError> {
     let mut statement = connection
         .prepare(
-            "SELECT payload_content_id FROM echo_agent_chat_usage
+            "SELECT payload_content_id FROM echo_product_chat_usage
              WHERE turn_id = ?1 AND usage_id = ?2",
         )
         .map_err(|error| storage_error("prepare usage read", error))?;
@@ -2576,7 +2627,7 @@ fn write_control(
             }
             connection
                 .execute(
-                    "INSERT INTO echo_agent_chat_control
+                    "INSERT INTO echo_product_chat_control
                      (control_id, workspace_id, conversation_id, turn_id, control_kind,
                       status, revision, position, payload_content_id)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -2627,7 +2678,7 @@ fn write_control(
             })?;
             let affected = connection
                 .execute(
-                    "UPDATE echo_agent_chat_control
+                    "UPDATE echo_product_chat_control
                      SET turn_id = ?3, control_kind = ?4, status = ?5, revision = ?6,
                          position = ?7, payload_content_id = ?8
                      WHERE control_id = ?1 AND revision = ?2
@@ -2717,7 +2768,7 @@ fn turn_exists(
     turn_id: &str,
 ) -> Result<bool, ChatEventLogError> {
     let mut statement = connection
-        .prepare("SELECT 1 FROM echo_agent_chat_turn WHERE turn_id = ?1")
+        .prepare("SELECT 1 FROM echo_product_chat_turn WHERE turn_id = ?1")
         .map_err(|error| storage_error("prepare turn existence", error))?;
     let mut rows = statement
         .query(echo_agent::sqlite::rusqlite::params![turn_id])
@@ -2737,7 +2788,7 @@ fn read_control(
         .prepare_cached(
             "SELECT control_id, workspace_id, conversation_id, turn_id, control_kind,
                     status, revision, position, payload_content_id
-             FROM echo_agent_chat_control
+             FROM echo_product_chat_control
              WHERE workspace_id = ?1 AND conversation_id = ?2 AND control_id = ?3",
         )
         .map_err(|error| storage_error("prepare control read", error))?;
@@ -2797,7 +2848,7 @@ fn write_publication(
             }
             connection
                 .execute(
-                    "INSERT INTO echo_agent_chat_publication
+                    "INSERT INTO echo_product_chat_projection
                      (publication_key, workspace_id, conversation_id, turn_id, source_content_id,
                       selection_present, selection_content_id, revision)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -2841,7 +2892,7 @@ fn write_publication(
             })?;
             let affected = connection
                 .execute(
-                    "UPDATE echo_agent_chat_publication
+                    "UPDATE echo_product_chat_projection
                      SET turn_id = ?3, source_content_id = ?4, selection_present = ?5,
                          selection_content_id = ?6, revision = ?7
                      WHERE publication_key = ?1 AND revision = ?2
@@ -2959,7 +3010,7 @@ fn read_publication(
         .prepare(
             "SELECT publication_key, workspace_id, conversation_id, turn_id,
                     source_content_id, selection_present, selection_content_id, revision
-             FROM echo_agent_chat_publication
+             FROM echo_product_chat_projection
              WHERE workspace_id = ?1 AND conversation_id = ?2 AND publication_key = ?3",
         )
         .map_err(|error| storage_error("prepare publication read", error))?;
@@ -3025,7 +3076,7 @@ pub(crate) fn visit_snapshot_command_cells(
     let mut statement = connection.prepare(
         "SELECT control_id, workspace_id, conversation_id, turn_id, control_kind,
                 status, revision, position, payload_content_id
-         FROM echo_agent_chat_control
+         FROM echo_product_chat_control
          WHERE control_kind = ?1",
     )?;
     let mut rows = statement.query([CHAT_CONTROL_COMMAND_CELL])?;
@@ -3048,7 +3099,7 @@ pub(crate) fn visit_snapshot_command_cells(
     let mut statement = connection.prepare(
         "SELECT control_id, workspace_id, conversation_id, turn_id, control_kind,
                 status, revision, position, payload_content_id
-         FROM echo_agent_chat_control
+         FROM echo_product_chat_control
          WHERE control_kind = ?1 AND status = 'ready'",
     )?;
     let mut rows = statement.query([CHAT_CONTROL_COMMAND_WATCH])?;
@@ -3083,6 +3134,7 @@ fn read_changes_in_range(
     after_position: u64,
     through_position: Option<u64>,
     limit: usize,
+    identity: Option<&JournalIdentity>,
 ) -> Result<Vec<ChatEventEnvelope>, ChatEventLogError> {
     if through_position.is_some_and(|through| after_position >= through) {
         return Ok(Vec::new());
@@ -3095,7 +3147,7 @@ fn read_changes_in_range(
         let mut statement = connection
             .prepare(
                 "SELECT change_id, position, change_kind, payload_content_id
-                     FROM echo_agent_chat_change
+                     FROM echo_product_chat_change
                      WHERE workspace_id = ?1 AND conversation_id = ?2 AND position > ?3
                        AND (?5 IS NULL OR position <= ?5)
                      ORDER BY position ASC LIMIT ?4",
@@ -3133,9 +3185,7 @@ fn read_changes_in_range(
         }
         collected
     };
-    let generation =
-        read_chat_generation(connection, &chat_event_scope(workspace_id, conversation_id))?
-            .map(|generation| generation.as_str().to_owned());
+    let generation = identity.map(|value| value.as_str().to_owned());
     let mut events = Vec::with_capacity(rows.len());
     for (change_id, position, change_kind, bytes) in rows {
         let mut event = decode_change(
@@ -3157,18 +3207,19 @@ fn read_change_snapshot_in(
     connection: &echo_agent::sqlite::rusqlite::Connection,
     workspace_id: &str,
     conversation_id: &str,
+    expected: Option<&str>,
 ) -> Result<ChatChangeSnapshot, ChatEventLogError> {
     let scope = chat_event_scope(workspace_id, conversation_id);
-    let head = current_chat_position(connection, &scope)?;
+    let identity = read_chat_generation(connection, &scope)?;
+    let head = current_position_in_generation(connection, &scope, identity.as_ref(), expected)?;
     let retained_floor = read_position(
         connection,
-        "SELECT position FROM echo_agent_chat_change
+        "SELECT position FROM echo_product_chat_change
          WHERE workspace_id = ?1 AND conversation_id = ?2
          ORDER BY position ASC LIMIT 1",
         workspace_id,
         conversation_id,
     )?;
-    let identity = read_chat_generation(connection, &scope)?;
     Ok(ChatChangeSnapshot {
         identity,
         head,
@@ -3177,297 +3228,5 @@ fn read_change_snapshot_in(
 }
 
 #[cfg(test)]
-mod range_snapshot_tests {
-    use super::*;
-
-    const WORKSPACE: &str = "snapshot-workspace";
-    const CONVERSATION: &str = "snapshot-conversation";
-    const TURN: &str = "snapshot-turn";
-
-    fn append_status(log: &ChatEventLog) -> Result<ChatEventEnvelope, String> {
-        log.append(
-            WORKSPACE,
-            Some(CONVERSATION),
-            TURN,
-            ChatDriverEvent::TurnStatus {
-                status: "running".to_string(),
-            },
-        )
-        .map_err(|error| error.to_string())
-    }
-
-    #[test]
-    fn replay_window_reports_frozen_head_and_uses_it_as_upper_bound() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
-            .map_err(|error| error.to_string())?;
-        for _ in 0..5 {
-            append_status(&log)?;
-        }
-        let store = log.store.get().map_err(|error| error.to_string())?;
-        let window = store
-            .replay_window(WORKSPACE, CONVERSATION, 0, 2)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(window.latest_cursor, 5);
-        assert_eq!(window.retained_earliest_cursor, Some(1));
-        assert_eq!(window.returned_earliest_cursor, Some(4));
-        assert!(window.truncated, "the read is capped at the replay budget");
-        assert!(
-            window
-                .events
-                .iter()
-                .all(|event| event.sequence <= window.latest_cursor),
-            "a replay snapshot must never serve an event past its reported head"
-        );
-        assert_eq!(
-            window
-                .events
-                .iter()
-                .map(|event| event.sequence)
-                .collect::<Vec<_>>(),
-            vec![4, 5]
-        );
-        assert!(
-            window.journal_identity.is_some(),
-            "the window carries the scope generation it was read under"
-        );
-
-        // An absent scope reports an empty window without inventing a generation.
-        let empty = store
-            .replay_window(WORKSPACE, "snapshot-absent", 0, 10)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(empty.latest_cursor, 0);
-        assert!(empty.events.is_empty());
-        assert!(!empty.truncated);
-        assert!(empty.journal_identity.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn change_snapshot_matches_head_floor_and_generation_after_prune() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
-            .map_err(|error| error.to_string())?;
-        for _ in 0..5 {
-            append_status(&log)?;
-        }
-        let store = log.store.get().map_err(|error| error.to_string())?;
-        let snapshot = store
-            .change_snapshot(WORKSPACE, CONVERSATION)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(snapshot.head, 5);
-        assert_eq!(snapshot.retained_floor, Some(1));
-        assert_eq!(
-            snapshot.head,
-            store
-                .latest_change_position(WORKSPACE, CONVERSATION)
-                .map_err(|error| error.to_string())?
-        );
-        assert_eq!(
-            snapshot.retained_floor,
-            store
-                .earliest_change_position(WORKSPACE, CONVERSATION)
-                .map_err(|error| error.to_string())?
-        );
-        let identity = snapshot
-            .identity
-            .clone()
-            .ok_or("snapshot identity missing")?;
-
-        store
-            .prune_conversation_retention(WORKSPACE, CONVERSATION, 2, 0)
-            .map_err(|error| error.to_string())?;
-        let pruned = store
-            .change_snapshot(WORKSPACE, CONVERSATION)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(pruned.head, 5, "pruning must not move the coverage head");
-        assert_eq!(pruned.retained_floor, Some(4));
-        assert_eq!(pruned.identity, Some(identity));
-        let window = store
-            .replay_window(WORKSPACE, CONVERSATION, 0, 10)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(window.retained_earliest_cursor, Some(4));
-        assert_eq!(window.returned_earliest_cursor, Some(4));
-        assert_eq!(window.latest_cursor, 5);
-        assert!(
-            window.truncated,
-            "reading from cursor 0 crosses the new floor"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn bounded_change_read_never_crosses_through_position() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
-            .map_err(|error| error.to_string())?;
-        for _ in 0..5 {
-            append_status(&log)?;
-        }
-        let database = log
-            .store
-            .get()
-            .map_err(|error| error.to_string())?
-            .database()
-            .clone();
-        let seqs = read_business(&database, |connection| {
-            let events =
-                read_changes_in_range(connection, WORKSPACE, CONVERSATION, 0, Some(3), 10)?;
-            Ok(events
-                .iter()
-                .map(|event| event.sequence)
-                .collect::<Vec<_>>())
-        })
-        .map_err(|error| error.to_string())?;
-        assert_eq!(seqs, vec![1, 2, 3], "through bound bounds the SQL range");
-        let none = read_business(&database, |connection| {
-            let events =
-                read_changes_in_range(connection, WORKSPACE, CONVERSATION, 3, Some(3), 10)?;
-            Ok(events.len())
-        })
-        .map_err(|error| error.to_string())?;
-        assert_eq!(none, 0);
-        // The legacy unbounded helper keeps its old behaviour.
-        let store = log.store.get().map_err(|error| error.to_string())?;
-        assert_eq!(
-            store
-                .read_changes(WORKSPACE, CONVERSATION, 0, 10)
-                .map_err(|error| error.to_string())?
-                .len(),
-            5
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn replay_cursor_does_not_bind_generation_after_delete_recreate() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
-            .map_err(|error| error.to_string())?;
-        for _ in 0..2 {
-            append_status(&log)?;
-        }
-        let store = log.store.get().map_err(|error| error.to_string())?;
-        let first = store
-            .replay_window(WORKSPACE, CONVERSATION, 0, 10)
-            .map_err(|error| error.to_string())?;
-        let first_identity = first
-            .journal_identity
-            .clone()
-            .ok_or("first identity missing")?;
-        log.remove_conversation(WORKSPACE, CONVERSATION)
-            .map_err(|error| error.to_string())?;
-        for _ in 0..2 {
-            append_status(&log)?;
-        }
-        let second = store
-            .replay_window(WORKSPACE, CONVERSATION, 0, 10)
-            .map_err(|error| error.to_string())?;
-        let second_identity = second
-            .journal_identity
-            .clone()
-            .ok_or("second identity missing")?;
-        assert_ne!(
-            first_identity, second_identity,
-            "delete + recreate starts a new chat scope generation"
-        );
-        assert_eq!(second.latest_cursor, 2, "positions restart at 1");
-        let rebound = log
-            .replay_for_generation(
-                WORKSPACE,
-                Some(CONVERSATION),
-                TURN,
-                2,
-                Some(first_identity.as_str()),
-            )
-            .map_err(|error| error.to_string())?;
-        assert!(rebound.cursor_reset);
-        assert_eq!(
-            rebound
-                .events
-                .iter()
-                .map(|event| event.sequence)
-                .collect::<Vec<_>>(),
-            vec![1, 2]
-        );
-        assert_eq!(
-            rebound.journal_generation.as_deref(),
-            Some(second_identity.as_str())
-        );
-        assert!(
-            rebound
-                .events
-                .iter()
-                .all(|event| event.journal_generation == rebound.journal_generation)
-        );
-        let same = log
-            .replay_for_generation(
-                WORKSPACE,
-                Some(CONVERSATION),
-                TURN,
-                1,
-                Some(second_identity.as_str()),
-            )
-            .map_err(|error| error.to_string())?;
-        assert!(!same.cursor_reset);
-        assert_eq!(same.events.len(), 1);
-
-        // The old numeric cursor (1) is indistinguishable from a cursor of the
-        // new generation: replay reads the replacement event at position 2.
-        let replay = log
-            .replay(WORKSPACE, Some(CONVERSATION), TURN, 1)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(
-            replay
-                .events
-                .iter()
-                .map(|event| event.sequence)
-                .collect::<Vec<_>>(),
-            vec![2]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn replay_rejects_change_rows_beyond_the_authoritative_head() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
-            .map_err(|error| error.to_string())?;
-        for _ in 0..2 {
-            append_status(&log)?;
-        }
-        let store = log.store.get().map_err(|error| error.to_string())?;
-        let database = store.database().clone();
-        // Move the last row to a position past the coverage head. A bounded
-        // replay would skip this row entirely (the old unbounded replay decoded
-        // it), so the head/tail consistency guard must reject it.
-        write_business(&database, |transaction| {
-            let changed = transaction
-                .execute(
-                    "UPDATE echo_agent_chat_change SET position = ?1
-                     WHERE workspace_id = ?2 AND conversation_id = ?3 AND position = ?4",
-                    echo_agent::sqlite::rusqlite::params![
-                        echo_agent::sqlite::encode_sequence(3).to_vec(),
-                        WORKSPACE,
-                        CONVERSATION,
-                        echo_agent::sqlite::encode_sequence(2).to_vec(),
-                    ],
-                )
-                .map_err(|error| storage_error("move a chat change row past its head", error))?;
-            assert_eq!(changed, 1);
-            Ok(())
-        })
-        .map_err(|error| error.to_string())?;
-        let replay = log.replay(WORKSPACE, Some(CONVERSATION), TURN, 0);
-        assert!(
-            matches!(&replay, Err(ChatEventLogError::Storage(_))),
-            "a change row beyond the authoritative head must be rejected, not skipped"
-        );
-        let window = store.replay_window(WORKSPACE, CONVERSATION, 0, 10);
-        assert!(
-            window.is_err(),
-            "the window read must reject the same inconsistent tail"
-        );
-        Ok(())
-    }
-}
+#[path = "chat_event_store/range_snapshot_tests.rs"]
+mod range_snapshot_tests;

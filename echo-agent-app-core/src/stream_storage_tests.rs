@@ -49,7 +49,7 @@ fn census(db: &echo_agent::sqlite::SqliteDatabase) -> anyhow::Result<serde_json:
     db.read_blocking(None, |c| {
         let measure = || -> echo_agent::sqlite::rusqlite::Result<_> {
             let mut rows = std::collections::BTreeMap::new();
-            let mut stmt=c.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'echo_agent_%'")?;
+            let mut stmt=c.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name GLOB 'echo_agent_*' OR name GLOB 'echo_product_*' OR name GLOB 'echo_exec_*')")?;
             for table in stmt.query_map([],|r|r.get::<_,String>(0))? {
                 let table=table?;
                 let count:i64=c.query_row(&format!("SELECT count(*) FROM \"{}\"",table.replace('"',"\"\"")),[],|r|r.get(0))?;
@@ -817,7 +817,7 @@ async fn late_child_settlement_and_session_reentry_after_real_driver_keep_origin
     anyhow::ensure!(
         fourd_sql_count(
             &fixture.store,
-            "SELECT COUNT(*) FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='agent_session'",
+            "SELECT COUNT(*) FROM echo_product_task_record WHERE run_id=?1 AND record_kind='agent_session'",
             &run1,
         )? == 1,
         "04d[E2] child session was duplicated instead of resumed"

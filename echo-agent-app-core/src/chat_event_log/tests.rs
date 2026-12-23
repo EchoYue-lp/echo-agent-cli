@@ -89,7 +89,7 @@ mod tests {
             let content_id=native_source_refs::put_source(transaction,&chat_event_scope(workspace_id,conversation_id),&fixture,&stored)?;
             transaction
                 .execute(
-                    "INSERT INTO echo_agent_chat_change
+                    "INSERT INTO echo_product_chat_change
                      (workspace_id, conversation_id, change_id, position, change_kind, payload_content_id, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     echo_agent::sqlite::rusqlite::params![
@@ -204,9 +204,9 @@ mod tests {
         conversation_id: &str,
     ) -> Result<usize, String> {
         let database = chat_database(log)?;
-        let sql = if table == "echo_agent_chat_usage" {
-            "SELECT COUNT(*) FROM echo_agent_chat_usage WHERE turn_id IN (
-                 SELECT turn_id FROM echo_agent_chat_turn
+        let sql = if table == "echo_product_chat_usage" {
+            "SELECT COUNT(*) FROM echo_product_chat_usage WHERE turn_id IN (
+                 SELECT turn_id FROM echo_product_chat_turn
                   WHERE workspace_id = ?1 AND conversation_id = ?2)"
                 .to_string()
         } else {
@@ -304,10 +304,10 @@ mod tests {
                 )
                 .map_err(|error| error.to_string())?;
             // 事实同时落在 change / turn / usage 三张表，而不是一个日志文件。
-            assert_eq!(table_row_count(&log, "echo_agent_chat_change")?, 3);
+            assert_eq!(table_row_count(&log, "echo_product_chat_change")?, 3);
             // two current usage rows: the admitted-turn marker and the call fact.
-            assert_eq!(table_row_count(&log, "echo_agent_chat_usage")?, 2);
-            assert_eq!(table_row_count(&log, "echo_agent_chat_turn")?, 1);
+            assert_eq!(table_row_count(&log, "echo_product_chat_usage")?, 2);
+            assert_eq!(table_row_count(&log, "echo_product_chat_turn")?, 1);
             vec![configured, usage, status]
         };
         let reopened = ChatEventLog::open(&root, ChatEventRetention::default())
@@ -338,7 +338,7 @@ mod tests {
         let database = chat_database(&reopened)?;
         write_business(&database, |transaction| {
             transaction
-                .execute("DELETE FROM echo_agent_chat_change", [])
+                .execute("DELETE FROM echo_product_chat_change", [])
                 .map_err(|error| ChatEventLogError::Storage(error.to_string()))?;
             Ok(())
         })
@@ -359,7 +359,7 @@ mod tests {
             pruned.events.is_empty() && pruned.truncated,
             "physical history is empty and its missing prefix is explicit"
         );
-        assert_eq!(table_row_count(&cold, "echo_agent_chat_change")?, 0);
+        assert_eq!(table_row_count(&cold, "echo_product_chat_change")?, 0);
         let direct = cold
             .conversation_usage("workspace-1", "conversation-1")
             .map_err(|error| error.to_string())?;
@@ -402,7 +402,7 @@ mod tests {
             let database = chat_database(&log)?;
             write_business(&database, |transaction| {
                 transaction
-                    .execute("DELETE FROM echo_agent_chat_change", [])
+                    .execute("DELETE FROM echo_product_chat_change", [])
                     .map_err(|error| ChatEventLogError::Storage(error.to_string()))?;
                 Ok(())
             })
@@ -512,7 +512,7 @@ mod tests {
         // 三态在同一个 key 上都留下过证据：空的 selection body 与 absent 的 NULL 不同。
         assert_eq!(
             read_business(store.database(), |connection| {
-                connection.query_row("SELECT COUNT(*) FROM echo_agent_chat_publication WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key='acceptance'",
+                connection.query_row("SELECT COUNT(*) FROM echo_product_chat_projection WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key='acceptance'",
                     echo_agent::sqlite::rusqlite::params!["workspace-1", "conversation-1"], |row| row.get::<_, i64>(0))
                     .map_err(|error| ChatEventLogError::Storage(error.to_string()))
             }).map_err(|error| error.to_string())?,
@@ -553,11 +553,11 @@ mod tests {
             }
         }
         assert!(
-            table_row_count(&log, "echo_agent_chat_change")? <= retention.retained_change_rows(),
+            table_row_count(&log, "echo_product_chat_change")? <= retention.retained_change_rows(),
             "change rows per conversation must stay bounded by retention"
         );
         assert!(
-            table_row_count(&log, "echo_agent_chat_usage")? <= retention.retained_usage_rows(),
+            table_row_count(&log, "echo_product_chat_usage")? <= retention.retained_usage_rows(),
             "usage rows per conversation must stay bounded by retention"
         );
         let truncated = log
@@ -599,7 +599,7 @@ mod tests {
         let epoch = read_business(&database, |connection| {
             connection
                 .query_row(
-                    "SELECT conversation_epoch FROM echo_agent_chat_turn
+                    "SELECT conversation_epoch FROM echo_product_chat_turn
                      WHERE workspace_id = ?1 AND conversation_id = ?2",
                     echo_agent::sqlite::rusqlite::params!["workspace-1", "conversation-1"],
                     |row| row.get::<_, Vec<u8>>(0),
@@ -632,11 +632,11 @@ mod tests {
     #[test]
     fn conversation_and_workspace_removal_leave_no_rows_in_any_chat_table() -> Result<(), String> {
         const TABLES: [&str; 5] = [
-            "echo_agent_chat_change",
-            "echo_agent_chat_turn",
-            "echo_agent_chat_usage",
-            "echo_agent_chat_control",
-            "echo_agent_chat_publication",
+            "echo_product_chat_change",
+            "echo_product_chat_turn",
+            "echo_product_chat_usage",
+            "echo_product_chat_control",
+            "echo_product_chat_projection",
         ];
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
@@ -700,7 +700,7 @@ mod tests {
             );
         }
         assert!(
-            table_row_count(&log, "echo_agent_chat_change")? > 0,
+            table_row_count(&log, "echo_product_chat_change")? > 0,
             "the other workspace keeps its own rows"
         );
         // 另一个 workspace 的同一 conversation id 不受影响。
@@ -1667,10 +1667,10 @@ mod tests {
             .scope_exists("workspace-1", "conversation-1")
             .map_err(|error| error.to_string())?;
         let tables = [
-            "echo_agent_chat_control",
-            "echo_agent_chat_change",
-            "echo_agent_chat_turn",
-            "echo_agent_chat_publication",
+            "echo_product_chat_control",
+            "echo_product_chat_change",
+            "echo_product_chat_turn",
+            "echo_product_chat_projection",
         ];
         let rows_after_delete = tables
             .iter()
@@ -1737,7 +1737,7 @@ mod tests {
                 &serde_json::json!({"terminal_fixture":"must not be decoded as an active typed state"}),
             )?;
             let inserted=connection.execute("WITH RECURSIVE seq(n) AS(VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n+1<100000)
-                INSERT INTO echo_agent_chat_control(control_id,workspace_id,conversation_id,turn_id,control_kind,status,revision,position,payload_content_id)
+                INSERT INTO echo_product_chat_control(control_id,workspace_id,conversation_id,turn_id,control_kind,status,revision,position,payload_content_id)
                 SELECT printf('unrelated-terminal-%06d',n),?1,?2,NULL,
                     CASE n%4 WHEN 0 THEN 'queued_input' WHEN 1 THEN 'channel_delivery' WHEN 2 THEN 'command_cell' ELSE 'command_watch' END,
                     CASE n%4 WHEN 0 THEN 'cancelled' WHEN 1 THEN 'accepted' WHEN 2 THEN 'settled' ELSE 'acknowledged' END,
@@ -1945,73 +1945,6 @@ mod tests {
             serde_json::to_value(envelopes).map_err(|error| error.to_string())?,
             expected
         );
-        Ok(())
-    }
-
-    #[test]
-    fn typed_round_trip_preserves_framework_envelope_and_cursor() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = temp.path().join("events");
-        let log = ChatEventLog::open(&root, ChatEventRetention::default())
-            .map_err(|error| error.to_string())?;
-        log.append(
-            "workspace-1",
-            Some("conversation-1"),
-            "turn-1",
-            agent_event("turn-1", 7, "你好")?,
-        )
-        .map_err(|error| error.to_string())?;
-        append_status(&log, "completed")?;
-        drop(log);
-
-        let reopened = ChatEventLog::open(root, ChatEventRetention::default())
-            .map_err(|error| error.to_string())?;
-        let replay = reopened
-            .replay("workspace-1", Some("conversation-1"), "ignored", 0)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(replay.latest_cursor, 2);
-        let first = replay
-            .events
-            .first()
-            .ok_or_else(|| "missing event".to_string())?;
-        assert!(
-            matches!(&first.payload, ChatDriverEvent::Agent(agent) if matches!(&agent.payload, AgentEvent::AssistantMessage { block } if block.delta == "你好"))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn replay_cap_and_retained_gap_have_distinct_cursors() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let log = ChatEventLog::open(
-            temp.path(),
-            ChatEventRetention {
-                segment_rollover_bytes: 1,
-                max_segments: 2,
-                max_replay_events: 2,
-            },
-        )
-        .map_err(|error| error.to_string())?;
-        for sequence in 1..=4 {
-            log.append(
-                "workspace-1",
-                Some("conversation-1"),
-                "turn-1",
-                agent_event("turn-1", sequence, "delta")?,
-            )
-            .map_err(|error| error.to_string())?;
-        }
-        append_status(&log, "completed")?;
-        let replay = log
-            .replay("workspace-1", Some("conversation-1"), "turn-1", 0)
-            .map_err(|error| error.to_string())?;
-        assert!(replay.truncated);
-        // retention keeps max_segments * max_replay_events = 4 rows (positions 2..=5);
-        // the read itself is capped by max_replay_events = 2.
-        assert_eq!(replay.retained_earliest_cursor, Some(2));
-        assert_eq!(replay.returned_earliest_cursor, Some(4));
-        assert_eq!(replay.latest_cursor, 5);
-        assert_eq!(replay.events.len(), 2);
         Ok(())
     }
 
@@ -2556,7 +2489,7 @@ mod tests {
         let database = chat_database(&log)?;
         write_business(&database, |transaction| {
             transaction
-                .execute("DROP TABLE echo_agent_chat_change", [])
+                .execute("DROP TABLE echo_product_chat_change", [])
                 .map_err(|error| ChatEventLogError::Storage(error.to_string()))?;
             Ok(())
         })
@@ -2783,7 +2716,7 @@ mod tests {
         let database = chat_database(&log)?;
         write_business(&database, |transaction| {
             transaction
-                .execute("DROP TABLE echo_agent_chat_change", [])
+                .execute("DROP TABLE echo_product_chat_change", [])
                 .map_err(|error| ChatEventLogError::Storage(error.to_string()))?;
             Ok(())
         })
@@ -3127,7 +3060,7 @@ mod tests {
                     "a rejected racing append leaves no change row"
                 );
                 assert_eq!(
-                    table_row_count(&first, "echo_agent_chat_turn")?,
+                    table_row_count(&first, "echo_product_chat_turn")?,
                     0,
                     "a rejected racing append leaves no turn row"
                 );
@@ -3664,6 +3597,15 @@ mod tests {
             retained.first().map(|event| &event.event_id),
             Some(&original.event_id)
         );
+        assert_eq!(
+            retained.first().and_then(|event| event.journal_generation.as_deref()),
+            None,
+            "unverifiable history cannot borrow the current control generation"
+        );
+        assert!(matches!(
+            log.replay("workspace-1", Some("conversation-1"), "turn-1", 0),
+            Err(ChatEventLogError::Corrupt { .. })
+        ));
         assert!(
             log.native_history_publications("workspace-1", "conversation-1", &message)
                 .is_err()
@@ -4220,6 +4162,10 @@ mod tests {
         log.native_history_publications_async("workspace-1", "conversation-1", &message, &cancel)
             .await
             .map_err(|error| error.to_string())?;
+        let db = chat_database(&log)?;
+        let writes = db.committed_row_transactions();
+        let original_coverage = checkpoint_payload(&log, "workspace-1", "conversation-1", "coverage")?
+            .ok_or("missing original coverage")?;
         let observer = native_history_perf_io::Observation::begin(temp.path().to_path_buf())?;
         for _ in 0..2 {
             let events = log
@@ -4237,12 +4183,8 @@ mod tests {
             );
         }
         let counts = observer.finish()?;
-        for operation in [
-            "journal_sync",
-            "coverage_load",
-            "coverage_save",
-            "anchor_load",
-        ] {
+        // SQLite 以当前行读取原覆盖和锚点，不再通过文件同步或重写检查点来完成读取。
+        for operation in ["coverage_load", "anchor_load"] {
             let count = counts
                 .get(operation)
                 .ok_or("expected I/O observation missing")?;
@@ -4250,10 +4192,18 @@ mod tests {
             assert_eq!(count.succeeded, 2);
             assert_eq!(count.failed, 0);
         }
-        assert!(
-            counts
-                .get("anchor_save")
-                .is_none_or(|count| count.attempted == 0)
+        for operation in ["journal_sync", "coverage_save", "anchor_save"] {
+            let count = counts.get(operation).copied().unwrap_or_default();
+            assert_eq!(
+                (count.attempted, count.succeeded, count.failed),
+                (0, 0, 0),
+                "read-only snapshot attempted {operation}"
+            );
+        }
+        assert_eq!(db.committed_row_transactions(), writes);
+        assert_eq!(
+            checkpoint_payload(&log, "workspace-1", "conversation-1", "coverage")?,
+            Some(original_coverage)
         );
         eprintln!(
             "native-history logical I/O attempts/results: {}",
@@ -4284,6 +4234,10 @@ mod tests {
             .map_err(|error| error.to_string())?
             .ok_or("原stream缺失")?;
         drop(cached);
+        let db = chat_database(&log)?;
+        let mut invalid_body = checkpoint_payload(&log, "workspace-1", "conversation-1", "coverage")?
+            .ok_or("missing original coverage")?;
+        // 缺少代次的损坏头在打开窗口时已被拒绝，不能记为已完成的正文读取。
         put_checkpoint_row(
             &log,
             "workspace-1",
@@ -4292,12 +4246,37 @@ mod tests {
             serde_json::json!({"broken":"current"}),
             Some(1),
         )?;
+        let writes = db.committed_row_transactions();
+        let observer = native_history_perf_io::Observation::begin(temp.path().to_path_buf())?;
+        let broken = log
+            .native_history_publications_async("workspace-1", "conversation-1", &message, &cancel)
+            .await;
+        let early = observer.finish()?;
+        assert!(matches!(broken, Err(ChatEventLogError::Corrupt { .. })));
+        assert_eq!(db.committed_row_transactions(), writes);
+        for operation in ["coverage_load", "coverage_save", "anchor_load", "anchor_save"] {
+            assert_eq!(early.get(operation).copied().unwrap_or_default().attempted, 0);
+        }
+
+        // 保留原始代次和上界，只损坏正文。此时必须命中实际 typed 读取的失败观测。
+        invalid_body.as_object_mut().ok_or("invalid coverage shape")?
+            .insert("state".to_owned(), serde_json::Value::Null);
+        put_checkpoint_row(
+            &log,
+            "workspace-1",
+            "conversation-1",
+            "coverage",
+            invalid_body,
+            Some(1),
+        )?;
+        let writes = db.committed_row_transactions();
         let observer = native_history_perf_io::Observation::begin(temp.path().to_path_buf())?;
         let result = log
             .native_history_publications_async("workspace-1", "conversation-1", &message, &cancel)
             .await;
         let counts = observer.finish()?;
-        assert!(result.is_err());
+        assert!(matches!(result, Err(ChatEventLogError::Corrupt { .. })));
+        assert_eq!(db.committed_row_transactions(), writes);
         let load = counts.get("coverage_load").ok_or("缺失败load观测")?;
         assert_eq!(load.attempted, 1);
         assert_eq!(load.succeeded, 0);

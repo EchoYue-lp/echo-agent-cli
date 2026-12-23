@@ -1,23 +1,23 @@
-//! 05e：终态结算的通知义务资格（`echo_agent_task_record.record_kind='result_notice_v1'`）。
+//! 05e：终态结算的通知义务资格（`echo_product_task_record.record_kind='result_notice_v1'`）。
 //!
 //! 在工作区 Run 终态结算的**同一个** SQLite 事务里写一行
 //! `(run_id, 'result_notice_v1', notification_id)`：
 //!
 //! - `notification_id = notification_id(run_id, 冻结通知目标)`，与 `admission` 行的
-//!   `record_id` 以及 `echo_agent_delivery.delivery_id` 是同一个接纳身份；
+//!   `record_id` 以及 `echo_product_notification_obligation.delivery_id` 是同一个接纳身份；
 //! - payload 只记原始结果类型（completed/failed）、原目标引用、记录时 revision/head；
 //! - 它只表示「本次终态明确取得的待登记义务」：**不**表示已发送，也**不**存回执。
-//!   发送阶段与回执仍唯一归 `echo_agent_delivery*` / DeliveryStore。
+//!   发送阶段与回执仍唯一归 `echo_product_notification_obligation*` / DeliveryStore。
 //!
 //! 恢复（`unsettled_weixin_notification_runs`）只对「有这份资格」或「已有投递行」的
 //! failed 运行补登记原义务；05e 之前的历史 failed 没有资格行，不会被补发。
-//! 旧格式 11 的读者不读这个 `record_kind`（当前态只读 fold_residual/deletion），
+//! 旧格式 12 的读者不读这个 `record_kind`（当前态只读 fold_residual/deletion），
 //! 旧恢复 SQL 也不认它，因此旧程序对含此行的库 fail-closed：不误发、不拒绝、不损坏。
 
 use echo_agent::sqlite::rusqlite::{Connection, OptionalExtension, params};
 use echo_agent::sqlite::{CODEC_JSON, decode_sequence, get_content, put_json};
 
-use super::super::file_shadow::ShadowError;
+use super::records::ShadowError;
 use super::state::{TaskRecordKind, TaskRuntimeCurrentState};
 
 /// 义务行初始状态。资格判定不读这一列；对账以投递行是否存在为准。
@@ -79,7 +79,7 @@ fn read_admission_identity(
 ) -> Result<Option<(String, Option<String>)>, ShadowError> {
     let mut statement = connection
         .prepare(
-            "SELECT record_id,status FROM echo_agent_task_record \
+            "SELECT record_id,status FROM echo_product_task_record \
              WHERE run_id=?1 AND record_kind='admission' ORDER BY record_id LIMIT 2",
         )
         .map_err(|error| sql_error("prepare frozen admission identity", error))?;
@@ -180,7 +180,7 @@ pub(super) fn record_terminal_obligation(
     };
     let existing: Option<String> = connection
         .query_row(
-            "SELECT payload_content_id FROM echo_agent_task_record \
+            "SELECT payload_content_id FROM echo_product_task_record \
              WHERE run_id=?1 AND record_kind=?2 AND record_id=?3",
             params![
                 run_id,
@@ -224,7 +224,7 @@ pub(crate) fn read_result_notice_obligation(
 ) -> Result<Option<ResultNoticeObligationV1>, ShadowError> {
     let mut statement = connection
         .prepare(
-            "SELECT record_id,payload_content_id FROM echo_agent_task_record \
+            "SELECT record_id,payload_content_id FROM echo_product_task_record \
              WHERE run_id=?1 AND record_kind=?2 ORDER BY record_id LIMIT 2",
         )
         .map_err(|error| sql_error("prepare result notice obligation", error))?;
@@ -271,7 +271,7 @@ pub(crate) fn validate_result_notice_records(connection: &Connection) -> anyhow:
     use anyhow::{Context, ensure};
     let mut statement = connection.prepare(
         "SELECT run_id,record_id,status,position,payload_content_id \
-         FROM echo_agent_task_record WHERE record_kind=?1 ORDER BY run_id,record_id",
+         FROM echo_product_task_record WHERE record_kind=?1 ORDER BY run_id,record_id",
     )?;
     let rows = statement
         .query_map([TaskRecordKind::ResultNotice.as_str()], |row| {
@@ -320,7 +320,7 @@ pub(crate) fn validate_result_notice_records(connection: &Connection) -> anyhow:
         );
         let run_status: Option<String> = connection
             .query_row(
-                "SELECT status FROM echo_agent_task_run WHERE run_id=?1",
+                "SELECT status FROM echo_product_task_run WHERE run_id=?1",
                 [run_id.as_str()],
                 |row| row.get(0),
             )
@@ -336,7 +336,7 @@ pub(crate) fn validate_result_notice_records(connection: &Connection) -> anyhow:
         );
         let revision: Option<Vec<u8>> = connection
             .query_row(
-                "SELECT revision FROM echo_agent_task_run WHERE run_id=?1",
+                "SELECT revision FROM echo_product_task_run WHERE run_id=?1",
                 [run_id.as_str()],
                 |row| row.get(0),
             )
@@ -350,7 +350,7 @@ pub(crate) fn validate_result_notice_records(connection: &Connection) -> anyhow:
         }
         let admission_status: Option<Option<String>> = connection
             .query_row(
-                "SELECT status FROM echo_agent_task_record \
+                "SELECT status FROM echo_product_task_record \
                  WHERE run_id=?1 AND record_kind='admission' AND record_id=?2",
                 params![run_id.as_str(), notification_id.as_str()],
                 |row| row.get(0),
@@ -362,7 +362,7 @@ pub(crate) fn validate_result_notice_records(connection: &Connection) -> anyhow:
         );
         let head: Option<Vec<u8>> = connection
             .query_row(
-                "SELECT position FROM echo_agent_task_record \
+                "SELECT position FROM echo_product_task_record \
                  WHERE run_id=?1 AND record_kind='authority' AND record_id='current'",
                 [run_id.as_str()],
                 |row| row.get(0),
@@ -452,7 +452,7 @@ mod tests {
             .read_blocking(None, |connection| {
                 connection
                     .query_row(
-                        "SELECT count(*) FROM echo_agent_task_record WHERE record_kind='result_notice_v1'",
+                        "SELECT count(*) FROM echo_product_task_record WHERE record_kind='result_notice_v1'",
                         [],
                         |row| row.get(0),
                     )
@@ -481,7 +481,7 @@ mod tests {
         for identity in &identities {
             let run_id = identity.run_id();
             let obligation = completed_store
-                .shadow
+                .repository
                 .result_notice_obligation(&run_id)?
                 .ok_or_else(|| anyhow::anyhow!("completed terminal wrote no result notice"))?;
             assert_eq!(obligation.v, 1);
@@ -501,7 +501,7 @@ mod tests {
         let store = store(&database)?;
         let run_id = record_failed_run(&store, "scheduled:failed-obligation")?;
         let obligation = store
-            .shadow
+            .repository
             .result_notice_obligation(&run_id)?
             .ok_or_else(|| anyhow::anyhow!("failed terminal wrote no result notice"))?;
         assert_eq!(obligation.outcome, ResultNoticeOutcome::Failed);
@@ -524,7 +524,10 @@ mod tests {
         store.transition_run(&run_id, TaskRunStatus::Running)?;
         store.transition_run(&run_id, TaskRunStatus::Cancelled)?;
         assert!(
-            store.shadow.result_notice_obligation(&run_id)?.is_none(),
+            store
+                .repository
+                .result_notice_obligation(&run_id)?
+                .is_none(),
             "a cancelled terminal must not grant a notification obligation"
         );
 
@@ -542,7 +545,7 @@ mod tests {
         store.transition_run("plain-failed-run", TaskRunStatus::Failed)?;
         assert!(
             store
-                .shadow
+                .repository
                 .result_notice_obligation("plain-failed-run")?
                 .is_none(),
             "a run without frozen notification admission grants no obligation"
@@ -556,27 +559,26 @@ mod tests {
         let database = database()?;
         let store = store(&database)?;
         let run_id = record_failed_run(&store, "scheduled:legacy-failed")?;
-        let before = store
-            .shadow
-            .unsettled_weixin_notification_runs()?
-            .ok_or_else(|| anyhow::anyhow!("SQL notification inventory unavailable"))?;
+        let before = store.repository.pending_notification_runs()?;
         assert!(before.iter().any(|run| run.run_id == run_id));
 
         // 05e 之前写入的失败 run：只有 admission 与终态事件，没有资格行。
         database.transaction_blocking(None, |transaction| {
             transaction
                 .execute(
-                    "DELETE FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='result_notice_v1'",
+                    "DELETE FROM echo_product_task_record WHERE run_id=?1 AND record_kind='result_notice_v1'",
                     [run_id.as_str()],
                 )
                 .map(|_| ())
                 .map_err(error)
         })?;
-        assert!(store.shadow.result_notice_obligation(&run_id)?.is_none());
-        let after = store
-            .shadow
-            .unsettled_weixin_notification_runs()?
-            .ok_or_else(|| anyhow::anyhow!("SQL notification inventory unavailable"))?;
+        assert!(
+            store
+                .repository
+                .result_notice_obligation(&run_id)?
+                .is_none()
+        );
+        let after = store.repository.pending_notification_runs()?;
         assert!(
             !after.iter().any(|run| run.run_id == run_id),
             "a legacy failed run without result_notice_v1 must not be backfilled"
@@ -594,7 +596,7 @@ mod tests {
         store.transition_run(&run_id, TaskRunStatus::Running)?;
         store.transition_run(&run_id, TaskRunStatus::Failed)?;
         let obligation = store
-            .shadow
+            .repository
             .result_notice_obligation(&run_id)?
             .ok_or_else(|| anyhow::anyhow!("failed obligation missing"))?;
         let claim = store
@@ -627,7 +629,7 @@ mod tests {
         database.transaction_blocking(None, |transaction| {
             transaction
                 .execute(
-                    "UPDATE echo_agent_task_record SET status='forged' WHERE record_kind='result_notice_v1'",
+                    "UPDATE echo_product_task_record SET status='forged' WHERE record_kind='result_notice_v1'",
                     [],
                 )
                 .map(|_| ())
@@ -654,7 +656,7 @@ impl crate::tasks::task_runtime::TaskRuntimeStore {
         run_id: &str,
     ) -> Result<Option<ResultNoticeObligationV1>, crate::tasks::task_runtime::store::StoreError>
     {
-        self.shadow
+        self.repository
             .result_notice_obligation(run_id)
             .map_err(crate::tasks::task_runtime::store::StoreError::from)
     }

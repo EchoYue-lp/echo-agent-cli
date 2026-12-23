@@ -31,7 +31,7 @@ const TOMBSTONE_SCHEMA_VERSION: u32 = 2;
 /// Cleanup progress outlives deletion of the conversation row. It deliberately
 /// has no conversation foreign key: cascading it would lose unfinished cleanup.
 pub(crate) const CONVERSATION_DELETE_OPERATION_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS echo_agent_conversation_delete_operation (
+CREATE TABLE IF NOT EXISTS echo_product_conversation_delete_operation (
     scope_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     record_key TEXT NOT NULL,
@@ -1666,7 +1666,7 @@ impl ConversationDeletionService {
         self.database()?.read_blocking(None, |connection| {
             let mut statement = connection.prepare(
                 "SELECT record_key, conversation_id, schema_version, created_at, completed_steps_json, managed_delete_json
-                 FROM echo_agent_conversation_delete_operation WHERE scope_id = ?1 ORDER BY record_key"
+                 FROM echo_product_conversation_delete_operation WHERE scope_id = ?1 ORDER BY record_key"
             ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             let rows = statement.query_map([&self.scope_id], decode_deletion_operation)
                 .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
@@ -1758,7 +1758,7 @@ impl ConversationDeletionService {
             let managed = next.managed_delete.as_ref().map(serde_json::to_string).transpose()
                 .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             transaction.execute(
-                "INSERT INTO echo_agent_conversation_delete_operation
+                "INSERT INTO echo_product_conversation_delete_operation
                     (scope_id, conversation_id, record_key, schema_version, created_at, completed_steps_json, managed_delete_json)
                  VALUES (?1,?2,?3,?4,?5,?6,?7)
                  ON CONFLICT(scope_id,conversation_id) DO UPDATE SET completed_steps_json=excluded.completed_steps_json,
@@ -1780,7 +1780,7 @@ impl ConversationDeletionService {
         let key = self.record_key(path)?;
         self.database()?.transaction_blocking(None, |transaction| {
             transaction.execute(
-                "DELETE FROM echo_agent_conversation_delete_operation WHERE scope_id=?1 AND record_key=?2",
+                "DELETE FROM echo_product_conversation_delete_operation WHERE scope_id=?1 AND record_key=?2",
                 params![self.scope_id, key]
             ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             Ok(())
@@ -1853,7 +1853,7 @@ fn select_deletion_operation(
 ) -> rusqlite::Result<Option<DeletionTombstone>> {
     connection.query_row(
         "SELECT record_key, conversation_id, schema_version, created_at, completed_steps_json, managed_delete_json
-         FROM echo_agent_conversation_delete_operation WHERE scope_id=?1 AND record_key=?2",
+         FROM echo_product_conversation_delete_operation WHERE scope_id=?1 AND record_key=?2",
         params![scope_id, record_key], decode_deletion_operation,
     ).optional().map(|record| record.map(|(_, operation)| operation))
 }
@@ -2052,7 +2052,7 @@ mod tests {
         let foreign_payload = serde_json::to_string(&request_b)?;
         service.database()?.transaction_blocking(None, |transaction| {
             transaction.execute(
-                "UPDATE echo_agent_conversation_delete_operation SET managed_delete_json=?1 WHERE conversation_id='conversation-a'",
+                "UPDATE echo_product_conversation_delete_operation SET managed_delete_json=?1 WHERE conversation_id='conversation-a'",
                 [&foreign_payload],
             ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             Ok(())
@@ -2139,7 +2139,7 @@ mod tests {
             transaction.execute_batch(
                 "CREATE TABLE echo_agent_delete_commit_parent(id INTEGER PRIMARY KEY);
                  CREATE TABLE echo_agent_delete_commit_child(id INTEGER REFERENCES echo_agent_delete_commit_parent(id) DEFERRABLE INITIALLY DEFERRED);
-                 CREATE TRIGGER echo_agent_delete_commit_fault AFTER INSERT ON echo_agent_conversation_delete_operation
+                 CREATE TRIGGER echo_agent_delete_commit_fault AFTER INSERT ON echo_product_conversation_delete_operation
                     BEGIN INSERT INTO echo_agent_delete_commit_child VALUES(1); END;"
             ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
         })?;
@@ -2169,7 +2169,7 @@ mod tests {
         let operation = DeletionTombstone::new(id);
         service.persist_tombstone(&key, &operation)?;
         service.database()?.transaction_blocking(None, |transaction| {
-            transaction.execute("UPDATE echo_agent_conversation_delete_operation SET completed_steps_json='{' WHERE conversation_id=?1", [id])
+            transaction.execute("UPDATE echo_product_conversation_delete_operation SET completed_steps_json='{' WHERE conversation_id=?1", [id])
                 .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             Ok(())
         })?;
@@ -2178,7 +2178,7 @@ mod tests {
             Err(ConversationDeletionError::Database(_))
         ));
         let retained: String = service.database()?.read_blocking(None, |connection| {
-            connection.query_row("SELECT completed_steps_json FROM echo_agent_conversation_delete_operation WHERE conversation_id=?1", [id], |row| row.get(0))
+            connection.query_row("SELECT completed_steps_json FROM echo_product_conversation_delete_operation WHERE conversation_id=?1", [id], |row| row.get(0))
                 .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
         })?;
         assert_eq!(retained, "{");
@@ -3047,7 +3047,7 @@ mod tests {
         let set_header = |conversation: &str| -> anyhow::Result<()> {
             db.transaction_blocking(None, |tx| {
                 let changed = tx.execute(
-                    "UPDATE echo_agent_task_run SET conversation_id=?1 WHERE run_id='misplaced'",
+                    "UPDATE echo_product_task_run SET conversation_id=?1 WHERE run_id='misplaced'",
                     [conversation],
                 ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
                 assert_eq!(changed, 1);
@@ -3261,7 +3261,7 @@ mod tests {
             persisted_task_database.read_blocking(None, |connection| {
                 connection
                     .query_row(
-                        "SELECT count(*) FROM echo_agent_work_todo WHERE conversation_id=?1",
+                        "SELECT count(*) FROM echo_product_task_todo WHERE conversation_id=?1",
                         [id],
                         |row| row.get(0),
                     )

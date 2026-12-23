@@ -18,11 +18,11 @@ fn database(root: &Path) -> anyhow::Result<SqliteDatabase> {
 fn row_state(database: &SqliteDatabase) -> anyhow::Result<(String, String, i64)> {
     database.read_blocking(None, |connection| {
         let (status, content): (String, String) = connection.query_row(
-            "SELECT status,payload_content_id FROM echo_agent_task_run WHERE workspace_id='global' AND run_id=?1",
+            "SELECT status,payload_content_id FROM echo_product_task_run WHERE workspace_id='global' AND run_id=?1",
             [RUN], |row| Ok((row.get(0)?, row.get(1)?)),
         ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
         let count: i64 = connection.query_row(
-            "SELECT count(*) FROM echo_agent_task_record WHERE run_id=?1", [RUN], |row| row.get(0),
+            "SELECT count(*) FROM echo_product_task_record WHERE run_id=?1", [RUN], |row| row.get(0),
         ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
         Ok((status, content, count))
     }).map_err(anyhow::Error::new)
@@ -337,8 +337,8 @@ fn sql_runtime_handles_share_the_original_process_owner_epoch() -> anyhow::Resul
     let first = TaskRuntimeStore::open_for_workspace_sqlite(database.clone(), "global")?;
     let second = TaskRuntimeStore::open_for_workspace_sqlite(database.clone(), "global")?;
     assert_eq!(
-        first.shadow.owner_process_epoch()?,
-        second.shadow.owner_process_epoch()?
+        first.repository.owner_process_epoch()?,
+        second.repository.owner_process_epoch()?
     );
     let reader = crate::state::sqlite::open_workspace_database(
         database.path(),
@@ -370,8 +370,8 @@ fn notification_inventory_isolated_for_two_logical_namespaces_on_one_database() 
     // Different logical inventories still share the physical business producer
     // lease. The query boundary must not change the lease's metadata identity.
     assert_eq!(
-        first.shadow.owner_process_epoch()?,
-        second.shadow.owner_process_epoch()?
+        first.repository.owner_process_epoch()?,
+        second.repository.owner_process_epoch()?
     );
     let seed = |store: &Arc<TaskRuntimeStore>, scope: &str| -> anyhow::Result<String> {
         let request = OccurrenceRunRequest {
@@ -425,9 +425,8 @@ fn notification_inventory_isolated_for_two_logical_namespaces_on_one_database() 
     let second_id = seed(&second, "namespace-b")?;
     let inventory = |store: &TaskRuntimeStore| -> anyhow::Result<Vec<String>> {
         Ok(store
-            .shadow
-            .unsettled_weixin_notification_runs()?
-            .ok_or_else(|| anyhow::anyhow!("SQL notification inventory unavailable"))?
+            .repository
+            .pending_notification_runs()?
             .into_iter()
             .map(|run| run.run_id)
             .collect())
@@ -444,7 +443,7 @@ fn notification_inventory_isolated_for_two_logical_namespaces_on_one_database() 
         )?;
         transaction
             .execute(
-                "UPDATE echo_agent_task_run SET payload_content_id=?1 WHERE run_id=?2",
+                "UPDATE echo_product_task_run SET payload_content_id=?1 WHERE run_id=?2",
                 echo_agent::sqlite::rusqlite::params![bad, second_id],
             )
             .map(|_| ())

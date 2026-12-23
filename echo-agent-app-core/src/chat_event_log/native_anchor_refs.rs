@@ -174,14 +174,14 @@ fn put_reference(
     content: &str,
 ) -> Result<(), ChatEventLogError> {
     let key = slot_key(key, index);
-    let revision:Option<Vec<u8>>=connection.query_row("SELECT revision FROM echo_agent_chat_publication WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key=?3",params![scope.workspace_id(),scope.conversation_id(),key],|row|row.get(0)).optional().map_err(|error|storage_error("read anchor ref revision",error))?;
+    let revision:Option<Vec<u8>>=connection.query_row("SELECT revision FROM echo_product_chat_projection WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key=?3",params![scope.workspace_id(),scope.conversation_id(),key],|row|row.get(0)).optional().map_err(|error|storage_error("read anchor ref revision",error))?;
     let revision = revision
         .map(|revision| decode_sequence_bytes(&revision))
         .transpose()?
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| ChatEventLogError::Storage("native anchor ref revision overflow".into()))?;
-    connection.execute("INSERT INTO echo_agent_chat_publication(publication_key,workspace_id,conversation_id,turn_id,source_content_id,selection_present,selection_content_id,revision) VALUES(?1,?2,?3,NULL,?4,0,NULL,?5) ON CONFLICT(workspace_id,conversation_id,publication_key) DO UPDATE SET source_content_id=excluded.source_content_id,revision=excluded.revision",
+    connection.execute("INSERT INTO echo_product_chat_projection(publication_key,workspace_id,conversation_id,turn_id,source_content_id,selection_present,selection_content_id,revision) VALUES(?1,?2,?3,NULL,?4,0,NULL,?5) ON CONFLICT(workspace_id,conversation_id,publication_key) DO UPDATE SET source_content_id=excluded.source_content_id,revision=excluded.revision",
         params![key,scope.workspace_id(),scope.conversation_id(),content,echo_agent::sqlite::encode_sequence(revision).to_vec()]).map_err(|error|storage_error("retain original native source blob",error))?;
     Ok(())
 }
@@ -285,7 +285,7 @@ pub(super) fn preserve_in_connection_with_digests(
             None
         };
         if let Some(destination) = destination {
-            let content:String=connection.query_row("SELECT payload_content_id FROM echo_agent_chat_change WHERE workspace_id=?1 AND conversation_id=?2 AND change_id=?3 AND position=?4",params![scope.workspace_id(),scope.conversation_id(),event.event_id,echo_agent::sqlite::encode_sequence(event.sequence).to_vec()],|row|row.get(0)).map_err(|error|storage_error("original native change is missing before retaining its reference",error))?;
+            let content:String=connection.query_row("SELECT payload_content_id FROM echo_product_chat_change WHERE workspace_id=?1 AND conversation_id=?2 AND change_id=?3 AND position=?4",params![scope.workspace_id(),scope.conversation_id(),event.event_id,echo_agent::sqlite::encode_sequence(event.sequence).to_vec()],|row|row.get(0)).map_err(|error|storage_error("original native change is missing before retaining its reference",error))?;
             put_reference(connection, scope, key, destination, &content)?;
             index.slots.push(slot);
         }
@@ -306,7 +306,7 @@ pub(super) fn load_in_connection(
     })?;
     let mut records = Vec::with_capacity(index.slots.len());
     for (position, slot) in index.slots.iter().enumerate() {
-        let content:String=connection.query_row("SELECT source_content_id FROM echo_agent_chat_publication WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key=?3",params![scope.workspace_id(),scope.conversation_id(),slot_key(key,position)],|row|row.get(0)).map_err(|error|storage_error("native anchor source reference is missing",error))?;
+        let content:String=connection.query_row("SELECT source_content_id FROM echo_product_chat_projection WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key=?3",params![scope.workspace_id(),scope.conversation_id(),slot_key(key,position)],|row|row.get(0)).map_err(|error|storage_error("native anchor source reference is missing",error))?;
         let bytes = native_source_refs::read_source(connection, &content)?;
         let event = decode_change(
             &slot.change_id,
@@ -409,7 +409,7 @@ pub(super) fn test_remove(
     scope: &ChatEventScope,
     key: &str,
 ) -> Result<(), ChatEventLogError> {
-    connection.execute("DELETE FROM echo_agent_chat_control WHERE workspace_id=?1 AND conversation_id=?2 AND control_id=?3",params![scope.workspace_id(),scope.conversation_id(),control_key(key)]).map_err(|error|storage_error("remove current native anchor index",error))?;
+    connection.execute("DELETE FROM echo_product_chat_control WHERE workspace_id=?1 AND conversation_id=?2 AND control_id=?3",params![scope.workspace_id(),scope.conversation_id(),control_key(key)]).map_err(|error|storage_error("remove current native anchor index",error))?;
     Ok(())
 }
 

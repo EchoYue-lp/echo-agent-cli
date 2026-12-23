@@ -97,7 +97,7 @@ fn page_summary_propagates_corrupt_authority_instead_of_reporting_missing_detail
         transaction
             .execute(
                 "UPDATE echo_agent_content_blob SET payload=x'7b7d',byte_length=2
-            WHERE content_id=(SELECT payload_content_id FROM echo_agent_tool_execution LIMIT 1)",
+            WHERE content_id=(SELECT payload_content_id FROM echo_product_tool_execution LIMIT 1)",
                 [],
             )
             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;

@@ -848,7 +848,7 @@ mod tests {
             let (database, log) = canonical_sql_fixture()?;
             sql_trigger(
                 &database,
-                "CREATE TRIGGER reject_canonical_hitl_request BEFORE INSERT ON echo_agent_chat_change WHEN NEW.change_kind IN ('approval_request','input_request','selection_request') BEGIN SELECT RAISE(ABORT,'original canonical HITL request rejected'); END;",
+                "CREATE TRIGGER reject_canonical_hitl_request BEFORE INSERT ON echo_product_chat_change WHEN NEW.change_kind IN ('approval_request','input_request','selection_request') BEGIN SELECT RAISE(ABORT,'original canonical HITL request rejected'); END;",
             )?;
             request.timeout = Some(std::time::Duration::from_secs(2));
             let scope = complete_scope();
@@ -882,7 +882,7 @@ mod tests {
                 );
             }
             let (changes,turns,waits,activities):(i64,i64,i64,i64)=database.read_blocking(None,|connection| {
-                connection.query_row("SELECT (SELECT COUNT(*) FROM echo_agent_chat_change),(SELECT COUNT(*) FROM echo_agent_chat_turn WHERE workspace_id='w' AND conversation_id='c'),(SELECT COUNT(*) FROM echo_agent_chat_control WHERE control_kind='hitl' AND status IN ('active','pending','waiting')),(SELECT COUNT(*) FROM echo_agent_chat_control WHERE control_kind='native_display_activity')",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))
+                connection.query_row("SELECT (SELECT COUNT(*) FROM echo_product_chat_change),(SELECT COUNT(*) FROM echo_product_chat_turn WHERE workspace_id='w' AND conversation_id='c'),(SELECT COUNT(*) FROM echo_product_chat_control WHERE control_kind='hitl' AND status IN ('active','pending','waiting')),(SELECT COUNT(*) FROM echo_product_chat_control WHERE control_kind='native_display_activity')",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))
                     .map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))
             })?;
             assert_eq!(
@@ -1015,7 +1015,7 @@ mod tests {
             "the old observer attempted its original token; this must not create a new scope or approval"
         );
         assert!(log.replay("w", Some("c"), "root", 0)?.events.is_empty());
-        let counts:(i64,i64)=database.read_blocking(None,|connection|connection.query_row("SELECT (SELECT COUNT(*) FROM echo_agent_chat_turn WHERE workspace_id='w' AND conversation_id='c'),(SELECT COUNT(*) FROM echo_agent_chat_control WHERE workspace_id='w' AND conversation_id='c')",[],|row|Ok((row.get(0)?,row.get(1)?))).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
+        let counts:(i64,i64)=database.read_blocking(None,|connection|connection.query_row("SELECT (SELECT COUNT(*) FROM echo_product_chat_turn WHERE workspace_id='w' AND conversation_id='c'),(SELECT COUNT(*) FROM echo_product_chat_control WHERE workspace_id='w' AND conversation_id='c')",[],|row|Ok((row.get(0)?,row.get(1)?))).map_err(|error|echo_agent::error::ReactError::Other(error.to_string())))?;
         assert_eq!(
             counts,
             (0, 0),
@@ -1031,7 +1031,7 @@ mod tests {
         let (database, log) = canonical_sql_fixture()?;
         sql_trigger(
             &database,
-            "CREATE TRIGGER reject_hitl_outcome BEFORE INSERT ON echo_agent_chat_change WHEN NEW.change_kind='hitl_request_released' BEGIN SELECT RAISE(ABORT,'original outcome observation rejected'); END;",
+            "CREATE TRIGGER reject_hitl_outcome BEFORE INSERT ON echo_product_chat_change WHEN NEW.change_kind='hitl_request_released' BEGIN SELECT RAISE(ABORT,'original outcome observation rejected'); END;",
         )?;
         let provider = Arc::new(
             ChannelHumanLoopProvider::new()

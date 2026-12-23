@@ -966,11 +966,13 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         .ok_or_else(|| IpcError::Validation("conversation_id is required".to_string()))?;
     state
         .app_state
+        .conversations()
         .prepare_side_conversation_model(&workspace_id, &conversation_id)
         .await
         .map_err(IpcError::Validation)?;
     let scoped_runtime = state
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(&workspace_id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -1166,6 +1168,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
         Some(admission) => {
             state
                 .app_state
+                .conversations()
                 .begin_side_conversation_gui_turn(admission, message_key.clone())
                 .await
         }
@@ -1412,6 +1415,7 @@ pub(crate) async fn send_chat_message_inner_with_side_admission(
     });
     let (run_binding, input_source) = match state
         .app_state
+        .conversations()
         .bind_initial_user_input(
             &scoped_runtime,
             echo_agent_app_core::api::conversation_input::ConversationInputSource::Gui,
@@ -1564,6 +1568,7 @@ pub async fn steer_chat_message(
     }
     let scoped_runtime = state
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(&workspace_id)
         .await
         .map_err(|error| IpcError::Internal(error.to_string()))?;
@@ -1870,6 +1875,7 @@ pub async fn steer_chat_message(
     let steer_text = started.payload.text.clone();
     let steer_result = state
         .app_state
+        .conversations()
         .steer_user_input_for_active_turn(
             &state.app_state.session.foreground_turns,
             echo_agent_app_core::api::conversation_input::ConversationInputSource::Gui,
@@ -1881,6 +1887,7 @@ pub async fn steer_chat_message(
     if matches!(&steer_result, Ok(Ok(_)))
         && let Err(error) = state
             .app_state
+            .conversations()
             .record_user_steer_for_active_turn(
                 &workspace_id,
                 &conversation_id,
@@ -1995,6 +2002,7 @@ pub async fn replay_chat_events(
         })?;
     let runtime = state
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(&workspace_id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -2034,6 +2042,7 @@ async fn validate_queue_address(
 ) -> Result<echo_agent_app_core::api::state::ScopedChatRuntime, IpcError> {
     let runtime = state
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(workspace_id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -2340,6 +2349,7 @@ async fn original_hitl_workspace_control(
         IpcError::Validation("original HITL workspace generation is required".into())
     })?;
     let control = state
+        .workspace_access()
         .workspace_control_for_scope(workspace_id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;

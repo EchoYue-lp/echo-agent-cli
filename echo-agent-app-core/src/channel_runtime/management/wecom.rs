@@ -29,7 +29,7 @@ impl ChannelRuntime {
         config: &WecomChannelConfig,
     ) -> Result<Box<dyn ChannelPlugin>, String> {
         let state = self.state()?;
-        let runtime = state.global_chat_runtime();
+        let runtime = state.workspace_access().global_chat_runtime();
         let database = runtime.business_database();
         let scope = format!(
             "{}:wecom-protocol",
@@ -67,6 +67,7 @@ impl ChannelRuntime {
     ) -> Result<WecomDestination, String> {
         let workspace_id = self
             .state()?
+            .workspace_access()
             .global_chat_runtime()
             .execution_scope()
             .workspace_id()
@@ -163,7 +164,7 @@ async fn exercise_wecom(open: bool, group: bool) -> anyhow::Result<()> {
     let revision = state.config.configuration_snapshot().await.1;
     if open {
         // 已扫码客户端的原始持久配置，没有 access 字段和手填名单。
-        state.update_channels_config_owned(revision, |config| {
+        state.models().update_channels_config_owned(revision, |config| {
             config.wecom = serde_json::from_value(json!({"enabled":true,"bot_id":"bot","generation":"paired","secret":"local-only","users":[],"groups":[],"direct":false}))
                 .map_err(|e| e.to_string())?;
             Ok(())
@@ -295,7 +296,7 @@ async fn exercise_wecom(open: bool, group: bool) -> anyhow::Result<()> {
             .await
             .map_err(anyhow::Error::msg)?;
         state
-            .update_channels_config_owned(revision, move |config| {
+            .models().update_channels_config_owned(revision, move |config| {
                 config.wecom.background = Some(dest);
                 Ok(())
             })

@@ -131,19 +131,19 @@ mod existing_chat_constructor_tests {
     fn existing_chat_constructor_rejects_missing_or_reshaped_domain_schema_without_repair()
     -> anyhow::Result<()> {
         let mut mutations = [
-            "DROP TABLE echo_agent_chat_control",
-            "DROP TABLE echo_agent_delivery_attempt; DROP TABLE echo_agent_delivery",
-            "DROP TABLE echo_agent_delivery_attempt",
-            "ALTER TABLE echo_agent_chat_control RENAME COLUMN payload_content_id TO incompatible_payload",
-            "ALTER TABLE echo_agent_delivery RENAME COLUMN target_key TO incompatible_target",
+            "DROP TABLE echo_product_chat_control",
+            "DROP TABLE echo_product_notification_attempt; DROP TABLE echo_product_notification_obligation",
+            "DROP TABLE echo_product_notification_attempt",
+            "ALTER TABLE echo_product_chat_control RENAME COLUMN payload_content_id TO incompatible_payload",
+            "ALTER TABLE echo_product_notification_obligation RENAME COLUMN target_key TO incompatible_target",
             "DROP INDEX idx_chat_control_active_scope",
             "DROP INDEX idx_delivery_target",
-            "DROP INDEX idx_chat_control_pending; CREATE INDEX idx_chat_control_pending ON echo_agent_chat_control(control_kind)",
+            "DROP INDEX idx_chat_control_pending; CREATE INDEX idx_chat_control_pending ON echo_product_chat_control(control_kind)",
         ].into_iter().map(str::to_string).collect::<Vec<_>>();
         // Same current field names do not qualify when a semantic CHECK was
         // altered. SQLite typeof returns 'blob', so literal case matters here.
         mutations.push(format!(
-            "DROP TABLE echo_agent_chat_control; {}",
+            "DROP TABLE echo_product_chat_control; {}",
             CHAT_EVENT_DDL.replace(
                 "CHECK (typeof(revision) = 'blob' AND length(revision) = 8)",
                 "CHECK (typeof(revision) = 'BLOB' AND length(revision) = 8)"
@@ -198,7 +198,7 @@ fn scope() -> ChatEventScope {
 /// Test-only SQL view of the chat business rows.
 ///
 /// The removed file journal exposed segment/directory helpers to observe and
-/// perturb its durable state. The current authority is `echo_agent_chat_*`,
+/// perturb its durable state. The current authority is `echo_product_chat_*`,
 /// so tests inspect and corrupt exactly the same durable state through SQL
 /// instead of through a file that no longer exists.
 pub(super) fn chat_database(
@@ -218,7 +218,7 @@ pub(super) fn change_row_count(
     read_business(&database, |connection| {
         connection
             .query_row(
-                "SELECT COUNT(*) FROM echo_agent_chat_change
+                "SELECT COUNT(*) FROM echo_product_chat_change
                  WHERE workspace_id = ?1 AND conversation_id = ?2",
                 echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
                 |row| row.get::<_, i64>(0),
@@ -253,11 +253,11 @@ pub(super) fn delete_control_row(
     let database = chat_database(log)?;
     write_business(&database, |transaction| {
         if control_id.starts_with("presentation-"){
-            transaction.execute("DELETE FROM echo_agent_chat_control WHERE workspace_id=?1 AND conversation_id=?2 AND control_id=?3",echo_agent::sqlite::rusqlite::params![workspace_id,conversation_id,control_id]).map_err(|error|storage_error("remove current activity root",error))?;return Ok(());
+            transaction.execute("DELETE FROM echo_product_chat_control WHERE workspace_id=?1 AND conversation_id=?2 AND control_id=?3",echo_agent::sqlite::rusqlite::params![workspace_id,conversation_id,control_id]).map_err(|error|storage_error("remove current activity root",error))?;return Ok(());
         }
         if original_anchor_key(control_id){return native_anchor_refs::test_remove(transaction,&chat_event_scope(workspace_id,conversation_id),control_id);}
         transaction.execute(
-            "DELETE FROM echo_agent_chat_publication WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key=?3",
+            "DELETE FROM echo_product_chat_projection WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key=?3",
             echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id, control_id],
         ).map_err(|error| ChatEventLogError::Storage(error.to_string()))?;
         Ok(())
@@ -355,7 +355,7 @@ pub(super) fn control_row_count(
     let store = log.store.get().map_err(|error| error.to_string())?;
     if control_kind == CHAT_CONTROL_NATIVE_CHECKPOINT {
         return read_business(store.database(), |connection| {
-            connection.query_row("SELECT COUNT(*) FROM echo_agent_chat_publication WHERE workspace_id=?1 AND conversation_id=?2",
+            connection.query_row("SELECT COUNT(*) FROM echo_product_chat_projection WHERE workspace_id=?1 AND conversation_id=?2",
                 echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id], |row| row.get::<_, i64>(0))
                 .map_err(|error| ChatEventLogError::Storage(error.to_string()))
         }).map(|rows| usize::try_from(rows).unwrap_or(0)).map_err(|error| error.to_string());
@@ -550,7 +550,7 @@ fn publication_selection_round_trips_none_empty_and_non_empty() -> anyhow::Resul
     let flag: i64 = database.read_blocking(None, |connection| {
         connection
             .query_row(
-                "SELECT selection_present FROM echo_agent_chat_publication
+                "SELECT selection_present FROM echo_product_chat_projection
                  WHERE workspace_id = ?1 AND conversation_id = ?2 AND publication_key = ?3",
                 echo_agent::sqlite::rusqlite::params![WORKSPACE, CONVERSATION, key],
                 |row| row.get::<_, i64>(0),
@@ -584,7 +584,7 @@ fn publication_selection_round_trips_none_empty_and_non_empty() -> anyhow::Resul
     let (flag, content): (i64, Option<String>) = database.read_blocking(None, |connection| {
         connection
             .query_row(
-                "SELECT selection_present, selection_content_id FROM echo_agent_chat_publication
+                "SELECT selection_present, selection_content_id FROM echo_product_chat_projection
                  WHERE workspace_id = ?1 AND conversation_id = ?2 AND publication_key = ?3",
                 echo_agent::sqlite::rusqlite::params![WORKSPACE, CONVERSATION, key],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
@@ -1007,7 +1007,7 @@ fn native_current_rows_survive_history_deletion_and_keep_the_append_position() -
         .ok_or_else(|| anyhow::anyhow!("current coverage missing after append"))?;
     database.transaction_blocking(None, |transaction| {
         transaction
-            .execute("DELETE FROM echo_agent_chat_change", [])
+            .execute("DELETE FROM echo_product_chat_change", [])
             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
         Ok(())
     })?;
@@ -1033,7 +1033,7 @@ fn native_current_rows_survive_history_deletion_and_keep_the_append_position() -
 fn native_current_row_failure_rolls_back_change_turn_and_usage() -> anyhow::Result<()> {
     let (database, store) = in_memory_store()?;
     database.transaction_blocking(None, |transaction| {
-        transaction.execute_batch("CREATE TRIGGER reject_native_coverage BEFORE INSERT ON echo_agent_chat_publication WHEN NEW.publication_key = 'coverage' BEGIN SELECT RAISE(ABORT, 'injected publication current-state failure'); END;")
+        transaction.execute_batch("CREATE TRIGGER reject_native_coverage BEFORE INSERT ON echo_product_chat_projection WHEN NEW.publication_key = 'coverage' BEGIN SELECT RAISE(ABORT, 'injected publication current-state failure'); END;")
             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
         Ok(())
     })?;
@@ -1080,11 +1080,11 @@ fn recovery_does_not_decode_unrelated_terminal_fact_receipts() -> anyhow::Result
         },
     )?;
     database.transaction_blocking(None, |transaction| {
-        transaction.execute("INSERT INTO echo_agent_chat_control(control_id, workspace_id, conversation_id, turn_id, control_kind, status, revision, position, payload_content_id) VALUES('fact:past', ?1, ?2, NULL, 'command_fact', 'committed', ?3, NULL, ?4)",
+        transaction.execute("INSERT INTO echo_product_chat_control(control_id, workspace_id, conversation_id, turn_id, control_kind, status, revision, position, payload_content_id) VALUES('fact:past', ?1, ?2, NULL, 'command_fact', 'committed', ?3, NULL, ?4)",
             echo_agent::sqlite::rusqlite::params![WORKSPACE,CONVERSATION,echo_agent::sqlite::encode_sequence(1).to_vec(),
                 echo_agent::sqlite::put_json(transaction, echo_agent::sqlite::CODEC_JSON, &json!({"retained":true}))?])
             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
-        transaction.execute("UPDATE echo_agent_content_blob SET payload=?1, byte_length=length(?1) WHERE content_id=(SELECT payload_content_id FROM echo_agent_chat_control WHERE control_id='fact:past' AND workspace_id=?2 AND conversation_id=?3)",
+        transaction.execute("UPDATE echo_agent_content_blob SET payload=?1, byte_length=length(?1) WHERE content_id=(SELECT payload_content_id FROM echo_product_chat_control WHERE control_id='fact:past' AND workspace_id=?2 AND conversation_id=?3)",
             echo_agent::sqlite::rusqlite::params![b"not-json".as_slice(),WORKSPACE,CONVERSATION])
             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
         Ok(())

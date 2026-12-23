@@ -157,7 +157,7 @@ impl ChatEventStore {
         let keep_from = read_business(&self.database, |connection| {
             let total: i64 = connection
                 .query_row(
-                    "SELECT COUNT(*) FROM echo_agent_chat_change
+                    "SELECT COUNT(*) FROM echo_product_chat_change
                      WHERE workspace_id = ?1 AND conversation_id = ?2",
                     echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
                     |row| row.get(0),
@@ -170,7 +170,7 @@ impl ChatEventStore {
             let offset = total - max_rows;
             let mut statement = connection
                 .prepare(
-                    "SELECT position FROM echo_agent_chat_change
+                    "SELECT position FROM echo_product_chat_change
                      WHERE workspace_id = ?1 AND conversation_id = ?2
                      ORDER BY position ASC LIMIT 1 OFFSET ?3",
                 )
@@ -201,7 +201,7 @@ impl ChatEventStore {
         write_business(&self.database, |transaction| {
             let deleted = transaction
                 .execute(
-                    "DELETE FROM echo_agent_chat_change
+                    "DELETE FROM echo_product_chat_change
                      WHERE workspace_id = ?1 AND conversation_id = ?2 AND position < ?3",
                     echo_agent::sqlite::rusqlite::params![
                         workspace_id,
@@ -233,7 +233,7 @@ impl ChatEventStore {
             {
                 deleted += transaction
                     .execute(
-                        "DELETE FROM echo_agent_im_output
+                        "DELETE FROM echo_product_im_output
                          WHERE workspace_id = ?1 AND conversation_id = ?2",
                         echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
                     )
@@ -241,36 +241,36 @@ impl ChatEventStore {
             }
             deleted += transaction
                 .execute(
-                    "DELETE FROM echo_agent_chat_usage WHERE turn_id IN (
-                         SELECT turn_id FROM echo_agent_chat_turn
+                    "DELETE FROM echo_product_chat_usage WHERE turn_id IN (
+                         SELECT turn_id FROM echo_product_chat_turn
                          WHERE workspace_id = ?1 AND conversation_id = ?2)",
                     echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
                 )
                 .map_err(|error| storage_error("delete chat usage", error))?;
             deleted += transaction
                 .execute(
-                    "DELETE FROM echo_agent_chat_publication
+                    "DELETE FROM echo_product_chat_projection
                      WHERE workspace_id = ?1 AND conversation_id = ?2",
                     echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
                 )
                 .map_err(|error| storage_error("delete chat publication", error))?;
             deleted += transaction
                 .execute(
-                    "DELETE FROM echo_agent_chat_control
+                    "DELETE FROM echo_product_chat_control
                      WHERE workspace_id = ?1 AND conversation_id = ?2",
                     echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
                 )
                 .map_err(|error| storage_error("delete chat control", error))?;
             deleted += transaction
                 .execute(
-                    "DELETE FROM echo_agent_chat_change
+                    "DELETE FROM echo_product_chat_change
                      WHERE workspace_id = ?1 AND conversation_id = ?2",
                     echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
                 )
                 .map_err(|error| storage_error("delete chat change", error))?;
             deleted += transaction
                 .execute(
-                    "DELETE FROM echo_agent_chat_turn
+                    "DELETE FROM echo_product_chat_turn
                      WHERE workspace_id = ?1 AND conversation_id = ?2",
                     echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
                 )
@@ -289,23 +289,23 @@ impl ChatEventStore {
             {
                 deleted += transaction
                     .execute(
-                        "DELETE FROM echo_agent_im_output WHERE workspace_id = ?1",
+                        "DELETE FROM echo_product_im_output WHERE workspace_id = ?1",
                         [workspace_id],
                     )
                     .map_err(|error| storage_error("delete workspace IM output", error))?;
             }
             deleted += transaction
                 .execute(
-                    "DELETE FROM echo_agent_chat_usage WHERE turn_id IN (
-                         SELECT turn_id FROM echo_agent_chat_turn WHERE workspace_id = ?1)",
+                    "DELETE FROM echo_product_chat_usage WHERE turn_id IN (
+                         SELECT turn_id FROM echo_product_chat_turn WHERE workspace_id = ?1)",
                     echo_agent::sqlite::rusqlite::params![workspace_id],
                 )
                 .map_err(|error| storage_error("delete chat usage", error))?;
             for statement in [
-                "DELETE FROM echo_agent_chat_publication WHERE workspace_id = ?1",
-                "DELETE FROM echo_agent_chat_control WHERE workspace_id = ?1",
-                "DELETE FROM echo_agent_chat_change WHERE workspace_id = ?1",
-                "DELETE FROM echo_agent_chat_turn WHERE workspace_id = ?1",
+                "DELETE FROM echo_product_chat_projection WHERE workspace_id = ?1",
+                "DELETE FROM echo_product_chat_control WHERE workspace_id = ?1",
+                "DELETE FROM echo_product_chat_change WHERE workspace_id = ?1",
+                "DELETE FROM echo_product_chat_turn WHERE workspace_id = ?1",
             ] {
                 deleted += transaction
                     .execute(
@@ -376,7 +376,7 @@ impl ChatEventStore {
         write_business(&self.database, |transaction| {
             let change_total: i64 = transaction
                 .query_row(
-                    "SELECT COUNT(*) FROM echo_agent_chat_change
+                    "SELECT COUNT(*) FROM echo_product_chat_change
                      WHERE workspace_id = ?1 AND conversation_id = ?2",
                     echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
                     |row| row.get(0),
@@ -388,7 +388,7 @@ impl ChatEventStore {
                 let offset = change_total - keep;
                 let boundary: Option<Vec<u8>> = transaction
                     .query_row(
-                        "SELECT position FROM echo_agent_chat_change
+                        "SELECT position FROM echo_product_chat_change
                          WHERE workspace_id = ?1 AND conversation_id = ?2
                          ORDER BY position ASC LIMIT 1 OFFSET ?3",
                         echo_agent::sqlite::rusqlite::params![
@@ -404,7 +404,7 @@ impl ChatEventStore {
                     let keep_from = decode_sequence_bytes(&bytes)?;
                     deleted_changes = transaction
                         .execute(
-                            "DELETE FROM echo_agent_chat_change
+                            "DELETE FROM echo_product_chat_change
                              WHERE workspace_id = ?1 AND conversation_id = ?2 AND position < ?3",
                             echo_agent::sqlite::rusqlite::params![
                                 workspace_id,
@@ -418,8 +418,8 @@ impl ChatEventStore {
 
             let usage_total: i64 = transaction
                 .query_row(
-                    "SELECT COUNT(*) FROM echo_agent_chat_usage WHERE turn_id IN (
-                         SELECT turn_id FROM echo_agent_chat_turn
+                    "SELECT COUNT(*) FROM echo_product_chat_usage WHERE turn_id IN (
+                         SELECT turn_id FROM echo_product_chat_turn
                          WHERE workspace_id = ?1 AND conversation_id = ?2)",
                     echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
                     |row| row.get(0),
@@ -431,9 +431,9 @@ impl ChatEventStore {
                 if usage_total > keep_usage {
                     deleted_usage = transaction
                         .execute(
-                            "DELETE FROM echo_agent_chat_usage WHERE rowid IN (
-                                 SELECT rowid FROM echo_agent_chat_usage WHERE turn_id IN (
-                                     SELECT turn_id FROM echo_agent_chat_turn
+                            "DELETE FROM echo_product_chat_usage WHERE rowid IN (
+                                 SELECT rowid FROM echo_product_chat_usage WHERE turn_id IN (
+                                     SELECT turn_id FROM echo_product_chat_turn
                                      WHERE workspace_id = ?1 AND conversation_id = ?2)
                                  ORDER BY rowid ASC LIMIT ?3)",
                             echo_agent::sqlite::rusqlite::params![
@@ -448,7 +448,7 @@ impl ChatEventStore {
 
             let retained_changes: i64 = transaction
                 .query_row(
-                    "SELECT COUNT(*) FROM echo_agent_chat_change
+                    "SELECT COUNT(*) FROM echo_product_chat_change
                      WHERE workspace_id = ?1 AND conversation_id = ?2",
                     echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
                     |row| row.get(0),
@@ -456,8 +456,8 @@ impl ChatEventStore {
                 .map_err(|error| storage_error("count retained chat changes", error))?;
             let retained_usage: i64 = transaction
                 .query_row(
-                    "SELECT COUNT(*) FROM echo_agent_chat_usage WHERE turn_id IN (
-                         SELECT turn_id FROM echo_agent_chat_turn
+                    "SELECT COUNT(*) FROM echo_product_chat_usage WHERE turn_id IN (
+                         SELECT turn_id FROM echo_product_chat_turn
                          WHERE workspace_id = ?1 AND conversation_id = ?2)",
                     echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
                     |row| row.get(0),
@@ -465,7 +465,7 @@ impl ChatEventStore {
                 .map_err(|error| storage_error("count retained chat usage", error))?;
             let floor_bytes: Option<Vec<u8>> = transaction
                 .query_row(
-                    "SELECT position FROM echo_agent_chat_change
+                    "SELECT position FROM echo_product_chat_change
                      WHERE workspace_id = ?1 AND conversation_id = ?2
                      ORDER BY position ASC LIMIT 1",
                     echo_agent::sqlite::rusqlite::params![workspace_id, conversation_id],
@@ -489,266 +489,5 @@ impl ChatEventStore {
 }
 
 #[cfg(test)]
-mod retention_tests {
-    use super::*;
-
-    const WORKSPACE: &str = "retention-workspace";
-    const CONVERSATION: &str = "retention-conversation";
-    const TURN: &str = "retention-turn";
-
-    fn append_status(log: &ChatEventLog) -> Result<(), String> {
-        log.append(
-            WORKSPACE,
-            Some(CONVERSATION),
-            TURN,
-            ChatDriverEvent::TurnStatus {
-                status: "running".to_string(),
-            },
-        )
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-    }
-
-    fn append_usage(
-        log: &ChatEventLog,
-        sequence: u64,
-        call: &str,
-        attempt: &str,
-    ) -> Result<(), String> {
-        use echo_agent::agent::{AgentEvent, EventEnvelope, EventIdentity};
-        let payload = AgentEvent::LlmUsage {
-            model: "fixture-model".into(),
-            prompt_tokens: 10,
-            completion_tokens: 5,
-            total_tokens: 15,
-            cached_prompt_tokens: 0,
-            cache_creation_prompt_tokens: 0,
-            usage_reported: true,
-            observation: Some(echo_agent::agent::ModelCallObservation {
-                call_id: call.into(),
-                attempt_id: attempt.into(),
-                outcome: echo_agent::agent::ModelCallOutcome::Completed,
-                request_duration_ms: 1200,
-                first_output_ms: Some(400),
-                last_output_ms: Some(1200),
-                output_samples: 2,
-                timing_comparable: true,
-            }),
-        };
-        let identity = EventIdentity::for_chat(Some(CONVERSATION.to_string()), TURN, TURN, None)
-            .and_then(|identity| identity.with_execution_id("retention-execution"))
-            .map_err(|error| error.to_string())?;
-        let envelope = EventEnvelope::new(&identity, sequence, None, payload)
-            .map_err(|error| error.to_string())?;
-        log.append(
-            WORKSPACE,
-            Some(CONVERSATION),
-            TURN,
-            ChatDriverEvent::Agent(Box::new(envelope)),
-        )
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-    }
-
-    fn table_count(store: &ChatEventStore, table: &str) -> Result<usize, String> {
-        let sql = format!("SELECT COUNT(*) FROM {table}");
-        read_business(store.database(), |connection| {
-            connection
-                .query_row(&sql, [], |row| row.get::<_, i64>(0))
-                .map_err(|error| storage_error("count retention test table", error))
-        })
-        .map(|count| usize::try_from(count).unwrap_or(0))
-        .map_err(|error| error.to_string())
-    }
-
-    fn usage_row_count(store: &ChatEventStore) -> Result<usize, String> {
-        table_count(store, "echo_agent_chat_usage")
-    }
-
-    #[test]
-    fn prune_conversation_retention_is_one_transaction_and_returns_floor() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
-            .map_err(|error| error.to_string())?;
-        for _ in 0..8 {
-            append_status(&log)?;
-        }
-        let store = log.store.get().map_err(|error| error.to_string())?;
-        let before_generation = store
-            .current_generation(WORKSPACE, CONVERSATION)
-            .map_err(|error| error.to_string())?;
-        let before_head = store
-            .latest_change_position(WORKSPACE, CONVERSATION)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(before_head, 8);
-
-        let prune = store
-            .prune_conversation_retention(WORKSPACE, CONVERSATION, 3, 0)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(prune.deleted_changes, 5);
-        assert_eq!(prune.retained_changes, 3);
-        assert_eq!(prune.retained_floor, Some(6));
-        assert_eq!(prune.deleted_usage, 0);
-
-        // Pruning neither advances the authoritative head nor rotates generation.
-        assert_eq!(
-            store
-                .latest_change_position(WORKSPACE, CONVERSATION)
-                .map_err(|error| error.to_string())?,
-            before_head
-        );
-        assert_eq!(
-            store
-                .current_generation(WORKSPACE, CONVERSATION)
-                .map_err(|error| error.to_string())?,
-            before_generation
-        );
-        let events = store
-            .read_changes(WORKSPACE, CONVERSATION, 0, 100)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(
-            events
-                .iter()
-                .map(|event| event.sequence)
-                .collect::<Vec<_>>(),
-            vec![6, 7, 8]
-        );
-
-        // A second prune sees the truthful floor from the table, not a cached count.
-        let again = store
-            .prune_conversation_retention(WORKSPACE, CONVERSATION, 3, 0)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(again.deleted_changes, 0);
-        assert_eq!(again.retained_changes, 3);
-        assert_eq!(again.retained_floor, Some(6));
-        Ok(())
-    }
-
-    #[test]
-    fn retention_prune_failure_rolls_back_changes_and_usage_together() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
-            .map_err(|error| error.to_string())?;
-        for _ in 0..6 {
-            append_status(&log)?;
-        }
-        for index in 1..=4_u64 {
-            append_usage(
-                &log,
-                index,
-                &format!("retention-call-{index}"),
-                &format!("retention-attempt-{index}"),
-            )?;
-        }
-        let store = log.store.get().map_err(|error| error.to_string())?;
-        let before_sequences = store
-            .read_changes(WORKSPACE, CONVERSATION, 0, 100)
-            .map_err(|error| error.to_string())?
-            .iter()
-            .map(|event| event.sequence)
-            .collect::<Vec<_>>();
-        let usage_before = usage_row_count(store)?;
-        assert!(usage_before > 0, "fixture must write usage rows");
-
-        let database = store.database().clone();
-        database
-            .transaction_blocking(None, |transaction| {
-                transaction
-                    .execute_batch(
-                        "CREATE TRIGGER reject_chat_usage_prune BEFORE DELETE ON echo_agent_chat_usage
-                         BEGIN SELECT RAISE(ABORT, 'usage prune rejected'); END;",
-                    )
-                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
-                Ok(())
-            })
-            .map_err(|error| error.to_string())?;
-
-        // The change delete runs first inside the transaction; the usage delete
-        // aborts it. Nothing may remain partially pruned.
-        assert!(
-            store
-                .prune_conversation_retention(WORKSPACE, CONVERSATION, 2, 1)
-                .is_err(),
-            "the aborted usage delete must fail the whole prune"
-        );
-        let after_failure = store
-            .read_changes(WORKSPACE, CONVERSATION, 0, 100)
-            .map_err(|error| error.to_string())?
-            .iter()
-            .map(|event| event.sequence)
-            .collect::<Vec<_>>();
-        assert_eq!(after_failure, before_sequences);
-        assert_eq!(usage_row_count(store)?, usage_before);
-        assert_eq!(
-            store
-                .latest_change_position(WORKSPACE, CONVERSATION)
-                .map_err(|error| error.to_string())?,
-            before_sequences.len() as u64
-        );
-
-        database
-            .transaction_blocking(None, |transaction| {
-                transaction
-                    .execute_batch("DROP TRIGGER reject_chat_usage_prune")
-                    .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
-                Ok(())
-            })
-            .map_err(|error| error.to_string())?;
-
-        let prune = store
-            .prune_conversation_retention(WORKSPACE, CONVERSATION, 3, 1)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(prune.retained_changes, 3);
-        assert_eq!(prune.deleted_changes, before_sequences.len() - 3);
-        assert_eq!(prune.retained_usage, 1);
-        assert_eq!(prune.deleted_usage, usage_before - 1);
-        assert_eq!(
-            prune.retained_floor,
-            Some(before_sequences[before_sequences.len() - 3])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn retention_prune_keeps_publication_control_and_turn_rows() -> Result<(), String> {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let log = ChatEventLog::open(temp.path(), ChatEventRetention::default())
-            .map_err(|error| error.to_string())?;
-        for _ in 0..6 {
-            append_status(&log)?;
-        }
-        let store = log.store.get().map_err(|error| error.to_string())?;
-        let tables = [
-            "echo_agent_chat_publication",
-            "echo_agent_chat_control",
-            "echo_agent_chat_turn",
-        ];
-        let before = tables
-            .iter()
-            .map(|table| table_count(store, table))
-            .collect::<Result<Vec<_>, _>>()?;
-        assert!(
-            before.iter().all(|count| *count > 0),
-            "fixture must hold publication/control/turn rows: {before:?}"
-        );
-        store
-            .prune_conversation_retention(WORKSPACE, CONVERSATION, 2, 0)
-            .map_err(|error| error.to_string())?;
-        let after = tables
-            .iter()
-            .map(|table| table_count(store, table))
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(
-            after, before,
-            "retention only prunes chat_change/chat_usage; publication, control and turn stay"
-        );
-        assert!(
-            store
-                .publication(WORKSPACE, CONVERSATION, "coverage")
-                .map_err(|error| error.to_string())?
-                .is_some(),
-            "the coverage position authority must survive retention"
-        );
-        Ok(())
-    }
-}
+#[path = "retention/retention_tests.rs"]
+mod retention_tests;

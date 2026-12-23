@@ -111,6 +111,7 @@ pub(super) async fn read_content_bounded(
         ));
     }
     let control = state
+        .workspace_access()
         .workspace_control_for_generation(workspace_id, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -145,6 +146,7 @@ pub(super) async fn read_content_bounded(
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     state
+        .workspace_access()
         .workspace_control_for_generation(workspace_id, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;

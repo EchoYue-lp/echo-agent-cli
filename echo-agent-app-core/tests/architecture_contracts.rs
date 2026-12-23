@@ -422,7 +422,7 @@ fn late_result_after_settlement_tombstone_and_event_deletion_keeps_original_resu
         .map_err(|error| anyhow!("04d[C3] op=tombstone: remove_conversation(conv-2): {error}"))?;
     let deletion_records = scalar_i64(
         &f.database,
-        "SELECT COUNT(*) FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='deletion'",
+        "SELECT COUNT(*) FROM echo_product_task_record WHERE run_id=?1 AND record_kind='deletion'",
         RUN_LATER,
     )?;
     ensure!(

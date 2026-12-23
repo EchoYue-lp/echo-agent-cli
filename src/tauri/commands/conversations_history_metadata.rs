@@ -158,6 +158,7 @@ pub(in crate::tauri::commands::conversations) async fn read_nodes(
     }
     ensure_response_budget(&selectors)?;
     let control = state
+        .workspace_access()
         .workspace_control_for_generation(workspace, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -201,6 +202,7 @@ pub(in crate::tauri::commands::conversations) async fn read_nodes(
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     state
+        .workspace_access()
         .workspace_control_for_generation(workspace, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -241,6 +243,7 @@ pub(in crate::tauri::commands::conversations) async fn read_page(
         return Err(IpcError::Validation("metadata游标不能为空".into()));
     }
     let control = state
+        .workspace_access()
         .workspace_control_for_generation(workspace, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -302,6 +305,7 @@ pub(in crate::tauri::commands::conversations) async fn read_page(
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     state
+        .workspace_access()
         .workspace_control_for_generation(workspace, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;

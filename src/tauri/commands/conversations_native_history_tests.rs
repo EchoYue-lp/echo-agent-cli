@@ -1653,6 +1653,7 @@ mod resource_chain_acceptance {
         let app = AppFixture::open_sqlite(fixture_root, registry, log_path, &project).await?;
         let control = app
             .app
+            .workspace_access()
             .workspace_control_for_scope(workspace.id.as_str())
             .await?;
         let runtime = control.runtime();
@@ -2260,7 +2261,10 @@ mod resource_chain_acceptance {
         app: &Arc<core::AppState>,
         workspace: &str,
     ) -> anyhow::Result<std::sync::Weak<dyn ConversationStore>> {
-        let control = app.workspace_control_for_scope(workspace).await?;
+        let control = app
+            .workspace_access()
+            .workspace_control_for_scope(workspace)
+            .await?;
         let store = control
             .runtime()
             .conversation_store()
@@ -2325,7 +2329,10 @@ mod resource_chain_acceptance {
         // The aggregate lifecycle fixture keeps the original task and order;
         // only this private child future's storage moves off its poll frame.
         Box::pin(async move {
-            let control = app.workspace_control_for_scope(workspace).await?;
+            let control = app
+                .workspace_access()
+                .workspace_control_for_scope(workspace)
+                .await?;
             let generation = control.generation();
             let prefix = if let Some(rows) = original_rows {
                 // 仅重用原token结构；owned execute仍重读source并完整核验publication。
@@ -2451,7 +2458,10 @@ mod resource_chain_acceptance {
             .get("id")
             .and_then(serde_json::Value::as_str)
             .context("缺target conversation")?;
-        let control = app.workspace_control_for_scope(workspace).await?;
+        let control = app
+            .workspace_access()
+            .workspace_control_for_scope(workspace)
+            .await?;
         let runtime = control.runtime();
         let store = runtime.conversation_store().context("target store缺失")?;
         let rows = store.get_messages(conversation).await?;
@@ -2903,6 +2913,7 @@ mod resource_chain_acceptance {
         let source_run_before = {
             let control = app
                 .app
+                .workspace_access()
                 .workspace_control_for_scope(source.id.as_str())
                 .await?;
             let task = control
@@ -3011,6 +3022,7 @@ mod resource_chain_acceptance {
         {
             let control = app
                 .app
+                .workspace_access()
                 .workspace_control_for_scope(source.id.as_str())
                 .await?;
             let task = control
@@ -3069,6 +3081,7 @@ mod resource_chain_acceptance {
         {
             let control = app
                 .app
+                .workspace_access()
                 .workspace_control_for_scope(target.id.as_str())
                 .await?;
             let pool = control.runtime().pool().context("refork source pool缺失")?;

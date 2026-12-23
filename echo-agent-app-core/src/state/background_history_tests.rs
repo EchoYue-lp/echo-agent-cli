@@ -77,7 +77,7 @@ pub(crate) async fn fixture(
 }
 
 pub(crate) async fn assert_dialogue(state: &AppState, conversation: &str) -> anyhow::Result<()> {
-    let runtime = state.current_control_runtime().await?;
+    let runtime = state.workspace_access().current_control_runtime().await?;
     let store = super::sqlite::conversation_store(runtime.business_database())?;
     let page = store
         .get_dialogue_history_page(

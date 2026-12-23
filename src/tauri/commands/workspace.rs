@@ -139,6 +139,7 @@ async fn switch_opened_workspace_with_connection(
     expected_generation: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     let transition = app_state
+        .workspace_service()
         .switch_workspace_registered_with_connection(
             workspace_id.clone(),
             connection_id,
@@ -147,12 +148,16 @@ async fn switch_opened_workspace_with_connection(
         .await
         .map_err(|error| IpcError::Internal(format!("Failed to switch workspace: {error}")))?;
     tracing::info!(workspace = %workspace_id, "Switched workspace via IPC");
-    let workspace = app_state.current_workspace().await.ok_or_else(|| {
-        IpcError::Internal(format!(
-            "Workspace transition for '{}' completed without publishing a current workspace",
-            workspace_id
-        ))
-    })?;
+    let workspace = app_state
+        .workspace_access()
+        .current_workspace()
+        .await
+        .ok_or_else(|| {
+            IpcError::Internal(format!(
+                "Workspace transition for '{}' completed without publishing a current workspace",
+                workspace_id
+            ))
+        })?;
     Ok(serde_json::json!({
         "success": true,
         "workspace": workspace,
@@ -201,12 +206,14 @@ pub async fn create_workspace(
         Some(source) => {
             state
                 .app_state
+                .workspace_service()
                 .create_project_workspace_owned(&name, ws_kind, source)
                 .await
         }
         None => {
             state
                 .app_state
+                .workspace_service()
                 .create_workspace_owned(&name, ws_kind, root.map(std::path::PathBuf::from))
                 .await
         }
@@ -243,12 +250,14 @@ pub async fn create_and_switch_workspace(
         Some(source) => {
             state
                 .app_state
+                .workspace_service()
                 .create_project_workspace_owned(&name, workspace_kind, source)
                 .await
         }
         None => {
             state
                 .app_state
+                .workspace_service()
                 .create_workspace_owned(&name, workspace_kind, root.map(std::path::PathBuf::from))
                 .await
         }
@@ -287,7 +296,7 @@ pub async fn get_default_root(
 pub async fn get_current_workspace(
     state: tauri::State<'_, TauriState>,
 ) -> Result<serde_json::Value, IpcError> {
-    match state.app_state.current_workspace().await {
+    match state.app_state.workspace_access().current_workspace().await {
         Some(ws) => Ok(serde_json::json!({
             "workspace": ws,
             "active": true,
@@ -325,6 +334,7 @@ pub async fn exit_workspace(
 ) -> Result<serde_json::Value, IpcError> {
     let transition = state
         .app_state
+        .workspace_service()
         .exit_workspace()
         .await
         .map_err(|error| IpcError::Internal(error.to_string()))?;
@@ -340,6 +350,7 @@ pub async fn delete_workspace(
 
     state
         .app_state
+        .workspace_service()
         .delete_workspace_owned(&ws_id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -468,6 +479,7 @@ pub async fn link_project(
 
     match state
         .app_state
+        .workspace_service()
         .link_workspace_project_owned(&ws_id, project_path)
         .await
     {

@@ -244,6 +244,7 @@ async fn versioned_task(
     let workspace = task_workspace_id(&snapshot.task).map_err(IpcError::Validation)?;
     state
         .app_state
+        .workspace_access()
         .validate_scheduler_workspace_id(&workspace)
         .map_err(IpcError::Validation)?;
     Ok(VersionedTask {
@@ -290,6 +291,7 @@ pub(super) async fn managed_task(state: &TauriState, id: &str) -> Result<CronTas
     let workspace = task_workspace_id(&task).map_err(IpcError::Validation)?;
     state
         .app_state
+        .workspace_access()
         .validate_scheduler_workspace_id(&workspace)
         .map_err(IpcError::Validation)?;
     Ok(task)
@@ -381,6 +383,7 @@ async fn attach_recent_notifications(
         }
         let store = state
             .app_state
+            .workspace_access()
             .chat_runtime_for_scope(&entry.workspace)
             .await
             .ok()
@@ -473,6 +476,7 @@ pub async fn add_scheduler_task(
     let workspace_id = workspace_id.unwrap_or_else(|| "global".to_string());
     state
         .app_state
+        .workspace_access()
         .validate_scheduler_workspace_id(&workspace_id)
         .map_err(IpcError::Validation)?;
     let spec =
@@ -679,6 +683,7 @@ pub async fn run_scheduler_task(
                     .and_then(|value| serde_json::from_value::<SchedulerOccurrenceRef>(value).ok());
                 let store = state
                     .app_state
+                    .workspace_access()
                     .chat_runtime_for_scope(&guard.workspace)
                     .await
                     .ok()
@@ -840,6 +845,7 @@ pub async fn read_scheduler_history(
         {
             let store = state
                 .app_state
+                .workspace_access()
                 .chat_runtime_for_scope(&scope)
                 .await
                 .ok()

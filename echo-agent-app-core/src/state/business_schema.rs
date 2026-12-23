@@ -6,10 +6,8 @@
 //!
 //! Conventions every registered domain must follow:
 //!
-//! - table names use the `echo_agent_` prefix and are created with
-//!   `CREATE TABLE IF NOT EXISTS` exactly as designed in
-//!   `docs/supreme/specs/2026-11-12T1749-SQLite会话存储与输出去重/chapters/
-//!   01-数据库表设计.md`;
+//! - 格式 12 中应用负责 echo_product_*，执行内核负责 echo_exec_*。
+//!   共享内容池、元数据和可独立使用的框架组件沿用各自的表。
 //! - current business state is a real row set, never a single whole-domain
 //!   snapshot blob; only non-relational detail lives in a content reference;
 //! - business rows, content references and the original operation receipt are
@@ -23,7 +21,10 @@ use echo_agent::{
     sqlite::{SqliteDatabase, rusqlite::Connection},
 };
 
+use crate::scheduler::schedule_sqlite::{NOTIFICATION_TABLES, SCHEDULE_TABLES};
+
 const APPLICATION_DDL: &[&str] = &[
+    echo_agent::sqlite::EXECUTION_DDL,
     super::transcript::TRANSCRIPT_DDL,
     super::transcript::COMPACT_IM_OUTPUT_DDL,
     super::runtime::CHECKPOINT_DDL,
@@ -32,8 +33,6 @@ const APPLICATION_DDL: &[&str] = &[
     crate::conversation_deletion::CONVERSATION_DELETE_OPERATION_DDL,
     crate::agent_router::AGENT_ROUTER_DDL,
     crate::chat_event_log::CHAT_EVENT_DDL,
-    echo_agent::delivery::DELIVERY_DDL,
-    crate::scheduler::schedule_sqlite::SCHEDULE_DDL,
     echo_agent::evolution::MUTATION_OPERATION_DDL,
     echo_agent::evolution::CHANGE_ENTRY_DDL,
     crate::evolution::sqlite_ops::EVIDENCE_CANDIDATE_DDL,
@@ -45,7 +44,10 @@ const APPLICATION_DDL: &[&str] = &[
 ];
 
 pub(super) fn create_application_schema(connection: &Connection) -> StorageResult<()> {
-    for ddl in APPLICATION_DDL {
+    for ddl in APPLICATION_DDL.iter().copied().chain([
+        NOTIFICATION_TABLES.ddl().as_str(),
+        SCHEDULE_TABLES.ddl().as_str(),
+    ]) {
         connection.execute_batch(ddl).map_err(schema_error)?;
     }
     Ok(())
@@ -80,6 +82,25 @@ pub(super) fn validate_application_schema(connection: &Connection) -> StorageRes
         if actual.get(name) != Some(definition) {
             return Err(MemoryError::Unsupported(format!(
                 "Echo SQLite business schema is missing or incompatible at {name}"
+            ))
+            .into());
+        }
+    }
+    // 基础四表由 SqliteDatabase 在注册前创建。额外的旧产品表或另一套执行表都不得并存。
+    for (name, (kind, _)) in &actual {
+        if kind == "table"
+            && !expected.contains_key(name)
+            && !matches!(
+                name.as_str(),
+                "sqlite_sequence"
+                    | "echo_agent_database_metadata"
+                    | "echo_agent_content_blob"
+                    | "echo_agent_content_hash_window"
+                    | "echo_agent_memory_kv_head"
+            )
+        {
+            return Err(MemoryError::Unsupported(format!(
+                "unexpected table in Echo application schema: {name}"
             ))
             .into());
         }
@@ -158,7 +179,7 @@ pub(crate) fn ensure_business_schema(database: &SqliteDatabase) -> anyhow::Resul
     // delivery must exist before schedule_occurrence, and mutation operations
     // before the change entries that point at them.
     crate::chat_event_log::ensure_chat_event_schema(database)?;
-    echo_agent::delivery::ensure_delivery_schema(database)?;
+    NOTIFICATION_TABLES.ensure(database)?;
     crate::scheduler::ensure_schedule_schema(database)?;
     echo_agent::evolution::ensure_evolution_schema(database)?;
     crate::evolution::ensure_evolution_schema(database)?;

@@ -9,7 +9,7 @@ impl ExtensionControlService {
 
     async fn context(&self, state: &AppState) -> anyhow::Result<ScopedExtensionControl> {
         state
-            .current_extension_control()
+            .extensions().current_extension_control()
             .await
             .map_err(anyhow::Error::new)
     }
@@ -21,7 +21,7 @@ impl ExtensionControlService {
     ) -> anyhow::Result<ScopedExtensionControl> {
         match runtime {
             Some(runtime) => state
-                .extension_control_for_runtime(runtime)
+                .extensions().extension_control_for_runtime(runtime)
                 .await
                 .map_err(anyhow::Error::new),
             None => self.context(state).await,
@@ -153,7 +153,7 @@ impl ExtensionControlService {
         runtime: Option<&ScopedChatRuntime>,
     ) -> anyhow::Result<PluginMutationReceipt> {
         let control = self.scoped_context(state, runtime).await?;
-        let targets = state.extension_runtime_targets().await?;
+        let targets = state.extensions().extension_runtime_targets().await?;
         let authority_scope = control
             .runtime()
             .execution_scope()
@@ -211,7 +211,7 @@ impl ExtensionControlService {
         scope: echo_agent::plugin::PluginScope,
     ) -> anyhow::Result<PluginMutationReceipt> {
         let control = self.scoped_context(state, runtime).await?;
-        let targets = state.extension_runtime_targets().await?;
+        let targets = state.extensions().extension_runtime_targets().await?;
         let authority_scope = control
             .runtime()
             .execution_scope()
@@ -272,7 +272,7 @@ impl ExtensionControlService {
         keep_data: bool,
     ) -> anyhow::Result<PluginMutationReceipt> {
         let control = self.scoped_context(state, runtime).await?;
-        let targets = state.extension_runtime_targets().await?;
+        let targets = state.extensions().extension_runtime_targets().await?;
         let authority_scope = control
             .runtime()
             .execution_scope()
@@ -332,7 +332,7 @@ impl ExtensionControlService {
         enabled: bool,
     ) -> anyhow::Result<PluginMutationReceipt> {
         let control = self.scoped_context(state, runtime).await?;
-        let targets = state.extension_runtime_targets().await?;
+        let targets = state.extensions().extension_runtime_targets().await?;
         let authority_scope = control
             .runtime()
             .execution_scope()
@@ -397,7 +397,7 @@ impl ExtensionControlService {
         values: HashMap<String, serde_json::Value>,
     ) -> anyhow::Result<PluginMutationReceipt> {
         let control = self.scoped_context(state, runtime).await?;
-        let targets = state.extension_runtime_targets().await?;
+        let targets = state.extensions().extension_runtime_targets().await?;
         let authority_scope = control
             .runtime()
             .execution_scope()
@@ -810,7 +810,7 @@ impl ExtensionControlService {
         state: &Arc<AppState>,
         config: echo_agent::mcp::McpConfigFile,
     ) -> Result<u64, crate::mcp_config_runtime::McpConfigRuntimeError> {
-        let targets = state.extension_runtime_targets().await.map_err(|error| {
+        let targets = state.extensions().extension_runtime_targets().await.map_err(|error| {
             crate::mcp_config_runtime::McpConfigRuntimeError::Validation(error.to_string())
         })?;
         let flow = state
@@ -826,7 +826,7 @@ impl ExtensionControlService {
             flow,
             async move {
                 let _mutation = service.mutation.lock().await;
-                let generation = state.replace_mcp_config_owned(&targets, config).await?;
+                let generation = state.plugins.replace_mcp_config_owned(&targets, config).await?;
                 state.plugins.mcp_health.write().await.clear();
                 Ok(generation)
             },
@@ -841,7 +841,7 @@ impl ExtensionControlService {
         name: String,
         entry: echo_agent::mcp::McpServerEntry,
     ) -> Result<u64, crate::mcp_config_runtime::McpConfigRuntimeError> {
-        let targets = state.extension_runtime_targets().await.map_err(|error| {
+        let targets = state.extensions().extension_runtime_targets().await.map_err(|error| {
             crate::mcp_config_runtime::McpConfigRuntimeError::Validation(error.to_string())
         })?;
         let flow = state
@@ -858,7 +858,7 @@ impl ExtensionControlService {
             async move {
                 let _mutation = service.mutation.lock().await;
                 let generation = state
-                    .upsert_mcp_server_owned(&targets, name.clone(), entry)
+                    .plugins.upsert_mcp_server_owned(&targets, name.clone(), entry)
                     .await?;
                 service.clear_mcp_health_for_server(&state, &name).await;
                 Ok(generation)
@@ -873,7 +873,7 @@ impl ExtensionControlService {
         state: &Arc<AppState>,
         name: &str,
     ) -> Result<u64, crate::mcp_config_runtime::McpConfigRuntimeError> {
-        let targets = state.extension_runtime_targets().await.map_err(|error| {
+        let targets = state.extensions().extension_runtime_targets().await.map_err(|error| {
             crate::mcp_config_runtime::McpConfigRuntimeError::Validation(error.to_string())
         })?;
         let name = name.to_string();
@@ -890,7 +890,7 @@ impl ExtensionControlService {
             flow,
             async move {
                 let _mutation = service.mutation.lock().await;
-                let generation = state.remove_mcp_server_owned(&targets, &name).await?;
+                let generation = state.plugins.remove_mcp_server_owned(&targets, &name).await?;
                 service.clear_mcp_health_for_server(&state, &name).await;
                 Ok(generation)
             },
@@ -1089,7 +1089,7 @@ impl ExtensionControlService {
             .map_err(|error| SkillMutationError::BeforeCommit(error.to_string()))?;
 
         let mut target_receipts = Vec::new();
-        match state.extension_runtime_targets().await {
+        match state.extensions().extension_runtime_targets().await {
             Ok(targets) => {
                 for target in targets.iter() {
                     let workspace_generation = target.workspace_generation().to_string();
@@ -1659,7 +1659,7 @@ impl ExtensionControlService {
         state: &Arc<AppState>,
         name: &str,
     ) -> anyhow::Result<u64> {
-        let targets = state.extension_runtime_targets().await?;
+        let targets = state.extensions().extension_runtime_targets().await?;
         let name = name.to_string();
         let flow = state
             .session
@@ -1673,7 +1673,7 @@ impl ExtensionControlService {
             async move {
                 let _mutation = service.mutation.lock().await;
                 let generation = state
-                    .set_mcp_server_enabled_owned(&targets, &name, true)
+                    .plugins.set_mcp_server_enabled_owned(&targets, &name, true)
                     .await
                     .map_err(anyhow::Error::new)?;
                 service.clear_mcp_health_for_server(&state, &name).await;
@@ -1689,7 +1689,7 @@ impl ExtensionControlService {
         state: &Arc<AppState>,
         name: &str,
     ) -> anyhow::Result<u64> {
-        let targets = state.extension_runtime_targets().await?;
+        let targets = state.extensions().extension_runtime_targets().await?;
         let name = name.to_string();
         let flow = state
             .session
@@ -1703,7 +1703,7 @@ impl ExtensionControlService {
             async move {
                 let _mutation = service.mutation.lock().await;
                 let generation = state
-                    .set_mcp_server_enabled_owned(&targets, &name, false)
+                    .plugins.set_mcp_server_enabled_owned(&targets, &name, false)
                     .await
                     .map_err(anyhow::Error::new)?;
                 service.clear_mcp_health_for_server(&state, &name).await;

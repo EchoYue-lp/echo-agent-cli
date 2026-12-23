@@ -88,7 +88,7 @@ impl LlmClient for RetryRootModel {
 fn call_snapshot(database: &SqliteDatabase) -> Value {
     let observed = database.read_blocking(None, |connection| {
         let mut statement=connection.prepare(
-            "SELECT record_id,status,position FROM echo_agent_task_record WHERE record_kind='agent_invocation' ORDER BY record_id LIMIT 2",
+            "SELECT record_id,status,position FROM echo_product_task_record WHERE record_kind='agent_invocation' ORDER BY record_id LIMIT 2",
         ).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
         let values=statement.query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Vec<u8>>(2)?)))
             .map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?

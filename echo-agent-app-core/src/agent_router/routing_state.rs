@@ -7,7 +7,7 @@ use echo_agent::sqlite::rusqlite::{
 };
 
 pub(crate) const AGENT_ROUTER_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS echo_agent_agent_inbox_target (
+CREATE TABLE IF NOT EXISTS echo_product_agent_inbox_target (
     scope_id TEXT NOT NULL,
     workspace_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
@@ -15,14 +15,14 @@ CREATE TABLE IF NOT EXISTS echo_agent_agent_inbox_target (
     PRIMARY KEY (scope_id, workspace_id, conversation_id),
     UNIQUE (scope_id, target_key)
 );
-CREATE TABLE IF NOT EXISTS echo_agent_agent_group (
+CREATE TABLE IF NOT EXISTS echo_product_agent_group (
     scope_id TEXT NOT NULL,
     group_id TEXT NOT NULL,
     name TEXT NOT NULL,
     payload_content_id TEXT NOT NULL REFERENCES echo_agent_content_blob(content_id),
     PRIMARY KEY (scope_id, group_id)
 );
-CREATE INDEX IF NOT EXISTS idx_agent_group_name ON echo_agent_agent_group(scope_id, name, group_id);
+CREATE INDEX IF NOT EXISTS idx_agent_group_name ON echo_product_agent_group(scope_id, name, group_id);
 "#;
 
 pub(crate) fn ensure_agent_router_schema(
@@ -91,7 +91,7 @@ impl AgentRoutingMetadata {
         self.transaction(|transaction| {
             transaction
                 .execute(
-                    "INSERT INTO echo_agent_agent_inbox_target
+                    "INSERT INTO echo_product_agent_inbox_target
                          (scope_id, workspace_id, conversation_id, target_key)
                      VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(scope_id, workspace_id, conversation_id) DO NOTHING",
@@ -111,7 +111,7 @@ impl AgentRoutingMetadata {
         self.read(|connection| {
             let mut statement = connection
                 .prepare(
-                    "SELECT workspace_id, conversation_id FROM echo_agent_agent_inbox_target
+                    "SELECT workspace_id, conversation_id FROM echo_product_agent_inbox_target
                      WHERE scope_id = ?1 ORDER BY workspace_id, conversation_id",
                 )
                 .map_err(routing_failure)?;
@@ -136,7 +136,7 @@ impl AgentRoutingMetadata {
         self.read(|connection| {
             connection
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM echo_agent_agent_inbox_target
+                    "SELECT EXISTS(SELECT 1 FROM echo_product_agent_inbox_target
                      WHERE scope_id = ?1 AND workspace_id = ?2 AND conversation_id = ?3)",
                     routing_params![
                         self.scope_id,
@@ -155,13 +155,13 @@ impl AgentRoutingMetadata {
             // owned by the shared content store, just as in DeliveryStore::purge.
             transaction
                 .execute(
-                    "DELETE FROM echo_agent_delivery WHERE scope_id = ?1 AND target_key = ?2",
+                    "DELETE FROM echo_product_notification_obligation WHERE scope_id = ?1 AND target_key = ?2",
                     routing_params![self.scope_id, agent_address_key(target)],
                 )
                 .map_err(routing_failure)?;
             transaction
                 .execute(
-                    "DELETE FROM echo_agent_agent_inbox_target
+                    "DELETE FROM echo_product_agent_inbox_target
                  WHERE scope_id = ?1 AND workspace_id = ?2 AND conversation_id = ?3",
                     routing_params![
                         self.scope_id,
@@ -177,13 +177,13 @@ impl AgentRoutingMetadata {
     fn purge_workspace(&self, workspace: &WorkspaceId) -> Result<(), AgentRouterError> {
         self.transaction(|transaction| {
             transaction.execute(
-                "DELETE FROM echo_agent_delivery WHERE scope_id = ?1 AND target_key IN
-                 (SELECT target_key FROM echo_agent_agent_inbox_target
+                "DELETE FROM echo_product_notification_obligation WHERE scope_id = ?1 AND target_key IN
+                 (SELECT target_key FROM echo_product_agent_inbox_target
                   WHERE scope_id = ?1 AND workspace_id = ?2)",
                 routing_params![self.scope_id, workspace.as_str()],
             ).map_err(routing_failure)?;
             transaction.execute(
-                "DELETE FROM echo_agent_agent_inbox_target WHERE scope_id = ?1 AND workspace_id = ?2",
+                "DELETE FROM echo_product_agent_inbox_target WHERE scope_id = ?1 AND workspace_id = ?2",
                 routing_params![self.scope_id, workspace.as_str()],
             ).map_err(routing_failure)?;
             Ok(())
@@ -197,7 +197,7 @@ impl AgentRoutingMetadata {
     ) -> Result<Option<AgentGroup>, AgentRouterError> {
         let row: Option<(String, String)> = connection
             .query_row(
-                "SELECT name, payload_content_id FROM echo_agent_agent_group
+                "SELECT name, payload_content_id FROM echo_product_agent_group
              WHERE scope_id = ?1 AND group_id = ?2",
                 routing_params![self.scope_id, group_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -238,7 +238,7 @@ impl AgentRoutingMetadata {
                 .map_err(routing_failure)?;
         transaction
             .execute(
-                "INSERT INTO echo_agent_agent_group(scope_id, group_id, name, payload_content_id)
+                "INSERT INTO echo_product_agent_group(scope_id, group_id, name, payload_content_id)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(scope_id, group_id) DO UPDATE
                  SET name = excluded.name, payload_content_id = excluded.payload_content_id",
@@ -251,7 +251,7 @@ impl AgentRoutingMetadata {
     fn list_groups(&self) -> Result<Vec<AgentGroup>, AgentRouterError> {
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT group_id FROM echo_agent_agent_group WHERE scope_id = ?1 ORDER BY name, group_id",
+                "SELECT group_id FROM echo_product_agent_group WHERE scope_id = ?1 ORDER BY name, group_id",
             ).map_err(routing_failure)?;
             let ids = statement.query_map(routing_params![self.scope_id], |row| row.get::<_, String>(0))
                 .map_err(routing_failure)?.collect::<Result<Vec<_>, _>>().map_err(routing_failure)?;
@@ -311,7 +311,7 @@ impl AgentRoutingMetadata {
             }
             let changed = transaction
                 .execute(
-                    "DELETE FROM echo_agent_agent_group WHERE scope_id = ?1 AND group_id = ?2",
+                    "DELETE FROM echo_product_agent_group WHERE scope_id = ?1 AND group_id = ?2",
                     routing_params![self.scope_id, group_id],
                 )
                 .map_err(routing_failure)?;

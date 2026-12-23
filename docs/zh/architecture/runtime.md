@@ -2,11 +2,11 @@
 
 ## 当前模块归属
 
-2026-12-19 的专项拆分保留同一执行链。`state/composition.rs` 负责应用装配，`state/workspace_service.rs` 负责显式作用域访问，`state/agent_control.rs` 负责控制工具绑定，`state/shutdown.rs` 负责先停止接纳再等待原 owner。`AppState` 保留原兼容门面。
+应用通过 `state/composition.rs` 装配 `AppState`，并在启动时安装工具和恢复各工作区。模型配置、会话、工具、任务与 Agent 操作由[领域服务](../adr/0083-thin-host-execution-kernel.md)执行。`WorkspaceAccess` 核验作用域，`WorkspaceService` 在原串行边界内切换工作区。`state/shutdown.rs` 先关闭接纳，再等待实际执行者完成收尾。
 
 `channel_runtime` 将命令、消息接纳、会话、执行、恢复和发送生命周期分开。`chat_driver/preparation.rs` 捕获执行准备信息，`settlement.rs` 复用原运行结算。`chat_event_log/retention.rs` 组织保留与维护，工具详情查询与诊断摘要沿各自权威读取。模块拆分没有新增执行循环、调度器或终态来源。
 
-真实组合根先安装定时任务与 Agent 控制能力，再开放 cron 绑定。持久作用域由工作区、数据库身份和产品数据代次组成，界面代次另行校验。`capture_scope` 当前接入渠道，其余入口继续使用显式作用域访问。已接纳操作不会随前台选择切换目标。统一验收状态与已知限制见 [ADR 0082](../adr/0082-architecture-boundaries.md)。下文保留既有合同及历史背景。
+真实组合根先安装定时任务与 Agent 控制能力，再开放 cron 绑定。持久作用域由工作区、数据库身份和产品数据代次组成，界面代次另行校验。渠道通过 `WorkspaceAccess::capture` 捕获原作用域，其余入口继续使用显式作用域访问。已接纳操作不会随前台选择切换目标。此前的职责划分见 [ADR 0082](../adr/0082-architecture-boundaries.md)。下文保留既有合同及历史背景。
 
 2026-11-18 当前执行合同：Echo 采用已确认的个人桌面轻量设计。主 Agent 根据真实结果判断完成，取消通用 Goal/Review/产物证明门禁；原执行路径保存 Run/ToolCall/子调用结果，UI、Trace、异步通知不拥有终态。Todo 按 conversation 共享跨 Run，同一会话新 Run 可继续更新；失去 owner 的旧活动运行标 Interrupted，新 Run 接续，不重发未知写入。保权限、角色/深度、HITL、实际 EOF、原 scope/数据库/产品代际、raw/approved、opaque/native 与必要入口去重。默认备份只含 SQLite 和应用托管文件，外部项目/用户库/远端为依赖。包在恢复安装时完整校验；安装后普通可写根不对照旧快照 SHA、不新增全量启动扫描，历史文件按清单在读取时校验。Framework 独立可选 DAG/存储合同保留。源码与验收仍进行中，旧段落中的通用证明/精确续跑要求及旧通过数字仅保历史切点。详见[ADR 0072](../adr/0072-personal-desktop-lightweight-execution.md)。
 
@@ -107,26 +107,18 @@ machine-code分类helper：正式PlanTask经原exact-claim interruption及settle
 历史理解并按需调整计划；原文、输入身份与必要上下文继续沿原journal和reader恢复，
 不再要求独立意图模型或统一强制的有效要求/计划/验收更新流水线。
 
-## AgentRouter 阶段交接
+## AgentRouter 投递与恢复
 
-AgentRouter 直接使用公开的 typed
-`echo_agent::delivery::DeliveryLedger<Journal, AgentAddress, AgentMessage>`。journal、
-checkpoint、claim、cursor、settlement、FIFO、retry 和 retention 都是 framework 的 typed record；
-活动路径不再有 app projection/reducer 或 wire conversion。AgentRouter 直接传递 framework
-`DeliveryTransition`，再通过 `DeliveryLedger::apply_prepared_with` 提交已校验的 event；应用
-callback 只负责物理 journal durability 与 reopen，EKO 不再定义一套 lifecycle command enum。
-`AppState` 仍负责 EKO endpoint 校验、
-live/cold runtime 选择、wake 调度、groups、retirement 和 surface policy。当前处于开发期，schema
-切换后旧本地 inbox 数据直接丢弃。
+`AgentDirectory` 负责查找目标、核实会话归属和维护协作组。`AgentDeliveryService` 经 `AgentRouter` 接纳消息，唤醒原工作区的执行者，核对可见性并恢复未完成的投递。应用将原数据库与作用域绑定给框架 `DeliveryStore`。领取、每次物理尝试及结果共用同一份记录。旧执行者的迟到结果必须经过尝试身份核验，未知外部效果不能自动重发。
 
-状态：typed framework ledger 已成为唯一 delivery authority
+应用格式 12 使用独立的新数据根。旧库和旧的收件箱文件保留在原处，详见[持久化边界](persistence.md)。
 
 ## Agent 控制工具绑定
 
 工作区 Pool 复用宿主的工具目录和原生工具配额。每个会话的内置 `agent_tool` 使用该会话的上下文、角色注册表和执行器。实际 Turn 捕获同一执行器，用于活跃子调用的消息与中断。
 
 模型可见的十个 Agent 协作工具（list/inspect/message/followup/wait/interrupt/spawn/
-resume/handoff/group）由 `AppState` 绑定到每个执行 owner 自己的 ToolManager。绑定是
+resume/handoff/group）由 `state/agent_control.rs` 绑定到各执行者自己的 ToolManager。绑定是
 owner 生命周期内的初始化行为，而不是每次读取都重建的副作用：
 
 - 绑定身份同时包含 workspace 身份与 opaque generation、实际 `AgentHandle`、该 Agent

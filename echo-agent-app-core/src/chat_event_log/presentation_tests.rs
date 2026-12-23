@@ -942,9 +942,9 @@ fn malformed_current_presentation_is_rejected_without_replaying_changes() -> Res
                 serde_json::to_value(coverage).map_err(|error| error.to_string())?,
                 Some(2),
             )?;
-            read_business(&database,|connection|connection.query_row("SELECT source_content_id FROM echo_agent_chat_publication WHERE workspace_id='workspace' AND conversation_id='conversation' AND publication_key='coverage'",[],|row|row.get::<_,String>(0)).map_err(|error|ChatEventLogError::Storage(error.to_string()))).map_err(|error|error.to_string())?
+            read_business(&database,|connection|connection.query_row("SELECT source_content_id FROM echo_product_chat_projection WHERE workspace_id='workspace' AND conversation_id='conversation' AND publication_key='coverage'",[],|row|row.get::<_,String>(0)).map_err(|error|ChatEventLogError::Storage(error.to_string()))).map_err(|error|error.to_string())?
         } else {
-            let id=read_business(&database,|connection|connection.query_row("SELECT source_content_id FROM echo_agent_chat_publication WHERE workspace_id='workspace' AND conversation_id='conversation' AND publication_key LIKE 'activity-body:%' ORDER BY publication_key DESC LIMIT 1",[],|row|row.get::<_,String>(0)).map_err(|error|ChatEventLogError::Storage(error.to_string()))).map_err(|error|error.to_string())?;
+            let id=read_business(&database,|connection|connection.query_row("SELECT source_content_id FROM echo_product_chat_projection WHERE workspace_id='workspace' AND conversation_id='conversation' AND publication_key LIKE 'activity-body:%' ORDER BY publication_key DESC LIMIT 1",[],|row|row.get::<_,String>(0)).map_err(|error|ChatEventLogError::Storage(error.to_string()))).map_err(|error|error.to_string())?;
             write_business(&database,|connection|{
                 connection.execute("UPDATE echo_agent_content_blob SET payload=zeroblob(byte_length) WHERE content_id=?1",echo_agent::sqlite::rusqlite::params![id]).map_err(|error|ChatEventLogError::Storage(error.to_string()))?;Ok(())
             }).map_err(|error|error.to_string())?;

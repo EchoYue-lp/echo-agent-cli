@@ -135,7 +135,7 @@ pub(super) async fn channel_input_scopes(
     default: &crate::state::ScopedChatRuntime,
 ) -> Result<(Vec<ChannelInputScope>, bool), String> {
     let mut scopes = std::collections::BTreeMap::new();
-    let global = state.global_chat_runtime();
+    let global = state.workspace_access().global_chat_runtime();
     let global = if default.execution_scope().workspace_id() == "global" {
         default
     } else {
@@ -163,6 +163,7 @@ pub(super) async fn channel_input_scopes(
         }
         let generation = workspace.opaque_product_data_generation();
         match state
+            .workspace_access()
             .channel_chat_events_for_generation(workspace.id.as_str(), &generation)
             .await
         {

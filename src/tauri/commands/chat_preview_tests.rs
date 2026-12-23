@@ -376,6 +376,7 @@ async fn real_preview_wire(workspace_case: bool) -> Result<()> {
     if let Some(pool) = &pool {
         lifecycle.bind_pool(pool.clone());
         let (workspace, created) = state
+            .workspace_service()
             .create_workspace_owned(
                 "Current preview workspace",
                 api::workspace::WorkspaceKind::General,
@@ -386,14 +387,17 @@ async fn real_preview_wire(workspace_case: bool) -> Result<()> {
             created,
             "fresh workspace was not created by its original registry"
         );
-        let transition = state.switch_workspace_registered(workspace.id).await?;
+        let transition = state
+            .workspace_service()
+            .switch_workspace_registered(workspace.id)
+            .await?;
         ensure!(
             transition.status == api::state::WorkspaceTransitionStatus::Committed
                 && transition.degraded_subsystems.is_empty(),
             "original workspace transition did not settle its services: {transition:?}"
         );
     }
-    let workspace_dto = state.current_workspace().await;
+    let workspace_dto = state.workspace_access().current_workspace().await;
     ensure!(
         workspace_dto.is_some() == workspace_case,
         "actual current Workspace does not match this carrier"
@@ -411,6 +415,7 @@ async fn real_preview_wire(workspace_case: bool) -> Result<()> {
         "fresh root already owns a foreground turn"
     );
     let (captured, foreground) = state
+        .conversations()
         .begin_scoped_chat_turn_owned(ForegroundTurnSurface::Gui, CONVERSATION, TURN)
         .await?;
     let scope =
@@ -508,6 +513,7 @@ async fn real_preview_wire(workspace_case: bool) -> Result<()> {
         .clone()
         .context("original active input attempt")?;
     let (binding, source) = state
+        .conversations()
         .bind_initial_user_input(
             &captured,
             ConversationInputSource::Gui,
@@ -1365,8 +1371,8 @@ mod cancelled_preview_recovery {
         }
         let delivery_counts = database.read_blocking(None, |connection| {
             verify_foreign_keys(connection)?;
-            let deliveries: i64 = connection.query_row("SELECT count(*) FROM echo_agent_delivery", [], |row|row.get(0)).map_err(io_error)?;
-            let completed: i64 = connection.query_row("SELECT count(*) FROM echo_agent_task_run WHERE conversation_id=?1 AND status='completed'", [CONVERSATION], |row|row.get(0)).map_err(io_error)?;
+            let deliveries: i64 = connection.query_row("SELECT count(*) FROM echo_product_notification_obligation", [], |row|row.get(0)).map_err(io_error)?;
+            let completed: i64 = connection.query_row("SELECT count(*) FROM echo_product_task_run WHERE conversation_id=?1 AND status='completed'", [CONVERSATION], |row|row.get(0)).map_err(io_error)?;
             Ok((deliveries, completed))
         })?;
         ensure!(
@@ -1482,6 +1488,7 @@ mod cancelled_preview_recovery {
                 .clone(),
         );
         let (captured, foreground) = state
+            .conversations()
             .begin_scoped_chat_turn_owned(ForegroundTurnSurface::Gui, CONVERSATION, TURN)
             .await?;
         let scope = ChatPreviewScope::capture(&captured, CONVERSATION.into())
@@ -1538,6 +1545,7 @@ mod cancelled_preview_recovery {
             .clone()
             .context("original cancelled-preview input attempt")?;
         let (binding, source) = state
+            .conversations()
             .bind_initial_user_input(
                 &captured,
                 ConversationInputSource::Gui,

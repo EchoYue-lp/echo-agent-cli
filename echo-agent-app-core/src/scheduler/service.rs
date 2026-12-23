@@ -1,12 +1,8 @@
-//! 格式 11 的任务控制。
+//! 格式 12 的任务控制。
 //!
-//! 05b：定义、控制修订、启停与退休走 05a 的 `SchedulerRunner::compare_and_apply`
-//! 与 `run_once_if_current`（sqlite definitions 模式）。通知绑定仍留在现有 YAML
-//! 配置；本文件保留 03d 的暂停、未决检查与显式启用限制——**没有**同库
-//! `binding_revision`，复合编辑继续拒绝，不假装原子（见 05b handoff）。
-//!
-//! 所有管理规则集中在这里；`tools.rs` 只把 `ToolParameters` 转成 typed input
-//! 并完成 HITL，`tools/selection.rs` 只负责提问。
+//! 定义、控制修订、启停与退役统一通过框架的行级定义事务。手动触发锁内复核版本。
+//! 通知绑定保存在原 YAML 配置中，改变目标前检查暂停状态和未结算记录。
+//! 跨介质的复合编辑一律拒绝。工具只解析参数和发起人工选择。
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -18,7 +14,7 @@ use echo_agent::scheduler::{
     CronTaskEdit, DefinitionChange, DefinitionError, ExpectedDefinition, HostChange,
     SchedulerEditError,
 };
-use echo_agent::tools::{ToolParameters, ToolResult};
+use echo_agent::tools::ToolResult;
 use serde_json::{Map, Value, json};
 
 use super::management::{self, SchedulerTaskView};
@@ -29,7 +25,7 @@ use super::notifications::{
 use super::tools::SchedulerNotificationPort;
 use super::tools::schema::{
     CreateInput, PauseInput, ScheduleSpec, SelectorInput, TaskSelector, UpdateInput,
-    normalize_schedule, parse_create, parse_pause, parse_selector_input, parse_update,
+    normalize_schedule,
 };
 use super::{
     CronTask, CronTaskStatus, SchedulerRunner, is_plugin_monitor_task, set_task_workspace_metadata,
@@ -323,26 +319,18 @@ impl ScheduleService {
         task: CronTask,
         cancel: &CancellationToken,
     ) -> Result<(), String> {
-        let change = DefinitionChange::Create(task.clone());
+        let change = DefinitionChange::Create(task);
         match self
             .runner
             .compare_and_apply::<(), _>(change, cancel.clone(), unchanged_host)
             .await
         {
             Ok(_) => Ok(()),
-            // 旧构造器（嵌入/旧测试）仍保留原写入口；生产由 I 接 sqlite definitions 模式。
-            Err(DefinitionError::Unsupported) => self
-                .runner
-                .add_task(task)
-                .await
-                .map_err(|error| format!("create scheduled task: {error}")),
             Err(error) => Err(definition_error_message(error)),
         }
     }
 
-    /// Update one observed definition through 05a's compare_and_apply. On old
-    /// constructors (no authoritative row mode) it keeps the 03d entry point so
-    /// embeddings/tests do not break; production never takes that branch.
+    /// 只在已观察的定义版本上提交一次。缺少行级版本保护时不能回退为无条件写入。
     async fn apply_edit_checked(
         &self,
         task: CronTask,
@@ -350,7 +338,6 @@ impl ScheduleService {
         cancel: &CancellationToken,
     ) -> Result<CronTask, SchedulerEditError> {
         check_cancel(cancel).map_err(|_| SchedulerEditError::Closed)?;
-        let legacy_edit = edit.clone();
         let change = DefinitionChange::Update {
             expected: ExpectedDefinition::from_task(&task),
             edit: Some(edit),
@@ -362,7 +349,6 @@ impl ScheduleService {
             .await
         {
             Ok(receipt) => Ok(receipt.current.unwrap_or(task)),
-            Err(DefinitionError::Unsupported) => self.runner.edit_task(task, legacy_edit).await,
             Err(error) => Err(definition_error_to_edit(error)),
         }
     }
@@ -385,24 +371,11 @@ impl ScheduleService {
             .await
         {
             Ok(receipt) => Ok(receipt.current.unwrap_or(task)),
-            Err(DefinitionError::Unsupported) => {
-                if !self
-                    .runner
-                    .set_status(&task.id, status)
-                    .await
-                    .map_err(|error| format!("{UNKNOWN} ({error})"))?
-                {
-                    return Err(CHANGED.into());
-                }
-                self.task_by_id(&task.id)
-                    .await
-                    .map_err(|error| error.to_string())
-            }
             Err(error) => Err(definition_error_message(error)),
         }
     }
 
-    /// Format 11 cannot commit a YAML binding change together with the
+    /// Format 12 cannot commit a YAML binding change together with the
     /// definition. To invalidate a stale resume request before rebinding an
     /// already disabled task, declare a host-only change: 05a bumps
     /// control_revision without changing the definition generation. This is a
@@ -424,20 +397,6 @@ impl ScheduleService {
             .await
         {
             Ok(receipt) => Ok(receipt.current.unwrap_or(task)),
-            Err(DefinitionError::Unsupported) => {
-                let status = task.status;
-                if !self
-                    .runner
-                    .set_status(&task.id, status)
-                    .await
-                    .map_err(|error| format!("{UNKNOWN} ({error})"))?
-                {
-                    return Err(CHANGED.into());
-                }
-                self.task_by_id(&task.id)
-                    .await
-                    .map_err(|error| error.to_string())
-            }
             Err(error) => Err(definition_error_message(error)),
         }
     }
@@ -455,22 +414,9 @@ impl ScheduleService {
             .await
         {
             Ok(_) => Ok(()),
-            Err(DefinitionError::Unsupported) => {
-                if !self
-                    .runner
-                    .remove_task_exact(&task.id)
-                    .await
-                    .map_err(|error| format!("{UNKNOWN} ({error})"))?
-                {
-                    return Err(CHANGED.into());
-                }
-                Ok(())
-            }
             Err(error) => Err(definition_error_message(error)),
         }
     }
-
-    // ── 03d public API (kept as compatibility wrappers for U/05d) ──────────
 
     /// 桌面编辑不得覆盖内部 metadata。工具只在更换时间输入时替换 schedule_kind。
     pub async fn edit_definition(
@@ -516,15 +462,6 @@ impl ScheduleService {
             })?
     }
 
-    pub async fn set_enabled(
-        &self,
-        expected: &CronTask,
-        enabled: bool,
-    ) -> Result<CronTask, String> {
-        self.set_enabled_checked(expected, enabled, &CancellationToken::new())
-            .await
-    }
-
     pub(super) async fn set_enabled_checked(
         &self,
         expected: &CronTask,
@@ -558,11 +495,6 @@ impl ScheduleService {
             .await?
     }
 
-    pub async fn remove_definition(&self, expected: &CronTask) -> Result<(), String> {
-        self.remove_checked(expected, &CancellationToken::new())
-            .await
-    }
-
     pub(super) async fn remove_checked(
         &self,
         expected: &CronTask,
@@ -580,25 +512,11 @@ impl ScheduleService {
             .await?
     }
 
-    /// 只校验调用资格。原 runner 在自己的锁内检查启用状态并分配 occurrence。
-    /// 05b：真正的版本闸门由 `run_now` 的 `run_once_if_current` 完成；本方法
-    /// 仅为 05d 切换前的旧 Tauri 调用保留。
+    /// 校验手动触发的原定义和目标。执行时 runner 在锁内再次核对控制修订与启用状态。
     pub async fn check_manual(&self, expected: &CronTask) -> Result<(), String> {
         let _permit = self.permit(expected)?;
         let task = self.current(expected).await?;
         self.verify_destination(&task).await
-    }
-
-    /// 旧 AppState 接口没有控制修订。保留原定义与已观察的配置版本，禁止跨任务复用。
-    pub async fn configure_legacy_notification(
-        &self,
-        request: SchedulerNotificationRequest,
-    ) -> Result<SchedulerNotificationOutcome, String> {
-        let task = self
-            .task_by_id(&request.task_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.configure_notification(&task, request).await
     }
 
     pub async fn configure_notification(
@@ -656,7 +574,7 @@ impl ScheduleService {
             .commit(async move {
                 check_cancel(&cancel)?;
                 // 显式解除允许先暂停。原本已暂停的任务先推进控制修订并查未决触发，
-                // 拒绝时不推进修订。格式 11 下改绑仍是分步：暂停 → 清/改 YAML
+                // 拒绝时不推进修订。格式 12 下改绑仍是分步：暂停 → 清/改 YAML
                 // → 重新验证 → 显式启用；这里不承诺同库原子提交。
                 let needs_pause = task.status == CronTaskStatus::Enabled;
                 let mut paused = if needs_pause {
@@ -705,7 +623,7 @@ impl ScheduleService {
     }
 
     async fn require_quiescent(&self, id: &str) -> Result<(), String> {
-        // 11 没有独立的持久绑定版本。暂停阻止新准入，未决记录覆盖所有旧代次。
+        // 通知配置没有独立的持久绑定版本。暂停阻止新准入，未决记录覆盖所有旧代次。
         // 扫描触顶不能用一页证明没有其他记录，拒绝当前操作且不等待回调。
         const LIMIT: usize = 256;
         let store = self.runner.schedule_store();
@@ -941,7 +859,7 @@ impl ScheduleService {
         };
         if edit.is_some() && notify.is_some() {
             bail!(
-                "non_atomic_update: 格式 11 不能同时提交定义与通知变更。请由用户确认后分步暂停、解除旧绑定、修改任务、设置新目标，最后显式启用。"
+                "non_atomic_update: 格式 12 不能同时提交定义与通知变更。请由用户确认后分步暂停、解除旧绑定、修改任务、设置新目标，最后显式启用。"
             );
         }
         if let Some(edit) = edit {
@@ -1171,71 +1089,6 @@ impl ScheduleService {
             }
         }
     }
-
-    // ── compatibility adapters: ToolParameters + ChatResources ─────────────
-    // Old 03d tool tests and any remaining callers keep these; the six Agent
-    // tools now parse in `tools/schema.rs` and call the typed methods above.
-
-    #[allow(dead_code)]
-    pub(crate) async fn create(
-        &self,
-        params: ToolParameters,
-        resources: &ChatResources,
-    ) -> anyhow::Result<ToolResult> {
-        let input = parse_create(&params)?;
-        let caller = ScheduleCaller::from_chat_resources(resources);
-        self.create_schedule(input, &caller).await
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn update(
-        &self,
-        params: ToolParameters,
-        resources: &ChatResources,
-    ) -> anyhow::Result<ToolResult> {
-        let input = parse_update(&params)?;
-        let caller = ScheduleCaller::from_chat_resources(resources);
-        self.update_schedule(input, &caller).await
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn pause(
-        &self,
-        params: ToolParameters,
-        resources: &ChatResources,
-    ) -> anyhow::Result<ToolResult> {
-        let input = parse_pause(&params)?;
-        let caller = ScheduleCaller::from_chat_resources(resources);
-        self.set_paused(input, &caller).await
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn delete(
-        &self,
-        params: ToolParameters,
-        resources: &ChatResources,
-    ) -> anyhow::Result<ToolResult> {
-        let input = parse_selector_input(&params)?;
-        let caller = ScheduleCaller::from_chat_resources(resources);
-        self.delete_schedule(input, &caller).await
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn run(
-        &self,
-        params: ToolParameters,
-        resources: &ChatResources,
-    ) -> anyhow::Result<ToolResult> {
-        let input = parse_selector_input(&params)?;
-        let caller = ScheduleCaller::from_chat_resources(resources);
-        self.run_schedule(input, &caller).await
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn list(&self, resources: &ChatResources) -> anyhow::Result<ToolResult> {
-        let caller = ScheduleCaller::from_chat_resources(resources);
-        self.list_schedules(&caller).await
-    }
 }
 
 fn schedule_kind_map(task: &CronTask) -> Option<String> {
@@ -1338,23 +1191,19 @@ fn task_brief(view: &SchedulerTaskView, binding: &BindingSummary) -> Value {
 // the same compare_and_apply authority as user tasks, but bypass the ordinary
 // management surface (which hides/rejects `plugin-*` ids). Host snapshots for
 // plugins are the explicit `kind: none` value; no notification binding is
-// required. Old constructors keep the legacy add/remove entry points.
+// required. All monitor mutations use the same revision-checked transaction.
 
 /// Create or replace-by-rollback one plugin monitor definition.
 pub(crate) async fn apply_plugin_monitor_create(
     runner: &Arc<SchedulerRunner>,
     task: CronTask,
 ) -> Result<(), String> {
-    let change = DefinitionChange::Create(task.clone());
+    let change = DefinitionChange::Create(task);
     match runner
         .compare_and_apply::<(), _>(change, CancellationToken::new(), unchanged_host)
         .await
     {
         Ok(_) => Ok(()),
-        Err(DefinitionError::Unsupported) => runner
-            .add_task(task)
-            .await
-            .map_err(|error| error.to_string()),
         Err(error) => Err(definition_error_message(error)),
     }
 }
@@ -1379,10 +1228,6 @@ pub(crate) async fn apply_plugin_monitor_retire(
         .await
     {
         Ok(_) => Ok(true),
-        Err(DefinitionError::Unsupported) => runner
-            .remove_task_exact(task_id)
-            .await
-            .map_err(|error| error.to_string()),
         Err(DefinitionError::NotFound { .. }) => Ok(false),
         Err(error) => Err(definition_error_message(error)),
     }

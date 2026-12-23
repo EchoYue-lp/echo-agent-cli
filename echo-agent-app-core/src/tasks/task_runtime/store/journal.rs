@@ -1,6 +1,4 @@
-// Canonical TaskRuntime owner over current SQLite business rows. Necessary
-// event history is written with the same transaction and never rebuilds current
-// state. The retired file adapter is compiled only for isolated mechanism tests.
+// 当前业务行和原回执在同一写事务提交。历史只用于有界查询，不重建业务状态。
 
 use std::path::PathBuf;
 
@@ -8,8 +6,7 @@ use chrono::{DateTime, Utc};
 use echo_agent::state::journal::{CheckpointApplyStatus, JournalDurabilityStatus};
 use sha2::{Digest, Sha256};
 
-use super::history_projection::HistoryProjectionApplyStatus;
-use super::run_authority::RuntimeJournalEvent;
+use super::business_tables::records::RuntimeJournalEvent;
 use super::types::*;
 
 /// Error returned by store operations. Kept separate from `anyhow::Error`
@@ -47,8 +44,8 @@ pub enum StoreError {
     GoalUpdateRejected { run_id: String, reason: String },
     #[error("requirement skip rejected for run {run_id}: {reason}")]
     RequirementSkipRejected { run_id: String, reason: String },
-    #[error("file shadow: {0}")]
-    Shadow(#[from] super::file_shadow::ShadowError),
+    #[error("任务记录读取或写入失败: {0}")]
+    Shadow(#[from] super::business_tables::records::ShadowError),
     #[error("run {run_id} has unresolved recovery barriers: {details}")]
     RecoveryBlocked { run_id: String, details: String },
     #[error("exact resume outcome is unknown for run {run_id}: {details}")]

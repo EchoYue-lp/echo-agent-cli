@@ -1,7 +1,7 @@
 //! 无图存储仍执行原 current/CAS/receipt/source 约束；旧图源码与断言映射见r101归档。
-use super::super::run_authority::RuntimeJournalEvent;
 use super::super::types::{RuntimeEventKind, TaskRunStatus};
 use super::authority::{SqliteRunAuthority, TaskRuntimeCommand};
+use super::records::RuntimeJournalEvent;
 use super::{ensure_task_runtime_schema, validate_task_runtime_schema};
 use anyhow::Result;
 use echo_agent::sqlite::{CODEC_JSON, DatabaseKind, SqliteDatabase, encode_sequence};
@@ -66,12 +66,12 @@ fn schema_creation_is_idempotent_and_matches_the_designed_tables() -> Result<()>
         validate_task_runtime_schema(connection).map_err(error)?;
         let graph:i64=connection.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('echo_agent_plan_task','echo_agent_task_dependency','echo_agent_subagent_run')",[],|row|row.get(0)).map_err(error)?;
         assert_eq!(graph,0);
-        for table in ["echo_agent_task_run","echo_agent_task_record","echo_agent_work_todo","echo_agent_task_operation_receipt"] {
+        for table in ["echo_product_task_run","echo_product_task_record","echo_product_task_todo","echo_product_task_operation_receipt"] {
             let columns=connection.prepare(&format!("PRAGMA table_info({table})")).map_err(error)?
                 .query_map([],|row|row.get::<_,String>(1)).map_err(error)?.collect::<std::result::Result<Vec<_>,_>>().map_err(error)?;
             assert!(!columns.iter().any(|column|["task_id","subagent_run_id","plan_revision","claim_id"].contains(&column.as_str())));
         }
-        let todo_columns=connection.prepare("PRAGMA table_info(echo_agent_work_todo)").map_err(error)?
+        let todo_columns=connection.prepare("PRAGMA table_info(echo_product_task_todo)").map_err(error)?
             .query_map([],|row|row.get::<_,String>(1)).map_err(error)?
             .collect::<std::result::Result<Vec<_>,_>>().map_err(error)?;
         assert_eq!(
@@ -86,7 +86,7 @@ fn schema_creation_is_idempotent_and_matches_the_designed_tables() -> Result<()>
             ]
         );
         let todo_fk: String = connection.query_row(
-            "SELECT \"table\" FROM pragma_foreign_key_list('echo_agent_work_todo') WHERE \"from\"='payload_content_id'",
+            "SELECT \"table\" FROM pragma_foreign_key_list('echo_product_task_todo') WHERE \"from\"='payload_content_id'",
             [], |row| row.get(0),
         ).map_err(error)?;
         assert_eq!(todo_fk, "echo_agent_content_blob");
@@ -108,7 +108,7 @@ fn session_todo_key_is_conversation_scoped_and_uses_the_original_content_pool() 
             .map_err(error)?;
         let row = |conversation: &str, todo: &str, status: &str, revision: Vec<u8>, content: &str| {
             connection.execute(
-                "INSERT INTO echo_agent_work_todo(conversation_id,todo_id,status,revision,payload_content_id,updated_at) VALUES(?1,?2,?3,?4,?5,'2026-11-17T00:00:00Z')",
+                "INSERT INTO echo_product_task_todo(conversation_id,todo_id,status,revision,payload_content_id,updated_at) VALUES(?1,?2,?3,?4,?5,'2026-11-17T00:00:00Z')",
                 echo_agent::sqlite::rusqlite::params![conversation,todo,status,revision,content],
             ).map_err(error)
         };
@@ -156,8 +156,8 @@ fn session_todo_key_is_conversation_scoped_and_uses_the_original_content_pool() 
 fn old_graph_partial_or_wrong_shape_is_rejected_without_rewriting_original() -> Result<()> {
     for ddl in [
         "CREATE TABLE echo_agent_plan_task(task_id TEXT)",
-        "CREATE TABLE echo_agent_task_run(run_id TEXT PRIMARY KEY)",
-        "CREATE TABLE echo_agent_task_record(run_id TEXT,task_id TEXT)",
+        "CREATE TABLE echo_product_task_run(run_id TEXT PRIMARY KEY)",
+        "CREATE TABLE echo_product_task_record(run_id TEXT,task_id TEXT)",
     ] {
         let database = database()?;
         database.transaction_blocking(None, |connection| {
@@ -190,7 +190,7 @@ fn save_reopen_recovers_the_same_current_state_without_replay() -> Result<()> {
     database.transaction_blocking(None, |connection| {
         connection
             .execute(
-                "DELETE FROM echo_agent_task_record WHERE record_kind='event'",
+                "DELETE FROM echo_product_task_record WHERE record_kind='event'",
                 [],
             )
             .map(|_| ())
@@ -229,7 +229,7 @@ fn plain_continuation_config_restores_without_an_operation_receipt() -> Result<(
         ).map_err(error)?;
         let ids = connection
             .query_row(
-                "SELECT group_concat(operation_id) FROM echo_agent_task_operation_receipt WHERE run_id = 'run'",
+                "SELECT group_concat(operation_id) FROM echo_product_task_operation_receipt WHERE run_id = 'run'",
                 [],
                 |row| row.get::<_, String>(0),
             )
@@ -299,7 +299,7 @@ fn deleted_runs_do_not_resurrect_and_keep_original_evidence() -> Result<()> {
     database.read_blocking(None, |connection| {
         let events: i64 = connection
             .query_row(
-                "SELECT count(*) FROM echo_agent_task_record WHERE record_kind='event'",
+                "SELECT count(*) FROM echo_product_task_record WHERE record_kind='event'",
                 [],
                 |row| row.get(0),
             )
@@ -337,7 +337,7 @@ fn replay_rejects_original_receipt_with_rebound_operation_identity() -> Result<(
     original.apply(command("create", vec![run_created("run")])?)?;
     database.transaction_blocking(None,|connection|{
         let body=echo_agent::sqlite::put_json(connection,CODEC_JSON,&serde_json::json!({"run_id":"another-run","operation_id":"create","operation_kind":"test","resulting_revision":1,"head_sequence":1,"applied_sequences":[1]}))?;
-        connection.execute("UPDATE echo_agent_task_operation_receipt SET result_content_id=?1 WHERE run_id='run' AND operation_id='create'",[body]).map_err(error)?;Ok(())
+        connection.execute("UPDATE echo_product_task_operation_receipt SET result_content_id=?1 WHERE run_id='run' AND operation_id='create'",[body]).map_err(error)?;Ok(())
     })?;
     assert!(
         original
@@ -357,11 +357,11 @@ fn canonical_foreign_current_payloads_and_authority_head_are_rejected() -> Resul
         }
         database.transaction_blocking(None,|connection|{
             match corruption {
-                "run"=>{connection.execute("UPDATE echo_agent_task_run SET payload_content_id=(SELECT payload_content_id FROM echo_agent_task_run WHERE run_id='two') WHERE run_id='one'",[]).map_err(error)?;},
-                "authority"=>{connection.execute("UPDATE echo_agent_task_record SET position=?1 WHERE run_id='one' AND record_kind='authority'",[encode_sequence(9).to_vec()]).map_err(error)?;},
-                "residual"=>{connection.execute("UPDATE echo_agent_task_record SET payload_content_id=(SELECT payload_content_id FROM echo_agent_task_record WHERE run_id='two' AND record_kind='fold_residual') WHERE run_id='one' AND record_kind='fold_residual'",[]).map_err(error)?;},
-                "goal"=>{let other=echo_agent::sqlite::put_text(connection,"foreign Goal")?;connection.execute("UPDATE echo_agent_task_run SET goal_content_id=?1 WHERE run_id='one'",[other]).map_err(error)?;},
-                "sha"=>{connection.execute("UPDATE echo_agent_content_blob SET sha256=zeroblob(32) WHERE content_id=(SELECT payload_content_id FROM echo_agent_task_run WHERE run_id='one')",[]).map_err(error)?;},
+                "run"=>{connection.execute("UPDATE echo_product_task_run SET payload_content_id=(SELECT payload_content_id FROM echo_product_task_run WHERE run_id='two') WHERE run_id='one'",[]).map_err(error)?;},
+                "authority"=>{connection.execute("UPDATE echo_product_task_record SET position=?1 WHERE run_id='one' AND record_kind='authority'",[encode_sequence(9).to_vec()]).map_err(error)?;},
+                "residual"=>{connection.execute("UPDATE echo_product_task_record SET payload_content_id=(SELECT payload_content_id FROM echo_product_task_record WHERE run_id='two' AND record_kind='fold_residual') WHERE run_id='one' AND record_kind='fold_residual'",[]).map_err(error)?;},
+                "goal"=>{let other=echo_agent::sqlite::put_text(connection,"foreign Goal")?;connection.execute("UPDATE echo_product_task_goal SET goal_content_id=?1 WHERE run_id='one'",[other]).map_err(error)?;},
+                "sha"=>{connection.execute("UPDATE echo_agent_content_blob SET sha256=zeroblob(32) WHERE content_id=(SELECT payload_content_id FROM echo_product_task_run WHERE run_id='one')",[]).map_err(error)?;},
                 _=>{},
             }
             Ok(())
@@ -379,7 +379,7 @@ fn commit_failure_preserves_rows_receipts_and_full_content_transaction() -> Resu
     let database = database()?;
     ensure_task_runtime_schema(&database)?;
     let original = authority(&database, "run")?;
-    database.transaction_blocking(None,|connection|connection.execute_batch("CREATE TABLE echo_agent_commit_probe(id TEXT REFERENCES echo_agent_task_run(run_id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER refuse_actual_commit AFTER INSERT ON echo_agent_task_run BEGIN INSERT INTO echo_agent_commit_probe VALUES('missing-original-owner'); END;").map_err(error))?;
+    database.transaction_blocking(None,|connection|connection.execute_batch("CREATE TABLE echo_agent_commit_probe(id TEXT REFERENCES echo_product_task_run(run_id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER refuse_actual_commit AFTER INSERT ON echo_product_task_run BEGIN INSERT INTO echo_agent_commit_probe VALUES('missing-original-owner'); END;").map_err(error))?;
     let before: i64 = database.read_blocking(None, |connection| {
         connection
             .query_row("SELECT count(*) FROM echo_agent_content_blob", [], |row| {
@@ -395,7 +395,7 @@ fn commit_failure_preserves_rows_receipts_and_full_content_transaction() -> Resu
     assert_eq!(original.revision(), 0);
     assert!(original.run_state()?.is_none());
     database.read_blocking(None,|connection|{
-        let (runs,receipts,content):(i64,i64,i64)=connection.query_row("SELECT (SELECT count(*) FROM echo_agent_task_run),(SELECT count(*) FROM echo_agent_task_operation_receipt),(SELECT count(*) FROM echo_agent_content_blob)",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).map_err(error)?;
+        let (runs,receipts,content):(i64,i64,i64)=connection.query_row("SELECT (SELECT count(*) FROM echo_product_task_run),(SELECT count(*) FROM echo_product_task_operation_receipt),(SELECT count(*) FROM echo_agent_content_blob)",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).map_err(error)?;
         assert_eq!((runs,receipts,content),(0,0,before));Ok(())
     })?;
     Ok(())
@@ -408,7 +408,7 @@ fn cancelled_and_terminal_run_statuses_reject_late_or_stale_transitions() -> Res
     let original = authority(&database, "run")?;
     original.apply(command("create", vec![run_created("run")])?)?;
     let change = |from: &str, to: &str| {
-        super::super::run_authority::RuntimeJournalEvent::new(
+        super::records::RuntimeJournalEvent::new(
             "run",
             None,
             RuntimeEventKind::RunStatusChanged,
@@ -453,24 +453,24 @@ fn graph_current_record_and_missing_component_are_rejected_without_automatic_rec
     original.apply(command("create", vec![run_created("run")])?)?;
     database.transaction_blocking(None,|connection|{
         let body=echo_agent::sqlite::put_json(connection,CODEC_JSON,&serde_json::json!({"retired":"graph current"}))?;
-        connection.execute("INSERT INTO echo_agent_task_record(run_id,record_kind,record_id,status,position,payload_content_id) VALUES('run','plan_head','retired',NULL,?1,?2)",echo_agent::sqlite::rusqlite::params![encode_sequence(1).to_vec(),body]).map_err(error)?;Ok(())
+        connection.execute("INSERT INTO echo_product_task_record(run_id,record_kind,record_id,status,position,payload_content_id) VALUES('run','plan_head','retired',NULL,?1,?2)",echo_agent::sqlite::rusqlite::params![encode_sequence(1).to_vec(),body]).map_err(error)?;Ok(())
     })?;
     assert!(ensure_task_runtime_schema(&database).is_err());
     assert!(authority(&database, "run").is_err());
-    let (present,kinds):(bool,i64)=database.read_blocking(None,|connection|connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='echo_agent_plan_task'),(SELECT count(*) FROM echo_agent_task_record WHERE record_kind='plan_head')",[],|row|Ok((row.get(0)?,row.get(1)?))).map_err(error))?;
+    let (present,kinds):(bool,i64)=database.read_blocking(None,|connection|connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='echo_agent_plan_task'),(SELECT count(*) FROM echo_product_task_record WHERE record_kind='plan_head')",[],|row|Ok((row.get(0)?,row.get(1)?))).map_err(error))?;
     assert!(!present);
     assert_eq!(kinds, 1);
     let fresh = super::tests::database()?;
     fresh.transaction_blocking(None, |connection| {
         connection
-            .execute_batch("CREATE TABLE echo_agent_chat_control(original_current TEXT);")
+            .execute_batch("CREATE TABLE echo_product_chat_control(original_current TEXT);")
             .map_err(error)
     })?;
     assert!(ensure_task_runtime_schema(&fresh).is_err());
     let created: bool = fresh.read_blocking(None, |connection| {
         connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='echo_agent_task_run')",
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='echo_product_task_run')",
                 [],
                 |row| row.get(0),
             )
@@ -531,14 +531,17 @@ fn check_unrelated_conversation_runs(unrelated: usize) -> Result<()> {
     db.transaction_blocking(None, |connection| {
         let mut insert = connection
             .prepare(
-                "INSERT INTO echo_agent_task_run
+                "INSERT INTO echo_product_task_run
                  (run_id,workspace_id,conversation_id,status,visible_in_task_ui,revision,
-                  goal_content_id,goal_revision,payload_content_id,created_at,updated_at)
+                  payload_content_id,created_at,updated_at)
                  SELECT ?1,workspace_id,?2,status,visible_in_task_ui,revision,
-                        goal_content_id,goal_revision,?3,created_at,updated_at
-                 FROM echo_agent_task_run WHERE run_id='template'",
+                        ?3,created_at,updated_at
+                 FROM echo_product_task_run WHERE run_id='template'",
             )
             .map_err(error)?;
+        let mut insert_goal = connection.prepare(
+            "INSERT INTO echo_product_task_goal SELECT ?1,goal_content_id,goal_revision FROM echo_product_task_goal WHERE run_id='template'"
+        ).map_err(error)?;
         for index in 0..unrelated {
             template.run_id = format!("unrelated-{index}");
             template.conversation_id = format!("elsewhere-{index}");
@@ -549,6 +552,7 @@ fn check_unrelated_conversation_runs(unrelated: usize) -> Result<()> {
                     .map_err(error)?,
                 1
             );
+            assert_eq!(insert_goal.execute([&template.run_id]).map_err(error)?, 1);
             let owner = super::state::TaskRuntimeAuthorityRecord {
                 run_id: template.run_id.clone(),
                 conversation_id: template.conversation_id.clone(),
@@ -558,7 +562,7 @@ fn check_unrelated_conversation_runs(unrelated: usize) -> Result<()> {
             };
             let reference = echo_agent::sqlite::put_json(connection, CODEC_JSON, &owner)?;
             connection.execute(
-                "INSERT INTO echo_agent_task_record(run_id,record_kind,record_id,position,payload_content_id)
+                "INSERT INTO echo_product_task_record(run_id,record_kind,record_id,position,payload_content_id)
                  VALUES(?1,'authority','current',?2,?3)",
                 params![template.run_id, encode_sequence(1).to_vec(), reference],
             ).map_err(error)?;
@@ -572,8 +576,8 @@ fn check_unrelated_conversation_runs(unrelated: usize) -> Result<()> {
     db.transaction_blocking(None, |connection| {
         let damaged = connection
             .execute(
-                "UPDATE echo_agent_task_run SET payload_content_id=(
-                SELECT payload_content_id FROM echo_agent_task_run WHERE run_id='template'
+                "UPDATE echo_product_task_run SET payload_content_id=(
+                SELECT payload_content_id FROM echo_product_task_run WHERE run_id='template'
              ) WHERE run_id=?1",
                 [format!("unrelated-{}", unrelated.saturating_sub(1))],
             )
@@ -613,7 +617,7 @@ fn check_unrelated_conversation_runs(unrelated: usize) -> Result<()> {
     let count: i64 = db.read_blocking(None, |connection| {
         connection
             .query_row(
-                "SELECT COUNT(*) FROM echo_agent_task_record WHERE record_kind='deletion'",
+                "SELECT COUNT(*) FROM echo_product_task_record WHERE record_kind='deletion'",
                 [],
                 |row| row.get(0),
             )
@@ -637,7 +641,7 @@ fn deletion_rejects_displaced_conversation_before_any_run_is_removed() -> Result
         db.transaction_blocking(None, |connection| {
             let changed = connection
                 .execute(
-                    "UPDATE echo_agent_task_run SET conversation_id=?1
+                    "UPDATE echo_product_task_run SET conversation_id=?1
                  WHERE run_id='b-displaced' AND conversation_id=?2",
                     params![to, from],
                 )
@@ -658,7 +662,7 @@ fn deletion_rejects_displaced_conversation_before_any_run_is_removed() -> Result
         assert_eq!(broken, 0);
         let indexed: i64 = connection
             .query_row(
-                "SELECT count(*) FROM echo_agent_task_run WHERE workspace_id=?1 AND conversation_id='original'",
+                "SELECT count(*) FROM echo_product_task_run WHERE workspace_id=?1 AND conversation_id='original'",
                 [SCOPE], |row| row.get(0),
             )
             .map_err(error)?;
@@ -676,8 +680,8 @@ fn deletion_rejects_displaced_conversation_before_any_run_is_removed() -> Result
     db.read_blocking(None, |connection| {
         let changes: i64 = connection
             .query_row(
-                "SELECT (SELECT count(*) FROM echo_agent_task_record WHERE record_kind='deletion')
-                  + (SELECT count(*) FROM echo_agent_task_run WHERE revision<>?1)",
+                "SELECT (SELECT count(*) FROM echo_product_task_record WHERE record_kind='deletion')
+                  + (SELECT count(*) FROM echo_product_task_run WHERE revision<>?1)",
                 [encode_sequence(1).to_vec()],
                 |row| row.get(0),
             )
@@ -698,10 +702,10 @@ fn deletion_requires_a_verified_owner_without_expanding_conversation_queries() -
     use super::super::TaskRuntimeStore;
 
     for sql in [
-        "DELETE FROM echo_agent_task_record
+        "DELETE FROM echo_product_task_record
          WHERE run_id='elsewhere' AND record_kind='authority' AND record_id='current'",
         "UPDATE echo_agent_content_blob SET sha256=zeroblob(32) WHERE content_id=(
-             SELECT payload_content_id FROM echo_agent_task_record
+             SELECT payload_content_id FROM echo_product_task_record
              WHERE run_id='elsewhere' AND record_kind='authority' AND record_id='current')",
     ] {
         let db = database()?;
@@ -761,7 +765,7 @@ fn occurrence_lookup_caps_at_two_and_keeps_unavailable_distinct() -> Result<()> 
         db.transaction_blocking(None, |connection| {
             let changed = connection.execute(
                 "UPDATE echo_agent_content_blob SET sha256=zeroblob(32)
-                 WHERE content_id=(SELECT payload_content_id FROM echo_agent_task_run WHERE run_id=?1)",
+                 WHERE content_id=(SELECT payload_content_id FROM echo_product_task_run WHERE run_id=?1)",
                 [id],
             ).map_err(error)?;
             assert_eq!(changed, 1);
@@ -796,21 +800,21 @@ fn conversation_query_checks_goal_identity_digest_and_hash_windows() -> Result<(
     for (goal, corrupt) in [
         ("original".to_owned(),
          "UPDATE echo_agent_content_blob SET sha256=zeroblob(32)
-          WHERE content_id=(SELECT goal_content_id FROM echo_agent_task_run WHERE run_id='target')"),
+          WHERE content_id=(SELECT goal_content_id FROM echo_product_task_goal WHERE run_id='target')"),
         ("original".to_owned(),
-         "UPDATE echo_agent_task_run SET goal_content_id=(
-              SELECT goal_content_id FROM echo_agent_task_run WHERE run_id='other'
+         "UPDATE echo_product_task_goal SET goal_content_id=(
+              SELECT goal_content_id FROM echo_product_task_goal WHERE run_id='other'
           ) WHERE run_id='target'"),
         ("original".to_owned(),
-         "UPDATE echo_agent_task_run SET payload_content_id=(
-              SELECT payload_content_id FROM echo_agent_task_run WHERE run_id='other'
+         "UPDATE echo_product_task_run SET payload_content_id=(
+              SELECT payload_content_id FROM echo_product_task_run WHERE run_id='other'
           ) WHERE run_id='target'"),
         ("original".to_owned(),
          "INSERT INTO echo_agent_content_hash_window(content_id,window_index,byte_length,sha256)
-          SELECT payload_content_id,0,1,zeroblob(32) FROM echo_agent_task_run WHERE run_id='target'"),
+          SELECT payload_content_id,0,1,zeroblob(32) FROM echo_product_task_run WHERE run_id='target'"),
         ("x".repeat(70_000),
          "DELETE FROM echo_agent_content_hash_window WHERE window_index=0
-          AND content_id=(SELECT goal_content_id FROM echo_agent_task_run WHERE run_id='target')"),
+          AND content_id=(SELECT goal_content_id FROM echo_product_task_goal WHERE run_id='target')"),
     ] {
         // 长目标的派生文件也随本用例的隔离目录一起释放。
         let dir = tempfile::tempdir()?;
@@ -837,12 +841,12 @@ fn install_run_counters(db: &SqliteDatabase) -> Result<()> {
         c.execute_batch(
             "CREATE TEMP TABLE run_counts(headers INTEGER, full_headers INTEGER, facts INTEGER);
              INSERT INTO run_counts VALUES(0,0,0);
-             CREATE TEMP TRIGGER count_header AFTER UPDATE ON main.echo_agent_task_run
+             CREATE TEMP TRIGGER count_header AFTER UPDATE ON main.echo_product_task_run
              BEGIN UPDATE run_counts SET headers=headers+1; END;
              CREATE TEMP TRIGGER count_full_header
-             AFTER UPDATE OF payload_content_id ON main.echo_agent_task_run
+             AFTER UPDATE OF payload_content_id ON main.echo_product_task_run
              BEGIN UPDATE run_counts SET full_headers=full_headers+1; END;
-             CREATE TEMP TRIGGER count_fact AFTER UPDATE ON main.echo_agent_task_record
+             CREATE TEMP TRIGGER count_fact AFTER UPDATE ON main.echo_product_task_record
              BEGIN UPDATE run_counts SET facts=facts+1; END;",
         )
         .map_err(error)
@@ -867,8 +871,8 @@ fn run_write_counts(db: &SqliteDatabase) -> Result<RunWriteCounts> {
             "SELECT headers,full_headers,facts,
                 (SELECT count(*) FROM echo_agent_content_blob),
                 (SELECT coalesce(sum(byte_length),0) FROM echo_agent_content_blob),
-                (SELECT count(*) FROM echo_agent_task_record WHERE record_kind='event'),
-                (SELECT count(*) FROM echo_agent_task_operation_receipt)
+                (SELECT count(*) FROM echo_product_task_record WHERE record_kind='event'),
+                (SELECT count(*) FROM echo_product_task_operation_receipt)
              FROM temp.run_counts",
             [],
             |row| {
@@ -953,7 +957,7 @@ fn assert_format_11_bytes(db: &SqliteDatabase, run: &SqliteRunAuthority, count: 
         db.read_blocking(None, |c| {
             let reference: String = c
                 .query_row(
-                    "SELECT payload_content_id FROM echo_agent_task_record
+                    "SELECT payload_content_id FROM echo_product_task_record
                  WHERE run_id='run' AND record_kind=?1 AND record_id=?2",
                     echo_agent::sqlite::rusqlite::params![kind, key],
                     |r| r.get(0),
@@ -1009,7 +1013,7 @@ fn long_run_single_commits_measure_writes_and_recover_earliest_facts() -> Result
         db.transaction_blocking(None, |c| {
             let removed = c
                 .execute(
-                    "DELETE FROM echo_agent_task_record WHERE record_kind='event'",
+                    "DELETE FROM echo_product_task_record WHERE record_kind='event'",
                     [],
                 )
                 .map_err(error)?;
@@ -1111,7 +1115,7 @@ fn same_value_record_skips_only_exact_match_and_changed_header_is_written() -> R
             let changed:i64=c.query_row("SELECT changes()",[],|r|r.get(0)).map_err(error)?;
             assert_eq!(changed,changes);
         }
-        c.execute("DELETE FROM echo_agent_task_record WHERE run_id='run' AND record_id='probe' AND record_kind='artifact'",[]).map_err(error)?;
+        c.execute("DELETE FROM echo_product_task_record WHERE run_id='run' AND record_id='probe' AND record_kind='artifact'",[]).map_err(error)?;
         Ok(())
     })?;
     let transition = RuntimeJournalEvent::new(
@@ -1144,7 +1148,7 @@ fn failed_usage_receipt_rolls_back_borrowed_residual_and_retry_commits_once() ->
     let original = serde_json::to_value(run.run_state()?)?;
     let version = (run.revision(), run.head_sequence());
     db.transaction_blocking(None,|c| c.execute_batch(
-        "CREATE TEMP TRIGGER reject_usage_receipt BEFORE INSERT ON main.echo_agent_task_operation_receipt
+        "CREATE TEMP TRIGGER reject_usage_receipt BEFORE INSERT ON main.echo_product_task_operation_receipt
          WHEN NEW.operation_id='rejected-usage' BEGIN SELECT RAISE(ABORT,'injected usage receipt failure'); END;"
     ).map_err(error))?;
     let request =
@@ -1197,7 +1201,7 @@ fn plain_update_cannot_overwrite_a_displaced_run_header() -> Result<()> {
     db.transaction_blocking(None, |c| {
         let changed = c
             .execute(
-                "UPDATE echo_agent_task_run SET conversation_id='other' WHERE run_id='run'",
+                "UPDATE echo_product_task_run SET conversation_id='other' WHERE run_id='run'",
                 [],
             )
             .map_err(error)?;

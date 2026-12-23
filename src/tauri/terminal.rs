@@ -143,6 +143,7 @@ pub async fn create_terminal(
         }
         let project = state
             .app_state
+            .workspace_access()
             .project_resources_for_workspace(&workspace_id, &generation)
             .await
             .map_err(IpcError::from)?;

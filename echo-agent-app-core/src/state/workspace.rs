@@ -592,8 +592,9 @@ impl ScopedChatRuntime {
             .conversation_store
             .as_ref()
             .ok_or_else(|| "conversation store is unavailable".to_string())?;
-        let participant = echo_agent::memory::SqliteConversationTransaction::for_store(store.as_ref())
-            .ok_or_else(|| "Echo visibility requires a SQLite transcript owner".to_string())?;
+        let participant =
+            echo_agent::memory::SqliteConversationTransaction::for_store(store.as_ref())
+                .ok_or_else(|| "Echo visibility requires a SQLite transcript owner".to_string())?;
         let database = participant.database();
         if database.workspace_id() != Some(self.execution_scope.workspace_id()) {
             return Err("conversation database workspace identity mismatch".into());
@@ -1139,4 +1140,132 @@ fn exact_live_delivery_candidate(
     });
     let candidate = candidates.next()?;
     candidates.next().is_none().then_some(candidate)
+}
+
+impl WorkspaceState {
+    pub fn workspace_transition_in_progress(&self) -> bool {
+        self.transitioning
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(all(test, feature = "channels"))]
+    pub(crate) fn set_workspace_transition_for_test(&self, in_progress: bool) {
+        self.transitioning
+            .store(in_progress, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn park_next_workspace_transition(
+        &self,
+    ) -> Result<
+        (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ),
+        String,
+    > {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let mut barrier = self
+            .transition_test_barrier
+            .lock()
+            .map_err(|_| "workspace transition test barrier lock is poisoned".to_string())?;
+        if barrier.is_some() {
+            return Err("workspace transition test barrier is already installed".to_string());
+        }
+        *barrier = Some(WorkspaceTransitionTestBarrier {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        Ok((entered_rx, release_tx))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn park_next_workspace_control_acquire_for_test(
+        &self,
+    ) -> Result<
+        (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ),
+        String,
+    > {
+        self.runtimes.park_next_control_acquire()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn evict_workspace_runtime_if_idle_for_test(
+        &self,
+        workspace_id: &crate::workspace::WorkspaceId,
+    ) -> anyhow::Result<bool> {
+        self.runtimes.shutdown_and_evict_if_idle(workspace_id).await
+    }
+
+    fn begin_workspace_transition_marker(
+        &self,
+    ) -> anyhow::Result<WorkspaceTransitionMarker> {
+        if self
+            .transitioning
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            anyhow::bail!("workspace transition owner is already active");
+        }
+        Ok(WorkspaceTransitionMarker {
+            transitioning: Arc::clone(&self.transitioning),
+        })
+    }
+
+    /// Await the detached workspace settlement without tearing down its runtime.
+    ///
+    /// Application shutdown uses this boundary before joining ProductData flows
+    /// so an accepted transition settles while its workspace specialists remain
+    /// available.
+    pub(crate) async fn join_workspace_transition(&self) -> anyhow::Result<()> {
+        let mut settlement = self.settlement.lock().await;
+        let result = match settlement.as_mut() {
+            Some(handle) => await_workspace_settlement(handle).await.map(|_| ()),
+            None => Ok(()),
+        };
+        settlement.take();
+        result
+    }
+
+    /// Tear down workspace specialist runtimes after ProductData settlement.
+    pub(crate) async fn shutdown_workspace_runtimes(&self) -> anyhow::Result<()> {
+        for activity in self.runtimes.activity_snapshot().await? {
+            tracing::debug!(
+                workspace = %activity.workspace_id,
+                execution_loaded = activity.execution_loaded,
+                active_pool_executions = activity.active_pool_executions,
+                active_run_drivers = activity.active_run_drivers,
+                active_run_driver_receipts = activity.active_run_driver_receipts,
+                active_task_runtime_operations = activity.active_task_runtime_operations,
+                active_controls = activity.active_controls,
+                idle = activity.is_idle(),
+                "workspace runtime activity before shutdown"
+            );
+        }
+        self.runtimes.shutdown().await
+    }
+
+    /// Await a detached workspace settlement and then tear down its runtime.
+    /// Callers coordinating ProductData must use the two explicit phase methods
+    /// so accepted extension settlement runs before specialist teardown.
+    pub async fn shutdown_workspace_transition(&self) -> anyhow::Result<()> {
+        let transition_result = self.join_workspace_transition().await;
+        let runtime_result = self.shutdown_workspace_runtimes().await;
+        match (transition_result, runtime_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Err(transition), Err(runtime)) => Err(anyhow::anyhow!(
+                "workspace transition: {transition}; workspace runtimes: {runtime}"
+            )),
+        }
+    }
 }

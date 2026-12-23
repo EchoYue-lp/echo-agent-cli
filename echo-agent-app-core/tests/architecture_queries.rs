@@ -297,7 +297,7 @@ fn raw_sql_snapshot_and_public_queries_agree_after_event_deletion_and_parent_tom
         );
         let deletion_records = scalar_i64(
             &f.database,
-            "SELECT COUNT(*) FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='deletion'",
+            "SELECT COUNT(*) FROM echo_product_task_record WHERE run_id=?1 AND record_kind='deletion'",
             RUN_LATER,
         )?;
         ensure!(

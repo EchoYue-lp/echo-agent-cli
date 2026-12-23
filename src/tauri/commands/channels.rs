@@ -354,6 +354,7 @@ pub async fn get_weixin_notification_result(
 ) -> Result<serde_json::Value, IpcError> {
     let store = state
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(workspace_id.as_deref().unwrap_or("global"))
         .await
         .map_err(|_| IpcError::Internal("原任务工作区不可用".into()))?
@@ -417,6 +418,7 @@ pub async fn configure_wecom_notification(
         };
         state
             .app_state
+            .models()
             .update_channels_config_owned(expected_revision, move |channels| {
                 channels.wecom.background = destination;
                 Ok(())
@@ -463,6 +465,7 @@ pub async fn get_task_notification_options(
 ) -> Result<serde_json::Value, IpcError> {
     state
         .app_state
+        .workspace_access()
         .validate_scheduler_workspace_id(&workspace_id)
         .map_err(IpcError::Validation)?;
     state
@@ -508,6 +511,7 @@ pub async fn wecom_notification_selection(
 ) -> Result<serde_json::Value, IpcError> {
     state
         .app_state
+        .workspace_access()
         .validate_scheduler_workspace_id(&workspace_id)
         .map_err(IpcError::Validation)?;
     state

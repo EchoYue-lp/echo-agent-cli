@@ -234,7 +234,7 @@ pub(super) fn put_source(
     if !validated.references.is_empty() {
         let mut retain = connection
             .prepare_cached(
-                "INSERT OR IGNORE INTO echo_agent_chat_publication
+                "INSERT OR IGNORE INTO echo_product_chat_projection
                  (publication_key,workspace_id,conversation_id,turn_id,source_content_id,
                   selection_present,selection_content_id,revision)
                  VALUES(?1,?2,?3,NULL,?4,0,NULL,?5)",

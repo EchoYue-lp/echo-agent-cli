@@ -171,6 +171,7 @@ impl AppChannelMessageHandler {
             let (_publication, control) = self
                 .admission
                 .app_state
+                .workspace_access()
                 .channel_control_for_generation(&scope.workspace_id, &scope.workspace_generation)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -301,6 +302,7 @@ impl AppChannelMessageHandler {
                     let from = match self
                         .admission
                         .app_state
+                        .agent_directory()
                         .current_agent_address(Some(conversation_id))
                         .await
                     {
@@ -1089,7 +1091,7 @@ impl AppChannelMessageHandler {
                                 let _request_provider=compression_hitl;
                                 if let Some(observer) = owner_control.as_ref() { observer.defer_response(); }
                                 let compression = app_state
-                                    .compress_conversation_with_agent(
+                                    .conversations().compress_conversation_with_agent(
                                         &workspace_id,
                                         &conversation_id,
                                         &agent_conversation_id,
@@ -1466,7 +1468,7 @@ impl AppChannelMessageHandler {
                                             Vec::with_capacity(retirement_obligations.len());
                                         for obligation in &retirement_obligations {
                                             let runtime = app_state
-                                                .chat_runtime_for_scope(
+                                                .workspace_access().chat_runtime_for_scope(
                                                     &obligation.key.workspace_id,
                                                 )
                                                 .await
@@ -2540,7 +2542,11 @@ impl AppChannelMessageHandler {
                 };
                 let agent = pool_execution.agent();
                 configure_channel_agent(&agent, &cache_id, &human_loop_provider, &runtime).await;
-                let product_data = app_state.product_data_for_runtime(&runtime).await.ok();
+                let product_data = app_state
+                    .workspace_access()
+                    .product_data_for_runtime(&runtime)
+                    .await
+                    .ok();
                 let result =
                     if let Some(result) = channel_trace_response(&agent, &command_text).await {
                         result
@@ -2721,6 +2727,7 @@ pub(super) async fn channel_extension_scope_for_runtime(
     sender_incarnation: &str,
 ) -> Result<crate::extension_commands::ExtensionRequestScope, String> {
     let product_data = state
+        .workspace_access()
         .product_data_for_runtime(runtime)
         .await
         .map_err(|error| error.to_string())?;

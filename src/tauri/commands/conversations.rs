@@ -55,6 +55,7 @@ async fn known_side_first_turn(
 ) -> Result<Option<serde_json::Value>, IpcError> {
     let control = state
         .app_state
+        .workspace_access()
         .workspace_control_for_scope(workspace_id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -171,6 +172,7 @@ async fn launch_side_conversation_gui(
         Ok(first_turn) => {
             match state
                 .app_state
+                .conversations()
                 .set_side_conversation_launch_error(&workspace_id, &conversation_id, None)
                 .await
             {
@@ -195,6 +197,7 @@ async fn launch_side_conversation_gui(
             let detail = error.to_string();
             let persisted = state
                 .app_state
+                .conversations()
                 .set_side_conversation_launch_error(
                     &workspace_id,
                     &conversation_id,
@@ -228,6 +231,7 @@ async fn scoped_runtime(
 ) -> Result<ScopedChatRuntime, IpcError> {
     state
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(workspace_id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))
@@ -241,6 +245,7 @@ async fn conversation_mutation_runtime(
     match workspace_generation {
         Some(generation) => state
             .app_state
+            .workspace_access()
             .workspace_control_for_generation(workspace_id, generation)
             .await
             .map(|control| control.runtime().clone())
@@ -2103,6 +2108,7 @@ pub async fn list_conversations(
         .collect::<Vec<_>>();
     let archived_ids = state
         .app_state
+        .conversations()
         .archived_conversation_ids_for_page(&workspace_id, &conversation_ids)
         .await
         .map_err(IpcError::Internal)?;
@@ -2110,6 +2116,7 @@ pub async fn list_conversations(
         archived_ids.iter().map(String::as_str).collect();
     let side_conversations = state
         .app_state
+        .conversations()
         .list_side_conversations_for_scoped_parents(&workspace_id, &conversation_ids)
         .await
         .map_err(IpcError::Internal)?
@@ -2195,6 +2202,7 @@ pub async fn create_conversation(
         } => {
             let preparation = state
                 .app_state
+                .conversations()
                 .create_side_conversation_owned(
                     echo_agent_app_core::api::side_conversation::SideConversationCreateRequest {
                         workspace_id,
@@ -2265,6 +2273,7 @@ pub async fn set_conversation_archived(
         .ok_or_else(|| IpcError::NotFound(format!("Conversation '{id}' not found")))?;
     state
         .app_state
+        .conversations()
         .set_conversation_archived(&workspace_id, &id, archived)
         .await
         .map_err(IpcError::Internal)?;
@@ -2337,10 +2346,16 @@ where
     let control = match workspace_generation.as_deref() {
         Some(generation) => {
             state
+                .workspace_access()
                 .workspace_control_for_generation(&workspace_id, generation)
                 .await
         }
-        None => state.workspace_control_for_scope(&workspace_id).await,
+        None => {
+            state
+                .workspace_access()
+                .workspace_control_for_scope(&workspace_id)
+                .await
+        }
     }
     .map_err(|error| IpcError::Validation(error.to_string()))?;
     let generation = control.generation();
@@ -2406,6 +2421,7 @@ where
     })
     .await?;
     state
+        .workspace_access()
         .workspace_control_for_generation(&workspace_id, &generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -2688,6 +2704,7 @@ pub async fn get_conversation_usage(
 ) -> Result<echo_agent_app_core::api::chat_event_log::ConversationUsageSnapshot, IpcError> {
     let control = state
         .app_state
+        .workspace_access()
         .workspace_control_for_scope(&workspace_id)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -2709,6 +2726,7 @@ pub async fn get_conversation_usage(
         .map_err(|error| IpcError::Internal(error.to_string()))?;
     let _same_workspace = state
         .app_state
+        .workspace_access()
         .workspace_control_for_generation(&workspace_id, &generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -2790,6 +2808,7 @@ pub async fn update_conversation(
         ConversationUpdateRequest::SideModel { model_id } => {
             state
                 .app_state
+                .conversations()
                 .update_side_conversation_model(&workspace_id, &id, model_id)
                 .await
                 .map_err(IpcError::Validation)?;
@@ -2797,6 +2816,7 @@ pub async fn update_conversation(
         ConversationUpdateRequest::SideRetry => {
             let preparation = state
                 .app_state
+                .conversations()
                 .prepare_side_conversation_retry(&workspace_id, &id)
                 .await
                 .map_err(IpcError::Validation)?;
@@ -2805,6 +2825,7 @@ pub async fn update_conversation(
         ConversationUpdateRequest::SideViewed => {
             let marked = state
                 .app_state
+                .conversations()
                 .mark_side_conversation_viewed(&workspace_id, &id)
                 .await
                 .map_err(IpcError::Validation)?;
@@ -3479,6 +3500,7 @@ async fn reply_fork_prefix_at_snapshot(
         .map_err(|error| IpcError::Internal(error.to_string()))?;
     history::retain_frozen_rows(&mut messages, frozen_prefix)?;
     let internal = app_state
+        .conversations()
         .internal_message_ids_scoped(runtime.execution_scope().workspace_id(), source_id)
         .await
         .map_err(IpcError::Internal)?
@@ -3522,6 +3544,7 @@ pub async fn prepare_conversation_fork(
         .to_string();
     let control = state
         .app_state
+        .workspace_access()
         .workspace_control_for_generation(&workspace_id, &workspace_generation)
         .await
         .map_err(IpcError::from)?;
@@ -3647,6 +3670,7 @@ pub async fn prepare_conversation_fork(
     .await?;
     state
         .app_state
+        .workspace_access()
         .workspace_control_for_generation(&workspace_id, &workspace_generation)
         .await
         .map_err(IpcError::from)?;
@@ -3827,6 +3851,7 @@ async fn execute_reply_fork(
         return Err(IpcError::Validation("分叉请求与原来源身份不匹配".into()));
     }
     let source_control = app_state
+        .workspace_access()
         .workspace_control_for_generation(&workspace_id, &prepared.workspace_generation)
         .await
         .map_err(IpcError::from)?;
@@ -4076,7 +4101,7 @@ async fn execute_reply_fork(
                         && app_state.terminal.project_ssh(draft_id).is_ok()
                     {
                             app_state
-                                .reconnect_workspace_project_owned(
+                                .workspace_service().reconnect_workspace_project_owned(
                                     target_id.clone(),
                                     draft_id.clone(),
                                     Some(workspace.opaque_product_data_generation()),
@@ -4107,7 +4132,7 @@ async fn execute_reply_fork(
                         },
                     };
                     app_state
-                        .create_project_workspace_owned(
+                        .workspace_service().create_project_workspace_owned(
                             &target_name,
                             WorkspaceKind::General,
                             source,
@@ -4126,7 +4151,7 @@ async fn execute_reply_fork(
         }
         // Registry 读到的产品代际必须与真正加载的 runtime 一致；一直持有原lease。
         let target_control = app_state
-            .workspace_control_for_generation(&target_workspace_id, &target_workspace_generation)
+            .workspace_access().workspace_control_for_generation(&target_workspace_id, &target_workspace_generation)
             .await
             .map_err(IpcError::from)?;
         let target_runtime = target_control.runtime();
@@ -4293,6 +4318,7 @@ pub async fn branch_conversation(
     }
     let control = state
         .app_state
+        .workspace_access()
         .workspace_control_for_generation(&workspace_id, &workspace_generation)
         .await
         .map_err(IpcError::from)?;
@@ -4334,6 +4360,7 @@ pub async fn branch_conversation(
     // the ordinary fork so they cannot become user-authored messages in its list.
     let internal_ids = state
         .app_state
+        .conversations()
         .internal_message_ids_scoped(&workspace_id, &id)
         .await
         .map_err(IpcError::Internal)?
@@ -4358,6 +4385,7 @@ pub async fn branch_conversation(
     .await?;
     state
         .app_state
+        .workspace_access()
         .workspace_control_for_generation(&workspace_id, &workspace_generation)
         .await
         .map_err(IpcError::from)?;
@@ -4429,6 +4457,7 @@ pub async fn branch_conversation(
         drop(admission);
         if let Err(cleanup_error) = state
             .app_state
+            .conversations()
             .delete_conversation_scoped(&workspace_id, &branch_id)
             .await
         {
@@ -4454,6 +4483,7 @@ pub async fn delete_conversation(
 ) -> Result<serde_json::Value, IpcError> {
     let receipt = match state
         .app_state
+        .conversations()
         .delete_conversation_scoped(&workspace_id, &id)
         .await
     {
@@ -4466,6 +4496,7 @@ pub async fn delete_conversation(
             // the archive page can settle without recreating the conversation.
             state
                 .app_state
+                .conversations()
                 .remove_conversation_archive_marker(&workspace_id, &id)
                 .await
                 .map_err(IpcError::Internal)?;
@@ -4576,6 +4607,7 @@ where
     let snapshot: history::ScopedSnapshot = history::decode_token(&snapshot_id)?;
     snapshot.validate_scope(&workspace_id, &workspace_generation, &id)?;
     let control = state
+        .workspace_access()
         .workspace_control_for_generation(&workspace_id, &workspace_generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -4596,6 +4628,7 @@ where
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     state
+        .conversations()
         .prepare_side_conversation_model(&workspace_id, &id)
         .await
         .map_err(IpcError::Validation)?;
@@ -4634,6 +4667,7 @@ where
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     state
+        .workspace_access()
         .workspace_control_for_generation(&workspace_id, &workspace_generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -4673,6 +4707,7 @@ pub async fn search_conversations(
         .map_err(|e| IpcError::Internal(format!("search_conversations error: {e}")))?;
     let archived_ids = state
         .app_state
+        .conversations()
         .archived_conversation_ids(&workspace_id)
         .await
         .map_err(IpcError::Internal)?;
@@ -4704,6 +4739,7 @@ pub async fn get_agent_communication_inputs(
 ) -> Result<Vec<echo_agent_app_core::api::agent_router::AgentDeliveryRecord>, IpcError> {
     let _control = state
         .app_state
+        .workspace_access()
         .workspace_control_for_generation(&workspace_id, &workspace_generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -4713,11 +4749,13 @@ pub async fn get_agent_communication_inputs(
     );
     let records = state
         .app_state
+        .agent_directory()
         .agent_delivery_records(&target)
         .await
         .map_err(|error| IpcError::Internal(error.to_string()))?;
     let _same = state
         .app_state
+        .workspace_access()
         .workspace_control_for_generation(&workspace_id, &workspace_generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;

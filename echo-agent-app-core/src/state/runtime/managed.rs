@@ -72,7 +72,7 @@ impl Scope {
 fn read_scope(connection: &Connection, id: &str) -> Result<Option<Scope>> {
     let raw: Option<Vec<u8>> = connection
         .query_row(
-            "SELECT state FROM echo_agent_runtime_scope WHERE conversation_id = ?1",
+            "SELECT state FROM echo_product_runtime_scope WHERE conversation_id = ?1",
             [id],
             |row| row.get(0),
         )
@@ -111,7 +111,7 @@ fn decode_scope(id: &str, raw: &[u8]) -> Result<Scope> {
 
 pub(super) fn validate_scopes(connection: &Connection) -> Result<()> {
     let mut statement = connection
-        .prepare("SELECT conversation_id, state FROM echo_agent_runtime_scope")
+        .prepare("SELECT conversation_id, state FROM echo_product_runtime_scope")
         .map_err(sqlite_error)?;
     let mut rows = statement.query([]).map_err(sqlite_error)?;
     while let Some(row) = rows.next().map_err(sqlite_error)? {
@@ -125,7 +125,7 @@ pub(super) fn validate_scopes(connection: &Connection) -> Result<()> {
 fn store_scope(transaction: &Transaction<'_>, scope: &Scope) -> Result<()> {
     transaction
         .execute(
-            "INSERT INTO echo_agent_runtime_scope (conversation_id, state) VALUES (?1, ?2)
+            "INSERT INTO echo_product_runtime_scope (conversation_id, state) VALUES (?1, ?2)
          ON CONFLICT (conversation_id) DO UPDATE SET state = excluded.state",
             params![scope.authority.scope_id, to_json(scope)?],
         )
@@ -151,7 +151,7 @@ fn state_in_scope(
 fn state_ids(connection: &Connection, scope: &str) -> Result<Vec<String>> {
     let mut statement = connection
         .prepare_cached(
-            "SELECT runtime_state_id FROM echo_agent_runtime_checkpoint
+            "SELECT runtime_state_id FROM echo_product_runtime_checkpoint
          WHERE conversation_id = ?1 ORDER BY runtime_state_id",
         )
         .map_err(sqlite_error)?;
@@ -232,12 +232,12 @@ fn retire_state(
         i64::try_from(revision).map_err(|_| invalid("runtime revision exceeds SQLite range"))?;
     transaction
         .execute(
-            "DELETE FROM echo_agent_runtime_checkpoint_message WHERE runtime_state_id = ?1",
+            "DELETE FROM echo_product_runtime_checkpoint_message WHERE runtime_state_id = ?1",
             [id],
         )
         .map_err(sqlite_error)?;
     transaction.execute(
-        "INSERT INTO echo_agent_runtime_checkpoint
+        "INSERT INTO echo_product_runtime_checkpoint
              (runtime_state_id, conversation_id, epoch, revision, operation_id, message_count, retired_by)
          VALUES (?1, ?2, ?3, ?4, ?5, 0, ?5)
          ON CONFLICT (runtime_state_id) DO UPDATE SET
@@ -309,7 +309,7 @@ fn prepare_managed_write(
         .and_then(|epoch| i64::try_from(epoch).ok())
         .filter(|epoch| *epoch > 0)
         .ok_or_else(|| {
-            invalid("format 11 managed checkpoint requires a valid conversation epoch")
+            invalid("format 12 managed checkpoint requires a valid conversation epoch")
         })?;
     if request.scope_id.trim().is_empty()
         || request.checkpoint.conversation_id != request.runtime_state_id
@@ -440,7 +440,7 @@ fn apply_checkpoint(
         }
     }
     transaction.execute(
-        "DELETE FROM echo_agent_runtime_checkpoint_message WHERE runtime_state_id = ?1 AND epoch <> ?2",
+        "DELETE FROM echo_product_runtime_checkpoint_message WHERE runtime_state_id = ?1 AND epoch <> ?2",
         params![write.runtime_state_id, write.epoch],
     ).map_err(sqlite_error)?;
     write.save(transaction, load_message)?;
@@ -458,7 +458,7 @@ fn validate_import_locator(
     import: &echo_agent::state::ManagedImportEpochTransition,
 ) -> Result<bool> {
     let raw: Option<String> = transaction.query_row(
-        "SELECT import_locator FROM echo_agent_conversation WHERE conversation_id = ?1 AND epoch = ?2
+        "SELECT import_locator FROM echo_product_conversation WHERE conversation_id = ?1 AND epoch = ?2
              AND projection_revision = ?3 AND deleted = 0",
         params![import.request.conversation_id, import.receipt.authority.epoch as i64,
                 import.receipt.authority.revision as i64],
@@ -482,7 +482,7 @@ fn is_repairable_import_window(
 ) -> Result<bool> {
     let locator: Option<(String, i64)> = connection
         .query_row(
-            "SELECT import_locator, epoch FROM echo_agent_conversation
+            "SELECT import_locator, epoch FROM echo_product_conversation
          WHERE conversation_id = ?1 AND deleted = 0 AND import_locator IS NOT NULL",
             [conversation],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -870,7 +870,7 @@ impl RuntimeStateStore for RuntimeStore {
                 ensure_unmanaged(transaction, &scope, &id)?;
                 write.save(transaction, load_message)?;
                 transaction.execute(
-                    "UPDATE echo_agent_runtime_checkpoint SET unmanaged_digest = ?2 WHERE runtime_state_id = ?1",
+                    "UPDATE echo_product_runtime_checkpoint SET unmanaged_digest = ?2 WHERE runtime_state_id = ?1",
                     params![id, digest],
                 ).map_err(sqlite_error)?;
                 Ok(())
@@ -897,7 +897,7 @@ impl RuntimeStateStore for RuntimeStore {
             ensure_unmanaged(transaction, &scope, &id)?;
             let checkpoint_removed = transaction
                 .execute(
-                    "DELETE FROM echo_agent_runtime_checkpoint WHERE runtime_state_id = ?1",
+                    "DELETE FROM echo_product_runtime_checkpoint WHERE runtime_state_id = ?1",
                     [&id],
                 )
                 .map_err(sqlite_error)?
@@ -922,7 +922,7 @@ impl RuntimeStateStore for RuntimeStore {
             }
             transaction
                 .execute(
-                    "DELETE FROM echo_agent_runtime_checkpoint WHERE conversation_id = ?1",
+                    "DELETE FROM echo_product_runtime_checkpoint WHERE conversation_id = ?1",
                     [&scope],
                 )
                 .map_err(sqlite_error)?;
@@ -1179,7 +1179,7 @@ fn continue_retirement(
             }
             let deleted: bool = transaction
                 .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM echo_agent_conversation
+                    "SELECT EXISTS (SELECT 1 FROM echo_product_conversation
                  WHERE conversation_id = ?1 AND last_deleted_epoch = ?2)",
                     params![scope_id, epoch as i64],
                     |row| row.get(0),
@@ -1294,21 +1294,21 @@ pub(super) fn evict_conversation_checkpoints(
         }
         transaction
             .execute(
-                "DELETE FROM echo_agent_runtime_checkpoint_message
+                "DELETE FROM echo_product_runtime_checkpoint_message
              WHERE conversation_id = ?1 AND epoch = ?2",
                 params![conversation, epoch],
             )
             .map_err(sqlite_error)?;
         transaction
             .execute(
-                "UPDATE echo_agent_runtime_checkpoint SET envelope = NULL, message_count = 0
+                "UPDATE echo_product_runtime_checkpoint SET envelope = NULL, message_count = 0
              WHERE conversation_id = ?1 AND epoch = ?2 AND retired_by IS NULL",
                 params![conversation, epoch],
             )
             .map_err(sqlite_error)?;
     } else {
         transaction.execute(
-            "DELETE FROM echo_agent_runtime_checkpoint WHERE conversation_id = ?1 AND epoch = ?2",
+            "DELETE FROM echo_product_runtime_checkpoint WHERE conversation_id = ?1 AND epoch = ?2",
             params![conversation, epoch],
         ).map_err(sqlite_error)?;
     }

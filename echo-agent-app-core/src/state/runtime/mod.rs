@@ -19,12 +19,12 @@ use super::transcript::PackedMessage;
 mod managed;
 
 pub(super) const CHECKPOINT_DDL: &str = r#"
-CREATE TABLE echo_agent_runtime_scope (
+CREATE TABLE echo_product_runtime_scope (
     conversation_id TEXT PRIMARY KEY,
     state BLOB NOT NULL
 );
 
-CREATE TABLE echo_agent_runtime_checkpoint (
+CREATE TABLE echo_product_runtime_checkpoint (
     runtime_state_id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL,
     epoch INTEGER NOT NULL CHECK (epoch >= 0),
@@ -40,9 +40,9 @@ CREATE TABLE echo_agent_runtime_checkpoint (
     UNIQUE (runtime_state_id, conversation_id, epoch)
 );
 CREATE INDEX idx_echo_runtime_checkpoint_conversation
-    ON echo_agent_runtime_checkpoint(conversation_id, epoch);
+    ON echo_product_runtime_checkpoint(conversation_id, epoch);
 
-CREATE TABLE echo_agent_runtime_checkpoint_message (
+CREATE TABLE echo_product_runtime_checkpoint_message (
     runtime_state_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     epoch INTEGER NOT NULL,
@@ -53,13 +53,13 @@ CREATE TABLE echo_agent_runtime_checkpoint_message (
     CHECK ((message_key IS NULL) <> (inline_message IS NULL)),
     PRIMARY KEY (runtime_state_id, position),
     FOREIGN KEY (runtime_state_id, conversation_id, epoch)
-        REFERENCES echo_agent_runtime_checkpoint(runtime_state_id, conversation_id, epoch)
+        REFERENCES echo_product_runtime_checkpoint(runtime_state_id, conversation_id, epoch)
         ON DELETE CASCADE,
     FOREIGN KEY (conversation_id, epoch, message_key)
-        REFERENCES echo_agent_message(conversation_id, epoch, message_key)
+        REFERENCES echo_product_message(conversation_id, epoch, message_key)
 );
 CREATE INDEX idx_echo_checkpoint_message_target
-    ON echo_agent_runtime_checkpoint_message(conversation_id, epoch, message_key)
+    ON echo_product_runtime_checkpoint_message(conversation_id, epoch, message_key)
     WHERE message_key IS NOT NULL;
 "#;
 
@@ -82,7 +82,7 @@ pub(super) fn validate_snapshot(connection: &Connection, load_message: LoadMessa
     managed::validate_scopes(connection)?;
     let mut checkpoints = connection
         .prepare(
-            "SELECT runtime_state_id FROM echo_agent_runtime_checkpoint WHERE envelope IS NOT NULL",
+            "SELECT runtime_state_id FROM echo_product_runtime_checkpoint WHERE envelope IS NOT NULL",
         )
         .map_err(sqlite_error)?;
     let mut rows = checkpoints.query([]).map_err(sqlite_error)?;
@@ -340,7 +340,7 @@ impl PreparedWrite {
     fn save(self, transaction: &Transaction<'_>, load_message: LoadMessage) -> Result<()> {
         transaction
             .execute(
-                "INSERT INTO echo_agent_runtime_checkpoint(
+                "INSERT INTO echo_product_runtime_checkpoint(
                      runtime_state_id, conversation_id, epoch, revision, operation_id, append_digest,
                      envelope, message_count
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -359,7 +359,7 @@ impl PreparedWrite {
             .map_err(sqlite_error)?;
         let mut upsert = transaction
             .prepare_cached(
-                "INSERT INTO echo_agent_runtime_checkpoint_message(
+                "INSERT INTO echo_product_runtime_checkpoint_message(
                      runtime_state_id, conversation_id, epoch, position, message_key, digest, inline_message
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(runtime_state_id, position) DO UPDATE SET
@@ -405,7 +405,7 @@ impl PreparedWrite {
         }
         transaction
             .execute(
-                "DELETE FROM echo_agent_runtime_checkpoint_message WHERE runtime_state_id = ?1 AND position >= ?2",
+                "DELETE FROM echo_product_runtime_checkpoint_message WHERE runtime_state_id = ?1 AND position >= ?2",
                 params![self.runtime_state_id, self.message_count],
             )
             .map_err(sqlite_error)?;
@@ -439,7 +439,7 @@ fn checkpoint_record(
         .query_row(
             "SELECT conversation_id, epoch, revision, operation_id, append_digest, envelope,
                     message_count, retired_by, unmanaged_digest
-             FROM echo_agent_runtime_checkpoint WHERE runtime_state_id = ?1",
+             FROM echo_product_runtime_checkpoint WHERE runtime_state_id = ?1",
             params![runtime_state_id],
             |row| {
                 Ok(CheckpointRecord {
@@ -463,7 +463,7 @@ fn current_conversation(connection: &Connection, conversation: &str, epoch: i64)
     connection
         .query_row(
             "SELECT EXISTS(
-                 SELECT 1 FROM echo_agent_conversation
+                 SELECT 1 FROM echo_product_conversation
                  WHERE conversation_id = ?1 AND epoch = ?2 AND deleted = 0
              )",
             params![conversation, epoch],
@@ -480,7 +480,7 @@ fn checkpoint_messages(
     let mut statement = connection
         .prepare_cached(
             "SELECT position, message_key, digest, inline_message
-             FROM echo_agent_runtime_checkpoint_message WHERE runtime_state_id = ?1 ORDER BY position",
+             FROM echo_product_runtime_checkpoint_message WHERE runtime_state_id = ?1 ORDER BY position",
         )
         .map_err(sqlite_error)?;
     let mut rows = statement
@@ -580,7 +580,7 @@ pub(super) fn visit_inline_checkpoint_messages(
     let mut statement = connection
         .prepare(
             "SELECT inline_message, digest
-             FROM echo_agent_runtime_checkpoint_message WHERE inline_message IS NOT NULL",
+             FROM echo_product_runtime_checkpoint_message WHERE inline_message IS NOT NULL",
         )
         .map_err(sqlite_error)?;
     let mut rows = statement.query([]).map_err(sqlite_error)?;
@@ -619,7 +619,7 @@ pub(super) fn detach_import_checkpoint_messages(
     let mut statement = transaction
         .prepare_cached(
             "SELECT runtime_state_id, position, message_key, digest
-         FROM echo_agent_runtime_checkpoint_message
+         FROM echo_product_runtime_checkpoint_message
          WHERE conversation_id = ?1 AND epoch = ?2 AND message_key IS NOT NULL",
         )
         .map_err(sqlite_error)?;
@@ -646,7 +646,7 @@ pub(super) fn detach_import_checkpoint_messages(
         }
         transaction
             .execute(
-                "UPDATE echo_agent_runtime_checkpoint_message
+                "UPDATE echo_product_runtime_checkpoint_message
              SET message_key = NULL, inline_message = ?3
              WHERE runtime_state_id = ?1 AND position = ?2",
                 params![

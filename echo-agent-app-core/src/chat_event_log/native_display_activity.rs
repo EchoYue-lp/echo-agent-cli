@@ -307,7 +307,7 @@ fn read_subagent_history_in_connection(
     page.incomplete = coverage(&tx, &owner).is_err();
     let mut statement = tx
         .prepare(
-            "SELECT c.control_id,c.status,c.position FROM echo_agent_chat_control c
+            "SELECT c.control_id,c.status,c.position FROM echo_product_chat_control c
          JOIN echo_agent_content_blob b ON b.content_id=c.payload_content_id
          WHERE c.workspace_id=?1 AND c.conversation_id=?2 AND c.control_kind=?3
            AND (c.status,c.position)>(?4,?5) AND c.position<=?6
@@ -450,7 +450,7 @@ fn read_bounded_control(
 ) -> Result<Option<ChatControlSnapshot>, ChatEventLogError> {
     let bytes: Option<i64> = connection
         .query_row(
-            "SELECT b.byte_length FROM echo_agent_chat_control c
+            "SELECT b.byte_length FROM echo_product_chat_control c
              JOIN echo_agent_content_blob b ON b.content_id=c.payload_content_id
              WHERE c.workspace_id=?1 AND c.conversation_id=?2 AND c.control_id=?3",
             params![scope.workspace_id(), scope.conversation_id(), id],
@@ -497,7 +497,7 @@ fn chart_predecessors(
         // public projection after pruning; aliases need this extra proof.
         let retained_floor = read_position(
             connection,
-            "SELECT position FROM echo_agent_chat_change
+            "SELECT position FROM echo_product_chat_change
              WHERE workspace_id=?1 AND conversation_id=?2 ORDER BY position ASC LIMIT 1",
             scope.workspace_id(),
             scope.conversation_id(),
@@ -632,7 +632,7 @@ pub(super) fn commit_native_display_activity(
         );
         let retained: Option<(String, i64)> = connection
             .query_row(
-                "SELECT source_content_id,selection_present FROM echo_agent_chat_publication
+                "SELECT source_content_id,selection_present FROM echo_product_chat_projection
          WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key=?3",
                 params![scope.workspace_id(), scope.conversation_id(), body_key],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -647,7 +647,7 @@ pub(super) fn commit_native_display_activity(
             }
         } else {
             connection.execute(
-            "INSERT INTO echo_agent_chat_publication
+            "INSERT INTO echo_product_chat_projection
              (workspace_id,conversation_id,publication_key,turn_id,source_content_id,selection_present,selection_content_id,revision)
              VALUES(?1,?2,?3,NULL,?4,0,NULL,?5)",
             params![scope.workspace_id(),scope.conversation_id(),body_key,body_content_id,encode_sequence(1).as_slice()],
@@ -692,7 +692,7 @@ pub(super) fn commit_native_display_activity(
         let header_id = echo_agent::sqlite::put_json(connection, CODEC_JSON, &stored)?;
         connection
             .execute(
-                "INSERT INTO echo_agent_chat_control
+                "INSERT INTO echo_product_chat_control
              (workspace_id,conversation_id,control_id,control_kind,status,revision,position,
               payload_content_id,activity_body_content_id)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -804,7 +804,7 @@ pub(crate) fn validate_snapshot_activity_bodies(connection: &Connection) -> anyh
     let inconsistent: bool = connection.query_row(
         "SELECT EXISTS (
            SELECT 1
-           FROM echo_agent_chat_control AS activity
+           FROM echo_product_chat_control AS activity
            JOIN echo_agent_content_blob AS original
              ON original.content_id=activity.payload_content_id
            WHERE activity.control_kind=?1
@@ -838,7 +838,7 @@ fn validate_body_header(
         );
         let carrier: Option<String> = connection
             .query_row(
-                "SELECT activity_body_content_id FROM echo_agent_chat_control
+                "SELECT activity_body_content_id FROM echo_product_chat_control
              WHERE workspace_id=?1 AND conversation_id=?2 AND control_id=?3 AND control_kind=?4
                AND activity_body_content_id IS NOT NULL",
                 params![
@@ -861,7 +861,7 @@ fn validate_body_header(
             stored.header.cursor.sequence
         );
         let carrier:Option<(String,i64,Option<String>)> = connection.query_row(
-        "SELECT source_content_id,selection_present,selection_content_id FROM echo_agent_chat_publication
+        "SELECT source_content_id,selection_present,selection_content_id FROM echo_product_chat_projection
          WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key=?3",
         params![stored.header.scope.workspace_id,stored.header.scope.conversation_id,body_key],
         |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
@@ -933,7 +933,7 @@ pub(super) fn load_native_display_activity_full(
     };
     let stream = stream_id(workspace, Some(conversation), root)?;
     let mut statement = connection
-        .prepare("SELECT control_id,position FROM echo_agent_chat_control WHERE workspace_id=?1 AND conversation_id=?2 AND control_kind=?3 AND status=?4 ORDER BY position,control_id")
+        .prepare("SELECT control_id,position FROM echo_product_chat_control WHERE workspace_id=?1 AND conversation_id=?2 AND control_kind=?3 AND status=?4 ORDER BY position,control_id")
         .map_err(storage)?;
     let mut rows = statement
         .query(params![workspace, conversation, KIND, partition(root)])
@@ -1252,7 +1252,7 @@ fn local_page(
     };
     let mut statement = connection
         .prepare(
-            "SELECT control_id,position FROM echo_agent_chat_control
+            "SELECT control_id,position FROM echo_product_chat_control
          WHERE workspace_id=?1 AND conversation_id=?2 AND control_kind=?3 AND status=?4
            AND position>?5 AND position<=?6 ORDER BY position,control_id LIMIT ?7",
         )
@@ -1984,7 +1984,7 @@ pub async fn build_native_display_activity_import_receipt(
                         return Err(ChatEventLogError::NativeHistoryReadChanged);
                     }
                     let retained_count:i64=connection.query_row(
-                        "SELECT COUNT(*) FROM echo_agent_chat_control WHERE workspace_id=?1 AND conversation_id=?2
+                        "SELECT COUNT(*) FROM echo_product_chat_control WHERE workspace_id=?1 AND conversation_id=?2
                          AND control_kind=?3 AND status=?4 AND position<=?5",
                         params![source.workspace_id,source.conversation_id,KIND,partition(&source.root_turn_id),encode_sequence(through).as_slice()],
                         |row|row.get(0),

@@ -686,6 +686,7 @@ impl ChannelRuntime {
             })
             .collect::<Result<Vec<_>, _>>()?;
         state
+            .models()
             .update_channels_config_owned(expected_revision, |channels| {
                 channels.weixin.account = None;
                 channels.weixin.enabled = false;
@@ -837,6 +838,7 @@ impl ChannelRuntime {
                         generation: account.generation,
                     };
                     self.state()?
+                        .models()
                         .update_channels_config_owned(identity.revision.clone(), move |channels| {
                             channels.weixin.account = Some(account);
                             channels.weixin.enabled = true;
@@ -1101,6 +1103,7 @@ mod tests {
         let revision = fixture.state.config.configuration_snapshot().await.1;
         fixture
             .state
+            .models()
             .update_channels_config_owned(revision, move |channels| {
                 channels.weixin.account = Some(account);
                 channels.weixin.enabled = false;
@@ -1938,6 +1941,7 @@ mod tests {
         replacement.generation = "replacement-generation".to_string();
         fixture
             .state
+            .models()
             .update_channels_config_owned(revision, move |channels| {
                 channels.weixin.account = Some(replacement);
                 Ok(())

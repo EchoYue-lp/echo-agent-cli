@@ -23,6 +23,7 @@ async fn task_runtime_for_workspace(
         ));
     }
     let runtime = state
+        .workspace_access()
         .chat_runtime_for_scope(workspace_id)
         .await
         .map_err(internal)?;
@@ -46,6 +47,7 @@ async fn task_runtime_for_generation(
         return task_runtime_for_workspace(state, workspace_id).await;
     };
     let control = state
+        .workspace_access()
         .workspace_control_for_generation(workspace_id, generation)
         .await
         .map_err(|error| {
@@ -786,6 +788,7 @@ pub async fn resume_task_run(
             );
         let delivery = state
             .app_state
+            .agent_delivery()
             .send_agent_message_owned(message)
             .await
             .map_err(internal)?;
@@ -1158,7 +1161,7 @@ mod tests {
         database.transaction_blocking(None, |transaction| {
             use echo_agent::sqlite::rusqlite::params;
             let content_id: String = transaction.query_row(
-                "SELECT payload_content_id FROM echo_agent_task_record WHERE run_id=?1 AND record_kind='fold_residual' AND record_id='current'",
+                "SELECT payload_content_id FROM echo_product_task_record WHERE run_id=?1 AND record_kind='fold_residual' AND record_id='current'",
                 ["gui-owner"], |row| row.get(0),
             ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             let (_, bytes) = echo_agent::sqlite::get_content(transaction, &content_id)?
@@ -1175,7 +1178,7 @@ mod tests {
             map.insert("physical_owner_intents".into(), serde_json::json!({"original-owner":intent}));
             let content_id = echo_agent::sqlite::put_json(transaction, echo_agent::sqlite::CODEC_JSON, &residual)?;
             transaction.execute(
-                "UPDATE echo_agent_task_record SET payload_content_id=?1, status='pending' WHERE run_id=?2 AND record_kind='fold_residual' AND record_id='current'",
+                "UPDATE echo_product_task_record SET payload_content_id=?1, status='pending' WHERE run_id=?2 AND record_kind='fold_residual' AND record_id='current'",
                 params![content_id, "gui-owner"],
             ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             Ok(())

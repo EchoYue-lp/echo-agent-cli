@@ -181,7 +181,7 @@ mod tests {
             .read_blocking(None, |connection| {
                 connection
                     .query_row(
-                        "SELECT archived FROM echo_agent_conversation_visibility WHERE conversation_id=?1",
+                        "SELECT archived FROM echo_product_conversation_visibility WHERE conversation_id=?1",
                         ["visible-conversation"],
                         |row| row.get::<_, i64>(0),
                     )
@@ -743,7 +743,7 @@ mod tests {
                 },
             )
             .await?;
-        store.database().transaction(None,|connection| {connection.execute("UPDATE echo_agent_content_blob SET payload=CAST(REPLACE(CAST(payload AS TEXT),'1','2') AS BLOB) WHERE content_id=(SELECT transfer_content_id FROM echo_agent_conversation_visibility WHERE conversation_id='conversation')",[]).map_err(|e|echo_agent::error::ReactError::Other(e.to_string()))?;Ok(())}).await.map_err(|e|e.to_string())?;
+        store.database().transaction(None,|connection| {connection.execute("UPDATE echo_agent_content_blob SET payload=CAST(REPLACE(CAST(payload AS TEXT),'1','2') AS BLOB) WHERE content_id=(SELECT transfer_content_id FROM echo_product_conversation_visibility WHERE conversation_id='conversation')",[]).map_err(|e|echo_agent::error::ReactError::Other(e.to_string()))?;Ok(())}).await.map_err(|e|e.to_string())?;
         assert!(
             store
                 .pending_visibility_transfer("workspace", "conversation")

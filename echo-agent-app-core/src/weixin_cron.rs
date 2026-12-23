@@ -524,6 +524,7 @@ impl WeixinCronBinding {
             let task_id = request.task_id.clone();
             let definition_id = request.definition_id.clone();
             let receipt = state
+                .models()
                 .update_channels_config_owned(revision, move |channels| {
                     remove_task_notification_entries(channels, &task_id, &definition_id);
                     Ok(())
@@ -572,6 +573,7 @@ impl WeixinCronBinding {
                 let task_id = request.task_id.clone();
                 let definition_id = request.definition_id.clone();
                 let receipt = state
+                    .models()
                     .update_channels_config_owned(revision, move |channels| {
                         if !channels.weixin.account.as_ref().is_some_and(|account| {
                             account.account_id == destination.account_id
@@ -638,6 +640,7 @@ impl WeixinCronBinding {
                 let task_id = request.task_id.clone();
                 let definition_id = request.definition_id.clone();
                 let receipt = state
+                    .models()
                     .update_channels_config_owned(revision, move |channels| {
                         remove_task_notification_entries(channels, &task_id, &definition_id);
                         channels
@@ -673,6 +676,7 @@ impl WeixinCronBinding {
                 let task_id = request.task_id.clone();
                 let definition_id = request.definition_id.clone();
                 let receipt = state
+                    .models()
                     .update_channels_config_owned(revision, move |channels| {
                         remove_task_notification_entries(channels, &task_id, &definition_id);
                         channels.scheduled_im.insert(task_id, source);

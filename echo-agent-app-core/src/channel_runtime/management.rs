@@ -317,6 +317,7 @@ impl ChannelRuntime {
         }
         let saved = self
             .state()?
+            .models()
             .update_channels_config_owned(revision, move |cfg| {
                 cfg.session.auto_reset = auto_reset;
                 cfg.session.timeout_minutes = timeout_minutes;
@@ -382,6 +383,7 @@ impl ChannelRuntime {
             None
         };
         let receipt = state
+            .models()
             .update_channels_config_owned(expected_revision, move |config| {
                 if let Some((current, has_secret)) = match channel {
                     ManagedChannel::Qqbot => {
@@ -620,6 +622,7 @@ impl ChannelRuntime {
             .upgrade()
             .ok_or_else(|| "Channel runtime owner unavailable".to_string())?;
         let runtime = state
+            .workspace_access()
             .chat_runtime_for_scope(&identity.address.workspace_id)
             .await
             .map_err(|_| "原工作空间代次已变化或不可用；保留原输入，未执行放弃".to_string())?;
@@ -701,8 +704,9 @@ impl ChannelRuntime {
         }
         // 历史输入的scope来自原DATA；wake的默认scope只路由新消息，不能替换它。
         // 原publication租约和control保有到同一owned IO结束，防止校验后被删除/重建。
+        let access = state.workspace_access();
         let original_scope: futures::future::BoxFuture<'_, _> =
-            Box::pin(state.channel_control_for_generation(
+            Box::pin(access.channel_control_for_generation(
                 &identity.address.workspace_id,
                 &binding.workspace_generation,
             ));
@@ -813,7 +817,7 @@ impl ChannelRuntime {
         // Bind the original workspace/runtime once per transport instance.
         // GUI project selection must not retarget later messages or HITL.
         let bound_scope = if matches!(id, "weixin" | "wecom") {
-            let global_runtime = state.global_chat_runtime();
+            let global_runtime = state.workspace_access().global_chat_runtime();
             let workspace_id = global_runtime.execution_scope().workspace_id().to_owned();
             let workspace_generation = global_runtime.workspace_generation().to_owned();
             Some(
@@ -833,7 +837,7 @@ impl ChannelRuntime {
         // 保留这一默认，避免 `start_after_abandon`/stop 收集在非微信通道退化。
         let factory_scope = bound_scope.clone().or_else(|| {
             Some(super::ingress::ChannelBoundScope::from_runtime(
-                state.global_chat_runtime(),
+                state.workspace_access().global_chat_runtime(),
             ))
         });
         let weixin_identity = weixin_account
@@ -971,6 +975,7 @@ impl ChannelRuntime {
             for (workspace, _, _) in &output_scopes {
                 if !output_runtimes.contains_key(workspace) {
                     let runtime = state
+                        .workspace_access()
                         .chat_runtime_for_scope(workspace)
                         .await
                         .map_err(|error| error.to_string())?;
@@ -1029,9 +1034,12 @@ impl ChannelRuntime {
         if suppress_pending && unknown.is_empty() {
             let state = self.state()?;
             if let Some((account, generation)) = original_account {
-                let (inputs, complete) =
-                    super::channel_input_inventory(&state, &state.global_chat_runtime(), true)
-                        .await?;
+                let (inputs, complete) = super::channel_input_inventory(
+                    &state,
+                    &state.workspace_access().global_chat_runtime(),
+                    true,
+                )
+                .await?;
                 if !complete {
                     return Err(
                         "Original channel output inventory is incomplete after physical Stop"
@@ -1060,6 +1068,7 @@ impl ChannelRuntime {
             for (workspace, _, _) in &output_scopes {
                 if !output_runtimes.contains_key(workspace) {
                     let runtime = state
+                        .workspace_access()
                         .chat_runtime_for_scope(workspace)
                         .await
                         .map_err(|error| error.to_string())?;
@@ -1416,6 +1425,7 @@ impl ChannelRuntime {
         let sender: Arc<dyn crate::tasks::task_runtime::weixin_delivery::WeixinCronDelivery> =
             state.scheduler.weixin_notifications.clone();
         let recovery = state
+            .task_runtime_service()
             .recover_weixin_notifications_after_channel_start(sender, &state.scheduler.cancel_token)
             .await;
         // 原通知恢复报告保留自己的 ledger/结算语义，不伪装成 transport 启动失败。
@@ -2587,7 +2597,7 @@ mod tests {
             ))?;
             let input_id =
                 stable_scoped_input_id(&address, ConversationInputSource::Channel, &source)?;
-            let service = state.conversation_inputs();
+            let service = state.storage.conversation_inputs();
             let saved = service
                 .submit_channel(
                     address.clone(),
@@ -2917,6 +2927,7 @@ mod tests {
             .await;
         let after = fixture
             .state
+            .storage
             .conversation_inputs()
             .list(&identity.address)
             .await;
@@ -2961,6 +2972,7 @@ mod tests {
             .await;
         let after = fixture
             .state
+            .storage
             .conversation_inputs()
             .list(&fixture.input.identity.address)
             .await;
@@ -2976,6 +2988,7 @@ mod tests {
             .await;
         let after = fixture
             .state
+            .storage
             .conversation_inputs()
             .list(&fixture.input.identity.address)
             .await;
@@ -2995,6 +3008,7 @@ mod tests {
             .await;
         let after = fixture
             .state
+            .storage
             .conversation_inputs()
             .list(&fixture.input.identity.address)
             .await;
@@ -3108,6 +3122,7 @@ mod tests {
         let state = state(temp.path()).await?;
         let revision = state.config.configuration_snapshot().await.1;
         state
+            .models()
             .update_channels_config_owned(revision, |config| {
                 config.qq.enabled = true;
                 Ok(())
@@ -3139,6 +3154,7 @@ mod tests {
         assert!(failures.is_empty());
         let revision = state.config.configuration_snapshot().await.1;
         state
+            .models()
             .update_channels_config_owned(revision, |config| {
                 config.qq.enabled = true;
                 config.feishu.enabled = true;
@@ -3262,6 +3278,7 @@ mod tests {
         let state = state(temp.path()).await?;
         let original = state.config.configuration_snapshot().await.1;
         state
+            .models()
             .update_channels_config_owned(original.clone(), |config| {
                 config.qq.app_id = "committed-original-owner".into();
                 Ok(())
@@ -3271,6 +3288,7 @@ mod tests {
         assert_ne!(original, committed);
         assert!(
             state
+                .models()
                 .update_channels_config_owned(original, |config| {
                     config.qq.app_id = "stale-overwrite".into();
                     Ok(())
@@ -3392,6 +3410,7 @@ mod tests {
             .mutation_epoch
             .to_string();
         state
+            .models()
             .upsert_model_provider_owned(crate::state::ModelProviderMutation {
                 id: "inactive-fixture".to_string(),
                 provider: crate::config::ModelProviderConfig {
@@ -3474,6 +3493,7 @@ mod tests {
             .mutation_epoch
             .to_string();
         state
+            .models()
             .update_channels_config_owned(original.clone(), |config| {
                 config.qq.enabled = false;
                 config.qq.client_secret.clear();

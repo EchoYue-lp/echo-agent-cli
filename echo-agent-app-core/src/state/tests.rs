@@ -494,13 +494,13 @@ mod model_mutation_tests {
                 "turn",
             )
             .map_err(|error| error.to_string())?;
-        let rejected = fixture.state.set_default_model_owned(MODEL_B).await;
+        let rejected = fixture.state.models().set_default_model_owned(MODEL_B).await;
         assert!(matches!(rejected, Err(ModelMutationError::Publication(_))));
         turn.settle(crate::chat_driver::TurnOutcome::Completed);
         assert_full_generation(&fixture, MODEL_A, "runtime-a", ENDPOINT_A, WINDOW_A).await?;
         fixture
             .state
-            .set_default_model_owned(MODEL_B)
+            .models().set_default_model_owned(MODEL_B)
             .await
             .map_err(|e| e.to_string())?;
         assert_full_generation(&fixture, MODEL_B, "runtime-b", ENDPOINT_B, WINDOW_B).await
@@ -512,13 +512,13 @@ mod model_mutation_tests {
         let fixture = fixture(valid_config()?, false).await?;
         let rejected = fixture
             .state
-            .update_channels_config_owned("stale".into(), |_| Ok(()))
+            .models().update_channels_config_owned("stale".into(), |_| Ok(()))
             .await;
         assert!(matches!(rejected, Err(ModelMutationError::Validation(_))));
         assert_full_generation(&fixture, MODEL_A, "runtime-a", ENDPOINT_A, WINDOW_A).await?;
         fixture
             .state
-            .set_default_model_owned(MODEL_B)
+            .models().set_default_model_owned(MODEL_B)
             .await
             .map_err(|e| e.to_string())?;
         assert_full_generation(&fixture, MODEL_B, "runtime-b", ENDPOINT_B, WINDOW_B).await
@@ -527,15 +527,15 @@ mod model_mutation_tests {
     #[tokio::test]
     async fn invalid_selector_does_not_break_a_clean_shutdown() -> Result<(), String> {
         let fixture = fixture(valid_config()?, false).await?;
-        let result = fixture.state.set_default_model_owned("absent").await;
+        let result = fixture.state.models().set_default_model_owned("absent").await;
         assert!(matches!(result, Err(ModelMutationError::Validation(_))));
         fixture
             .state
-            .shutdown_model_mutations()
+            .config.shutdown_model_mutations()
             .await
             .map_err(|e| e.to_string())?;
         assert!(matches!(
-            fixture.state.set_default_model_owned(MODEL_B).await,
+            fixture.state.models().set_default_model_owned(MODEL_B).await,
             Err(ModelMutationError::ShuttingDown)
         ));
         assert_full_generation(&fixture, MODEL_A, "runtime-a", ENDPOINT_A, WINDOW_A).await
@@ -546,7 +546,7 @@ mod model_mutation_tests {
         let fixture = fixture(valid_config()?, false).await?;
         let receipt = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            fixture.state.set_default_model_owned(MODEL_B),
+            fixture.state.models().set_default_model_owned(MODEL_B),
         )
         .await
         .map_err(|_| {
@@ -564,11 +564,11 @@ mod model_mutation_tests {
         let primary = fixture.state.connection.agent.inner().clone();
         let barrier = primary.write().await;
         let gui_state = fixture.state.clone();
-        let gui = tokio::spawn(async move { gui_state.set_default_model_owned(MODEL_B).await });
+        let gui = tokio::spawn(async move { gui_state.models().set_default_model_owned(MODEL_B).await });
         wait_for_pool_model_admission(&fixture.pool).await?;
 
         let tui_state = fixture.state.clone();
-        let tui = tokio::spawn(async move { tui_state.set_default_model_owned(MODEL_A).await });
+        let tui = tokio::spawn(async move { tui_state.models().set_default_model_owned(MODEL_A).await });
         assert_eq!(
             fixture
                 .state
@@ -601,7 +601,7 @@ mod model_mutation_tests {
             std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
             fixture
                 .state
-                .switch_workspace(Workspace {
+                .workspace_service().switch_workspace(Workspace {
                     id: crate::workspace::WorkspaceId::from_name(&name),
                     name,
                     root: root.clone(),
@@ -627,7 +627,7 @@ mod model_mutation_tests {
 
         fixture
             .state
-            .set_default_model_owned(MODEL_B)
+            .models().set_default_model_owned(MODEL_B)
             .await
             .map_err(|error| error.to_string())?;
         let expected = AgentModelProjection {
@@ -647,7 +647,7 @@ mod model_mutation_tests {
             assert_eq!(agent_projection(&lease.agent()).await?, expected);
         }
         assert_full_generation(&fixture, MODEL_B, "runtime-b", ENDPOINT_B, WINDOW_B).await?;
-        fixture.state.shutdown_command_cells().await?;
+        fixture.state.task_runtime_service().shutdown_command_cells().await?;
         fixture.state.session.product_data_io.join_shutdown().await
     }
 
@@ -668,7 +668,7 @@ mod model_mutation_tests {
         );
         let disabled = fixture
             .state
-            .set_tool_enabled(&primary, "shell", false)
+            .tool_settings().set_tool_enabled(&primary, "shell", false)
             .await
             .map_err(|error| error.to_string())?;
         assert!(!disabled.policy_enabled);
@@ -692,7 +692,7 @@ mod model_mutation_tests {
         );
         let enabled = fixture
             .state
-            .set_tool_enabled(&primary, "shell", true)
+            .tool_settings().set_tool_enabled(&primary, "shell", true)
             .await
             .map_err(|error| error.to_string())?;
         assert!(enabled.revision > disabled.revision);
@@ -724,12 +724,12 @@ mod model_mutation_tests {
         let primary = fixture.state.connection.primary_agent();
         fixture
             .state
-            .set_tool_enabled(&primary, "shell", false)
+            .tool_settings().set_tool_enabled(&primary, "shell", false)
             .await
             .map_err(|error| error.to_string())?;
         fixture
             .state
-            .set_tool_enabled(&primary, "shell", true)
+            .tool_settings().set_tool_enabled(&primary, "shell", true)
             .await
             .map_err(|error| error.to_string())?;
         let invocation = echo_agent::agent::AgentInvocationContext {
@@ -775,7 +775,7 @@ mod model_mutation_tests {
             .map_err(|error| error.to_string())?;
         let rejected = fixture
             .state
-            .set_tool_enabled(&primary, "tool_search", false)
+            .tool_settings().set_tool_enabled(&primary, "tool_search", false)
             .await;
         assert!(
             matches!(rejected, Err(crate::tool_control::ToolControlError::Required { name, .. }) if name == "tool_search")
@@ -797,20 +797,20 @@ mod model_mutation_tests {
         assert!(
             fixture
                 .state
-                .tool_control_runtime_for_scope("foreign", "global")
+                .workspace_access().tool_control_runtime_for_scope("foreign", "global")
                 .await
                 .is_err()
         );
         assert!(
             fixture
                 .state
-                .tool_control_runtime_for_scope("global", "stale")
+                .workspace_access().tool_control_runtime_for_scope("global", "stale")
                 .await
                 .is_err()
         );
         let (publication, _runtime) = fixture
             .state
-            .tool_control_runtime_for_scope("global", "global")
+            .workspace_access().tool_control_runtime_for_scope("global", "global")
             .await?;
         assert!(fixture.state.workspace.transition.try_write().is_err());
         drop(publication);
@@ -834,7 +834,7 @@ mod model_mutation_tests {
             std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
             fixture
                 .state
-                .switch_workspace(Workspace {
+                .workspace_service().switch_workspace(Workspace {
                     id: crate::workspace::WorkspaceId::from_name(&name),
                     name,
                     root: root.clone(),
@@ -853,7 +853,7 @@ mod model_mutation_tests {
 
         let receipt = fixture
             .state
-            .set_tool_enabled(&primary, &tool_name, false)
+            .tool_settings().set_tool_enabled(&primary, &tool_name, false)
             .await
             .map_err(|error| error.to_string())?;
         assert!(receipt.changed);
@@ -862,7 +862,7 @@ mod model_mutation_tests {
         assert!(!receipt.effective_enabled);
         let listed = fixture
             .state
-            .get_tool_infos(&primary)
+            .tool_settings().get_tool_infos(&primary)
             .await
             .map_err(|error| error.to_string())?;
         assert!(
@@ -916,7 +916,7 @@ mod model_mutation_tests {
         assert!(
             fixture
                 .state
-                .set_tool_enabled(&primary, "missing-tool", false)
+                .tool_settings().set_tool_enabled(&primary, "missing-tool", false)
                 .await
                 .is_err_and(|error| matches!(
                     error,
@@ -924,7 +924,7 @@ mod model_mutation_tests {
                         if name == "missing-tool"
                 ))
         );
-        fixture.state.shutdown_command_cells().await?;
+        fixture.state.task_runtime_service().shutdown_command_cells().await?;
         fixture
             .state
             .session
@@ -942,7 +942,7 @@ mod model_mutation_tests {
         let barrier = primary.write().await;
         let caller_state = fixture.state.clone();
         let caller =
-            tokio::spawn(async move { caller_state.set_default_model_owned(MODEL_B).await });
+            tokio::spawn(async move { caller_state.models().set_default_model_owned(MODEL_B).await });
         wait_for_pool_model_admission(&fixture.pool).await?;
         caller.abort();
         assert!(caller.await.is_err());
@@ -950,7 +950,7 @@ mod model_mutation_tests {
 
         tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            fixture.state.shutdown_model_mutations(),
+            fixture.state.config.shutdown_model_mutations(),
         )
         .await
         .map_err(|_| "model mutation shutdown timed out".to_string())?
@@ -962,7 +962,7 @@ mod model_mutation_tests {
     async fn invalid_default_successor_delete_changes_no_layer() -> Result<(), String> {
         let fixture = fixture(invalid_successor_config()?, false).await?;
 
-        let result = fixture.state.delete_configured_model_owned(MODEL_A).await;
+        let result = fixture.state.models().delete_configured_model_owned(MODEL_A).await;
 
         assert!(matches!(result, Err(ModelMutationError::Validation(_))));
         let persisted = crate::config::load_config_file(&fixture.config_path)?;
@@ -982,7 +982,7 @@ mod model_mutation_tests {
 
         let receipt = fixture
             .state
-            .delete_configured_model_owned(MODEL_A)
+            .models().delete_configured_model_owned(MODEL_A)
             .await
             .map_err(|error| error.to_string())?;
 
@@ -1035,7 +1035,7 @@ mod model_mutation_tests {
 
         fixture
             .state
-            .set_default_model_owned(MODEL_B)
+            .models().set_default_model_owned(MODEL_B)
             .await
             .map_err(|error| error.to_string())?;
 
@@ -1075,7 +1075,7 @@ mod model_mutation_tests {
 
         fixture
             .state
-            .set_default_model_owned(MODEL_B)
+            .models().set_default_model_owned(MODEL_B)
             .await
             .map_err(|error| error.to_string())?;
 
@@ -1100,7 +1100,7 @@ mod model_mutation_tests {
 
         let receipt = fixture
             .state
-            .delete_configured_model_owned(MODEL_A)
+            .models().delete_configured_model_owned(MODEL_A)
             .await
             .map_err(|error| error.to_string())?;
 
@@ -1120,7 +1120,7 @@ mod model_mutation_tests {
 
         let receipt = fixture
             .state
-            .delete_model_provider_owned("local-shared")
+            .models().delete_model_provider_owned("local-shared")
             .await
             .map_err(|error| error.to_string())?;
 
@@ -1154,7 +1154,7 @@ mod model_mutation_tests {
             assert_eq!(store.new_execution_subagent_depth(), original);
             let result = fixture
                 .state
-                .update_app_config_owned(false, move |config| {
+                .models().update_app_config_owned(false, move |config| {
                     config.max_subagent_depth = next;
                     Ok(())
                 })
@@ -1195,7 +1195,7 @@ mod model_mutation_tests {
     async fn persistence_failure_rolls_back_snapshot_primary_and_pool() -> Result<(), String> {
         let fixture = fixture(valid_config()?, true).await?;
 
-        let result = fixture.state.set_default_model_owned(MODEL_B).await;
+        let result = fixture.state.models().set_default_model_owned(MODEL_B).await;
 
         assert!(matches!(result, Err(ModelMutationError::Persistence(_))));
         assert!(fixture.config_path.is_dir());
@@ -1208,14 +1208,14 @@ mod model_mutation_tests {
         let fixture = fixture(valid_config()?, true).await?;
         let first = fixture
             .state
-            .set_default_model_owned(MODEL_B)
+            .models().set_default_model_owned(MODEL_B)
             .await
             .err()
             .ok_or_else(|| "persistence unexpectedly succeeded".to_string())?
             .to_string();
         let second = fixture
             .state
-            .set_default_model_owned(MODEL_A)
+            .models().set_default_model_owned(MODEL_A)
             .await
             .err()
             .ok_or_else(|| "later mutation ignored failed settlement".to_string())?
@@ -1224,14 +1224,14 @@ mod model_mutation_tests {
 
         let first_shutdown = fixture
             .state
-            .shutdown_model_mutations()
+            .config.shutdown_model_mutations()
             .await
             .err()
             .ok_or_else(|| "shutdown lost the settlement failure".to_string())?
             .to_string();
         let second_shutdown = fixture
             .state
-            .shutdown_model_mutations()
+            .config.shutdown_model_mutations()
             .await
             .err()
             .ok_or_else(|| "repeated shutdown lost the settlement failure".to_string())?
@@ -1247,7 +1247,7 @@ mod model_mutation_tests {
         let fixture = fixture(valid_config()?, false).await?;
         let first = fixture
             .state
-            .run_owned_model_mutation(ModelMutationRequest::AbortSettlementForTest)
+            .models().run_owned_model_mutation(ModelMutationRequest::AbortSettlementForTest)
             .await
             .err()
             .ok_or_else(|| "aborted settlement unexpectedly succeeded".to_string())?;
@@ -1256,21 +1256,21 @@ mod model_mutation_tests {
 
         let later = fixture
             .state
-            .set_default_model_owned(MODEL_B)
+            .models().set_default_model_owned(MODEL_B)
             .await
             .err()
             .ok_or_else(|| "later mutation ignored JoinError".to_string())?
             .to_string();
         let shutdown = fixture
             .state
-            .shutdown_model_mutations()
+            .config.shutdown_model_mutations()
             .await
             .err()
             .ok_or_else(|| "shutdown lost JoinError".to_string())?
             .to_string();
         let repeated = fixture
             .state
-            .shutdown_model_mutations()
+            .config.shutdown_model_mutations()
             .await
             .err()
             .ok_or_else(|| "repeated shutdown lost JoinError".to_string())?
@@ -1293,7 +1293,7 @@ mod model_mutation_tests {
         drop(failing_lease);
         invalidate_model_budget(&failing).await;
 
-        let result = fixture.state.set_default_model_owned(MODEL_B).await;
+        let result = fixture.state.models().set_default_model_owned(MODEL_B).await;
 
         assert!(matches!(result, Err(ModelMutationError::Publication(_))));
         let persisted = crate::config::load_config_file(&fixture.config_path)?;
@@ -1323,7 +1323,7 @@ mod model_mutation_tests {
             .ok_or_else(|| "inherit-parent handle was not retained".to_string())?;
         invalidate_model_budget(&inherited).await;
 
-        let result = fixture.state.set_default_model_owned(MODEL_B).await;
+        let result = fixture.state.models().set_default_model_owned(MODEL_B).await;
 
         assert!(matches!(result, Err(ModelMutationError::Publication(_))));
         let persisted = crate::config::load_config_file(&fixture.config_path)?;
@@ -1350,7 +1350,7 @@ mod model_mutation_tests {
             set_default: false,
         };
 
-        let result = fixture.state.upsert_configured_model_owned(mutation).await;
+        let result = fixture.state.models().upsert_configured_model_owned(mutation).await;
 
         assert!(matches!(result, Err(ModelMutationError::Validation(_))));
         assert_full_generation(&fixture, MODEL_A, "runtime-a", ENDPOINT_A, WINDOW_A).await
@@ -1363,7 +1363,7 @@ mod model_mutation_tests {
         let inherited = inherited_handle(&fixture)?;
         let receipt = fixture
             .state
-            .upsert_model_provider_owned(provider_mutation("local-shared", ENDPOINT_B))
+            .models().upsert_model_provider_owned(provider_mutation("local-shared", ENDPOINT_B))
             .await
             .map_err(|error| error.to_string())?;
 
@@ -1414,7 +1414,7 @@ mod model_mutation_tests {
         let fixture = fixture_with_active(shared_provider_config()?, false, MODEL_B).await?;
         let receipt = fixture
             .state
-            .upsert_model_provider_owned(provider_mutation("local-shared", ENDPOINT_C))
+            .models().upsert_model_provider_owned(provider_mutation("local-shared", ENDPOINT_C))
             .await
             .map_err(|error| error.to_string())?;
 
@@ -1443,7 +1443,7 @@ mod model_mutation_tests {
 
         let receipt = fixture
             .state
-            .delete_configured_model_owned(MODEL_B)
+            .models().delete_configured_model_owned(MODEL_B)
             .await
             .map_err(|error| error.to_string())?;
 
@@ -1478,7 +1478,7 @@ mod model_mutation_tests {
         let inherited = inherited_handle(&fixture)?;
         let mut mutation = provider_mutation("local-shared", RESPONSES_ENDPOINT);
         mutation.provider.auth_token = Some("invalid\nheader".to_string());
-        let result = fixture.state.upsert_model_provider_owned(mutation).await;
+        let result = fixture.state.models().upsert_model_provider_owned(mutation).await;
 
         assert!(matches!(result, Err(ModelMutationError::Validation(_))));
         let persisted = crate::config::load_config_file(&fixture.config_path)?;
@@ -1522,7 +1522,7 @@ mod model_mutation_tests {
         invalidate_model_budget(&fixture.state.connection.agent).await;
         let receipt = fixture
             .state
-            .upsert_model_provider_owned(provider_mutation("local-b", ENDPOINT_C))
+            .models().upsert_model_provider_owned(provider_mutation("local-b", ENDPOINT_C))
             .await
             .map_err(|error| error.to_string())?;
 
@@ -1569,7 +1569,7 @@ mod model_mutation_tests {
 
         let receipt = fixture
             .state
-            .delete_configured_model_owned(MODEL_B)
+            .models().delete_configured_model_owned(MODEL_B)
             .await
             .map_err(|error| error.to_string())?;
 
@@ -1739,7 +1739,7 @@ mod side_conversation_lifecycle_tests {
             .await?;
         let result = fixture
             .state
-            .create_side_conversation_owned(side_request("main", "unsettled-parent"))
+            .conversations().create_side_conversation_owned(side_request("main", "unsettled-parent"))
             .await;
         assert!(result.is_err());
         assert!(
@@ -1776,7 +1776,7 @@ mod side_conversation_lifecycle_tests {
         let creating_state = Arc::clone(&fixture.state);
         let creation =
             tokio::spawn(
-                async move { creating_state.create_side_conversation_owned(request).await },
+                async move { creating_state.conversations().create_side_conversation_owned(request).await },
             );
         entered_rx
             .await
@@ -1852,7 +1852,7 @@ mod side_conversation_lifecycle_tests {
         create_primary(fixture.store.as_ref(), "main").await?;
         let direct = fixture
             .state
-            .create_side_conversation_owned(side_request("main", "direct-child"))
+            .conversations().create_side_conversation_owned(side_request("main", "direct-child"))
             .await?;
         let direct_child = direct.creation.entry.conversation_id.clone();
         drop(direct);
@@ -1872,7 +1872,7 @@ mod side_conversation_lifecycle_tests {
         assert_eq!(
             fixture
                 .state
-                .list_side_conversations_scoped(WORKSPACE_ID)
+                .conversations().list_side_conversations_scoped(WORKSPACE_ID)
                 .await?
                 .first()
                 .map(|entry| entry.status),
@@ -1892,7 +1892,7 @@ mod side_conversation_lifecycle_tests {
         let direct_settlement = settle_when_cancelled(direct_lease);
         fixture
             .state
-            .delete_conversation_scoped(WORKSPACE_ID, &direct_child)
+            .conversations().delete_conversation_scoped(WORKSPACE_ID, &direct_child)
             .await
             .map_err(|error| error.to_string())?;
         direct_settlement
@@ -1909,7 +1909,7 @@ mod side_conversation_lifecycle_tests {
 
         let cascading = fixture
             .state
-            .create_side_conversation_owned(side_request("main", "cascade-child"))
+            .conversations().create_side_conversation_owned(side_request("main", "cascade-child"))
             .await?;
         let cascading_child = cascading.creation.entry.conversation_id.clone();
         drop(cascading);
@@ -1927,7 +1927,7 @@ mod side_conversation_lifecycle_tests {
         assert_eq!(
             fixture
                 .state
-                .list_side_conversations_scoped(WORKSPACE_ID)
+                .conversations().list_side_conversations_scoped(WORKSPACE_ID)
                 .await?
                 .first()
                 .map(|entry| entry.status),
@@ -1937,7 +1937,7 @@ mod side_conversation_lifecycle_tests {
         fixture.deletions.fail_next_tombstone_retirement_for_test();
         let receipt = fixture
             .state
-            .delete_conversation_scoped(WORKSPACE_ID, "main")
+            .conversations().delete_conversation_scoped(WORKSPACE_ID, "main")
             .await
             .map_err(|error| error.to_string())?;
         cascading_settlement
@@ -1963,7 +1963,7 @@ mod side_conversation_lifecycle_tests {
         assert!(
             fixture
                 .state
-                .list_side_conversations_scoped(WORKSPACE_ID)
+                .conversations().list_side_conversations_scoped(WORKSPACE_ID)
                 .await?
                 .is_empty()
         );
@@ -1983,7 +1983,7 @@ mod side_conversation_lifecycle_tests {
         let deleting_state = Arc::clone(&fixture.state);
         let deleting = tokio::spawn(async move {
             deleting_state
-                .delete_conversation_scoped(WORKSPACE_ID, "main")
+                .conversations().delete_conversation_scoped(WORKSPACE_ID, "main")
                 .await
         });
         entered_rx
@@ -1997,7 +1997,7 @@ mod side_conversation_lifecycle_tests {
         let creating_state = Arc::clone(&fixture.state);
         let mut creating =
             tokio::spawn(
-                async move { creating_state.create_side_conversation_owned(request).await },
+                async move { creating_state.conversations().create_side_conversation_owned(request).await },
             );
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut creating)
@@ -2025,7 +2025,7 @@ mod side_conversation_lifecycle_tests {
         assert!(
             fixture
                 .state
-                .list_side_conversations_scoped(WORKSPACE_ID)
+                .conversations().list_side_conversations_scoped(WORKSPACE_ID)
                 .await?
                 .is_empty()
         );
@@ -2038,7 +2038,7 @@ mod side_conversation_lifecycle_tests {
         create_primary(fixture.store.as_ref(), "main").await?;
         let preparation = fixture
             .state
-            .create_side_conversation_owned(side_request("main", "first-turn-race"))
+            .conversations().create_side_conversation_owned(side_request("main", "first-turn-race"))
             .await?;
         let child_id = preparation.creation.entry.conversation_id.clone();
 
@@ -2046,7 +2046,7 @@ mod side_conversation_lifecycle_tests {
         let child_for_delete = child_id.clone();
         let mut deleting = tokio::spawn(async move {
             deleting_state
-                .delete_conversation_scoped(WORKSPACE_ID, &child_for_delete)
+                .conversations().delete_conversation_scoped(WORKSPACE_ID, &child_for_delete)
                 .await
         });
         assert!(
@@ -2058,7 +2058,7 @@ mod side_conversation_lifecycle_tests {
 
         let lease = fixture
             .state
-            .begin_side_conversation_gui_turn(preparation.admission, "side-start:first-turn-race")
+            .conversations().begin_side_conversation_gui_turn(preparation.admission, "side-start:first-turn-race")
             .await
             .map_err(|error| error.to_string())?;
         let settlement = settle_when_cancelled(lease);
@@ -2080,7 +2080,7 @@ mod side_conversation_lifecycle_tests {
         assert!(
             fixture
                 .state
-                .list_side_conversations_scoped(WORKSPACE_ID)
+                .conversations().list_side_conversations_scoped(WORKSPACE_ID)
                 .await?
                 .is_empty()
         );
@@ -2186,7 +2186,7 @@ pub(crate) mod workspace_transition_tests {
         );
         let state = Arc::new(state);
         let (original, created) = state
-            .create_workspace_owned(
+            .workspace_service().create_workspace_owned(
                 "sqlite-owned",
                 crate::workspace::WorkspaceKind::General,
                 Some(root.clone()),
@@ -2195,12 +2195,12 @@ pub(crate) mod workspace_transition_tests {
             .map_err(|error| error.to_string())?;
         assert!(created);
         state
-            .switch_workspace_registered(original.id.clone())
+            .workspace_service().switch_workspace_registered(original.id.clone())
             .await
             .map_err(|error| error.to_string())?;
         let old_identity = {
             let store = state
-                .conversation_store()
+                .storage.conversation_store()
                 .await
                 .ok_or_else(|| "SQLite workspace store missing".to_string())?;
             store
@@ -2224,7 +2224,7 @@ pub(crate) mod workspace_transition_tests {
         std::fs::write(state_root.join("local.md"), "user rules")
             .map_err(|error| error.to_string())?;
         state
-            .delete_workspace_owned(&original.id)
+            .workspace_service().delete_workspace_owned(&original.id)
             .await
             .map_err(|error| error.to_string())?;
         assert!(!database_path.exists());
@@ -2238,7 +2238,7 @@ pub(crate) mod workspace_transition_tests {
             "user rules"
         );
         let (recreated, created) = state
-            .create_workspace_owned(
+            .workspace_service().create_workspace_owned(
                 "sqlite-owned",
                 crate::workspace::WorkspaceKind::General,
                 Some(root),
@@ -2248,11 +2248,11 @@ pub(crate) mod workspace_transition_tests {
         assert!(created);
         assert_eq!(recreated.id, original.id);
         state
-            .switch_workspace_registered(recreated.id)
+            .workspace_service().switch_workspace_registered(recreated.id)
             .await
             .map_err(|error| error.to_string())?;
         let store = state
-            .conversation_store()
+            .storage.conversation_store()
             .await
             .ok_or_else(|| "recreated SQLite workspace store missing".to_string())?;
         assert!(
@@ -2399,7 +2399,7 @@ pub(crate) mod workspace_transition_tests {
         );
         let state = Arc::new(state);
         let (old_workspace, created) = state
-            .create_workspace_owned(
+            .workspace_service().create_workspace_owned(
                 "same-id",
                 crate::workspace::WorkspaceKind::General,
                 Some(old_root),
@@ -2410,7 +2410,7 @@ pub(crate) mod workspace_transition_tests {
         let delete_state = Arc::clone(&state);
         let workspace_id = old_workspace.id.clone();
         let delete =
-            tokio::spawn(async move { delete_state.delete_workspace_owned(&workspace_id).await });
+            tokio::spawn(async move { delete_state.workspace_service().delete_workspace_owned(&workspace_id).await });
         hook_entered
             .await
             .map_err(|_| "workspace delete hook was not reached".to_string())?;
@@ -2419,7 +2419,7 @@ pub(crate) mod workspace_transition_tests {
         let create_state = Arc::clone(&state);
         let recreate = tokio::spawn(async move {
             create_state
-                .create_workspace_owned(
+                .workspace_service().create_workspace_owned(
                     "same-id",
                     crate::workspace::WorkspaceKind::General,
                     Some(new_root),
@@ -2449,11 +2449,11 @@ pub(crate) mod workspace_transition_tests {
             recreated.root
         );
         state
-            .switch_workspace_registered(recreated.id.clone())
+            .workspace_service().switch_workspace_registered(recreated.id.clone())
             .await
             .map_err(|error| error.to_string())?;
         let current_root = state
-            .current_workspace()
+            .workspace_access().current_workspace()
             .await
             .map(|workspace| workspace.root)
             .ok_or_else(|| "recreated workspace was not focused".to_string())?
@@ -2517,7 +2517,7 @@ pub(crate) mod workspace_transition_tests {
         ));
         let state = Arc::new(state);
         let (workspace, _) = state
-            .create_workspace_owned(
+            .workspace_service().create_workspace_owned(
                 "lock-order",
                 crate::workspace::WorkspaceKind::General,
                 Some(root),
@@ -2546,7 +2546,7 @@ pub(crate) mod workspace_transition_tests {
         let delete_workspace_id = workspace.id.clone();
         let deleting = tokio::spawn(async move {
             delete_state
-                .delete_workspace_owned(&delete_workspace_id)
+                .workspace_service().delete_workspace_owned(&delete_workspace_id)
                 .await
         });
         tokio::task::yield_now().await;
@@ -2639,7 +2639,7 @@ pub(crate) mod workspace_transition_tests {
         }
 
         state
-            .switch_workspace(source_workspace.clone())
+            .workspace_service().switch_workspace(source_workspace.clone())
             .await
             .map_err(|error| error.to_string())?;
 
@@ -2652,21 +2652,21 @@ pub(crate) mod workspace_transition_tests {
             "target-conversation",
         );
         let endpoints = state
-            .discover_agent_endpoints()
+            .agent_directory().discover_agent_endpoints()
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(endpoints.len(), 2);
         assert!(endpoints.iter().any(|endpoint| endpoint.address == target));
         assert_eq!(
             state
-                .current_agent_address(Some("source-conversation"))
+                .agent_directory().current_agent_address(Some("source-conversation"))
                 .await
                 .map_err(|error| error.to_string())?,
             Some(source.clone())
         );
         assert_eq!(
             state
-                .current_agent_address(Some("not-persisted"))
+                .agent_directory().current_agent_address(Some("not-persisted"))
                 .await
                 .map_err(|error| error.to_string())?,
             None
@@ -2677,7 +2677,7 @@ pub(crate) mod workspace_transition_tests {
         let lookup_state = Arc::clone(&state);
         let lookup = tokio::spawn(async move {
             lookup_state
-                .current_agent_address(Some("source-conversation"))
+                .agent_directory().current_agent_address(Some("source-conversation"))
                 .await
         });
         lookup_entered
@@ -2685,8 +2685,8 @@ pub(crate) mod workspace_transition_tests {
             .map_err(|_| "current address lookup did not reach control pin barrier".to_string())?;
         let switch_state = Arc::clone(&state);
         let switch =
-            tokio::spawn(async move { switch_state.switch_workspace(target_workspace).await });
-        while !state.workspace_transition_in_progress() {
+            tokio::spawn(async move { switch_state.workspace_service().switch_workspace(target_workspace).await });
+        while !state.workspace.workspace_transition_in_progress() {
             tokio::task::yield_now().await;
         }
         lookup_release
@@ -2705,14 +2705,14 @@ pub(crate) mod workspace_transition_tests {
             .map_err(|error| error.to_string())?;
         assert_eq!(
             state
-                .current_agent_address(Some("source-conversation"))
+                .agent_directory().current_agent_address(Some("source-conversation"))
                 .await
                 .map_err(|error| error.to_string())?,
             None
         );
         assert_eq!(
             state
-                .current_agent_address(Some("target-conversation"))
+                .agent_directory().current_agent_address(Some("target-conversation"))
                 .await
                 .map_err(|error| error.to_string())?,
             Some(target.clone())
@@ -2725,7 +2725,7 @@ pub(crate) mod workspace_transition_tests {
         );
         message.message_id = "source-to-target".to_string();
         let receipt = state
-            .send_agent_message_owned(message.clone())
+            .agent_delivery().send_agent_message_owned(message.clone())
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(
@@ -2741,7 +2741,7 @@ pub(crate) mod workspace_transition_tests {
             vec![message]
         );
         let records = state
-            .agent_delivery_records(&target)
+            .agent_directory().agent_delivery_records(&target)
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(records.len(), 1);
@@ -2782,7 +2782,7 @@ pub(crate) mod workspace_transition_tests {
             "cold-original-turn",
         )?;
         // Invoke the exact private binding used by deliver_agent_message_cold.
-        let cell = AppState::retain_cold_delivery_execution(&lease, original);
+        let cell = AgentDeliveryService::retain_cold_delivery_execution(&lease, original);
         let (release, held) = tokio::sync::oneshot::channel();
         let backend = tokio::spawn(held);
         lease.retain_observation(crate::chat_driver::ChatTurnError::Observation {
@@ -2940,7 +2940,7 @@ pub(crate) mod workspace_transition_tests {
         );
         message.message_id = "cold-delivery".to_string();
         state
-            .send_agent_message_owned(message.clone())
+            .agent_delivery().send_agent_message_owned(message.clone())
             .await
             .map_err(|error| error.to_string())?;
 
@@ -3108,7 +3108,7 @@ pub(crate) mod workspace_transition_tests {
 
         assert!(
             state
-                .reconcile_agent_delivery_in_flight(&target, &[], &CancellationToken::new(),)
+                .agent_delivery().reconcile_agent_delivery_in_flight(&target, &[], &CancellationToken::new(),)
                 .await
                 .map_err(|error| error.to_string())?
         );
@@ -3150,7 +3150,7 @@ pub(crate) mod workspace_transition_tests {
         );
 
         let runtime = state
-            .chat_runtime_for_agent(&target)
+            .workspace_access().chat_runtime_for_agent(&target)
             .await
             .map_err(|error| error.to_string())?;
         let lease = runtime
@@ -3236,7 +3236,7 @@ pub(crate) mod workspace_transition_tests {
         );
         live_message.message_id = "live-steer".to_string();
         state
-            .send_agent_message_owned(live_message)
+            .agent_delivery().send_agent_message_owned(live_message)
             .await
             .map_err(|error| error.to_string())?;
         // Release the provider only after durable mailbox acceptance, so this
@@ -3360,7 +3360,7 @@ pub(crate) mod workspace_transition_tests {
             crate::agent_router::AgentMessage::user_text(None, target.clone(), "Wait for FIFO");
         busy_message.message_id = "busy-fifo".to_string();
         state
-            .send_agent_message_owned(busy_message)
+            .agent_delivery().send_agent_message_owned(busy_message)
             .await
             .map_err(|error| error.to_string())?;
         let defer_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -3445,7 +3445,7 @@ pub(crate) mod workspace_transition_tests {
             .shutdown()
             .await
             .map_err(|error| error.to_string())?;
-        state.shutdown_command_cells().await?;
+        state.task_runtime_service().shutdown_command_cells().await?;
         state.session.product_data_io.join_shutdown().await?;
         Ok(())
     }
@@ -3801,7 +3801,7 @@ pub(crate) mod workspace_transition_tests {
         .map_err(|error| error.to_string())?;
         let epoch = connection
             .query_row(
-                "SELECT epoch FROM echo_agent_conversation WHERE conversation_id='imported-cut'",
+                "SELECT epoch FROM echo_product_conversation WHERE conversation_id='imported-cut'",
                 [],
                 |row| row.get::<_, i64>(0),
             )
@@ -3809,7 +3809,7 @@ pub(crate) mod workspace_transition_tests {
         // Match TranscriptStore::get_conversation: a retained deleted
         // row is not visible, while its original tombstone remains available.
         let visible = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM echo_agent_conversation WHERE conversation_id='imported-cut' AND deleted=0)",
+            "SELECT EXISTS(SELECT 1 FROM echo_product_conversation WHERE conversation_id='imported-cut' AND deleted=0)",
             [], |row| row.get::<_, bool>(0)).map_err(|error| error.to_string())?;
         Ok((epoch, visible))
     }
@@ -3831,7 +3831,7 @@ pub(crate) mod workspace_transition_tests {
         )
         .map_err(|error| error.to_string())?;
         let (conversation, epoch, lifecycle): (String, i64, String) = connection.query_row(
-            "SELECT conversation_id,epoch,CASE deleted WHEN 1 THEN 'deleted' WHEN 0 THEN 'live' END FROM echo_agent_conversation WHERE conversation_id='imported-cut'",
+            "SELECT conversation_id,epoch,CASE deleted WHEN 1 THEN 'deleted' WHEN 0 THEN 'live' END FROM echo_product_conversation WHERE conversation_id='imported-cut'",
             [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         ).map_err(|error| error.to_string())?;
         let lifecycle = serde_json::from_value(serde_json::Value::String(lifecycle))
@@ -3946,7 +3946,8 @@ pub(crate) mod workspace_transition_tests {
             }
             match (result, settlement) {
                 (Ok(Ok(())), Ok(())) => {
-                    println!("D2_STATE_SCENARIO_COMPLETED:{selector}:{program_sha256}");
+                    // 串行 libtest 会先写不换行的用例名。标记必须独占一行，父进程仍精确核对原选择器和程序摘要。
+                    println!("\nD2_STATE_SCENARIO_COMPLETED:{selector}:{program_sha256}");
                     Ok(())
                 }
                 (Ok(Err(error)), Ok(())) => Err(error),
@@ -4221,7 +4222,7 @@ pub(crate) mod workspace_transition_tests {
                     crate::workspace::WorkspaceKind::General,
                     temporary.path().join("workspace"),
                 )?;
-                let runtime = state.chat_runtime_for_scope(workspace.id.as_str()).await?;
+                let runtime = state.workspace_access().chat_runtime_for_scope(workspace.id.as_str()).await?;
                 let original = crate::chat_preview::ChatPreviewScope::capture(
                     &runtime,
                     "preview-conversation".into(),
@@ -4245,13 +4246,13 @@ pub(crate) mod workspace_transition_tests {
                 let project = temporary.path().join("relinked-project");
                 std::fs::create_dir_all(&project)?;
                 let linked = state
-                    .link_workspace_project_owned(&workspace.id, project)
+                    .workspace_service().link_workspace_project_owned(&workspace.id, project)
                     .await?;
                 assert_ne!(
                     linked.opaque_product_data_generation(),
                     original.workspace_generation
                 );
-                let current_runtime = state.chat_runtime_for_scope(workspace.id.as_str()).await?;
+                let current_runtime = state.workspace_access().chat_runtime_for_scope(workspace.id.as_str()).await?;
                 let current = crate::chat_preview::ChatPreviewScope::capture(
                     &current_runtime,
                     "preview-conversation".into(),
@@ -4271,7 +4272,7 @@ pub(crate) mod workspace_transition_tests {
                     database_generation
                 );
                 let global = crate::chat_preview::ChatPreviewScope::capture(
-                    &state.global_chat_runtime(),
+                    &state.workspace_access().global_chat_runtime(),
                     "global-preview".into(),
                 )?;
                 assert_eq!(global.workspace_id, "global");
@@ -4304,7 +4305,7 @@ pub(crate) mod workspace_transition_tests {
             crate::workspace::WorkspaceKind::General,
             temporary.path().join("workspace-b"),
         )?;
-        let runtime = state.chat_runtime_for_scope(first.id.as_str()).await?;
+        let runtime = state.workspace_access().chat_runtime_for_scope(first.id.as_str()).await?;
         let database = runtime.business_database();
         assert_eq!(
             runtime
@@ -4363,7 +4364,7 @@ pub(crate) mod workspace_transition_tests {
             )
             .await?;
         // Explicit global embedding access is the conflicting physical-owner decoy.
-        let global = state.conversation_inputs();
+        let global = state.storage.conversation_inputs();
         global
             .submit(
                 address.clone(),
@@ -4406,8 +4407,8 @@ pub(crate) mod workspace_transition_tests {
                 .map(|item| &item.receipt.identity)
                 .collect::<Vec<_>>()
         );
-        state.switch_workspace_registered(second.id.clone()).await?;
-        let current = state.current_chat_runtime().await?;
+        state.workspace_service().switch_workspace_registered(second.id.clone()).await?;
+        let current = state.workspace_access().current_chat_runtime().await?;
         assert_ne!(
             current.business_database().database_id(),
             database.database_id()
@@ -4420,7 +4421,7 @@ pub(crate) mod workspace_transition_tests {
         );
         assert!(current.conversation_inputs().list(&address).await.is_err());
         let a_rows = database.read_blocking(None, |connection| {
-            connection.query_row("SELECT count(*) FROM echo_agent_chat_control WHERE control_kind='queued_input'", [],
+            connection.query_row("SELECT count(*) FROM echo_product_chat_control WHERE control_kind='queued_input'", [],
                 |row| row.get::<_, i64>(0)).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
         })?;
         assert_eq!(a_rows, 2);
@@ -4430,7 +4431,7 @@ pub(crate) mod workspace_transition_tests {
         drop(current);
         drop(database);
         drop(actual_trace);
-        state.shutdown_workspace_runtimes().await?;
+        state.workspace.shutdown_workspace_runtimes().await?;
         Ok(())
 
         })
@@ -4462,7 +4463,7 @@ pub(crate) mod workspace_transition_tests {
                     )
                     .map_err(|error| error.to_string())?;
                 state
-                    .switch_workspace_registered(source.id.clone())
+                    .workspace_service().switch_workspace_registered(source.id.clone())
                     .await
                     .map_err(|error| error.to_string())?;
                 let old = state
@@ -4480,7 +4481,7 @@ pub(crate) mod workspace_transition_tests {
                 let target_id = old.id.clone();
                 let pending = tokio::spawn(async move {
                     pending_state
-                        .switch_workspace_registered_with_connection(
+                        .workspace_service().switch_workspace_registered_with_connection(
                             target_id,
                             None,
                             Some(expected),
@@ -4511,13 +4512,13 @@ pub(crate) mod workspace_transition_tests {
                 assert!(pending.await.map_err(|error| error.to_string())?.is_err());
                 assert_eq!(
                     state
-                        .current_workspace()
+                        .workspace_access().current_workspace()
                         .await
                         .map(|workspace| workspace.id),
                     Some(source.id)
                 );
                 state
-                    .switch_workspace_registered_with_connection(
+                    .workspace_service().switch_workspace_registered_with_connection(
                         current.id.clone(),
                         None,
                         Some(current.opaque_product_data_generation()),
@@ -4526,7 +4527,7 @@ pub(crate) mod workspace_transition_tests {
                     .map_err(|error| error.to_string())?;
                 assert_eq!(
                     state
-                        .current_workspace()
+                        .workspace_access().current_workspace()
                         .await
                         .map(|workspace| workspace.id),
                     Some(current.id)
@@ -4571,19 +4572,19 @@ pub(crate) mod workspace_transition_tests {
                     )
                     .map_err(|error| error.to_string())?;
                 state
-                    .switch_workspace(workspace_a)
+                    .workspace_service().switch_workspace(workspace_a)
                     .await
                     .map_err(|error| error.to_string())?;
                 state
-                    .switch_workspace(workspace_b)
+                    .workspace_service().switch_workspace(workspace_b)
                     .await
                     .map_err(|error| error.to_string())?;
                 let destination = state
-                    .chat_runtime_for_scope("workspace-a")
+                    .workspace_access().chat_runtime_for_scope("workspace-a")
                     .await
                     .map_err(|error| error.to_string())?;
                 let source = state
-                    .chat_runtime_for_scope("workspace-b")
+                    .workspace_access().chat_runtime_for_scope("workspace-b")
                     .await
                     .map_err(|error| error.to_string())?;
                 for (runtime, title) in [(&destination, "Keep"), (&source, "Move")] {
@@ -4637,7 +4638,7 @@ pub(crate) mod workspace_transition_tests {
                 let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
                 let state = handoff_recovery_fixture(temp.path()).await?;
                 let source = state
-                    .chat_runtime_for_scope("workspace-a")
+                    .workspace_access().chat_runtime_for_scope("workspace-a")
                     .await
                     .map_err(|error| error.to_string())?;
                 source
@@ -4713,7 +4714,7 @@ pub(crate) mod workspace_transition_tests {
                     .is_err()
                 );
                 let destination = state
-                    .chat_runtime_for_scope("workspace-b")
+                    .workspace_access().chat_runtime_for_scope("workspace-b")
                     .await
                     .map_err(|error| error.to_string())?;
                 let authority = destination
@@ -4750,7 +4751,7 @@ pub(crate) mod workspace_transition_tests {
                 let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
                 let state = handoff_recovery_fixture(temp.path()).await?;
                 let id = r#"["echo-ordinary-runtime-v1","original","c35034f9-8f3d-4ecd-b023-a5a2ca609df2"]"#;
-                let source = state.chat_runtime_for_scope("workspace-b").await
+                let source = state.workspace_access().chat_runtime_for_scope("workspace-b").await
                     .map_err(|error| error.to_string())?;
                 let source_store = source.conversation_store()
                     .ok_or_else(|| "source store missing".to_string())?;
@@ -4781,7 +4782,7 @@ pub(crate) mod workspace_transition_tests {
                 )?;
                 assert!(catalog.handoff(&operation_id).await?.is_none());
                 assert!(catalog.completed_handoff(&operation_id).await?.is_none());
-                let destination = state.chat_runtime_for_scope("workspace-a").await
+                let destination = state.workspace_access().chat_runtime_for_scope("workspace-a").await
                     .map_err(|error| error.to_string())?;
                 let destination_store = destination.conversation_store()
                     .ok_or_else(|| "destination store missing".to_string())?;
@@ -4819,11 +4820,11 @@ pub(crate) mod workspace_transition_tests {
             )
             .map_err(|error| error.to_string())?;
         state
-            .switch_workspace(workspace_a)
+            .workspace_service().switch_workspace(workspace_a)
             .await
             .map_err(|error| error.to_string())?;
         state
-            .switch_workspace(workspace_b)
+            .workspace_service().switch_workspace(workspace_b)
             .await
             .map_err(|error| error.to_string())?;
         Ok(state)
@@ -4834,7 +4835,7 @@ pub(crate) mod workspace_transition_tests {
         conversation_id: &str,
     ) -> Result<String, String> {
         let source = state
-            .chat_runtime_for_scope("workspace-b")
+            .workspace_access().chat_runtime_for_scope("workspace-b")
             .await
             .map_err(|error| error.to_string())?;
         let source_store = source
@@ -4856,7 +4857,7 @@ pub(crate) mod workspace_transition_tests {
             .ok_or_else(|| "source authority missing".to_string())?
             .epoch;
         let destination = state
-            .chat_runtime_for_scope("workspace-a")
+            .workspace_access().chat_runtime_for_scope("workspace-a")
             .await
             .map_err(|error| error.to_string())?;
         let target_base_epoch = destination
@@ -4909,11 +4910,11 @@ pub(crate) mod workspace_transition_tests {
                 let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
                 let state = handoff_recovery_fixture(temp.path()).await?;
                 let source = state
-                    .chat_runtime_for_scope("workspace-b")
+                    .workspace_access().chat_runtime_for_scope("workspace-b")
                     .await
                     .map_err(|error| error.to_string())?;
                 let destination = state
-                    .chat_runtime_for_scope("workspace-a")
+                    .workspace_access().chat_runtime_for_scope("workspace-a")
                     .await
                     .map_err(|error| error.to_string())?;
                 for runtime in [&source, &destination] {
@@ -4938,7 +4939,7 @@ pub(crate) mod workspace_transition_tests {
                 );
                 tokio::time::timeout(
                     std::time::Duration::from_secs(20),
-                    state.recover_pending_conversation_handoffs(),
+                    state.agent_delivery().recover_pending_conversation_handoffs(),
                 )
                 .await
                 .map_err(|_| "prepared handoff recovery did not settle".to_string())??;
@@ -4994,11 +4995,11 @@ pub(crate) mod workspace_transition_tests {
                 let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
                 let state = handoff_recovery_fixture(temp.path()).await?;
                 let source = state
-                    .chat_runtime_for_scope("workspace-b")
+                    .workspace_access().chat_runtime_for_scope("workspace-b")
                     .await
                     .map_err(|error| error.to_string())?;
                 let destination = state
-                    .chat_runtime_for_scope("workspace-a")
+                    .workspace_access().chat_runtime_for_scope("workspace-a")
                     .await
                     .map_err(|error| error.to_string())?;
                 for runtime in [&source, &destination] {
@@ -5089,7 +5090,7 @@ pub(crate) mod workspace_transition_tests {
                         )
                     ));
                 }
-                state.recover_pending_conversation_handoffs().await?;
+                state.agent_delivery().recover_pending_conversation_handoffs().await?;
                 assert!(
                     state
                         .storage
@@ -5116,11 +5117,11 @@ pub(crate) mod workspace_transition_tests {
                 let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
                 let state = handoff_recovery_fixture(temp.path()).await?;
                 let source = state
-                    .chat_runtime_for_scope("workspace-b")
+                    .workspace_access().chat_runtime_for_scope("workspace-b")
                     .await
                     .map_err(|error| error.to_string())?;
                 let destination = state
-                    .chat_runtime_for_scope("workspace-a")
+                    .workspace_access().chat_runtime_for_scope("workspace-a")
                     .await
                     .map_err(|error| error.to_string())?;
                 for runtime in [&source, &destination] {
@@ -5141,14 +5142,14 @@ pub(crate) mod workspace_transition_tests {
                     .await
                     .map_err(|error| error.to_string())?;
                 state
-                    .delete_conversation_tree_with_runtime(
+                    .conversations().delete_conversation_tree_with_runtime(
                         &destination,
                         "rolled-back-cut",
                         Some(admission),
                     )
                     .await
                     .map_err(|error| error.to_string())?;
-                state.recover_pending_conversation_handoffs().await?;
+                state.agent_delivery().recover_pending_conversation_handoffs().await?;
                 assert!(
                     state
                         .storage
@@ -5187,11 +5188,11 @@ pub(crate) mod workspace_transition_tests {
         Box::pin(async move {
             let state = handoff_recovery_fixture(root).await?;
             let source = state
-                .chat_runtime_for_scope("workspace-b")
+                .workspace_access().chat_runtime_for_scope("workspace-b")
                 .await
                 .map_err(|error| error.to_string())?;
             let destination = state
-                .chat_runtime_for_scope("workspace-a")
+                .workspace_access().chat_runtime_for_scope("workspace-a")
                 .await
                 .map_err(|error| error.to_string())?;
             for runtime in [&source, &destination] {
@@ -5238,7 +5239,7 @@ pub(crate) mod workspace_transition_tests {
             .map_err(|error| error.to_string())?;
             drop(execution);
             state
-                .internal_message_ids_scoped("workspace-a", "imported-cut")
+                .conversations().internal_message_ids_scoped("workspace-a", "imported-cut")
                 .await?;
             state
                 .storage
@@ -5343,21 +5344,21 @@ pub(crate) mod workspace_transition_tests {
                 .map_err(|error| error.to_string())?
             {
                 state
-                    .switch_workspace(workspace)
+                    .workspace_service().switch_workspace(workspace)
                     .await
                     .map_err(|error| error.to_string())?;
             }
             let source = state
-                .chat_runtime_for_scope("workspace-b")
+                .workspace_access().chat_runtime_for_scope("workspace-b")
                 .await
                 .map_err(|error| error.to_string())?;
             let destination = state
-                .chat_runtime_for_scope("workspace-a")
+                .workspace_access().chat_runtime_for_scope("workspace-a")
                 .await
                 .map_err(|error| error.to_string())?;
             tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                state.recover_pending_conversation_handoffs(),
+                state.agent_delivery().recover_pending_conversation_handoffs(),
             )
             .await
             .map_err(|_| "imported handoff recovery did not settle".to_string())??;
@@ -5460,11 +5461,11 @@ pub(crate) mod workspace_transition_tests {
                 let temp = extension_scenario_directory().map_err(|error| error.to_string())?;
                 let state = handoff_recovery_fixture(temp.path()).await?;
                 let source = state
-                    .chat_runtime_for_scope("workspace-b")
+                    .workspace_access().chat_runtime_for_scope("workspace-b")
                     .await
                     .map_err(|error| error.to_string())?;
                 let destination = state
-                    .chat_runtime_for_scope("workspace-a")
+                    .workspace_access().chat_runtime_for_scope("workspace-a")
                     .await
                     .map_err(|error| error.to_string())?;
                 for runtime in [&source, &destination] {
@@ -5511,7 +5512,7 @@ pub(crate) mod workspace_transition_tests {
                 .map_err(|error| error.to_string())?;
                 drop(execution);
                 state
-                    .internal_message_ids_scoped("workspace-a", "retired-cut")
+                    .conversations().internal_message_ids_scoped("workspace-a", "retired-cut")
                     .await?;
                 state
                     .storage
@@ -5526,7 +5527,7 @@ pub(crate) mod workspace_transition_tests {
                     .await
                     .map_err(|error| error.to_string())?;
                 state
-                    .delete_conversation_tree_with_runtime(
+                    .conversations().delete_conversation_tree_with_runtime(
                         &source,
                         "retired-cut",
                         Some(source_admission),
@@ -5541,7 +5542,7 @@ pub(crate) mod workspace_transition_tests {
                         crate::conversation_archive::ConversationHandoffPhase::SourceRetired,
                     )
                     .await?;
-                state.recover_pending_conversation_handoffs().await?;
+                state.agent_delivery().recover_pending_conversation_handoffs().await?;
                 let receipt = state
                     .storage
                     .conversation_archive
@@ -5596,15 +5597,15 @@ pub(crate) mod workspace_transition_tests {
             )
             .map_err(|error| error.to_string())?;
         state
-            .switch_workspace(workspace_a)
+            .workspace_service().switch_workspace(workspace_a)
             .await
             .map_err(|error| error.to_string())?;
         state
-            .switch_workspace(workspace_b)
+            .workspace_service().switch_workspace(workspace_b)
             .await
             .map_err(|error| error.to_string())?;
         let source = state
-            .chat_runtime_for_scope("workspace-b")
+            .workspace_access().chat_runtime_for_scope("workspace-b")
             .await
             .map_err(|error| error.to_string())?;
         let source_store = source
@@ -5730,7 +5731,7 @@ pub(crate) mod workspace_transition_tests {
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
         let destination = state
-            .chat_runtime_for_scope("workspace-a")
+            .workspace_access().chat_runtime_for_scope("workspace-a")
             .await
             .map_err(|error| error.to_string())?;
         let destination_rows = destination
@@ -5740,7 +5741,7 @@ pub(crate) mod workspace_transition_tests {
             .await
             .map_err(|error| error.to_string())?;
         let destination_hidden = state
-            .internal_message_ids_scoped("workspace-a", "move-hidden")
+            .conversations().internal_message_ids_scoped("workspace-a", "move-hidden")
             .await?;
         assert_eq!(destination_rows.len(), 3);
         assert_eq!(destination_hidden.len(), 2);
@@ -5797,15 +5798,15 @@ pub(crate) mod workspace_transition_tests {
                     )
                     .map_err(|error| error.to_string())?;
                 state
-                    .switch_workspace(workspace_a)
+                    .workspace_service().switch_workspace(workspace_a)
                     .await
                     .map_err(|error| error.to_string())?;
                 state
-                    .switch_workspace(workspace_b)
+                    .workspace_service().switch_workspace(workspace_b)
                     .await
                     .map_err(|error| error.to_string())?;
                 let source = state
-                    .chat_runtime_for_scope("workspace-b")
+                    .workspace_access().chat_runtime_for_scope("workspace-b")
                     .await
                     .map_err(|error| error.to_string())?;
                 let source_store = source
@@ -5844,7 +5845,7 @@ pub(crate) mod workspace_transition_tests {
                     follow_up: None,
                 };
                 let active = state
-                    .begin_conversation_turn_owned(
+                    .conversations().begin_conversation_turn_owned(
                         crate::foreground_turn::ForegroundTurnSurface::Gui,
                         "busy-source",
                         "active-turn",
@@ -5858,7 +5859,7 @@ pub(crate) mod workspace_transition_tests {
                 .await;
                 assert!(active_result.is_err());
                 let destination = state
-                    .chat_runtime_for_scope("workspace-a")
+                    .workspace_access().chat_runtime_for_scope("workspace-a")
                     .await
                     .map_err(|error| error.to_string())?;
                 assert!(
@@ -5877,7 +5878,7 @@ pub(crate) mod workspace_transition_tests {
                 .await;
                 assert!(result.is_err());
                 let destination = state
-                    .chat_runtime_for_scope("workspace-a")
+                    .workspace_access().chat_runtime_for_scope("workspace-a")
                     .await
                     .map_err(|error| error.to_string())?;
                 assert!(
@@ -5936,15 +5937,15 @@ pub(crate) mod workspace_transition_tests {
                     )
                     .map_err(|error| error.to_string())?;
                 state
-                    .switch_workspace(workspace_a)
+                    .workspace_service().switch_workspace(workspace_a)
                     .await
                     .map_err(|error| error.to_string())?;
                 state
-                    .switch_workspace(workspace_b)
+                    .workspace_service().switch_workspace(workspace_b)
                     .await
                     .map_err(|error| error.to_string())?;
                 let source = state
-                    .chat_runtime_for_scope("workspace-b")
+                    .workspace_access().chat_runtime_for_scope("workspace-b")
                     .await
                     .map_err(|error| error.to_string())?;
                 source
@@ -5974,7 +5975,7 @@ pub(crate) mod workspace_transition_tests {
                 .map_err(|_| "faulted handoff did not settle".to_string())?;
                 assert!(result.is_err());
                 let destination = state
-                    .chat_runtime_for_scope("workspace-a")
+                    .workspace_access().chat_runtime_for_scope("workspace-a")
                     .await
                     .map_err(|error| error.to_string())?;
                 assert!(
@@ -6029,11 +6030,11 @@ pub(crate) mod workspace_transition_tests {
                     )
                     .map_err(|error| error.to_string())?;
                 state
-                    .switch_workspace(registered)
+                    .workspace_service().switch_workspace(registered)
                     .await
                     .map_err(|error| error.to_string())?;
                 let runtime = state
-                    .chat_runtime_for_scope("workspace-a")
+                    .workspace_access().chat_runtime_for_scope("workspace-a")
                     .await
                     .map_err(|error| error.to_string())?;
                 runtime
@@ -6063,7 +6064,7 @@ pub(crate) mod workspace_transition_tests {
                 );
                 drop(admission);
                 let accepted = state
-                    .begin_conversation_turn_owned(
+                    .conversations().begin_conversation_turn_owned(
                         crate::foreground_turn::ForegroundTurnSurface::Gui,
                         "replace-guard",
                         "accepted-turn",
@@ -6101,11 +6102,11 @@ pub(crate) mod workspace_transition_tests {
                     )
                     .map_err(|error| error.to_string())?;
                 state
-                    .switch_workspace(workspace)
+                    .workspace_service().switch_workspace(workspace)
                     .await
                     .map_err(|error| error.to_string())?;
                 let runtime = state
-                    .chat_runtime_for_scope("workspace-a")
+                    .workspace_access().chat_runtime_for_scope("workspace-a")
                     .await
                     .map_err(|error| error.to_string())?;
                 runtime
@@ -6153,7 +6154,7 @@ pub(crate) mod workspace_transition_tests {
                 drop(admission);
                 let receipt = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
-                    state.delete_conversation_scoped("workspace-a", "failed-branch"),
+                    state.conversations().delete_conversation_scoped("workspace-a", "failed-branch"),
                 )
                 .await
                 .map_err(|_| "branch rollback waited on its own admission".to_string())?
@@ -6189,11 +6190,11 @@ pub(crate) mod workspace_transition_tests {
                     )
                     .map_err(|error| error.to_string())?;
                 state
-                    .switch_workspace(workspace)
+                    .workspace_service().switch_workspace(workspace)
                     .await
                     .map_err(|error| error.to_string())?;
                 let runtime = state
-                    .chat_runtime_for_scope("workspace-a")
+                    .workspace_access().chat_runtime_for_scope("workspace-a")
                     .await
                     .map_err(|error| error.to_string())?;
                 let conversation = echo_agent::memory::NewConversation {
@@ -6251,7 +6252,7 @@ pub(crate) mod workspace_transition_tests {
                     .map_err(|error| error.to_string())?;
                 assert!(
                     state
-                        .reconcile_agent_delivery_in_flight(
+                        .agent_delivery().reconcile_agent_delivery_in_flight(
                             &target,
                             &[],
                             &tokio_util::sync::CancellationToken::new(),
@@ -6281,7 +6282,7 @@ pub(crate) mod workspace_transition_tests {
                 );
                 assert!(
                     state
-                        .internal_message_ids_scoped("workspace-a", "empty-effect")
+                        .conversations().internal_message_ids_scoped("workspace-a", "empty-effect")
                         .await?
                         .is_empty()
                 );
@@ -6315,11 +6316,11 @@ pub(crate) mod workspace_transition_tests {
                     )
                     .map_err(|error| error.to_string())?;
                 state
-                    .switch_workspace(workspace)
+                    .workspace_service().switch_workspace(workspace)
                     .await
                     .map_err(|error| error.to_string())?;
                 let runtime = state
-                    .chat_runtime_for_scope("workspace-a")
+                    .workspace_access().chat_runtime_for_scope("workspace-a")
                     .await
                     .map_err(|error| error.to_string())?;
                 let store = runtime
@@ -6366,7 +6367,7 @@ pub(crate) mod workspace_transition_tests {
                 delivery.message_id = "delivery-recovery".to_string();
                 assert!(
                     state
-                        .agent_delivery_involves_side_conversation(&delivery)
+                        .agent_delivery().agent_delivery_involves_side_conversation(&delivery)
                         .await
                         .map_err(|error| error.to_string())?
                 );
@@ -6491,7 +6492,7 @@ pub(crate) mod workspace_transition_tests {
                 );
                 assert!(
                     state
-                        .reconcile_agent_delivery_in_flight(
+                        .agent_delivery().reconcile_agent_delivery_in_flight(
                             &target,
                             &[],
                             &tokio_util::sync::CancellationToken::new(),
@@ -6509,7 +6510,7 @@ pub(crate) mod workspace_transition_tests {
                         .any(|record| record.message_id == "delivery-recovery" && record.terminal)
                 );
                 let ids = state
-                    .internal_message_ids_scoped("workspace-a", "primary")
+                    .conversations().internal_message_ids_scoped("workspace-a", "primary")
                     .await?;
                 assert_eq!(ids, committed_ids);
                 assert!(
@@ -6588,7 +6589,7 @@ pub(crate) mod workspace_transition_tests {
                 );
                 assert_eq!(
                     state
-                        .internal_message_ids_scoped("workspace-a", "primary")
+                        .conversations().internal_message_ids_scoped("workspace-a", "primary")
                         .await?,
                     ids
                 );
@@ -6631,11 +6632,11 @@ pub(crate) mod workspace_transition_tests {
                     )
                     .map_err(|e| e.to_string())?;
                 state
-                    .switch_workspace(a.clone())
+                    .workspace_service().switch_workspace(a.clone())
                     .await
                     .map_err(|e| e.to_string())?;
                 let control = state
-                    .workspace_control_for_scope(a.id.as_str())
+                    .workspace_access().workspace_control_for_scope(a.id.as_str())
                     .await
                     .map_err(|e| e.to_string())?;
                 let generation = control.generation();
@@ -6692,7 +6693,7 @@ pub(crate) mod workspace_transition_tests {
                 outer.abort();
                 let _ = outer.await;
                 state
-                    .switch_workspace(b.clone())
+                    .workspace_service().switch_workspace(b.clone())
                     .await
                     .map_err(|e| e.to_string())?;
                 assert!(
@@ -6705,7 +6706,7 @@ pub(crate) mod workspace_transition_tests {
                     "cancelled waiter released its original blocking read lease"
                 );
                 let b_control = state
-                    .workspace_control_for_scope(b.id.as_str())
+                    .workspace_access().workspace_control_for_scope(b.id.as_str())
                     .await
                     .map_err(|e| e.to_string())?;
                 assert_ne!(
@@ -6726,12 +6727,12 @@ pub(crate) mod workspace_transition_tests {
                 );
                 assert!(
                     state
-                        .workspace_control_for_generation(a.id.as_str(), "replaced-generation")
+                        .workspace_access().workspace_control_for_generation(a.id.as_str(), "replaced-generation")
                         .await
                         .is_err()
                 );
                 let original = state
-                    .workspace_control_for_generation(a.id.as_str(), &generation)
+                    .workspace_access().workspace_control_for_generation(a.id.as_str(), &generation)
                     .await
                     .map_err(|e| e.to_string())?;
                 assert_eq!(
@@ -6773,24 +6774,24 @@ pub(crate) mod workspace_transition_tests {
                 let (state, _, _) = extension_control_state(temp.path()).await?;
 
                 state
-                    .switch_workspace(workspace("workspace-a", root_a))
+                    .workspace_service().switch_workspace(workspace("workspace-a", root_a))
                     .await
                     .map_err(|error| error.to_string())?;
                 let runtime_a = state
-                    .current_control_runtime()
+                    .workspace_access().current_control_runtime()
                     .await
                     .map_err(|error| error.to_string())?;
                 state
-                    .switch_workspace(workspace("workspace-b", root_b))
+                    .workspace_service().switch_workspace(workspace("workspace-b", root_b))
                     .await
                     .map_err(|error| error.to_string())?;
 
                 let control_a = state
-                    .extension_control_for_runtime(&runtime_a)
+                    .extensions().extension_control_for_runtime(&runtime_a)
                     .await
                     .map_err(|error| error.to_string())?;
                 let control_b = state
-                    .current_extension_control()
+                    .extensions().current_extension_control()
                     .await
                     .map_err(|error| error.to_string())?;
                 assert_eq!(
@@ -6871,8 +6872,8 @@ pub(crate) mod workspace_transition_tests {
             first_root,
         )?;
         let id = workspace.id.clone();
-        state.switch_workspace(workspace).await?;
-        let old_control = state.workspace_control_for_scope(id.as_str()).await?;
+        state.workspace_service().switch_workspace(workspace).await?;
+        let old_control = state.workspace_access().workspace_control_for_scope(id.as_str()).await?;
         let old_generation = old_control.generation();
         let old_store = old_control
             .runtime()
@@ -6890,8 +6891,8 @@ pub(crate) mod workspace_transition_tests {
         )?;
         drop(old_store);
         drop(old_control);
-        state.link_workspace_project_owned(&id, next_root).await?;
-        let current = state.workspace_control_for_scope(id.as_str()).await?;
+        state.workspace_service().link_workspace_project_owned(&id, next_root).await?;
+        let current = state.workspace_access().workspace_control_for_scope(id.as_str()).await?;
         let current_generation = current.generation();
         assert_ne!(old_generation, current_generation);
         let store = current
@@ -6938,7 +6939,7 @@ pub(crate) mod workspace_transition_tests {
                 let (state, id, old_generation, current_generation) =
                     relinked_task_control_fixture(temp.path()).await?;
                 let current = state
-                    .workspace_control_for_generation(id.as_str(), &current_generation)
+                    .workspace_access().workspace_control_for_generation(id.as_str(), &current_generation)
                     .await?;
                 let store = current
                     .runtime()
@@ -6948,7 +6949,7 @@ pub(crate) mod workspace_transition_tests {
                 // These commands all use this production helper before mutation or launch.
                 for action in ["pause", "cancel", "resume", "goal", "budget", "recovery"] {
                     let rejected = state
-                        .workspace_control_for_generation(id.as_str(), &old_generation)
+                        .workspace_access().workspace_control_for_generation(id.as_str(), &old_generation)
                         .await;
                     assert!(
                         rejected.is_err(),
@@ -6977,7 +6978,7 @@ pub(crate) mod workspace_transition_tests {
                 let temp = extension_scenario_directory()?;
                 let (state, id, _, generation) = relinked_task_control_fixture(temp.path()).await?;
                 let checked = state
-                    .workspace_control_for_generation(id.as_str(), &generation)
+                    .workspace_access().workspace_control_for_generation(id.as_str(), &generation)
                     .await?;
                 let store = checked
                     .runtime()
@@ -7021,14 +7022,14 @@ pub(crate) mod workspace_transition_tests {
                 let temp = extension_scenario_directory()?;
                 let (state, id, _, generation) = relinked_task_control_fixture(temp.path()).await?;
                 let checked = state
-                    .workspace_control_for_generation(id.as_str(), &generation)
+                    .workspace_access().workspace_control_for_generation(id.as_str(), &generation)
                     .await?;
                 let pinned_runtime = checked.runtime().clone();
                 drop(checked);
                 // The returned runtime clone still owns the original lease used by every command.
                 assert!(
                     state
-                        .evict_workspace_runtime_if_idle_for_test(&id)
+                        .workspace.evict_workspace_runtime_if_idle_for_test(&id)
                         .await
                         .is_err_and(|error| error.to_string().contains("controls: 1"))
                 );
@@ -7040,7 +7041,7 @@ pub(crate) mod workspace_transition_tests {
                 drop(pinned_runtime);
                 // Once the captured operation releases its runtime clone, the original
                 // lifecycle may complete the same eviction path.
-                assert!(state.evict_workspace_runtime_if_idle_for_test(&id).await?);
+                assert!(state.workspace.evict_workspace_runtime_if_idle_for_test(&id).await?);
                 Ok(())
             }),
         )
@@ -7065,7 +7066,7 @@ pub(crate) mod workspace_transition_tests {
                 let (state, _, _) = extension_control_state(temp.path()).await?;
 
                 state
-                    .switch_workspace(registered_workspace_fixture(
+                    .workspace_service().switch_workspace(registered_workspace_fixture(
                         &state,
                         "workspace-a",
                         root_a.clone(),
@@ -7073,7 +7074,7 @@ pub(crate) mod workspace_transition_tests {
                     .await
                     .map_err(|error| error.to_string())?;
                 let runtime_a = state
-                    .current_control_runtime()
+                    .workspace_access().current_control_runtime()
                     .await
                     .map_err(|error| error.to_string())?;
                 // Preserve the captured identity without its control lease so the test
@@ -7101,23 +7102,23 @@ pub(crate) mod workspace_transition_tests {
                 };
                 drop(runtime_a);
                 state
-                    .switch_workspace(registered_workspace_fixture(&state, "workspace-b", root_b)?)
+                    .workspace_service().switch_workspace(registered_workspace_fixture(&state, "workspace-b", root_b)?)
                     .await
                     .map_err(|error| error.to_string())?;
                 let workspace_a_id = crate::workspace::WorkspaceId::from_name("workspace-a");
                 assert!(
                     state
-                        .evict_workspace_runtime_if_idle_for_test(&workspace_a_id)
+                        .workspace.evict_workspace_runtime_if_idle_for_test(&workspace_a_id)
                         .await
                         .map_err(|error| error.to_string())?
                 );
                 state
-                    .switch_workspace(registered_workspace_fixture(&state, "workspace-a", root_a)?)
+                    .workspace_service().switch_workspace(registered_workspace_fixture(&state, "workspace-a", root_a)?)
                     .await
                     .map_err(|error| error.to_string())?;
 
                 let error = state
-                    .extension_control_for_runtime(&stale_runtime)
+                    .extensions().extension_control_for_runtime(&stale_runtime)
                     .await
                     .err()
                     .ok_or_else(|| "replaced workspace generation was accepted".to_string())?;
@@ -7145,12 +7146,12 @@ pub(crate) mod workspace_transition_tests {
                 let (state, seed_pool, plugin_runtime) =
                     extension_control_state(temp.path()).await?;
                 let global_runtime = state
-                    .chat_runtime_for_scope("global")
+                    .workspace_access().chat_runtime_for_scope("global")
                     .await
                     .map_err(|error| error.to_string())?;
 
                 let control = state
-                    .extension_control_for_runtime(&global_runtime)
+                    .extensions().extension_control_for_runtime(&global_runtime)
                     .await
                     .map_err(|error| error.to_string())?;
                 assert_eq!(control.runtime().execution_scope().workspace_id(), "global");
@@ -7186,7 +7187,7 @@ pub(crate) mod workspace_transition_tests {
                 };
                 assert!(
                     state
-                        .extension_control_for_runtime(&mismatched_runtime)
+                        .extensions().extension_control_for_runtime(&mismatched_runtime)
                         .await
                         .is_err_and(|error| error
                             .to_string()
@@ -7299,7 +7300,7 @@ pub(crate) mod workspace_transition_tests {
             .await
             .map_err(anyhow::Error::msg)?;
         let state = Arc::new(state);
-        state.switch_workspace(workspace.clone()).await?;
+        state.workspace_service().switch_workspace(workspace.clone()).await?;
         let host = state
             .workspace
             .runtimes
@@ -7310,11 +7311,11 @@ pub(crate) mod workspace_transition_tests {
         assert!(Arc::ptr_eq(&review, &execution.review_integration()));
         let original_generation = workspace.opaque_product_data_generation();
 
-        let linked = state.link_current_workspace_project_owned(project).await?;
+        let linked = state.workspace_service().link_current_workspace_project_owned(project).await?;
         assert_eq!(linked.opaque_product_data_generation(), original_generation);
         assert!(
             state
-                .current_workspace()
+                .workspace_access().current_workspace()
                 .await
                 .is_some_and(|current| current.id == workspace.id)
         );
@@ -7346,10 +7347,10 @@ pub(crate) mod workspace_transition_tests {
                 .map_err(anyhow::Error::msg)?
         );
         drop(generation);
-        state.shutdown_workspace_runtimes().await?;
+        state.workspace.shutdown_workspace_runtimes().await?;
         seed.shutdown().await.map_err(anyhow::Error::msg)?;
         state
-            .shutdown_command_cells()
+            .task_runtime_service().shutdown_command_cells()
             .await
             .map_err(anyhow::Error::msg)?;
         state
@@ -7428,7 +7429,7 @@ pub(crate) mod workspace_transition_tests {
             .transitioning
             .store(true, std::sync::atomic::Ordering::Release);
         assert!(matches!(
-            state.current_control_runtime().await,
+            state.workspace_access().current_control_runtime().await,
             Err(ScopedControlError::WorkspaceTransition)
         ));
         state
@@ -7439,13 +7440,13 @@ pub(crate) mod workspace_transition_tests {
         let missing_root = temp.path().join("missing-workspace");
         assert!(
             state
-                .switch_workspace(workspace("missing", missing_root))
+                .workspace_service().switch_workspace(workspace("missing", missing_root))
                 .await
                 .is_err()
         );
         assert_eq!(
             state
-                .current_control_runtime()
+                .workspace_access().current_control_runtime()
                 .await
                 .map_err(|error| error.to_string())?
                 .execution_scope()
@@ -7453,17 +7454,17 @@ pub(crate) mod workspace_transition_tests {
             "global"
         );
 
-        let (entered, release) = state.park_next_workspace_transition()?;
+        let (entered, release) = state.workspace.park_next_workspace_transition()?;
         let detached_state = Arc::clone(&state);
         let detached_workspace =
             registered_workspace_fixture(&state, "workspace-a", root_a.clone())?;
         let waiter =
-            tokio::spawn(async move { detached_state.switch_workspace(detached_workspace).await });
+            tokio::spawn(async move { detached_state.workspace_service().switch_workspace(detached_workspace).await });
         entered
             .await
             .map_err(|_| "workspace transition did not reach test barrier".to_string())?;
         assert!(matches!(
-            state.current_control_runtime().await,
+            state.workspace_access().current_control_runtime().await,
             Err(ScopedControlError::WorkspaceTransition)
         ));
         waiter.abort();
@@ -7472,15 +7473,15 @@ pub(crate) mod workspace_transition_tests {
             .send(())
             .map_err(|_| "workspace transition release receiver was dropped".to_string())?;
         state
-            .switch_workspace(registered_workspace_fixture(&state, "workspace-a", root_a)?)
+            .workspace_service().switch_workspace(registered_workspace_fixture(&state, "workspace-a", root_a)?)
             .await
             .map_err(|error| error.to_string())?;
         let runtime_a = state
-            .current_control_runtime()
+            .workspace_access().current_control_runtime()
             .await
             .map_err(|error| error.to_string())?;
         let explicit_global = state
-            .chat_runtime_for_scope("global")
+            .workspace_access().chat_runtime_for_scope("global")
             .await
             .map_err(|error| error.to_string())?;
         let explicit_global_store = explicit_global
@@ -7494,7 +7495,7 @@ pub(crate) mod workspace_transition_tests {
         assert!(explicit_global.runtime_state_store().is_none());
         assert!(runtime_a.runtime_state_store().is_some());
         let foreground_a = state
-            .begin_conversation_turn_owned(
+            .conversations().begin_conversation_turn_owned(
                 crate::foreground_turn::ForegroundTurnSurface::Gui,
                 "same-conversation",
                 "turn-a",
@@ -7550,7 +7551,7 @@ pub(crate) mod workspace_transition_tests {
         }
 
         let receipt_b = state
-            .switch_workspace(registered_workspace_fixture(&state, "workspace-b", root_b)?)
+            .workspace_service().switch_workspace(registered_workspace_fixture(&state, "workspace-b", root_b)?)
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(
@@ -7560,16 +7561,16 @@ pub(crate) mod workspace_transition_tests {
         );
         assert!(
             state
-                .delete_workspace_owned(&crate::workspace::WorkspaceId::from_name("workspace-a"))
+                .workspace_service().delete_workspace_owned(&crate::workspace::WorkspaceId::from_name("workspace-a"))
                 .await
                 .is_err_and(|error| error.to_string().contains("active foreground"))
         );
         let runtime_b = state
-            .current_control_runtime()
+            .workspace_access().current_control_runtime()
             .await
             .map_err(|error| error.to_string())?;
         let prelink_product_b = state
-            .current_product_data()
+            .workspace_access().current_product_data()
             .await
             .map_err(|error| error.to_string())?;
         let prelink_generation_b = prelink_product_b.generation();
@@ -7582,13 +7583,13 @@ pub(crate) mod workspace_transition_tests {
             .map_err(|error| error.to_string())?;
         assert!(
             state
-                .link_current_workspace_project_owned(invalid_project)
+                .workspace_service().link_current_workspace_project_owned(invalid_project)
                 .await
                 .is_err()
         );
         assert_eq!(
             state
-                .current_workspace()
+                .workspace_access().current_workspace()
                 .await
                 .ok_or_else(|| "current workspace disappeared after invalid relink".to_string())?
                 .id
@@ -7655,7 +7656,7 @@ pub(crate) mod workspace_transition_tests {
             .canonicalize()
             .map_err(|error| error.to_string())?;
         let linked_workspace = state
-            .link_current_workspace_project_owned(linked_project.clone())
+            .workspace_service().link_current_workspace_project_owned(linked_project.clone())
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(linked_workspace.id.as_str(), "workspace-b");
@@ -7665,12 +7666,12 @@ pub(crate) mod workspace_transition_tests {
         );
         assert!(
             state
-                .product_data_for_scope("workspace-b", &prelink_generation_b)
+                .workspace_access().product_data_for_scope("workspace-b", &prelink_generation_b)
                 .await
                 .is_err()
         );
         let runtime_b = state
-            .current_control_runtime()
+            .workspace_access().current_control_runtime()
             .await
             .map_err(|error| error.to_string())?;
         let execution_b = runtime_b
@@ -7963,7 +7964,7 @@ pub(crate) mod workspace_transition_tests {
         drop(execution_a);
         drop(execution_b);
         let product_control_b = state
-            .current_product_data()
+            .workspace_access().current_product_data()
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(product_control_b.data_root(), canonical_b.as_path());
@@ -7993,7 +7994,7 @@ pub(crate) mod workspace_transition_tests {
         product_io.abort();
         let _ = product_io.await;
         state
-            .switch_workspace(registered_workspace_fixture(
+            .workspace_service().switch_workspace(registered_workspace_fixture(
                 &state,
                 "workspace-a",
                 canonical_a.clone(),
@@ -8002,7 +8003,7 @@ pub(crate) mod workspace_transition_tests {
             .map_err(|error| error.to_string())?;
         assert!(
             state
-                .delete_workspace_owned(&crate::workspace::WorkspaceId::from_name("workspace-b"))
+                .workspace_service().delete_workspace_owned(&crate::workspace::WorkspaceId::from_name("workspace-b"))
                 .await
                 .is_err_and(|error| error.to_string().contains("controls:"))
         );
@@ -8016,7 +8017,7 @@ pub(crate) mod workspace_transition_tests {
         std::fs::create_dir_all(&auto_ingest_relink).map_err(|error| error.to_string())?;
         assert!(
             state
-                .link_workspace_project_owned(&workspace_b_id, auto_ingest_relink)
+                .workspace_service().link_workspace_project_owned(&workspace_b_id, auto_ingest_relink)
                 .await
                 .is_err_and(|error| error.to_string().contains("controls:"))
         );
@@ -8057,7 +8058,7 @@ pub(crate) mod workspace_transition_tests {
         );
         for _ in 0..100 {
             if state
-                .ensure_workspace_idle_for_delete(&workspace_b_id)
+                .workspace_access().ensure_workspace_idle_for_delete(&workspace_b_id)
                 .await
                 .is_ok()
             {
@@ -8066,11 +8067,11 @@ pub(crate) mod workspace_transition_tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         state
-            .ensure_workspace_idle_for_delete(&workspace_b_id)
+            .workspace_access().ensure_workspace_idle_for_delete(&workspace_b_id)
             .await
             .map_err(|error| format!("AutoIngest retained workspace after settlement: {error}"))?;
         let analysis_product_b = state
-            .product_data_for_scope("workspace-b", &stale_b_generation)
+            .workspace_access().product_data_for_scope("workspace-b", &stale_b_generation)
             .await
             .map_err(|error| error.to_string())?;
         let (analysis_entered_tx, analysis_entered_rx) = tokio::sync::oneshot::channel();
@@ -8091,7 +8092,7 @@ pub(crate) mod workspace_transition_tests {
             .map_err(|error| error.to_string())?;
         assert!(
             state
-                .link_workspace_project_owned(&workspace_b_id, relinked_project.clone())
+                .workspace_service().link_workspace_project_owned(&workspace_b_id, relinked_project.clone())
                 .await
                 .is_err_and(|error| error.to_string().contains("controls:"))
         );
@@ -8110,7 +8111,7 @@ pub(crate) mod workspace_transition_tests {
         );
         assert!(
             state
-                .delete_workspace_owned(&workspace_b_id)
+                .workspace_service().delete_workspace_owned(&workspace_b_id)
                 .await
                 .is_err_and(|error| error.to_string().contains("controls:"))
         );
@@ -8119,7 +8120,7 @@ pub(crate) mod workspace_transition_tests {
             .map_err(|_| "owned analysis fixture release was dropped".to_string())?;
         for _ in 0..100 {
             if state
-                .ensure_workspace_idle_for_delete(&workspace_b_id)
+                .workspace_access().ensure_workspace_idle_for_delete(&workspace_b_id)
                 .await
                 .is_ok()
             {
@@ -8128,11 +8129,11 @@ pub(crate) mod workspace_transition_tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         state
-            .ensure_workspace_idle_for_delete(&workspace_b_id)
+            .workspace_access().ensure_workspace_idle_for_delete(&workspace_b_id)
             .await
             .map_err(|error| format!("joined analysis retained active owner: {error}"))?;
         let analysis_product_b = state
-            .product_data_for_scope("workspace-b", &stale_b_generation)
+            .workspace_access().product_data_for_scope("workspace-b", &stale_b_generation)
             .await
             .map_err(|error| error.to_string())?;
         for _ in 0..100 {
@@ -8154,7 +8155,7 @@ pub(crate) mod workspace_transition_tests {
         }
         drop(analysis_product_b);
         let relinked = state
-            .link_workspace_project_owned(&workspace_b_id, relinked_project)
+            .workspace_service().link_workspace_project_owned(&workspace_b_id, relinked_project)
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(
@@ -8167,13 +8168,13 @@ pub(crate) mod workspace_transition_tests {
         );
         assert!(
             state
-                .product_data_for_scope("workspace-b", &stale_b_generation)
+                .workspace_access().product_data_for_scope("workspace-b", &stale_b_generation)
                 .await
                 .is_err()
         );
         for _ in 0..100 {
             if state
-                .ensure_workspace_idle_for_delete(&workspace_b_id)
+                .workspace_access().ensure_workspace_idle_for_delete(&workspace_b_id)
                 .await
                 .is_ok()
             {
@@ -8182,12 +8183,12 @@ pub(crate) mod workspace_transition_tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         state
-            .delete_workspace_owned(&workspace_b_id)
+            .workspace_service().delete_workspace_owned(&workspace_b_id)
             .await
             .map_err(|error| format!("delete settled workspace B: {error}"))?;
         let recreated_b_root = temp.path().join("workspace-b-recreated");
         let (recreated_b, created) = state
-            .create_workspace_owned(
+            .workspace_service().create_workspace_owned(
                 "workspace-b",
                 crate::workspace::WorkspaceKind::General,
                 Some(recreated_b_root),
@@ -8197,12 +8198,12 @@ pub(crate) mod workspace_transition_tests {
         assert!(created);
         assert!(
             state
-                .product_data_for_scope(recreated_b.id.as_str(), &stale_b_generation)
+                .workspace_access().product_data_for_scope(recreated_b.id.as_str(), &stale_b_generation)
                 .await
                 .is_err()
         );
         let reopened_a = state
-            .current_control_runtime()
+            .workspace_access().current_control_runtime()
             .await
             .map_err(|error| error.to_string())?;
         assert!(Arc::ptr_eq(
@@ -8213,13 +8214,13 @@ pub(crate) mod workspace_transition_tests {
         ));
 
         let exited = state
-            .exit_workspace()
+            .workspace_service().exit_workspace()
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(exited.status, WorkspaceTransitionStatus::Committed);
-        assert!(state.current_workspace().await.is_none());
+        assert!(state.workspace_access().current_workspace().await.is_none());
         let restored = state
-            .conversation_store()
+            .storage.conversation_store()
             .await
             .ok_or_else(|| "global conversation store missing".to_string())?;
         assert!(Arc::ptr_eq(&restored, &global_store));
@@ -8239,11 +8240,11 @@ pub(crate) mod workspace_transition_tests {
         drop(memory_manager_a);
         drop(memory_a);
         state
-            .delete_workspace_owned(&crate::workspace::WorkspaceId::from_name("workspace-a"))
+            .workspace_service().delete_workspace_owned(&crate::workspace::WorkspaceId::from_name("workspace-a"))
             .await
             .map_err(|error| error.to_string())?;
-        assert!(state.chat_runtime_for_scope("workspace-a").await.is_err());
-        state.shutdown_command_cells().await?;
+        assert!(state.workspace_access().chat_runtime_for_scope("workspace-a").await.is_err());
+        state.task_runtime_service().shutdown_command_cells().await?;
         state.session.product_data_io.join_shutdown().await?;
         Ok(())
     }
@@ -8255,7 +8256,6 @@ mod service_bootstrap_tests {
     use echo_agent::agent::ReactAgentBuilder;
 
     use echo_agent::testing::MockLlmClient;
-    use futures::future::BoxFuture;
 
     #[tokio::test]
     async fn startup_warnings_inactive_ssh_is_deferred_until_explicit_workspace_activation()
@@ -8292,11 +8292,13 @@ mod service_bootstrap_tests {
         let mut lifecycle =
             crate::runtime::ApplicationLifecycleOwner::new(CancellationToken::new());
         lifecycle.bind_app_state(state.clone());
-        let report = state.reconcile_task_runs_at_boot().await;
+        let report = state.task_runtime_service().reconcile_task_runs_at_boot().await;
         assert!(report.is_settled(), "{:?}", report.failed_scopes);
-        assert!(state.discover_agent_endpoints().await?.is_empty());
+        assert!(state.agent_directory().discover_agent_endpoints().await?.is_empty());
         #[cfg(feature = "channels")]
         {
+            use futures::future::BoxFuture;
+
             struct NoDelivery;
             impl crate::tasks::task_runtime::weixin_delivery::WeixinCronDelivery for NoDelivery {
                 fn freeze_target<'a>(
@@ -8323,7 +8325,7 @@ mod service_bootstrap_tests {
                 }
             }
             let notifications = state
-                .recover_weixin_notifications_after_channel_start(
+                .task_runtime_service().recover_weixin_notifications_after_channel_start(
                     Arc::new(NoDelivery),
                     &CancellationToken::new(),
                 )
@@ -8385,29 +8387,29 @@ mod service_bootstrap_tests {
         std::fs::write(&unrelated_database, "unrelated invalid SQLite data")?;
         let saved_payload: String = workspace_database.transaction_blocking(None, |transaction| {
             let previous = transaction.query_row(
-                "SELECT payload_content_id FROM echo_agent_task_run WHERE run_id='healthy-global-run'",
+                "SELECT payload_content_id FROM echo_product_task_run WHERE run_id='healthy-global-run'",
                 [], |row| row.get(0),
             ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             let malformed = echo_agent::sqlite::put_json(transaction, echo_agent::sqlite::CODEC_JSON, &serde_json::json!({}))?;
             transaction.execute(
-                "UPDATE echo_agent_task_run SET payload_content_id=?1 WHERE run_id='healthy-global-run'",
+                "UPDATE echo_product_task_run SET payload_content_id=?1 WHERE run_id='healthy-global-run'",
                 [malformed],
             ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             Ok(previous)
         })?;
         let failed = state
-            .switch_workspace_registered(workspace.id.clone())
+            .workspace_service().switch_workspace_registered(workspace.id.clone())
             .await?;
         assert_eq!(failed.status, WorkspaceTransitionStatus::Degraded);
         workspace_database.transaction_blocking(None, |transaction| {
             transaction.execute(
-                "UPDATE echo_agent_task_run SET payload_content_id=?1 WHERE run_id='healthy-global-run'",
+                "UPDATE echo_product_task_run SET payload_content_id=?1 WHERE run_id='healthy-global-run'",
                 [saved_payload],
             ).map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
             Ok(())
         })?;
         let receipt = state
-            .switch_workspace_registered(workspace.id.clone())
+            .workspace_service().switch_workspace_registered(workspace.id.clone())
             .await?;
         assert_eq!(receipt.status, WorkspaceTransitionStatus::Committed);
         let store = host.task_runtime().await?;
@@ -8449,9 +8451,9 @@ mod service_bootstrap_tests {
             },
         )?;
         ready.await?;
-        state.exit_workspace().await?;
+        state.workspace_service().exit_workspace().await?;
         let switched = state
-            .switch_workspace_registered(workspace.id.clone())
+            .workspace_service().switch_workspace_registered(workspace.id.clone())
             .await?;
         assert_eq!(switched.status, WorkspaceTransitionStatus::Committed);
         assert_eq!(
@@ -8533,13 +8535,13 @@ mod service_bootstrap_tests {
         // fail it. Fail the definition schema load instead: the schedule table
         // name exists with an incompatible shape, which the startup path must
         // report without starting the task service or a run driver.
-        let schedule_database = state.global_chat_runtime().business_database();
+        let schedule_database = state.workspace_access().global_chat_runtime().business_database();
         schedule_database
             .transaction_blocking(None, |connection| {
                 connection
                     .execute_batch(
-                        "DROP TABLE IF EXISTS echo_agent_schedule; \
-                         CREATE TABLE echo_agent_schedule (incompatible INTEGER)",
+                        "DROP TABLE IF EXISTS echo_product_schedule; \
+                         CREATE TABLE echo_product_schedule (incompatible INTEGER)",
                     )
                     .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
                 Ok(())
@@ -8580,7 +8582,7 @@ mod service_bootstrap_tests {
         let bad_database = b"not a SQLite database";
         std::fs::write(&database_path, bad_database).map_err(|error| error.to_string())?;
 
-        let report = state.reconcile_task_runs_at_boot().await;
+        let report = state.task_runtime_service().reconcile_task_runs_at_boot().await;
         eprintln!(
             "STATE_BOOT_REPORT:corrupt_workspace_does_not_block_healthy_global_boot_recovery:{report:?}"
         );
@@ -8654,22 +8656,22 @@ mod service_bootstrap_tests {
             .registry
             .create("blocked-focus", WorkspaceKind::General)?;
         let (entered, release) = state
-            .park_next_workspace_transition()
+            .workspace.park_next_workspace_transition()
             .map_err(anyhow::Error::msg)?;
-        let blocking = state
-            .run_owned_workspace_transition(WorkspaceTransitionRequest::Switch(Box::new(focus)));
+        let service=state.workspace_service();
+        let blocking=service.run_owned_workspace_transition(WorkspaceTransitionRequest::Switch(Box::new(focus)));
         tokio::pin!(blocking);
         assert!(matches!(
             futures::poll!(blocking.as_mut()),
             std::task::Poll::Pending
         ));
         entered.await?;
-        let first = state.reconnect_workspace_project_owned(
+        let first=service.reconnect_workspace_project_owned(
             target.id.clone(),
             "queued-draft-a".into(),
             Some(target.product_data_generation.clone()),
         );
-        let second = state.reconnect_workspace_project_owned(
+        let second=service.reconnect_workspace_project_owned(
             target.id.clone(),
             "queued-draft-b".into(),
             Some(target.product_data_generation.clone()),
@@ -8730,6 +8732,7 @@ mod service_bootstrap_tests {
         let directory = tempfile::tempdir()?;
         let state =
             boot_recovery_state(&directory.path().join("registry")).map_err(anyhow::Error::msg)?;
+        let state=Arc::new(state);
         let location = ProjectLocation::Ssh {
             host: "fixture.invalid".into(),
             user: Some("fixture".into()),
@@ -8772,7 +8775,7 @@ mod service_bootstrap_tests {
         *state.workspace.current.write().await = Some(host.clone());
         let store = host.task_runtime().await?;
         let resources = state
-            .project_resources_for_workspace(
+            .workspace_access().project_resources_for_workspace(
                 workspace.id.as_str(),
                 &workspace.product_data_generation,
             )
@@ -8794,7 +8797,7 @@ mod service_bootstrap_tests {
         assert!(failed.is_err());
         assert!(
             state
-                .ensure_workspace_idle_for_delete(&workspace.id)
+                .workspace_access().ensure_workspace_idle_for_delete(&workspace.id)
                 .await
                 .is_err(),
             "old native fixture still holds its original Workspace guard"
@@ -8814,7 +8817,7 @@ mod service_bootstrap_tests {
             .await
             .map_err(anyhow::Error::msg)?;
         let wrong = state
-            .reconnect_workspace_project_with_verifier(
+            .workspace_service().reconnect_workspace_project_with_verifier(
                 &workspace.id,
                 "workspace-successor-auth",
                 Some(&workspace.product_data_generation),
@@ -8831,7 +8834,7 @@ mod service_bootstrap_tests {
             &original
         ));
         let stale = state
-            .reconnect_workspace_project_with_verifier(
+            .workspace_service().reconnect_workspace_project_with_verifier(
                 &workspace.id,
                 "workspace-successor-auth",
                 Some("stale-product-generation"),
@@ -8841,7 +8844,7 @@ mod service_bootstrap_tests {
             .await;
         assert!(stale.is_err());
         state
-            .reconnect_workspace_project_with_verifier(
+            .workspace_service().reconnect_workspace_project_with_verifier(
                 &workspace.id,
                 "workspace-successor-auth",
                 Some(&workspace.product_data_generation),
@@ -8861,7 +8864,7 @@ mod service_bootstrap_tests {
         assert!(Arc::ptr_eq(&host, &current_host));
         assert!(Arc::ptr_eq(&store, &current_host.task_runtime().await?));
         let current = state
-            .project_resources_for_workspace(
+            .workspace_access().project_resources_for_workspace(
                 workspace.id.as_str(),
                 &workspace.product_data_generation,
             )
@@ -8892,7 +8895,7 @@ mod service_bootstrap_tests {
         drop(current);
         assert!(
             state
-                .ensure_workspace_idle_for_delete(&workspace.id)
+                .workspace_access().ensure_workspace_idle_for_delete(&workspace.id)
                 .await
                 .is_err(),
             "successful new query must not clear old unknown or guard"
@@ -8908,7 +8911,7 @@ mod service_bootstrap_tests {
             .map_err(anyhow::Error::msg)?;
         assert!(
             state
-                .ensure_workspace_idle_for_delete(&workspace.id)
+                .workspace_access().ensure_workspace_idle_for_delete(&workspace.id)
                 .await
                 .is_ok()
         );
@@ -9020,7 +9023,7 @@ mod service_bootstrap_tests {
         drop(log);
         drop(database);
         let original = state
-            .channel_chat_events_for_generation(
+            .workspace_access().channel_chat_events_for_generation(
                 workspace.id.as_str(),
                 &workspace.opaque_product_data_generation(),
             )
@@ -9046,7 +9049,7 @@ mod service_bootstrap_tests {
         assert!(state.terminal.project_ssh(workspace.id.as_str()).is_err());
         assert!(
             state
-                .channel_chat_events_for_generation(workspace.id.as_str(), "foreign-generation")
+                .workspace_access().channel_chat_events_for_generation(workspace.id.as_str(), "foreign-generation")
                 .await
                 .is_err()
         );
@@ -9060,7 +9063,7 @@ mod service_bootstrap_tests {
         drop(exclusive);
         let second = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            state.channel_chat_events_for_generation(
+            state.workspace_access().channel_chat_events_for_generation(
                 workspace.id.as_str(),
                 &workspace.opaque_product_data_generation(),
             ),
@@ -9107,7 +9110,7 @@ mod service_bootstrap_tests {
             .collect::<Result<Vec<_>, _>>()?;
         assert!(
             state
-                .channel_chat_events_for_generation(
+                .workspace_access().channel_chat_events_for_generation(
                     workspace.id.as_str(),
                     &workspace.opaque_product_data_generation()
                 )
@@ -9181,7 +9184,7 @@ mod service_bootstrap_tests {
             AttendedMode::Unattended,
         )?;
 
-        let report = state.reconcile_task_runs_at_boot().await;
+        let report = state.task_runtime_service().reconcile_task_runs_at_boot().await;
         eprintln!(
             "STATE_BOOT_REPORT:ordinary_boot_recovery_does_not_take_over_cron_owned_run:{report:?}"
         );
@@ -9276,7 +9279,7 @@ mod service_bootstrap_tests {
         );
         state.tasks.runtime = Some(store.clone());
 
-        let report = state.reconcile_task_runs_at_boot().await;
+        let report = state.task_runtime_service().reconcile_task_runs_at_boot().await;
 
         assert_eq!(report.recovered, 0, "the fence settles nothing");
         assert_eq!(report.resumed, 0);
@@ -9298,7 +9301,7 @@ mod service_bootstrap_tests {
         );
         let mut activation_report = TaskRunBootReport::default();
         state
-            .record_unsettled_task_runs("global", &store, true, &mut activation_report)
+            .task_runtime_service().record_unsettled_task_runs("global", &store, true, &mut activation_report)
             .await;
         assert!(
             !activation_report.is_settled(),
@@ -9361,13 +9364,11 @@ mod permission_rule_tests {
     async fn scheduler_shutdown_joins_owned_handle_and_is_idempotent()
     -> std::result::Result<(), String> {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store = crate::scheduler::CronTaskStore::new()
-            .with_path(temp.path().join("scheduler-tasks.json"));
         let cancel_token = echo_agent::agent::CancellationToken::new();
-        let fire_fn: echo_agent::scheduler::FireFn =
+        let fire_fn: echo_agent::scheduler::OccurrenceFireFn =
             Arc::new(|_task| Box::pin(async { Ok("done".to_string()) }));
         let runner = Arc::new(
-            crate::scheduler::SchedulerRunner::new(store, cancel_token.clone(), fire_fn)
+            crate::scheduler::test_support::sqlite_runner(temp.path(), cancel_token.clone(), fire_fn)
                 .await
                 .map_err(|error| error.to_string())?,
         );
@@ -9484,13 +9485,13 @@ mod agent_control_binding_tests {
     impl Fixture {
         async fn finish(&self) -> Result<(), String> {
             self.state
-                .shutdown_workspace_runtimes()
+                .workspace.shutdown_workspace_runtimes()
                 .await
                 .map_err(|error| error.to_string())?;
             if let Some(pool) = self.state.connection.pool.as_ref() {
                 pool.shutdown().await?;
             }
-            self.state.shutdown_command_cells().await?;
+            self.state.task_runtime_service().shutdown_command_cells().await?;
             self.state.session.product_data_io.join_shutdown().await
         }
     }
@@ -9565,7 +9566,7 @@ mod agent_control_binding_tests {
         );
         state.set_pool(pool);
         let state = Arc::new(state);
-        state.register_agent_control_tools().await;
+        assert!(crate::state::agent_control::install_agent_control_tools_for_app(&state).await.is_installed());
         Ok(Fixture { temp, state })
     }
 
@@ -9585,7 +9586,7 @@ mod agent_control_binding_tests {
     async fn focus(fixture: &Fixture, name: &str) -> Result<(), String> {
         fixture
             .state
-            .switch_workspace_registered(crate::workspace::WorkspaceId::from_name(name))
+            .workspace_service().switch_workspace_registered(crate::workspace::WorkspaceId::from_name(name))
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -9595,7 +9596,7 @@ mod agent_control_binding_tests {
         drop(
             fixture
                 .state
-                .chat_runtime_for_scope(name)
+                .workspace_access().chat_runtime_for_scope(name)
                 .await
                 .map_err(|error| error.to_string())?,
         );
@@ -9668,7 +9669,8 @@ mod agent_control_binding_tests {
         let fixture = fixture().await?;
         create_workspace(&fixture, "concurrent-first")?;
         focus(&fixture, "concurrent-first").await?;
-        let callers = (0..8).map(|_| fixture.state.chat_runtime_for_scope("concurrent-first"));
+        let access=fixture.state.workspace_access();
+        let callers = (0..8).map(|_| access.chat_runtime_for_scope("concurrent-first"));
         let results = futures::future::join_all(callers).await;
         for result in results {
             assert!(result.is_ok(), "{:?}", result.err());
@@ -9802,7 +9804,7 @@ mod agent_control_binding_tests {
         drop(execution_a);
         fixture
             .state
-            .delete_workspace_owned(&workspace_a.id)
+            .workspace_service().delete_workspace_owned(&workspace_a.id)
             .await
             .map_err(|error| error.to_string())?;
         assert!(
@@ -9859,13 +9861,13 @@ mod agent_control_binding_tests {
 
         let rejected = fixture
             .state
-            .workspace_control_for_generation("stale-generation", "stale-generation")
+            .workspace_access().workspace_control_for_generation("stale-generation", "stale-generation")
             .await;
         assert!(rejected.is_err(), "stale generation must still be rejected");
 
         let control = fixture
             .state
-            .workspace_control_for_generation("stale-generation", &generation)
+            .workspace_access().workspace_control_for_generation("stale-generation", &generation)
             .await
             .map_err(|error| error.to_string())?;
         drop(control);

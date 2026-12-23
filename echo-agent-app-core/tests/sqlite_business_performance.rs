@@ -261,16 +261,16 @@ fn prepare_history(
 ) -> Result<Value> {
     database.transaction_blocking(None, |connection| {
         let (delivery_id, target_key, status, revision, current_attempt_id, envelope_id, updated_at): (String,String,String,Vec<u8>,Option<String>,String,String) = connection.query_row(
-            "SELECT delivery_id,target_key,status,revision,current_attempt_id,envelope_content_id,updated_at FROM echo_agent_delivery WHERE scope_id=?1 AND status='turn_settled' LIMIT 1",
+            "SELECT delivery_id,target_key,status,revision,current_attempt_id,envelope_content_id,updated_at FROM echo_product_notification_obligation WHERE scope_id=?1 AND status='turn_settled' LIMIT 1",
             [scope], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?))).map_err(error)?;
         let (_, raw_envelope) = echo_agent::sqlite::get_content(connection, &envelope_id)?.ok_or_else(|| error("template envelope missing"))?;
         let envelope: Value = serde_json::from_slice(&raw_envelope).map_err(error)?;
-        let mut attempt_statement = connection.prepare("SELECT attempt_id,attempt,status,payload_content_id FROM echo_agent_delivery_attempt WHERE scope_id=?1 AND delivery_id=?2 ORDER BY attempt").map_err(error)?;
+        let mut attempt_statement = connection.prepare("SELECT attempt_id,attempt,status,payload_content_id FROM echo_product_notification_attempt WHERE scope_id=?1 AND delivery_id=?2 ORDER BY attempt").map_err(error)?;
         let attempts = attempt_statement.query_map(echo_agent::sqlite::rusqlite::params![scope,delivery_id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?))).map_err(error)?.collect::<std::result::Result<Vec<_>,_>>().map_err(error)?;
         ensure_template(!attempts.is_empty() && current_attempt_id.is_some(),"terminal delivery template must include its real settled attempt")?;
-        let (goal_id,run_revision,goal_revision,visible): (String,Vec<u8>,Vec<u8>,i64) = connection.query_row("SELECT goal_content_id,revision,goal_revision,visible_in_task_ui FROM echo_agent_task_run WHERE run_id=?1", [&template.run_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(error)?;
+        let (goal_id,run_revision,goal_revision,visible): (String,Vec<u8>,Vec<u8>,i64) = connection.query_row("SELECT goal_content_id,revision,goal_revision,visible_in_task_ui FROM echo_product_task_run JOIN echo_product_task_goal USING(run_id) WHERE run_id=?1", [&template.run_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(error)?;
         ensure_template(template.status == TaskRunStatus::Cancelled && visible == 1,"TaskRun fixture must clone a producer-created terminal visible run")?;
-        let mut record_statement = connection.prepare("SELECT record_kind,record_id,status,position,payload_content_id FROM echo_agent_task_record WHERE run_id=?1 ORDER BY record_kind,position,record_id").map_err(error)?;
+        let mut record_statement = connection.prepare("SELECT record_kind,record_id,status,position,payload_content_id FROM echo_product_task_record WHERE run_id=?1 ORDER BY record_kind,position,record_id").map_err(error)?;
         let records = record_statement.query_map([&template.run_id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?,row.get::<_,Vec<u8>>(3)?,row.get::<_,String>(4)?))).map_err(error)?.collect::<std::result::Result<Vec<_>,_>>().map_err(error)?;
         let mut decoded_records = Vec::new();
         for (kind,id,status,position,payload_id) in records {
@@ -280,20 +280,22 @@ fn prepare_history(
         // 同一事务内模板不变。复制前读取一次，避免按 scope 反复扫描已生成的历史。
         // The occurrence is a valid definition snapshot from the same
         // production constructor; it is not a made-up JSON payload.
-        let occurrence_payload: String = connection.query_row("SELECT payload_content_id FROM echo_agent_schedule_occurrence WHERE scope_id=?1 AND delivery_id=?2",echo_agent::sqlite::rusqlite::params![scope,delivery_id],|row|row.get(0)).map_err(error)?;
+        let occurrence_payload: String = connection.query_row("SELECT payload_content_id FROM echo_product_occurrence WHERE scope_id=?1 AND delivery_id=?2",echo_agent::sqlite::rusqlite::params![scope,delivery_id],|row|row.get(0)).map_err(error)?;
         for i in 0..count {
             let id = format!("historical-{i:08}");
             let mut run = template.clone();
             run.run_id = id.clone(); run.conversation_id = format!("unrelated-{i:08}");
             let content = put_json(connection,CODEC_JSON,&run)?;
-            connection.execute("INSERT INTO echo_agent_task_run(run_id,workspace_id,conversation_id,status,visible_in_task_ui,revision,goal_content_id,goal_revision,payload_content_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                echo_agent::sqlite::rusqlite::params![id,scope,run.conversation_id,run.status.as_str(),visible,run_revision,goal_id,goal_revision,content,run.created_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos,true),run.updated_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos,true)]).map_err(error)?;
+            connection.execute("INSERT INTO echo_product_task_run(run_id,workspace_id,conversation_id,status,visible_in_task_ui,revision,payload_content_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                echo_agent::sqlite::rusqlite::params![id,scope,run.conversation_id,run.status.as_str(),visible,run_revision,content,run.created_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos,true),run.updated_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos,true)]).map_err(error)?;
+            connection.execute("INSERT INTO echo_product_task_goal(run_id,goal_content_id,goal_revision) VALUES(?1,?2,?3)",
+                echo_agent::sqlite::rusqlite::params![id,goal_id,goal_revision]).map_err(error)?;
             for (kind,record_id,record_status,position,payload) in &decoded_records {
                 let mut payload = payload.clone();
                 replace_identity(&mut payload,&template.run_id,&id);
                 replace_identity(&mut payload,&template.conversation_id,&run.conversation_id);
                 let content = put_json(connection,CODEC_JSON,&payload)?;
-                connection.execute("INSERT INTO echo_agent_task_record(run_id,record_kind,record_id,status,position,payload_content_id) VALUES(?1,?2,?3,?4,?5,?6)",
+                connection.execute("INSERT INTO echo_product_task_record(run_id,record_kind,record_id,status,position,payload_content_id) VALUES(?1,?2,?3,?4,?5,?6)",
                     echo_agent::sqlite::rusqlite::params![id,kind,record_id,record_status,position,content]).map_err(error)?;
             }
             let mut payload = envelope.clone();
@@ -302,14 +304,14 @@ fn prepare_history(
             let retained_bytes = serde_json::to_vec(payload.get("envelope").ok_or_else(||error("envelope disappeared"))?).map_err(error)?.len();
             payload.as_object_mut().ok_or_else(||error("stored envelope is not an object"))?.insert("retained_bytes".to_string(),json!(retained_bytes));
             let payload_id = put_json(connection,CODEC_JSON,&payload)?;
-            connection.execute("INSERT INTO echo_agent_delivery(scope_id,delivery_id,target_key,status,revision,current_attempt_id,next_attempt_at,envelope_content_id,updated_at) VALUES(?1,?2,?3,?4,?5,?6,NULL,?7,?8)",
+            connection.execute("INSERT INTO echo_product_notification_obligation(scope_id,delivery_id,target_key,status,revision,current_attempt_id,next_attempt_at,envelope_content_id,updated_at) VALUES(?1,?2,?3,?4,?5,?6,NULL,?7,?8)",
                 echo_agent::sqlite::rusqlite::params![scope,id,format!("cron-scheduler\u{1f}{id}"),status,revision,current_attempt_id,payload_id,updated_at]).map_err(error)?;
             for (attempt_id,attempt,status,payload_id) in &attempts {
-                connection.execute("INSERT INTO echo_agent_delivery_attempt(scope_id,delivery_id,attempt_id,attempt,status,payload_content_id) VALUES(?1,?2,?3,?4,?5,?6)",
+                connection.execute("INSERT INTO echo_product_notification_attempt(scope_id,delivery_id,attempt_id,attempt,status,payload_content_id) VALUES(?1,?2,?3,?4,?5,?6)",
                     echo_agent::sqlite::rusqlite::params![scope,id,attempt_id,attempt,status,payload_id]).map_err(error)?;
             }
             let timestamp = scheduled_at.checked_sub_signed(chrono::Duration::seconds(i64::try_from(i).map_err(error)?.saturating_add(1))).ok_or_else(||error("timestamp overflow"))?;
-            connection.execute("INSERT INTO echo_agent_schedule_occurrence(scope_id,occurrence_id,schedule_id,schedule_generation,scheduled_at,status,delivery_id,payload_content_id) VALUES(?1,?2,?3,?4,?5,'settled',?2,?6)",
+            connection.execute("INSERT INTO echo_product_occurrence(scope_id,occurrence_id,schedule_id,schedule_generation,scheduled_at,status,delivery_id,payload_content_id) VALUES(?1,?2,?3,?4,?5,'settled',?2,?6)",
                 echo_agent::sqlite::rusqlite::params![scope,id,schedule_id,generation,timestamp.to_rfc3339(),occurrence_payload]).map_err(error)?;
         }
         Ok(json!({"method":"single SQLite transaction cloning producer-created cancelled TaskRun/current record rows and settled delivery/attempt/occurrence snapshots; background fixture only","task_rows":count,"terminal_delivery_rows":count,"terminal_occurrence_rows":count,"template_delivery":delivery_id,"template_target":target_key,"template_status":status,"task_template_status":"cancelled","attempts_per_delivery":attempts.len()}))
@@ -319,10 +321,10 @@ fn prepare_history(
 fn query_plans(database: &SqliteDatabase) -> Result<Value> {
     database.read_blocking(None, |connection| {
         let queries = [
-            ("message_deep_page", "SELECT id FROM echo_agent_message WHERE conversation_id='performance-main' AND canonical_ordinal<=50000 ORDER BY canonical_ordinal DESC LIMIT 51"),
-            ("task_page", "SELECT run_id FROM echo_agent_task_run WHERE visible_in_task_ui=1 AND status='cancelled' ORDER BY created_at DESC,run_id DESC LIMIT 21"),
-            ("occurrence_pending", "SELECT occurrence_id FROM echo_agent_schedule_occurrence WHERE scope_id='global' AND status='pending' ORDER BY scheduled_at,occurrence_id LIMIT 51"),
-            ("delivery_pending", "SELECT delivery_id FROM echo_agent_delivery WHERE scope_id='global' AND status='persisted' ORDER BY next_attempt_at,delivery_id LIMIT 51"),
+            ("message_deep_page", "SELECT id FROM echo_product_message WHERE conversation_id='performance-main' AND canonical_ordinal<=50000 ORDER BY canonical_ordinal DESC LIMIT 51"),
+            ("task_page", "SELECT run_id FROM echo_product_task_run WHERE visible_in_task_ui=1 AND status='cancelled' ORDER BY created_at DESC,run_id DESC LIMIT 21"),
+            ("occurrence_pending", "SELECT occurrence_id FROM echo_product_occurrence WHERE scope_id='global' AND status='pending' ORDER BY scheduled_at,occurrence_id LIMIT 51"),
+            ("delivery_pending", "SELECT delivery_id FROM echo_product_notification_obligation WHERE scope_id='global' AND status='persisted' ORDER BY next_attempt_at,delivery_id LIMIT 51"),
         ];
         let mut values = serde_json::Map::new();
         for (name, sql) in queries {
@@ -761,7 +763,7 @@ async fn representative_business_history_matrix() -> Result<()> {
                 .query_row(
                     "WITH messages AS (
                          SELECT CAST(inline_message AS TEXT) AS payload
-                         FROM echo_agent_runtime_checkpoint_message
+                         FROM echo_product_runtime_checkpoint_message
                          WHERE runtime_state_id = ?1
                      )
                      SELECT COALESCE(SUM(json_array_length(payload, '$.raw')), 0),
@@ -794,7 +796,8 @@ async fn representative_business_history_matrix() -> Result<()> {
             scope.clone(),
             "cron-scheduler".to_string(),
             "cron-scheduler\u{1f}historical-00000000",
-        );
+        )
+        .with_tables(echo_agent_app_core::api::scheduler::schedule_sqlite::NOTIFICATION_TABLES);
         ensure!(
             representative_delivery
                 .record("historical-00000000")?
@@ -973,7 +976,8 @@ async fn representative_business_history_matrix() -> Result<()> {
             scope.clone(),
             route.clone(),
             "performance-active-target",
-        );
+        )
+        .with_tables(echo_agent_app_core::api::scheduler::schedule_sqlite::NOTIFICATION_TABLES);
         delivery.enqueue(
             DeliveryEnvelope::new("active-delivery".to_string(), route, json!({"fixed":true})),
             now,
@@ -1000,7 +1004,7 @@ async fn representative_business_history_matrix() -> Result<()> {
             owned.transaction_blocking(None, |connection| {
                 connection
                     .execute(
-                        "UPDATE echo_agent_task_run SET updated_at=updated_at WHERE run_id=?1",
+                        "UPDATE echo_product_task_run SET updated_at=updated_at WHERE run_id=?1",
                         [ACTIVE_RUN],
                     )
                     .map_err(error)?;
@@ -1018,7 +1022,7 @@ async fn representative_business_history_matrix() -> Result<()> {
         database.transaction_blocking(None, |connection| {
             connection
                 .execute(
-                    "UPDATE echo_agent_task_run SET updated_at=updated_at WHERE run_id=?1",
+                    "UPDATE echo_product_task_run SET updated_at=updated_at WHERE run_id=?1",
                     [ACTIVE_RUN],
                 )
                 .map_err(error)?;

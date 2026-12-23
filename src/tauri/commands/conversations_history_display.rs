@@ -174,6 +174,7 @@ pub(in crate::tauri::commands::conversations) async fn read_activity_body(
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     state
+        .workspace_access()
         .workspace_control_for_generation(workspace, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -444,6 +445,7 @@ async fn load_display_fragment(
         | DisplayProgress::Resources { .. } => None,
     };
     let control = state
+        .workspace_access()
         .workspace_control_for_generation(workspace, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -501,6 +503,7 @@ async fn load_display_fragment(
         if source.dialogue {
             let id = history_row_id(history_message_id)?;
             let hidden = state
+                .conversations()
                 .internal_message_ids_for_history_page(
                     workspace,
                     conversation_id,
@@ -591,6 +594,7 @@ async fn load_display_fragment(
             .await
             .map_err(|error| IpcError::Validation(error.to_string()))?;
         state
+            .workspace_access()
             .workspace_control_for_generation(workspace, generation)
             .await
             .map_err(|error| IpcError::Validation(error.to_string()))?;
@@ -1135,6 +1139,7 @@ async fn load_display_fragment(
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;
     state
+        .workspace_access()
         .workspace_control_for_generation(workspace, generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;

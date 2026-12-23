@@ -156,7 +156,7 @@ async fn bounded_approved_witness_does_not_load_large_original_anchor_or_body() 
     // the small original witness and the validated immutable part header.
     let key = native_publication_key("block", &first)?;
     log.store.get()?.database().transaction_blocking(None,|connection|{
-        connection.execute("UPDATE echo_agent_content_blob SET payload=zeroblob(byte_length) WHERE content_id=(SELECT source_content_id FROM echo_agent_chat_publication WHERE publication_key=?1)",echo_agent::sqlite::rusqlite::params![format!("anchor-source:{key}:0")]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;Ok(())})?;
+        connection.execute("UPDATE echo_agent_content_blob SET payload=zeroblob(byte_length) WHERE content_id=(SELECT source_content_id FROM echo_product_chat_projection WHERE publication_key=?1)",echo_agent::sqlite::rusqlite::params![format!("anchor-source:{key}:0")]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;Ok(())})?;
     let approved = approve_native_history_display_page(
         &log,
         &store,
@@ -1063,10 +1063,10 @@ async fn full_anchor_slots_reuse_one_original_blob_survive_prune_and_release_on_
     let (store, _log) = fixture(&message, std::slice::from_ref(&original), None).await?;
     let key = native_publication_key("block", &original)?;
     let source_content:String=store.database().read_blocking(None,|connection|{
-        connection.query_row("SELECT payload_content_id FROM echo_agent_chat_change WHERE workspace_id=?1 AND conversation_id=?2",echo_agent::sqlite::rusqlite::params![WS,CONV],|row|row.get(0))
+        connection.query_row("SELECT payload_content_id FROM echo_product_chat_change WHERE workspace_id=?1 AND conversation_id=?2",echo_agent::sqlite::rusqlite::params![WS,CONV],|row|row.get(0))
             .map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))})?;
     let refs:Vec<String>=store.database().read_blocking(None,|connection|{
-        let mut statement=connection.prepare("SELECT source_content_id FROM echo_agent_chat_publication WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key LIKE 'anchor-source:%'")
+        let mut statement=connection.prepare("SELECT source_content_id FROM echo_product_chat_projection WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key LIKE 'anchor-source:%'")
             .map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
         let rows=statement.query_map(echo_agent::sqlite::rusqlite::params![WS,CONV],|row|row.get(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
         rows.collect::<std::result::Result<Vec<_>,_>>().map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))})?;
@@ -1087,7 +1087,7 @@ async fn full_anchor_slots_reuse_one_original_blob_survive_prune_and_release_on_
     store.database().transaction_blocking(None, |connection| {
         connection
             .execute(
-                "DELETE FROM echo_agent_chat_change WHERE workspace_id=?1 AND conversation_id=?2",
+                "DELETE FROM echo_product_chat_change WHERE workspace_id=?1 AND conversation_id=?2",
                 echo_agent::sqlite::rusqlite::params![WS, CONV],
             )
             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
@@ -1109,7 +1109,7 @@ async fn full_anchor_slots_reuse_one_original_blob_survive_prune_and_release_on_
     );
     reopened.remove_conversation(WS, CONV)?;
     let removed=store.database().transaction_blocking(None,|connection|{
-        let refs:i64=connection.query_row("SELECT COUNT(*) FROM echo_agent_chat_publication WHERE workspace_id=?1 AND conversation_id=?2",echo_agent::sqlite::rusqlite::params![WS,CONV],|row|row.get(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
+        let refs:i64=connection.query_row("SELECT COUNT(*) FROM echo_product_chat_projection WHERE workspace_id=?1 AND conversation_id=?2",echo_agent::sqlite::rusqlite::params![WS,CONV],|row|row.get(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))?;
         assert_eq!(refs,0,"scope removal must release every source FK slot");
         connection.execute("DELETE FROM echo_agent_content_blob WHERE content_id=?1",echo_agent::sqlite::rusqlite::params![source_content]).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))
     })?;

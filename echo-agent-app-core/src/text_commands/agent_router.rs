@@ -27,9 +27,13 @@ pub(crate) async fn list_agent_endpoints_result(
     let state = state.ok_or_else(|| {
         AgentTextCommandError::Unavailable("Agent routing is not initialized.".to_string())
     })?;
-    let endpoints = state.discover_agent_endpoints().await.map_err(|error| {
-        AgentTextCommandError::Unavailable(format!("Agent discovery failed: {error}"))
-    })?;
+    let endpoints = state
+        .agent_directory()
+        .discover_agent_endpoints()
+        .await
+        .map_err(|error| {
+            AgentTextCommandError::Unavailable(format!("Agent discovery failed: {error}"))
+        })?;
     if endpoints.is_empty() {
         return Ok("No persisted Agent conversations.".to_string());
     }
@@ -77,6 +81,7 @@ pub(crate) async fn send_agent_text_result(
         conversation_id.to_string(),
     );
     let receipt = state
+        .agent_delivery()
         .send_agent_message_owned(AgentMessage::user_text(from, target, text))
         .await
         .map_err(|error| AgentTextCommandError::Operation(format!("Agent send failed: {error}")))?;
@@ -120,6 +125,7 @@ pub(crate) async fn agent_delivery_status_result(
         conversation_id.to_string(),
     );
     state
+        .agent_directory()
         .agent_delivery_records(&target)
         .await
         .map(|records| format_delivery_records(records, message_id))
@@ -212,6 +218,7 @@ pub(crate) async fn execute_agent_group_command_result(
     let operation = args.first().copied().ok_or_else(usage)?;
     match operation {
         "list" => state
+            .agent_directory()
             .list_agent_groups()
             .await
             .map(format_agent_groups)
@@ -238,6 +245,7 @@ pub(crate) async fn execute_agent_group_command_result(
                 (*leader_conversation).to_string(),
             );
             state
+                .agent_directory()
                 .create_agent_group(*name, leader, members)
                 .await
                 .map(|group| format!("Agent group {} created.", group.group_id))
@@ -265,6 +273,7 @@ pub(crate) async fn execute_agent_group_command_result(
                 (*leader_conversation).to_string(),
             );
             state
+                .agent_directory()
                 .update_agent_group(*group_id, *name, leader, members)
                 .await
                 .map(|group| format!("Agent group {} updated.", group.group_id))
@@ -275,6 +284,7 @@ pub(crate) async fn execute_agent_group_command_result(
         "delete" => {
             let group_id = args.get(1).ok_or_else(usage)?;
             state
+                .agent_directory()
                 .delete_agent_group(group_id)
                 .await
                 .map(|deleted| {

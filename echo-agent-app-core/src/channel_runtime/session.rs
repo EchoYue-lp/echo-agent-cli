@@ -1060,6 +1060,7 @@ impl ChannelRuntimeRetirementContext {
     ) -> Result<crate::state::ScopedChatRuntime, String> {
         let runtime = self
             .app_state
+            .workspace_access()
             .chat_runtime_for_scope(&obligation.key.workspace_id)
             .await
             .map_err(|error| error.to_string())?;
@@ -1080,7 +1081,12 @@ impl AppChannelMessageHandler {
             .bound_scope
             .as_ref()
             .map(|scope| scope.runtime.clone())
-            .unwrap_or_else(|| self.admission.app_state.global_chat_runtime())
+            .unwrap_or_else(|| {
+                self.admission
+                    .app_state
+                    .workspace_access()
+                    .global_chat_runtime()
+            })
     }
 
     pub(super) async fn control_runtime(
@@ -1094,7 +1100,11 @@ impl AppChannelMessageHandler {
                     .map_err(|error| crate::state::ScopedControlError::Runtime(error.to_string()))
             }
             Some(scope) => Ok(scope.runtime.clone()),
-            None => Ok(self.admission.app_state.global_chat_runtime()),
+            None => Ok(self
+                .admission
+                .app_state
+                .workspace_access()
+                .global_chat_runtime()),
         }
     }
 

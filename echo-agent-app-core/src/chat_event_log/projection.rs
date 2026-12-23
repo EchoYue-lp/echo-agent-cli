@@ -664,9 +664,9 @@ impl NativeStreamBatch {
         expected_head: u64,
         count: usize,
     ) -> Result<Self, ChatEventLogError> {
-        if read_chat_generation(connection, scope)?.as_ref() != Some(generation) {
-            return Err(ChatEventLogError::NativeHistoryReadChanged);
-        }
+        generation
+            .require_current(read_chat_generation(connection, scope)?.as_ref())
+            .map_err(|_| ChatEventLogError::NativeHistoryReadChanged)?;
         let label = conversation_label(scope.workspace_id(), scope.conversation_id());
         let current = read_publication(connection, scope, "coverage")?;
         let (coverage, observed_revision, observed_source) = if let Some(current) = current {
@@ -702,7 +702,7 @@ impl NativeStreamBatch {
             )
         } else {
             let history_exists = read_position(connection,
-                "SELECT position FROM echo_agent_chat_change WHERE workspace_id=?1 AND conversation_id=?2 ORDER BY position DESC LIMIT 1",
+                "SELECT position FROM echo_product_chat_change WHERE workspace_id=?1 AND conversation_id=?2 ORDER BY position DESC LIMIT 1",
                 scope.workspace_id(), scope.conversation_id())?.is_some();
             if history_exists || expected_head != 0 {
                 return Err(corrupt(
@@ -732,9 +732,7 @@ impl NativeStreamBatch {
         }
         let count = u64::try_from(count)
             .map_err(|error| storage_error("stream batch event count", error))?;
-        expected_head.checked_add(count).ok_or_else(|| {
-            ChatEventLogError::Storage("chat change position overflowed u64".into())
-        })?;
+        replay_kernel::advance(expected_head, count).map_err(stream_position_error)?;
         let final_revision = observed_revision
             .unwrap_or(0)
             .checked_add(count)
@@ -755,9 +753,7 @@ impl NativeStreamBatch {
     }
 
     fn next_position(&self) -> Result<u64, ChatEventLogError> {
-        self.through
-            .checked_add(1)
-            .ok_or_else(|| ChatEventLogError::Storage("chat change position overflowed u64".into()))
+        replay_kernel::advance(self.through, 1).map_err(stream_position_error)
     }
 
     fn fold(
@@ -797,8 +793,12 @@ impl NativeStreamBatch {
         connection: &echo_agent::sqlite::rusqlite::Connection,
         scope: &ChatEventScope,
     ) -> Result<(), ChatEventLogError> {
-        if self.initial_head.checked_add(self.count) != Some(self.through)
-            || read_chat_generation(connection, scope)?.as_ref() != Some(&self.generation)
+        if replay_kernel::advance(self.initial_head, self.count).map_err(stream_position_error)?
+            != self.through
+            || self
+                .generation
+                .require_current(read_chat_generation(connection, scope)?.as_ref())
+                .is_err()
         {
             return Err(ChatEventLogError::NativeHistoryReadChanged);
         }
@@ -810,7 +810,7 @@ impl NativeStreamBatch {
         let content =
             echo_agent::sqlite::put_json(connection, echo_agent::sqlite::CODEC_JSON, &payload)?;
         if let Some(observed) = self.observed_revision {
-            let affected = connection.execute("UPDATE echo_agent_chat_publication SET turn_id=NULL,source_content_id=?3,
+            let affected = connection.execute("UPDATE echo_product_chat_projection SET turn_id=NULL,source_content_id=?3,
                 selection_present=0,selection_content_id=NULL,revision=?4
                 WHERE workspace_id=?1 AND conversation_id=?2 AND publication_key='coverage' AND revision=?5 AND source_content_id=?6",
                 echo_agent::sqlite::rusqlite::params![scope.workspace_id(),scope.conversation_id(),content,
@@ -844,7 +844,7 @@ impl NativeStreamBatch {
                 ));
             }
         } else {
-            connection.execute("INSERT INTO echo_agent_chat_publication(workspace_id,conversation_id,publication_key,
+            connection.execute("INSERT INTO echo_product_chat_projection(workspace_id,conversation_id,publication_key,
                 turn_id,source_content_id,selection_present,selection_content_id,revision)
                 VALUES(?1,?2,'coverage',NULL,?3,0,NULL,?4)",
                 echo_agent::sqlite::rusqlite::params![scope.workspace_id(),scope.conversation_id(),content,
@@ -1032,7 +1032,14 @@ impl ChatChangeAuthority {
         // (`may_create_generation == false`) must not repair a missing scope
         // generation by writing a fresh identity row: that would turn
         // corruption into a silent re-generation.
-        let snapshot = store.change_snapshot(workspace_id, conversation_id)?;
+        let snapshot = match store.change_snapshot(workspace_id, conversation_id) {
+            Err(ChatEventLogError::NativeHistoryReadChanged) if may_create_generation => {
+                // 仅无旧代次约束的原写入口能建控制行。已有覆盖仍须核原代次，不能重标旧事件。
+                store.ensure_generation(workspace_id, conversation_id)?;
+                store.change_snapshot(workspace_id, conversation_id)?
+            }
+            result => result?,
+        };
         let head = snapshot.head;
         let retained_floor = snapshot
             .retained_floor
@@ -1089,9 +1096,9 @@ impl ChatChangeAuthority {
         let snapshot = self
             .store
             .change_snapshot(&self.workspace_id, &self.conversation_id)?;
-        if snapshot.identity.as_ref() != Some(&self.identity) {
-            return Err(ChatEventLogError::NativeHistoryReadChanged);
-        }
+        self.identity
+            .require_current(snapshot.identity.as_ref())
+            .map_err(|_| ChatEventLogError::NativeHistoryReadChanged)?;
         self.head = snapshot.head;
         self.retained_floor = snapshot
             .retained_floor
@@ -1117,7 +1124,13 @@ impl ChatChangeAuthority {
     {
         let events =
             self.store
-                .read_changes(&self.workspace_id, &self.conversation_id, after, limit)?;
+                .changes_for_generation(
+                    &self.workspace_id,
+                    &self.conversation_id,
+                    after,
+                    limit,
+                    &self.identity,
+                )?;
         Ok(events
             .into_iter()
             .map(|envelope| {
@@ -2645,21 +2658,17 @@ fn stream_id(
     conversation_id: Option<&str>,
     root_turn_id: &str,
 ) -> Result<String, ChatEventLogError> {
-    if workspace_id.trim().is_empty() || root_turn_id.trim().is_empty() {
+    if root_turn_id.trim().is_empty() {
         return Err(ChatEventLogError::InvalidIdentity(
-            "workspace_id and root_turn_id must not be empty".to_string(),
+            "root_turn_id must not be empty".into(),
         ));
     }
-    if conversation_id.is_some_and(|value| value.trim().is_empty()) {
-        return Err(ChatEventLogError::InvalidIdentity(
-            "conversation_id must not be empty".to_string(),
-        ));
-    }
-    match conversation_id {
-        Some(conversation_id) => serde_json::to_string(&(workspace_id, conversation_id)),
-        None => serde_json::to_string(&(workspace_id, root_turn_id)),
-    }
-    .map_err(|error| ChatEventLogError::Serialization(error.to_string()))
+    StreamAddress::new(
+        workspace_id,
+        conversation_address(conversation_id, root_turn_id),
+    )
+    .and_then(StreamAddress::encode)
+    .map_err(|error| ChatEventLogError::InvalidIdentity(error.to_string()))
 }
 
 fn event_identity(event: &ChatDriverEvent, root_turn_id: &str) -> (String, String) {

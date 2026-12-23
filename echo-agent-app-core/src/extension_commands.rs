@@ -1539,6 +1539,7 @@ impl ExtensionCommandDispatcher {
         let fallback_scope = match (request.scope.clone(), runtime.as_ref()) {
             (Some(scope), _) => scope,
             (None, Some(runtime)) => state
+                .workspace_access()
                 .product_data_for_runtime(runtime)
                 .await
                 .map(|product_data| ExtensionRequestScope {
@@ -1595,6 +1596,7 @@ impl ExtensionCommandDispatcher {
         }
         let control = match self
             .state
+            .workspace_access()
             .workspace_control_for_scope(&scope.workspace_id)
             .await
         {
@@ -1680,10 +1682,16 @@ async fn resolve_request_scope(
         requested.validate().map_err(anyhow::Error::new)?;
     }
     let product_data = match runtime {
-        Some(runtime) => state.product_data_for_runtime(runtime).await?,
+        Some(runtime) => {
+            state
+                .workspace_access()
+                .product_data_for_runtime(runtime)
+                .await?
+        }
         None => match requested {
             Some(scope) => {
                 return state
+                    .workspace_access()
                     .workspace_control_for_scope(&scope.workspace_id)
                     .await
                     .and_then(|control| {
@@ -1694,6 +1702,7 @@ async fn resolve_request_scope(
                     });
             }
             None => state
+                .workspace_access()
                 .current_product_data()
                 .await
                 .map_err(anyhow::Error::new)?,
@@ -2154,7 +2163,10 @@ async fn dispatch_hook(
                 .ok_or_else(|| anyhow::anyhow!("Unknown hook event: {event}"));
             match (runtime, hook_event) {
                 (Some(runtime), Ok(hook_event)) => {
-                    let control = state.extension_control_for_runtime(runtime).await;
+                    let control = state
+                        .extensions()
+                        .extension_control_for_runtime(runtime)
+                        .await;
                     match control {
                         Ok(control) => {
                             let context = echo_agent::skills::hooks::HookContext::for_dry_run(

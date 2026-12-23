@@ -328,7 +328,7 @@ async fn compact_im_recovers_public_output_and_retires_it_after_projection() -> 
     )?;
     let remaining = store.database().read_blocking(None, |connection| {
         connection
-            .query_row("SELECT count(*) FROM echo_agent_im_output", [], |row| {
+            .query_row("SELECT count(*) FROM echo_product_im_output", [], |row| {
                 row.get::<_, i64>(0)
             })
             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))
@@ -389,7 +389,7 @@ fn compact_im_settlement_before_transcript_creation_retires_only_its_marker() ->
         store.database().read_blocking(None, |connection| {
             let (count, root): (i64, String) = connection
                 .query_row(
-                    "SELECT count(*), min(root_turn_id) FROM echo_agent_im_output",
+                    "SELECT count(*), min(root_turn_id) FROM echo_product_im_output",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
@@ -414,7 +414,7 @@ fn compact_im_settlement_before_transcript_creation_retires_only_its_marker() ->
     log.remove_workspace(workspace)?;
     let count = store.database().read_blocking(None, |connection| {
         connection
-            .query_row("SELECT count(*) FROM echo_agent_im_output", [], |row| {
+            .query_row("SELECT count(*) FROM echo_product_im_output", [], |row| {
                 row.get::<_, i64>(0)
             })
             .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))

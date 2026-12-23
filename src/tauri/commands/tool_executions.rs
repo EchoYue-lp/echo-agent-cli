@@ -87,6 +87,7 @@ async fn tool_read_scope(
     database_id: &str,
 ) -> Result<echo_agent_app_core::api::state::ScopedWorkspaceControl, IpcError> {
     let control = state
+        .workspace_access()
         .workspace_control_for_generation(workspace_id, workspace_generation)
         .await
         .map_err(|error| IpcError::Validation(error.to_string()))?;

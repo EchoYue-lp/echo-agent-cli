@@ -500,7 +500,7 @@ mod tests {
         database.transaction_blocking(None, |connection| {
             connection
                 .execute_batch(
-                    "CREATE TRIGGER reject_original_usage_accounting BEFORE INSERT ON echo_agent_task_record
+                    "CREATE TRIGGER reject_original_usage_accounting BEFORE INSERT ON echo_product_task_record
                      WHEN NEW.record_kind='event' AND NEW.status='run_turn_usage_accounted'
                      BEGIN SELECT RAISE(ABORT,'original usage accounting fault'); END",
                 )
@@ -968,7 +968,7 @@ mod tests {
         )
         .await?;
         let registry_b =
-            cells.scoped_with_executor(scope_b.clone(), Some(store_b.clone()), sandbox);
+            cells.scoped_for_agent(scope_b.clone(), Some(store_b.clone()), sandbox);
         let manager_a = created_a.agent.tool_manager().clone();
         let manager_b = created_b.agent.tool_manager().clone();
         let cancel = Arc::new(CancellationToken::new());
@@ -1093,6 +1093,28 @@ mod tests {
         let cell_observation_deadline = tokio::time::Instant::now()
             .checked_add(std::time::Duration::from_secs(5))
             .ok_or("mixed cell observation deadline overflow")?;
+        // 观察真实 Agent 启动的 Cell 必须重新进入原调用范围。只知道工作区或 cell_id 不能读取。
+        let observed_context = background_context.clone();
+        async fn wait_as_owner(
+            registry: &dyn echo_agent::tools::cell::CommandCellRegistry,
+            context: &ToolContext,
+            id: &str,
+            cursor: u64,
+            yield_ms: u64,
+        ) -> Result<CommandCellDelta, String> {
+            let scope = context.tool_execution_scope.as_ref().ok_or("missing original scope")?;
+            let receipt = scope
+                .scope(context, Box::pin(async {
+                    let delta = registry.wait(id, cursor, yield_ms).await
+                        .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+                    let raw = serde_json::to_string(&delta)
+                        .map_err(|error| echo_agent::error::ReactError::Other(error.to_string()))?;
+                    Ok(echo_agent::tools::ToolResult::success(raw))
+                }))
+                .await
+                .map_err(|error| error.to_string())?;
+            serde_json::from_str(&receipt.output).map_err(|error| error.to_string())
+        }
         let background_manager = manager_b.clone();
         let mut background = tokio::spawn(async move {
             background_manager
@@ -1140,10 +1162,11 @@ mod tests {
         let receipt_before_foreground_release = early_receipt.is_ok();
         let queued_before_release: Result<CommandCellDelta, String> = async {
             let receipt = early_receipt.as_ref().map_err(Clone::clone)?;
-            registry_b
-                .wait(&receipt.cell_id, 0, 0)
-                .await
-                .map_err(|error| error.to_string())
+            assert!(matches!(
+                registry_b.wait(&receipt.cell_id, 0, 0).await,
+                Err(echo_agent::tools::cell::CommandCellError::NotFound { .. })
+            ));
+            wait_as_owner(registry_b.as_ref(), &observed_context, &receipt.cell_id, 0, 0).await
         }
         .await;
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
@@ -1216,13 +1239,12 @@ mod tests {
                     let yield_ms = u64::try_from(remaining.as_millis())
                         .unwrap_or(u64::MAX)
                         .min(5000);
-                    let delta = registry_b
-                        .wait(&receipt.cell_id, cursor, yield_ms)
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    let delta = wait_as_owner(
+                        registry_b.as_ref(), &observed_context, &receipt.cell_id, cursor, yield_ms,
+                    ).await?;
                     output.push_str(&delta.new_output);
                     cursor = delta.next_cursor;
-                    if delta.snapshot.phase.is_terminal() {
+                    if delta.is_drained() {
                         return Ok((delta, output));
                     }
                 }
@@ -1642,10 +1664,10 @@ mod tests {
             .map_err(anyhow::Error::msg)?;
         session.close().await?;
         if format11 {
-            assert!(store.shadow.current_native_fact("run", &id)?.is_none());
+            assert!(store.repository.current_native_fact("run", &id)?.is_none());
             assert!(
                 store
-                    .shadow
+                    .repository
                     .current_native_fact("run", &final_id)?
                     .is_some()
             );
@@ -1655,7 +1677,7 @@ mod tests {
                     if envelope.event_id.as_str() == id.as_str())));
         } else {
             assert!(
-                store.shadow.current_native_fact("run", &id)?.is_some(),
+                store.repository.current_native_fact("run", &id)?.is_some(),
                 "accepted original fact must drain under its reserved owner after phase one"
             );
         }
@@ -1730,7 +1752,7 @@ mod tests {
                     },
                     None,
                 ).await.map_err(anyhow::Error::msg)?;
-                let runtime = state.global_chat_runtime();
+                let runtime = state.workspace_access().global_chat_runtime();
                 let database = runtime.sqlite_database().map_err(anyhow::Error::msg)?;
                 let store = runtime.task_runtime().ok_or_else(|| anyhow::anyhow!("original TaskRuntime missing"))?;
                 let workspace = runtime.execution_scope().workspace_id().to_string();
@@ -1829,7 +1851,7 @@ mod tests {
                 assert_eq!(todos.items[0].owner.database_id, database.database_id());
                 assert_eq!(todos.items[0].owner.owner_conversation_id, CONVERSATION);
                 let child_records: i64 = database.read_blocking(None, |connection| {
-                    connection.query_row("SELECT count(*) FROM echo_agent_task_record WHERE run_id=?1 AND record_kind IN ('agent_session','agent_invocation')",
+                    connection.query_row("SELECT count(*) FROM echo_product_task_record WHERE run_id=?1 AND record_kind IN ('agent_session','agent_invocation')",
                         [RUN], |row|row.get(0)).map_err(|error|echo_agent::error::ReactError::Other(error.to_string()))
                 })?;
                 assert_eq!(child_records, 0, "a long Run Root must not create a child/session invocation");

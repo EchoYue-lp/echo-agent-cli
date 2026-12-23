@@ -30,6 +30,7 @@ async fn memory_control_for_workspace(
     }
     let runtime = state
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(workspace_id)
         .await
         .map_err(IpcError::from)?;
@@ -275,6 +276,7 @@ pub async fn reflect_session(
     }
     let runtime = state
         .app_state
+        .workspace_access()
         .chat_runtime_for_scope(&workspace_id)
         .await
         .map_err(IpcError::from)?;
