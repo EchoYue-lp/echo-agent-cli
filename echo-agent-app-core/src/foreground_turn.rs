@@ -355,6 +355,7 @@ impl ForegroundTurnProgress {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn bind_run_turn(&self, run_id: &str, turn_id: &str) {
         self.bind_run_turn_with_goal(run_id, turn_id, None);
     }
