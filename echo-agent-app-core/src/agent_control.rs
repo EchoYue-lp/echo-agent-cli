@@ -1648,7 +1648,7 @@ impl Tool for AgentControlTool {
     fn description(&self) -> &str {
         match self.operation {
             AgentControlOperation::List => {
-                "List bounded conversation/invocation targets with complete control IDs. Use scope=active to inspect all currently active foreground turns across GUI, CLI, TUI, IM and Agent surfaces, including a bounded run goal when its original TaskRuntime is available."
+                "List exact targets. scope=active shows live turns and available goals."
             }
             AgentControlOperation::Inspect => "Inspect exact target, without full history.",
             AgentControlOperation::Message => {
