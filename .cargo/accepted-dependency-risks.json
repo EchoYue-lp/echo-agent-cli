@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "decision": "docs/supreme/specs/cancellation-observation-consumer/dependency-risk-decision.md",
-  "lock_sha256": "9eb6d30bee2bce1b0b82c64fea98b66fc31f9f3a4e392f51138538394f580d9a",
-  "consumer_inputs_sha256": "cc4e2a26811e12721f8ef0ed4360574ac980b5b4957091415f34315822ee01ff",
+  "lock_sha256": "26424b84d55b01744660975f9002b809498238fc406b7e51431f69d2467537f8",
+  "consumer_inputs_sha256": "d02dd014d3b4a1aa96b7fb8384bd6c491a8e15ea490ad7ad55905a5b81650971",
   "accepted": [
     {
       "name": "glib",
@@ -22,9 +22,9 @@
     },
     {
       "name": "zvariant",
-      "version": "5.13.1",
+      "version": "5.15.3",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "bee2a0bcd2a907786a456fff45aaaaf54c9ba5f50b71ae9ec1a4edd200c94911",
+      "checksum": "89693053b5268f840c5acca0a1308d41ada7e0ff3cfe51b32848f94543dc2a7a",
       "advisory": "RUSTSEC-2026-0370",
       "kind": "unmaintained"
     },
@@ -38,9 +38,9 @@
     },
     {
       "name": "zvariant_derive",
-      "version": "5.14.0",
+      "version": "5.15.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "d496a145685283b67e232bd9e47377f6b60ad9d51e3601b23867f77c42477f96",
+      "checksum": "ef2672456ba1cb54b5eaec136e63135b3c7495fb938e53b28a62e633496d486d",
       "advisory": "RUSTSEC-2026-0372",
       "kind": "unmaintained"
     },

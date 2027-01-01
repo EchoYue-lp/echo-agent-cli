@@ -21,7 +21,7 @@ POLICY = json.loads(gate.POLICY_PATH.read_text())
 def report_for(risks: list[dict]) -> dict:
     report = {
         "database": {"advisory-count": 1, "last-commit": "a" * 40,
-                     "last-updated": "2026-12-15T09:00:00Z"}, "lockfile": {"dependency-count": 800},
+                     "last-updated": "2026-12-15T09:00:00Z"}, "lockfile": {"dependency-count": 804},
         "settings": {"target_arch": [], "target_os": [], "severity": None, "ignore": [],
                      "informational_warnings": ["unmaintained", "unsound", "notice"]},
         "vulnerabilities": {"found": False, "count": 0, "list": []}, "warnings": {},
@@ -37,10 +37,10 @@ def report_for(risks: list[dict]) -> dict:
 
 class AcceptedRiskTests(unittest.TestCase):
     def test_exact_six_and_clean_official_results(self):
-        self.assertEqual(len(gate.verify_report(report_for(POLICY["accepted"]), 1, POLICY, 800)), 6)
+        self.assertEqual(len(gate.verify_report(report_for(POLICY["accepted"]), 1, POLICY, 804)), 6)
         with self.assertRaises(ValueError):
-            gate.verify_report(report_for([]), 0, POLICY, 800)
-        self.assertEqual(len(gate.verify_inputs(gate.ROOT, POLICY)), 800)
+            gate.verify_report(report_for([]), 0, POLICY, 804)
+        self.assertEqual(len(gate.verify_inputs(gate.ROOT, POLICY)), 804)
 
     def test_added_advisory_and_changed_identity_never_inherit_acceptance(self):
         for field in (*gate.IDENTITY_FIELDS, "advisory", "kind"):
@@ -48,13 +48,13 @@ class AcceptedRiskTests(unittest.TestCase):
                 risks = copy.deepcopy(POLICY["accepted"])
                 risks[0][field] += "-changed"
                 with self.assertRaises(ValueError):
-                    gate.verify_report(report_for(risks), 1, POLICY, 800)
+                    gate.verify_report(report_for(risks), 1, POLICY, 804)
         report = report_for(POLICY["accepted"])
         extra = copy.deepcopy(report["warnings"]["unsound"][0])
         extra["advisory"]["id"] = "RUSTSEC-2099-0001"
         report["warnings"]["unsound"].append(extra)
         with self.assertRaises(ValueError):
-            gate.verify_report(report, 1, POLICY, 800)
+            gate.verify_report(report, 1, POLICY, 804)
 
     def test_vulnerability_yank_filters_schema_and_scanner_failure_block(self):
         alterations = [
@@ -70,14 +70,14 @@ class AcceptedRiskTests(unittest.TestCase):
                 report = report_for(POLICY["accepted"])
                 report[key] = value
                 with self.assertRaises((ValueError, KeyError)):
-                    gate.verify_report(report, 1, POLICY, 800)
+                    gate.verify_report(report, 1, POLICY, 804)
         for code in (-9, 0, 2, 101):
             with self.subTest(scanner_exit=code), self.assertRaises(ValueError):
-                gate.verify_report(report_for(POLICY["accepted"]), code, POLICY, 800)
+                gate.verify_report(report_for(POLICY["accepted"]), code, POLICY, 804)
         with self.assertRaises(ValueError):
-            gate.verify_report({"error": "database fetch failed"}, 1, POLICY, 800)
+            gate.verify_report({"error": "database fetch failed"}, 1, POLICY, 804)
         with self.assertRaises(ValueError):
-            gate.verify_report(report_for([]), 1, POLICY, 800)
+            gate.verify_report(report_for([]), 1, POLICY, 804)
 
     def make_consumer(self, root: Path) -> dict:
         for name in ("src", "src-tauri", "echo-agent-app-core/src", ".cargo", "scripts"):
@@ -106,13 +106,13 @@ class AcceptedRiskTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             policy = self.make_consumer(root)
-            self.assertEqual(len(gate.verify_inputs(root, policy)), 800)
+            self.assertEqual(len(gate.verify_inputs(root, policy)), 804)
             self.assertNotEqual(gate.consumer_digest(root), policy["consumer_inputs_sha256"])
             gate.verify_exposure(root, policy, gate.input_digests(root)[1])
             before = gate.consumer_digest(root)
             (root / "src/lib.rs").write_text("fn display() {}")
             self.assertNotEqual(gate.consumer_digest(root), before)
-            self.assertEqual(len(gate.verify_inputs(root, policy)), 800)
+            self.assertEqual(len(gate.verify_inputs(root, policy)), 804)
             gate.verify_exposure(root, policy, gate.input_digests(root)[1])
             (root / "src/lib.rs").write_text("use chrono::Local;")
             with self.assertRaises(ValueError):
@@ -224,7 +224,7 @@ sys.exit(1)
             report = report_for(POLICY["accepted"])
             del report["database"][field]
             with self.assertRaises((KeyError, ValueError)):
-                gate.verify_report(report, 1, POLICY, 800)
+                gate.verify_report(report, 1, POLICY, 804)
         with self.assertRaises(ValueError):
             gate.read_json(b'{"warnings": {}, "warnings": {}}')
 
@@ -260,13 +260,13 @@ sys.exit(1)
             with self.subTest(missing=omitted["advisory"]):
                 retained = [risk for risk in POLICY["accepted"] if risk != omitted]
                 with self.assertRaises(ValueError):
-                    gate.verify_report(report_for(retained), 1, POLICY, 800)
+                    gate.verify_report(report_for(retained), 1, POLICY, 804)
         duplicated = report_for(POLICY["accepted"])
         duplicated["warnings"]["unsound"].append(
             copy.deepcopy(duplicated["warnings"]["unsound"][0])
         )
         with self.assertRaises(ValueError):
-            gate.verify_report(duplicated, 1, POLICY, 800)
+            gate.verify_report(duplicated, 1, POLICY, 804)
         for count in (4, 6):
             changed = copy.deepcopy(POLICY)
             changed["accepted"] = changed["accepted"][:count]
@@ -276,7 +276,7 @@ sys.exit(1)
                 changed["accepted"].append(extra)
             with self.subTest(policy_count=count):
                 with self.assertRaises(ValueError):
-                    gate.verify_report(report_for(changed["accepted"]), 1, changed, 800)
+                    gate.verify_report(report_for(changed["accepted"]), 1, changed, 804)
                 with self.assertRaises(ValueError):
                     gate.verify_inputs(gate.ROOT, changed)
         changed = copy.deepcopy(POLICY)
@@ -284,7 +284,7 @@ sys.exit(1)
         with self.assertRaises(ValueError):
             gate.verify_inputs(gate.ROOT, changed)
         with self.assertRaises(ValueError):
-            gate.verify_report(report_for(changed["accepted"]), 1, changed, 800)
+            gate.verify_report(report_for(changed["accepted"]), 1, changed, 804)
 
     def test_each_official_setting_and_withdrawal_change_blocks(self):
         settings = {
@@ -299,16 +299,16 @@ sys.exit(1)
             altered = report_for(POLICY["accepted"])
             altered["settings"][field] = value
             with self.subTest(setting=field), self.assertRaises(ValueError):
-                gate.verify_report(altered, 1, POLICY, 800)
+                gate.verify_report(altered, 1, POLICY, 804)
         for field in report_for(POLICY["accepted"])["settings"]:
             altered = report_for(POLICY["accepted"])
             del altered["settings"][field]
             with self.subTest(missing_setting=field), self.assertRaises(ValueError):
-                gate.verify_report(altered, 1, POLICY, 800)
+                gate.verify_report(altered, 1, POLICY, 804)
         withdrawn = report_for(POLICY["accepted"])
         withdrawn["warnings"]["unsound"][0]["advisory"]["withdrawn"] = "2026-10-28"
         with self.assertRaises(ValueError):
-            gate.verify_report(withdrawn, 1, POLICY, 800)
+            gate.verify_report(withdrawn, 1, POLICY, 804)
 
 
 if __name__ == "__main__":

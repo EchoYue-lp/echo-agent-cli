@@ -1,16 +1,16 @@
 {
   "schema_version": 1,
   "outcome": "unchanged",
-  "lock_sha256": "9eb6d30bee2bce1b0b82c64fea98b66fc31f9f3a4e392f51138538394f580d9a",
-  "origin_lock_sha256": "590157cde6ea9e918dfe09875adb7990e2cbd00b0d757de7be10602b2299a98b",
-  "risks_sha256": "cf120f0397d4185708f3bb00c355a3d81a8de7c5b5082b0debdb6f4afe55d54d",
+  "lock_sha256": "26424b84d55b01744660975f9002b809498238fc406b7e51431f69d2467537f8",
+  "origin_lock_sha256": "ae710f67cea4b629ca906d89737d3b5c5688143340747d1d13df464342547509",
+  "risks_sha256": "dd16b7fc1ddc8f91ffacb820f8f5768d9dfe7ba9b3b10a89d7ea9add84e7fdcb",
   "assessment": {
-    "glib": "复核自 0315259d 起的桌面命令、任务控制、会话与工作区入口。仍经 Tauri IPC 传递 JSON，未引入 GTK、GVariant 或 VariantStrIter 的直接使用，构建与平台权限未变。",
-    "proc-macro-error": "新增面板命令、调度操作和运行时数据类型沿用 Tauri 及 serde 宏。Cargo 配置、宏来源、构建脚本和依赖身份未变，未新增直接调用。",
-    "zbus_names": "原始工作区、执行和通知标识只进入应用控制、SQLite 及渠道协议。没有把外部输入传入 D-Bus 名称解析。",
-    "zvariant": "聊天回放、工具详情、归档管理和渠道投递沿用原 JSON、SQLite 与平台边界。没有新增 D-Bus 消息解码或权限。",
-    "zvariant_derive": "执行回执、调度快照和显示对象由 serde 编解码。未增加 zvariant 派生、类型注册或 D-Bus 序列化入口。",
-    "chrono": "执行时间戳和通知接纳沿用 UTC。审核游标使用固定 RFC3339 校验，调度解析仍只接受既有格式、本机时区、UTC 或经界限检查的固定偏移。没有开放自定义时间格式或时区库，维持 0.4.41 的原维护风险。"
+    "glib": "桌面新增技能候选审阅命令使用 Tauri IPC 和 JSON。独立 ACP 程序通过标准输入输出通信，没有直接构造或遍历 GTK Variant 字符串。",
+    "proc-macro-error": "新增 ACP 配置、命令参数与审阅接口沿用 serde、clap 和 Tauri 宏，未直接使用 proc-macro-error，编译期告警范围保持不变。",
+    "zbus_names": "IM 状态查询和 ACP 会话标识进入原工作区与会话校验，未用于 D-Bus 名称。桌面通知仍由原平台组件处理。",
+    "zvariant": "通知依赖升级到 zbus 5.19.3 与 zvariant 5.15.3。ACP 不引入 D-Bus 接口，审阅、记忆及前台状态继续通过 JSON 或 SQLite 传递。仍保留原维护告警。",
+    "zvariant_derive": "随 zvariant 切换到派生宏 5.15.1，未新增 D-Bus 类型、派生或反序列化入口。原维护告警保留。",
+    "chrono": "新增证据更新时间使用 Utc::now，ACP 的会话与权限处理没有开放用户指定的时间格式或时区解析路径。保留原 chrono 0.4.41 维护告警。"
   },
-  "exposure_sha256": "5371539e7a0aa479ed592d74db91f9b7d04057c513fd56f27e54304a4e38cb3c"
+  "exposure_sha256": "2556bc47dc0b1b4c002e6051cb7203c6bed802510a751fa97cdfdf4d56e70df9"
 }
