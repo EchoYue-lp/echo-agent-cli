@@ -1728,7 +1728,8 @@ export type EvidenceTarget =
       primary_key: string;
       superseded_keys: string[];
       before: Array<{ key: string; content: string; meta: unknown }>;
-    };
+    }
+  | { kind: 'skill_candidate'; name: string };
 
 export interface EvidenceCandidate {
   schema_version: number;
@@ -1738,6 +1739,8 @@ export interface EvidenceCandidate {
   scope: { kind: 'user' | 'workspace' | 'session'; id: string };
   content: string;
   evidence: EvidenceRef[];
+  memory_source?: string | null;
+  topic?: string | null;
   action: EvidenceAction;
   confidence: number;
   status: EvidenceCandidateStatus;
@@ -1842,8 +1845,23 @@ export interface EvidenceActionOutcome {
   mutation_state: EvidenceMutationState;
   candidate: EvidenceCandidate | null;
   projection_settlement: MemoryProjectionSettlementReceipt | null;
+  skill_candidate_scan?: {
+    status: 'settled' | 'degraded';
+    new_candidates?: number;
+    reinforced?: number;
+    groups_scanned?: number;
+    error?: string;
+  } | null;
   conflict: EvolutionConflict | null;
   error: string | null;
+}
+
+export interface ReviewedSkillCandidateOutcome {
+  success: boolean;
+  mutation_state: 'applied' | 'unchanged' | 'conflict';
+  candidate?: EvidenceCandidate;
+  skill_candidate?: ReviewedSkillCandidate;
+  conflict?: EvolutionConflict | null;
 }
 
 export interface EvolutionReviewCandidate {

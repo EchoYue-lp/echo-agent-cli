@@ -676,13 +676,20 @@ function EvolutionWorkspace({
       if (!active()) return;
       if (outcome.mutation_state === 'applied' || outcome.mutation_state === 'unchanged') {
         setEditingEvidence(null);
+        const skillScan = outcome.skill_candidate_scan;
+        const skillScanNotice =
+          action === 'accept' && skillScan?.status === 'degraded'
+            ? ' 技能候选扫描暂时降级，请稍后从技能页刷新。'
+            : action === 'accept' && skillScan?.status === 'settled' && skillScan.new_candidates
+              ? ` 已发现 ${skillScan.new_candidates} 个技能候选。`
+              : '';
         setEvidenceNotice({
           tone: 'success',
           text:
             outcome.mutation_state === 'unchanged'
               ? '原操作此前已生效。'
               : action === 'accept'
-                ? '候选已采纳。'
+                ? `候选已采纳。${skillScanNotice}`
                 : action === 'reject'
                   ? '候选已拒绝。'
                   : action === 'undo'
@@ -748,6 +755,43 @@ function EvolutionWorkspace({
           text: `${message}；原候选已变更，请重新审阅。`,
         });
       }
+    } finally {
+      if (active()) setActingOnEvidence(null);
+    }
+  };
+
+  const generateReviewedSkillCandidate = async (candidate: EvidenceCandidate) => {
+    if (actingOnEvidence) return;
+    setActingOnEvidence(candidate.candidate_id);
+    setEvidenceNotice(null);
+    try {
+      const outcome = await evolutionApi.generateReviewedSkillCandidate(
+        { workspaceId, workspaceGeneration },
+        candidate
+      );
+      if (!active()) return;
+      if (outcome.success) {
+        setEvidenceNotice({
+          tone: 'success',
+          text:
+            outcome.mutation_state === 'unchanged'
+              ? '技能候选此前已生成。'
+              : `技能候选「${outcome.skill_candidate?.name ?? 'reviewed'}」已生成，请到技能页审阅草稿。`,
+        });
+        await Promise.all([loadEvidence(currentFilter.current), loadSkillDrafts()]);
+      } else {
+        setEvidenceNotice({
+          tone: 'error',
+          text: outcome.conflict?.reason ?? '技能候选生成未完成，请刷新后重试。',
+        });
+        await loadEvidence(currentFilter.current);
+      }
+    } catch (error) {
+      if (active())
+        setEvidenceNotice({
+          tone: 'error',
+          text: error instanceof Error ? error.message : '技能候选生成失败',
+        });
     } finally {
       if (active()) setActingOnEvidence(null);
     }
@@ -968,6 +1012,7 @@ function EvolutionWorkspace({
                     const isEditing = editingEvidence === candidate.candidate_id;
                     const isActing = actingOnEvidence === candidate.candidate_id;
                     const isMemoryMerge = candidate.action.kind === 'merge_memories';
+                    const isSkillEvidence = candidate.kind === 'skill';
                     const witness = evidenceActionWitness(candidate);
                     return (
                       <div
@@ -1042,6 +1087,7 @@ function EvolutionWorkspace({
                             {candidate.status !== 'applied' &&
                               !candidate.expired &&
                               !isMemoryMerge &&
+                              !isSkillEvidence &&
                               (isEditing ? (
                                 <>
                                   <button
@@ -1090,10 +1136,20 @@ function EvolutionWorkspace({
                             )}
                             {candidate.status !== 'applied' && !candidate.expired ? (
                               <button
-                                onClick={() => runEvidenceAction('accept', candidate)}
+                                onClick={() =>
+                                  isSkillEvidence
+                                    ? generateReviewedSkillCandidate(candidate)
+                                    : runEvidenceAction('accept', candidate)
+                                }
                                 disabled={!!actingOnEvidence || isEditing}
                                 className="inline-flex items-center gap-1 rounded px-2 py-1.5 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                                title={isMemoryMerge ? '采纳并执行记忆合并' : '采纳候选'}
+                                title={
+                                  isSkillEvidence
+                                    ? '生成技能候选'
+                                    : isMemoryMerge
+                                      ? '采纳并执行记忆合并'
+                                      : '采纳候选'
+                                }
                                 style={{ color: 'var(--color-success)' }}
                               >
                                 {isActing ? (
@@ -1101,11 +1157,16 @@ function EvolutionWorkspace({
                                 ) : (
                                   <>
                                     <Check size={13} />
-                                    {isMemoryMerge ? '合并' : '采纳'}
+                                    {isSkillEvidence
+                                      ? '生成技能候选'
+                                      : isMemoryMerge
+                                        ? '合并'
+                                        : '采纳'}
                                   </>
                                 )}
                               </button>
-                            ) : candidate.status === 'applied' ? (
+                            ) : candidate.status === 'applied' &&
+                              candidate.target?.kind !== 'skill_candidate' ? (
                               <button
                                 onClick={() => runEvidenceAction('undo', candidate)}
                                 disabled={!!actingOnEvidence || isEditing}
@@ -1122,6 +1183,11 @@ function EvolutionWorkspace({
                                   </>
                                 )}
                               </button>
+                            ) : candidate.status === 'applied' &&
+                              candidate.target?.kind === 'skill_candidate' ? (
+                              <span className="text-xs" style={{ color: 'var(--text-tertiary)' }}>
+                                已生成技能候选，请到技能页审阅
+                              </span>
                             ) : null}
                           </div>
                         ) : (

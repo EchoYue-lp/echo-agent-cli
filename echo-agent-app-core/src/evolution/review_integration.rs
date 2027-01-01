@@ -19,6 +19,7 @@ use echo_agent::evolution::{
 };
 use echo_agent::memory::Store;
 use echo_agent::memory::TypedMemoryStore;
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -28,8 +29,8 @@ use super::background_review_owner::{
     BackgroundReviewReceipt, BackgroundReviewRegistry, ReviewReceiptStore,
 };
 use super::evidence::{
-    EvidenceCandidateDraft, EvidenceKind, EvidenceRef, EvidenceSource, EvidenceStore,
-    capture_memory_conflict,
+    EvidenceCandidate, EvidenceCandidateDraft, EvidenceKind, EvidenceRef, EvidenceSource,
+    EvidenceStore, capture_memory_conflict,
 };
 #[cfg(test)]
 use super::managed_memory::ManagedMemoryMutationStatus;
@@ -225,6 +226,103 @@ impl ReviewGenerationLease {
     /// Evidence inbox pinned to the same workspace as this pass.
     pub fn evidence_store(&self) -> EvidenceStore {
         self.receipt.binding.evidence_store()
+    }
+
+    /// Re-run the deterministic Skill candidate detector against this exact
+    /// workspace binding. The caller may use this after accepting a reviewed
+    /// WorkflowPattern or DebuggingLesson without starting a second review
+    /// generation or creating a competing memory owner.
+    pub async fn detect_skill_candidates(
+        &self,
+    ) -> Result<echo_agent::evolution::CandidateReport, String> {
+        let binding = &self.receipt.binding;
+        let evolution = binding
+            .evolution
+            .as_ref()
+            .ok_or_else(|| "candidate detection requires injected EvolutionStore".to_string())?;
+        let committer = echo_agent::evolution::SqliteMemoryMutationCommitter::with_memory(
+            evolution.database().clone(),
+            evolution.scope_id(),
+            binding.store.clone(),
+        )
+        .map_err(|error| error.to_string())?;
+        let typed_store = TypedMemoryStore::new(binding.store.clone());
+        let mut detector = SkillCandidateDetector::new(binding.curator());
+        if let Some(committer) = committer {
+            detector = detector.with_binding_committer(Arc::new(committer));
+            detector
+                .detect_with_binding_committer()
+                .await
+                .map_err(|error| error.to_string())
+        } else {
+            detector =
+                detector.with_operations(binding.operations().map_err(|error| error.to_string())?);
+            let change_log = binding.change_log().map_err(|error| error.to_string())?;
+            detector
+                .detect(&typed_store, change_log.as_ref())
+                .await
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    /// Turn one explicitly reviewed Background Reviewer Skill proposal into a
+    /// durable candidate through the framework Skill owner. The candidate is
+    /// still a proposal and requires the existing draft review and activation
+    /// gates before runtime publication.
+    pub async fn register_reviewed_skill_candidate(
+        &self,
+        evidence: &EvidenceCandidate,
+    ) -> Result<echo_agent::evolution::SkillCandidate, String> {
+        if evidence.kind != EvidenceKind::Skill {
+            return Err("candidate is not a Skill review proposal".to_string());
+        }
+        let digest = Sha256::digest(evidence.content.as_bytes());
+        let name = format!("reviewed-skill-{}", hex::encode(&digest[..8]));
+        let topic = evidence
+            .topic
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "reviewed-skill".to_string());
+        let candidate = echo_agent::evolution::SkillCandidate::from_reviewed(
+            &name,
+            evidence.content.clone(),
+            topic,
+            evidence.confidence,
+        );
+        let binding = &self.receipt.binding;
+        let evolution = binding
+            .evolution
+            .as_ref()
+            .ok_or_else(|| "Skill candidate registration requires EvolutionStore".to_string())?;
+        let committer = echo_agent::evolution::SqliteMemoryMutationCommitter::with_memory(
+            evolution.database().clone(),
+            evolution.scope_id(),
+            binding.store.clone(),
+        )
+        .map_err(|error| error.to_string())?;
+        let typed_store = TypedMemoryStore::new(binding.store.clone());
+        let mut detector = SkillCandidateDetector::new(binding.curator());
+        let report = if let Some(committer) = committer {
+            detector = detector.with_binding_committer(Arc::new(committer));
+            let change_log = binding.change_log().map_err(|error| error.to_string())?;
+            detector
+                .register_explicit_candidate(&typed_store, change_log.as_ref(), candidate.clone())
+                .await
+        } else {
+            detector =
+                detector.with_operations(binding.operations().map_err(|error| error.to_string())?);
+            let change_log = binding.change_log().map_err(|error| error.to_string())?;
+            detector
+                .register_explicit_candidate(&typed_store, change_log.as_ref(), candidate.clone())
+                .await
+        }
+        .map_err(|error| error.to_string())?;
+        Ok(report
+            .new_candidates
+            .into_iter()
+            .next()
+            .or_else(|| report.reinforced.first().map(|_| candidate.clone()))
+            .unwrap_or(candidate))
     }
 
     /// Framework memory store pinned to the same workspace generation.
@@ -1387,6 +1485,8 @@ impl echo_agent::evolution::MemoryTriggerSink for ReviewIntegration {
                     .then(|| super::evidence::EvidenceScope::User("local-user".to_string())),
                 content: trigger.content.clone(),
                 evidence,
+                memory_source: Some(trigger.source),
+                topic: Some(trigger.topic.clone()),
                 action: None,
                 confidence: trigger.confidence,
             };
@@ -4595,6 +4695,8 @@ mod tests {
                     source_memory_key: None,
                     quote: CONTENT.to_string(),
                 }],
+                memory_source: None,
+                topic: None,
                 action: None,
                 confidence: 0.9,
             },
@@ -4642,6 +4744,8 @@ mod tests {
                     scope: None,
                     content: format!("candidate {index}"),
                     evidence: Vec::new(),
+                    memory_source: None,
+                    topic: None,
                     action: None,
                     confidence: 0.9,
                 },
@@ -4701,6 +4805,8 @@ mod tests {
                     source_memory_key: None,
                     quote: "no durable owner".to_string(),
                 }],
+                memory_source: None,
+                topic: None,
                 action: None,
                 confidence: 0.9,
             })
@@ -4847,6 +4953,8 @@ mod tests {
                     source_memory_key: None,
                     quote: "durable row".to_string(),
                 }],
+                memory_source: None,
+                topic: None,
                 action: None,
                 confidence: 0.9,
             })

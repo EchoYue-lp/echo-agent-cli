@@ -74,6 +74,7 @@ impl Default for AutoMemoryConfig {
                 ObservationCategory::User,
                 ObservationCategory::Bug,
                 ObservationCategory::Decision,
+                ObservationCategory::FilePath,
             ],
         }
     }
@@ -226,7 +227,7 @@ pub fn extract_observations(
                     let obs = Observation {
                         category: ObservationCategory::FilePath,
                         text: trimmed.to_string(),
-                        confidence: 0.6,
+                        confidence: 0.7,
                         source_turn: Some(turn_idx),
                     };
                     // File paths have lower confidence, only include if threshold is low enough
@@ -576,6 +577,7 @@ mod tests {
         assert!(config.enabled);
         assert!((config.min_confidence - 0.7).abs() < f64::EPSILON);
         assert_eq!(config.max_per_session, 10);
-        assert_eq!(config.categories.len(), 4);
+        assert_eq!(config.categories.len(), 5);
+        assert!(config.categories.contains(&ObservationCategory::FilePath));
     }
 }

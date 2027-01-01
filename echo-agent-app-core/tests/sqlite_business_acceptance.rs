@@ -3775,6 +3775,8 @@ async fn fresh_root_production_assembly() -> Result<()> {
                 source_memory_key: None,
                 quote: "Synthetic observed storage fact".to_string(),
             }],
+            memory_source: Some(MemorySource::AutoExtracted),
+            topic: Some("storage".to_string()),
             action: None,
             confidence: 0.8,
         })

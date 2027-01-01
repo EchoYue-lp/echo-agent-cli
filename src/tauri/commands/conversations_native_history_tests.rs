@@ -4755,11 +4755,18 @@ async fn native_import_full_message_digest_preserves_annotation_boundary_and_rej
         source_turn_id: first.turn_id.clone(),
         source_message_id: first.message_id.clone(),
         execution_id: status.execution_id.clone(),
-        message_content_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&original)?)),
+        message_content_sha256: native_history_message_sha256(&original)?,
         events: fixture.publications.clone(),
     };
     let mut row = echo_agent::memory::project_message("annotation-target", &original)?;
-    attach_native_history_import(&mut row, import.clone())?;
+    verify_native_history_import(&original, &import).context("写入前验证完整原件")?;
+    let persisted: StoredMessage = serde_json::from_slice(&serde_json::to_vec(&row)?)?;
+    let stored_bytes = serde_json::to_vec(&echo_agent::memory::restore_message(&persisted)?)?;
+    assert_eq!(
+        hex::encode(Sha256::digest(&stored_bytes)),
+        import.message_content_sha256
+    );
+    attach_native_history_import(&mut row, import.clone()).context("写入导入凭据")?;
     let mut metadata: serde_json::Value =
         serde_json::from_str(row.attachments_json.as_deref().context("metadata缺失")?)?;
     metadata
@@ -4796,7 +4803,12 @@ async fn native_import_full_message_digest_preserves_annotation_boundary_and_rej
         before,
         "phase/approved/raw/signature/ResourceLink meta不能为hash修复被删"
     );
-    verify_native_history_import(&restored, &import)?;
+    assert_eq!(
+        serde_json::to_vec(&restored)?,
+        stored_bytes,
+        "冷启动恢复改变了 Message 的序列化"
+    );
+    verify_native_history_import(&restored, &import).context("复读导入凭据")?;
     // 本专用序列化夹具改了正文；hash一致不等于原publication批准了新正文。
     let presentation = project_stored_message_with_publications(
         row.clone(),

@@ -126,6 +126,10 @@ pub enum AgentListScope {
     All,
     Conversation,
     AgentInvocation,
+    /// Active foreground turns across the shared application control plane.
+    /// This is a read-only observation and does not weaken conversation or
+    /// workspace execution ownership.
+    Active,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -358,6 +362,9 @@ pub struct AgentControlService {
     task_runtime: Arc<TaskRuntimeStore>,
     task_runtime_blocking: TaskRuntimeOperation,
     workspace_registry: Arc<WorkspaceRegistry>,
+    /// The process-wide foreground authority is shared by GUI, CLI, TUI and
+    /// channel surfaces. Keeping it optional preserves lightweight callers.
+    foreground_turns: Option<crate::foreground_turn::ForegroundTurnControl>,
     known_conversations: Arc<std::sync::Mutex<HashSet<AgentAddress>>>,
     delivery_wake: Option<DeliveryWake>,
     conversation_store: Option<Arc<dyn ConversationStore>>,
@@ -380,6 +387,7 @@ impl AgentControlService {
             task_runtime: Arc::clone(&task_runtime),
             task_runtime_blocking: TaskRuntimeOperation::new(Arc::clone(&task_runtime)),
             workspace_registry,
+            foreground_turns: None,
             known_conversations: Arc::new(std::sync::Mutex::new(HashSet::new())),
             delivery_wake: None,
             conversation_store: None,
@@ -394,6 +402,17 @@ impl AgentControlService {
     /// message through AgentRouter, then asks AppState to wake its sole owner.
     pub fn with_delivery_wake(mut self, wake: DeliveryWake) -> Self {
         self.delivery_wake = Some(wake);
+        self
+    }
+
+    /// Bind the existing process-wide foreground authority for read-only
+    /// active-turn inspection. Admission, cancellation and settlement remain
+    /// owned by [`crate::foreground_turn::ForegroundTurnControl`].
+    pub fn with_foreground_turns(
+        mut self,
+        foreground_turns: crate::foreground_turn::ForegroundTurnControl,
+    ) -> Self {
+        self.foreground_turns = Some(foreground_turns);
         self
     }
 
@@ -609,6 +628,9 @@ impl AgentControlService {
         request: AgentListRequest,
     ) -> Result<AgentListResponse, AgentControlError> {
         let limit = request.limit.clamp(1, MAX_LIST_LIMIT);
+        if request.scope == AgentListScope::Active {
+            return self.list_active_turns(&request, limit, None).await;
+        }
         let group_members: Option<std::collections::HashSet<AgentAddress>> =
             match request.group_id.as_deref() {
                 Some(group_id) if !group_id.trim().is_empty() => {
@@ -750,6 +772,110 @@ impl AgentControlService {
             count: entries.len(),
             entries,
             truncated,
+        })
+    }
+
+    /// Read active foreground turns from the shared process authority. This
+    /// gives IM a global activity view while leaving exact target validation
+    /// and all execution ownership unchanged.
+    async fn list_active_turns(
+        &self,
+        request: &AgentListRequest,
+        limit: usize,
+        exclude_conversation_id: Option<&str>,
+    ) -> Result<AgentListResponse, AgentControlError> {
+        let Some(foreground_turns) = self.foreground_turns.as_ref() else {
+            return Ok(AgentListResponse {
+                entries: Vec::new(),
+                count: 0,
+                truncated: false,
+            });
+        };
+
+        let mut snapshots = Vec::new();
+        for surface in [
+            crate::foreground_turn::ForegroundTurnSurface::Gui,
+            crate::foreground_turn::ForegroundTurnSurface::Tui,
+            crate::foreground_turn::ForegroundTurnSurface::Cli,
+            crate::foreground_turn::ForegroundTurnSurface::Channel,
+            crate::foreground_turn::ForegroundTurnSurface::Agent,
+        ] {
+            snapshots.extend(
+                foreground_turns
+                    .snapshots(surface)
+                    .map_err(|error| AgentControlError::Runtime(error.to_string()))?,
+            );
+        }
+        snapshots.sort_by(|left, right| {
+            left.workspace_id
+                .cmp(&right.workspace_id)
+                .then_with(|| left.conversation_id.cmp(&right.conversation_id))
+                .then_with(|| left.surface.to_string().cmp(&right.surface.to_string()))
+                .then_with(|| left.root_turn_id.cmp(&right.root_turn_id))
+        });
+        let mut entries = Vec::new();
+        let mut total = 0usize;
+        let mut truncated = false;
+        for snapshot in snapshots {
+            if request
+                .workspace_id
+                .as_deref()
+                .is_some_and(|workspace| workspace != snapshot.workspace_id)
+            {
+                continue;
+            }
+            if exclude_conversation_id.is_some_and(|conversation| {
+                self.conversation_workspace_id.as_deref() == Some(snapshot.workspace_id.as_str())
+                    && conversation == snapshot.conversation_id
+            }) {
+                continue;
+            }
+            if request
+                .status
+                .as_deref()
+                .is_some_and(|status| status != "active" && status != "running")
+            {
+                continue;
+            }
+            let Some(workspace_generation) =
+                self.workspace_generation(&snapshot.workspace_id).await
+            else {
+                continue;
+            };
+            total = total.saturating_add(1);
+            if entries.len() >= limit {
+                truncated = true;
+                continue;
+            }
+            let run = snapshot.run_id.as_deref().unwrap_or("none");
+            let goal = foreground_turns.activity_goal_for(&snapshot);
+            let summary = match goal {
+                Some(goal) if !goal.trim().is_empty() => format!(
+                    "surface={} active goal={} run_id={run}",
+                    snapshot.surface, goal
+                ),
+                _ => format!(
+                    "surface={} active_turn_id={} run_id={run}",
+                    snapshot.surface, snapshot.active_turn_id
+                ),
+            };
+            entries.push(AgentListEntry {
+                target: AgentTarget::Conversation {
+                    target: ConversationTarget {
+                        workspace_id: snapshot.workspace_id,
+                        conversation_id: snapshot.conversation_id,
+                        workspace_generation: Some(workspace_generation),
+                    },
+                },
+                status: "active".to_string(),
+                summary: Some(bounded_text(&summary, MAX_SUMMARY_CHARS)),
+                cursor: None,
+            });
+        }
+        Ok(AgentListResponse {
+            count: total,
+            entries,
+            truncated: truncated || total > limit,
         })
     }
 
@@ -1522,7 +1648,7 @@ impl Tool for AgentControlTool {
     fn description(&self) -> &str {
         match self.operation {
             AgentControlOperation::List => {
-                "List bounded conversation/invocation targets with complete control IDs."
+                "List exact targets. scope=active shows live turns and available goals."
             }
             AgentControlOperation::Inspect => "Inspect exact target, without full history.",
             AgentControlOperation::Message => {
@@ -1598,7 +1724,7 @@ impl Tool for AgentControlTool {
             AgentControlOperation::List => json!({
                 "type":"object",
                 "properties": {
-                    "scope":{"type":"string","enum":["all","conversation","agent_invocation"]},
+                    "scope":{"type":"string","enum":["all","conversation","agent_invocation","active"]},
                     "workspace_id":{"type":"string"},
                     "group_id":{"type":"string","description":"Filter group."},
                     "status":{"type":"string"},
@@ -1743,7 +1869,19 @@ impl Tool for AgentControlTool {
                     let request = serde_json::from_value::<AgentListRequest>(value)
                         .map_err(|error| AgentControlError::Invalid(error.to_string()));
                     match request {
-                        Ok(request) => operation_result(self.service.list(request).await),
+                        Ok(request) if request.scope == AgentListScope::Active => {
+                            let limit = request.limit.clamp(1, MAX_LIST_LIMIT);
+                            operation_result(
+                                service
+                                    .list_active_turns(
+                                        &request,
+                                        limit,
+                                        ctx.conversation_id.as_deref(),
+                                    )
+                                    .await,
+                            )
+                        }
+                        Ok(request) => operation_result(service.list(request).await),
                         Err(error) => Err(error),
                     }
                 }
@@ -2410,6 +2548,53 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, AgentControlError::InvalidCursor));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_scope_observes_other_surface_through_shared_foreground_control()
+    -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let foreground = crate::foreground_turn::ForegroundTurnControl::default();
+        let service = service(root.path())?.with_foreground_turns(foreground.clone());
+        let _lease = foreground
+            .begin_scoped(
+                "global",
+                crate::foreground_turn::ForegroundTurnSurface::Gui,
+                "gui-conversation",
+                "gui-turn",
+            )
+            .map_err(|error| error.to_string())?;
+
+        let listed = service
+            .list(AgentListRequest {
+                scope: AgentListScope::Active,
+                group_id: None,
+                workspace_id: None,
+                status: None,
+                limit: 8,
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(listed.count, 1);
+        assert_eq!(
+            listed.entries.first().map(|entry| entry.status.as_str()),
+            Some("active")
+        );
+        assert!(matches!(
+            listed.entries.first().map(|entry| &entry.target),
+            Some(AgentTarget::Conversation { target })
+                if target.workspace_id == "global"
+                    && target.conversation_id == "gui-conversation"
+                    && target.workspace_generation.as_deref() == Some("global")
+        ));
+        assert!(
+            listed
+                .entries
+                .first()
+                .and_then(|entry| entry.summary.as_deref())
+                .is_some_and(|summary| summary.contains("surface=gui"))
+        );
         Ok(())
     }
 

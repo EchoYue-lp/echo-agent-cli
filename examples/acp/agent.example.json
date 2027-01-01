@@ -1,0 +1,15 @@
+{
+  "profile": "private",
+  "state_root": "/srv/echo/history",
+  "workspaces": ["/srv/projects/example"],
+  "provider": "local",
+  "endpoint": "http://127.0.0.1:11434/v1/chat/completions",
+  "protocol": "chat_completions",
+  "models": ["qwen3"],
+  "images": false,
+  "audio": false,
+  "allow_additional_directories": false,
+  "allow_edits": false,
+  "allow_shell": false,
+  "mcp_allowlist": []
+}

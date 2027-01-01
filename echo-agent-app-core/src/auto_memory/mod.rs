@@ -44,6 +44,13 @@ pub fn queue_observations(
             }
             ObservationCategory::FilePath => EvidenceKind::ProjectFact,
         };
+        let topic = match observation.category {
+            ObservationCategory::User => "user",
+            ObservationCategory::Bug => "debugging",
+            ObservationCategory::Decision => "decision",
+            ObservationCategory::Project => "project",
+            ObservationCategory::FilePath => "file_path",
+        };
         candidates.push(
             store.upsert(EvidenceCandidateDraft {
                 kind,
@@ -58,6 +65,8 @@ pub fn queue_observations(
                     source_memory_key: None,
                     quote,
                 }],
+                memory_source: Some(echo_agent::memory::MemorySource::AutoExtracted),
+                topic: Some(topic.to_string()),
                 action: None,
                 confidence: observation.confidence as f32,
             })?,

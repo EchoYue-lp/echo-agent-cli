@@ -989,7 +989,7 @@ mod tests {
             EvidenceAction, EvidenceKind, EvidenceRef, EvidenceScope, EvidenceSource,
         };
         EvidenceCandidate {
-            schema_version: 3,
+            schema_version: 4,
             candidate_id: "candidate-1".to_string(),
             fingerprint: "fingerprint".to_string(),
             kind: EvidenceKind::ProjectFact,
@@ -1003,6 +1003,8 @@ mod tests {
                 source_memory_key: None,
                 quote: "Cargo.toml declares Rust crates".to_string(),
             }],
+            memory_source: None,
+            topic: None,
             action: EvidenceAction::SaveMemory,
             confidence: 0.9,
             status: EvidenceCandidateStatus::Pending,
@@ -1066,7 +1068,7 @@ mod tests {
                 Ok((
                     (),
                     Some(EvidenceMutation::Interaction(EvidenceInteractionEvent {
-                        schema_version: 3,
+                        schema_version: 4,
                         record_type: "interaction".to_string(),
                         event_id: "event-1".to_string(),
                         candidate_id: "candidate-1".to_string(),

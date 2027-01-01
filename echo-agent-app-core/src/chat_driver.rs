@@ -948,7 +948,13 @@ async fn drive_registered_turn(
         .read(|agent| agent.model_name().to_owned())
         .await;
     if let Some(progress) = driver.foreground_progress.as_ref() {
-        progress.bind_run_turn(&driver.run_id, &driver.binding.turn_id);
+        let goal = driver
+            .store
+            .get_run(&driver.run_id)
+            .ok()
+            .flatten()
+            .map(|run| run.goal);
+        progress.bind_run_turn_with_goal(&driver.run_id, &driver.binding.turn_id, goal.as_deref());
     }
     let result = crate::tasks::task_runtime::task_tools::with_run_context(
         driver.run_id.clone(),

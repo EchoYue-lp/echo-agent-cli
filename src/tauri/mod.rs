@@ -298,6 +298,7 @@ pub fn build_tauri_app(
             commands::panels::get_review_receipt,
             commands::panels::list_evidence_candidates,
             commands::panels::evidence_candidate_action,
+            commands::panels::generate_reviewed_skill_candidate,
             commands::panels::curator_action,
             commands::panels::get_evolution_dashboard,
             commands::panels::list_managed_memories,

@@ -123,6 +123,21 @@ async fn run_dreaming_pass(
         echo_agent::evolution::DreamingConfig::default(),
     );
     let report = dreaming.run().await.map_err(anyhow::Error::from)?;
+    match generation_lease
+        .run_skill_transitions("eko:scheduled-curator")
+        .await
+    {
+        Ok(transitions) if !transitions.is_empty() => {
+            tracing::info!(
+                count = transitions.len(),
+                "Scheduled Skill curator pass completed"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, "Scheduled Skill curator pass degraded");
+        }
+    }
     let projection = generation_lease.settle_hot_memory_projection().await;
     if let Some(error) = projection.error {
         tracing::warn!(%error, "Dreaming hot-memory projection remains pending");

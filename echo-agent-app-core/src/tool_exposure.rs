@@ -58,7 +58,7 @@ const DIRECTORY_TOOLS: &[&str] = &["list_dir"];
 const EXECUTION_TOOLS: &[&str] = &["shell"];
 const CODE_EXECUTION_TOOLS: &[&str] = &["run_code"];
 const WORK_ARRANGEMENT_TOOLS: &[&str] = &["todo_update", "todo_list"];
-const RUN_CONTROL_TOOLS: &[&str] = &["check_run_status", "cancel_run"];
+const RUN_CONTROL_TOOLS: &[&str] = &["check_run_status", "cancel_run", "agent_list"];
 // User-facing scheduled-work management. These tools create real scheduler
 // definitions and bind their IM destination; they are not a second runtime.
 const SCHEDULE_TOOLS: &[&str] = crate::scheduler::tools::SCHEDULE_TOOL_NAMES;
@@ -186,6 +186,7 @@ mod tests {
         assert_eq!(
             sorted_visible(),
             vec![
+                "agent_list",
                 "apply_patch",
                 "cancel_run",
                 "check_run_status",
@@ -373,7 +374,13 @@ mod tests {
         let registered = policy_tool_names();
         let visible = initial_visible_tools(&registered);
         let disabled = disabled_tools();
-        for tool in ["todo_update", "todo_list", "check_run_status", "cancel_run"] {
+        for tool in [
+            "todo_update",
+            "todo_list",
+            "check_run_status",
+            "cancel_run",
+            "agent_list",
+        ] {
             assert!(visible.contains(tool));
             assert!(!disabled.contains(tool));
         }

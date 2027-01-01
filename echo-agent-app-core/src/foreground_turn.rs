@@ -162,6 +162,10 @@ struct ActiveForegroundTurn {
     root_turn_id: String,
     active_agent_turn_id: Mutex<String>,
     active_run_id: Mutex<Option<String>>,
+    /// Bounded activity summary copied from the original TaskRun owner for
+    /// cross-surface read-only status views. It is never used for admission,
+    /// cancellation or settlement.
+    activity_goal: Mutex<Option<String>>,
     // 原受控续接返回的前台呈现值；不持久化、不参与准入，也不改写有限回合receipt。
     continuation_outcome: Mutex<Option<(String, TurnOutcome)>>,
     cancel: CancellationToken,
@@ -251,6 +255,13 @@ impl ActiveForegroundTurn {
         self.active_agent_turn_id
             .lock()
             .map(|turn_id| turn_id.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    fn activity_goal(&self) -> Option<String> {
+        self.activity_goal
+            .lock()
+            .map(|goal| goal.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
@@ -344,7 +355,12 @@ impl ForegroundTurnProgress {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn bind_run_turn(&self, run_id: &str, turn_id: &str) {
+        self.bind_run_turn_with_goal(run_id, turn_id, None);
+    }
+
+    pub(crate) fn bind_run_turn_with_goal(&self, run_id: &str, turn_id: &str, goal: Option<&str>) {
         if run_id.trim().is_empty() || turn_id.trim().is_empty() {
             return;
         }
@@ -367,6 +383,11 @@ impl ForegroundTurnProgress {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
         *current_run = Some(run_id.to_string());
+        if let Ok(mut activity_goal) = self.0.activity_goal.lock() {
+            *activity_goal = goal
+                .filter(|goal| !goal.trim().is_empty())
+                .map(|goal| goal.chars().take(2_000).collect());
+        }
     }
 
     pub(crate) fn cancellation_token(&self) -> CancellationToken {
@@ -799,6 +820,7 @@ impl ForegroundTurnControl {
             root_turn_id: turn_id.clone(),
             active_agent_turn_id: Mutex::new(turn_id),
             active_run_id: Mutex::new(None),
+            activity_goal: Mutex::new(None),
             continuation_outcome: Mutex::new(None),
             cancel,
             settlement_tx,
@@ -844,6 +866,21 @@ impl ForegroundTurnControl {
                 conversation_id: conversation_id.to_string(),
             })
             .map(|entry| entry.snapshot())
+    }
+
+    /// Read the bounded activity summary captured by the original TaskRun
+    /// owner for one exact foreground snapshot.
+    pub(crate) fn activity_goal_for(&self, snapshot: &ForegroundTurnSnapshot) -> Option<String> {
+        let state = self.inner.state.lock().ok()?;
+        state
+            .active
+            .get(&ForegroundTurnKey {
+                workspace_id: snapshot.workspace_id.clone(),
+                surface: snapshot.surface,
+                conversation_id: snapshot.conversation_id.clone(),
+            })
+            .filter(|entry| entry.root_turn_id == snapshot.root_turn_id)
+            .and_then(|entry| entry.activity_goal())
     }
 
     /// The original GUI turn can supply a read-only snapshot of its current draft.

@@ -517,8 +517,11 @@ fn build_cache_diagnostic<'a>(
     hashes: impl Iterator<Item = &'a ComponentHashes>,
 ) -> CacheDiagnostic {
     let mut diagnostic = CacheDiagnostic {
-        read_rate: (usage.total_input_tokens > 0)
-            .then(|| usage.total_cached_input_tokens as f64 / usage.total_input_tokens as f64),
+        read_rate: if usage.total_input_tokens == 0 {
+            None
+        } else {
+            Some(usage.total_cached_input_tokens as f64 / usage.total_input_tokens as f64)
+        },
         ..Default::default()
     };
     for hash in hashes {
@@ -678,6 +681,21 @@ mod tests {
                 tool_count: 4,
             },
             duration_ms: 10,
+        }
+    }
+
+    #[test]
+    fn cache_read_rate_distinguishes_missing_input_from_zero_hits() {
+        for (input, cached, rate) in [(0, 0, None), (20, 0, Some(0.0)), (20, 5, Some(0.25))] {
+            let usage = RunUsageDiagnostic {
+                total_input_tokens: input,
+                total_cached_input_tokens: cached,
+                ..Default::default()
+            };
+            assert_eq!(
+                build_cache_diagnostic(&usage, std::iter::empty()).read_rate,
+                rate
+            );
         }
     }
 
