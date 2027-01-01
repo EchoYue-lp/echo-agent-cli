@@ -224,6 +224,9 @@ pub enum EvidenceTarget {
         superseded_keys: Vec<String>,
         batch_id: String,
     },
+    SkillCandidate {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -889,6 +892,49 @@ impl EvidenceStore {
         }
     }
 
+    /// Settle one reviewed Skill evidence item after the dedicated Skill owner
+    /// has created its candidate. This keeps the inbox fact separate from the
+    /// candidate lifecycle and is idempotent for a repeated response.
+    pub fn mark_skill_candidate_applied(
+        &self,
+        candidate_id: &str,
+        name: &str,
+    ) -> Result<EvidenceCandidate, String> {
+        if name.trim().is_empty() {
+            return Err("Skill candidate name cannot be empty".to_string());
+        }
+        self.update_state(|latest, interactions| {
+            let mut candidate = latest
+                .get(candidate_id)
+                .cloned()
+                .ok_or_else(|| format!("evidence candidate '{candidate_id}' not found"))?;
+            self.check_candidate_witness(Some(&candidate))?;
+            if candidate.status == EvidenceCandidateStatus::Applied {
+                return Ok((candidate, None));
+            }
+            if candidate.kind != EvidenceKind::Skill {
+                return Err("only Skill evidence can use the dedicated candidate path".into());
+            }
+            candidate.status = EvidenceCandidateStatus::Applied;
+            candidate.target = Some(EvidenceTarget::SkillCandidate {
+                name: name.to_string(),
+            });
+            candidate.revision = candidate
+                .revision
+                .checked_add(1)
+                .ok_or("evidence revision exhausted")?;
+            candidate.updated_at = Utc::now();
+            interactions.push(EvidenceInteractionEvent::new(
+                candidate_id,
+                EvidenceInteractionAction::AcceptSucceeded,
+            ));
+            Ok((
+                candidate.clone(),
+                Some(EvidenceMutation::Candidate(Box::new(candidate))),
+            ))
+        })
+    }
+
     pub async fn undo(
         &self,
         candidate_id: &str,
@@ -1051,6 +1097,9 @@ impl EvidenceStore {
                 );
             }
             EvidenceTarget::MemoryMerge { batch_id, .. } => Some(batch_id.clone()),
+            EvidenceTarget::SkillCandidate { .. } => {
+                return Err("Skill candidate undo requires the Skill lifecycle review".into());
+            }
         };
         let memory_operation_id = format!("{operation_id}:memory");
         let prepared = if let Some(batch) = batch {
@@ -1418,6 +1467,9 @@ impl EvidenceStore {
                         }
                     }
                 }
+            }
+            EvidenceTarget::SkillCandidate { .. } => {
+                Err("Skill candidate undo requires the Skill lifecycle review".to_string())
             }
         }
     }
@@ -2122,6 +2174,42 @@ mod tests {
                 .map_err(|error| error.to_string())?
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_skill_candidate_can_settle_its_dedicated_target() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let store = test_store(&temp.path().join(".echo"))?;
+        let candidate = store.upsert(EvidenceCandidateDraft {
+            kind: EvidenceKind::Skill,
+            scope: None,
+            content: "Use the reviewed workflow".to_string(),
+            evidence: vec![EvidenceRef {
+                source: EvidenceSource::BackgroundReviewer,
+                source_run_id: Some("run-skill".to_string()),
+                source_role: Some("assistant".to_string()),
+                source_turn: None,
+                source_memory_key: None,
+                quote: "Use the reviewed workflow".to_string(),
+            }],
+            memory_source: Some(echo_agent::memory::MemorySource::AutoExtracted),
+            topic: Some("reviewed-skill".to_string()),
+            action: None,
+            confidence: 0.9,
+        })?;
+        let applied = store
+            .with_expected_candidate(
+                &candidate.candidate_id,
+                candidate.revision,
+                &candidate.fingerprint,
+            )
+            .mark_skill_candidate_applied(&candidate.candidate_id, "reviewed-skill-1")?;
+        assert_eq!(applied.status, EvidenceCandidateStatus::Applied);
+        assert!(matches!(
+            applied.target,
+            Some(EvidenceTarget::SkillCandidate { name }) if name == "reviewed-skill-1"
+        ));
         Ok(())
     }
 

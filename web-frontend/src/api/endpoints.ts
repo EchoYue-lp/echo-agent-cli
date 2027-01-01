@@ -64,6 +64,7 @@ import type {
   EvidenceCandidate,
   EvidenceInboxFilter,
   EvidenceActionOutcome,
+  ReviewedSkillCandidateOutcome,
   EvidenceActionWitness,
   EvidenceObservedScope,
   MemoryProjectionSettlementReceipt,
@@ -2794,6 +2795,18 @@ export const evolutionApi = {
           candidate_id: candidateId,
           content,
         }),
+  generateReviewedSkillCandidate: (scope: ProductDataScope, candidate: EvidenceCandidate) => {
+    const witness = evidenceActionWitness(candidate);
+    if (!witness) return Promise.reject(new Error('技能候选缺少原始审阅摘要，请刷新'));
+    return isTauri()
+      ? apiInvoke<ReviewedSkillCandidateOutcome>('generate_reviewed_skill_candidate', {
+          ...scope,
+          candidateId: candidate.candidate_id,
+          expectedRevision: witness.expectedRevision,
+          expectedFingerprint: witness.expectedFingerprint,
+        })
+      : Promise.reject(new Error('技能候选生成仅支持桌面模式'));
+  },
   curator: (scope: ProductDataScope, action: string, skillName?: string) =>
     isTauri()
       ? apiInvoke<{

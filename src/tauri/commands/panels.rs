@@ -10,10 +10,10 @@ use echo_agent::sandbox::{IsolationLevel, SandboxCommand, SandboxExecutor};
 use echo_agent::tools::permission::{PermissionRule, RuleBehavior, RuleMatcher, RuleSource};
 use echo_agent_app_core::api::auto_memory::AUTO_MEMORY_ENABLED;
 use echo_agent_app_core::api::evolution::{
-    EvidenceCandidate, ManagedMemoryAction, ManagedMemoryMutation, ManagedMemoryPage,
-    MemoryProjectionSettlementReceipt, ReviewIntegration, ReviewedRuleProposal, ReviewedSkillDraft,
-    RulePromotionError, RulePromotionReceipt, RuleProposalPage, RuleReviewScope,
-    SkillMutationState,
+    EvidenceCandidate, EvidenceCandidateStatus, EvidenceKind, ManagedMemoryAction,
+    ManagedMemoryMutation, ManagedMemoryPage, MemoryProjectionSettlementReceipt, ReviewIntegration,
+    ReviewedRuleProposal, ReviewedSkillDraft, RulePromotionError, RulePromotionReceipt,
+    RuleProposalPage, RuleReviewScope, SkillMutationState,
 };
 use echo_agent_app_core::api::state::{AuditDecision, ScopedChatRuntime};
 use echo_agent_app_core::api::structured_extraction::{
@@ -1583,13 +1583,36 @@ pub async fn evidence_candidate_action(
             } else {
                 "applied"
             };
-            Ok(evidence_outcome_json(
+            let skill_candidate_scan = if candidate.status == EvidenceCandidateStatus::Applied
+                && matches!(
+                    candidate.kind,
+                    EvidenceKind::WorkflowPattern | EvidenceKind::DebuggingLesson
+                ) {
+                match control.generation.detect_skill_candidates().await {
+                    Ok(report) => Some(json!({
+                        "status": "settled",
+                        "new_candidates": report.new_candidates.len(),
+                        "reinforced": report.reinforced.len(),
+                        "groups_scanned": report.groups_scanned,
+                    })),
+                    Err(error) => Some(json!({
+                        "status": "degraded",
+                        "error": error,
+                    })),
+                }
+            } else {
+                None
+            };
+            let mut outcome = evidence_outcome_json(
                 mutation_state,
                 Some(&candidate),
                 Some(&projection_settlement),
                 None,
                 None,
-            ))
+            );
+            outcome["skill_candidate_scan"] =
+                skill_candidate_scan.unwrap_or(serde_json::Value::Null);
+            Ok(outcome)
         }
         Err(error) => {
             let (mutation_state, code) = classify_evidence_action_error(&error);
@@ -1602,6 +1625,66 @@ pub async fn evidence_candidate_action(
             ))
         }
     }
+}
+
+/// Promote one Background Reviewer Skill proposal into the dedicated audited
+/// Skill candidate store. The resulting candidate remains a Draft proposal.
+#[tauri::command]
+pub async fn generate_reviewed_skill_candidate(
+    state: tauri::State<'_, TauriState>,
+    workspace_id: String,
+    workspace_generation: String,
+    candidate_id: String,
+    expected_revision: Option<String>,
+    expected_fingerprint: Option<String>,
+) -> Result<serde_json::Value, IpcError> {
+    let control =
+        scoped_evolution_control(&state, Some(&workspace_id), Some(&workspace_generation)).await?;
+    let (witness_revision, witness_fingerprint) = parse_evidence_witness(
+        expected_revision.as_deref(),
+        expected_fingerprint.as_deref(),
+    )?;
+    let store = control.generation.evidence_store();
+    let item = store
+        .review_item(&candidate_id)
+        .map_err(|error| IpcError::Internal(format!("read_failed: {error}")))?
+        .ok_or_else(|| IpcError::NotFound("Skill review candidate not found".into()))?;
+    if item.candidate.revision != witness_revision
+        || item.candidate.fingerprint != witness_fingerprint
+    {
+        return Ok(json!({
+            "success": false,
+            "mutation_state": "conflict",
+            "conflict": {"code": "stale_candidate", "reason": "原技能候选已更新，请刷新后重新审阅"},
+        }));
+    }
+    if item.candidate.kind != EvidenceKind::Skill {
+        return Err(IpcError::Validation(
+            "candidate is not a Background Reviewer Skill proposal".into(),
+        ));
+    }
+    if item.candidate.status == EvidenceCandidateStatus::Applied {
+        return Ok(json!({
+            "success": true,
+            "mutation_state": "unchanged",
+            "candidate": item.candidate,
+        }));
+    }
+    let skill = control
+        .generation
+        .register_reviewed_skill_candidate(&item.candidate)
+        .await
+        .map_err(IpcError::Internal)?;
+    let applied = store
+        .with_expected_candidate(&candidate_id, witness_revision, witness_fingerprint)
+        .mark_skill_candidate_applied(&candidate_id, &skill.name)
+        .map_err(IpcError::Internal)?;
+    Ok(json!({
+        "success": true,
+        "mutation_state": "applied",
+        "candidate": applied,
+        "skill_candidate": skill,
+    }))
 }
 
 #[tauri::command]
