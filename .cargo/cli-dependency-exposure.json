@@ -5,12 +5,12 @@
   "origin_lock_sha256": "ae710f67cea4b629ca906d89737d3b5c5688143340747d1d13df464342547509",
   "risks_sha256": "dd16b7fc1ddc8f91ffacb820f8f5768d9dfe7ba9b3b10a89d7ea9add84e7fdcb",
   "assessment": {
-    "glib": "桌面新增技能候选审阅命令使用 Tauri IPC 和 JSON。独立 ACP 程序通过标准输入输出通信，没有直接构造或遍历 GTK Variant 字符串。",
+    "glib": "活动查询提示仅精简说明，工作区与调用字段保持原样。SSH 代际测试仅移动模块位置。桌面审阅沿用 JSON IPC，独立 ACP 走标准输入输出，没有增加 GTK Variant 字符串遍历。",
     "proc-macro-error": "新增 ACP 配置、命令参数与审阅接口沿用 serde、clap 和 Tauri 宏，未直接使用 proc-macro-error，编译期告警范围保持不变。",
     "zbus_names": "IM 状态查询和 ACP 会话标识进入原工作区与会话校验，未用于 D-Bus 名称。桌面通知仍由原平台组件处理。",
     "zvariant": "通知依赖升级到 zbus 5.19.3 与 zvariant 5.15.3。ACP 不引入 D-Bus 接口，审阅、记忆及前台状态继续通过 JSON 或 SQLite 传递。仍保留原维护告警。",
     "zvariant_derive": "随 zvariant 切换到派生宏 5.15.1，未新增 D-Bus 类型、派生或反序列化入口。原维护告警保留。",
-    "chrono": "新增证据更新时间使用 Utc::now，ACP 的会话与权限处理没有开放用户指定的时间格式或时区解析路径。保留原 chrono 0.4.41 维护告警。"
+    "chrono": "本轮缓存命中率按原输入数量计算，零输入返回空值。测试模块调整未改变时间来源。证据更新时间使用 Utc::now，未新增时间格式或时区解析入口，保留 chrono 0.4.41 的原维护告警。"
   },
-  "exposure_sha256": "2556bc47dc0b1b4c002e6051cb7203c6bed802510a751fa97cdfdf4d56e70df9"
+  "exposure_sha256": "bdf9f24ef4b65d352f59e0f4ff3e0a80da0f079376a48e0b972111deea60e8da"
 }
