@@ -12,6 +12,8 @@
 [![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange.svg)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/license/mit)
 
+[通过 ACP 启动 Echo](docs/zh/operations/acp.md) · 适用于独立工作台和编辑器。可选的 `echo-agent-acp` 使用单独配置，不接管 GUI 会话。
+
 ## 📋 项目简介
 
 Echo 是一个生产级的通用 Agent 产品，基于 Rust 生态构建，以 **GUI（桌面应用）** 为唯一产品主入口，继续接收 IM 和 cron 后台输入，专注于以下核心场景：

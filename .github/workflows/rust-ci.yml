@@ -73,6 +73,10 @@ jobs:
           rustfmt --edition 2024 --check echo-agent-app-core/src/infra/factory.rs
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo check -p echo-agent-app-core --no-default-features --locked
+      - name: Test the standalone ACP v1 process with a loopback model
+        run: |
+          cargo build --locked --no-default-features --features acp --bin echo-agent-acp
+          python3 -B scripts/test-acp-stdio.py "${CARGO_TARGET_DIR:-target}/debug/echo-agent-acp"
 
   linux-app-core-tests:
     runs-on: ubuntu-latest

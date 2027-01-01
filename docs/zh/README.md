@@ -16,6 +16,10 @@ node --test scripts/check-docs-parity.test.mjs
 框架公共能力请阅读同级 `echo-agent` 仓库的正式文档；跨语言 SDK、协议合同和 Host 适配器请阅读独立的
 [echo-agent-sdk](https://github.com/EchoYue-lp/echo-agent-sdk) 仓库。本目录只记录 Echo 应用策略和组合方式。
 
+## 标准 ACP 执行进程
+
+[ACP 操作手册](operations/acp.md)说明如何构建独立进程、限定工作区和连接标准客户端。见 [ADR 0084](adr/0084-acp-stdio-host.md)。
+
 ## 当前入口退役同步
 
 独立TUI／REPL／CLI/JSONL产品退出，GUI主入口与IM／cron、GUI内置终端、Agent shell及共享
