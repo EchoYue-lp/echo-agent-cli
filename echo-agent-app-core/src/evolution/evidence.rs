@@ -20,7 +20,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 const MAX_EVIDENCE_ITEMS: usize = 16;
 const MAX_EVIDENCE_CHARS: usize = 1_000;
 
@@ -235,6 +235,13 @@ pub struct EvidenceCandidate {
     pub scope: EvidenceScope,
     pub content: String,
     pub evidence: Vec<EvidenceRef>,
+    /// Original memory source, when the producer supplied one. Older rows may
+    /// omit this field and retain the legacy fallback during acceptance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_source: Option<echo_agent::memory::MemorySource>,
+    /// Original topic used by typed-memory review and Skill candidate grouping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
     #[serde(default)]
     pub action: EvidenceAction,
     pub confidence: f32,
@@ -309,6 +316,8 @@ pub struct EvidenceCandidateDraft {
     pub scope: Option<EvidenceScope>,
     pub content: String,
     pub evidence: Vec<EvidenceRef>,
+    pub memory_source: Option<echo_agent::memory::MemorySource>,
+    pub topic: Option<String>,
     pub action: Option<EvidenceAction>,
     pub confidence: f32,
 }
@@ -378,11 +387,26 @@ pub fn capture_review_outcome(
             evidence: vec![EvidenceRef {
                 source: EvidenceSource::BackgroundReviewer,
                 source_run_id: Some(outcome.run_id.clone()),
-                source_role: None,
+                source_role: Some(if kind == EvidenceKind::UserPreference {
+                    "user".to_string()
+                } else {
+                    "assistant".to_string()
+                }),
                 source_turn: None,
                 source_memory_key: None,
                 quote: candidate.evidence.clone(),
             }],
+            memory_source: Some(echo_agent::memory::MemorySource::AutoExtracted),
+            topic: Some(
+                match kind {
+                    EvidenceKind::UserPreference => "user",
+                    EvidenceKind::ProjectFact => "project",
+                    EvidenceKind::DebuggingLesson => "debugging",
+                    EvidenceKind::Skill => "skill",
+                    _ => "review",
+                }
+                .to_string(),
+            ),
             action: None,
             confidence: candidate.confidence,
         })
@@ -426,6 +450,8 @@ pub fn capture_memory_conflict(
             proposal.memory_type, proposal.topic, proposal.recommended_primary_key, member_keys
         ),
         evidence,
+        memory_source: None,
+        topic: Some(proposal.topic.clone()),
         action: Some(EvidenceAction::MergeMemories {
             proposal: proposal.clone(),
         }),
@@ -572,6 +598,14 @@ impl EvidenceStore {
                     updated.confidence = confidence;
                     changed = true;
                 }
+                if updated.memory_source.is_none() && draft.memory_source.is_some() {
+                    updated.memory_source = draft.memory_source;
+                    changed = true;
+                }
+                if updated.topic.is_none() && draft.topic.is_some() {
+                    updated.topic = draft.topic.clone();
+                    changed = true;
+                }
                 if changed {
                     updated.revision = updated.revision.checked_add(1).ok_or("candidate revision exhausted")?;
                     updated.updated_at = Utc::now();
@@ -592,6 +626,8 @@ impl EvidenceStore {
                 scope,
                 content: draft.content,
                 evidence: draft.evidence,
+                memory_source: draft.memory_source,
+                topic: draft.topic,
                 action,
                 confidence: draft.confidence,
                 status: EvidenceCandidateStatus::Pending,
@@ -906,12 +942,7 @@ impl EvidenceStore {
         let prepared = match result.action.clone() {
             EvidenceAction::SaveMemory => {
                 let key = format!("evidence_{}", result.candidate_id);
-                let meta = echo_agent::memory::MemoryMeta::new(
-                    memory_type_for_kind(result.kind)?,
-                    echo_agent::memory::MemorySource::ExplicitSave,
-                    "evidence_inbox",
-                )
-                .with_confidence(result.confidence);
+                let meta = memory_meta_for_candidate(&result)?;
                 let prepared = manager
                     .prepare_write_memory(&memory_operation_id, &key, &result.content, meta)
                     .await
@@ -1126,14 +1157,8 @@ impl EvidenceStore {
         }
         match candidate.action.clone() {
             EvidenceAction::SaveMemory => {
-                let memory_type = memory_type_for_kind(candidate.kind)?;
                 let key = format!("evidence_{}", candidate.candidate_id);
-                let meta = echo_agent::memory::MemoryMeta::new(
-                    memory_type,
-                    echo_agent::memory::MemorySource::ExplicitSave,
-                    "evidence_inbox",
-                )
-                .with_confidence(candidate.confidence);
+                let meta = memory_meta_for_candidate(&candidate)?;
                 if let Err(error) = layer_manager
                     .write_memory(&key, &candidate.content, meta)
                     .await
@@ -1592,6 +1617,85 @@ fn memory_type_for_kind(kind: EvidenceKind) -> Result<echo_agent::memory::Memory
     }
 }
 
+fn evidence_role_for_candidate(
+    candidate: &EvidenceCandidate,
+    evidence: &EvidenceRef,
+) -> echo_agent::memory::MemoryEvidenceRole {
+    match evidence.source_role.as_deref().map(str::to_ascii_lowercase) {
+        Some(role) if role == "user" => echo_agent::memory::MemoryEvidenceRole::User,
+        Some(role) if role == "assistant" => echo_agent::memory::MemoryEvidenceRole::Assistant,
+        Some(role) if role == "tool" || role.starts_with("tool_") => {
+            echo_agent::memory::MemoryEvidenceRole::Tool
+        }
+        _ if candidate.kind == EvidenceKind::UserPreference => {
+            echo_agent::memory::MemoryEvidenceRole::User
+        }
+        _ => echo_agent::memory::MemoryEvidenceRole::Assistant,
+    }
+}
+
+fn memory_trust_for_evidence(
+    evidence: &[echo_agent::memory::MemoryEvidence],
+) -> echo_agent::memory::MemoryTrust {
+    let has_user = evidence
+        .iter()
+        .any(|item| item.role == echo_agent::memory::MemoryEvidenceRole::User);
+    let has_assistant = evidence
+        .iter()
+        .any(|item| item.role == echo_agent::memory::MemoryEvidenceRole::Assistant);
+    let has_tool = evidence
+        .iter()
+        .any(|item| item.role == echo_agent::memory::MemoryEvidenceRole::Tool);
+    match [has_user, has_assistant, has_tool]
+        .into_iter()
+        .filter(|present| *present)
+        .count()
+    {
+        1 if has_user => echo_agent::memory::MemoryTrust::User,
+        1 if has_assistant => echo_agent::memory::MemoryTrust::Assistant,
+        1 => echo_agent::memory::MemoryTrust::Tool,
+        _ => echo_agent::memory::MemoryTrust::Mixed,
+    }
+}
+
+fn memory_meta_for_candidate(
+    candidate: &EvidenceCandidate,
+) -> Result<echo_agent::memory::MemoryMeta, String> {
+    let memory_type = memory_type_for_kind(candidate.kind)?;
+    let source = candidate
+        .memory_source
+        .unwrap_or(echo_agent::memory::MemorySource::ExplicitSave);
+    let topic = candidate
+        .topic
+        .clone()
+        .filter(|topic| !topic.trim().is_empty())
+        .unwrap_or_else(|| "evidence_inbox".to_string());
+    let mut evidence = candidate
+        .evidence
+        .iter()
+        .map(|item| {
+            echo_agent::memory::MemoryEvidence::new(
+                evidence_role_for_candidate(candidate, item),
+                item.quote.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    if candidate.kind == EvidenceKind::UserPreference {
+        evidence.retain(|item| item.role == echo_agent::memory::MemoryEvidenceRole::User);
+    }
+    if evidence.is_empty() {
+        return Err("evidence candidate requires provenance evidence".to_string());
+    }
+    Ok(
+        echo_agent::memory::MemoryMeta::new(memory_type, source, topic)
+            .with_confidence(candidate.confidence)
+            .with_provenance(echo_agent::memory::MemoryProvenance::draft(
+                memory_trust_for_evidence(&evidence),
+                evidence,
+            )),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1686,6 +1790,8 @@ mod tests {
                 source_memory_key: None,
                 quote: quote.to_string(),
             }],
+            memory_source: None,
+            topic: None,
             action: None,
             confidence: 0.8,
         }
@@ -1958,6 +2064,64 @@ mod tests {
             .ok_or_else(|| "undone candidate missing from Review Inbox".to_string())?;
         assert!(!review_item.expired);
         assert!(EvidenceReviewFilter::Pending.matches(&review_item));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn accepted_candidate_preserves_source_topic_and_provenance() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let store = test_store(&temp.path().join(".echo"))?;
+        let memory_store = Arc::new(echo_agent::memory::InMemoryStore::new());
+        let change_log = test_change_log(&temp.path().join(".echo"))?;
+        let manager = Arc::new(echo_agent::evolution::MemoryLayerManager::new(
+            temp.path().join(".echo"),
+            memory_store,
+            change_log,
+        ));
+        let candidate = store.upsert(EvidenceCandidateDraft {
+            kind: EvidenceKind::WorkflowPattern,
+            scope: None,
+            content: "Repeated paper search workflow".to_string(),
+            evidence: vec![EvidenceRef {
+                source: EvidenceSource::TriggerDetector,
+                source_run_id: Some("run-1".to_string()),
+                source_role: Some("tool_sequence".to_string()),
+                source_turn: None,
+                source_memory_key: None,
+                quote: "search_paper".to_string(),
+            }],
+            memory_source: Some(echo_agent::memory::MemorySource::RepeatedWorkflow),
+            topic: Some("research".to_string()),
+            action: None,
+            confidence: 0.75,
+        })?;
+
+        store
+            .accept(&candidate.candidate_id, None, &manager)
+            .await?;
+        let key = format!("evidence_{}", candidate.candidate_id);
+        let entry = manager
+            .management_entry(&key)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "accepted memory missing".to_string())?;
+        assert_eq!(
+            entry.entry.meta.source,
+            echo_agent::memory::MemorySource::RepeatedWorkflow
+        );
+        assert_eq!(entry.entry.meta.topic, "research");
+        assert!(entry.entry.meta.provenance.is_well_formed());
+        assert_eq!(
+            entry.entry.meta.provenance.evidence[0].role,
+            echo_agent::memory::MemoryEvidenceRole::Tool
+        );
+        assert!(
+            manager
+                .preview_activation(&key)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_some()
+        );
         Ok(())
     }
 

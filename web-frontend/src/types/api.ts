@@ -1738,6 +1738,8 @@ export interface EvidenceCandidate {
   scope: { kind: 'user' | 'workspace' | 'session'; id: string };
   content: string;
   evidence: EvidenceRef[];
+  memory_source?: string | null;
+  topic?: string | null;
   action: EvidenceAction;
   confidence: number;
   status: EvidenceCandidateStatus;

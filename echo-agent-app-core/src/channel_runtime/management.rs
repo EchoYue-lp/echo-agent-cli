@@ -845,6 +845,7 @@ impl ChannelRuntime {
             .map(|account| (account.account_id.clone(), account.generation.clone()));
         let recovery_coordinator = coordinator.clone();
         let end = coordinator.clone();
+        let end_review_runtime = factory_scope.as_ref().map(|scope| scope.runtime.clone());
         let admission = self.accepting.clone();
         let gui_hitl = self.gui_hitl_factory.clone();
         let foreground = state.session.foreground_turns.clone();
@@ -873,7 +874,22 @@ impl ChannelRuntime {
                 Box::new(handler) as Box<dyn MessageHandler>
             },
         )
-        .with_on_session_end(move |info| end.record_session_end(info));
+        .with_on_session_end(move |info| {
+            end.record_session_end(info);
+            let Some(runtime) = end_review_runtime.clone() else {
+                return;
+            };
+            let Some(review) = runtime.review_integration() else {
+                return;
+            };
+            tokio::spawn(async move {
+                if let Some(result) = review.on_session_end().await
+                    && let Err(error) = result
+                {
+                    tracing::warn!(%error, "Session-end memory review degraded");
+                }
+            });
+        });
         let handler: Arc<dyn MessageHandler> = if weixin_account.is_some() {
             Arc::new(handler.with_durable_ingress())
         } else {

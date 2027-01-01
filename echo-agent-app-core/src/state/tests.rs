@@ -7772,6 +7772,8 @@ pub(crate) mod workspace_transition_tests {
                     source_memory_key: None,
                     quote: "A quote".to_string(),
                 }],
+                memory_source: None,
+                topic: None,
                 action: None,
                 confidence: 0.9,
             })
@@ -7795,6 +7797,8 @@ pub(crate) mod workspace_transition_tests {
                     source_memory_key: None,
                     quote: "B quote".to_string(),
                 }],
+                memory_source: None,
+                topic: None,
                 action: None,
                 confidence: 0.9,
             })
