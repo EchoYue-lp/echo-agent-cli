@@ -16,13 +16,12 @@ concurrency:
 # before merge. CI keeps a bounded Linux build/test signal and an independent
 # Node LTS frontend run that replays responses from the current Rust build.
 jobs:
-  # Lint and tests compile different feature sets. Give each its own bounded
-  # runner budget so cold lint/check work cannot consume the test deadline.
+  # 三组构建使用不同特性。分别计时，避免冷编译挤占串行测试和 ACP 回环的时间。
   linux-quality:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CARGO_BUILD_JOBS: "1"
+      CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
@@ -73,6 +72,42 @@ jobs:
           rustfmt --edition 2024 --check echo-agent-app-core/src/infra/factory.rs
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo check -p echo-agent-app-core --no-default-features --locked
+
+  linux-acp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Checkout echo-agent (sibling path dependency)
+        uses: actions/checkout@v6
+        with:
+          repository: EchoYue-lp/echo-agent
+          # Framework changes merge first, so the application always validates
+          # against the current public framework surface.
+          ref: main
+          path: echo-agent
+      - name: Prepare sibling path dependency
+        run: ln -s "$GITHUB_WORKSPACE/echo-agent" "$GITHUB_WORKSPACE/../echo-agent"
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: "false"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
       - name: Test the standalone ACP v1 process with a loopback model
         run: |
           cargo build --locked --no-default-features --features acp --bin echo-agent-acp
@@ -82,7 +117,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CARGO_BUILD_JOBS: "1"
+      CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
@@ -124,18 +159,19 @@ jobs:
   linux-rust:
     # Preserve the existing combined required-check name. A cancelled, failed,
     # or skipped prerequisite must never produce a successful Linux gate.
-    needs: [linux-quality, linux-app-core-tests]
+    needs: [linux-quality, linux-app-core-tests, linux-acp]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require both Linux signals
+      - name: Require all Linux signals
         env:
           QUALITY_RESULT: ${{ needs['linux-quality'].result }}
           TEST_RESULT: ${{ needs['linux-app-core-tests'].result }}
+          ACP_RESULT: ${{ needs['linux-acp'].result }}
         run: |
-          if [[ "$QUALITY_RESULT" != "success" || "$TEST_RESULT" != "success" ]]; then
-            echo "Linux gates incomplete: quality=$QUALITY_RESULT tests=$TEST_RESULT"
+          if [[ "$QUALITY_RESULT" != "success" || "$TEST_RESULT" != "success" || "$ACP_RESULT" != "success" ]]; then
+            echo "Linux gates incomplete: quality=$QUALITY_RESULT tests=$TEST_RESULT acp=$ACP_RESULT"
             exit 1
           fi
 
