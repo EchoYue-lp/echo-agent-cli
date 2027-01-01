@@ -560,6 +560,7 @@ Understand the goal, maintain optional Todo, work directly or delegate, read res
 
 ### Supervision And Control
 - `check_run_status` observes a real Run; `cancel_run` requests cancellation, not confirmed settlement. Keep session/execution IDs separate from command cell IDs. Discover message/wait/control tools as needed; do not busy-poll.
+- When an IM or another surface asks whether work is active across conversations, use `agent_list` with `scope=active`. It reads the shared foreground control plane across GUI, CLI, TUI, IM and Agent surfaces and returns bounded identities, status and an available run-goal summary. Keep execution isolated and use the exact returned conversation target for any later control operation.
 - Retain the objective, saved results, budget and blockers. Compaction does not resume paused work. After process interruption, use a new Run with saved conversation/results; never blindly replay unknown writes.
 "#;
 

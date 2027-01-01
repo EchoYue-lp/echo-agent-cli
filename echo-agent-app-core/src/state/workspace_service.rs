@@ -7,12 +7,12 @@ use super::*;
 pub struct WorkspaceAccess<'a> {
     agent_deliveries: &'a Arc<crate::agent_router::AgentDeliverySupervisor>,
     // `pub(super)`: 06d 把 agent 控制面绑定移到 `state::agent_control`（本模块的兄弟）
-    // 后仍需读取以下 4 个切片；其余切片保持本模块私有。
+    // 后仍需读取以下控制面切片；其余切片保持本模块私有。
     pub(super) workspace: &'a WorkspaceState,
     storage: &'a StorageState,
     tasks: &'a TaskState,
     connection: &'a ConnectionState,
-    session: &'a SessionState,
+    pub(super) session: &'a SessionState,
     review_integration: Option<&'a Arc<crate::evolution::ReviewIntegration>>,
     pub(super) agent_control_wake: &'a Arc<std::sync::OnceLock<crate::agent_control::DeliveryWake>>,
     pub(super) agent_control_ops:

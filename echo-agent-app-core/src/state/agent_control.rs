@@ -116,6 +116,7 @@ impl<'a> WorkspaceAccess<'a> {
         .await;
         let router = Arc::clone(self.agent_router);
         let registry = Arc::clone(&self.workspace.registry);
+        let foreground_turns = self.session.foreground_turns.clone();
         let service_workspace_id = workspace_id.to_string();
         let outcome = slot
             .ensure(identity, move || {
@@ -128,7 +129,8 @@ impl<'a> WorkspaceAccess<'a> {
                         router,
                         task_runtime,
                         registry,
-                    );
+                    )
+                    .with_foreground_turns(foreground_turns);
                     if let Some(wake) = delivery_wake {
                         service = service.with_delivery_wake(wake);
                     }
