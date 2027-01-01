@@ -16,293 +16,6 @@ pub(super) struct RequestAdmission {
     changed: Notify,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use echo_agent::sandbox::{ResourceLimits, SandboxCommand, SandboxExecutor};
-    fn fixture(
-        service: &Arc<super::super::TerminalService>,
-        id: &str,
-    ) -> Result<Arc<ProjectSshConnection>, String> {
-        ProjectSshConnection::prepare(
-            service,
-            id,
-            super::super::TerminalTarget::Ssh {
-                host: "fixture.invalid".into(),
-                user: Some("fixture".into()),
-                port: Some(22),
-            },
-        )
-    }
-
-    #[tokio::test]
-    async fn generation_cas_substeps_keep_admitted_snapshot_after_probe()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let service = super::super::TerminalService::new();
-        let original = fixture(&service, "cas-before")?;
-        let next = fixture(&service, "cas-after")?;
-        let target = original.target.clone();
-        original
-            .effective_target
-            .set(target.clone())
-            .map_err(|_| "duplicate target")?;
-        next.effective_target
-            .set(target)
-            .map_err(|_| "duplicate target")?;
-        let owner = ProjectSshOwner::new(original.clone());
-        let snapshot = owner.capture()?;
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let invoked = calls.clone();
-        let weak_owner = Arc::downgrade(&owner);
-        let weak_original = Arc::downgrade(&original);
-        *original
-            .test_execution_launcher
-            .lock()
-            .map_err(|e| e.to_string())? = Some(Arc::new(move |_| {
-            let first = invoked.fetch_add(1, Ordering::AcqRel) == 0;
-            if first {
-                let owner = weak_owner
-                    .upgrade()
-                    .ok_or_else(|| super::super::sftp::unavailable("fixture owner lost"))?;
-                let original = weak_original
-                    .upgrade()
-                    .ok_or_else(|| super::super::sftp::unavailable("fixture original lost"))?;
-                owner
-                    .publish(&original, next.clone())
-                    .map_err(super::super::sftp::unavailable)?;
-            }
-            let mut child = tokio::process::Command::new("/bin/sh");
-            child.args([
-                "-c",
-                if first {
-                    "printf '%s' '{\"result\":\"available\"}'"
-                } else {
-                    "cat >/dev/null; printf '%s' '{\"result\":\"replaced\"}'"
-                },
-            ]);
-            Ok(child)
-        }));
-        let result = super::super::cas::compare_and_swap(
-            ConnectionSource::Admitted(snapshot.clone()),
-            std::path::PathBuf::from("/"),
-            std::path::PathBuf::from("/fixture-file"),
-            b"before",
-            b"after",
-        )
-        .await;
-        *original
-            .test_execution_launcher
-            .lock()
-            .map_err(|e| e.to_string())? = None;
-        drop(snapshot);
-        owner
-            .close(
-                &service,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-            )
-            .await?;
-        assert!(
-            matches!(result, Ok(true)),
-            "CAS mutation must use its admitted generation after probe: {result:?}"
-        );
-        assert_eq!(calls.load(Ordering::Acquire), 2);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn generation_snapshots_pin_all_executor_entries_before_poll() -> Result<(), String> {
-        let service = super::super::TerminalService::new();
-        for mode in 0..4 {
-            let original = fixture(&service, "before-poll")?;
-            let next = fixture(&service, "after-poll")?;
-            let owner = ProjectSshOwner::new(original.clone());
-            let sandbox = super::super::sandbox::ProjectSshSandbox::with_source(
-                ConnectionSource::Current(owner.clone()),
-            );
-            let command = SandboxCommand::program("true", Vec::new());
-            let pending: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
-                match mode {
-                    0 => {
-                        let future = sandbox.execute(command);
-                        Box::pin(async move {
-                            let _result = future.await;
-                        })
-                    }
-                    1 => {
-                        let future = sandbox.execute_stream(command);
-                        Box::pin(async move {
-                            let _result = future.await;
-                        })
-                    }
-                    2 => {
-                        let future =
-                            sandbox.execute_with_limits(command, ResourceLimits::unrestricted());
-                        Box::pin(async move {
-                            let _result = future.await;
-                        })
-                    }
-                    _ => {
-                        let future = sandbox.execute_with_limits_and_cancel(
-                            command,
-                            ResourceLimits::unrestricted(),
-                            None,
-                        );
-                        Box::pin(async move {
-                            let _result = future.await;
-                        })
-                    }
-                };
-            assert_eq!(
-                original.requests.state.lock().map_err(|e| e.to_string())?.0,
-                1
-            );
-            owner.publish(&original, next.clone())?;
-            owner.reap_retired(&service).await;
-            assert!(
-                !original.closing.load(Ordering::Acquire),
-                "an admitted unpolled request must not be retired"
-            );
-            let new = owner.capture()?;
-            assert!(Arc::ptr_eq(&new.connection, &next));
-            assert_eq!(next.requests.state.lock().map_err(|e| e.to_string())?.0, 1);
-            drop(new);
-            drop(pending); // 尚未poll：不启动本机ssh或任何远端命令。
-            assert_eq!(
-                original.requests.state.lock().map_err(|e| e.to_string())?.0,
-                0
-            );
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                while owner.connections().len() != 1 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .map_err(|_| "retired generation was not automatically reaped".to_string())?;
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn generation_pending_cancelled_close_reaps_known_retired_after_actual_failure()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let service = super::super::TerminalService::new();
-        let old = fixture(&service, "cancel-reap-unknown")?;
-        let owner = ProjectSshOwner::new(old.clone());
-        let old_snapshot = owner.capture()?;
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", "exit 0"])
-            .spawn()?;
-        let resource =
-            old.retain_remote_operation(&child, old.target.clone(), old.operation()?, Vec::new());
-        let proof = child.wait().await?;
-        resource.mark_stop_unknown("self-owned fixture stop observation intentionally withheld");
-        let known = fixture(&service, "cancel-reap-known")?;
-        owner.publish(&old, known.clone())?;
-        let known_snapshot = owner.capture()?;
-        let current = fixture(&service, "cancel-reap-current")?;
-        owner.publish(&known, current.clone())?;
-        drop(old_snapshot);
-        let observed_owner = owner.clone();
-        let observed_service = service.clone();
-        let observer = tokio::spawn(async move {
-            observed_owner
-                .close(
-                    &observed_service,
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(2),
-                )
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while owner.cleanup.try_lock().is_ok() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
-        observer.abort();
-        let _observation = observer.await;
-        drop(known_snapshot);
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while owner.reap_scheduled.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
-        // 直接等原共享物理结算，不调用外层close/reap制造额外触发。
-        let actual = owner
-            .close_settlement
-            .lock()
-            .map_err(|e| e.to_string())?
-            .clone()
-            .ok_or("original close settlement missing")?;
-        assert!(actual.await.is_err());
-        let reaped = tokio::time::timeout(std::time::Duration::from_millis(500), async {
-            while owner.connections().iter().any(|c| Arc::ptr_eq(c, &known)) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .is_ok();
-        let unknown_kept = resource.stop_is_unknown() && !resource.is_settled();
-        assert!(proof.success());
-        resource.complete_with_proof(); // 唯一自有本机fixture清理证明，不是SSH恢复API。
-        owner
-            .close(
-                &service,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(2),
-            )
-            .await?;
-        assert!(
-            reaped && unknown_kept,
-            "cancelled observer lost known-retired progress while another generation remained unknown"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn generation_close_shares_deadline_and_keeps_admitted_substeps() -> Result<(), String> {
-        let service = super::super::TerminalService::new();
-        let original = fixture(&service, "lifetime-original")?;
-        let owner = ProjectSshOwner::new(original.clone());
-        let snapshot = owner.capture()?;
-        let next = fixture(&service, "lifetime-next")?;
-        owner.publish(&original, next.clone())?;
-        assert!(
-            ConnectionSource::Physical(original.clone())
-                .capture()
-                .is_err()
-        );
-        let pinned = ConnectionSource::Admitted(snapshot.clone()).capture()?;
-        assert!(Arc::ptr_eq(&pinned.connection, &original));
-        let second = fixture(&service, "lifetime-second")?;
-        let next_snapshot = owner.capture()?;
-        owner.publish(&next, second.clone())?;
-        let started = std::time::Instant::now();
-        let result = owner
-            .close(
-                &service,
-                tokio::time::Instant::now() + std::time::Duration::from_millis(40),
-            )
-            .await;
-        assert!(result.is_err());
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        assert!(!original.closing.load(Ordering::Acquire));
-        let current = owner.capture()?;
-        assert!(Arc::ptr_eq(&current.connection, &second));
-        assert!(
-            original.operation().is_ok(),
-            "accepted composite substeps still use original physical connection"
-        );
-        drop((current, snapshot, pinned, next_snapshot));
-        owner
-            .close(
-                &service,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-            )
-            .await?;
-        Ok(())
-    }
-}
-
 struct RequestLifetime(Arc<ProjectSshConnection>);
 
 impl Drop for RequestLifetime {
@@ -738,5 +451,292 @@ impl ProjectSshOwner {
                 owner.schedule_reap();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use echo_agent::sandbox::{ResourceLimits, SandboxCommand, SandboxExecutor};
+    fn fixture(
+        service: &Arc<super::super::TerminalService>,
+        id: &str,
+    ) -> Result<Arc<ProjectSshConnection>, String> {
+        ProjectSshConnection::prepare(
+            service,
+            id,
+            super::super::TerminalTarget::Ssh {
+                host: "fixture.invalid".into(),
+                user: Some("fixture".into()),
+                port: Some(22),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn generation_cas_substeps_keep_admitted_snapshot_after_probe()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let service = super::super::TerminalService::new();
+        let original = fixture(&service, "cas-before")?;
+        let next = fixture(&service, "cas-after")?;
+        let target = original.target.clone();
+        original
+            .effective_target
+            .set(target.clone())
+            .map_err(|_| "duplicate target")?;
+        next.effective_target
+            .set(target)
+            .map_err(|_| "duplicate target")?;
+        let owner = ProjectSshOwner::new(original.clone());
+        let snapshot = owner.capture()?;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let invoked = calls.clone();
+        let weak_owner = Arc::downgrade(&owner);
+        let weak_original = Arc::downgrade(&original);
+        *original
+            .test_execution_launcher
+            .lock()
+            .map_err(|e| e.to_string())? = Some(Arc::new(move |_| {
+            let first = invoked.fetch_add(1, Ordering::AcqRel) == 0;
+            if first {
+                let owner = weak_owner
+                    .upgrade()
+                    .ok_or_else(|| super::super::sftp::unavailable("fixture owner lost"))?;
+                let original = weak_original
+                    .upgrade()
+                    .ok_or_else(|| super::super::sftp::unavailable("fixture original lost"))?;
+                owner
+                    .publish(&original, next.clone())
+                    .map_err(super::super::sftp::unavailable)?;
+            }
+            let mut child = tokio::process::Command::new("/bin/sh");
+            child.args([
+                "-c",
+                if first {
+                    "printf '%s' '{\"result\":\"available\"}'"
+                } else {
+                    "cat >/dev/null; printf '%s' '{\"result\":\"replaced\"}'"
+                },
+            ]);
+            Ok(child)
+        }));
+        let result = super::super::cas::compare_and_swap(
+            ConnectionSource::Admitted(snapshot.clone()),
+            std::path::PathBuf::from("/"),
+            std::path::PathBuf::from("/fixture-file"),
+            b"before",
+            b"after",
+        )
+        .await;
+        *original
+            .test_execution_launcher
+            .lock()
+            .map_err(|e| e.to_string())? = None;
+        drop(snapshot);
+        owner
+            .close(
+                &service,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            )
+            .await?;
+        assert!(
+            matches!(result, Ok(true)),
+            "CAS mutation must use its admitted generation after probe: {result:?}"
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn generation_snapshots_pin_all_executor_entries_before_poll() -> Result<(), String> {
+        let service = super::super::TerminalService::new();
+        for mode in 0..4 {
+            let original = fixture(&service, "before-poll")?;
+            let next = fixture(&service, "after-poll")?;
+            let owner = ProjectSshOwner::new(original.clone());
+            let sandbox = super::super::sandbox::ProjectSshSandbox::with_source(
+                ConnectionSource::Current(owner.clone()),
+            );
+            let command = SandboxCommand::program("true", Vec::new());
+            let pending: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
+                match mode {
+                    0 => {
+                        let future = sandbox.execute(command);
+                        Box::pin(async move {
+                            let _result = future.await;
+                        })
+                    }
+                    1 => {
+                        let future = sandbox.execute_stream(command);
+                        Box::pin(async move {
+                            let _result = future.await;
+                        })
+                    }
+                    2 => {
+                        let future =
+                            sandbox.execute_with_limits(command, ResourceLimits::unrestricted());
+                        Box::pin(async move {
+                            let _result = future.await;
+                        })
+                    }
+                    _ => {
+                        let future = sandbox.execute_with_limits_and_cancel(
+                            command,
+                            ResourceLimits::unrestricted(),
+                            None,
+                        );
+                        Box::pin(async move {
+                            let _result = future.await;
+                        })
+                    }
+                };
+            assert_eq!(
+                original.requests.state.lock().map_err(|e| e.to_string())?.0,
+                1
+            );
+            owner.publish(&original, next.clone())?;
+            owner.reap_retired(&service).await;
+            assert!(
+                !original.closing.load(Ordering::Acquire),
+                "an admitted unpolled request must not be retired"
+            );
+            let new = owner.capture()?;
+            assert!(Arc::ptr_eq(&new.connection, &next));
+            assert_eq!(next.requests.state.lock().map_err(|e| e.to_string())?.0, 1);
+            drop(new);
+            drop(pending); // 尚未poll：不启动本机ssh或任何远端命令。
+            assert_eq!(
+                original.requests.state.lock().map_err(|e| e.to_string())?.0,
+                0
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while owner.connections().len() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .map_err(|_| "retired generation was not automatically reaped".to_string())?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn generation_pending_cancelled_close_reaps_known_retired_after_actual_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let service = super::super::TerminalService::new();
+        let old = fixture(&service, "cancel-reap-unknown")?;
+        let owner = ProjectSshOwner::new(old.clone());
+        let old_snapshot = owner.capture()?;
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()?;
+        let resource =
+            old.retain_remote_operation(&child, old.target.clone(), old.operation()?, Vec::new());
+        let proof = child.wait().await?;
+        resource.mark_stop_unknown("self-owned fixture stop observation intentionally withheld");
+        let known = fixture(&service, "cancel-reap-known")?;
+        owner.publish(&old, known.clone())?;
+        let known_snapshot = owner.capture()?;
+        let current = fixture(&service, "cancel-reap-current")?;
+        owner.publish(&known, current.clone())?;
+        drop(old_snapshot);
+        let observed_owner = owner.clone();
+        let observed_service = service.clone();
+        let observer = tokio::spawn(async move {
+            observed_owner
+                .close(
+                    &observed_service,
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while owner.cleanup.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        observer.abort();
+        let _observation = observer.await;
+        drop(known_snapshot);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while owner.reap_scheduled.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        // 直接等原共享物理结算，不调用外层close/reap制造额外触发。
+        let actual = owner
+            .close_settlement
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone()
+            .ok_or("original close settlement missing")?;
+        assert!(actual.await.is_err());
+        let reaped = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            while owner.connections().iter().any(|c| Arc::ptr_eq(c, &known)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let unknown_kept = resource.stop_is_unknown() && !resource.is_settled();
+        assert!(proof.success());
+        resource.complete_with_proof(); // 唯一自有本机fixture清理证明，不是SSH恢复API。
+        owner
+            .close(
+                &service,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+            )
+            .await?;
+        assert!(
+            reaped && unknown_kept,
+            "cancelled observer lost known-retired progress while another generation remained unknown"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn generation_close_shares_deadline_and_keeps_admitted_substeps() -> Result<(), String> {
+        let service = super::super::TerminalService::new();
+        let original = fixture(&service, "lifetime-original")?;
+        let owner = ProjectSshOwner::new(original.clone());
+        let snapshot = owner.capture()?;
+        let next = fixture(&service, "lifetime-next")?;
+        owner.publish(&original, next.clone())?;
+        assert!(
+            ConnectionSource::Physical(original.clone())
+                .capture()
+                .is_err()
+        );
+        let pinned = ConnectionSource::Admitted(snapshot.clone()).capture()?;
+        assert!(Arc::ptr_eq(&pinned.connection, &original));
+        let second = fixture(&service, "lifetime-second")?;
+        let next_snapshot = owner.capture()?;
+        owner.publish(&next, second.clone())?;
+        let started = std::time::Instant::now();
+        let result = owner
+            .close(
+                &service,
+                tokio::time::Instant::now() + std::time::Duration::from_millis(40),
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(!original.closing.load(Ordering::Acquire));
+        let current = owner.capture()?;
+        assert!(Arc::ptr_eq(&current.connection, &second));
+        assert!(
+            original.operation().is_ok(),
+            "accepted composite substeps still use original physical connection"
+        );
+        drop((current, snapshot, pinned, next_snapshot));
+        owner
+            .close(
+                &service,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            )
+            .await?;
+        Ok(())
     }
 }
