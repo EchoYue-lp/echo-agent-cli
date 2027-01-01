@@ -15,6 +15,7 @@ use echo_agent_app_core::api::chat_driver::ChatDriverEvent;
 use echo_agent_app_core::api::chat_event_log::ChatEventEnvelope;
 use echo_agent_app_core::api::conversation_projection::{
     AttachmentsPayload, NativeHistoryImport, NativeTurnSource, SavedMessage,
+    native_history_message_sha256,
 };
 use echo_agent_app_core::api::state::ScopedChatRuntime;
 #[cfg(test)]
@@ -3241,11 +3242,8 @@ async fn attach_reply_fork_native_history_imports(
                 let source_root_turn_id = first.root_turn_id.clone();
                 let source_turn_id = first.turn_id.clone();
                 let source_message_id = first.message_id.clone();
-                use sha2::{Digest as _, Sha256};
-                let message_content_sha256 = hex::encode(Sha256::digest(
-                    serde_json::to_vec(&restored)
-                        .map_err(|error| IpcError::Internal(error.to_string()))?,
-                ));
+                let message_content_sha256 = native_history_message_sha256(&restored)
+                    .map_err(|error| IpcError::Internal(error.to_string()))?;
                 let presentation_source = NativeTurnSource {
                     workspace_id: source_workspace_id.clone(),
                     conversation_id: source_conversation_id.clone(),
@@ -3366,13 +3364,8 @@ async fn attach_reply_fork_native_history_imports(
             })
             .cloned()
             .collect::<Vec<_>>();
-        let message_content_sha256 = {
-            use sha2::{Digest as _, Sha256};
-            hex::encode(Sha256::digest(
-                serde_json::to_vec(&restored)
-                    .map_err(|error| IpcError::Internal(error.to_string()))?,
-            ))
-        };
+        let message_content_sha256 = native_history_message_sha256(&restored)
+            .map_err(|error| IpcError::Internal(error.to_string()))?;
         let presentation_source = NativeTurnSource {
             workspace_id: first.workspace_id.clone(),
             conversation_id: first.conversation_id.clone().unwrap_or_default(),

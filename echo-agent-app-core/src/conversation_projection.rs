@@ -160,20 +160,43 @@ pub struct NativeHistoryImport {
     pub events: Vec<crate::chat_event_log::ChatEventEnvelope>,
 }
 
-/// Validate the original imported carrier, not final-answer or execution approval.
-/// The digest remains SHA256(serde_json::to_vec(Message)); it is distinct from
-/// canonical Store/message/block digests. Error text is retained from the IPC
-/// implementation, including its historical "canonical Message SHA" wording.
+fn message_serde_sha256(message: &echo_agent::llm::types::Message) -> serde_json::Result<String> {
+    use sha2::{Digest as _, Sha256};
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(message)?)))
+}
+
+/// 按存储后可复读的完整 Message 生成导入凭据。ACP 可启用 preserve_order，
+/// 而 StoredMessage 会递归排序 JSON 容器。复用存储的规则，再按类型序列化，
+/// 保留原 Message 的字段顺序、数组顺序和工具参数原文，避免混用 Store 摘要。
+pub fn native_history_message_sha256(
+    message: &echo_agent::llm::types::Message,
+) -> serde_json::Result<String> {
+    use echo_agent::llm::types::ContentPart;
+    if message.provider_response.is_none()
+        && !message.content.parts().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::ResourceLink { .. }))
+        })
+    {
+        return message_serde_sha256(message);
+    }
+    let normalized = echo_agent::utils::canonical_json::canonical_json_bytes(message)?;
+    message_serde_sha256(&serde_json::from_slice(&normalized)?)
+}
+
+/// 校验导入内容与来源。旧凭据仍须匹配原 Message 的精确序列化。
+/// 导入验证不授予最终回复资格或执行权限。
 pub fn verify_native_history_import(
     message: &echo_agent::llm::types::Message,
     import: &NativeHistoryImport,
 ) -> Result<(), String> {
     use crate::chat_driver::ChatDriverEvent;
-    use sha2::{Digest as _, Sha256};
-    let digest = hex::encode(Sha256::digest(
-        serde_json::to_vec(message).map_err(|error| error.to_string())?,
-    ));
-    if digest != import.message_content_sha256 {
+    let digest = message_serde_sha256(message).map_err(|error| error.to_string())?;
+    if digest != import.message_content_sha256
+        && native_history_message_sha256(message).map_err(|error| error.to_string())?
+            != import.message_content_sha256
+    {
         return Err("导入 native 历史的 canonical Message SHA 不匹配".into());
     }
     if let Some(status) = message.execution_status.as_ref() {
@@ -896,6 +919,44 @@ mod tests {
                 .clone(),
         );
         verify_native_history_import(&message, &import)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_native_import_keeps_provider_values_across_map_orders()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use echo_agent::llm::types::ProviderResponseMetadata;
+        use sha2::{Digest, Sha256};
+        let (mut message, mut import) = shared_import_original_fixture()?;
+        let response: ProviderResponseMetadata = serde_json::from_str(
+            r#"{"protocol":"chat_completions","provider":"fixture","usage":{"z":[null,18446744073709551616],"a":1}}"#,
+        )?;
+        message.provider_response = Some(response);
+        let original = serde_json::to_vec(&message)?;
+        import.message_content_sha256 = hex::encode(Sha256::digest(&original));
+        verify_native_history_import(&message, &import)?;
+        import.message_content_sha256 = native_history_message_sha256(&message)?;
+        verify_native_history_import(&message, &import)?;
+        assert_eq!(serde_json::to_vec(&message)?, original);
+        let usage = message
+            .provider_response
+            .as_mut()
+            .and_then(|p| p.usage.as_mut())
+            .ok_or("usage missing")?;
+        usage.sort_all_objects();
+        assert_eq!(
+            hex::encode(Sha256::digest(serde_json::to_vec(&message)?)),
+            import.message_content_sha256
+        );
+        verify_native_history_import(&message, &import)?;
+        let changed = message
+            .provider_response
+            .as_mut()
+            .ok_or("provider metadata missing")?;
+        changed.usage = Some(serde_json::from_str(
+            r#"{"a":1,"z":[18446744073709551616,null]}"#,
+        )?);
+        assert!(verify_native_history_import(&message, &import).is_err());
         Ok(())
     }
 
